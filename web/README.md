@@ -1,6 +1,6 @@
 # minions — operator console
 
-The web dashboard for [minions](../README.md): a live, watchable view of your autonomous AI engineering org. It's a [Next.js 16](https://nextjs.org) app (App Router, React 19, Tailwind) that reads the activity log + crew transcripts the orchestrator writes and renders them as a living workplace.
+The web dashboard for [minions](../README.md): a live, watchable view of your autonomous AI engineering org. It's a [Next.js](https://nextjs.org) app (App Router, React 19, Tailwind) that reads the activity log + crew transcripts the orchestrator writes and renders them as a living workplace.
 
 ## What's in here
 
