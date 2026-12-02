@@ -23,13 +23,19 @@ export function StepRepos({
   const router = useRouter();
   const [picked, setPicked] = useState<Set<string>>(new Set(selected));
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!installUrl) {
     return (
       <OnboardShell stepIndex={0} title="Connect your repositories">
-        <p className="text-sm text-[var(--text-muted)]">
-          The GitHub App isn&apos;t configured yet. Set{" "}
-          <code>MINIONS_GITHUB_APP_*</code> in the environment.
+        <p className="text-sm leading-relaxed text-[var(--text-muted)]">
+          The minions GitHub App isn&apos;t configured for this deployment
+          yet, so repositories can&apos;t be connected. This is a one-time
+          setup the workspace operator (founder) does at{" "}
+          <code>/admin/github-app</code> — if you&apos;re a beta user, ask
+          your operator to finish that step, then reload this page. (Local
+          developers can instead set <code>MINIONS_GITHUB_APP_*</code> in{" "}
+          <code>web/.env.local</code>.)
         </p>
       </OnboardShell>
     );
@@ -60,6 +66,7 @@ export function StepRepos({
 
   async function cont() {
     setBusy(true);
+    setError(null);
     try {
       const chosen = (repos ?? [])
         .filter((r) => picked.has(r.full_name))
@@ -69,7 +76,18 @@ export function StepRepos({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ repos: chosen }),
       });
-      if (res.ok) router.refresh();
+      if (res.ok) {
+        router.refresh();
+        return;
+      }
+      const j = await res.json().catch(() => ({}));
+      setError(
+        j.error === "project_cap_reached"
+          ? `Project cap reached (${j.cap}). Pick fewer repositories.`
+          : "Could not save your repositories — try again.",
+      );
+    } catch {
+      setError("Could not reach the server — check your connection and try again.");
     } finally {
       setBusy(false);
     }
@@ -118,6 +136,7 @@ export function StepRepos({
           })}
         </div>
       )}
+      {error && <p className="mb-3 text-sm text-[var(--state-danger)]">{error}</p>}
       <div className="flex items-center justify-between">
         <a href={installUrl} className={link}>
           Manage on GitHub

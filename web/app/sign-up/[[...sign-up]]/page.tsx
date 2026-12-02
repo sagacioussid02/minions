@@ -1,11 +1,12 @@
 import { SignUp } from "@clerk/nextjs";
 
-// fallbackRedirectUrl lands new users in HQ for now. P6 repoints this to
-// /onboard once the onboarding wizard exists.
+// New users go straight to the onboarding wizard. (They would previously
+// land on /hq and rely on the HQ layout gate to bounce them to /onboard;
+// going direct removes the extra hop and the confusing flash of HQ.)
 export default function SignUpPage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-      <SignUp fallbackRedirectUrl="/hq" />
+      <SignUp fallbackRedirectUrl="/onboard" />
     </div>
   );
 }
