@@ -4,21 +4,32 @@ The web dashboard for [minions](../README.md): a live, watchable view of your au
 
 ## What's in here
 
-- **`/meetings`** — the meeting feed. Every crew run shows as a round-table (2D) with agents, speaker highlighting, and a transcript; group rituals are surfaced separately from solo work.
-- **`/meetings/[run_id]/3d`** — the same meeting as a **3D round-table** (React Three Fiber), lazy-loaded so Three.js never touches the rest of the bundle.
-- **`/` (Live)** + **`/roster`** — your named agents, their status, and what they're working on.
-- **`/sprint`** — the kanban/swimlane sprint board built from Decision Records + Tasks.
+- **`/`** — the public landing page. Signed-in visitors are redirected to `/hq`.
+- **`/demo`** — a zero-signup, read-only demo console rendered from sample data (no account, no database). On when `MINIONS_DEMO_MODE=1`, or automatically on a fresh clone with no database configured.
+- **`/sign-in` / `/sign-up`** — Clerk auth pages. Sign-up lands new users on `/onboard`.
+- **`/onboard`** — the 3-step setup wizard: connect repos via the minions GitHub App, configure each project, then answer the project dossier so the crew can plan a first sprint.
+- **`/hq`** — HQ home: your named agents, their status, what they're working on, and the live activity river.
+- **`/hq/meetings`** — the meeting feed. Every crew run shows as a round-table (2D) with agents, speaker highlighting, and a transcript; group rituals are surfaced separately from solo work.
+- **`/hq/meetings/[run_id]/3d`** — the same meeting as a **3D round-table** (React Three Fiber), lazy-loaded so Three.js never touches the rest of the bundle.
+- **`/hq/roster`** — the agent roster.
+- **`/hq/sprint`** — the kanban/swimlane sprint board built from Decision Records + Tasks. This is where sprint plans (decision records) are approved or rejected.
 - **Sidebar** — spend this week, "Right now" counters, and a Questions-for-you inbox.
 
 ## Getting started
 
 ```bash
 pnpm install
-cp ../.env.example .env.local     # set DATABASE_URL (Neon Postgres)
+cp .env.example .env.local        # see below — this app's own env file, in web/
 pnpm dev                          # → http://localhost:3000
 ```
 
-The dashboard reads from the **same Postgres the orchestrator writes to**. Point `DATABASE_URL` at a [Neon](https://neon.tech) database (free tier is plenty).
+Fill in `web/.env.local` (every variable is documented in [`.env.example`](.env.example)):
+
+- `MINIONS_DATABASE_URL` — a [Neon](https://neon.tech) Postgres URL; the **same** database the Python crews write to. There is no separate web database.
+- `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` + `CLERK_SECRET_KEY` — from a [Clerk](https://dashboard.clerk.com) application with **GitHub as the only enabled sign-in method**.
+- The GitHub App used for repo access is configured once by the founder/operator in-app at `/admin/github-app` (one-click manifest flow, stored in Postgres) — no env vars needed outside local dev.
+
+No database configured? The app still runs: `/demo` serves the sample-data console so you can look around with zero setup.
 
 - **Empty DB?** Everything renders with clean empty states — fine for UI work.
 - **Want live data?** Run the orchestrator (`minions plan demo --no-dry-run`, the cron jobs, etc.) against the same database and the meetings/roster/board come alive.

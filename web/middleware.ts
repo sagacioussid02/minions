@@ -1,10 +1,10 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 
-// Public routes: the marketing landing, Clerk's own auth pages, and the
-// inbound webhook endpoints. The webhook routes don't exist yet (they
-// arrive in later phases) but are listed now so they're never gated once
-// added. Everything else requires a Clerk session.
+// Public routes: the marketing landing, the zero-signup demo, Clerk's own
+// auth pages, and the inbound webhook endpoints (Clerk/GitHub/billing
+// webhooks are called by those platforms, not by a signed-in browser, so
+// they must never be gated). Everything else requires a Clerk session.
 const isPublicRoute = createRouteMatcher([
   "/",
   // Zero-signup demo console (sample data only; the page itself renders a
@@ -38,7 +38,7 @@ export const config = {
     // static files, otherwise the client's RSC/runtime requests get gated
     // and redirected to /sign-in, which breaks hydration. Run everywhere
     // else.
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpg|jpeg|gif|png|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpg|jpeg|gif|png|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*",
     // Always run for API routes.
     "/(api|trpc)(.*)",
   ],
