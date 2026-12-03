@@ -82,5 +82,9 @@ def connect() -> Iterator[Connection]:
         tenant_id = _active_tenant.get()
         if tenant_id is not None:
             with conn.cursor() as cur:
-                cur.execute("SET LOCAL app.tenant_id = %s", (tenant_id,))
+                # NOTE: SET LOCAL cannot take bound parameters in Postgres
+                # (the server rejects the $1 placeholder), so use the
+                # set_config() function form with is_local = true instead —
+                # identical transaction-local semantics, parameter-safe.
+                cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
         yield conn
