@@ -22,7 +22,7 @@ class _FakeCursor:
     def __init__(self, calls: list[tuple[str, tuple]]) -> None:
         self._calls = calls
 
-    def __enter__(self) -> "_FakeCursor":
+    def __enter__(self) -> _FakeCursor:
         return self
 
     def __exit__(self, *exc: object) -> bool:
@@ -36,7 +36,7 @@ class _FakeConn:
     def __init__(self, calls: list[tuple[str, tuple]]) -> None:
         self._calls = calls
 
-    def __enter__(self) -> "_FakeConn":
+    def __enter__(self) -> _FakeConn:
         return self
 
     def __exit__(self, *exc: object) -> bool:
@@ -46,15 +46,13 @@ class _FakeConn:
         return _FakeCursor(self._calls)
 
 
-@pytest.fixture()
+@pytest.fixture
 def fake_psycopg(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple]]:
     calls: list[tuple[str, tuple]] = []
     module = types.ModuleType("psycopg")
     module.connect = lambda url: _FakeConn(calls)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "psycopg", module)
-    monkeypatch.setattr(
-        db_connection, "get_database_url", lambda: "postgresql://unused/test"
-    )
+    monkeypatch.setattr(db_connection, "get_database_url", lambda: "postgresql://unused/test")
     return calls
 
 

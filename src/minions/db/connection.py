@@ -86,7 +86,5 @@ def connect() -> Iterator[Connection]:
                 # (the server rejects the $1 placeholder), so use the
                 # set_config() function form with is_local = true instead —
                 # identical transaction-local semantics, parameter-safe.
-                cur.execute(
-                    "SELECT set_config('app.tenant_id', %s, true)", (tenant_id,)
-                )
+                cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
         yield conn
