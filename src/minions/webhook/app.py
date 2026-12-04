@@ -49,7 +49,16 @@ def create_app(
 ) -> FastAPI:
     """Build the FastAPI app. Injection points exist purely for tests."""
 
-    app = FastAPI(title="minions approval webhook", docs_url=None, redoc_url=None)
+    # FastAPI native telemetry fully off: its logs path calls
+    # opentelemetry._logs.get_logger() with a signature opentelemetry-api
+    # 1.46 no longer accepts, crashing every request (CI, Dec 2026). The
+    # webhook has its own observability; it does not need FastAPI's.
+    app = FastAPI(
+        title="minions approval webhook",
+        docs_url=None,
+        redoc_url=None,
+        telemetry={"tracing": False, "metrics": False, "logs": False, "operation_spans": False},
+    )
     _store_factory = store_factory or _default_store_factory
     _notifier = notifier or ConsoleNotifier()
 
