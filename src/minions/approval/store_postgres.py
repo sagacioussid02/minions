@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -10,6 +11,8 @@ from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect
 from minions.models.decision import Decision, DecisionStatus
+
+logger = logging.getLogger(__name__)
 
 
 class PostgresDecisionStore:
@@ -55,6 +58,16 @@ class PostgresDecisionStore:
                     ),
                 )
                 return
+            # tenant_id=None means the row lands under the founder tenant via
+            # the column DEFAULT. That is correct for founder projects, but a
+            # tenant-project decision saved unstamped is silently misfiled
+            # (see issue #167) — make it loud so the missing stamp is found.
+            logger.warning(
+                "saving decision %s for project %r without tenant_id; "
+                "it will be attributed to the founder tenant",
+                decision.id,
+                decision.project,
+            )
             cur.execute(
                 """
                 INSERT INTO decisions (

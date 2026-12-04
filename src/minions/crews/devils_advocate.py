@@ -70,6 +70,7 @@ def attach_critique(
         project=decision.project,
         decision_id=str(decision.id),
         role="devils_advocate",
+        tenant_id=decision.tenant_id,
     )
     try:
         with crew_run(
@@ -77,6 +78,7 @@ def attach_critique(
             project=decision.project,
             agents=["devils_advocate"],
             decision_id=str(decision.id),
+            tenant_id=decision.tenant_id,
         ):
             result = critique(
                 decision,

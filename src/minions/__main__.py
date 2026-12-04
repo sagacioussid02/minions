@@ -1735,6 +1735,28 @@ def bootstrap_tenant(
                 f"  [{'green' if o.status == 'submitted' else 'red'}]{status_icon}[/] {o.project} — {o.status}"
             )
 
+        # Close the synthetic bootstrap crew_started events written above:
+        # HQ's live detection keys on run_id, and without a terminal event
+        # the bootstrap agents render as "running" for the full liveness
+        # window even when planning failed instantly (issue #172).
+        outcomes_by_name = {o.project: o for o in report.outcomes}
+        for project in projects:
+            outcome = outcomes_by_name.get(f"{tenant_id}:{project}")
+            failed = outcome is not None and bool(outcome.error)
+            append_activity(
+                ActivityEntry(
+                    timestamp=datetime.now(tz=UTC),
+                    event="crew_failed" if failed else "crew_finished",
+                    run_id=f"bootstrap-{tenant_id}-{project}",
+                    crew="weekly_planning",
+                    project=names_by_slug[project],
+                    decision_id="",
+                    agents=("product_owner", "principal_engineer", "manager"),
+                    error=outcome.error[:200] if failed and outcome and outcome.error else None,
+                    tenant_id=tenant_id,
+                )
+            )
+
         scrum_report = run_scrum(
             projects_dir=PROJECTS_DIR,
             store=_store(),

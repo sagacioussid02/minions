@@ -75,11 +75,15 @@ def evaluate(
     be re-farmed by simply waiting for the monthly cap to reset.
     """
     cap = manifest.monthly_budget_usd
-    mtd = month_to_date_cost(manifest.name, now=now, path=cost_log_path)
+    mtd = month_to_date_cost(
+        manifest.name, now=now, path=cost_log_path, tenant_id=manifest.tenant_id
+    )
     fraction = (mtd / cap) if cap > 0 else 0.0
 
     if manifest.sandbox_budget_usd is not None and manifest.sandbox_budget_usd > 0:
-        lifetime = cost_by_project(path=cost_log_path).get(manifest.name, 0.0)
+        lifetime = cost_by_project(path=cost_log_path, tenant_id=manifest.tenant_id).get(
+            manifest.name, 0.0
+        )
         lifetime_fraction = lifetime / manifest.sandbox_budget_usd
         fraction = max(fraction, lifetime_fraction)
 

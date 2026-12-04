@@ -723,14 +723,24 @@ export async function costSummary(): Promise<CostSummary> {
     WHERE ts >= DATE_TRUNC('week', NOW()) AND tenant_id = ${tid}
   `) as Array<{ today_usd: number; week_to_date_usd: number }>;
 
+  // The cap a tenant sees must be the budget they set at onboarding (stored
+  // per project in tenant_projects.manifest_json, and enforced by Python's
+  // budget.evaluate()) — not a global env default (issue #170). The env var
+  // remains only as a fallback for tenants with no manifest budgets.
+  const capRows = (await s`
+    SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
+    FROM tenant_projects
+    WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
+  `) as Array<{ weekly_budget_usd: number }>;
+  const manifestCap = capRows[0]?.weekly_budget_usd ?? 0;
+  const weekCap = manifestCap > 0 ? manifestCap : WEEKLY_CAP_USD;
+
   const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
-    week_cap_usd: WEEKLY_CAP_USD,
-    fraction_of_week_cap: WEEKLY_CAP_USD
-      ? row.week_to_date_usd / WEEKLY_CAP_USD
-      : 0,
+    week_cap_usd: weekCap,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
   };
 }
 

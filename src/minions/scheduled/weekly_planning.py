@@ -201,6 +201,7 @@ def run_weekly_planning(
             except PlanningRefusedStaleError as refused:
                 # Plant the queued-discovery decision so the next cron-discovery
                 # sweep picks it up; record an outcome and move on.
+                refused.queued.tenant_id = manifest.tenant_id
                 with suppress(Exception):
                     store.save(refused.queued)
                 outcomes.append(

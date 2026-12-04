@@ -100,7 +100,12 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
   const asOfMs = asOf.getTime();
   return rows.map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
-    const inFlight = last !== null && asOfMs - last < 90_000;
+    // A terminal event decides the status before the recency rule: a run
+    // whose last event is crew_failed is not "running" just because it
+    // happened within the in-flight window (issue #173).
+    const failed = r.last_event === "crew_failed";
+    const finished = r.last_event === "crew_finished";
+    const inFlight = !failed && !finished && last !== null && asOfMs - last < 90_000;
     return {
       id: `${r.role}@${r.project ?? "shared"}`,
       display_name: null,
@@ -114,14 +119,14 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       last_output: r.last_event,
       last_decision_id: r.last_decision_id,
       in_flight: inFlight,
-      errored: Boolean(r.errored_recently),
+      errored: failed || Boolean(r.errored_recently),
       cost_today_usd: 0,
       recent_events: [],
       // Replay/as-of mode does not reconstruct the "currently running"
       // window, nor the blocked/reviewing/assigned presence signals —
       // those are only meaningful for live state.
       live_run: null,
-      status: inFlight ? "running" : "available",
+      status: failed ? "blocked" : inFlight ? "running" : "available",
       detail: null,
     };
   });

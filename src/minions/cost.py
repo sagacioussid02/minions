@@ -81,13 +81,18 @@ def _use_postgres() -> bool:
 
 
 def set_attribution(
-    *, project: str, decision_id: str | None = None, role: str | None = None
+    *,
+    project: str,
+    decision_id: str | None = None,
+    role: str | None = None,
+    tenant_id: str | None = None,
 ) -> None:
     _attribution.set(
         {
             "project": project,
             "decision_id": str(decision_id or ""),
             "role": role or "",
+            "tenant_id": tenant_id or "",
         }
     )
 
@@ -97,7 +102,7 @@ def clear_attribution() -> None:
 
 
 def get_attribution() -> dict[str, str]:
-    return _attribution.get() or {"project": "", "decision_id": "", "role": ""}
+    return _attribution.get() or {"project": "", "decision_id": "", "role": "", "tenant_id": ""}
 
 
 def set_log_path(path: Path) -> None:
@@ -152,6 +157,7 @@ class CostEntry:
     input_tokens: int
     output_tokens: int
     cost_usd: float
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +169,7 @@ class CostEntry:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cost_usd": round(self.cost_usd, 6),
+            **({"tenant_id": self.tenant_id} if self.tenant_id else {}),
         }
 
 
@@ -180,10 +187,10 @@ def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
         f.write(json.dumps(entry.to_dict()) + "\n")
 
 
-def read_log(path: Path | None = None) -> list[CostEntry]:
+def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[CostEntry]:
     if path is None and _use_postgres():
         try:
-            return _pg_read_log()
+            return _pg_read_log(tenant_id=tenant_id)
         except Exception as e:  # noqa: BLE001
             logger.debug("cost.read_log pg failed, falling back to JSONL: %s", e)
     p = path or get_log_path()
@@ -196,18 +203,20 @@ def read_log(path: Path | None = None) -> list[CostEntry]:
             continue
         try:
             d = json.loads(line)
-            out.append(
-                CostEntry(
-                    timestamp=datetime.fromisoformat(d["timestamp"]),
-                    project=d.get("project", ""),
-                    decision_id=d.get("decision_id", ""),
-                    role=d.get("role", ""),
-                    model=d.get("model", ""),
-                    input_tokens=int(d.get("input_tokens", 0)),
-                    output_tokens=int(d.get("output_tokens", 0)),
-                    cost_usd=float(d.get("cost_usd", 0.0)),
-                )
+            entry = CostEntry(
+                timestamp=datetime.fromisoformat(d["timestamp"]),
+                project=d.get("project", ""),
+                decision_id=d.get("decision_id", ""),
+                role=d.get("role", ""),
+                model=d.get("model", ""),
+                input_tokens=int(d.get("input_tokens", 0)),
+                output_tokens=int(d.get("output_tokens", 0)),
+                cost_usd=float(d.get("cost_usd", 0.0)),
+                tenant_id=d.get("tenant_id") or None,
             )
+            if tenant_id is not None and entry.tenant_id != tenant_id:
+                continue
+            out.append(entry)
         except (ValueError, KeyError):
             continue  # skip malformed lines, never crash the cron
     return out
@@ -217,6 +226,28 @@ def _pg_append(entry: CostEntry) -> None:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
+        if entry.tenant_id is not None:
+            cur.execute(
+                """
+                INSERT INTO cost_log (
+                    ts, project, role, decision_id, model,
+                    in_tokens, out_tokens, cost_usd, payload, tenant_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                """,
+                (
+                    entry.timestamp,
+                    entry.project or None,
+                    entry.role or None,
+                    entry.decision_id or None,
+                    entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    round(entry.cost_usd, 6),
+                    json.dumps(entry.to_dict()),
+                    entry.tenant_id,
+                ),
+            )
+            return
         cur.execute(
             """
             INSERT INTO cost_log (
@@ -238,14 +269,19 @@ def _pg_append(entry: CostEntry) -> None:
         )
 
 
-def _pg_read_log() -> list[CostEntry]:
+def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
-        cur.execute(
+        query = (
             "SELECT ts, project, role, decision_id, model, "
-            "in_tokens, out_tokens, cost_usd FROM cost_log ORDER BY ts ASC"
+            "in_tokens, out_tokens, cost_usd, tenant_id FROM cost_log"
         )
+        params: tuple[str, ...] = ()
+        if tenant_id is not None:
+            query += " WHERE tenant_id = %s"
+            params = (tenant_id,)
+        cur.execute(query + " ORDER BY ts ASC", params)
         rows = cur.fetchall()
     return [
         CostEntry(
@@ -257,6 +293,7 @@ def _pg_read_log() -> list[CostEntry]:
             input_tokens=int(row[5] or 0),
             output_tokens=int(row[6] or 0),
             cost_usd=float(row[7] or 0.0),
+            tenant_id=row[8],
         )
         for row in rows
     ]
@@ -267,10 +304,15 @@ def _pg_read_log() -> list[CostEntry]:
 # ---------------------------------------------------------------------------
 
 
-def cost_by_project(*, since: datetime | None = None, path: Path | None = None) -> dict[str, float]:
+def cost_by_project(
+    *,
+    since: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
+) -> dict[str, float]:
     """Sum costs per project, optionally filtered to entries on/after ``since``."""
     out: dict[str, float] = {}
-    for e in read_log(path):
+    for e in read_log(path, tenant_id=tenant_id):
         if since is not None and e.timestamp < since:
             continue
         if not e.project:
@@ -280,15 +322,23 @@ def cost_by_project(*, since: datetime | None = None, path: Path | None = None) 
 
 
 def month_to_date_cost(
-    project: str, *, now: datetime | None = None, path: Path | None = None
+    project: str,
+    *,
+    now: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
 ) -> float:
     now = now or datetime.now(tz=UTC)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return cost_by_project(since=month_start, path=path).get(project, 0.0)
+    return cost_by_project(since=month_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
 def week_to_date_cost(
-    project: str, *, now: datetime | None = None, path: Path | None = None
+    project: str,
+    *,
+    now: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
 ) -> float:
     """Cost since the most recent Monday 00:00 UTC."""
     from datetime import timedelta
@@ -297,7 +347,7 @@ def week_to_date_cost(
     week_start = (now - timedelta(days=now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    return cost_by_project(since=week_start, path=path).get(project, 0.0)
+    return cost_by_project(since=week_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -330,6 +380,7 @@ def _litellm_cost_callback(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
+            tenant_id=attr.get("tenant_id") or None,
         )
         append_entry(entry)
     except Exception as e:  # noqa: BLE001 — observability must never crash work

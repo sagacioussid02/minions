@@ -31,6 +31,8 @@ export function describe(e: ActivityEvent): string {
       return e.role
         ? `${who} wrapped a ${prettyRole(e.crew ?? "")} working session`
         : `${who} working session wrapped`;
+    case "crew_failed":
+      return e.error ? `${who} hit a blocker: ${e.error}` : `${who} hit a blocker`;
     case "crew_checkin":
       return `${who} checked in and is available`;
     case "decision_submitted":
