@@ -16,6 +16,20 @@ from minions.models.roles import (
     resolve_model_id,
 )
 
+# The current Opus/Sonnet models (claude-opus-4-7, claude-sonnet-4-6) reject
+# the ``temperature`` parameter on Messages.create — the API raises
+# ``TypeError: Messages.create() got an unexpected keyword argument
+# 'temperature'`` and the crew dies instantly (this is what killed every
+# tenant planning run on 2026-12-03). Only pass temperature to models known
+# to accept it; the rest run at their default sampling temperature.
+_MODELS_ACCEPTING_TEMPERATURE = ("claude-haiku-4-5",)
+
+
+def _temperature_kwargs(model_id: str, temperature: float) -> dict[str, float]:
+    if model_id.startswith(_MODELS_ACCEPTING_TEMPERATURE):
+        return {"temperature": temperature}
+    return {}
+
 
 def llm_for_tier(
     tier: ModelTier,
@@ -29,7 +43,7 @@ def llm_for_tier(
         model=f"anthropic/{tier.value}",
         api_key=api_key,
         max_tokens=max_tokens,
-        temperature=temperature,
+        **_temperature_kwargs(tier.value, temperature),
     )
 
 
@@ -49,9 +63,10 @@ def llm_for_role(
     which bakes in manifest overrides); a ``MODEL_<ROLE>`` env var still wins
     over it. Defaults preserve current behavior exactly.
     """
+    model_id = resolve_model_id(role, cadence=cadence, overrides=overrides, tier=tier)
     return LLM(
-        model=f"anthropic/{resolve_model_id(role, cadence=cadence, overrides=overrides, tier=tier)}",
+        model=f"anthropic/{model_id}",
         api_key=api_key,
         max_tokens=max_tokens,
-        temperature=temperature,
+        **_temperature_kwargs(model_id, temperature),
     )
