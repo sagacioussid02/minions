@@ -1741,7 +1741,7 @@ def bootstrap_tenant(
         # window even when planning failed instantly (issue #172).
         outcomes_by_name = {o.project: o for o in report.outcomes}
         for project in projects:
-            outcome = outcomes_by_name.get(names_by_slug[project])
+            outcome = outcomes_by_name.get(f"{tenant_id}:{project}")
             failed = outcome is not None and bool(outcome.error)
             append_activity(
                 ActivityEntry(
