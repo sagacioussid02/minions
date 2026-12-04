@@ -108,6 +108,7 @@ def build_queued_discovery_decision(
         proposer_agent_id=f"planning@{manifest.name}",
         requested_by_role="manager",
         status=DecisionStatus.APPROVED,
+        tenant_id=manifest.tenant_id,
     )
     decision.__pydantic_extra__ = {"kind": "dossier_refresh_queued"}
     return decision
@@ -212,6 +213,7 @@ def run_planning_crew(
             po_min=po_min,
             princ_min=princ_min,
             mgr_min=mgr_min,
+            tenant_id=manifest.tenant_id,
         )
 
     structured_plan = _parse_structured_plan(proposal_text, project=project)
@@ -488,12 +490,13 @@ def _run_debate_planning_pipeline(
         verbose=False,
     )
 
-    set_attribution(project=project, role="planning")
+    set_attribution(project=project, role="planning", tenant_id=manifest.tenant_id)
     try:
         with crew_run(
             crew="planning",
             project=project,
             agents=["product_owner", "principal_engineer", "cloud_devops", "engineer", "manager"],
+            tenant_id=manifest.tenant_id,
         ) as run_id:
             result = crew.kickoff()
             # Phase 3 of crew-transcripts: persist each task's LLM output
@@ -537,6 +540,7 @@ def _run_legacy_planning_pipeline(
     po_min: MinionAgent,
     princ_min: MinionAgent,
     mgr_min: MinionAgent,
+    tenant_id: str | None = None,
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -602,12 +606,13 @@ def _run_legacy_planning_pipeline(
         verbose=False,
     )
 
-    set_attribution(project=project, role="planning")
+    set_attribution(project=project, role="planning", tenant_id=tenant_id)
     try:
         with crew_run(
             crew="planning",
             project=project,
             agents=["product_owner", "principal_engineer", "manager"],
+            tenant_id=tenant_id,
         ):
             result = crew.kickoff()
     finally:

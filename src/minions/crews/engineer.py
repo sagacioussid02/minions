@@ -343,7 +343,12 @@ def run_engineer_crew(
         repo=manifest.source.repo,
         task_id=str(task.id) if task else None,
     )
-    set_attribution(project=manifest.name, decision_id=str(decision.id), role="engineer")
+    set_attribution(
+        project=manifest.name,
+        decision_id=str(decision.id),
+        role="engineer",
+        tenant_id=manifest.tenant_id,
+    )
 
     # §6.5 budget guard — refuse engineer runs once a project has breached its
     # monthly cap. Dry runs are free, so they're always permitted (useful for
@@ -549,6 +554,7 @@ def run_engineer_crew(
         project=manifest.name,
         agents=["engineer", "tech_team_lead"] if api_key is not None else ["engineer"],
         decision_id=str(decision.id),
+        tenant_id=manifest.tenant_id,
     ) as run_id:
         return _run_engineer_live_path(
             decision=decision,

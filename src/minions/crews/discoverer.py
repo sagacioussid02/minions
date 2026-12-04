@@ -264,6 +264,7 @@ def run_discoverer(
             project=manifest.name,
             decision_id=None,
             role="team_architect",  # primary author; cost shows up under architect
+            tenant_id=manifest.tenant_id,
         )
         try:
             with crew_run(
@@ -276,6 +277,7 @@ def run_discoverer(
                     "principal",
                 ],
                 decision_id=None,
+                tenant_id=manifest.tenant_id,
             ) as run_id:
                 markdown = _llm_produce_markdown(
                     manifest,

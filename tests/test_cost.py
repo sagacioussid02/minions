@@ -77,7 +77,7 @@ def test_pricing_table_has_all_three_tiers() -> None:
 
 def test_attribution_default_blank() -> None:
     a = get_attribution()
-    assert a == {"project": "", "decision_id": "", "role": ""}
+    assert a == {"project": "", "decision_id": "", "role": "", "tenant_id": ""}
 
 
 def test_set_and_get_attribution() -> None:

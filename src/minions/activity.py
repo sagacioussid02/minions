@@ -355,6 +355,7 @@ def crew_run(
     project: str,
     agents: list[str],
     decision_id: str | None = None,
+    tenant_id: str | None = None,
     path: Path | None = None,
 ) -> Iterator[str]:
     """Context manager that brackets a crew run with start/finish events.
@@ -376,6 +377,7 @@ def crew_run(
         project=project,
         decision_id=str(decision_id or ""),
         agents=tuple(agents),
+        tenant_id=tenant_id,
     )
     try:
         append(start, path=path)
@@ -396,6 +398,7 @@ def crew_run(
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
                     error=str(e)[:200],
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )
@@ -413,6 +416,7 @@ def crew_run(
                     project=project,
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )

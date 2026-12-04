@@ -81,13 +81,18 @@ def _use_postgres() -> bool:
 
 
 def set_attribution(
-    *, project: str, decision_id: str | None = None, role: str | None = None
+    *,
+    project: str,
+    decision_id: str | None = None,
+    role: str | None = None,
+    tenant_id: str | None = None,
 ) -> None:
     _attribution.set(
         {
             "project": project,
             "decision_id": str(decision_id or ""),
             "role": role or "",
+            "tenant_id": tenant_id or "",
         }
     )
 
@@ -97,7 +102,7 @@ def clear_attribution() -> None:
 
 
 def get_attribution() -> dict[str, str]:
-    return _attribution.get() or {"project": "", "decision_id": "", "role": ""}
+    return _attribution.get() or {"project": "", "decision_id": "", "role": "", "tenant_id": ""}
 
 
 def set_log_path(path: Path) -> None:
@@ -152,6 +157,7 @@ class CostEntry:
     input_tokens: int
     output_tokens: int
     cost_usd: float
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +169,7 @@ class CostEntry:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cost_usd": round(self.cost_usd, 6),
+            **({"tenant_id": self.tenant_id} if self.tenant_id else {}),
         }
 
 
@@ -206,6 +213,7 @@ def read_log(path: Path | None = None) -> list[CostEntry]:
                     input_tokens=int(d.get("input_tokens", 0)),
                     output_tokens=int(d.get("output_tokens", 0)),
                     cost_usd=float(d.get("cost_usd", 0.0)),
+                    tenant_id=d.get("tenant_id") or None,
                 )
             )
         except (ValueError, KeyError):
@@ -217,6 +225,28 @@ def _pg_append(entry: CostEntry) -> None:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
+        if entry.tenant_id is not None:
+            cur.execute(
+                """
+                INSERT INTO cost_log (
+                    ts, project, role, decision_id, model,
+                    in_tokens, out_tokens, cost_usd, payload, tenant_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                """,
+                (
+                    entry.timestamp,
+                    entry.project or None,
+                    entry.role or None,
+                    entry.decision_id or None,
+                    entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    round(entry.cost_usd, 6),
+                    json.dumps(entry.to_dict()),
+                    entry.tenant_id,
+                ),
+            )
+            return
         cur.execute(
             """
             INSERT INTO cost_log (
@@ -244,7 +274,7 @@ def _pg_read_log() -> list[CostEntry]:
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT ts, project, role, decision_id, model, "
-            "in_tokens, out_tokens, cost_usd FROM cost_log ORDER BY ts ASC"
+            "in_tokens, out_tokens, cost_usd, tenant_id FROM cost_log ORDER BY ts ASC"
         )
         rows = cur.fetchall()
     return [
@@ -257,6 +287,7 @@ def _pg_read_log() -> list[CostEntry]:
             input_tokens=int(row[5] or 0),
             output_tokens=int(row[6] or 0),
             cost_usd=float(row[7] or 0.0),
+            tenant_id=row[8],
         )
         for row in rows
     ]
@@ -330,6 +361,7 @@ def _litellm_cost_callback(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
+            tenant_id=attr.get("tenant_id") or None,
         )
         append_entry(entry)
     except Exception as e:  # noqa: BLE001 — observability must never crash work
