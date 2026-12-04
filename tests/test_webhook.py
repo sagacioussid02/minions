@@ -68,6 +68,21 @@ def test_healthz(client):
     assert r.json() == {"status": "ok"}
 
 
+def test_healthz_with_telemetry_logger(client, monkeypatch):
+    from opentelemetry import _logs
+    from opentelemetry.sdk._logs import LoggerProvider
+
+    provider = LoggerProvider()
+    monkeypatch.setattr(_logs, "get_logger_provider", lambda: provider)
+    try:
+        c, _ = client
+        r = c.get("/healthz")
+        assert r.status_code == 200
+        assert r.json() == {"status": "ok"}
+    finally:
+        provider.shutdown()
+
+
 def test_approve_happy_path(client, store, decision):
     c, notifier = client
     token = sign(decision.id, "approve")

@@ -25,7 +25,12 @@ dependencies = [
 [project.optional-dependencies]
 # Heavy, feature-specific deps live in extras so `pip install .` stays lean.
 dashboard = ["streamlit>=1.40.0"]                       # `minions dashboard`
-webhook = ["fastapi>=0.115.0", "uvicorn[standard]>=0.32.0"]  # magic-link approval server
+webhook = [
+    "fastapi>=0.115.0",
+    # FastAPI's native telemetry uses the pre-1.46 positional logger API.
+    "opentelemetry-api<1.46",
+    "uvicorn[standard]>=0.32.0",
+]  # magic-link approval server
 aws = ["boto3>=1.35.0"]                                 # AWS Secrets Manager backend
 all = ["minions[dashboard,webhook,aws]"]
 dev = [
