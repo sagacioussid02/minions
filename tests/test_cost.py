@@ -151,12 +151,29 @@ def test_cost_by_project_filters_by_since(_isolated_log_path: Path) -> None:
     assert totals == pytest.approx({"a": 0.05})
 
 
+def test_cost_by_project_filters_by_tenant(_isolated_log_path: Path) -> None:
+    append_entry(_entry(project="a", cost_usd=0.10, tenant_id="tenant-a"))
+    append_entry(_entry(project="a", cost_usd=0.20, tenant_id="tenant-b"))
+    append_entry(_entry(project="b", cost_usd=0.30, tenant_id="tenant-a"))
+
+    assert cost_by_project(tenant_id="tenant-a") == pytest.approx({"a": 0.10, "b": 0.30})
+    assert cost_by_project(tenant_id="tenant-b") == pytest.approx({"a": 0.20})
+
+
 def test_month_to_date_includes_only_current_month(_isolated_log_path: Path) -> None:
     now = datetime(2026, 5, 15, 12, 0, tzinfo=UTC)
     append_entry(_entry(project="x", cost_usd=1.00, timestamp=datetime(2026, 4, 30, tzinfo=UTC)))
     append_entry(_entry(project="x", cost_usd=2.00, timestamp=datetime(2026, 5, 1, tzinfo=UTC)))
     append_entry(_entry(project="x", cost_usd=3.00, timestamp=datetime(2026, 5, 15, tzinfo=UTC)))
     assert month_to_date_cost("x", now=now) == pytest.approx(5.0)
+
+
+def test_month_to_date_cost_filters_by_tenant(_isolated_log_path: Path) -> None:
+    now = datetime.now(tz=UTC)
+    append_entry(_entry(project="x", cost_usd=1.0, tenant_id="tenant-a", timestamp=now))
+    append_entry(_entry(project="x", cost_usd=2.0, tenant_id="tenant-b", timestamp=now))
+
+    assert month_to_date_cost("x", now=now, tenant_id="tenant-a") == pytest.approx(1.0)
 
 
 def test_week_to_date_starts_on_monday(_isolated_log_path: Path) -> None:

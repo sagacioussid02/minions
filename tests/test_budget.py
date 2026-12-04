@@ -21,20 +21,29 @@ from minions.cost import CostEntry, append_entry, set_log_path
 from minions.models.manifest import Manifest
 
 
-def _make_manifest(name: str, monthly_budget: float, tmp_path: Path) -> Manifest:
-    return Manifest.model_validate(
-        {
-            "name": name,
-            "description": "test",
-            "source": {"kind": "local", "path": str(tmp_path), "default_branch": "main"},
-            "weekly_budget_usd": monthly_budget / 4,
-            "monthly_budget_usd": monthly_budget,
-            "owner": "owner@example.com",
-        }
-    )
+def _make_manifest(
+    name: str, monthly_budget: float, tmp_path: Path, *, tenant_id: str | None = None
+) -> Manifest:
+    data = {
+        "name": name,
+        "description": "test",
+        "source": {"kind": "local", "path": str(tmp_path), "default_branch": "main"},
+        "weekly_budget_usd": monthly_budget / 4,
+        "monthly_budget_usd": monthly_budget,
+        "owner": "owner@example.com",
+    }
+    if tenant_id is not None:
+        data["tenant_id"] = tenant_id
+    return Manifest.model_validate(data)
 
 
-def _seed_cost(project: str, cost_usd: float, *, when: datetime | None = None) -> None:
+def _seed_cost(
+    project: str,
+    cost_usd: float,
+    *,
+    when: datetime | None = None,
+    tenant_id: str | None = None,
+) -> None:
     when = when or datetime.now(tz=UTC)
     append_entry(
         CostEntry(
@@ -46,6 +55,7 @@ def _seed_cost(project: str, cost_usd: float, *, when: datetime | None = None) -
             input_tokens=0,
             output_tokens=0,
             cost_usd=cost_usd,
+            tenant_id=tenant_id,
         )
     )
 
@@ -113,19 +123,25 @@ def test_evaluate_only_counts_current_month(tmp_path: Path) -> None:
 
 
 def _make_sandbox_manifest(
-    name: str, monthly_budget: float, sandbox_budget: float, tmp_path: Path
+    name: str,
+    monthly_budget: float,
+    sandbox_budget: float,
+    tmp_path: Path,
+    *,
+    tenant_id: str | None = None,
 ) -> Manifest:
-    return Manifest.model_validate(
-        {
-            "name": name,
-            "description": "test",
-            "source": {"kind": "local", "path": str(tmp_path), "default_branch": "main"},
-            "weekly_budget_usd": monthly_budget / 4,
-            "monthly_budget_usd": monthly_budget,
-            "owner": "owner@example.com",
-            "sandbox_budget_usd": sandbox_budget,
-        }
-    )
+    data = {
+        "name": name,
+        "description": "test",
+        "source": {"kind": "local", "path": str(tmp_path), "default_branch": "main"},
+        "weekly_budget_usd": monthly_budget / 4,
+        "monthly_budget_usd": monthly_budget,
+        "owner": "owner@example.com",
+        "sandbox_budget_usd": sandbox_budget,
+    }
+    if tenant_id is not None:
+        data["tenant_id"] = tenant_id
+    return Manifest.model_validate(data)
 
 
 def test_sandbox_cap_breaches_even_though_monthly_fraction_is_fine(tmp_path: Path) -> None:
@@ -170,6 +186,28 @@ def test_evaluate_isolates_by_project(tmp_path: Path) -> None:
     _seed_cost("a", 5.0)  # b not affected
     assert evaluate(m_a).is_breached
     assert evaluate(m_b).state == "ok"
+
+
+def test_evaluate_isolates_tenants_with_same_project_name(tmp_path: Path) -> None:
+    m_a = _make_manifest("shared", 10.0, tmp_path, tenant_id="tenant-a")
+    m_b = _make_manifest("shared", 10.0, tmp_path, tenant_id="tenant-b")
+    _seed_cost("shared", 9.0, tenant_id="tenant-a")
+    _seed_cost("shared", 1.0, tenant_id="tenant-b")
+
+    assert evaluate(m_a).state == "warn"
+    assert evaluate(m_b).state == "ok"
+
+
+def test_sandbox_lifetime_spend_is_tenant_scoped(tmp_path: Path) -> None:
+    m_a = _make_sandbox_manifest(
+        "shared", monthly_budget=100.0, sandbox_budget=2.0, tmp_path=tmp_path, tenant_id="tenant-a"
+    )
+    _seed_cost("shared", 1.0, tenant_id="tenant-a")
+    _seed_cost("shared", 3.0, tenant_id="tenant-b")
+
+    state = evaluate(m_a)
+    assert state.state == "ok"
+    assert state.month_to_date_usd == pytest.approx(1.0)
 
 
 # ---- assert_can_run_engineer -----------------------------------------------
