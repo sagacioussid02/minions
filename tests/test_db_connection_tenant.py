@@ -50,7 +50,12 @@ class _FakeConn:
 def fake_psycopg(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple]]:
     calls: list[tuple[str, tuple]] = []
     module = types.ModuleType("psycopg")
-    module.connect = lambda url: _FakeConn(calls)  # type: ignore[attr-defined]
+
+    def _fake_connect(url: str, **kwargs: object) -> _FakeConn:
+        calls.append(("__connect__", (url, kwargs)))  # type: ignore[arg-type]
+        return _FakeConn(calls)
+
+    module.connect = _fake_connect  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "psycopg", module)
     monkeypatch.setattr(db_connection, "get_database_url", lambda: "postgresql://unused/test")
     return calls
@@ -61,8 +66,9 @@ def test_connect_sets_tenant_via_set_config(fake_psycopg: list) -> None:
         with db_connection.connect() as conn:
             assert isinstance(conn, _FakeConn)
 
-    assert fake_psycopg, "expected one statement setting the tenant"
-    sql, params = fake_psycopg[0]
+    statements = [(sql, params) for sql, params in fake_psycopg if sql != "__connect__"]
+    assert statements, "expected one statement setting the tenant"
+    sql, params = statements[0]
     assert "set_config('app.tenant_id'" in sql
     assert params == ("tenant-123",)
     # The regression: a parameterized SET LOCAL must never come back.
@@ -74,4 +80,21 @@ def test_connect_without_tenant_scope_issues_no_statement(
 ) -> None:
     with db_connection.connect():
         pass
-    assert fake_psycopg == []
+    statements = [(sql, params) for sql, params in fake_psycopg if sql != "__connect__"]
+    assert statements == []
+
+
+def test_connect_enables_tcp_keepalives(fake_psycopg: list) -> None:
+    """Crew connections must request TCP keepalives.
+
+    Crew jobs idle in long LLM calls between DB writes; Neon's pooled
+    endpoint reaps idle sockets, and the next write dies with
+    "Connection unexpectedly closed" (tenant planning, 2026-12-04).
+    """
+    with db_connection.connect():
+        pass
+    connect_calls = [params for sql, params in fake_psycopg if sql == "__connect__"]
+    assert len(connect_calls) == 1
+    _url, kwargs = connect_calls[0]
+    assert kwargs["keepalives"] == 1
+    assert kwargs["keepalives_idle"] == 30

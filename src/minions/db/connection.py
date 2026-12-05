@@ -78,7 +78,14 @@ def connect() -> Iterator[Connection]:
     import psycopg
 
     url = get_database_url()
-    with psycopg.connect(url) as conn:
+    # TCP keepalives: crew jobs sit in long LLM calls between DB writes, and
+    # Neon's pooled endpoint reaps connections that idle through them — the
+    # next write then dies with "Connection unexpectedly closed" (tenant
+    # planning runs, 2026-12-04). Keepalives keep the socket warm so the
+    # pooler/NAT does not reap it mid-run.
+    with psycopg.connect(
+        url, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5
+    ) as conn:
         tenant_id = _active_tenant.get()
         if tenant_id is not None:
             with conn.cursor() as cur:
