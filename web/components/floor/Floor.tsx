@@ -507,7 +507,11 @@ function BenchCard({
           </div>
         </div>
       </div>
-      {agent.live_run ? (
+      {agent.last_error ? (
+        <div className="whitespace-pre-wrap break-words rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-900">
+          Failed: {agent.last_error}
+        </div>
+      ) : agent.live_run ? (
         <div
           className="mt-2 truncate rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1 text-xs text-emerald-900"
           title={agent.live_run.decision_summary ?? agent.live_run.crew}
@@ -547,6 +551,9 @@ function ProjectTile({
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
   const active = members.filter((agent) => agent.in_flight).length;
+  const failure = members
+    .filter((agent) => agent.last_error)
+    .sort((a, b) => (b.last_event_at ?? "").localeCompare(a.last_event_at ?? ""))[0];
   const label = newest
     ? formatDistanceToNowStrict(new Date(newest), { addSuffix: true })
     : "no activity yet";
@@ -569,6 +576,11 @@ function ProjectTile({
         {members.length} pod role{members.length === 1 ? "" : "s"} · {active > 0 ? `${active} assigned now` : "ready"}
       </div>
       <div className="mt-1 truncate text-xs text-[var(--text-muted)]">{label}</div>
+      {failure?.last_error && (
+        <div className="mt-2 whitespace-pre-wrap break-words text-xs text-rose-900">
+          Failed: {failure.last_error}
+        </div>
+      )}
     </button>
   );
 }
@@ -819,7 +831,11 @@ function AgentCard({
           : "never fired · configured only"}
       </div>
 
-      {agent.live_run ? (
+      {agent.last_error ? (
+        <div className="whitespace-pre-wrap break-words rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-900">
+          Failed: {agent.last_error}
+        </div>
+      ) : agent.live_run ? (
         <div
           className="truncate rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1.5 text-xs text-emerald-900"
           title={agent.live_run.decision_summary ?? agent.live_run.crew}
@@ -969,6 +985,13 @@ function AgentInspector({
                 · run <span className="font-mono">{agent.live_run.run_id.slice(0, 8)}</span>
               </div>
             )}
+          </div>
+        )}
+
+        {agent.last_error && (
+          <div className="mt-5 whitespace-pre-wrap break-words rounded-xl border border-rose-500/50 bg-rose-500/10 p-4 text-sm text-rose-900">
+            <div className="mb-1 text-xs font-semibold uppercase tracking-wider">Run failed</div>
+            {agent.last_error}
           </div>
         )}
 

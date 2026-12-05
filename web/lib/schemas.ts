@@ -20,6 +20,7 @@ export const AgentStateSchema = z.object({
   seats: z.number().int().positive(), // Number of seats for this role on this floor.
   last_event_at: z.string().datetime().nullable(),
   last_event: z.string().nullable(),
+  last_error: z.string().nullable(),
   last_output: z.string().nullable(),
   last_decision_id: z.string().nullable(),
   in_flight: z.boolean(),

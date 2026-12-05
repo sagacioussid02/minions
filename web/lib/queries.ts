@@ -130,6 +130,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         role,
         MAX(ts) AS last_event_at,
         (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(error ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_error,
         (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > NOW() - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
@@ -172,10 +173,12 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       r.role,
       r.last_event_at,
       r.last_event,
+      r.last_error,
       r.last_decision_id,
       r.errored_recently,
       COALESCE(c.cost_today_usd, 0)::float8 AS cost_today_usd,
-      (r.last_event_at > NOW() - INTERVAL '90 seconds') AS in_flight,
+      (r.last_event_at > NOW() - INTERVAL '90 seconds'
+       AND COALESCE(r.last_event NOT IN ('crew_finished', 'crew_failed'), TRUE)) AS in_flight,
       -- Name resolution: the agent_names registry (this project, then the
       -- shared bench) is the source of truth; fall back to whatever name was
       -- stamped onto a Decision/Task only when the registry has no entry.
@@ -291,6 +294,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     role: string;
     last_event_at: Date | null;
     last_event: string | null;
+    last_error: string | null;
     last_decision_id: string | null;
     errored_recently: boolean | null;
     cost_today_usd: number;
@@ -309,7 +313,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
 
   const recentEventRows = (await s`
     WITH agent_events AS (
-      SELECT project, role, ts, event, decision_id, payload
+      SELECT project, role, ts, event, decision_id, error, payload
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
@@ -320,6 +324,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
+        al.error,
         al.payload
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
@@ -336,13 +341,14 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         ts,
         event,
         decision_id,
+        error,
         payload,
         ROW_NUMBER() OVER (PARTITION BY project, role ORDER BY ts DESC) AS rn
       FROM agent_events
       WHERE event IS NOT NULL
     )
     SELECT
-      ranked.project, ranked.role, ranked.ts, ranked.event, ranked.decision_id, ranked.payload,
+      ranked.project, ranked.role, ranked.ts, ranked.event, ranked.decision_id, ranked.error, ranked.payload,
       (SELECT payload->>'summary' FROM decisions WHERE id::text = ranked.decision_id AND tenant_id = ${tid} LIMIT 1)
         AS decision_summary
     FROM ranked
@@ -354,6 +360,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     ts: Date;
     event: string;
     decision_id: string | null;
+    error: string | null;
     payload: Record<string, unknown> | null;
     decision_summary: string | null;
   }>;
@@ -366,7 +373,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       ts: event.ts.toISOString(),
       event: event.event,
       sentence: sentenceForAgentEvent(
-        event.role, event.project, event.event, event.decision_summary,
+        event.role, event.project, event.event, event.decision_summary, event.error,
       ),
       decision_id: event.decision_id,
       decision_summary: event.decision_summary,
@@ -453,6 +460,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       seats,
       last_event_at: r?.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r?.last_event ?? null,
+      last_error: r?.last_event === "crew_failed" ? r.last_error : null,
       last_output: summarizeAgentOutput(r?.last_output ?? null, r?.last_event ?? null),
       last_decision_id: r?.last_decision_id ?? null,
       in_flight: Boolean(r?.in_flight) || liveRunFromRow(r) !== null,
@@ -484,6 +492,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       seats: 1,
       last_event_at: r.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r.last_event,
+      last_error: r.last_event === "crew_failed" ? r.last_error : null,
       last_output: summarizeAgentOutput(r.last_output, r.last_event),
       last_decision_id: r.last_decision_id,
       in_flight: Boolean(r.in_flight) || liveRunFromRow(r) !== null,
@@ -532,6 +541,7 @@ function sentenceForAgentEvent(
   project: string | null,
   event: string,
   decisionSummary: string | null,
+  error: string | null,
 ): string {
   const who = project ? `${prettyAgentRole(role)} @ ${project}` : prettyAgentRole(role);
   // Trim long summaries to keep the recent-activity list scannable.
@@ -544,7 +554,7 @@ function sentenceForAgentEvent(
     case "crew_finished":
       return `${who} finished${on}`;
     case "crew_failed":
-      return `${who} failed${on}`;
+      return `${who} failed${on}${error ? `: ${error}` : ""}`;
     case "crew_checkin":
       return `${who} checked in as available`;
     case "decision_submitted":
