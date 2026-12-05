@@ -7,6 +7,14 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
+import {
+  AUDIT_ROLES,
+  DELIVERY_POOL_ROLES,
+  EXECUTIVE_ROLES,
+  SPECIALIST_ROLES,
+  buildRosterCapacity,
+  countSeats,
+} from "@/lib/roster-capacity";
 import { PoolCapacitySummary } from "@/components/floor/PoolCapacitySummary";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { Avatar } from "@/components/Avatar";
@@ -52,33 +60,6 @@ const TREE_LEVELS = [
     ],
   },
 ];
-
-const EXECUTIVE_ROLES = new Set(["ceo", "cto", "managing_director", "org_owner"]);
-const SPECIALIST_ROLES = new Set([
-  "principal_engineer",
-  "team_architect",
-  "cloud_devops",
-  "senior_devops",
-  "devsecops",
-  "security_champion",
-  "qa_engineer",
-]);
-const DELIVERY_POOL_ROLES = new Set([
-  "senior_engineer",
-  "engineer",
-  "intern",
-  "data_engineer",
-  "documentation_engineer",
-]);
-const AUDIT_ROLES = new Set([
-  "chief_auditor",
-  "process_auditor",
-  "code_auditor",
-  "cost_auditor",
-  "devils_advocate",
-  "test_architect",
-  "performance_engineer",
-]);
 
 /** Avatar mood for a live-presence status (running/blocked/reviewing/assigned/available). */
 function moodForStatus(status: AgentState["status"]): "active" | "leisure" | "idle" {
@@ -197,7 +178,7 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildCapacity(agents), [agents]);
+  const capacity = useMemo(() => buildRosterCapacity(agents), [agents]);
   const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
   const recommendations = useMemo(
     () => buildAllocationRecommendations(agents, capacity),
@@ -311,42 +292,6 @@ export function Floor({
       )}
     </>
   );
-}
-
-function buildCapacity(agents: AgentState[]) {
-  const total = {
-    executive: 0,
-    specialist: 0,
-    delivery: 0,
-    audit: 0,
-  };
-  const assigned = {
-    executive: 0,
-    specialist: 0,
-    delivery: 0,
-    audit: 0,
-  };
-  for (const agent of agents) {
-    const bucket = bucketForRole(agent.role);
-    total[bucket] += agent.seats;
-    if (agent.project || agent.in_flight) {
-      assigned[bucket] += Math.max(1, agent.project ? agent.seats : 0);
-    }
-  }
-  return (Object.keys(total) as Array<keyof typeof total>).map((bucket) => ({
-    bucket,
-    total: total[bucket],
-    assigned: Math.min(total[bucket], assigned[bucket]),
-    available: Math.max(0, total[bucket] - assigned[bucket]),
-  }));
-}
-
-function bucketForRole(role: string): "executive" | "specialist" | "delivery" | "audit" {
-  if (EXECUTIVE_ROLES.has(role)) return "executive";
-  if (SPECIALIST_ROLES.has(role)) return "specialist";
-  if (DELIVERY_POOL_ROLES.has(role)) return "delivery";
-  if (AUDIT_ROLES.has(role)) return "audit";
-  return "delivery";
 }
 
 function CapacitySummary({
@@ -546,11 +491,12 @@ function ProjectTile({
   onClick: () => void;
 }) {
   const color = colorFor(project === "Shared" ? null : project);
+  const seats = countSeats(members);
   const newest = members
     .map((agent) => (agent.last_event_at ? new Date(agent.last_event_at).getTime() : null))
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
-  const active = members.filter((agent) => agent.in_flight).length;
+  const active = countSeats(members.filter((agent) => agent.in_flight));
   const failure = members
     .filter((agent) => agent.last_error)
     .sort((a, b) => (b.last_event_at ?? "").localeCompare(a.last_event_at ?? ""))[0];
@@ -573,7 +519,7 @@ function ProjectTile({
         <span className="truncate text-base font-semibold">{project}</span>
       </div>
       <div className="mt-2 text-sm text-[var(--text-muted)]">
-        {members.length} pod role{members.length === 1 ? "" : "s"} · {active > 0 ? `${active} assigned now` : "ready"}
+        {seats} pod seat{seats === 1 ? "" : "s"} · {active > 0 ? `${active} assigned now` : "ready"}
       </div>
       <div className="mt-1 truncate text-xs text-[var(--text-muted)]">{label}</div>
       {failure?.last_error && (
@@ -620,7 +566,7 @@ function ProjectFloor({
     return levels.filter((level) => level.members.length > 0);
   }, [members]);
 
-  // Project-level summary line: "AaaG · 7 agents · last active 3h ago"
+  // Project-level summary line: "AaaG · 7 seats · last active 3h ago"
   const newest = useMemo(() => {
     const times = members
       .map((m) => (m.last_event_at ? new Date(m.last_event_at).getTime() : null))
@@ -630,6 +576,7 @@ function ProjectFloor({
   const newestLabel = newest
     ? formatDistanceToNowStrict(new Date(newest), { addSuffix: true })
     : "no recorded activity";
+  const seats = countSeats(members);
 
   return (
     <section
@@ -649,7 +596,7 @@ function ProjectFloor({
         />
         <h2 className="text-xl font-semibold tracking-tight">{project}</h2>
         <span className="ml-2 text-sm text-[var(--text-muted)]">
-          {members.length} role{members.length === 1 ? "" : "s"} · last active {newestLabel}
+          {seats} seat{seats === 1 ? "" : "s"} · last active {newestLabel}
         </span>
       </header>
 
