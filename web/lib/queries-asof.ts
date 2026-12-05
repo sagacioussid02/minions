@@ -75,6 +75,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         role,
         MAX(ts) AS last_event_at,
         (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(error ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_error,
         (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > ${asOf}::timestamptz - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
@@ -85,6 +86,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       r.role,
       r.last_event_at,
       r.last_event,
+      r.last_error,
       r.last_decision_id,
       r.errored_recently
     FROM recent r
@@ -94,6 +96,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     role: string;
     last_event_at: Date | null;
     last_event: string | null;
+    last_error: string | null;
     last_decision_id: string | null;
     errored_recently: boolean | null;
   }>;
@@ -117,6 +120,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       seats: 1,
       last_event_at: r.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r.last_event,
+      last_error: failed ? r.last_error : null,
       last_output: r.last_event,
       last_decision_id: r.last_decision_id,
       in_flight: inFlight,
