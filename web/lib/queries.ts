@@ -11,7 +11,7 @@
  */
 
 import { sql } from "./db";
-import { getTenantId } from "./tenant";
+import { getCurrentTenant, getTenantId } from "./tenant";
 import {
   type ActivityEvent,
   type AgileArtifact,
@@ -90,7 +90,8 @@ export async function getAgentProfile(agentId: string): Promise<AgentProfile | n
  */
 export async function listActiveAgents(): Promise<AgentState[]> {
   const s = sql();
-  const tid = await getTenantId();
+  const tenant = await getCurrentTenant();
+  const tid = tenant.tenant_id;
   // The Python side writes role per-LLM-call into cost_log (most authoritative
   // for "who exists"), and per-event into activity_log.role when it has it. For
   // the many crew events where activity_log.role is null, derive role from
@@ -379,21 +380,27 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // just those that have already fired. Pull the active project list from
   // Postgres + add SHARED_* roles, then union with the activity-derived data.
 
-  // Distinct projects from activity_log + cost_log + decisions. Anything we
-  // have a manifest for would show up in at least one of these once cron has
-  // run a single dry-run; until then a freshly-cloned repo just shows
-  // SHARED_*.
-  const projectRows = (await s`
-    SELECT DISTINCT project FROM (
-      SELECT project FROM decisions WHERE tenant_id = ${tid}
-      UNION ALL
-      SELECT project FROM activity_log WHERE tenant_id = ${tid}
-      UNION ALL
-      SELECT project FROM cost_log WHERE tenant_id = ${tid}
-    ) all_projects
-    WHERE project IS NOT NULL
-      AND project NOT IN ('p', '')
-  `) as Array<{ project: string | null }>;
+  // Tenant project manifests define pods even before their first activity.
+  // Founder projects may instead live in YAML, so retain their activity-based
+  // discovery as well.
+  const projectRows = (tenant.founder
+    ? await s`
+        SELECT DISTINCT project FROM (
+          SELECT COALESCE(manifest_json->>'name', project) AS project
+          FROM tenant_projects WHERE tenant_id = ${tid}
+          UNION ALL
+          SELECT project FROM decisions WHERE tenant_id = ${tid}
+          UNION ALL
+          SELECT project FROM activity_log WHERE tenant_id = ${tid}
+          UNION ALL
+          SELECT project FROM cost_log WHERE tenant_id = ${tid}
+        ) all_projects
+        WHERE project IS NOT NULL AND project NOT IN ('p', '')
+      `
+    : await s`
+        SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
+        FROM tenant_projects WHERE tenant_id = ${tid}
+      `) as Array<{ project: string | null }>;
   const projects = projectRows
     .map((r) => r.project)
     .filter((p): p is string => Boolean(p))
@@ -462,6 +469,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // (e.g. the `pr_followup` synthetic agent the PR-followup sweep emits).
   // Their seats default to 1.
   for (const r of rows) {
+    if (!tenant.founder && r.project && !projects.includes(r.project)) continue;
     const key = `${r.role}@${r.project ?? "shared"}`;
     if (configured.some((c) => `${c.role}@${c.project ?? "shared"}` === key)) {
       continue;
@@ -712,6 +720,38 @@ export async function listRecentEvents(opts: {
 
 const WEEKLY_CAP_USD = Number(process.env.MINIONS_WEEKLY_CAP_USD ?? "50");
 
+export async function tenantWeeklyBudget(tid: string): Promise<number> {
+  const s = sql();
+  const rows = (await s`
+    SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
+    FROM tenant_projects
+    WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
+  `) as Array<{ weekly_budget_usd: number }>;
+  const budget = rows[0]?.weekly_budget_usd ?? 0;
+  return budget > 0 ? budget : WEEKLY_CAP_USD;
+}
+
+export async function tenantSandboxLimits(
+  tid: string,
+  asOf: Date | null = null,
+): Promise<CostSummary["sandbox_limits"]> {
+  const s = sql();
+  return (await s`
+    SELECT
+      COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+      (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
+      COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
+    FROM tenant_projects tp
+    LEFT JOIN cost_log c
+      ON c.tenant_id = ${tid}
+      AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+      AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+    WHERE tp.tenant_id = ${tid}
+      AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+    GROUP BY tp.project, tp.manifest_json
+  `) as CostSummary["sandbox_limits"];
+}
+
 export async function costSummary(): Promise<CostSummary> {
   const s = sql();
   const tid = await getTenantId();
@@ -727,13 +767,8 @@ export async function costSummary(): Promise<CostSummary> {
   // per project in tenant_projects.manifest_json, and enforced by Python's
   // budget.evaluate()) — not a global env default (issue #170). The env var
   // remains only as a fallback for tenants with no manifest budgets.
-  const capRows = (await s`
-    SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
-    FROM tenant_projects
-    WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
-  `) as Array<{ weekly_budget_usd: number }>;
-  const manifestCap = capRows[0]?.weekly_budget_usd ?? 0;
-  const weekCap = manifestCap > 0 ? manifestCap : WEEKLY_CAP_USD;
+  const weekCap = await tenantWeeklyBudget(tid);
+  const sandboxLimits = await tenantSandboxLimits(tid);
 
   const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
   return {
@@ -741,6 +776,7 @@ export async function costSummary(): Promise<CostSummary> {
     week_to_date_usd: row.week_to_date_usd,
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
+    sandbox_limits: sandboxLimits,
   };
 }
 
@@ -980,6 +1016,8 @@ export async function listSprintBoard(
       d.created_at,
       d.resolved_at,
       COALESCE(d.payload->>'summary', '(no summary)') AS summary,
+      d.payload->>'rationale' AS rationale,
+      d.payload->>'diff_or_plan' AS diff_or_plan,
       COALESCE((d.payload->>'sprint_number')::int, d.sprint_number) AS sprint_number,
       COALESCE(d.structured_plan, d.payload->'structured_plan') AS structured_plan,
       CASE
@@ -1097,6 +1135,8 @@ export async function listSprintBoard(
     created_at: Date;
     resolved_at: Date | null;
     summary: string;
+    rationale: string | null;
+    diff_or_plan: string | null;
     sprint_number: number | null;
     structured_plan: unknown;
     priority: "p1" | "p2" | "p3";
@@ -1208,6 +1248,8 @@ export async function listSprintBoard(
         expedited: r.expedited,
         requested_by_role: r.requested_by_role,
         summary: r.summary,
+        rationale: r.rationale,
+        diff_or_plan: r.diff_or_plan,
         proposer_role: r.proposer_role,
         proposer_display_name: r.proposer_display_name,
         avatar_seed: `${proposerRole}@${r.project}`,

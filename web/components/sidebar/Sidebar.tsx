@@ -10,6 +10,7 @@ import {
   type SiteHealth,
 } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
+import { GuidancePanel } from "@/components/crew/GuidancePanel";
 
 // Every navigable top-level page in the console, in menu order.
 const NAV_ITEMS: ReadonlyArray<readonly [string, string]> = [
@@ -103,6 +104,7 @@ export function Sidebar({
         </div>
       </nav>
       <CostGauge summary={cost.data} />
+      <GuidancePanel />
       <Counters c={headline.data} />
       <SentryTile />
       <QuestionsInbox qs={questions.data.questions} />
@@ -122,8 +124,9 @@ function CostGauge({ summary }: { summary: CostSummary }) {
           No cost data recorded yet.
         </div>
         <div className="mt-1 text-xs text-[var(--text-muted)]">
-          Cap ${summary.week_cap_usd.toFixed(0)}/wk · cost callbacks not firing for CrewAI runs (tracked).
+          Weekly budget ${summary.week_cap_usd.toFixed(0)}.
         </div>
+        <SandboxLimits summary={summary} />
       </div>
     );
   }
@@ -170,13 +173,32 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             ${summary.week_to_date_usd.toFixed(2)}
           </div>
           <div className="text-sm text-[var(--text-muted)]">
-            of ${summary.week_cap_usd.toFixed(0)} cap
+            of ${summary.week_cap_usd.toFixed(0)} weekly budget
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
             today ${summary.today_usd.toFixed(2)}
           </div>
         </div>
       </div>
+      <div className="mt-2 text-xs text-[var(--text-muted)]">
+        Recorded spend is estimated and may be incomplete.
+      </div>
+      <SandboxLimits summary={summary} />
+    </div>
+  );
+}
+
+function SandboxLimits({ summary }: { summary: CostSummary }) {
+  if (summary.sandbox_limits.length === 0) return null;
+  return (
+    <div className="mt-2 text-xs text-[var(--text-muted)]">
+      {summary.sandbox_limits.map((limit) => (
+        <div key={limit.project}>
+          {limit.project}: ${limit.recorded_spend_usd.toFixed(2)} recorded of
+          {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
+        </div>
+      ))}
+      Recorded estimates may be incomplete.
     </div>
   );
 }

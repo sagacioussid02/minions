@@ -133,6 +133,11 @@ export const CostSummarySchema = z.object({
   week_to_date_usd: z.number(),
   week_cap_usd: z.number(),
   fraction_of_week_cap: z.number(),
+  sandbox_limits: z.array(z.object({
+    project: z.string(),
+    limit_usd: z.number(),
+    recorded_spend_usd: z.number(),
+  })),
 });
 export type CostSummary = z.infer<typeof CostSummarySchema>;
 
@@ -317,6 +322,8 @@ export const SprintCardSchema = z.object({
   expedited: z.boolean(),
   requested_by_role: z.string().nullable(),
   summary: z.string(),
+  rationale: z.string().nullable(),
+  diff_or_plan: z.string().nullable(),
   proposer_role: z.string().nullable(),
   proposer_display_name: z.string().nullable(),
   avatar_seed: z.string(),

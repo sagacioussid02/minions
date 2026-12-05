@@ -7,6 +7,10 @@ ids verbatim.
 
 from __future__ import annotations
 
+from inspect import signature
+from typing import TypedDict
+
+from anthropic.resources import Messages
 from crewai import LLM
 
 from minions.models.roles import (
@@ -16,17 +20,19 @@ from minions.models.roles import (
     resolve_model_id,
 )
 
-# The current Opus/Sonnet models (claude-opus-4-7, claude-sonnet-4-6) reject
-# the ``temperature`` parameter on Messages.create — the API raises
-# ``TypeError: Messages.create() got an unexpected keyword argument
-# 'temperature'`` and the crew dies instantly (this is what killed every
-# tenant planning run on 2026-12-03). Only pass temperature to models known
-# to accept it; the rest run at their default sampling temperature.
+# The SDK itself must accept temperature as well as the model: Anthropic 2.x
+# removed it from Messages.create, including for Haiku.
 _MODELS_ACCEPTING_TEMPERATURE = ("claude-haiku-4-5",)
 
 
-def _temperature_kwargs(model_id: str, temperature: float) -> dict[str, float]:
-    if model_id.startswith(_MODELS_ACCEPTING_TEMPERATURE):
+class _TemperatureKwargs(TypedDict, total=False):
+    temperature: float
+
+
+def _temperature_kwargs(model_id: str, temperature: float) -> _TemperatureKwargs:
+    if model_id.startswith(_MODELS_ACCEPTING_TEMPERATURE) and (
+        "temperature" in signature(Messages.create).parameters
+    ):
         return {"temperature": temperature}
     return {}
 

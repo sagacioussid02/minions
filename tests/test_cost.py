@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from minions import cost as cost_module
 from minions.cost import (
     PRICING,
     CostEntry,
@@ -234,14 +235,92 @@ def test_litellm_callback_no_usage_skips(_isolated_log_path: Path) -> None:
     assert read_log() == []
 
 
-def test_init_cost_tracking_idempotent(
+def test_native_completion_records_once_with_tenant_attribution(_isolated_log_path: Path) -> None:
+    from crewai.events.event_bus import crewai_event_bus
+    from crewai.events.types.llm_events import LLMCallCompletedEvent, LLMCallType
+
+    with crewai_event_bus.scoped_handlers():
+        init_cost_tracking()
+        init_cost_tracking()
+        set_attribution(project="demo", role="planning", tenant_id="tenant-a")
+        event = LLMCallCompletedEvent(
+            call_id="test",
+            model="claude-sonnet-4-6",
+            response="ok",
+            call_type=LLMCallType.LLM_CALL,
+            usage={
+                "input_tokens": 1000,
+                "output_tokens": 500,
+                "cached_prompt_tokens": 100,
+                "cache_creation_tokens": 200,
+            },
+        )
+        future = crewai_event_bus.emit(object(), event)
+        assert future is not None
+        future.result(timeout=5)
+
+    entries = read_log()
+    assert len(entries) == 1
+    assert entries[0].tenant_id == "tenant-a"
+    assert entries[0].project == "demo"
+    assert entries[0].cache_read_tokens == 100
+    assert entries[0].cache_creation_tokens == 200
+    assert entries[0].input_tokens == 1000
+    assert entries[0].cost_usd == pytest.approx(0.01038)
+
+
+def test_native_anthropic_call_records_actual_usage(monkeypatch, _isolated_log_path: Path) -> None:
+    from anthropic.types import Message, TextBlock, Usage
+    from crewai.events.event_bus import crewai_event_bus
+
+    from minions.llm import llm_for_tier
+    from minions.models.roles import ModelTier
+
+    llm = llm_for_tier(ModelTier.SONNET, api_key="test")
+    response = Message(
+        id="test",
+        type="message",
+        role="assistant",
+        model="claude-sonnet-4-6",
+        content=[TextBlock(type="text", text="ok")],
+        stop_reason="end_turn",
+        usage=Usage(
+            input_tokens=700,
+            output_tokens=500,
+            cache_read_input_tokens=100,
+            cache_creation_input_tokens=200,
+        ),
+    )
+    monkeypatch.setattr(
+        llm,
+        "_get_sync_client",
+        lambda: SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response)),
+    )
+    with crewai_event_bus.scoped_handlers():
+        init_cost_tracking()
+        set_attribution(project="demo", role="planning", tenant_id="tenant-a")
+        assert llm.call("test") == "ok"
+        assert crewai_event_bus.flush(timeout=5)
+
+    entries = read_log()
+    assert len(entries) == 1
+    assert entries[0].tenant_id == "tenant-a"
+    assert entries[0].input_tokens == 1000
+    assert entries[0].cost_usd == pytest.approx(0.01038)
+
+
+def test_opus_47_pricing() -> None:
+    assert estimate_cost_usd("claude-opus-4-7", 1_000_000, 1_000_000) == pytest.approx(30.0)
+
+
+def test_postgres_cost_failure_does_not_report_zero(
     monkeypatch: pytest.MonkeyPatch, _isolated_log_path: Path
 ) -> None:
-    """Registering twice should not create duplicate callbacks."""
-    fake_litellm = SimpleNamespace(success_callback=[])
-    monkeypatch.setitem(__import__("sys").modules, "litellm", fake_litellm)
+    monkeypatch.setattr(cost_module, "_use_postgres", lambda: True)
 
-    init_cost_tracking()
-    init_cost_tracking()
-    init_cost_tracking()
-    assert fake_litellm.success_callback.count(_litellm_cost_callback) == 1
+    def failed_read(**kwargs):
+        raise RuntimeError("cost database unavailable")
+
+    monkeypatch.setattr(cost_module, "_pg_read_log", failed_read)
+    with pytest.raises(RuntimeError, match="cost database unavailable"):
+        read_log()

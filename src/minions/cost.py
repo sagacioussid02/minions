@@ -6,7 +6,7 @@ Captures one JSONL line per LLM call into ``data/local/cost_log.jsonl``:
    "role": "manager", "model": "claude-sonnet-4-6",
    "input_tokens": 1234, "output_tokens": 567, "cost_usd": 0.012}
 
-Hooked into LiteLLM's ``success_callback`` (same path as Langfuse). Crews
+Hooked into CrewAI's LLM completion events. Crews
 call ``set_attribution(...)`` before kicking off so the callback knows
 which project / role / decision the cost belongs to.
 
@@ -33,7 +33,7 @@ DEFAULT_LOG_PATH = Path("data/local/cost_log.jsonl")
 PRICING: dict[str, dict[str, float]] = {
     "haiku-4.5": {"input": 1.00, "output": 5.00},
     "sonnet-4.6": {"input": 3.00, "output": 15.00},
-    "opus-4.7": {"input": 15.00, "output": 75.00},
+    "opus-4.7": {"input": 5.00, "output": 25.00},
     # legacy / earlier tier ids — best-effort match
     "haiku": {"input": 1.00, "output": 5.00},
     "sonnet": {"input": 3.00, "output": 15.00},
@@ -134,12 +134,25 @@ def resolve_tier(model: str) -> str | None:
     return None
 
 
-def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+def estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
     tier = resolve_tier(model)
     if tier is None:
+        logger.warning("Cannot estimate cost for unknown model %r", model)
         return 0.0
-    p = PRICING[tier]
-    return (input_tokens * p["input"] + output_tokens * p["output"]) / 1_000_000
+    normalized = model.lower().replace("_", "-").replace(".", "-")
+    pricing_key = "opus-4.7" if "opus-4-7" in normalized else tier
+    p = PRICING[pricing_key]
+    return (
+        (input_tokens + cache_read_tokens * 0.1 + cache_creation_tokens * 1.25) * p["input"]
+        + output_tokens * p["output"]
+    ) / 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +171,8 @@ class CostEntry:
     output_tokens: int
     cost_usd: float
     tenant_id: str | None = None
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,17 +185,20 @@ class CostEntry:
             "output_tokens": self.output_tokens,
             "cost_usd": round(self.cost_usd, 6),
             **({"tenant_id": self.tenant_id} if self.tenant_id else {}),
+            **({"cache_read_tokens": self.cache_read_tokens} if self.cache_read_tokens else {}),
+            **(
+                {"cache_creation_tokens": self.cache_creation_tokens}
+                if self.cache_creation_tokens
+                else {}
+            ),
         }
 
 
 def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
-        try:
-            _pg_append(entry)
-            return
-        except Exception as e:  # noqa: BLE001 — observability never crashes work
-            logger.debug("cost.append_entry pg failed, falling back to JSONL: %s", e)
+        _pg_append(entry)
+        return
     p = path or get_log_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a") as f:
@@ -189,10 +207,7 @@ def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
 
 def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[CostEntry]:
     if path is None and _use_postgres():
-        try:
-            return _pg_read_log(tenant_id=tenant_id)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("cost.read_log pg failed, falling back to JSONL: %s", e)
+        return _pg_read_log(tenant_id=tenant_id)
     p = path or get_log_path()
     if not p.exists():
         return []
@@ -213,6 +228,8 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
                 output_tokens=int(d.get("output_tokens", 0)),
                 cost_usd=float(d.get("cost_usd", 0.0)),
                 tenant_id=d.get("tenant_id") or None,
+                cache_read_tokens=int(d.get("cache_read_tokens", 0)),
+                cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
             )
             if tenant_id is not None and entry.tenant_id != tenant_id:
                 continue
@@ -275,7 +292,7 @@ def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
     with connect() as conn, conn.cursor() as cur:
         query = (
             "SELECT ts, project, role, decision_id, model, "
-            "in_tokens, out_tokens, cost_usd, tenant_id FROM cost_log"
+            "in_tokens, out_tokens, cost_usd, tenant_id, payload FROM cost_log"
         )
         params: tuple[str, ...] = ()
         if tenant_id is not None:
@@ -294,6 +311,8 @@ def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
             output_tokens=int(row[6] or 0),
             cost_usd=float(row[7] or 0.0),
             tenant_id=row[8],
+            cache_read_tokens=int((row[9] or {}).get("cache_read_tokens", 0)),
+            cache_creation_tokens=int((row[9] or {}).get("cache_creation_tokens", 0)),
         )
         for row in rows
     ]
@@ -387,23 +406,71 @@ def _litellm_cost_callback(
         logger.debug("cost callback failed: %s", e)
 
 
-def init_cost_tracking(*, log_path: Path | None = None, verbose: bool = False) -> bool:
-    """Register the LiteLLM cost callback. Idempotent.
+def _crewai_cost_callback(_source: Any, event: Any) -> None:
+    """Record a native CrewAI completion, including its tenant attribution."""
+    from crewai.events.event_bus import is_replaying
 
-    Returns True if registered, False if litellm is missing.
+    if is_replaying():
+        return
+    usage = event.usage
+    if not usage:
+        logger.warning("CrewAI completion for model %r has no usage data", event.model)
+        return
+    if not ({"input_tokens", "prompt_tokens"} & usage.keys()) or not (
+        {"output_tokens", "completion_tokens"} & usage.keys()
+    ):
+        logger.warning("CrewAI completion for model %r has incomplete usage data", event.model)
+        return
+    model = event.model or ""
+    input_tokens = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+    output_tokens = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+    cache_read_tokens = int(usage.get("cached_prompt_tokens", 0) or 0)
+    cache_creation_tokens = int(usage.get("cache_creation_tokens", 0) or 0)
+    uncached_input_tokens = input_tokens - cache_read_tokens - cache_creation_tokens
+    if uncached_input_tokens < 0:
+        raise ValueError(f"CrewAI completion for model {model!r} has invalid cache token counts")
+    if cache_creation_tokens:
+        logger.warning(
+            "Cache creation costs assume the 5-minute rate; CrewAI does not provide cache TTL"
+        )
+    attr = get_attribution()
+    append_entry(
+        CostEntry(
+            timestamp=datetime.now(tz=UTC),
+            project=attr["project"],
+            decision_id=attr["decision_id"],
+            role=attr["role"],
+            tenant_id=attr.get("tenant_id") or None,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cost_usd=estimate_cost_usd(
+                model,
+                uncached_input_tokens,
+                output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+            ),
+        )
+    )
+
+
+def init_cost_tracking(*, log_path: Path | None = None, verbose: bool = False) -> bool:
+    """Register the CrewAI cost callback. Idempotent.
+
+    Returns True if registered, False if CrewAI's event API is unavailable.
     """
     if log_path is not None:
         set_log_path(log_path)
     try:
-        import litellm  # type: ignore[import-not-found]
+        from crewai.events.event_bus import crewai_event_bus
+        from crewai.events.types.llm_events import LLMCallCompletedEvent
     except ImportError:
-        if verbose:
-            logger.warning("litellm not installed; cost tracking disabled")
+        logger.warning("CrewAI completion events unavailable; cost tracking disabled")
         return False
-    callbacks = list(litellm.success_callback or [])
-    if _litellm_cost_callback not in callbacks:
-        callbacks.append(_litellm_cost_callback)
-        litellm.success_callback = callbacks
+    crewai_event_bus.on(LLMCallCompletedEvent)(_crewai_cost_callback)
     if verbose:
         logger.info("cost tracking enabled (log: %s)", get_log_path())
     return True

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
@@ -978,6 +978,7 @@ function Card({
   hideInlineTasks?: boolean;
 }) {
   const qc = useQueryClient();
+  const [approvalNote, setApprovalNote] = useState("");
   const projectColor = colorFor(card.project);
   const ageLabel = formatAgeMinutes(card.age_minutes);
 
@@ -985,10 +986,17 @@ function Card({
 
   const approve = useMutation({
     mutationFn: async () => {
-      const r = await fetch(`/api/decisions/${card.decision_id}/approve`, { method: "POST" });
+      const r = await fetch(`/api/decisions/${card.decision_id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: approvalNote.trim() || undefined }),
+      });
       if (!r.ok) throw new Error(`approve failed (${r.status})`);
+      return await r.json() as { warning?: string };
     },
-    onSuccess: invalidate,
+    onSuccess: (result) => {
+      if (!result.warning) void invalidate();
+    },
   });
   const reject = useMutation({
     mutationFn: async (reason: string) => {
@@ -1012,7 +1020,7 @@ function Card({
     onSuccess: invalidate,
   });
 
-  const busy = approve.isPending || reject.isPending || merge.isPending;
+  const busy = approve.isPending || reject.isPending || merge.isPending || Boolean(approve.data?.warning);
   const errMsg = approve.error?.message ?? reject.error?.message ?? merge.error?.message;
   const owner = primaryOwner(card);
 
@@ -1067,6 +1075,17 @@ function Card({
             </div>
           )}
           <SubtaskProgress tasks={card.tasks} />
+          {(card.rationale || card.diff_or_plan) && (
+            <details className="mt-2 text-xs">
+              <summary className="cursor-pointer text-[var(--accent)]">View proposal</summary>
+              {card.rationale && (
+                <p className="mt-2 whitespace-pre-wrap break-words">{card.rationale}</p>
+              )}
+              {card.diff_or_plan && (
+                <div className="mt-2 whitespace-pre-wrap break-words">{card.diff_or_plan}</div>
+              )}
+            </details>
+          )}
           {card.structured_plan && !hideInlineTasks && (
             <StructuredPlanMini card={card} onTaskSelect={onTaskSelect} />
           )}
@@ -1124,6 +1143,18 @@ function Card({
           {(card.pr_url || card.iteration_count > 0 || card.column === "review" || card.column === "in_progress") && (
             <ReviewTrail card={card} />
           )}
+          {card.column === "awaiting_you" && (
+            <label className="mt-2 block text-xs text-[var(--text-muted)]">
+              Optional note for the engineer
+              <textarea
+                value={approvalNote}
+                onChange={(event) => setApprovalNote(event.target.value)}
+                maxLength={4000}
+                rows={2}
+                className="mt-1 w-full rounded border border-[var(--line)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]"
+              />
+            </label>
+          )}
           {/* Action row — only renders when there is something to do */}
           {(card.column === "awaiting_you" || card.can_auto_merge) && (
             <div className="mt-2 flex items-center gap-1.5">
@@ -1164,6 +1195,11 @@ function Card({
           )}
           {errMsg && (
             <div className="mt-1 text-[10px] text-[var(--state-danger)]">{errMsg}</div>
+          )}
+          {approve.data?.warning && (
+            <div role="alert" className="mt-1 text-xs text-[var(--state-danger)]">
+              {approve.data.warning} Reload to see the saved approval.
+            </div>
           )}
         </div>
       </div>

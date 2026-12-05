@@ -17,7 +17,13 @@ export async function POST(
     } catch {
       /* no body is fine */
     }
-    const changed = await approveDecision(id, body.reason);
+    if (
+      body?.reason !== undefined &&
+      (typeof body.reason !== "string" || body.reason.length > 4000)
+    ) {
+      return NextResponse.json({ error: "reason must be a string of at most 4000 characters" }, { status: 400 });
+    }
+    const changed = await approveDecision(id, body?.reason?.trim() || undefined);
     if (!changed) {
       return NextResponse.json(
         { error: "decision not found or no longer pending", id },
@@ -31,9 +37,16 @@ export async function POST(
     // own approvals already ride that shared cron — no dispatch needed.
     const tenant = await getCurrentTenant();
     if (!tenant.founder) {
-      await dispatchTenantWorkflow("tenant_execute_approved.yml", {
+      const dispatched = await dispatchTenantWorkflow("tenant_execute_approved.yml", {
         tenant_id: tenant.tenant_id,
       });
+      if (!dispatched) {
+        return NextResponse.json({
+          ok: true,
+          id,
+          warning: "Approval was saved, but the engineer run could not be dispatched. Contact support.",
+        });
+      }
     }
 
     return NextResponse.json({ ok: true, id });
