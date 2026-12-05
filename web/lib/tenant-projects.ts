@@ -43,7 +43,15 @@ export async function createProject(
   await db`
     INSERT INTO tenant_projects (tenant_id, project, manifest_json)
     VALUES (${tenantId}, ${project}, ${JSON.stringify(manifest)}::jsonb)
-    ON CONFLICT (tenant_id, project) DO UPDATE SET manifest_json = EXCLUDED.manifest_json
+    ON CONFLICT (tenant_id, project) DO UPDATE SET manifest_json =
+      CASE WHEN tenant_projects.manifest_json ? 'planning_guidance'
+        THEN jsonb_set(
+          EXCLUDED.manifest_json,
+          '{planning_guidance}',
+          tenant_projects.manifest_json->'planning_guidance'
+        )
+        ELSE EXCLUDED.manifest_json
+      END
   `;
 }
 

@@ -70,7 +70,7 @@ export function RequestBox({ project }: { project: string }) {
   const mine = (list.data?.requests ?? []).filter((r) => r.project === project);
   const open = mine.some((r) => r.status === "clarifying");
   const tooLong = text.length > MAX_TEXT;
-  const canSubmit = text.trim().length > 0 && !tooLong && !submit.isPending;
+  const canSubmit = false;
 
   return (
     <details className="mt-4 rounded-lg border border-[var(--line)] bg-[var(--bg-surface)] p-3" open={open}>
@@ -84,10 +84,14 @@ export function RequestBox({ project }: { project: string }) {
           if (canSubmit) submit.mutate();
         }}
       >
+        <p className="text-xs text-[var(--text-muted)]">
+          One-off requests are unavailable. Use “Direct your crew” for persistent planning guidance.
+        </p>
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
           rows={3}
+          disabled
           aria-label={`What do you want for ${project}?`}
           placeholder="Describe what you want in plain words, e.g. add a famous persona"
           className="rounded border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-2 text-sm"

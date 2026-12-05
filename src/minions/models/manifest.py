@@ -189,6 +189,7 @@ class Manifest(BaseModel):
 
     weekly_budget_usd: float
     monthly_budget_usd: float
+    planning_guidance: str = Field(default="", max_length=4000)
 
     cadence_profile: Literal["v0_frugal", "v1_balanced", "v2_full"] = "v0_frugal"
 

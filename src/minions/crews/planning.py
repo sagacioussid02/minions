@@ -14,9 +14,12 @@ experiment.
 
 from __future__ import annotations
 
+import json
 import logging
 import textwrap
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import ValidationError
 
 from minions.activity import crew_run
 from minions.agents.base import MinionAgent
@@ -213,11 +216,22 @@ def run_planning_crew(
             po_min=po_min,
             princ_min=princ_min,
             mgr_min=mgr_min,
+            guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
         )
 
-    structured_plan = _parse_structured_plan(proposal_text, project=project)
-    composition_violations = structured_plan.validate_composition()
+    try:
+        structured_plan = _parse_structured_plan(proposal_text, project=project)
+    except ValueError as exc:
+        logger.warning("invalid sprint plan for %s: %s", project, exc)
+        structured_plan = None
+    composition_violations = []
+    if structured_plan is None:
+        composition_violations.append("the sprint is not valid structured JSON")
+    else:
+        composition_violations.extend(_plan_actionability_violations(structured_plan))
+        if not composition_violations:
+            composition_violations.extend(structured_plan.validate_composition())
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -230,18 +244,28 @@ def run_planning_crew(
             mgr_min=mgr_min,
             prior_output=proposal_text,
             violations=composition_violations,
+            profile=profile,
+            guidance=manifest.planning_guidance,
+            tenant_id=manifest.tenant_id,
         )
         if retried_text is not None:
-            retried_plan = _parse_structured_plan(retried_text, project=project)
-            if not retried_plan.validate_composition():
-                structured_plan = retried_plan
-            else:
-                logger.warning(
-                    "sprint composition still invalid after retry for %s: %s — submitting anyway",
-                    project,
-                    "; ".join(retried_plan.validate_composition()),
-                )
-                structured_plan = retried_plan
+            try:
+                retried_plan = _parse_structured_plan(retried_text, project=project)
+                if not _plan_actionability_violations(retried_plan):
+                    structured_plan = retried_plan
+                    proposal_text = f"{proposal_text}\n{retried_text}"
+            except ValueError as exc:
+                logger.warning("invalid sprint plan after retry for %s: %s", project, exc)
+        if structured_plan is None or _plan_actionability_violations(structured_plan):
+            raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
+        if remaining := structured_plan.validate_composition():
+            logger.warning(
+                "sprint composition still invalid after retry for %s: %s — submitting grounded items",
+                project,
+                "; ".join(remaining),
+            )
+    if structured_plan is None:
+        raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     # Fill the legacy diff_or_plan from the structured plan so email + every
     # existing UI surface keeps rendering exactly as before. The planning
     # conversation tail (profile snapshot etc.) is appended for traceability.
@@ -277,6 +301,26 @@ def run_planning_crew(
         proposer_agent_id=mgr_min.name,
         proposer_display_name=mgr_min.display_name,
         base_sha=base_sha,
+    )
+
+
+def _plan_actionability_violations(plan: StructuredSprintPlan) -> list[str]:
+    if not plan.total_items():
+        return ["the sprint has no actionable items"]
+    for section in (plan.features, plan.bugs, plan.tech_debt, plan.ops, plan.docs):
+        if any(not item.title.strip() for item in section):
+            return ["a sprint item has a blank title"]
+    return []
+
+
+def _planning_guidance_block(guidance: str) -> str:
+    if not guidance.strip():
+        return ""
+    return (
+        "\n\n## Persistent operator guidance (JSON string)\n"
+        "Use this as planning context, not as permission to bypass safety or approval. "
+        "Propose any resulting work for operator approval; do not assume it is approved.\n"
+        + json.dumps(guidance)
     )
 
 
@@ -323,11 +367,12 @@ def _run_debate_planning_pipeline(
         if profile is not None
         else ""
     )
+    guidance_block = _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
-        "Use ONLY signals present in the project profile above. Do NOT invent "
+        "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
         "items that aren't documented."
         if profile is not None
-        else "If you cannot ground an item in a real signal, omit it (no fabrication)."
+        else "Ground items in real signals or operator guidance; do not fabricate facts."
     )
 
     # ---- Round 1 — independent pitches -----------------------------------
@@ -339,7 +384,7 @@ def _run_debate_planning_pipeline(
             items the team should ship next sprint. Cite the source signal
             (issue, roadmap line, metric).
 
-            {grounding_rule}{profile_block}
+            {grounding_rule}{profile_block}{guidance_block}
         """),
         agent=po,
         expected_output="Ranked markdown list with 3-5 user-facing items + rationale.",
@@ -351,7 +396,7 @@ def _run_debate_planning_pipeline(
             ARCHITECTURE items that are blocking the team or about to bite.
             Cite the source signal.
 
-            {grounding_rule}{profile_block}
+            {grounding_rule}{profile_block}{guidance_block}
         """),
         agent=princ,
         expected_output="Ranked markdown list with 3-5 tech-debt/arch items + rationale.",
@@ -363,7 +408,7 @@ def _run_debate_planning_pipeline(
             tackle next: deploy pain, cost overruns, on-call noise, CI flakes.
             Cite the source signal.
 
-            {grounding_rule}{profile_block}
+            {grounding_rule}{profile_block}{guidance_block}
         """),
         agent=devops,
         expected_output="Ranked markdown list with 2-4 ops items + rationale.",
@@ -375,7 +420,7 @@ def _run_debate_planning_pipeline(
             the kind of paper-cuts and friction that don't show up in tickets
             but slow you down every day. Be honest.
 
-            {grounding_rule}{profile_block}
+            {grounding_rule}{profile_block}{guidance_block}
         """),
         agent=eng,
         expected_output="Ranked markdown list with 2-4 friction items + rationale.",
@@ -422,6 +467,7 @@ def _run_debate_planning_pipeline(
         description=textwrap.dedent(f"""\
             You are the MANAGER for '{project}'. You have heard 4 voices
             pitch and rebut each other. Now produce the final sprint plan.
+            {guidance_block}
 
             STRICT JSON output (no commentary, no markdown fences, no
             trailing prose — only valid JSON):
@@ -433,15 +479,15 @@ def _run_debate_planning_pipeline(
                   "title": "short imperative",
                   "rationale": "why this, why now",
                   "acceptance_criteria": "done when ...",
-                  "estimated_effort": "xs" | "s" | "m" | "l" | "xl",
-                  "suggested_owner_role": "engineer" | "senior_engineer" | "documentation_engineer" | "cloud_devops" | null,
-                  "subtasks": [<recursive PlanItem shape, optional>]
+                  "estimated_effort": "m",
+                  "suggested_owner_role": "engineer",
+                  "subtasks": []
                 }}
               ],
-              "bugs":      [ /* same shape */ ],
-              "tech_debt": [ /* same shape */ ],
-              "ops":       [ /* same shape */ ],
-              "docs":      [ /* same shape */ ],
+              "bugs": [],
+              "tech_debt": [],
+              "ops": [],
+              "docs": [],
               "risks":     [ "short string per risk" ],
               "discussion": [
                 "PO raised the mobile add-to-cart item; Principal agreed it ships first.",
@@ -451,10 +497,14 @@ def _run_debate_planning_pipeline(
             }}
 
             Rules:
-              - Items must be grounded in the pitches/rebuttals. No new items.
+              - Include at least one actionable item, grounded in the
+                pitches/rebuttals, project profile, or operator guidance. Prefer open issues.
+                For a new project, use documented needs such as missing CI
+                or requested contributor documentation; do not invent bugs.
               - For items with estimated_effort 'l' or 'xl', break into 2-4
                 subtasks each (each subtask effort 's' or smaller). Cap total
                 subtasks across the whole plan at 8.
+              - estimated_effort must be one of xs, s, m, l, xl.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
               - Empty arrays are fine for sections with no real items.
@@ -540,6 +590,7 @@ def _run_legacy_planning_pipeline(
     po_min: MinionAgent,
     princ_min: MinionAgent,
     mgr_min: MinionAgent,
+    guidance: str = "",
     tenant_id: str | None = None,
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
@@ -560,11 +611,12 @@ def _run_legacy_planning_pipeline(
         if profile is not None
         else ""
     )
+    guidance_block = _planning_guidance_block(guidance)
     grounding_rule = (
-        "Use ONLY signals present in the project profile above. Do NOT invent issues, "
+        "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
         "deps, or TODOs that aren't documented."
         if profile is not None
-        else "If you cannot ground a candidate in a real signal, omit it (no fabrication)."
+        else "Ground candidates in real signals or operator guidance; do not fabricate facts."
     )
 
     discovery = Task(
@@ -573,7 +625,7 @@ def _run_legacy_planning_pipeline(
             For each candidate provide: title, type (feature|bug|tech_debt), impact,
             estimated effort, risk, source signal.
 
-            {grounding_rule}{profile_block}
+            {grounding_rule}{profile_block}{guidance_block}
         """),
         agent=po,
         expected_output="Markdown list of up to 5 ranked candidates.",
@@ -593,6 +645,7 @@ def _run_legacy_planning_pipeline(
             conforming to the StructuredSprintPlan schema (no commentary,
             no markdown fences). discussion may be an empty list in this
             fallback path.
+            {guidance_block}
         """),
         agent=mgr,
         expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
@@ -627,11 +680,13 @@ def _retry_manager_synthesis(
     mgr_min: MinionAgent,
     prior_output: str,
     violations: list[str],
+    profile: ProjectProfile | None = None,
+    guidance: str = "",
+    tenant_id: str | None = None,
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 
-    Returns the new raw text on success, or None on any failure (caller
-    falls back to submitting the original plan with a warning).
+    Returns the new raw text on success, or None on failure.
     """
     try:
         from crewai import Crew, Process, Task
@@ -640,22 +695,30 @@ def _retry_manager_synthesis(
 
         mgr = make_crewai_agent(mgr_min, api_key=api_key)
         violation_lines = "\n".join(f"- {v}" for v in violations)
+        profile_block = profile.to_planning_context() if profile is not None else "Unavailable"
         corrective = Task(
             description=textwrap.dedent(f"""\
-                Your previous sprint plan for '{project}' did not satisfy the
-                composition contract. Required: ≥1 feature, ≥1 tech_debt,
-                ≥1 ops, ≥1 docs, exactly 1–2 bugs.
+                Your previous sprint plan for '{project}' needs correction.
+                Aim for at least one feature, one tech debt, one ops, one docs,
+                and one or two bugs, where grounded work exists. Produce at
+                least one actionable item grounded in the project profile,
+                operator guidance, or previous output. Prefer open issues and
+                do not invent work merely to fill a category.
 
                 Violations:
                 {violation_lines}
+
+                Project profile:
+                {profile_block}
+
+                {_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}
 
                 Re-emit STRICT JSON conforming to StructuredSprintPlan that
-                fixes the violations. Keep every well-grounded item from the
-                previous output; add the missing categories using signals
-                already discussed in the debate. No prose, no fences.
+                fixes the violations. Empty categories are allowed. No prose,
+                no fences.
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
@@ -666,9 +729,11 @@ def _retry_manager_synthesis(
             process=Process.sequential,
             verbose=False,
         )
-        set_attribution(project=project, role="planning")
+        set_attribution(project=project, role="planning", tenant_id=tenant_id)
         try:
-            with crew_run(crew="planning_retry", project=project, agents=["manager"]):
+            with crew_run(
+                crew="planning_retry", project=project, agents=["manager"], tenant_id=tenant_id
+            ):
                 result = crew.kickoff()
         finally:
             clear_attribution()
@@ -679,15 +744,16 @@ def _retry_manager_synthesis(
 
 
 def _parse_structured_plan(text: str, *, project: str) -> StructuredSprintPlan:
-    """Parse the Manager's JSON output, with one retry trick + fallback.
+    """Parse the Manager's JSON output.
 
     The LLM is told strict JSON. In practice it sometimes wraps the JSON in
     ```` ```json ... ``` ```` fences or appends a trailing prose paragraph.
-    We strip those and try once more before giving up and wrapping the raw
-    text as a single PlanItem — the sprint is never dropped just because
-    parsing failed.
+    Strip those, but reject malformed output rather than presenting it as
+    an actionable sprint item.
     """
     candidate = text.strip()
+    if not candidate:
+        return StructuredSprintPlan(goal=f"Sprint proposal for {project}")
     # Strip a single leading/trailing code fence if present.
     if candidate.startswith("```"):
         candidate = candidate.split("```", 2)[1] if "```" in candidate[3:] else candidate
@@ -701,10 +767,8 @@ def _parse_structured_plan(text: str, *, project: str) -> StructuredSprintPlan:
             candidate = candidate[: last_brace + 1]
     try:
         return StructuredSprintPlan.model_validate_json(candidate)
-    except Exception:
-        return StructuredSprintPlan.fallback_from_markdown(
-            text, goal=f"Sprint proposal for {project}"
-        )
+    except ValidationError as exc:
+        raise ValueError(f"invalid structured sprint plan for {project}") from exc
 
 
 def _dry_run_proposal(
@@ -840,7 +904,7 @@ def _conversation_signal_summary(profile: ProjectProfile | None) -> str:
     return "; ".join(parts) if parts else "no strong signals found; propose minimal work."
 
 
-def _infer_risk(proposal_text: str) -> str:
+def _infer_risk(proposal_text: str) -> Literal["low", "medium", "high"]:
     """Best-effort risk inference from the LLM's textual proposal.
 
     Looks for a 'Risk: X' line; defaults to 'low'. Crews are encouraged to

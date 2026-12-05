@@ -1,9 +1,13 @@
 """Regression tests for first-run onboarding blockers (no GitHub token, cron exit code)."""
 
+from contextlib import nullcontext
+from unittest.mock import MagicMock
+
 import pytest
 from typer.testing import CliRunner
 
 import minions.__main__ as cli
+from minions.scheduled.scrum import ScrumOutcome, ScrumReport
 from minions.scheduled.weekly_planning import PlanningOutcome, WeeklyPlanningReport
 from minions.secrets import SecretNotFound, get_anthropic_api_key
 
@@ -65,3 +69,85 @@ def test_anthropic_key_error_names_plain_env_var(monkeypatch) -> None:
     )
     with pytest.raises(SecretNotFound, match="ANTHROPIC_API_KEY"):
         get_anthropic_api_key()
+
+
+@pytest.mark.parametrize("failing_sweep", ["planning", "scrum"])
+def test_tenant_bootstrap_reports_failure_and_exits_nonzero(monkeypatch, failing_sweep) -> None:
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [("repo", "Repo")]
+    monkeypatch.setattr("minions.db.connection.connect", lambda: conn)
+    monkeypatch.setattr("minions.db.connection.tenant_scope", lambda _: nullcontext())
+    monkeypatch.setattr("minions.activity.append", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "get_anthropic_api_key", lambda: "test")
+    monkeypatch.setattr(cli, "_store", lambda: object())
+    monkeypatch.setattr(cli, "_notifier", lambda: object())
+    monkeypatch.setattr("minions.config.portfolio.load_portfolio_config", lambda _: object())
+    for path in (
+        "minions.agents.memory_store_factory.make_agent_memory_store",
+        "minions.agile.store_factory.make_agile_store",
+        "minions.crews.engineer_runs_store_factory.make_engineer_runs_store",
+        "minions.dossiers.store_factory.make_dossier_store",
+        "minions.questions.store_factory.make_question_store",
+    ):
+        monkeypatch.setattr(path, lambda *args, **kwargs: object())
+    planning_status = "error" if failing_sweep == "planning" else "submitted"
+    planning = _report(
+        PlanningOutcome(
+            project="tenant:repo",
+            status=planning_status,
+            error="planning exploded" if failing_sweep == "planning" else None,
+        )
+    )
+    scrum = ScrumReport(
+        started_at="t0",
+        finished_at="t1",
+        outcomes=[
+            ScrumOutcome(
+                project="tenant:repo",
+                status="error" if failing_sweep == "scrum" else "recorded",
+                error="scrum exploded" if failing_sweep == "scrum" else None,
+            )
+        ],
+    )
+    monkeypatch.setattr("minions.scheduled.run_weekly_planning", lambda **kwargs: planning)
+    monkeypatch.setattr("minions.scheduled.run_scrum", lambda **kwargs: scrum)
+
+    result = CliRunner().invoke(cli.app, ["bootstrap-tenant", "--tenant", "tenant"])
+    assert result.exit_code == 1
+    assert f"{failing_sweep} exploded" in result.output
+
+
+def test_tenant_execute_reports_failure_and_exits_nonzero(monkeypatch) -> None:
+    from minions.scheduled.execute_approved import ExecuteApprovedReport, ExecuteOutcome
+
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [("repo",)]
+    monkeypatch.setattr("minions.db.connection.connect", lambda: conn)
+    monkeypatch.setattr("minions.db.connection.tenant_scope", lambda _: nullcontext())
+    monkeypatch.setattr(cli, "get_anthropic_api_key", lambda: "test")
+    monkeypatch.setattr(cli, "_store", lambda: object())
+    for path in (
+        "minions.agents.memory_store_factory.make_agent_memory_store",
+        "minions.crews.engineer_runs_store_factory.make_engineer_runs_store",
+        "minions.dossiers.store_factory.make_dossier_store",
+        "minions.tasks.store_factory.make_task_store",
+    ):
+        monkeypatch.setattr(path, lambda *args, **kwargs: object())
+    report = ExecuteApprovedReport(
+        started_at="t0",
+        finished_at="t1",
+        outcomes=[
+            ExecuteOutcome(
+                decision_id="decision",
+                project="repo",
+                status="error",
+                reason="engineer failed",
+            )
+        ],
+    )
+    monkeypatch.setattr("minions.scheduled.run_execute_approved", lambda **kwargs: report)
+    result = CliRunner().invoke(cli.app, ["execute-approved-tenant", "--tenant", "tenant"])
+    assert result.exit_code == 1
+    assert "engineer failed" in result.output

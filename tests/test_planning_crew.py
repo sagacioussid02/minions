@@ -1,5 +1,10 @@
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from minions.crews import planning
 from minions.crews.planning import _infer_risk, run_planning_crew
 from minions.models.decision import DecisionStatus, DecisionType
 from minions.models.manifest import load_manifest
@@ -71,3 +76,120 @@ def test_dry_run_with_profile_includes_grounding_signals(tmp_path: Path):
     assert "52 items remaining" in plan
     assert "npm" in plan
     assert "3 TODO/FIXME" in plan
+
+
+def test_live_planning_preserves_grounded_plan_if_retry_has_no_items(monkeypatch):
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    monkeypatch.setattr(
+        planning,
+        "_run_debate_planning_pipeline",
+        lambda **kwargs: '{"goal":"g","docs":[{"title":"Add contributing guide"}]}',
+    )
+
+    monkeypatch.setattr(planning, "_retry_manager_synthesis", lambda **kwargs: '{"goal":"g"}')
+    decision = run_planning_crew(manifest, dry_run=False, api_key="test")
+    assert decision.structured_plan is not None
+    assert decision.structured_plan.docs[0].title == "Add contributing guide"
+
+
+@pytest.mark.parametrize(
+    "initial", ["", '{"goal":"g"}', "unstructured output", '{"goal":"g","docs":[{"title":"  "}]}']
+)
+def test_live_planning_fails_instead_of_submitting_empty_sprint(monkeypatch, initial):
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    monkeypatch.setattr(planning, "_run_debate_planning_pipeline", lambda **kwargs: initial)
+    monkeypatch.setattr(planning, "_retry_manager_synthesis", lambda **kwargs: '{"goal":"g"}')
+    with pytest.raises(ValueError, match="no actionable structured sprint plan"):
+        run_planning_crew(manifest, dry_run=False, api_key="test")
+
+
+@pytest.mark.parametrize("initial", ['{"goal":"g"}', "unstructured output"])
+def test_live_planning_uses_actionable_retry(monkeypatch, initial):
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    monkeypatch.setattr(planning, "_run_debate_planning_pipeline", lambda **kwargs: initial)
+    monkeypatch.setattr(
+        planning,
+        "_retry_manager_synthesis",
+        lambda **kwargs: '{"goal":"g","bugs":[{"title":"Fix issue"}]}',
+    )
+    decision = run_planning_crew(manifest, dry_run=False, api_key="test")
+    assert decision.structured_plan is not None
+    assert decision.structured_plan.bugs[0].title == "Fix issue"
+
+
+def test_live_planning_uses_retry_for_risk_inference(monkeypatch):
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    monkeypatch.setattr(planning, "_run_debate_planning_pipeline", lambda **kwargs: '{"goal":"g"}')
+    monkeypatch.setattr(
+        planning,
+        "_retry_manager_synthesis",
+        lambda **kwargs: '{"goal":"g","bugs":[{"title":"Fix issue","rationale":"Risk: high"}]}',
+    )
+    decision = run_planning_crew(manifest, dry_run=False, api_key="test")
+    assert decision.risk == "high"
+
+
+def test_persistent_guidance_reaches_debate_and_synthesis(monkeypatch):
+    import crewai
+
+    from minions.crews import factory
+
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    manifest.planning_guidance = "Prioritize the contributor guide."
+    agent = SimpleNamespace(display_name="Test")
+    descriptions = []
+
+    def fake_task(**kwargs):
+        descriptions.append(kwargs["description"])
+        return SimpleNamespace(output=None)
+
+    class FakeCrew:
+        def __init__(self, **kwargs):
+            pass
+
+        def kickoff(self):
+            return '{"goal":"g","docs":[{"title":"Guide"}]}'
+
+    monkeypatch.setattr(crewai, "Task", fake_task)
+    monkeypatch.setattr(crewai, "Crew", FakeCrew)
+    monkeypatch.setattr(factory, "make_crewai_agent", lambda *args, **kwargs: object())
+    monkeypatch.setattr(planning, "build_named_agent", lambda *args, **kwargs: agent)
+    monkeypatch.setattr(planning, "crew_run", lambda **kwargs: nullcontext("run"))
+    monkeypatch.setattr("minions.transcripts.capture.record_task_default", lambda **kwargs: None)
+    planning._run_debate_planning_pipeline(
+        project=manifest.name,
+        manifest=manifest,
+        profile=None,
+        api_key="test",
+        po_min=agent,
+        princ_min=agent,
+        mgr_min=agent,
+    )
+    assert "Prioritize the contributor guide." in descriptions[0]
+    assert "Prioritize the contributor guide." in descriptions[-1]
+    assert "do not assume it is approved" in descriptions[-1]
+
+
+def test_persistent_guidance_reaches_fallback_and_retry(monkeypatch):
+    manifest = load_manifest(REPO_ROOT / "projects" / "demo.yaml")
+    manifest.planning_guidance = "Prioritize the contributor guide."
+    seen = []
+
+    def failed_debate(**kwargs):
+        raise RuntimeError("debate failed")
+
+    def fallback(**kwargs):
+        seen.append(kwargs["guidance"])
+        return '{"goal":"g"}'
+
+    def retry(**kwargs):
+        seen.append(kwargs["guidance"])
+        return '{"goal":"g","docs":[{"title":"Guide"}]}'
+
+    monkeypatch.setattr(planning, "_run_debate_planning_pipeline", failed_debate)
+    monkeypatch.setattr(planning, "_run_legacy_planning_pipeline", fallback)
+    monkeypatch.setattr(planning, "_retry_manager_synthesis", retry)
+    decision = run_planning_crew(manifest, dry_run=False, api_key="test")
+    assert seen == [manifest.planning_guidance, manifest.planning_guidance]
+    assert decision.structured_plan is not None
+    assert decision.structured_plan.docs[0].title == "Guide"

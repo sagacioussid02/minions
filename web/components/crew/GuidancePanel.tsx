@@ -1,0 +1,71 @@
+"use client";
+
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+type ProjectGuidance = { project: string; name: string; guidance: string };
+
+async function loadGuidance(): Promise<{ projects: ProjectGuidance[] }> {
+  const response = await fetch("/api/guidance", { cache: "no-store" });
+  if (!response.ok) throw new Error("Could not load project guidance.");
+  return response.json();
+}
+
+export function GuidancePanel() {
+  const query = useQuery({ queryKey: ["project-guidance"], queryFn: loadGuidance });
+  if (query.isError) {
+    return <p role="alert" className="text-xs text-[var(--state-danger)]">{query.error.message}</p>;
+  }
+  if (!query.data?.projects.length) return null;
+  return (
+    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+      <h2 className="text-sm uppercase tracking-wider text-[var(--text-muted)]">Direct your crew</h2>
+      <p className="mt-1 text-xs text-[var(--text-muted)]">
+        Guidance applies to future plans until changed. Proposed work still requires approval.
+      </p>
+      {query.data.projects.map((project) => <GuidanceEditor key={project.project} project={project} />)}
+    </section>
+  );
+}
+
+function GuidanceEditor({ project }: { project: ProjectGuidance }) {
+  const [guidance, setGuidance] = useState(project.guidance);
+  const qc = useQueryClient();
+  const save = useMutation({
+    mutationFn: async () => {
+      const response = await fetch("/api/guidance", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project: project.project, guidance }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(body.error ?? "Could not save guidance.");
+      }
+    },
+    onSuccess: () => {
+      setGuidance(guidance.trim());
+      void qc.invalidateQueries({ queryKey: ["project-guidance"] });
+    },
+  });
+  return (
+    <form className="mt-3" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
+      <label className="block text-xs text-[var(--text-muted)]">
+        {project.name}
+        <textarea
+          value={guidance}
+          onChange={(event) => { setGuidance(event.target.value); save.reset(); }}
+          maxLength={4000}
+          rows={3}
+          disabled={save.isPending}
+          className="mt-1 w-full rounded border border-[var(--line)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]"
+        />
+      </label>
+      <button type="submit" disabled={save.isPending} className="mt-1 text-xs text-[var(--accent)] disabled:opacity-40">
+        {save.isPending ? "Saving…" : "Save guidance"}
+      </button>
+      {save.isSuccess && <p role="status" className="mt-1 text-xs">Saved for future planning.</p>}
+      {save.isError && <p role="alert" className="mt-1 text-xs text-[var(--state-danger)]">{save.error.message}</p>}
+    </form>
+  );
+}

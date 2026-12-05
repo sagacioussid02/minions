@@ -4,7 +4,7 @@
  * never throws — a dispatch failure shouldn't block the web request that
  * triggered it (onboarding completion, decision approval). Requires
  * MINIONS_ACTIONS_DISPATCH_TOKEN (a GitHub PAT scoped to actions:write on
- * this repo only); silently no-ops if unset.
+ * this repo only). Returns false when no dispatch was accepted.
  */
 
 const DISPATCH_REPO = "sagacioussid02/minions";
@@ -12,9 +12,12 @@ const DISPATCH_REPO = "sagacioussid02/minions";
 export async function dispatchTenantWorkflow(
   workflow: string,
   inputs: Record<string, string>,
-): Promise<void> {
+): Promise<boolean> {
   const token = process.env.MINIONS_ACTIONS_DISPATCH_TOKEN;
-  if (!token) return;
+  if (!token) {
+    console.error(`[actions-dispatch] ${workflow}: dispatch token is not configured`);
+    return false;
+  }
   try {
     const res = await fetch(
       `https://api.github.com/repos/${DISPATCH_REPO}/actions/workflows/${workflow}/dispatches`,
@@ -31,9 +34,12 @@ export async function dispatchTenantWorkflow(
     );
     if (!res.ok) {
       console.error(`[actions-dispatch] ${workflow} -> ${res.status}: ${await res.text()}`);
+      return false;
     }
+    return true;
   } catch (err) {
     // best-effort — see comment above, but still worth logging for diagnosis
     console.error(`[actions-dispatch] ${workflow} threw:`, err);
+    return false;
   }
 }

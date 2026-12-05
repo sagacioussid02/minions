@@ -13,7 +13,13 @@ The web dashboard for [minions](../README.md): a live, watchable view of your au
 - **`/hq/meetings/[run_id]/3d`** — the same meeting as a **3D round-table** (React Three Fiber), lazy-loaded so Three.js never touches the rest of the bundle.
 - **`/hq/roster`** — the agent roster.
 - **`/hq/sprint`** — the kanban/swimlane sprint board built from Decision Records + Tasks. This is where sprint plans (decision records) are approved or rejected.
-- **Sidebar** — spend this week, "Right now" counters, and a Questions-for-you inbox.
+- **Sidebar** — recorded estimated spend, project guidance, "Right now" counters, and a Questions-for-you inbox. Guidance is saved per project and used in future planning until edited or cleared; it does not approve the resulting work.
+
+The weekly budget and any free-tier lifetime sandbox limit are separate.
+Spend is an estimate based on recorded calls and may be incomplete, especially
+for runs made before cost recording was enabled.
+One-off crew requests are unavailable until their worker is implemented; use
+project guidance for planning direction.
 
 ## Getting started
 

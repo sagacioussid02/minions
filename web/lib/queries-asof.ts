@@ -21,6 +21,7 @@ import {
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { getTenantId } from "./tenant";
+import { tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
 
 const MEANINGFUL_EVENTS = [
   "pr_opened",
@@ -267,7 +268,6 @@ export async function activityTimeRange(): Promise<{
 export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
   const s = sql();
   const tid = await getTenantId();
-  const WEEKLY_CAP_USD = Number(process.env.MINIONS_WEEKLY_CAP_USD ?? "50");
   const rows = (await s`
     SELECT
       COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
@@ -278,10 +278,13 @@ export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
       AND ts >= DATE_TRUNC('week', ${asOf}::timestamptz)
   `) as Array<{ today_usd: number; week_to_date_usd: number }>;
   const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
+  const weekCap = await tenantWeeklyBudget(tid);
+  const sandboxLimits = await tenantSandboxLimits(tid, asOf);
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
-    week_cap_usd: WEEKLY_CAP_USD,
-    fraction_of_week_cap: WEEKLY_CAP_USD ? row.week_to_date_usd / WEEKLY_CAP_USD : 0,
+    week_cap_usd: weekCap,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
+    sandbox_limits: sandboxLimits,
   };
 }

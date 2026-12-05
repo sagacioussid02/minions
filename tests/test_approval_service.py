@@ -1,3 +1,5 @@
+import pytest
+
 from minions.approval.service import resolve, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -34,6 +36,20 @@ def test_submit_persists_and_notifies(tmp_path):
     assert store.get(d.id) is not None
     assert notifier.requests == [d]
     assert notifier.resolutions == []
+
+
+def test_submit_reports_saved_decision_when_notification_fails(tmp_path):
+    class FailingNotifier(_RecordingNotifier):
+        def notify_approval_request(self, decision: Decision) -> None:
+            raise ConnectionError("Connection unexpectedly closed")
+
+    store = DecisionStore(tmp_path / "d.json")
+    decision = _make_decision()
+    with pytest.raises(RuntimeError, match="was saved as pending, but notification failed") as exc:
+        submit_for_approval(decision, store=store, notifier=FailingNotifier())
+    assert str(decision.id) in str(exc.value)
+    assert "Connection unexpectedly closed" in str(exc.value)
+    assert store.get(decision.id).status is DecisionStatus.PENDING
 
 
 def test_resolve_approve_updates_status_and_notifies(tmp_path):

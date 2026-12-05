@@ -38,7 +38,12 @@ def submit_for_approval(
     """
     decision.status = DecisionStatus.PENDING
     store.save(decision)
-    notifier.notify_approval_request(decision)
+    try:
+        notifier.notify_approval_request(decision)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Decision {decision.id} was saved as pending, but notification failed: {exc}"
+        ) from exc
     return decision
 
 

@@ -169,10 +169,10 @@ def _load_dotenv() -> None:
 _load_dotenv()
 init_langfuse()  # no-op if LANGFUSE_PUBLIC_KEY/SECRET_KEY not set
 
-# Cost tracking — JSONL log under data/local. Always on; storage is cheap.
-from minions.cost import init_cost_tracking  # noqa: E402
+# Cost tracking uses Postgres when configured, otherwise a local JSONL file.
+from minions.cost import _use_postgres, init_cost_tracking  # noqa: E402
 
-COST_LOG_PATH = REPO_ROOT / "data" / "local" / "cost_log.jsonl"
+COST_LOG_PATH = None if _use_postgres() else REPO_ROOT / "data" / "local" / "cost_log.jsonl"
 BUDGET_NOTIFICATIONS_PATH = REPO_ROOT / "data" / "local" / "budget_notifications.json"
 ACTIVITY_LOG_PATH = REPO_ROOT / "data" / "local" / "activity.jsonl"
 ENGINEER_RUNS_PATH = REPO_ROOT / "data" / "local" / "engineer_runs.json"
@@ -1731,8 +1731,10 @@ def bootstrap_tenant(
         )
         for o in report.outcomes:
             status_icon = "✓" if o.status == "submitted" else "✗"
+            detail = f" — {o.error}" if o.error else ""
             rprint(
-                f"  [{'green' if o.status == 'submitted' else 'red'}]{status_icon}[/] {o.project} — {o.status}"
+                f"  [{'green' if o.status == 'submitted' else 'red'}]{status_icon}[/] "
+                f"{o.project} — {o.status}{detail}"
             )
 
         # Close the synthetic bootstrap crew_started events written above:
@@ -1770,6 +1772,11 @@ def bootstrap_tenant(
             f"\n[bold]Tenant bootstrap scrum[/bold] {tenant_id} — "
             f"recorded {scrum_report.recorded}, errored {scrum_report.errored}"
         )
+        for outcome in scrum_report.outcomes:
+            if outcome.error:
+                rprint(f"  [red]✗[/red] {outcome.project} — {outcome.error}")
+        if report.errored or scrum_report.errored:
+            raise typer.Exit(1)
 
 
 @app.command("execute-approved-tenant")
@@ -1827,7 +1834,12 @@ def execute_approved_tenant(
         )
         for o in report.outcomes:
             tag = "[green]✓[/green]" if o.status == "executed" else "[dim]⊘[/dim]"
-            rprint(f"  {tag} {o.project} — {o.status}" + (f" {o.pr_url}" if o.pr_url else ""))
+            detail = f" — {o.reason}" if o.reason else ""
+            rprint(
+                f"  {tag} {o.project} — {o.status}" + (f" {o.pr_url}" if o.pr_url else "") + detail
+            )
+        if report.errored:
+            raise typer.Exit(1)
 
 
 @cron_app.command("daily")
