@@ -20,8 +20,9 @@ import {
 } from "./schemas";
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
-import { getTenantId } from "./tenant";
+import { getCurrentTenant, getTenantId } from "./tenant";
 import { tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
+import { configuredAgentRoster } from "./roster";
 
 const MEANINGFUL_EVENTS = [
   "pr_opened",
@@ -36,10 +37,34 @@ const MEANINGFUL_EVENTS = [
 
 export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
   const s = sql();
-  const tid = await getTenantId();
+  const tenant = await getCurrentTenant();
+  const tid = tenant.tenant_id;
+  const projectRows = (tenant.founder
+    ? await s`
+        SELECT DISTINCT project FROM (
+          SELECT COALESCE(manifest_json->>'name', project) AS project
+          FROM tenant_projects WHERE tenant_id = ${tid}
+          UNION ALL
+          SELECT project FROM decisions WHERE tenant_id = ${tid} AND created_at <= ${asOf}::timestamptz
+          UNION ALL
+          SELECT project FROM activity_log WHERE tenant_id = ${tid} AND ts <= ${asOf}::timestamptz
+          UNION ALL
+          SELECT project FROM cost_log WHERE tenant_id = ${tid} AND ts <= ${asOf}::timestamptz
+        ) all_projects
+        WHERE project IS NOT NULL AND project NOT IN ('p', '')
+      `
+    : await s`
+        SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
+        FROM tenant_projects WHERE tenant_id = ${tid}
+      `) as Array<{ project: string | null }>;
+  const projects = projectRows
+    .map((row) => row.project)
+    .filter((project): project is string => Boolean(project))
+    .sort();
+  const configured = configuredAgentRoster(projects);
   const rows = (await s`
     WITH all_events AS (
-      SELECT project, role, ts, event, decision_id, error
+      SELECT project, role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE tenant_id = ${tid}
         AND ts <= ${asOf}::timestamptz
@@ -52,7 +77,8 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.error
+        al.error,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -62,7 +88,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         AND al.ts > ${asOf}::timestamptz - INTERVAL '30 days'
         AND al.payload ? 'agents'
       UNION ALL
-      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error
+      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
       FROM cost_log
       WHERE tenant_id = ${tid}
         AND ts <= ${asOf}::timestamptz
@@ -74,8 +100,8 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         project,
         role,
         MAX(ts) AS last_event_at,
-        (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
-        (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
+        (ARRAY_AGG(event ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(decision_id ORDER BY ts DESC, event_id DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > ${asOf}::timestamptz - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
       GROUP BY project, role
@@ -99,7 +125,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
   }>;
 
   const asOfMs = asOf.getTime();
-  return rows.map((r) => {
+  const observed = rows.map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
     // A terminal event decides the status before the recency rule: a run
     // whose last event is crew_failed is not "running" just because it
@@ -127,10 +153,43 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       // window, nor the blocked/reviewing/assigned presence signals —
       // those are only meaningful for live state.
       live_run: null,
-      status: failed ? "blocked" : inFlight ? "running" : "available",
+      status: failed ? "blocked" as const : inFlight ? "running" as const : "available" as const,
+      detail: failed ? "Last run failed" : null,
+    };
+  });
+
+  const observedById = new Map(observed.map((agent) => [agent.id, agent]));
+  const configuredIds = new Set<string>();
+  const agents = configured.map(({ project, role, seats }) => {
+    const id = `${role}@${project ?? "shared"}`;
+    configuredIds.add(id);
+    const existing = observedById.get(id);
+    if (existing) return { ...existing, seats };
+    return {
+      id,
+      display_name: null,
+      role,
+      role_tier: tierFor(role),
+      project,
+      tier: "unknown",
+      seats,
+      last_event_at: null,
+      last_event: null,
+      last_output: null,
+      last_decision_id: null,
+      in_flight: false,
+      errored: false,
+      cost_today_usd: 0,
+      recent_events: [],
+      live_run: null,
+      status: "available" as const,
       detail: null,
     };
   });
+  for (const agent of observed) {
+    if (!configuredIds.has(agent.id)) agents.push(agent);
+  }
+  return agents;
 }
 
 export async function listRecentEventsAt(
@@ -141,21 +200,23 @@ export async function listRecentEventsAt(
   const tid = await getTenantId();
   const rows = (await s`
     SELECT
-      id::int8 AS id,
-      ts,
-      event,
-      project,
-      role,
-      decision_id,
-      NULL::text AS decision_summary,
-      crew,
-      run_id,
-      error,
-      payload
+      activity_log.id::int8 AS id,
+      activity_log.ts,
+      activity_log.event,
+      activity_log.project,
+      activity_log.role,
+      activity_log.decision_id,
+      d.payload->>'summary' AS decision_summary,
+      activity_log.crew,
+      activity_log.run_id,
+      activity_log.error,
+      activity_log.payload
     FROM activity_log
-    WHERE tenant_id = ${tid}
-      AND ts <= ${asOf}::timestamptz
-    ORDER BY id DESC
+    LEFT JOIN decisions d ON d.id::text = activity_log.decision_id AND d.tenant_id = ${tid}
+    WHERE activity_log.tenant_id = ${tid}
+      AND activity_log.ts <= ${asOf}::timestamptz
+      AND activity_log.ts > ${asOf}::timestamptz - INTERVAL '60 minutes'
+    ORDER BY activity_log.id DESC
     LIMIT ${limit}
   `) as Array<{
     id: number | bigint;

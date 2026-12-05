@@ -1,0 +1,239 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const root = path.join(__dirname, "..");
+const modulesDir = process.env.MINIONS_WEB_NODE_MODULES ?? path.join(root, "node_modules");
+const ts = require(path.join(modulesDir, "typescript"));
+
+function load(file, imports) {
+  const source = fs.readFileSync(path.join(root, file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    fileName: file.endsWith(".tsx") ? "test.tsx" : "test.ts",
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, {
+    exports,
+    Date,
+    process: { env: {} },
+    require: (name) => {
+      if (name in imports) return imports[name];
+      return require(require.resolve(name, { paths: [modulesDir, __dirname] }));
+    },
+  });
+  return exports;
+}
+
+function componentHooks() {
+  let query;
+  const react = {
+    useEffect: () => {},
+    useMemo: (callback) => callback(),
+    useState: (initial) => [initial, () => {}],
+  };
+  const mocks = {
+    react,
+    "@tanstack/react-query": {
+      useQuery: (options) => {
+        query = options;
+        return { data: options.initialData };
+      },
+    },
+  };
+  return { mocks, getQuery: () => query };
+}
+
+test("Replay Floor uses its server snapshot and cannot poll live agents", () => {
+  const hooks = componentHooks();
+  const mocks = {
+    ...hooks.mocks,
+    "@/lib/roles": {},
+    "@/lib/project-color": { registerProjects: () => {} },
+    "@/lib/recency": {},
+    "@/lib/pools": { computePoolCapacity: () => [] },
+    "@/lib/presence/use-presence-feed": { usePresenceFeed: () => ({ byId: new Map() }) },
+    "@/components/floor/PoolCapacitySummary": { PoolCapacitySummary: () => null },
+    "@/components/Avatar": { Avatar: () => null },
+  };
+  const floor = load("components/floor/Floor.tsx", mocks).Floor;
+  const asOf = "2026-12-05T13:00:00.000Z";
+  floor({ initial: { agents: [] }.agents, referenceNow: asOf });
+  const query = hooks.getQuery();
+  assert.deepEqual(Array.from(query.queryKey), ["agents", asOf]);
+  assert.equal(query.enabled, false);
+  assert.equal(query.refetchInterval, false);
+
+  floor({ initial: [], referenceNow: undefined });
+  assert.equal(hooks.getQuery().enabled, true);
+});
+
+test("Replay activity uses an isolated snapshot query and never fetches live events", () => {
+  const hooks = componentHooks();
+  const river = load("components/river/River.tsx", {
+    ...hooks.mocks,
+    "@/lib/activity-renderer": {},
+    "@/lib/roles": {},
+    "@/lib/stage-grouping": {
+      liveStartedEvents: () => [],
+      groupByRun: () => [],
+    },
+  }).River;
+  const asOf = "2026-12-05T13:00:00.000Z";
+  river({ initial: [], referenceNow: asOf });
+  const query = hooks.getQuery();
+  assert.deepEqual(Array.from(query.queryKey), ["events", asOf]);
+  assert.equal(query.enabled, false);
+  assert.equal(query.refetchInterval, false);
+
+  river({ initial: [], referenceNow: undefined });
+  assert.equal(hooks.getQuery().enabled, true);
+});
+
+test("Replay events use a tenant-scoped 60-minute window and retain decision summaries", async () => {
+  const asOf = new Date("2026-12-05T13:00:00.000Z");
+  const ts = new Date("2026-12-05T12:45:00.000Z");
+  let queryText = "";
+  let boundValues = [];
+  const sql = async (strings, ...values) => {
+    queryText = strings.join("?");
+    boundValues = values;
+    if (queryText.includes("LEFT JOIN decisions d")) {
+      return [{
+        id: 8n, ts, event: "crew_failed", project: "hello-minions", role: "manager",
+        decision_id: "decision-1", decision_summary: "Fix issue one", crew: "planning",
+        run_id: "run-1", error: "Connection unexpectedly closed", payload: {},
+      }];
+    }
+    return [{ project: "hello-minions" }];
+  };
+  const tenant = {
+    getTenantId: async () => "tenant-a",
+    getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }),
+  };
+  const roster = load("lib/roster.ts", {});
+  const imports = {
+    "./db": { sql: () => sql },
+    "./schemas": {},
+    "./roles": { tierFor: () => "engineering" },
+    "./activity-renderer": { describe: () => "", deepLinks: () => [] },
+    "./tenant": tenant,
+    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0 },
+    "./roster": roster,
+  };
+  const queries = load("lib/queries-asof.ts", imports);
+  const result = await queries.listRecentEventsAt(asOf);
+  assert.match(queryText, /activity_log\.tenant_id = \?/);
+  assert.match(queryText, /activity_log\.ts <= \?::timestamptz/);
+  assert.match(queryText, /activity_log\.ts > \?::timestamptz - INTERVAL '60 minutes'/);
+  assert.match(queryText, /LEFT JOIN decisions d/);
+  assert.ok(boundValues.includes("tenant-a"));
+  assert.ok(boundValues.includes(asOf));
+  assert.equal(result[0].decision_summary, "Fix issue one");
+  assert.equal(result[0].error, "Connection unexpectedly closed");
+
+  const managerRow = {
+    project: "hello-minions", role: "manager", last_event_at: ts,
+    last_event: "crew_failed", last_decision_id: "decision-1", errored_recently: true,
+  };
+  const stateSql = async (strings, ...values) => {
+    const query = strings.join("?");
+    assert.ok(values.includes("tenant-a"));
+    return query.includes("tenant_projects")
+      ? [{ project: "hello-minions" }]
+      : [managerRow];
+  };
+  const replay = load("lib/queries-asof.ts", {
+    ...imports,
+    "./db": { sql: () => stateSql },
+  });
+  const agents = await replay.listActiveAgentsAt(asOf);
+  assert.equal(agents.length, roster.configuredAgentRoster(["hello-minions"]).length);
+  const manager = agents.find((agent) => agent.id === "manager@hello-minions");
+  assert.equal(manager.last_event, "crew_failed");
+  assert.equal(manager.status, "blocked");
+  assert.ok(agents.some((agent) => agent.id === "product_owner@hello-minions"));
+  assert.ok(agents.some((agent) => agent.id === "ceo@shared"));
+});
+
+test("live HQ marks the latest failed run blocked like Replay does", async () => {
+  const ts = new Date("2026-12-05T13:00:00.000Z");
+  let liveQuery = "";
+  const row = {
+    project: "hello-minions",
+    role: "manager",
+    last_event_at: ts,
+    last_event: "crew_failed",
+    last_decision_id: null,
+    errored_recently: true,
+    cost_today_usd: 0,
+    in_flight: false,
+    display_name: null,
+    last_output: "crew_failed",
+    live_run_id: null,
+    live_crew: null,
+    live_project: null,
+    live_decision_id: null,
+    live_decision_summary: null,
+    live_started_at: null,
+    status: "blocked",
+    detail: "Last run failed",
+  };
+  const sql = async (strings) => {
+    const query = strings.join("?");
+    if (query.includes("WITH all_events")) {
+      liveQuery = query;
+      return [row];
+    }
+    if (query.includes("WITH agent_events")) return [];
+    return [{ project: "hello-minions" }];
+  };
+  const roster = load("lib/roster.ts", {});
+  const live = load("lib/queries.ts", {
+    "./db": { sql: () => sql },
+    "./tenant": {
+      getTenantId: async () => "tenant-a",
+      getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }),
+    },
+    "./roles": { tierFor: () => "engineering" },
+    "./activity-renderer": { describe: () => "", deepLinks: () => [] },
+    "./roster": roster,
+    "./schemas": {},
+    "./meetings/rituals": {},
+  });
+  const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@hello-minions");
+  assert.match(liveQuery, /WHEN r\.last_event = 'crew_failed' THEN 'blocked'/);
+  assert.equal(manager.status, "blocked");
+  assert.equal(manager.detail, "Last run failed");
+});
+
+test("Crew dashboard uses canonical live agent status instead of inferred issue state", async () => {
+  const db = async (strings, ...values) => {
+    assert.ok(values.includes("tenant-a"));
+    const query = strings.join("?");
+    if (query.includes("FROM agent_profiles")) {
+      return [{ agent_id: "manager@hello-minions", role: "manager", display_name: "M", specialties: [] }];
+    }
+    return [];
+  };
+  const crew = load("lib/crew-dashboard.ts", {
+    "./db": { sql: () => db },
+    "./tenant": { getTenantId: async () => "tenant-a" },
+    "./queries": {
+      listActiveAgents: async () => [{
+        id: "manager@hello-minions",
+        status: "blocked",
+        detail: "Last run failed",
+      }],
+    },
+  });
+  const dashboard = await crew.loadCrewDashboard();
+  assert.equal(dashboard.projects[0].agents[0].status, "blocked");
+  assert.equal(dashboard.projects[0].agents[0].status_detail, "Last run failed");
+});

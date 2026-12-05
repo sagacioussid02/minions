@@ -50,7 +50,7 @@ export default async function Replay({
         <div className="relative flex flex-col gap-4 p-6">
           <HeroEvent event={hero} />
           <Floor initial={agents} referenceNow={asOf.toISOString()} />
-          <River initial={events} />
+          <River initial={events} referenceNow={asOf.toISOString()} />
         </div>
       </main>
 

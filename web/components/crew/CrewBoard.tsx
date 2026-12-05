@@ -120,7 +120,7 @@ function AgentCard({ a }: { a: CrewAgent }) {
         )}
       </p>
       <p className="mt-1 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-        {a.slots_used} slot{a.slots_used === 1 ? "" : "s"} this week
+        {a.status}{a.status_detail ? ` · ${a.status_detail}` : ""} · {a.slots_used} slot{a.slots_used === 1 ? "" : "s"} this week
       </p>
     </article>
   );

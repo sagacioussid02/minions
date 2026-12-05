@@ -22,11 +22,19 @@ async function fetchEvents(): Promise<EventsResponse> {
   return r.json();
 }
 
-export function River({ initial }: { initial: ActivityEvent[] }) {
+export function River({
+  initial,
+  referenceNow,
+}: {
+  initial: ActivityEvent[];
+  referenceNow?: string;
+}) {
   const { data } = useQuery({
-    queryKey: ["events"],
+    queryKey: ["events", referenceNow ?? "live"],
     queryFn: fetchEvents,
     initialData: { events: initial },
+    enabled: !referenceNow,
+    refetchInterval: referenceNow ? false : 3_000,
   });
 
   const live = useMemo(() => liveStartedEvents(data.events), [data.events]);

@@ -28,13 +28,7 @@ import {
 } from "./schemas";
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
-import {
-  AUDIT,
-  PER_PROJECT_ROLES,
-  SHARED_ENGINEERING_POOL,
-  SHARED_EXECUTIVE,
-  SHARED_SPECIALIST,
-} from "./roster";
+import { configuredAgentRoster } from "./roster";
 
 // ---------- Agents ----------
 
@@ -99,7 +93,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // and pick the freshest event per (project, role).
   const rows = (await s`
     WITH all_events AS (
-      SELECT project, role, ts, event, decision_id, error
+      SELECT project, role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
@@ -110,7 +104,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.error
+        al.error,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -119,7 +114,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
       UNION ALL
-      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error
+      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
       FROM cost_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
@@ -129,8 +124,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         project,
         role,
         MAX(ts) AS last_event_at,
-        (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
-        (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
+        (ARRAY_AGG(event ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(decision_id ORDER BY ts DESC, event_id DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > NOW() - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
       GROUP BY project, role
@@ -192,6 +187,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       -- the Python side — keep both in sync.
       CASE
         WHEN live.run_id IS NOT NULL THEN 'running'
+        WHEN r.last_event = 'crew_failed' THEN 'blocked'
         WHEN blocked.target_role IS NOT NULL THEN 'blocked'
         WHEN reviewing.decision_id IS NOT NULL THEN 'reviewing'
         WHEN assigned.reason IS NOT NULL THEN 'assigned'
@@ -199,6 +195,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       END AS status,
       CASE
         WHEN live.run_id IS NOT NULL THEN live.crew
+        WHEN r.last_event = 'crew_failed' THEN 'Last run failed'
         WHEN blocked.target_role IS NOT NULL THEN 'waiting on ' || blocked.target_role
         WHEN reviewing.decision_id IS NOT NULL THEN
           COALESCE('PR #' || reviewing.pr_number, reviewing.pr_url)
@@ -309,7 +306,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
 
   const recentEventRows = (await s`
     WITH agent_events AS (
-      SELECT project, role, ts, event, decision_id, payload
+      SELECT project, role, ts, event, decision_id, payload, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
@@ -320,7 +317,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.payload
+        al.payload,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -337,7 +335,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         event,
         decision_id,
         payload,
-        ROW_NUMBER() OVER (PARTITION BY project, role ORDER BY ts DESC) AS rn
+        event_id,
+        ROW_NUMBER() OVER (PARTITION BY project, role ORDER BY ts DESC, event_id DESC) AS rn
       FROM agent_events
       WHERE event IS NOT NULL
     )
@@ -347,7 +346,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         AS decision_summary
     FROM ranked
     WHERE rn <= 5
-    ORDER BY project NULLS FIRST, role, ts DESC
+    ORDER BY project NULLS FIRST, role, ts DESC, event_id DESC
   `) as Array<{
     project: string | null;
     role: string;
@@ -406,33 +405,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     .filter((p): p is string => Boolean(p))
     .sort();
 
-  // Build the (project, role, seats) cartesian for the configured roster.
-  const configured: Array<{
-    project: string | null;
-    role: string;
-    seats: number;
-  }> = [];
-  for (const project of projects) {
-    for (const { role, seats } of PER_PROJECT_ROLES) {
-      configured.push({ project, role, seats });
-    }
-  }
-  for (const role of SHARED_EXECUTIVE) {
-    configured.push({ project: null, role, seats: 1 });
-  }
-  for (const { role, seats } of SHARED_SPECIALIST) {
-    configured.push({ project: null, role, seats });
-  }
-  for (const { role, seatsPerProject } of SHARED_ENGINEERING_POOL) {
-    configured.push({
-      project: null,
-      role,
-      seats: Math.max(1, Math.ceil(seatsPerProject * projects.length)),
-    });
-  }
-  for (const role of AUDIT) {
-    configured.push({ project: null, role, seats: 1 });
-  }
+  const configured = configuredAgentRoster(projects);
 
   // Lookup map for activity data keyed by `${role}@${project ?? "shared"}`.
   const activityByKey = new Map<string, (typeof rows)[number]>();
