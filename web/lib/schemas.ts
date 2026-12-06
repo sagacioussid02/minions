@@ -332,6 +332,9 @@ export const SprintCardSchema = z.object({
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
   age_minutes: z.number(),
+  // When the crew submitted this proposal (ISO). Fixed for a given
+  // decision, so cards with similar plans stay distinguishable (#199).
+  proposed_at: z.string(),
   stalled: z.boolean(),
   has_security_review: z.boolean(),
   has_devils_advocate: z.boolean(),
