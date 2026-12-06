@@ -8,6 +8,8 @@
 
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
+import { listActiveAgents } from "./queries";
+import type { AgentState } from "./schemas";
 
 export type CrewAgent = {
   agent_id: string;
@@ -16,6 +18,8 @@ export type CrewAgent = {
   expertise: string[];
   current_issue: { number: number; title: string; url: string } | null;
   slots_used: number;
+  status: AgentState["status"];
+  status_detail: string | null;
 };
 
 export type CrewProject = {
@@ -62,7 +66,7 @@ export async function loadCrewDashboard(): Promise<CrewDashboard> {
   const db = sql();
   const tid = await getTenantId();
 
-  const [profiles, charters, issues, ledger] = await Promise.all([
+  const [profiles, charters, issues, ledger, agentStates] = await Promise.all([
     db`SELECT agent_id, role, display_name, specialties
        FROM agent_profiles WHERE tenant_id = ${tid} ORDER BY role, agent_id`,
     db`SELECT DISTINCT ON (project) project, payload->'body'->>'goal' AS goal
@@ -81,6 +85,7 @@ export async function loadCrewDashboard(): Promise<CrewDashboard> {
          ON m.tenant_id = l.tenant_id AND m.project = l.project AND m.number = l.issue_number
        WHERE l.tenant_id = ${tid}
          AND l.week_start = date_trunc('week', now() AT TIME ZONE 'UTC')::date`,
+    listActiveAgents(),
   ]);
 
   const goalBy = new Map(
@@ -88,9 +93,11 @@ export async function loadCrewDashboard(): Promise<CrewDashboard> {
   );
   const openIssues = issues as MirrorRow[];
   const ledgerRows = ledger as LedgerRow[];
+  const statusById = new Map((agentStates as AgentState[]).map((agent) => [agent.id, agent]));
 
   const toAgent = (p: Profile, project: string | null): CrewAgent => {
     const slug = p.display_name ? crewSlug(p.display_name) : null;
+    const state = statusById.get(p.agent_id) ?? statusById.get(`${p.role}@${project ?? "shared"}`);
     const owns = (labels: unknown) => slug !== null && strings(labels).includes(`crew:${slug}`);
     const current = openIssues.find(
       (i) =>
@@ -109,6 +116,8 @@ export async function loadCrewDashboard(): Promise<CrewDashboard> {
       slots_used: ledgerRows
         .filter((l) => (project === null || l.project === project) && owns(l.labels))
         .reduce((n, l) => n + l.units, 0),
+      status: state?.status ?? "available",
+      status_detail: state?.detail ?? null,
     };
   };
 

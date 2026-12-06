@@ -51,7 +51,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     assert.ok(values.includes("tenant-a"));
     call += 1;
     if (call === 1) {
-      assert.match(query, /ARRAY_AGG\(error ORDER BY ts DESC\)/);
+      assert.match(query, /ARRAY_AGG\(error ORDER BY ts DESC, event_id DESC\)/);
       assert.match(query, /last_event NOT IN \('crew_finished', 'crew_failed'\)/);
       return [row];
     }
@@ -74,17 +74,26 @@ test("live and replay role reads retain the failed run's stored error", async ()
   const replay = load("lib/queries-asof.ts", {
     "./db": { sql: () => async (strings, ...values) => {
       assert.ok(values.includes("tenant-a"));
-      assert.match(strings.join("?"), /ARRAY_AGG\(error ORDER BY ts DESC\)/);
+      const query = strings.join("?");
+      if (query.includes("FROM tenant_projects")) return [{ project: row.project }];
+      assert.match(query, /ARRAY_AGG\(error ORDER BY ts DESC, event_id DESC\)/);
       return [row];
     } },
-    "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer, "./queries": live,
+    "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer,
+    "./queries": live, "./roster": roster,
   });
-  const [past] = await replay.listActiveAgentsAt(new Date("2026-12-05T14:01:00Z"));
+  const past = (await replay.listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
+    .find((item) => item.id === "manager@hello-minions");
+  assert.ok(past);
+  assert.equal(past.last_event, "crew_failed");
   assert.equal(past.last_error, error);
-  const [finished] = await load("lib/queries-asof.ts", {
+  const finished = (await load("lib/queries-asof.ts", {
     "./db": { sql: () => async () => [{ ...row, last_event: "crew_finished" }] },
     "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer, "./queries": live,
-  }).listActiveAgentsAt(new Date("2026-12-05T14:01:00Z"));
+    "./roster": roster,
+  }).listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
+    .find((item) => item.id === "manager@hello-minions");
+  assert.ok(finished);
   assert.equal(finished.last_error, null);
 });
 
