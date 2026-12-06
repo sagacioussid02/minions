@@ -193,6 +193,7 @@ _set_activity_log_path(ACTIVITY_LOG_PATH, force_jsonl=False)
 
 if TYPE_CHECKING:
     from minions.approval.store_factory import DecisionStoreLike
+    from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
 def _store() -> DecisionStoreLike:
@@ -1781,40 +1782,53 @@ def bootstrap_tenant(
 
 @app.command("execute-approved-tenant")
 def execute_approved_tenant(
-    tenant_id: str = typer.Option(..., "--tenant", help="Tenant UUID to sweep."),
+    tenant_id: str | None = typer.Option(None, "--tenant", help="Tenant UUID to sweep."),
+    all_tenants: bool = typer.Option(
+        False, "--all-tenants", help="Sweep every tenant (the hourly backstop)."
+    ),
+    max_runs: int = typer.Option(5, "--max-runs", help="Engineer-run cap per tenant."),
 ) -> None:
-    """One-off, tenant-scoped execute-approved sweep.
+    """Tenant-scoped execute-approved sweep, plus a PR-state re-sync.
 
-    Dispatched by the web app right when a tenant approves a decision (see
-    web/app/api/decisions/[id]/approve/route.ts), so their real draft PR
-    appears within a couple minutes instead of waiting for the founder's own
-    Mon/Wed/Fri shared execute_approved cron.
+    ``--tenant``: dispatched by the web app right when a tenant approves a
+    decision (see web/app/api/decisions/[id]/approve/route.ts), so their
+    draft PR appears within a couple of minutes.
+
+    ``--all-tenants``: the hourly backstop (issue #197). It picks up any
+    approval whose dispatch failed or was lost, because the org repo's
+    Mon/Wed/Fri execute sweeps are founder-only.
     """
     from minions.agents.memory_store_factory import make_agent_memory_store
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
-    from minions.db.connection import connect, tenant_scope
     from minions.dossiers.store_factory import make_dossier_store
+    from minions.models.manifest import load_active_manifests
     from minions.scheduled import run_execute_approved
+    from minions.scheduled.tenant_execute import list_tenant_projects, run_tenant_execute_sweep
+    from minions.sync import sync_pr_status
     from minions.tasks.store_factory import make_task_store
 
-    with tenant_scope(tenant_id):
-        with connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT project FROM tenant_projects WHERE tenant_id = %s", (tenant_id,))
-            projects = [row[0] for row in cur.fetchall()]
+    if (tenant_id is None) == (not all_tenants):
+        rprint("[red]Pass exactly one of --tenant <uuid> or --all-tenants.[/red]")
+        raise typer.Exit(2)
 
-        if not projects:
-            rprint(
-                f"[yellow]Tenant {tenant_id} has no tenant_projects rows — nothing to execute.[/yellow]"
-            )
-            raise typer.Exit(1)
+    tenant_projects = list_tenant_projects(tenant_id)
+    if tenant_id is not None and not tenant_projects:
+        rprint(
+            f"[yellow]Tenant {tenant_id} has no tenant_projects rows — nothing to execute.[/yellow]"
+        )
+        raise typer.Exit(1)
+    if not tenant_projects:
+        rprint("[dim]No tenant projects — nothing to sweep.[/dim]")
+        return
 
-        try:
-            api_key = get_anthropic_api_key()
-        except SecretNotFound as e:
-            rprint(f"[red]Missing API key:[/red] {e}")
-            raise typer.Exit(1) from e
+    try:
+        api_key = get_anthropic_api_key()
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
 
-        report = run_execute_approved(
+    def _execute(projects: list[str]) -> ExecuteApprovedReport:
+        return run_execute_approved(
             projects_dir=PROJECTS_DIR,
             store=_store(),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
@@ -1822,13 +1836,34 @@ def execute_approved_tenant(
             api_key=api_key,
             dry_run=False,
             cost_log_path=COST_LOG_PATH,
+            max_runs=max_runs,
             task_store=make_task_store(TASKS_PATH),
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
-            projects=[f"{tenant_id}:{p}" for p in projects],
+            projects=projects,
         )
+
+    def _sync_prs(tid: str) -> None:
+        manifests = {
+            key: m for key, m in load_active_manifests(PROJECTS_DIR).items() if m.tenant_id == tid
+        }
+        sync_pr_status(
+            store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            manifests=manifests,
+            decision_store=_store(),  # type: ignore[arg-type]
+        )
+
+    sweep = run_tenant_execute_sweep(tenant_projects, execute=_execute, sync_prs=_sync_prs)
+    for outcome in sweep.outcomes:
+        if outcome.error:
+            rprint(f"[red]Tenant {outcome.tenant_id} failed:[/red] {outcome.error}")
+            continue
+        report = outcome.report
+        if report is None:
+            continue
         rprint(
-            f"\n[bold]Tenant execute-approved[/bold] {tenant_id} — "
+            f"\n[bold]Tenant execute-approved[/bold] {outcome.tenant_id} — "
             f"executed {report.executed}, skipped {report.skipped}, "
             f"throttled {report.throttled}, errored {report.errored}"
         )
@@ -1838,8 +1873,10 @@ def execute_approved_tenant(
             rprint(
                 f"  {tag} {o.project} — {o.status}" + (f" {o.pr_url}" if o.pr_url else "") + detail
             )
-        if report.errored:
-            raise typer.Exit(1)
+        if outcome.pr_sync_error:
+            rprint(f"  [yellow]PR sync failed:[/yellow] {outcome.pr_sync_error}")
+    if sweep.failed:
+        raise typer.Exit(1)
 
 
 @cron_app.command("daily")

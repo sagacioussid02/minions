@@ -3,15 +3,18 @@ import { HeartbeatDot } from "@/components/HeartbeatDot";
 import { CrewBoard } from "@/components/crew/CrewBoard";
 import { QuestionsInbox } from "@/components/crew/QuestionsInbox";
 import { loadCrewDashboard } from "@/lib/crew-dashboard";
-import { describeNextRun, CRON_SCHEDULES } from "@/lib/cron-schedule";
+import { describeScheduleFor, CRON_SCHEDULES } from "@/lib/cron-schedule";
+import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
 export default async function CrewPage() {
-  const data = await loadCrewDashboard();
+  const [data, tenant] = await Promise.all([loadCrewDashboard(), getCurrentTenant()]);
+  // The ritual crons run from the org repo for the founder's portfolio only,
+  // so a tenant is told so instead of shown a time that never fires (#201).
   const meetings = [
-    { label: "Sprint planning", when: describeNextRun(CRON_SCHEDULES.weekly.expr) },
-    { label: "Scrum", when: describeNextRun(CRON_SCHEDULES.scrum.expr) },
+    { label: "Sprint planning", when: describeScheduleFor(CRON_SCHEDULES.weekly, tenant.founder) },
+    { label: "Scrum", when: describeScheduleFor(CRON_SCHEDULES.scrum, tenant.founder) },
   ];
   return (
     <div className="relative flex min-h-screen flex-col">

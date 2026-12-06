@@ -121,11 +121,12 @@ def test_tenant_bootstrap_reports_failure_and_exits_nonzero(monkeypatch, failing
 def test_tenant_execute_reports_failure_and_exits_nonzero(monkeypatch) -> None:
     from minions.scheduled.execute_approved import ExecuteApprovedReport, ExecuteOutcome
 
-    conn = MagicMock()
-    conn.__enter__.return_value = conn
-    conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [("repo",)]
-    monkeypatch.setattr("minions.db.connection.connect", lambda: conn)
-    monkeypatch.setattr("minions.db.connection.tenant_scope", lambda _: nullcontext())
+    monkeypatch.setattr(
+        "minions.scheduled.tenant_execute.list_tenant_projects",
+        lambda tenant_id=None: {"tenant": ["repo"]},
+    )
+    monkeypatch.setattr("minions.models.manifest.load_active_manifests", lambda _: {})
+    monkeypatch.setattr("minions.sync.sync_pr_status", lambda **kwargs: None)
     monkeypatch.setattr(cli, "get_anthropic_api_key", lambda: "test")
     monkeypatch.setattr(cli, "_store", lambda: object())
     for path in (

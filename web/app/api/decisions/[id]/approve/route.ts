@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { approveDecision } from "@/lib/mutations";
+import { approveDecision, recordEngineerDispatch } from "@/lib/mutations";
 import { getCurrentTenant } from "@/lib/tenant";
 import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
 
@@ -31,20 +31,29 @@ export async function POST(
       );
     }
 
-    // Sandbox/tenant approvals dispatch a tenant-scoped execute-approved
-    // sweep immediately, so the real draft PR appears in minutes instead of
-    // waiting for the founder's own Mon/Wed/Fri shared cron. The founder's
-    // own approvals already ride that shared cron — no dispatch needed.
+    // Tenant approvals dispatch a tenant-scoped execute-approved sweep
+    // immediately, so the real draft PR appears in minutes. The founder's own
+    // approvals ride the org repo's Mon/Wed/Fri cron, so no dispatch there.
+    // The outcome is stored on the decision so the card keeps showing it
+    // (#197). A failed dispatch is not lost: the hourly tenant sweep picks
+    // up every approved, unexecuted tenant decision.
     const tenant = await getCurrentTenant();
     if (!tenant.founder) {
       const dispatched = await dispatchTenantWorkflow("tenant_execute_approved.yml", {
         tenant_id: tenant.tenant_id,
       });
+      try {
+        await recordEngineerDispatch(id, dispatched);
+      } catch (err) {
+        // The approval itself is saved; the card falls back to the backstop text.
+        console.error("[approve] could not record dispatch state", err);
+      }
       if (!dispatched) {
         return NextResponse.json({
           ok: true,
           id,
-          warning: "Approval was saved, but the engineer run could not be dispatched. Contact support.",
+          warning:
+            "Approval saved. The engineer run could not be started right away; the hourly backstop sweep will pick it up.",
         });
       }
     }
