@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import textwrap
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import ValidationError
@@ -202,6 +203,7 @@ def run_planning_crew(
             po_min=po_min,
             princ_min=princ_min,
             mgr_min=mgr_min,
+            sprint_number=sprint_number,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -218,6 +220,7 @@ def run_planning_crew(
             mgr_min=mgr_min,
             guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
+            sprint_number=sprint_number,
         )
 
     try:
@@ -247,6 +250,7 @@ def run_planning_crew(
             profile=profile,
             guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
+            sprint_number=sprint_number,
         )
         if retried_text is not None:
             try:
@@ -324,6 +328,26 @@ def _planning_guidance_block(guidance: str) -> str:
     )
 
 
+def _sprint_context_block(sprint_number: int | None, *, today: date | None = None) -> str:
+    """Tell the crew which sprint it is planning and what today's date is.
+
+    Without this the model wrote "Sprint 1" into every proposal and dated
+    work in 2025 (issue #199), so successive proposals read as the same
+    stale plan.
+    """
+    day = today or datetime.now(UTC).date()
+    lines = [
+        f"Today's date is {day.isoformat()} (UTC). Do not date work, deadlines or "
+        "events before it.",
+    ]
+    if sprint_number is not None:
+        lines.append(
+            f"You are planning Sprint {sprint_number} of this project. Call it "
+            f"Sprint {sprint_number}; never refer to it by another sprint number."
+        )
+    return "\n\n## Sprint context\n" + "\n".join(lines)
+
+
 def _run_debate_planning_pipeline(
     *,
     project: str,
@@ -333,6 +357,7 @@ def _run_debate_planning_pipeline(
     po_min: MinionAgent,
     princ_min: MinionAgent,
     mgr_min: MinionAgent,
+    sprint_number: int | None = None,
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -367,7 +392,9 @@ def _run_debate_planning_pipeline(
         if profile is not None
         else ""
     )
-    guidance_block = _planning_guidance_block(manifest.planning_guidance)
+    guidance_block = _sprint_context_block(sprint_number) + _planning_guidance_block(
+        manifest.planning_guidance
+    )
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
         "items that aren't documented."
@@ -592,6 +619,7 @@ def _run_legacy_planning_pipeline(
     mgr_min: MinionAgent,
     guidance: str = "",
     tenant_id: str | None = None,
+    sprint_number: int | None = None,
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -611,7 +639,7 @@ def _run_legacy_planning_pipeline(
         if profile is not None
         else ""
     )
-    guidance_block = _planning_guidance_block(guidance)
+    guidance_block = _sprint_context_block(sprint_number) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
         "deps, or TODOs that aren't documented."
@@ -683,6 +711,7 @@ def _retry_manager_synthesis(
     profile: ProjectProfile | None = None,
     guidance: str = "",
     tenant_id: str | None = None,
+    sprint_number: int | None = None,
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 
@@ -711,7 +740,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}

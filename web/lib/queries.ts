@@ -1289,6 +1289,7 @@ export async function listSprintBoard(
         pr_number: r.pr_number,
         ci_conclusion: r.ci_conclusion,
         age_minutes: Math.round(ageMin),
+        proposed_at: r.created_at.toISOString(),
         stalled,
         has_security_review: r.has_security_review,
         has_devils_advocate: r.has_devils_advocate,
