@@ -151,6 +151,7 @@ export function Floor({
     queryKey: ["agents", referenceNow ?? "live"],
     queryFn: fetchAgents,
     initialData: { agents: initial },
+    enabled: !referenceNow,
     refetchInterval: referenceNow ? false : 3_000,
   });
 
