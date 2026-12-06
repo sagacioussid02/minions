@@ -34,6 +34,8 @@ def load_tenant_manifests() -> dict[str, Manifest]:
         try:
             raw = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
             raw = {**raw, "tenant_id": str(tenant_id)}
+            # Older tenant_projects rows may predate the required owner field.
+            raw.setdefault("owner", "unknown")
             manifests[f"{tenant_id}:{project}"] = Manifest.model_validate(raw)
         except Exception as e:  # noqa: BLE001 — one bad tenant manifest shouldn't block others
             logger.warning(

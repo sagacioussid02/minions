@@ -88,10 +88,26 @@ def test_load_tenant_manifests_keys_avoid_collisions(monkeypatch: pytest.MonkeyP
     assert "22222222-2222-2222-2222-222222222222:app" in manifests
 
 
-def test_load_tenant_manifests_skips_invalid_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One tenant's malformed manifest_json doesn't take down the whole sweep."""
+def test_load_tenant_manifests_backfills_legacy_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy = {key: value for key, value in VALID_MANIFEST.items() if key != "owner"}
+    _patch_connect(
+        monkeypatch,
+        [("11111111-1111-1111-1111-111111111111", "legacy", json.dumps(legacy))],
+    )
+
+    manifests = load_tenant_manifests()
+
+    manifest = manifests["11111111-1111-1111-1111-111111111111:legacy"]
+    assert manifest.owner == "unknown"
+    assert manifest.tenant_id == "11111111-1111-1111-1111-111111111111"
+
+
+def test_load_tenant_manifests_still_skips_other_invalid_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One invalid tenant manifest doesn't take down the whole sweep."""
     broken = {**VALID_MANIFEST}
-    del broken["owner"]  # owner is required
+    broken["weekly_budget_usd"] = "not-a-number"
     _patch_connect(
         monkeypatch,
         [
