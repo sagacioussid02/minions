@@ -159,9 +159,7 @@ def test_heartbeat_records_missed_scrum_once_after_grace_window(
     alpha_manifest_path.write_text(alpha_manifest_path.read_text() + "tenant_id: tenant-a\n")
     now = datetime(2026, 12, 9, 15, 59, tzinfo=UTC)
     scheduled_planning = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
-    planned_project = sorted(("alpha", "beta"))[
-        scheduled_planning.isocalendar().week % 2
-    ]
+    planned_project = sorted(("alpha", "beta"))[scheduled_planning.isocalendar().week % 2]
     append(
         ActivityEntry(
             timestamp=scheduled_planning,
@@ -228,9 +226,7 @@ def test_heartbeat_records_missed_scrum_once_after_grace_window(
 
 def test_ritual_schedule_config_matches_workflow_crons() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    schedules = json.loads(
-        (repo_root / "src/minions/scheduled/ritual_schedules.json").read_text()
-    )
+    schedules = json.loads((repo_root / "src/minions/scheduled/ritual_schedules.json").read_text())
 
     for ritual in schedules.values():
         workflow = (repo_root / ritual["workflow"]).read_text()
