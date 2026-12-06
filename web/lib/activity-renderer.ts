@@ -57,6 +57,13 @@ export function describe(e: ActivityEvent): string {
       return `${who} published scrum notes`;
     case "sprint_planned":
       return `${who} prepared the sprint plan`;
+    case "ritual_missed": {
+      const label =
+        typeof e.payload?.["label"] === "string" ? e.payload["label"] : "Scheduled ritual";
+      const expectedAt =
+        typeof e.payload?.["expected_at"] === "string" ? e.payload["expected_at"] : null;
+      return `${label} MISSED RUN${expectedAt ? ` — expected at ${expectedAt}` : ""}`;
+    }
     case "monthly_demo_ready":
       return `${who} prepared demo material`;
     case "pm_answered":

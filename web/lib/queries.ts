@@ -739,27 +739,76 @@ export async function costSummary(): Promise<CostSummary> {
   const s = sql();
   const tid = await getTenantId();
   const rows = (await s`
+    WITH cost_totals AS (
+      SELECT
+        COALESCE(SUM(cost_usd) FILTER (
+          WHERE ts >= DATE_TRUNC('day', NOW())
+        ), 0)::float8 AS today_usd,
+        COALESCE(SUM(cost_usd) FILTER (
+          WHERE ts >= DATE_TRUNC('week', NOW())
+        ), 0)::float8 AS week_to_date_usd
+      FROM cost_log
+      WHERE tenant_id = ${tid}
+        AND ts >= DATE_TRUNC('week', NOW())
+    ),
+    weekly_budget AS (
+      SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS budget_usd
+      FROM tenant_projects
+      WHERE tenant_id = ${tid}
+        AND manifest_json->>'weekly_budget_usd' IS NOT NULL
+    ),
+    sandbox_limits AS (
+      SELECT
+        COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+        (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
+        COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
+      FROM tenant_projects tp
+      LEFT JOIN cost_log c
+        ON c.tenant_id = ${tid}
+        AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+      WHERE tp.tenant_id = ${tid}
+        AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+      GROUP BY tp.project, tp.manifest_json
+    )
     SELECT
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', NOW()) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', NOW()) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd
-    FROM cost_log
-    WHERE ts >= DATE_TRUNC('week', NOW()) AND tenant_id = ${tid}
-  `) as Array<{ today_usd: number; week_to_date_usd: number }>;
+      totals.today_usd,
+      totals.week_to_date_usd,
+      budget.budget_usd AS weekly_budget_usd,
+      COALESCE((
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'project', project,
+            'limit_usd', limit_usd,
+            'recorded_spend_usd', recorded_spend_usd
+          ) ORDER BY project
+        )
+        FROM sandbox_limits
+      ), '[]'::jsonb) AS sandbox_limits
+    FROM cost_totals totals
+    CROSS JOIN weekly_budget budget
+  `) as Array<{
+    today_usd: number;
+    week_to_date_usd: number;
+    weekly_budget_usd: number;
+    sandbox_limits: CostSummary["sandbox_limits"];
+  }>;
 
-  // The cap a tenant sees must be the budget they set at onboarding (stored
-  // per project in tenant_projects.manifest_json, and enforced by Python's
-  // budget.evaluate()) — not a global env default (issue #170). The env var
-  // remains only as a fallback for tenants with no manifest budgets.
-  const weekCap = await tenantWeeklyBudget(tid);
-  const sandboxLimits = await tenantSandboxLimits(tid);
-
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
+  const row = rows[0] ?? {
+    today_usd: 0,
+    week_to_date_usd: 0,
+    weekly_budget_usd: 0,
+    sandbox_limits: [],
+  };
+  // Spend totals and per-project limits share one DB snapshot. Keep the
+  // configured tenant budget in that same result, falling back only when none
+  // was stored at onboarding.
+  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : WEEKLY_CAP_USD;
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
-    sandbox_limits: sandboxLimits,
+    sandbox_limits: row.sandbox_limits,
   };
 }
 

@@ -47,12 +47,17 @@ def _entry(**kwargs):
 
 
 def test_append_and_read_round_trip() -> None:
-    e = _entry(crew="engineer", agents=("engineer", "tech_team_lead"))
+    e = _entry(
+        crew="engineer",
+        agents=("engineer", "tech_team_lead"),
+        tenant_id="tenant-a",
+    )
     append(e)
     out = read_log()
     assert len(out) == 1
     assert out[0].crew == "engineer"
     assert out[0].agents == ("engineer", "tech_team_lead")
+    assert out[0].tenant_id == "tenant-a"
 
 
 def test_read_log_skips_malformed() -> None:
@@ -216,3 +221,56 @@ def test_pg_append_includes_tenant_id_column_when_set(monkeypatch: pytest.Monkey
     activity_mod._pg_append(founder_entry)
     sql, params = sink[-1]
     assert "tenant_id" not in sql
+
+
+def test_pg_read_log_preserves_tenant_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    timestamp = datetime.now(tz=UTC)
+    queries: list[str] = []
+    row = (
+        timestamp,
+        "ritual_missed",
+        "missed-run",
+        "cadence_watch",
+        "alpha",
+        None,
+        {"agents": []},
+        None,
+        "tenant-a",
+    )
+
+    class ReadCursor:
+        def execute(self, sql: str) -> None:
+            queries.append(sql)
+
+        def fetchall(self) -> list[tuple]:
+            return [row]
+
+        def __enter__(self) -> ReadCursor:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    class ReadConn:
+        def cursor(self) -> ReadCursor:
+            return ReadCursor()
+
+        def __enter__(self) -> ReadConn:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_connect():
+        yield ReadConn()
+
+    import minions.db.connection as db_conn
+
+    monkeypatch.setattr(db_conn, "connect", fake_connect)
+    entries = activity._pg_read_log()
+
+    assert "tenant_id" in queries[0]
+    assert entries[0].tenant_id == "tenant-a"

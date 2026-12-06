@@ -1942,7 +1942,8 @@ def cron_crew_heartbeat() -> None:
 
     report = run_crew_heartbeat(projects_dir=PROJECTS_DIR)
     rprint(
-        f"\n[bold]Crew heartbeat[/bold] — checked_in {report.checked_in}, errored {report.errored}"
+        f"\n[bold]Crew heartbeat[/bold] — checked_in {report.checked_in}, "
+        f"errored {report.errored}, missed {report.missed}"
     )
     for o in report.outcomes:
         tag = "[green]✓[/green]" if o.status == "checked_in" else "[red]✗[/red]"
@@ -1951,6 +1952,11 @@ def cron_crew_heartbeat() -> None:
         if o.error:
             line += f" — {o.error[:80]}"
         rprint(line)
+    for ritual in report.missed_rituals:
+        rprint(
+            f"  [red]![/red] {ritual.project} — missed {ritual.ritual} "
+            f"scheduled for {ritual.expected_at}"
+        )
 
 
 @cron_app.command("scrum")
