@@ -1,3 +1,4 @@
+import Link from "next/link";
 import type { CrewAgent, CrewDashboard, CrewProject } from "@/lib/crew-dashboard";
 import { prettyRole } from "@/lib/roles";
 import { RequestBox } from "@/components/requests/RequestsPanel";
@@ -28,7 +29,11 @@ export function CrewBoard({
 
       {data.projects.length === 0 && (
         <p className="text-sm text-[var(--text-muted)]">
-          No projects with a crew yet. Once a project has an approved charter it appears here.
+          Project-level crew details are not available here yet. View tenant-wide pod activity on{" "}
+          <Link href="/hq" className="text-[var(--accent)] hover:underline">
+            Activity
+          </Link>
+          .
         </p>
       )}
       {data.projects.map((p) => (
