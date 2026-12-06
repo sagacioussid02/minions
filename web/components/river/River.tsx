@@ -138,10 +138,19 @@ function LiveRow({ event }: { event: ActivityEvent }) {
 
 function ActivityRow({ event }: { event: ActivityEvent }) {
   const tier = event.role ? tierFor(event.role) : "engineering";
+  const missedRitual = event.event === "ritual_missed";
+  const descriptionClassName =
+    event.event === "crew_failed" || missedRitual
+      ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"
+      : "truncate text-[var(--text-primary)]";
   const links = deepLinks(event);
   const ts = format(new Date(event.ts), "HH:mm:ss");
   return (
-    <li className="row-in flex items-center gap-3 px-4 py-2 text-sm">
+    <li
+      className={`row-in flex items-center gap-3 px-4 py-2 text-sm ${
+        missedRitual ? "border-l-2 border-rose-500 bg-rose-50/70" : ""
+      }`}
+    >
       <span className="w-20 shrink-0 font-mono text-xs text-[var(--text-muted)]">
         {ts}
       </span>
@@ -150,9 +159,7 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
         style={{ backgroundColor: `var(--color-role-${tier})` }}
         aria-hidden
       />
-      <span className={event.event === "crew_failed" ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]" : "truncate text-[var(--text-primary)]"}>
-        {describe(event)}
-      </span>
+      <span className={descriptionClassName}>{describe(event)}</span>
       <span className="ml-auto flex shrink-0 items-center gap-1.5">
         {links.map((l, i) =>
           l.href.startsWith("http") ? (

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from minions import activity
-from minions.activity import read_log, set_log_path
+from minions.activity import ActivityEntry, append, read_log, set_log_path
 from minions.agile.store import AgileStore
 from minions.approval.store import DecisionStore
 from minions.crews.engineer import EngineerResult
@@ -122,7 +124,10 @@ def test_crew_heartbeat_records_project_and_shared_checkins(
     set_log_path(activity_path)
 
     try:
-        report = run_crew_heartbeat(projects_dir=projects_dir)
+        report = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            now=datetime(2026, 12, 7, 8, tzinfo=UTC),
+        )
 
         assert report.errored == 0
         assert report.checked_in == 3
@@ -135,17 +140,102 @@ def test_crew_heartbeat_records_project_and_shared_checkins(
         assert "ceo" in by_scope["shared"].roles
         assert "code_auditor" in by_scope["shared"].roles
 
-        events = read_log(activity_path)
-        assert [event.event for event in events] == [
-            "crew_checkin",
-            "crew_checkin",
-            "crew_checkin",
-        ]
+        events = [event for event in read_log(activity_path) if event.event == "crew_checkin"]
+        assert len(events) == 3
         assert events[0].crew == "crew_heartbeat"
         assert "tech_team_lead" in events[0].agents
     finally:
         activity._log_path_override = None
         activity._force_jsonl = False
+
+
+def test_heartbeat_records_missed_scrum_once_after_grace_window(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path
+) -> None:
+    projects_dir, _ = fake_portfolio
+    activity_path = tmp_path / "activity.jsonl"
+    set_log_path(activity_path)
+    alpha_manifest_path = projects_dir / "alpha.yaml"
+    alpha_manifest_path.write_text(alpha_manifest_path.read_text() + "tenant_id: tenant-a\n")
+    now = datetime(2026, 12, 9, 15, 59, tzinfo=UTC)
+    scheduled_planning = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
+    planned_project = sorted(("alpha", "beta"))[
+        scheduled_planning.isocalendar().week % 2
+    ]
+    append(
+        ActivityEntry(
+            timestamp=scheduled_planning,
+            event="sprint_planned",
+            run_id="planning-success",
+            crew="planning",
+            project=planned_project,
+            decision_id="decision-1",
+            agents=(),
+            tenant_id="tenant-a" if planned_project == "alpha" else None,
+        ),
+        path=activity_path,
+    )
+    append(
+        ActivityEntry(
+            timestamp=datetime(2026, 12, 9, 14, 30, tzinfo=UTC),
+            event="scrum_created",
+            run_id="other-tenant-scrum",
+            crew="scrum",
+            project="alpha",
+            decision_id="",
+            agents=(),
+            tenant_id="tenant-b",
+        ),
+        path=activity_path,
+    )
+
+    try:
+        before_grace = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now,
+        )
+        assert before_grace.missed == 0
+
+        after_grace = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now + timedelta(minutes=1),
+        )
+        assert after_grace.missed == 2
+        assert {ritual.ritual for ritual in after_grace.missed_rituals} == {"scrum"}
+        assert {ritual.project for ritual in after_grace.missed_rituals} == {"alpha", "beta"}
+
+        repeated = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now + timedelta(minutes=2),
+        )
+        assert repeated.missed == 0
+
+        incidents = [
+            json.loads(line)
+            for line in activity_path.read_text().splitlines()
+            if json.loads(line)["event"] == "ritual_missed"
+        ]
+        assert len(incidents) == 2
+        assert all(item["ritual"] == "scrum" for item in incidents)
+        assert all(item["expected_at"] == "2026-12-09T14:00:00+00:00" for item in incidents)
+    finally:
+        activity._log_path_override = None
+        activity._force_jsonl = False
+
+
+def test_ritual_schedule_config_matches_workflow_crons() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    schedules = json.loads(
+        (repo_root / "src/minions/scheduled/ritual_schedules.json").read_text()
+    )
+
+    for ritual in schedules.values():
+        workflow = (repo_root / ritual["workflow"]).read_text()
+        pattern = rf"^\s*-\s*cron:\s*['\"]?{re.escape(ritual['cron'])}['\"]?\s*(?:#.*)?$"
+        assert re.search(pattern, workflow, re.MULTILINE)
 
 
 def test_weekly_planning_submits_one_decision_per_project(
