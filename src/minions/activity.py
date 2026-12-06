@@ -74,6 +74,7 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    "ritual_missed",
     "monthly_demo_ready",
     "pm_answered",
     "spokesperson_answered",
@@ -124,8 +125,10 @@ class ActivityEntry:
             # Merge into the top-level dict so the UI's `event.payload[<key>]`
             # access pattern stays unchanged.
             for k, v in self.extra.items():
-                if k not in d:  # never let extra clobber a core field
+                if k not in d and k != "tenant_id":  # never let extra clobber a core field
                     d[k] = v
+        if self.tenant_id is not None:
+            d["tenant_id"] = self.tenant_id
         return d
 
 
@@ -172,6 +175,7 @@ def read_log(path: Path | None = None) -> list[ActivityEntry]:
                     decision_id=d.get("decision_id", ""),
                     agents=tuple(d.get("agents", [])),
                     error=d.get("error"),
+                    tenant_id=d.get("tenant_id"),
                 )
             )
         except (ValueError, KeyError):
@@ -227,13 +231,13 @@ def _pg_read_log() -> list[ActivityEntry]:
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT ts, event, run_id, crew, project, decision_id, payload, error "
+            "SELECT ts, event, run_id, crew, project, decision_id, payload, error, tenant_id "
             "FROM activity_log ORDER BY ts ASC"
         )
         rows = cur.fetchall()
     out: list[ActivityEntry] = []
     for row in rows:
-        ts, event, run_id, crew, project, decision_id, payload, error = row
+        ts, event, run_id, crew, project, decision_id, payload, error, tenant_id = row
         # Pull agents from payload (column-less by design).
         agents: tuple[str, ...] = ()
         if payload:
@@ -249,6 +253,7 @@ def _pg_read_log() -> list[ActivityEntry]:
                 decision_id=decision_id or "",
                 agents=agents,
                 error=error,
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
             )
         )
     return out

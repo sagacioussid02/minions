@@ -3,7 +3,9 @@
  * uses. NOT a general-purpose cron parser — only the forms below.
  *
  * Source of truth for what runs when: `.github/workflows/*.yml` in the
- * private `minions` repo. Keep this table in sync when adding a new cron.
+ * private `minions` repo. Ritual schedules are shared with Python in
+ * `src/minions/scheduled/ritual_schedules.json`; keep the remaining entries
+ * in sync with their workflows.
  *
  * Supported field syntax:
  *   - literal:    "5"
@@ -15,6 +17,8 @@
  * Day-of-month + day-of-week + month always wildcard or simple — we do not
  * combine restrictive DOM and DOW.
  */
+
+import ritualSchedules from "../../src/minions/scheduled/ritual_schedules.json";
 
 export type MinionsCron =
   | "execute-approved"
@@ -35,10 +39,16 @@ export const CRON_SCHEDULES: Record<MinionsCron, { expr: string; label: string }
   "pr-followup":       { expr: "*/30 * * * *",   label: "PR follow-up sweep" },
   "pr-review-loop":    { expr: "15,45 * * * *",  label: "PR review loop" },
   "daily":             { expr: "0 */6 * * *",    label: "Daily monitor" },
-  "weekly":            { expr: "0 9 * * 1",      label: "Weekly planning" },
+  "weekly":            {
+    expr: ritualSchedules.weekly_planning.cron,
+    label: ritualSchedules.weekly_planning.label,
+  },
   "friday":            { expr: "0 16 * * 5",     label: "Friday digest" },
   "monthly":           { expr: "0 9 1-7 * 1",    label: "Monthly portfolio review" },
-  "scrum":             { expr: "0 14 */2 * *",   label: "Scrum cadence" },
+  "scrum":             {
+    expr: ritualSchedules.scrum.cron,
+    label: ritualSchedules.scrum.label,
+  },
   "crew-heartbeat":    { expr: "30 13 * * *",    label: "Crew heartbeat" },
 };
 
