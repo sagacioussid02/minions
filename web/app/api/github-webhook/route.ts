@@ -2,12 +2,15 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { sql } from "@/lib/db";
 import { getGithubAppConfig } from "@/lib/github-app-config";
+import { applyPrStateUpdate, prStateUpdateFromEvent, type PullRequestEvent } from "@/lib/pr-webhook";
 
 /**
  * GitHub App webhook (P7). Production-only sync: in local dev the App webhook
  * is disabled (localhost isn't reachable) and the install→tenant mapping is
- * done via the Setup-URL redirect instead. Here we verify the signature and
- * clean up on uninstall. This route is in the middleware public allowlist.
+ * done via the Setup-URL redirect instead. Here we verify the signature,
+ * clean up on uninstall, and sync crew PR state when a PR is merged, closed
+ * or reopened (needs the App's "Pull requests" event subscription). This
+ * route is in the middleware public allowlist.
  */
 
 function verifySignature(raw: string, sig: string | null, secret: string): boolean {
@@ -30,10 +33,7 @@ export async function POST(req: NextRequest) {
   }
 
   const event = req.headers.get("x-github-event");
-  const payload = JSON.parse(raw) as {
-    action?: string;
-    installation?: { id?: number };
-  };
+  const payload = JSON.parse(raw) as PullRequestEvent;
 
   // installation_id is globally unique to a GitHub account install, so we can
   // clean up without knowing the tenant. Repo lists are fetched live, so
@@ -42,6 +42,14 @@ export async function POST(req: NextRequest) {
     const id = payload.installation?.id;
     if (id) {
       await sql()`DELETE FROM tenant_github_installations WHERE installation_id = ${id}`;
+    }
+  }
+
+  if (event === "pull_request") {
+    const update = prStateUpdateFromEvent(payload);
+    if (update) {
+      const updated = await applyPrStateUpdate(sql(), update);
+      return NextResponse.json({ ok: true, updated });
     }
   }
   return NextResponse.json({ ok: true });

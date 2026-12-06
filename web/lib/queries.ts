@@ -1297,6 +1297,7 @@ export async function listSprintBoard(
           (r.dispatch_status === "dispatched" || r.dispatch_status === "failed") && r.dispatch_at
             ? { status: r.dispatch_status, at: r.dispatch_at }
             : null,
+        proposed_at: r.created_at.toISOString(),
         stalled,
         has_security_review: r.has_security_review,
         has_devils_advocate: r.has_devils_advocate,

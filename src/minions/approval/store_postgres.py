@@ -9,10 +9,40 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from minions.approval.store import IMMUTABLE_PROPOSAL_FIELDS
 from minions.db.connection import connect
 from minions.models.decision import Decision, DecisionStatus
 
 logger = logging.getLogger(__name__)
+
+
+# Conflict branch of the decision upsert. Two rules (see
+# approval.store.IMMUTABLE_PROPOSAL_FIELDS and issue #199):
+#   * The stored proposal's content wins over a re-save. Payload keys in the
+#     frozen list (bound as the last parameter) keep their stored value
+#     unless it is missing or JSON null, and the sprint_number /
+#     structured_plan columns follow the same rule.
+#   * resolved_at is never wiped. The web console sets it when the owner
+#     approves; the Python model does not carry it, so a later re-save
+#     passed NULL and erased the approval time.
+_UPSERT_SET = """
+    project = EXCLUDED.project,
+    status = EXCLUDED.status,
+    type = EXCLUDED.type,
+    risk = EXCLUDED.risk,
+    resolved_at = COALESCE(EXCLUDED.resolved_at, decisions.resolved_at),
+    sprint_number = COALESCE(decisions.sprint_number, EXCLUDED.sprint_number),
+    structured_plan = COALESCE(decisions.structured_plan, EXCLUDED.structured_plan),
+    payload = EXCLUDED.payload || COALESCE(
+        (
+            SELECT jsonb_object_agg(kept.key, kept.value)
+            FROM jsonb_each(decisions.payload) AS kept
+            WHERE kept.key = ANY(%s::text[])
+              AND kept.value <> 'null'::jsonb
+        ),
+        '{}'::jsonb
+    )
+"""
 
 
 class PostgresDecisionStore:
@@ -34,14 +64,9 @@ class PostgresDecisionStore:
                         sprint_number, structured_plan, payload, tenant_id
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (id) DO UPDATE SET
-                        project = EXCLUDED.project,
-                        status = EXCLUDED.status,
-                        type = EXCLUDED.type,
-                        risk = EXCLUDED.risk,
-                        resolved_at = EXCLUDED.resolved_at,
-                        sprint_number = EXCLUDED.sprint_number,
-                        structured_plan = EXCLUDED.structured_plan,
-                        payload = EXCLUDED.payload
+                    """
+                    + _UPSERT_SET
+                    + """
                     """,
                     (
                         str(decision.id),
@@ -55,6 +80,7 @@ class PostgresDecisionStore:
                         structured_plan_jsonb,
                         Jsonb(payload),
                         decision.tenant_id,
+                        list(IMMUTABLE_PROPOSAL_FIELDS),
                     ),
                 )
                 return
@@ -75,14 +101,9 @@ class PostgresDecisionStore:
                     sprint_number, structured_plan, payload
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (id) DO UPDATE SET
-                    project = EXCLUDED.project,
-                    status = EXCLUDED.status,
-                    type = EXCLUDED.type,
-                    risk = EXCLUDED.risk,
-                    resolved_at = EXCLUDED.resolved_at,
-                    sprint_number = EXCLUDED.sprint_number,
-                    structured_plan = EXCLUDED.structured_plan,
-                    payload = EXCLUDED.payload
+                """
+                + _UPSERT_SET
+                + """
                 """,
                 (
                     str(decision.id),
@@ -95,6 +116,7 @@ class PostgresDecisionStore:
                     decision.sprint_number,
                     structured_plan_jsonb,
                     Jsonb(payload),
+                    list(IMMUTABLE_PROPOSAL_FIELDS),
                 ),
             )
 

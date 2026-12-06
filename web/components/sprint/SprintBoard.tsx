@@ -24,6 +24,7 @@ import {
 import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
+import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
 // Backlog is intentionally absent from the rendered order — the column
 // still exists in the schema for compatibility, but it's unused in
@@ -535,7 +536,10 @@ function SprintHeaderStrip({
         const queued = tasks.filter((task) => task.status === "queued").length;
         const review = tasks.filter((task) => task.status === "review").length;
         const blocked = tasks.filter((task) => task.status === "blocked").length;
-        const goal = projectCards.find((card) => card.structured_plan)?.structured_plan?.goal;
+        // Take the goal from the sprint this header names, not from whichever
+        // card happens to come first. Mixing them showed one sprint's number
+        // over another sprint's goal (#199).
+        const goal = latestSprintGoal(projectCards, sprint);
         const isActive = activeProject === project;
         return (
           <div
@@ -1090,6 +1094,9 @@ function Card({
               {card.rationale && (
                 <p className="mt-2 whitespace-pre-wrap break-words">{card.rationale}</p>
               )}
+              <p className="mt-2 text-[10px] text-[var(--text-muted)]">
+                {proposalIdentity(card)}
+              </p>
               {card.diff_or_plan && (
                 <div className="mt-2 whitespace-pre-wrap break-words">{card.diff_or_plan}</div>
               )}
