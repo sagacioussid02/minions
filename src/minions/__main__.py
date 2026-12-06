@@ -1640,6 +1640,24 @@ def cron_weekly(
         raise typer.Exit(1)
 
 
+def _apply_pending_migrations() -> None:
+    """Apply any unapplied DB migrations before tenant work begins.
+
+    Migrations were previously applied only by the manual
+    ``minions db migrate`` command, which nothing in the Actions or web
+    path ever runs — so fixes that shipped as migrations (0012
+    engineer-runs composite key, 0026 sandbox budget backfill) merged
+    green and silently never took effect against the production
+    database. The runner is forward-only and idempotent, so calling it
+    at the start of every tenant entry point is safe.
+    """
+    from minions.db.migrate import apply_migrations
+
+    applied = apply_migrations()
+    if applied:
+        rprint(f"[dim]Applied DB migrations: {', '.join(applied)}[/dim]")
+
+
 @app.command("bootstrap-tenant")
 def bootstrap_tenant(
     tenant_id: str = typer.Option(..., "--tenant", help="Tenant UUID to kick off."),
@@ -1670,6 +1688,8 @@ def bootstrap_tenant(
     from minions.dossiers.store_factory import make_dossier_store
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_scrum, run_weekly_planning
+
+    _apply_pending_migrations()
 
     with tenant_scope(tenant_id):
         with connect() as conn, conn.cursor() as cur:
@@ -1810,6 +1830,8 @@ def execute_approved_tenant(
     if (tenant_id is None) == (not all_tenants):
         rprint("[red]Pass exactly one of --tenant <uuid> or --all-tenants.[/red]")
         raise typer.Exit(2)
+
+    _apply_pending_migrations()
 
     tenant_projects = list_tenant_projects(tenant_id)
     if tenant_id is not None and not tenant_projects:
