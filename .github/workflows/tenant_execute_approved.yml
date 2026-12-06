@@ -1,16 +1,29 @@
 name: Tenant execute-approved
 
-# Dispatched by the web app right when a tenant approves a decision (see
-# web/app/api/decisions/[id]/approve/route.ts), so their real draft PR
-# appears in minutes instead of waiting for the founder's own Mon/Wed/Fri
-# shared execute_approved cron.
+# Runs the engineer crew on tenants' approved decisions. This is the only
+# execution path tenants have: the org repo's Mon/Wed/Fri execute sweeps
+# are founder-only.
+#
+# Two triggers:
+#   * workflow_dispatch with tenant_id: fired by the web app the moment a
+#     tenant approves a decision (web/app/api/decisions/[id]/approve/route.ts),
+#     so their draft PR appears in minutes.
+#   * schedule: an hourly backstop over every tenant (issue #197). A failed
+#     or lost dispatch used to orphan the approval until someone noticed.
+#     The sweep also re-syncs tenant PR state for HQ (#198). With nothing
+#     approved it makes no LLM calls.
+#
+# Keep the cron in step with src/minions/scheduled/workflow_schedules.json
+# (tenant_execute_backstop). HQ shows it as the next pickup time.
 
 on:
+  schedule:
+    - cron: '20 * * * *'
   workflow_dispatch:
     inputs:
       tenant_id:
-        description: 'Tenant UUID to sweep.'
-        required: true
+        description: 'Tenant UUID to sweep. Leave empty to sweep every tenant.'
+        required: false
         type: string
 
 concurrency:
@@ -21,5 +34,12 @@ jobs:
   execute-approved:
     uses: ./.github/workflows/_cron-shared.yml
     with:
-      command: execute-approved-tenant --tenant ${{ inputs.tenant_id }}
+      command: >-
+        ${{ inputs.tenant_id
+            && format('execute-approved-tenant --tenant {0}', inputs.tenant_id)
+            || 'execute-approved-tenant --all-tenants' }}
+      # This repo sets MINIONS_DISABLE_CRON so the founder crons (which run
+      # from the org repo) don't double-run here. The tenant backstop has
+      # no other home, so it must run anyway.
+      run_when_cron_disabled: true
     secrets: inherit

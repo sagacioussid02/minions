@@ -29,10 +29,15 @@ function load(file, imports = {}, extra = "") {
 }
 
 const schedules = require("../../src/minions/scheduled/ritual_schedules.json");
+const workflowSchedules = require("../../src/minions/scheduled/workflow_schedules.json");
 const cron = load("lib/cron-schedule.ts", {
   "../../src/minions/scheduled/ritual_schedules.json": {
     __esModule: true,
     default: schedules,
+  },
+  "../../src/minions/scheduled/workflow_schedules.json": {
+    __esModule: true,
+    default: workflowSchedules,
   },
 });
 const roles = load("lib/roles.ts");

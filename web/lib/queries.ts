@@ -1076,6 +1076,8 @@ export async function listSprintBoard(
         ELSE false
       END AS expedited,
       d.payload->>'requested_by_role' AS requested_by_role,
+      d.payload->'engineer_dispatch'->>'status' AS dispatch_status,
+      d.payload->'engineer_dispatch'->>'at' AS dispatch_at,
       d.payload->>'proposer_role' AS proposer_role,
       d.payload->>'proposer_display_name' AS proposer_display_name,
       (d.payload ? 'security_review') AS has_security_review,
@@ -1174,6 +1176,8 @@ export async function listSprintBoard(
     priority: "p1" | "p2" | "p3";
     expedited: boolean;
     requested_by_role: string | null;
+    dispatch_status: string | null;
+    dispatch_at: string | null;
     proposer_role: string | null;
     proposer_display_name: string | null;
     has_security_review: boolean;
@@ -1289,6 +1293,10 @@ export async function listSprintBoard(
         pr_number: r.pr_number,
         ci_conclusion: r.ci_conclusion,
         age_minutes: Math.round(ageMin),
+        engineer_dispatch:
+          (r.dispatch_status === "dispatched" || r.dispatch_status === "failed") && r.dispatch_at
+            ? { status: r.dispatch_status, at: r.dispatch_at }
+            : null,
         stalled,
         has_security_review: r.has_security_review,
         has_devils_advocate: r.has_devils_advocate,
@@ -1310,7 +1318,8 @@ export async function listSprintBoard(
       };
     });
 
-  return { projects, cards };
+  const tenant = await getCurrentTenant();
+  return { projects, cards, viewer_is_founder: tenant.founder };
 }
 
 function parseStructuredPlan(raw: unknown): SprintCard["structured_plan"] {

@@ -1,6 +1,13 @@
 "use client";
 
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
@@ -16,7 +23,7 @@ import {
 } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
-import { CRON_SCHEDULES, describeNextRun } from "@/lib/cron-schedule";
+import { pickupNotice } from "@/lib/pickup-notice";
 
 // Backlog is intentionally absent from the rendered order — the column
 // still exists in the schema for compatibility, but it's unused in
@@ -289,63 +296,65 @@ export function SprintBoard({
   }, [filteredCards, ownerFilter]);
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Condensed control bar: project tabs on the left; window, filters and
-          the view toggle share one wrapping row on the right so the board sits
-          higher up the page. */}
-      <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
-        <Tabs current={tab} projects={board.projects} onChange={setTab} />
-        <div className="flex flex-wrap items-center gap-2">
-          <FilterRow
-            ownerOptions={ownerOptions}
-            owner={ownerFilter}
-            onOwnerChange={setOwnerFilter}
-            sprintOptions={sprintOptions}
-            sprint={sprintFilter}
-            onSprintChange={setSprintFilter}
-            showClosed={showClosed}
-            onShowClosedChange={setShowClosed}
-          />
-          <WindowFilter current={window} onChange={setWindow} />
-          <ViewToggle view={view} onChange={setView} />
-        </div>
-      </div>
-      <SprintHeaderStrip cards={filteredCards} activeProject={tab} onSelectProject={setTab} />
-      {filteredCards.length === 0 ? (
-        <EmptyBoard
-          window={window}
-          tab={tab}
-          ownerFilter={ownerFilter}
-          sprintFilter={sprintFilter}
-          onClear={clearFilters}
-          onWiden={() => setWindow("last_30d")}
-        />
-      ) : view === "swimlane" ? (
-        <SwimlaneBoard cards={filteredCards} onTaskSelect={openTask} />
-      ) : (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 xl:grid-cols-5">
-          {COLUMN_ORDER.map((col) => (
-            <Column
-              key={col}
-              column={col}
-              items={boardItemsByColumn.get(col) ?? []}
-              onTaskSelect={openTask}
+    <ViewerIsFounder.Provider value={board.viewer_is_founder}>
+      <div className="flex flex-col gap-4">
+        {/* Condensed control bar: project tabs on the left; window, filters and
+            the view toggle share one wrapping row on the right so the board sits
+            higher up the page. */}
+        <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
+          <Tabs current={tab} projects={board.projects} onChange={setTab} />
+          <div className="flex flex-wrap items-center gap-2">
+            <FilterRow
+              ownerOptions={ownerOptions}
+              owner={ownerFilter}
+              onOwnerChange={setOwnerFilter}
+              sprintOptions={sprintOptions}
+              sprint={sprintFilter}
+              onSprintChange={setSprintFilter}
+              showClosed={showClosed}
+              onShowClosedChange={setShowClosed}
             />
-          ))}
+            <WindowFilter current={window} onChange={setWindow} />
+            <ViewToggle view={view} onChange={setView} />
+          </div>
         </div>
-      )}
-      <JargonLegend />
-      {selectedTask && (
-        <TaskDrawer
-          task={selectedTask}
-          discussion={
-            board.cards.find((card) => card.decision_id === selectedTask.decision_id)
-              ?.structured_plan?.discussion ?? []
-          }
-          onClose={closeTask}
-        />
-      )}
-    </div>
+        <SprintHeaderStrip cards={filteredCards} activeProject={tab} onSelectProject={setTab} />
+        {filteredCards.length === 0 ? (
+          <EmptyBoard
+            window={window}
+            tab={tab}
+            ownerFilter={ownerFilter}
+            sprintFilter={sprintFilter}
+            onClear={clearFilters}
+            onWiden={() => setWindow("last_30d")}
+          />
+        ) : view === "swimlane" ? (
+          <SwimlaneBoard cards={filteredCards} onTaskSelect={openTask} />
+        ) : (
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 xl:grid-cols-5">
+            {COLUMN_ORDER.map((col) => (
+              <Column
+                key={col}
+                column={col}
+                items={boardItemsByColumn.get(col) ?? []}
+                onTaskSelect={openTask}
+              />
+            ))}
+          </div>
+        )}
+        <JargonLegend />
+        {selectedTask && (
+          <TaskDrawer
+            task={selectedTask}
+            discussion={
+              board.cards.find((card) => card.decision_id === selectedTask.decision_id)
+                ?.structured_plan?.discussion ?? []
+            }
+            onClose={closeTask}
+          />
+        )}
+      </div>
+    </ViewerIsFounder.Provider>
   );
 }
 
@@ -1114,31 +1123,7 @@ function Card({
             </div>
           )}
           {!card.live_crew && card.column === "approved" && (
-            <div
-              className={`mt-2 rounded-md border px-2 py-1 text-[10px] ${
-                card.expedited
-                  ? "border-[var(--state-warn)]/45 bg-[var(--state-warn)]/10 text-[var(--text-primary)]"
-                  : "border-[var(--line)] bg-[var(--bg-surface)]/65 text-[var(--text-muted)]"
-              }`}
-              title={`Regular sweep: ${CRON_SCHEDULES["execute-approved"].expr} UTC. Expedited sweep: ${CRON_SCHEDULES["execute-expedited"].expr} UTC.`}
-            >
-              {card.expedited ? (
-                <>
-                  Expedited pickup: {describeNextRun(CRON_SCHEDULES["execute-expedited"].expr)}
-                  <span className="text-[var(--text-muted)]/75">
-                    {" "}· requested by {prettyRole(card.requested_by_role ?? "leadership")}
-                  </span>
-                </>
-              ) : (
-                <>
-                  Next engineer pickup: {describeNextRun(CRON_SCHEDULES["execute-approved"].expr)}
-                  {" · "}
-                  <span className="text-[var(--text-muted)]/70">
-                    expedited lane: {describeNextRun(CRON_SCHEDULES["execute-expedited"].expr)}
-                  </span>
-                </>
-              )}
-            </div>
+            <PickupLine card={card} />
           )}
           {(card.pr_url || card.iteration_count > 0 || card.column === "review" || card.column === "in_progress") && (
             <ReviewTrail card={card} />
@@ -1204,6 +1189,34 @@ function Card({
         </div>
       </div>
     </li>
+  );
+}
+
+// Whether the viewer is the founder decides which pickup path applies (#201).
+const ViewerIsFounder = createContext(false);
+
+function PickupLine({ card }: { card: SprintCard }) {
+  const viewerIsFounder = useContext(ViewerIsFounder);
+  const notice = pickupNotice(card, viewerIsFounder);
+  const toneClass =
+    notice.tone === "danger"
+      ? "border-[var(--state-danger)]/45 bg-[var(--state-danger)]/10 text-[var(--text-primary)]"
+      : notice.tone === "warn"
+        ? "border-[var(--state-warn)]/45 bg-[var(--state-warn)]/10 text-[var(--text-primary)]"
+        : "border-[var(--line)] bg-[var(--bg-surface)]/65 text-[var(--text-muted)]";
+  return (
+    <div
+      role={notice.tone === "danger" ? "status" : undefined}
+      className={`mt-2 rounded-md border px-2 py-1 text-[10px] ${toneClass}`}
+      title={notice.title}
+    >
+      {notice.text}
+      {viewerIsFounder && card.expedited && (
+        <span className="text-[var(--text-muted)]/75">
+          {" "}· requested by {prettyRole(card.requested_by_role ?? "leadership")}
+        </span>
+      )}
+    </div>
   );
 }
 

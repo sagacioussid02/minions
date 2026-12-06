@@ -68,6 +68,35 @@ export async function rejectDecision(
 }
 
 /**
+ * Record whether the engineer run for a just-approved tenant decision was
+ * dispatched (issue #197). A failed dispatch used to show a warning once
+ * and then nothing. The card now reads this state until the run happens,
+ * and the hourly tenant sweep picks the decision up either way. The
+ * Python Decision model keeps unknown payload keys, so later re-saves
+ * preserve it.
+ */
+export async function recordEngineerDispatch(
+  decisionId: string,
+  dispatched: boolean,
+): Promise<void> {
+  const s = sql();
+  const tid = await getTenantId();
+  await s`
+    UPDATE decisions
+    SET payload = jsonb_set(
+      payload,
+      '{engineer_dispatch}',
+      jsonb_build_object(
+        'status', ${dispatched ? "dispatched" : "failed"}::text,
+        'at', to_jsonb(NOW())
+      )
+    )
+    WHERE id = ${decisionId}::uuid
+      AND tenant_id = ${tid}
+  `;
+}
+
+/**
  * Pre-flight check for the auto-merge button: load the Decision row from
  * Postgres and confirm the same conditions the SprintCard computed
  * client-side. Mirrors `can_auto_merge` so a malicious or stale POST can't
