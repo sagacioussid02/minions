@@ -332,6 +332,11 @@ export const SprintCardSchema = z.object({
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
   age_minutes: z.number(),
+  // Outcome of the tenant engineer-run dispatch made at approval time
+  // (#197). Null for the founder and for approvals made before it existed.
+  engineer_dispatch: z
+    .object({ status: z.enum(["dispatched", "failed"]), at: z.string() })
+    .nullable(),
   stalled: z.boolean(),
   has_security_review: z.boolean(),
   has_devils_advocate: z.boolean(),
@@ -369,6 +374,9 @@ export type SprintCard = z.infer<typeof SprintCardSchema>;
 export const SprintBoardSchema = z.object({
   projects: z.array(z.string()), // for the tab strip; sorted
   cards: z.array(SprintCardSchema),
+  // Pickup schedules differ by workspace: the founder rides the org repo's
+  // Mon/Wed/Fri sweeps, tenants get a dispatch plus an hourly backstop (#201).
+  viewer_is_founder: z.boolean(),
 });
 export type SprintBoard = z.infer<typeof SprintBoardSchema>;
 

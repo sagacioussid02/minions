@@ -2,10 +2,16 @@
  * Tiny cron-expression evaluator for the patterns the minions org actually
  * uses. NOT a general-purpose cron parser — only the forms below.
  *
- * Source of truth for what runs when: `.github/workflows/*.yml` in the
- * private `minions` repo. Ritual schedules are shared with Python in
- * `src/minions/scheduled/ritual_schedules.json`; keep the remaining entries
- * in sync with their workflows.
+ * Source of truth for what runs when (issue #201): the workflows'
+ * `cron:` lines, mirrored in `src/minions/scheduled/workflow_schedules.json`
+ * and `ritual_schedules.json`. `tests/test_workflow_schedules.py` fails CI if
+ * either JSON drifts from its workflow, so HQ never shows a time no
+ * workflow runs. Edit the JSON, never this table.
+ *
+ * Who a schedule runs for matters as much as when (`audience`):
+ *   - "founder": runs from the private org repo, for the founder's own
+ *     portfolio only (its sweeps never load tenant projects).
+ *   - "tenants": runs from this repo, for every tenant.
  *
  * Supported field syntax:
  *   - literal:    "5"
@@ -19,10 +25,12 @@
  */
 
 import ritualSchedules from "../../src/minions/scheduled/ritual_schedules.json";
+import workflowSchedules from "../../src/minions/scheduled/workflow_schedules.json";
 
 export type MinionsCron =
   | "execute-approved"
   | "execute-expedited"
+  | "tenant-execute-backstop"
   | "pr-followup"
   | "pr-review-loop"
   | "daily"
@@ -32,25 +40,52 @@ export type MinionsCron =
   | "scrum"
   | "crew-heartbeat";
 
-// Mirrors the schedules in `.github/workflows/*.yml`. UTC.
-export const CRON_SCHEDULES: Record<MinionsCron, { expr: string; label: string }> = {
-  "execute-approved":  { expr: "15 */6 * * *",   label: "Engineer pickup (regular)" },
-  "execute-expedited": { expr: "*/10 * * * *",   label: "Engineer pickup (expedited)" },
-  "pr-followup":       { expr: "*/30 * * * *",   label: "PR follow-up sweep" },
-  "pr-review-loop":    { expr: "15,45 * * * *",  label: "PR review loop" },
-  "daily":             { expr: "0 */6 * * *",    label: "Daily monitor" },
-  "weekly":            {
-    expr: ritualSchedules.weekly_planning.cron,
-    label: ritualSchedules.weekly_planning.label,
-  },
-  "friday":            { expr: "0 16 * * 5",     label: "Friday digest" },
-  "monthly":           { expr: "0 9 1-7 * 1",    label: "Monthly portfolio review" },
-  "scrum":             {
-    expr: ritualSchedules.scrum.cron,
-    label: ritualSchedules.scrum.label,
-  },
-  "crew-heartbeat":    { expr: "30 13 * * *",    label: "Crew heartbeat" },
+export type ScheduleAudience = "founder" | "tenants";
+
+export type CronSchedule = {
+  /** First cron line; most workflows have exactly one. */
+  expr: string;
+  /** Every cron line of the workflow. */
+  exprs: string[];
+  label: string;
+  audience: ScheduleAudience;
 };
+
+type WorkflowEntry = { crons: string[]; label: string; audience: string };
+type RitualEntry = { cron: string; label: string; audience: string };
+
+function fromWorkflow(entry: WorkflowEntry): CronSchedule {
+  return {
+    expr: entry.crons[0],
+    exprs: entry.crons,
+    label: entry.label,
+    audience: entry.audience as ScheduleAudience,
+  };
+}
+
+function fromRitual(entry: RitualEntry): CronSchedule {
+  return fromWorkflow({ crons: [entry.cron], label: entry.label, audience: entry.audience });
+}
+
+// UTC.
+export const CRON_SCHEDULES: Record<MinionsCron, CronSchedule> = {
+  "execute-approved": fromWorkflow(workflowSchedules.execute_approved),
+  "execute-expedited": fromWorkflow(workflowSchedules.execute_expedited),
+  "tenant-execute-backstop": fromWorkflow(workflowSchedules.tenant_execute_backstop),
+  "pr-followup": fromWorkflow(workflowSchedules.pr_followup),
+  "pr-review-loop": fromWorkflow(workflowSchedules.pr_review_loop),
+  "daily": fromWorkflow(workflowSchedules.daily),
+  "weekly": fromRitual(ritualSchedules.weekly_planning),
+  "friday": fromWorkflow(workflowSchedules.friday),
+  "monthly": fromWorkflow(workflowSchedules.monthly),
+  "scrum": fromRitual(ritualSchedules.scrum),
+  "crew-heartbeat": fromWorkflow(workflowSchedules.crew_heartbeat),
+};
+
+/** Whether `schedule` ever runs for this viewer's workspace. */
+export function runsFor(schedule: CronSchedule, viewerIsFounder: boolean): boolean {
+  return schedule.audience === (viewerIsFounder ? "founder" : "tenants");
+}
 
 interface ParsedCron {
   minute: (m: number) => boolean;
@@ -123,14 +158,46 @@ export function formatTimeUntil(target: Date, from: Date = new Date()): string {
   if (totalMin < 60) return `in ${totalMin}m`;
   const hours = Math.floor(totalMin / 60);
   const mins = totalMin % 60;
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const rem = hours % 24;
+    return rem === 0 ? `in ${days}d` : `in ${days}d ${rem}h`;
+  }
   return mins === 0 ? `in ${hours}h` : `in ${hours}h ${mins}m`;
 }
 
-/** "21:15 UTC (in 2h 14m)" — the format embedded in tooltips and footers. */
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** "21:15 UTC (in 2h 14m)", or "Wed 14:00 UTC (in 3d …)" past a day — the
+ * format embedded in tooltips and footers. */
 export function describeNextRun(expr: string, from: Date = new Date()): string {
   const next = nextCronTick(expr, from);
   if (!next) return "schedule unknown";
   const hh = String(next.getUTCHours()).padStart(2, "0");
   const mm = String(next.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm} UTC (${formatTimeUntil(next, from)})`;
+  // A bare "14:00" is ambiguous once the run is more than a day out.
+  const day =
+    next.getTime() - from.getTime() >= 24 * 60 * 60 * 1000
+      ? `${WEEKDAYS[next.getUTCDay()]} `
+      : "";
+  return `${day}${hh}:${mm} UTC (${formatTimeUntil(next, from)})`;
 }
+
+/**
+ * Next run of a schedule for this viewer, or a plain statement that it does
+ * not run for their workspace. Never a time no workflow will execute.
+ */
+export function describeScheduleFor(
+  schedule: CronSchedule,
+  viewerIsFounder: boolean,
+  from: Date = new Date(),
+): string {
+  if (!runsFor(schedule, viewerIsFounder)) return "not scheduled for this workspace";
+  let soonest: { expr: string; at: number } | null = null;
+  for (const expr of schedule.exprs) {
+    const at = nextCronTick(expr, from)?.getTime();
+    if (at !== undefined && (soonest === null || at < soonest.at)) soonest = { expr, at };
+  }
+  return soonest ? describeNextRun(soonest.expr, from) : "schedule unknown";
+}
+

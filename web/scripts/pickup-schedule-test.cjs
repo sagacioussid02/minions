@@ -1,0 +1,81 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// Issues #197 and #201: HQ pickup times must match what actually runs, for
+// the viewer who is looking, and a failed dispatch must stay visible.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    Date,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+const json = (p) => ({ __esModule: true, default: require(p) });
+const cron = load("lib/cron-schedule.ts", {
+  "../../src/minions/scheduled/ritual_schedules.json": json(
+    "../../src/minions/scheduled/ritual_schedules.json",
+  ),
+  "../../src/minions/scheduled/workflow_schedules.json": json(
+    "../../src/minions/scheduled/workflow_schedules.json",
+  ),
+});
+const { pickupNotice } = load("lib/pickup-notice.ts", { "./cron-schedule": cron });
+
+// Saturday Dec 5 2026, 22:51 UTC: the time of the first-user check.
+const NOW = new Date("2026-12-05T22:51:00Z");
+
+test("founder pickups follow the Mon/Wed/Fri execute workflows", () => {
+  const { text } = pickupNotice({ expedited: false, engineer_dispatch: null }, true, NOW);
+  assert.match(text, /^Next engineer pickup: Mon 12:15 UTC/);
+  assert.match(text, /expedited lane: Mon 11:00 UTC/);
+});
+
+test("tenants are never shown the founder's sweeps", () => {
+  const { text, title } = pickupNotice({ expedited: true, engineer_dispatch: null }, false, NOW);
+  assert.equal(text, "Engineer pickup: backstop sweep 23:20 UTC (in 29m)");
+  assert.doesNotMatch(text + title, /12:15|11:00|1,3,5/);
+});
+
+test("a failed dispatch stays on the card with the backstop time", () => {
+  const notice = pickupNotice(
+    { expedited: false, engineer_dispatch: { status: "failed", at: "2026-12-05T21:57:10Z" } },
+    false,
+    NOW,
+  );
+  assert.equal(notice.tone, "danger");
+  assert.match(notice.text, /did not start when you approved \(21:57 UTC\)/);
+  assert.match(notice.text, /23:20 UTC \(in 29m\)/);
+});
+
+test("a successful dispatch says when it was requested", () => {
+  const notice = pickupNotice(
+    { expedited: false, engineer_dispatch: { status: "dispatched", at: "2026-12-05T22:40:00Z" } },
+    false,
+    NOW,
+  );
+  assert.equal(notice.tone, "muted");
+  assert.match(notice.text, /^Engineer run requested 22:40 UTC/);
+});
+
+test("rituals that only run for the founder are not counted down for tenants", () => {
+  assert.equal(cron.describeScheduleFor(cron.CRON_SCHEDULES.scrum, false, NOW), "not scheduled for this workspace");
+  assert.equal(cron.describeScheduleFor(cron.CRON_SCHEDULES.scrum, true, NOW), "Wed 14:00 UTC (in 3d 15h)");
+});
+
+test("a workflow with several crons reports the soonest one", () => {
+  // crew_heartbeat: Mon 13:30 and Wed 17:00.
+  const tuesday = new Date("2026-12-08T12:00:00Z");
+  assert.match(cron.describeScheduleFor(cron.CRON_SCHEDULES["crew-heartbeat"], true, tuesday), /^Wed 17:00 UTC/);
+});

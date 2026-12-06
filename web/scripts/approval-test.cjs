@@ -8,9 +8,13 @@ const ts = require("typescript");
 function setup({ changed = true, dispatched = true } = {}) {
   const approvals = [];
   const dispatches = [];
+  const recorded = [];
   const imports = {
     "next/server": { NextResponse: { json: (body, init) => ({ body, status: init?.status ?? 200 }) } },
-    "@/lib/mutations": { approveDecision: async (...args) => { approvals.push(args); return changed; } },
+    "@/lib/mutations": {
+      approveDecision: async (...args) => { approvals.push(args); return changed; },
+      recordEngineerDispatch: async (...args) => { recorded.push(args); },
+    },
     "@/lib/tenant": { getCurrentTenant: async () => ({ founder: false, tenant_id: "tenant-a" }) },
     "@/lib/actions-dispatch": { dispatchTenantWorkflow: async (...args) => { dispatches.push(args); return dispatched; } },
   };
@@ -23,20 +27,32 @@ function setup({ changed = true, dispatched = true } = {}) {
     if (!(name in imports)) throw new Error(`unexpected import: ${name}`);
     return imports[name];
   }, console });
-  return { api: exports, approvals, dispatches };
+  return { api: exports, approvals, dispatches, recorded };
 }
 
 test("approval saves the note and reports failed dispatch without losing the approval", async () => {
-  const { api, approvals, dispatches } = setup({ dispatched: false });
+  const { api, approvals, dispatches, recorded } = setup({ dispatched: false });
   const result = await api.POST(
     { json: async () => ({ reason: "  Include a guide  " }) },
     { params: Promise.resolve({ id: "decision" }) },
   );
   assert.equal(result.status, 200);
   assert.equal(result.body.ok, true);
-  assert.match(result.body.warning, /Approval was saved.*could not be dispatched/);
+  assert.match(result.body.warning, /Approval saved.*backstop sweep will pick it up/);
   assert.deepEqual(approvals[0], ["decision", "Include a guide"]);
   assert.equal(dispatches[0][1].tenant_id, "tenant-a");
+  // #197: the failure is stored on the decision, not only shown once.
+  assert.deepEqual(recorded, [["decision", false]]);
+});
+
+test("a successful dispatch is recorded on the decision", async () => {
+  const { api, recorded } = setup({ dispatched: true });
+  const result = await api.POST(
+    { json: async () => ({}) },
+    { params: Promise.resolve({ id: "decision" }) },
+  );
+  assert.equal(result.body.warning, undefined);
+  assert.deepEqual(recorded, [["decision", true]]);
 });
 
 test("invalid note is rejected before approving or dispatching", async () => {

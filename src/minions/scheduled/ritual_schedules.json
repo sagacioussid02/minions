@@ -4,13 +4,15 @@
     "cron": "0 14 * * 3",
     "event": "scrum_created",
     "grace_minutes": 120,
-    "label": "Scrum"
+    "label": "Scrum",
+    "audience": "founder"
   },
   "weekly_planning": {
     "workflow": ".github/workflows/weekly.yml",
     "cron": "0 9 * * 1",
     "event": "sprint_planned",
     "grace_minutes": 120,
-    "label": "Sprint planning"
+    "label": "Sprint planning",
+    "audience": "founder"
   }
 }
