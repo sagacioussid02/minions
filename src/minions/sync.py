@@ -158,6 +158,9 @@ def _backfill_records_from_decisions(
             EngineerRunRecord(
                 decision_id=str(d.id),
                 project=d.project,
+                # Without the tenant stamp a tenant decision's stub lands
+                # under the founder and never shows on the tenant's board.
+                tenant_id=d.tenant_id,
                 completed_at=datetime.now(tz=UTC),
                 pr_url=d.pr_url,
                 pr_number=pr_number,
@@ -190,8 +193,14 @@ def sync_pr_status(
         _backfill_records_from_decisions(store=store, decision_store=decision_store)
 
     outcomes: list[SyncOutcome] = []
-    # Cache one client per project so we don't reopen for each run.
-    clients: dict[str, GitHubClient | None] = {}
+    # Cache one client per (tenant, project) so we don't reopen for each run.
+    clients: dict[tuple[str | None, str], GitHubClient | None] = {}
+    # ``manifests`` comes from load_active_manifests, which keys tenant
+    # manifests "<tenant_id>:<project>" while a run record stores the plain
+    # project name. Resolve by (tenant_id, name), as execute_approved does.
+    # A name-only lookup missed every tenant run, so tenant PRs never synced
+    # (issue #198), and two tenants may share a project name.
+    by_tenant_and_name = {(m.tenant_id, m.name): m for m in manifests.values()}
 
     for record in store.list_all():
         if record.pr_url is None:
@@ -199,7 +208,7 @@ def sync_pr_status(
         if record.pr_state == "merged":
             continue  # terminal — no point re-checking
 
-        manifest = manifests.get(record.project)
+        manifest = by_tenant_and_name.get((record.tenant_id, record.project))
         if manifest is None:
             outcomes.append(
                 SyncOutcome(
@@ -211,13 +220,14 @@ def sync_pr_status(
                 )
             )
             continue
-        if record.project not in clients:
+        client_key = (record.tenant_id, record.project)
+        if client_key not in clients:
             try:
-                clients[record.project] = open_github_client(manifest)
+                clients[client_key] = open_github_client(manifest)
             except Exception as e:  # noqa: BLE001
-                clients[record.project] = None
+                clients[client_key] = None
                 logger.debug("sync: client open failed for %s: %s", record.project, e)
-        gh = clients[record.project]
+        gh = clients[client_key]
         if gh is None:
             outcomes.append(
                 SyncOutcome(
