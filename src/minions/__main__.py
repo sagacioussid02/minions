@@ -1814,6 +1814,13 @@ def worker(
     poll_seconds: int = typer.Option(
         30, "--poll-seconds", help="Without --once: pause between passes."
     ),
+    allow_forced_errors: bool = typer.Option(
+        False,
+        "--allow-forced-errors",
+        help="Acceptance testing only: honour payload.force_error. Same as "
+        "MINIONS_ALLOW_FORCED_JOB_ERRORS=1.",
+        hidden=True,
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -1948,7 +1955,8 @@ def worker(
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
         notifier=_notifier(),
-        allow_forced_errors=os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
+        allow_forced_errors=allow_forced_errors
+        or os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
     )
 
     while True:
