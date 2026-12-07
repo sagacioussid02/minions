@@ -1,0 +1,49 @@
+name: Job runner (tenant control plane)
+
+# Runs `minions worker --once`, which drains the tenant job queue in Postgres
+# (epic #212; openspec/changes/tenant-control-plane). This workflow makes no
+# decisions: what runs, when, retries and dead-lettering all live in the
+# `jobs` table, the scheduler and the worker. A late or dropped run only
+# delays work; nothing is lost, because every job waits in Postgres.
+#
+# Triggers:
+#   * every 5 minutes, the steady-state runner;
+#   * workflow_dispatch, the "wake" the web app sends right after it queues a
+#     job (an approval or onboarding), so work starts within a minute instead
+#     of at the next tick.
+#
+# No concurrency group, by design: overlapping runs are parallel workers.
+# Claims use FOR UPDATE SKIP LOCKED, and each tenant's execute pass holds an
+# advisory lock, so parallel workers are safe. Joining `minions-cron` would
+# put every tenant's jobs and every wake behind whatever long run is
+# underway.
+#
+# run_when_cron_disabled: this repo sets MINIONS_DISABLE_CRON so the
+# founder's crons (run from the org repo) don't double-run here. This is the
+# tenants' only runner, so it must run anyway.
+#
+# Acceptance testing: set the repo variable MINIONS_ALLOW_FORCED_JOB_ERRORS=1
+# to let a job's payload.force_error fail it on purpose (tasks.md 7.7). Unset
+# it afterwards.
+#
+# v2: replace this workflow with an always-on container running
+# `minions worker` (no --once; it polls). Nothing else changes: the queue,
+# the scheduler and the worker are the same.
+#
+# Keep the cron in step with src/minions/scheduled/workflow_schedules.json
+# ("dispatcher"); tests/test_workflow_schedules.py checks it.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  worker:
+    uses: ./.github/workflows/_cron-shared.yml
+    with:
+      command: >-
+        worker --once --max-seconds 1200
+        ${{ vars.MINIONS_ALLOW_FORCED_JOB_ERRORS == '1' && '--allow-forced-errors' || '' }}
+      run_when_cron_disabled: true
+    secrets: inherit

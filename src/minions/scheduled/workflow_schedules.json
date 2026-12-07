@@ -2,55 +2,74 @@
   "_comment": "Schedules HQ displays, one entry per workflow. Must match the workflow's cron lines exactly (tests/test_workflow_schedules.py fails CI on drift). audience: 'founder' = runs from the private org repo for the founder's own portfolio only; 'tenants' = runs from this repo for every tenant. Sprint planning and scrum live in ritual_schedules.json, shared with the crew heartbeat.",
   "execute_approved": {
     "workflow": ".github/workflows/execute_approved.yml",
-    "crons": ["15 12 * * 1,3,5"],
+    "crons": [
+      "15 12 * * 1,3,5"
+    ],
     "label": "Engineer pickup (regular)",
     "audience": "founder"
   },
   "execute_expedited": {
     "workflow": ".github/workflows/execute_expedited.yml",
-    "crons": ["0 11 * * 1,3,5"],
+    "crons": [
+      "0 11 * * 1,3,5"
+    ],
     "label": "Engineer pickup (expedited)",
     "audience": "founder"
   },
-  "tenant_execute_backstop": {
-    "workflow": ".github/workflows/tenant_execute_approved.yml",
-    "crons": ["20 * * * *"],
-    "label": "Engineer pickup backstop",
+  "dispatcher": {
+    "workflow": ".github/workflows/dispatcher.yml",
+    "crons": [
+      "*/5 * * * *"
+    ],
+    "label": "Job runner",
     "audience": "tenants"
   },
   "pr_followup": {
     "workflow": ".github/workflows/pr_followup.yml",
-    "crons": ["30 10 * * 1,4"],
+    "crons": [
+      "30 10 * * 1,4"
+    ],
     "label": "PR follow-up sweep",
     "audience": "founder"
   },
   "pr_review_loop": {
     "workflow": ".github/workflows/pr_review_loop.yml",
-    "crons": ["45 10 * * 1,4"],
+    "crons": [
+      "45 10 * * 1,4"
+    ],
     "label": "PR review loop",
     "audience": "founder"
   },
   "daily": {
     "workflow": ".github/workflows/daily.yml",
-    "crons": ["0 10 * * 1,4"],
+    "crons": [
+      "0 10 * * 1,4"
+    ],
     "label": "Daily monitor",
     "audience": "founder"
   },
   "friday": {
     "workflow": ".github/workflows/friday.yml",
-    "crons": ["0 16 * * 5"],
+    "crons": [
+      "0 16 * * 5"
+    ],
     "label": "Friday digest",
     "audience": "founder"
   },
   "monthly": {
     "workflow": ".github/workflows/monthly.yml",
-    "crons": ["0 9 1-7 * 1"],
+    "crons": [
+      "0 9 1-7 * 1"
+    ],
     "label": "Monthly portfolio review",
     "audience": "founder"
   },
   "crew_heartbeat": {
     "workflow": ".github/workflows/crew_heartbeat.yml",
-    "crons": ["30 13 * * 1", "0 17 * * 3"],
+    "crons": [
+      "30 13 * * 1",
+      "0 17 * * 3"
+    ],
     "label": "Crew heartbeat",
     "audience": "founder"
   }

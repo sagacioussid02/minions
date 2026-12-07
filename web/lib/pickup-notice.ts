@@ -3,8 +3,9 @@
  * crew will pick it up (issues #197 and #201).
  *
  * The founder's approvals ride the org repo's Mon/Wed/Fri execute sweeps.
- * A tenant's approval is dispatched at once, and an hourly backstop sweep
- * catches any dispatch that failed. The card names the path that actually
+ * A tenant's approval queues a job that the job runner picks up within
+ * minutes; if the job couldn't be queued, the scheduler's hourly safety-net
+ * sweep catches it. The card names the path that actually
  * applies, so it never counts down to a run that won't happen. A failed
  * dispatch stays visible until the run starts.
  */
@@ -52,23 +53,25 @@ export function pickupNotice(
     };
   }
 
-  const backstop = CRON_SCHEDULES["tenant-execute-backstop"];
-  const next = describeScheduleFor(backstop, false, now);
-  const title = `Started when you approve; hourly backstop sweep: ${backstop.exprs.join(", ")} UTC.`;
+  // Tenants (epic #212): approving queues a durable job; the job runner
+  // (dispatcher.yml) is woken at once and otherwise checks every 5 minutes.
+  const runner = CRON_SCHEDULES["job-runner"];
+  const next = describeScheduleFor(runner, false, now);
+  const title = `Queued when you approve; the job runner also checks every 5 minutes (${runner.exprs.join(", ")} UTC).`;
   const dispatch = card.engineer_dispatch;
   if (dispatch?.status === "failed") {
     return {
       tone: "danger",
-      text: `Engineer run did not start when you approved (${hhmm(dispatch.at)}). Backstop sweep will pick it up: ${next}`,
+      text: `Engineer run could not be queued when you approved (${hhmm(dispatch.at)}). The hourly safety-net sweep will pick it up.`,
       title,
     };
   }
   if (dispatch?.status === "dispatched") {
     return {
       tone: "muted",
-      text: `Engineer run requested ${hhmm(dispatch.at)} · backstop sweep: ${next}`,
+      text: `Engineer run queued ${hhmm(dispatch.at)} · next runner check: ${next}`,
       title,
     };
   }
-  return { tone: "muted", text: `Engineer pickup: backstop sweep ${next}`, title };
+  return { tone: "muted", text: `Engineer pickup: next runner check ${next}`, title };
 }

@@ -44,12 +44,21 @@ def test_every_schedule_says_who_it_runs_for(name: str, entry: dict) -> None:
     assert entry["audience"] in {"founder", "tenants"}, name
 
 
-def test_tenant_backstop_runs_even_where_founder_crons_are_disabled() -> None:
+def test_the_tenant_runner_runs_even_where_founder_crons_are_disabled() -> None:
     """This repo sets MINIONS_DISABLE_CRON, which skips every scheduled run
-    that goes through _cron-shared.yml. The tenant backstop is the only
-    execution path tenants have (the org repo's sweeps are founder-only),
-    so it must opt out of that guard or it would never run."""
-    workflow = (REPO_ROOT / ".github/workflows/tenant_execute_approved.yml").read_text()
+    that goes through _cron-shared.yml. dispatcher.yml is the only runner
+    tenants have (the org repo's sweeps are founder-only), so it must opt out
+    of that guard or the queue would never drain."""
+    workflow = (REPO_ROOT / ".github/workflows/dispatcher.yml").read_text()
     assert "run_when_cron_disabled: true" in workflow
+    assert "worker --once" in workflow
+    assert "concurrency:" not in workflow, "parallel workers are intended (design.md)"
     shared = (REPO_ROOT / ".github/workflows/_cron-shared.yml").read_text()
     assert "inputs.run_when_cron_disabled" in shared
+
+
+def test_the_hourly_tenant_execute_schedule_is_retired() -> None:
+    """Cutover (#212): the worker and the #205 backstop must not both execute."""
+    workflow = (REPO_ROOT / ".github/workflows/tenant_execute_approved.yml").read_text()
+    assert "schedule:" not in workflow
+    assert "workflow_dispatch:" in workflow
