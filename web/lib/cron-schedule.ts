@@ -30,7 +30,7 @@ import workflowSchedules from "../../src/minions/scheduled/workflow_schedules.js
 export type MinionsCron =
   | "execute-approved"
   | "execute-expedited"
-  | "tenant-execute-backstop"
+  | "job-runner"
   | "pr-followup"
   | "pr-review-loop"
   | "daily"
@@ -71,7 +71,7 @@ function fromRitual(entry: RitualEntry): CronSchedule {
 export const CRON_SCHEDULES: Record<MinionsCron, CronSchedule> = {
   "execute-approved": fromWorkflow(workflowSchedules.execute_approved),
   "execute-expedited": fromWorkflow(workflowSchedules.execute_expedited),
-  "tenant-execute-backstop": fromWorkflow(workflowSchedules.tenant_execute_backstop),
+  "job-runner": fromWorkflow(workflowSchedules.dispatcher),
   "pr-followup": fromWorkflow(workflowSchedules.pr_followup),
   "pr-review-loop": fromWorkflow(workflowSchedules.pr_review_loop),
   "daily": fromWorkflow(workflowSchedules.daily),

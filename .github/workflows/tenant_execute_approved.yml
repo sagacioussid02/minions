@@ -1,24 +1,17 @@
 name: Tenant execute-approved
 
-# Runs the engineer crew on tenants' approved decisions. This is the only
-# execution path tenants have: the org repo's Mon/Wed/Fri execute sweeps
-# are founder-only.
+# Manual only. The tenant job queue (epic #212) now runs tenant execution:
+# approvals queue an execute_approved job, and dispatcher.yml runs it. The
+# hourly schedule that lived here (#205) was retired at cutover; its two
+# duties moved to the scheduler's hourly safety-net jobs (execute sweep,
+# pr_sync).
 #
-# Two triggers:
-#   * workflow_dispatch with tenant_id: fired by the web app the moment a
-#     tenant approves a decision (web/app/api/decisions/[id]/approve/route.ts),
-#     so their draft PR appears in minutes.
-#   * schedule: an hourly backstop over every tenant (issue #197). A failed
-#     or lost dispatch used to orphan the approval until someone noticed.
-#     The sweep also re-syncs tenant PR state for HQ (#198). With nothing
-#     approved it makes no LLM calls.
-#
-# Keep the cron in step with src/minions/scheduled/workflow_schedules.json
-# (tenant_execute_backstop). HQ shows it as the next pickup time.
+# Kept for two cases:
+#   * rollback: with MINIONS_DISPATCH_VIA_ACTIONS=1 the web dispatches this
+#     workflow on approval, as before the queue;
+#   * a manual run for one tenant (tenant_id), or for all (leave it empty).
 
 on:
-  schedule:
-    - cron: '20 * * * *'
   workflow_dispatch:
     inputs:
       tenant_id:
