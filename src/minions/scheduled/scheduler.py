@@ -356,6 +356,9 @@ def load_scheduler_inputs() -> SchedulerInputs:
     tenant_ids: list[UUID] = []
     for tenant_id, project, created_at, manifest_json in project_rows:
         raw = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
+        # Jobs are keyed by the tenant_projects slug, but decisions record the
+        # manifest's display name, and the two can differ.
+        name = raw.get("name") or project
         projects.append(
             ProjectInput(
                 tenant_id=tenant_id,
@@ -363,8 +366,8 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 created_at=created_at,
                 planning_cadence_hours=cadence_hours(raw, "planning_cadence_hours"),
                 scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
-                pending_proposal_sprint=pending.get((tenant_id, project)),
-                last_proposal_resolved_at=resolved.get((tenant_id, project)),
+                pending_proposal_sprint=pending.get((tenant_id, name)),
+                last_proposal_resolved_at=resolved.get((tenant_id, name)),
             )
         )
         if tenant_id not in tenant_ids:
