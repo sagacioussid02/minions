@@ -170,6 +170,10 @@ class Decision(BaseModel):
     # via `minions sprints backfill <project>`.
     sprint_number: int | None = None
 
+    # The job that produced this proposal (tenant control plane, A17). A
+    # retried planning job finds it and does not plan a second time.
+    source_job_id: str | None = None
+
     critique: DevilsAdvocateCritique | None = None
     security_review: SecurityReview | None = None
     portfolio_review: PortfolioReview | None = None

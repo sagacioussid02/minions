@@ -44,29 +44,29 @@ test("founder pickups follow the Mon/Wed/Fri execute workflows", () => {
 
 test("tenants are never shown the founder's sweeps", () => {
   const { text, title } = pickupNotice({ expedited: true, engineer_dispatch: null }, false, NOW);
-  assert.equal(text, "Engineer pickup: backstop sweep 23:20 UTC (in 29m)");
+  assert.equal(text, "Engineer pickup: next runner check 22:55 UTC (in 4m)");
   assert.doesNotMatch(text + title, /12:15|11:00|1,3,5/);
 });
 
-test("a failed dispatch stays on the card with the backstop time", () => {
+test("a job that could not be queued stays on the card with the safety net", () => {
   const notice = pickupNotice(
     { expedited: false, engineer_dispatch: { status: "failed", at: "2026-12-05T21:57:10Z" } },
     false,
     NOW,
   );
   assert.equal(notice.tone, "danger");
-  assert.match(notice.text, /did not start when you approved \(21:57 UTC\)/);
-  assert.match(notice.text, /23:20 UTC \(in 29m\)/);
+  assert.match(notice.text, /could not be queued when you approved \(21:57 UTC\)/);
+  assert.match(notice.text, /hourly safety-net sweep/);
 });
 
-test("a successful dispatch says when it was requested", () => {
+test("a queued job says when it was queued and when the runner next checks", () => {
   const notice = pickupNotice(
     { expedited: false, engineer_dispatch: { status: "dispatched", at: "2026-12-05T22:40:00Z" } },
     false,
     NOW,
   );
   assert.equal(notice.tone, "muted");
-  assert.match(notice.text, /^Engineer run requested 22:40 UTC/);
+  assert.equal(notice.text, "Engineer run queued 22:40 UTC · next runner check: 22:55 UTC (in 4m)");
 });
 
 test("rituals that only run for the founder are not counted down for tenants", () => {
