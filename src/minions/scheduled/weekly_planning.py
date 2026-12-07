@@ -98,6 +98,7 @@ def run_weekly_planning(
     sprints_path: Path | None = None,
     memory_store: AgentMemoryStoreLike | None = None,
     dossier_store: DossierStoreLike | None = None,
+    source_job_id: str | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -198,6 +199,7 @@ def run_weekly_planning(
                     sprint_number=sprint_number,
                 )
                 decision.tenant_id = manifest.tenant_id
+                decision.source_job_id = source_job_id
             except PlanningRefusedStaleError as refused:
                 # Plant the queued-discovery decision so the next cron-discovery
                 # sweep picks it up; record an outcome and move on.

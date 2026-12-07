@@ -1800,6 +1800,179 @@ def bootstrap_tenant(
             raise typer.Exit(1)
 
 
+@app.command("worker")
+def worker(
+    once: bool = typer.Option(
+        False, "--once", help="Drain the jobs due now and exit (the dispatcher.yml runner)."
+    ),
+    worker_id: str | None = typer.Option(
+        None, "--worker-id", help="Name recorded on claimed jobs (default: run id or host-pid)."
+    ),
+    max_seconds: int = typer.Option(
+        1200, "--max-seconds", help="Stop claiming new jobs after this many seconds."
+    ),
+    poll_seconds: int = typer.Option(
+        30, "--poll-seconds", help="Without --once: pause between passes."
+    ),
+) -> None:
+    """Run tenant jobs from the queue (tenant control plane, epic #212).
+
+    Each pass applies pending migrations, materializes the next occurrence
+    of every recurring job, reaps jobs from dead workers, and then runs due
+    jobs one at a time. Job failures are recorded on the job (retry, or
+    dead and surfaced in HQ). The exit code is non-zero only when the
+    worker itself cannot run.
+    """
+    import os
+    import socket
+    import time as _time
+
+    from minions.activity import append as append_activity
+    from minions.agents.memory_store_factory import make_agent_memory_store
+    from minions.agile.store_factory import make_agile_store
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.jobs.models import JobKind
+    from minions.jobs.store_factory import is_durable, make_job_store
+    from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
+    from minions.scheduled import run_execute_approved, run_scrum, run_weekly_planning
+    from minions.scheduled.scheduler import load_scheduler_inputs, materialize_jobs
+    from minions.scheduled.tenant_execute import list_tenant_projects
+    from minions.scheduled.worker import (
+        WorkerDeps,
+        make_execute_handler,
+        make_planning_handler,
+        make_pr_sync_handler,
+        make_scrum_handler,
+        pending_sprint_proposal,
+        planned_by_job,
+        run_worker_once,
+        tenant_execute_lock,
+    )
+    from minions.sync import sync_pr_status
+    from minions.tasks.store_factory import make_task_store
+
+    store = make_job_store()
+    if not is_durable(store):
+        rprint("[red]No database configured: the worker needs Postgres for the job queue.[/red]")
+        raise typer.Exit(1)
+    _apply_pending_migrations()
+    try:
+        api_key = get_anthropic_api_key()
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
+
+    name = worker_id or (
+        f"gha-{os.environ['GITHUB_RUN_ID']}"
+        if os.environ.get("GITHUB_RUN_ID")
+        else f"{socket.gethostname()}-{os.getpid()}"
+    )
+
+    def _plan(projects: list[str], source_job_id: str) -> object:
+        return run_weekly_planning(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            notifier=_notifier(),
+            api_key=api_key,
+            dry_run=False,
+            open_github_client=_open_github_client,
+            cost_log_path=COST_LOG_PATH,
+            budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
+            portfolio=load_portfolio_config(CONFIG_PATH),
+            projects=projects,
+            agile_store=make_agile_store(AGILE_PATH),
+            sprints_path=SPRINTS_PATH,
+            memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            source_job_id=source_job_id,
+        )
+
+    def _scrum(projects: list[str]) -> object:
+        return run_scrum(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            agile_store=make_agile_store(AGILE_PATH),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            dry_run=False,
+            projects=projects,
+        )
+
+    def _execute(projects: list[str]) -> ExecuteApprovedReport:
+        return run_execute_approved(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
+            open_github_client=_open_github_client,
+            api_key=api_key,
+            dry_run=False,
+            cost_log_path=COST_LOG_PATH,
+            task_store=make_task_store(TASKS_PATH),
+            memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            projects=projects,
+        )
+
+    def _tenant_projects(tenant_id: object) -> list[str]:
+        return list_tenant_projects(str(tenant_id)).get(str(tenant_id), [])
+
+    def _sync(tenant_id: object) -> object:
+        manifests = {
+            key: m
+            for key, m in load_active_manifests(PROJECTS_DIR).items()
+            if m.tenant_id == str(tenant_id)
+        }
+        return sync_pr_status(
+            store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            manifests=manifests,
+            decision_store=_store(),  # type: ignore[arg-type]
+        )
+
+    deps = WorkerDeps(
+        store=store,
+        handlers={
+            JobKind.WEEKLY_PLANNING: make_planning_handler(
+                run_planning=_plan,
+                pending_proposal=pending_sprint_proposal,
+                already_planned=planned_by_job,
+            ),
+            JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
+            JobKind.EXECUTE_APPROVED: make_execute_handler(
+                tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
+            ),
+            JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+        },
+        materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
+        record_activity=append_activity,
+        notifier=_notifier(),
+        allow_forced_errors=os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
+    )
+
+    while True:
+        report = run_worker_once(deps, worker_id=name, max_seconds=max_seconds)
+        if report.materialize_error:
+            rprint(f"[yellow]Scheduler error:[/yellow] {report.materialize_error}")
+        for r in report.results:
+            colour = {"succeeded": "green", "retrying": "yellow", "dead": "red"}.get(
+                r.status, "dim"
+            )
+            rprint(
+                f"  [{colour}]{r.status}[/{colour}] {r.kind.value} "
+                f"{r.project or r.tenant_id}" + (f" — {r.detail}" if r.detail else "")
+            )
+        rprint(
+            f"[bold]Worker {name}[/bold]: {len(report.results)} job(s), "
+            f"{report.reaped} reaped"
+            + (" (time budget reached)" if report.stopped_for_time else "")
+        )
+        if once:
+            return
+        _time.sleep(poll_seconds)
+
+
 @app.command("execute-approved-tenant")
 def execute_approved_tenant(
     tenant_id: str | None = typer.Option(None, "--tenant", help="Tenant UUID to sweep."),
