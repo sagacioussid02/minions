@@ -80,6 +80,10 @@ Event = Literal[
     "spokesperson_answered",
     "agent_spoke",  # per-task transcript message (see crew-transcripts)
     "guardrail_blocked",  # safety layer refused an unsafe action
+    # Tenant control plane job outcomes (epic #212). Written by the worker.
+    "job_succeeded",
+    "job_retrying",
+    "job_dead",
 ]
 
 
