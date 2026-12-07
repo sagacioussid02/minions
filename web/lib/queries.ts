@@ -746,10 +746,10 @@ export async function costSummary(): Promise<CostSummary> {
         ), 0)::float8 AS today_usd,
         COALESCE(SUM(cost_usd) FILTER (
           WHERE ts >= DATE_TRUNC('week', NOW())
-        ), 0)::float8 AS week_to_date_usd
+        ), 0)::float8 AS week_to_date_usd,
+        COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
       FROM cost_log
       WHERE tenant_id = ${tid}
-        AND ts >= DATE_TRUNC('week', NOW())
     ),
     weekly_budget AS (
       SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS budget_usd
@@ -773,6 +773,7 @@ export async function costSummary(): Promise<CostSummary> {
     SELECT
       totals.today_usd,
       totals.week_to_date_usd,
+      totals.lifetime_usd,
       budget.budget_usd AS weekly_budget_usd,
       COALESCE((
         SELECT jsonb_agg(
@@ -789,6 +790,7 @@ export async function costSummary(): Promise<CostSummary> {
   `) as Array<{
     today_usd: number;
     week_to_date_usd: number;
+    lifetime_usd: number;
     weekly_budget_usd: number;
     sandbox_limits: CostSummary["sandbox_limits"];
   }>;
@@ -796,6 +798,7 @@ export async function costSummary(): Promise<CostSummary> {
   const row = rows[0] ?? {
     today_usd: 0,
     week_to_date_usd: 0,
+    lifetime_usd: 0,
     weekly_budget_usd: 0,
     sandbox_limits: [],
   };
@@ -806,6 +809,7 @@ export async function costSummary(): Promise<CostSummary> {
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
+    lifetime_usd: row.lifetime_usd,
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
     sandbox_limits: row.sandbox_limits,
@@ -1022,7 +1026,11 @@ function storyColumnFromTasks(tasks: Task[], fallback: SprintColumn): SprintColu
 
 export async function listSprintBoard(
   project?: string,
-  window: SprintWindow = "this_week",
+  // Default is last_30d, not this_week: the board is a work queue, and a
+  // Monday-00:00-UTC week boundary must not hide pending approvals and
+  // in-flight stories created last week (first-user finding, Dec 6, 2026 —
+  // the default view emptied on Sunday evening US time).
+  window: SprintWindow = "last_30d",
 ): Promise<SprintBoard> {
   const s = sql();
   const tid = await getTenantId();

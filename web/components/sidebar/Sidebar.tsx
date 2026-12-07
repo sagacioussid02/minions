@@ -10,6 +10,7 @@ import {
   type SiteHealth,
 } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
+import { costGaugeState } from "@/lib/cost-gauge";
 import { GuidancePanel } from "@/components/crew/GuidancePanel";
 
 // Every navigable top-level page in the console, in menu order.
@@ -113,16 +114,27 @@ export function Sidebar({
 }
 
 function CostGauge({ summary }: { summary: CostSummary }) {
-  const hasData = summary.week_to_date_usd > 0 || summary.today_usd > 0;
-  if (!hasData) {
+  const state = costGaugeState(summary);
+  if (state !== "has_data") {
     return (
       <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
         <div className="mb-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
           Spend this week
         </div>
-        <div className="text-sm text-[var(--text-muted)]">
-          No cost data recorded yet.
-        </div>
+        {state === "zero_week" ? (
+          <>
+            <div className="text-sm text-[var(--text-primary)]">
+              $0.00 this week.
+            </div>
+            <div className="mt-1 text-xs text-[var(--text-muted)]">
+              ${summary.lifetime_usd.toFixed(2)} recorded all-time.
+            </div>
+          </>
+        ) : (
+          <div className="text-sm text-[var(--text-muted)]">
+            No cost data recorded yet.
+          </div>
+        )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
           Weekly budget ${summary.week_cap_usd.toFixed(0)}.
         </div>

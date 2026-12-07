@@ -337,18 +337,19 @@ export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
   const rows = (await s`
     SELECT
       COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd
+      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd,
+      COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
     FROM cost_log
     WHERE tenant_id = ${tid}
       AND ts <= ${asOf}::timestamptz
-      AND ts >= DATE_TRUNC('week', ${asOf}::timestamptz)
-  `) as Array<{ today_usd: number; week_to_date_usd: number }>;
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
+  `) as Array<{ today_usd: number; week_to_date_usd: number; lifetime_usd: number }>;
+  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
   const weekCap = await tenantWeeklyBudget(tid);
   const sandboxLimits = await tenantSandboxLimits(tid, asOf);
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
+    lifetime_usd: row.lifetime_usd,
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
     sandbox_limits: sandboxLimits,
