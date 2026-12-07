@@ -355,17 +355,27 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
 
 
 def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
-    """Highest pending sprint proposal number for the project, if any."""
+    """Highest pending sprint proposal number for the project, if any.
+
+    ``project`` is the tenant_projects slug (what jobs carry); decisions
+    record the manifest's display name, which can differ, so it is resolved
+    first.
+    """
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT MAX(sprint_number) FROM decisions
-            WHERE tenant_id = %s AND project = %s AND status = 'pending'
-              AND sprint_number IS NOT NULL
+            SELECT MAX(d.sprint_number) FROM decisions d
+            WHERE d.tenant_id = %s AND d.status = 'pending'
+              AND d.sprint_number IS NOT NULL
+              AND d.project = COALESCE(
+                  (SELECT tp.manifest_json->>'name' FROM tenant_projects tp
+                   WHERE tp.tenant_id = %s AND tp.project = %s),
+                  %s
+              )
             """,
-            (str(tenant_id), project),
+            (str(tenant_id), str(tenant_id), project, project),
         )
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else None
