@@ -1,0 +1,131 @@
+"""Job queue domain model: statuses, kinds, lifecycle rules and dedupe keys.
+
+Contract: ``openspec/changes/tenant-control-plane/design.md`` (C1, C2). The
+lifecycle rules live here as pure functions, so the Postgres store and the
+in-memory fake apply exactly the same transitions.
+
+Every component builds dedupe keys through the helpers below and nowhere
+else. The web mirrors them in ``web/lib/jobs.ts``, and a test pins the
+strings on both sides.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, Field
+
+
+class JobStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    DEAD = "dead"
+
+
+# Statuses covered by the partial unique dedupe index (C1, amendment A1).
+ACTIVE_STATUSES: tuple[JobStatus, ...] = (JobStatus.PENDING, JobStatus.RUNNING)
+TERMINAL_STATUSES: tuple[JobStatus, ...] = (JobStatus.SUCCEEDED, JobStatus.DEAD)
+
+
+class JobKind(StrEnum):
+    WEEKLY_PLANNING = "weekly_planning"
+    SCRUM = "scrum"
+    EXECUTE_APPROVED = "execute_approved"
+    PR_SYNC = "pr_sync"
+
+
+RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
+
+# Retry delays after the 1st, 2nd, 3rd… failed attempt. With the default
+# max_attempts=3 only the first two are used, so a broken job is dead after
+# about 40 minutes (design C1).
+BACKOFF: tuple[timedelta, ...] = (
+    timedelta(minutes=5),
+    timedelta(minutes=30),
+    timedelta(hours=2),
+)
+DEFAULT_MAX_ATTEMPTS = 3
+STALE_AFTER = timedelta(minutes=15)
+LOST_WORKER_ERROR = "worker lost: no heartbeat for {minutes} minutes"
+
+
+def _now() -> datetime:
+    return datetime.now(tz=UTC)
+
+
+class Job(BaseModel):
+    """One row of the ``jobs`` table (C1)."""
+
+    id: UUID = Field(default_factory=uuid4)
+    tenant_id: UUID
+    project: str | None = None
+    kind: JobKind
+    run_at: datetime
+    status: JobStatus = JobStatus.PENDING
+    attempts: int = 0
+    max_attempts: int = Field(default=DEFAULT_MAX_ATTEMPTS, ge=1)
+    dedupe_key: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    last_error: str | None = None
+    outcome: str | None = None
+    claimed_by: str | None = None
+    claimed_at: datetime | None = None
+    heartbeat_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_now)
+    finished_at: datetime | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in ACTIVE_STATUSES
+
+
+class JobLostError(RuntimeError):
+    """A worker tried to finish a job it no longer holds.
+
+    This happens when the job was reaped as stale and possibly reclaimed by
+    another worker. The caller must not treat its own result as the job's.
+    """
+
+
+# ---- lifecycle rules (shared by every store) ---------------------------------
+
+
+def backoff_for(attempts: int) -> timedelta:
+    """Delay before the next try, after ``attempts`` failed attempts (≥ 1)."""
+    return BACKOFF[min(max(attempts, 1), len(BACKOFF)) - 1]
+
+
+def is_out_of_attempts(job: Job) -> bool:
+    """``attempts`` counts claims, so this is evaluated after a failed run."""
+    return job.attempts >= job.max_attempts
+
+
+# ---- dedupe keys (C1) ------------------------------------------------------
+
+
+def ritual_key(tenant_id: UUID | str, project: str, kind: JobKind | str) -> str:
+    """One active planning/scrum job per tenant project. No period: the
+    scheduler is the only producer (A3), so a period would only let
+    duplicates through."""
+    kind = JobKind(kind)
+    if kind not in RITUAL_KINDS:
+        raise ValueError(f"{kind} is not a ritual kind")
+    return f"{tenant_id}:{project}:{kind.value}"
+
+
+def execute_key(tenant_id: UUID | str, decision_id: UUID | str) -> str:
+    """The execute job an approval inserts; a double-click is a no-op."""
+    return f"{tenant_id}:{JobKind.EXECUTE_APPROVED.value}:{decision_id}"
+
+
+def execute_sweep_key(tenant_id: UUID | str) -> str:
+    """The scheduler's hourly safety-net execute pass (A13)."""
+    return f"{tenant_id}:{JobKind.EXECUTE_APPROVED.value}:sweep"
+
+
+def pr_sync_key(tenant_id: UUID | str) -> str:
+    return f"{tenant_id}:{JobKind.PR_SYNC.value}"

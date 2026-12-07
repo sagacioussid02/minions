@@ -25,10 +25,10 @@ def _without_comments(sql: str) -> str:
     return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
 
 
-def test_backfill_is_packaged_and_runs_after_existing_migrations() -> None:
+def test_backfill_is_packaged_and_runs_after_the_migrations_it_follows() -> None:
     names = [name for name, _ in _migration_files()]
     assert NAME in names
-    assert names.index(NAME) == len(names) - 1
+    assert all(n < NAME for n in names if n.startswith(("0012_", "0025_")))
 
 
 def test_backfill_only_matches_the_pre_183_signature() -> None:
