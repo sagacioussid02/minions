@@ -19,6 +19,14 @@ function actor(e: ActivityEvent): string {
   return "system";
 }
 
+// Job kinds from the tenant job queue (epic #212), as the feed names them.
+const JOB_LABEL: Record<string, string> = {
+  weekly_planning: "Sprint planning",
+  scrum: "Scrum",
+  execute_approved: "Engineer run",
+  pr_sync: "PR sync",
+};
+
 export function describe(e: ActivityEvent): string {
   const who = actor(e);
   switch (e.event) {
@@ -63,6 +71,24 @@ export function describe(e: ActivityEvent): string {
       const expectedAt =
         typeof e.payload?.["expected_at"] === "string" ? e.payload["expected_at"] : null;
       return `${label} MISSED RUN${expectedAt ? ` — expected at ${expectedAt}` : ""}`;
+    }
+    case "job_retrying":
+    case "job_dead": {
+      const p = e.payload ?? {};
+      const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
+      const where = e.project ? ` for ${e.project}` : "";
+      const attempt =
+        typeof p["attempt"] === "number" && typeof p["max_attempts"] === "number"
+          ? ` (try ${p["attempt"]} of ${p["max_attempts"]})`
+          : "";
+      const verdict = e.event === "job_dead" ? "FAILED, out of retries" : "failed, will retry";
+      return `${label}${where} ${verdict}${attempt}${e.error ? `: ${e.error}` : ""}`;
+    }
+    case "job_succeeded": {
+      const p = e.payload ?? {};
+      const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
+      const outcome = typeof p["outcome"] === "string" ? `: ${p["outcome"]}` : "";
+      return `${label}${e.project ? ` for ${e.project}` : ""} done${outcome}`;
     }
     case "monthly_demo_ready":
       return `${who} prepared demo material`;

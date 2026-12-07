@@ -30,6 +30,7 @@ const SCOPED_TABLES = [
   "agent_learning", "agent_memory", "agent_profiles", "agile_rituals",
   "audit_findings", "cost_log", "crew_transcripts", "decisions", "deployments",
   "dossier_drafts", "engineer_runs", "interview_consultations", "interview_messages",
+  "jobs",
   "interview_task_proposals", "interview_threads", "pm_answers", "questions",
   "site_alert_state", "site_health_samples", "sprint_counters", "tasks",
 ];

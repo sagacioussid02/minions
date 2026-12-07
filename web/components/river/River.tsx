@@ -146,7 +146,10 @@ function LiveRow({ event }: { event: ActivityEvent }) {
 
 function ActivityRow({ event }: { event: ActivityEvent }) {
   const tier = event.role ? tierFor(event.role) : "engineering";
-  const missedRitual = event.event === "ritual_missed";
+  // Incidents get the highlighted row: a missed ritual, or a queued job that
+  // failed (epic #212).
+  const missedRitual =
+    event.event === "ritual_missed" || event.event === "job_dead" || event.event === "job_retrying";
   const descriptionClassName =
     event.event === "crew_failed" || missedRitual
       ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"

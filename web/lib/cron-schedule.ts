@@ -173,6 +173,11 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 export function describeNextRun(expr: string, from: Date = new Date()): string {
   const next = nextCronTick(expr, from);
   if (!next) return "schedule unknown";
+  return describeTime(next, from);
+}
+
+/** Same format for a known time, e.g. a queued job's run_at. */
+export function describeTime(next: Date, from: Date = new Date()): string {
   const hh = String(next.getUTCHours()).padStart(2, "0");
   const mm = String(next.getUTCMinutes()).padStart(2, "0");
   // A bare "14:00" is ambiguous once the run is more than a day out.
