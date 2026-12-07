@@ -142,6 +142,7 @@ class PostgresJobStore:
                     run_at = CASE WHEN attempts >= max_attempts THEN run_at ELSE %s END,
                     finished_at = CASE WHEN attempts >= max_attempts THEN %s ELSE NULL END,
                     last_error = %s,
+                    outcome = NULL,
                     claimed_by = NULL,
                     claimed_at = NULL,
                     heartbeat_at = NULL
@@ -200,6 +201,7 @@ class PostgresJobStore:
                     END,
                     finished_at = CASE WHEN attempts >= max_attempts THEN %s ELSE NULL END,
                     last_error = %s,
+                    outcome = NULL,
                     claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL
                 WHERE id = %s AND {held}
                 RETURNING {_COLUMNS}

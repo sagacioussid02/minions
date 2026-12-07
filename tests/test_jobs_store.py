@@ -249,6 +249,24 @@ def test_defer_refunds_the_attempt(store: Any) -> None:
     assert pending.outcome == "deferred: execute lock busy"
 
 
+def test_a_failure_clears_a_note_left_by_an_earlier_defer(store: Any) -> None:
+    store.enqueue(_job())
+    store.defer(_claim_one(store).id, T0, reason="deferred: execute lock busy")
+    job = store.fail(_claim_one(store).id, "boom", now=T0)
+    assert job.outcome is None
+    assert job.last_error == "boom"
+
+
+def test_reaping_clears_a_note_left_by_an_earlier_defer(store: Any) -> None:
+    store.enqueue(_job())
+    store.defer(_claim_one(store).id, T0, reason="deferred: execute lock busy")
+    _claim_one(store)
+    store.reap_stale(now=T0 + timedelta(minutes=16))
+    job = store.next_due(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    assert job is not None
+    assert job.outcome is None
+
+
 # ---- heartbeat / reap ----------------------------------------------------------
 
 

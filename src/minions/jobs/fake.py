@@ -98,6 +98,7 @@ class FakeJobStore:
                 if job.heartbeat_at >= cutoff:
                     continue
                 job.last_error = error
+                job.outcome = None
                 self._release(job)
                 if is_out_of_attempts(job):
                     job.status = JobStatus.DEAD
@@ -133,6 +134,7 @@ class FakeJobStore:
         with self._lock:
             job = self._held(job_id, worker_id)
             job.last_error = redact(error)
+            job.outcome = None  # a note from an earlier attempt (e.g. a defer) no longer applies
             self._release(job)
             if is_out_of_attempts(job):
                 job.status = JobStatus.DEAD
