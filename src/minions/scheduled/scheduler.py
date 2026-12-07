@@ -1,0 +1,381 @@
+"""Tenant job scheduler: the one producer of recurring jobs (epic #212, WS2).
+
+Contract: ``openspec/changes/tenant-control-plane/design.md`` C3 and C4.
+
+``materialize_jobs`` runs at the start of every ``minions worker --once``.
+For each tenant project and ritual kind it keeps exactly one active job,
+the *next* occurrence, with its ``run_at`` in the future until it is due.
+That row is also what HQ reads as the next run time. The worker never
+enqueues follow-ups (A3).
+
+    planning run_at = max(base + cadence, last proposal resolution + cadence, now)
+    scrum    run_at = max(base + cadence, now)
+    base            = last finished job of that kind, else the project's creation
+
+* **Missed periods coalesce** (A10): a worker outage yields one due job,
+  not one per missed interval.
+* **No planning while a sprint proposal is pending** (A11).
+* **Jobs this scheduler did not create are left alone.** Onboarding's
+  run-now jobs share the ritual dedupe key, so the scheduler sees them as
+  the active occurrence and adds nothing (A12). Only ``source=scheduler``
+  jobs are rescheduled when a cadence changes.
+* **Tenant-wide safety nets** (A13): an hourly ``execute_approved`` sweep
+  while approved decisions wait, and an hourly ``pr_sync`` while engineer
+  runs have unmerged PRs. They take over from the #205 hourly backstop.
+
+``materialize_jobs`` does no I/O beyond the job store. ``load_scheduler_inputs``
+reads everything else in one unscoped pass.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel
+
+from minions.jobs.models import (
+    Job,
+    JobKind,
+    JobStatus,
+    execute_sweep_key,
+    pr_sync_key,
+    ritual_key,
+)
+from minions.jobs.store import JobStore
+from minions.models.manifest import Manifest
+
+logger = logging.getLogger(__name__)
+
+SAFETY_NET_INTERVAL = timedelta(hours=1)
+SCHEDULER_SOURCE = "scheduler"
+DEFAULT_CADENCE_HOURS = 168
+
+
+@dataclass(frozen=True)
+class ProjectInput:
+    """What the scheduler needs to know about one tenant project."""
+
+    tenant_id: UUID
+    project: str
+    created_at: datetime
+    planning_cadence_hours: int = DEFAULT_CADENCE_HOURS
+    scrum_cadence_hours: int = DEFAULT_CADENCE_HOURS
+    # Highest sprint number among the project's pending sprint proposals.
+    pending_proposal_sprint: int | None = None
+    # When the latest non-pending sprint proposal was approved or rejected.
+    last_proposal_resolved_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class TenantInput:
+    tenant_id: UUID
+    approved_unexecuted: int = 0
+    unmerged_runs: int = 0
+
+
+@dataclass
+class SchedulerInputs:
+    projects: list[ProjectInput] = field(default_factory=list)
+    tenants: list[TenantInput] = field(default_factory=list)
+
+
+Action = Literal["enqueued", "rescheduled", "kept", "blocked"]
+
+
+class MaterializeOutcome(BaseModel):
+    tenant_id: UUID
+    project: str | None
+    kind: JobKind
+    action: Action
+    run_at: datetime | None = None
+    reason: str | None = None
+
+
+class MaterializeReport(BaseModel):
+    outcomes: list[MaterializeOutcome] = []
+
+    def count(self, action: Action) -> int:
+        return sum(1 for o in self.outcomes if o.action == action)
+
+
+# ---- pure scheduling --------------------------------------------------------
+
+
+def _is_ours(job: Job) -> bool:
+    return job.payload.get("source") == SCHEDULER_SOURCE
+
+
+def _ritual_due(store: JobStore, p: ProjectInput, kind: JobKind, cadence: timedelta) -> datetime:
+    """When the next occurrence is due, before clamping to now."""
+    last = store.last_finished(p.tenant_id, kind, p.project)
+    due = (last.run_at if last is not None else p.created_at) + cadence
+    if kind == JobKind.WEEKLY_PLANNING and p.last_proposal_resolved_at is not None:
+        due = max(due, p.last_proposal_resolved_at + cadence)
+    return due
+
+
+def _ensure(
+    store: JobStore,
+    report: MaterializeReport,
+    *,
+    tenant_id: UUID,
+    project: str | None,
+    kind: JobKind,
+    dedupe_key: str,
+    due: datetime,
+    now: datetime,
+) -> None:
+    """Keep exactly one active job for ``dedupe_key``, due at ``due`` (or now)."""
+    active = store.next_due(tenant_id, kind, project)
+    if kind == JobKind.EXECUTE_APPROVED and active is not None:
+        # Any active execute job (an approval's or the sweep) covers the tenant.
+        report.outcomes.append(
+            MaterializeOutcome(
+                tenant_id=tenant_id,
+                project=project,
+                kind=kind,
+                action="kept",
+                run_at=active.run_at,
+            )
+        )
+        return
+    run_at = max(due, now)
+    if active is not None:
+        # Reconcile only our own future job: a due one is about to run, and a
+        # job the web inserted (onboarding, approval) is deliberately "now".
+        if (
+            _is_ours(active)
+            and active.status == JobStatus.PENDING
+            and active.run_at > now
+            and active.run_at != run_at
+        ):
+            store.reschedule(active.id, run_at)
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=tenant_id,
+                    project=project,
+                    kind=kind,
+                    action="rescheduled",
+                    run_at=run_at,
+                )
+            )
+            return
+        report.outcomes.append(
+            MaterializeOutcome(
+                tenant_id=tenant_id,
+                project=project,
+                kind=kind,
+                action="kept",
+                run_at=active.run_at,
+            )
+        )
+        return
+    job = store.enqueue(
+        Job(
+            tenant_id=tenant_id,
+            project=project,
+            kind=kind,
+            run_at=run_at,
+            dedupe_key=dedupe_key,
+            payload={"source": SCHEDULER_SOURCE},
+            created_at=now,
+        )
+    )
+    report.outcomes.append(
+        MaterializeOutcome(
+            tenant_id=tenant_id,
+            project=project,
+            kind=kind,
+            action="enqueued",
+            run_at=job.run_at,
+        )
+    )
+
+
+def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) -> MaterializeReport:
+    """Make the queue hold exactly the next occurrence of every recurring job.
+
+    Idempotent: calling it again at the same ``now`` changes nothing.
+    """
+    report = MaterializeReport()
+
+    for p in inputs.projects:
+        if p.pending_proposal_sprint is not None:
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.WEEKLY_PLANNING,
+                    action="blocked",
+                    reason=f"waiting on approval of Sprint {p.pending_proposal_sprint}",
+                )
+            )
+        else:
+            cadence = timedelta(hours=p.planning_cadence_hours)
+            _ensure(
+                store,
+                report,
+                tenant_id=p.tenant_id,
+                project=p.project,
+                kind=JobKind.WEEKLY_PLANNING,
+                dedupe_key=ritual_key(p.tenant_id, p.project, JobKind.WEEKLY_PLANNING),
+                due=_ritual_due(store, p, JobKind.WEEKLY_PLANNING, cadence),
+                now=now,
+            )
+
+        cadence = timedelta(hours=p.scrum_cadence_hours)
+        _ensure(
+            store,
+            report,
+            tenant_id=p.tenant_id,
+            project=p.project,
+            kind=JobKind.SCRUM,
+            dedupe_key=ritual_key(p.tenant_id, p.project, JobKind.SCRUM),
+            due=_ritual_due(store, p, JobKind.SCRUM, cadence),
+            now=now,
+        )
+
+    for t in inputs.tenants:
+        if t.approved_unexecuted > 0:
+            last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
+            _ensure(
+                store,
+                report,
+                tenant_id=t.tenant_id,
+                project=None,
+                kind=JobKind.EXECUTE_APPROVED,
+                dedupe_key=execute_sweep_key(t.tenant_id),
+                due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                now=now,
+            )
+        if t.unmerged_runs > 0:
+            last = store.last_finished(t.tenant_id, JobKind.PR_SYNC)
+            _ensure(
+                store,
+                report,
+                tenant_id=t.tenant_id,
+                project=None,
+                kind=JobKind.PR_SYNC,
+                dedupe_key=pr_sync_key(t.tenant_id),
+                due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                now=now,
+            )
+
+    return report
+
+
+# ---- inputs from the database --------------------------------------------------
+
+
+def cadence_hours(raw: dict[str, Any], name: str) -> int:
+    """A project's cadence from its stored manifest, defaulting to weekly.
+
+    An out-of-range value falls back to the default with a warning instead
+    of dropping the project from scheduling.
+    """
+    value = raw.get(name)
+    if value is None:
+        return DEFAULT_CADENCE_HOURS
+    bounds = Manifest.model_fields[name].metadata
+    lo = next(m.ge for m in bounds if hasattr(m, "ge"))
+    hi = next(m.le for m in bounds if hasattr(m, "le"))
+    try:
+        hours = int(value)
+    except (TypeError, ValueError):
+        hours = -1
+    if not lo <= hours <= hi:
+        logger.warning("invalid %s=%r; using %d", name, value, DEFAULT_CADENCE_HOURS)
+        return DEFAULT_CADENCE_HOURS
+    return hours
+
+
+def load_scheduler_inputs() -> SchedulerInputs:
+    """Read every tenant project and the decision/run counts the scheduler
+    needs. Unscoped (it spans tenants); the founder is excluded."""
+    from minions.db.connection import connect
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT tp.tenant_id, tp.project, tp.created_at, tp.manifest_json
+            FROM tenant_projects tp
+            JOIN tenants t ON t.tenant_id = tp.tenant_id
+            WHERE NOT t.founder
+            """
+        )
+        project_rows = cur.fetchall()
+        cur.execute(
+            """
+            SELECT tenant_id, project, MAX(sprint_number)
+            FROM decisions
+            WHERE status = 'pending' AND sprint_number IS NOT NULL
+              AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+            GROUP BY tenant_id, project
+            """
+        )
+        pending = {(r[0], r[1]): int(r[2]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT tenant_id, project, MAX(resolved_at)
+            FROM decisions
+            WHERE status <> 'pending' AND sprint_number IS NOT NULL
+              AND resolved_at IS NOT NULL
+            GROUP BY tenant_id, project
+            """
+        )
+        resolved = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT d.tenant_id, COUNT(*)
+            FROM decisions d
+            WHERE d.status = 'approved'
+              AND COALESCE(d.payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+              AND NOT EXISTS (
+                  SELECT 1 FROM engineer_runs er WHERE er.decision_id = d.id::text
+              )
+            GROUP BY d.tenant_id
+            """
+        )
+        approved = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT tenant_id, COUNT(*)
+            FROM engineer_runs
+            WHERE pr_url IS NOT NULL AND (pr_state IS NULL OR pr_state = 'open')
+            GROUP BY tenant_id
+            """
+        )
+        unmerged = {r[0]: int(r[1]) for r in cur.fetchall()}
+
+    projects: list[ProjectInput] = []
+    tenant_ids: list[UUID] = []
+    for tenant_id, project, created_at, manifest_json in project_rows:
+        raw = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
+        projects.append(
+            ProjectInput(
+                tenant_id=tenant_id,
+                project=project,
+                created_at=created_at,
+                planning_cadence_hours=cadence_hours(raw, "planning_cadence_hours"),
+                scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
+                pending_proposal_sprint=pending.get((tenant_id, project)),
+                last_proposal_resolved_at=resolved.get((tenant_id, project)),
+            )
+        )
+        if tenant_id not in tenant_ids:
+            tenant_ids.append(tenant_id)
+
+    tenants = [
+        TenantInput(
+            tenant_id=tid,
+            approved_unexecuted=approved.get(tid, 0),
+            unmerged_runs=unmerged.get(tid, 0),
+        )
+        for tid in tenant_ids
+    ]
+    return SchedulerInputs(projects=projects, tenants=tenants)
