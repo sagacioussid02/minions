@@ -23,6 +23,11 @@ A due job SHALL be claimed by at most one worker. Claiming SHALL increment
 - **WHEN** two workers call `claim_due` at the same moment over one due job
 - **THEN** exactly one of them receives it
 
+#### Scenario: Nothing waits in `running` behind a long job
+- **WHEN** three jobs are due and the first one runs for 20 minutes
+- **THEN** the other two stay `pending` until the worker finishes the first
+- **AND** none of them is reaped
+
 #### Scenario: Future jobs are not claimed
 - **WHEN** a pending job has `run_at` in the future
 - **THEN** `claim_due` does not return it

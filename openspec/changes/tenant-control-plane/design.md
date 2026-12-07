@@ -116,6 +116,8 @@ class JobStore(Protocol):
     def claim_due(self, *, worker_id: str, now: datetime, limit: int = 5) -> list[Job]: ...
         # pending AND run_at <= now, ordered by run_at; FOR UPDATE SKIP LOCKED;
         # sets running, claimed_by/at, heartbeat_at=now, attempts += 1. Runs UNSCOPED. [A4]
+        # The worker always calls it with limit=1 [A19]: a claimed job must be the
+        # one being heartbeated, or it is reaped while it waits behind a long run.
     def reap_stale(self, *, now: datetime, stale_after: timedelta = timedelta(minutes=15)) -> int: ...
         # running with heartbeat_at < now - stale_after → pending (or dead if attempts ≥ max)
     def heartbeat(self, job_id: UUID) -> None: ...
@@ -232,6 +234,12 @@ Rules for every handler:
   and "attempt n of max") and `job_dead` (with the error). On `job_dead`,
   also notify the operator through the existing notifier, which falls back
   to the console.
+- **One job at a time [A19].** Each loop iteration claims one job
+  (`limit=1`), runs it, and only then claims the next. A batch claim would
+  leave jobs 2–5 `running` with a frozen heartbeat while job 1, for example
+  a 10-minute engineer run, executes. Past 15 minutes they would be reaped
+  without ever running: attempts burned, and another worker free to claim
+  them. Parallelism comes from multiple worker runs, not from batching.
 - **Time budget.** `--once` stops claiming new jobs once `--max-seconds`
   (default 1200) has elapsed, finishes the job it is running, and exits 0.
   It exits non-zero only on the worker's own errors, never on a job
@@ -299,6 +307,7 @@ Rules for every handler:
 | A16 | Budget throttling counts as success. | Sandbox tenants hit the $2 cap within hours at 1-hour cadence. |
 | A17 | Planning is idempotent through `source_job_id`. | A retry after a partial success would duplicate the proposal. |
 | A18 | Enqueue, then a best-effort wake dispatch. | A 5-minute cron (often delayed 10–30 min) would make approval → PR slower than today. Owner decision. |
+| A19 | The worker claims one job per loop iteration (`limit=1`). | With a batch claim, the jobs waiting behind a long run keep a frozen heartbeat and are reaped without running (review of #215). |
 
 ## Runner, concurrency and cutover
 

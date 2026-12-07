@@ -21,10 +21,17 @@ Chunk 0 (contracts) ── Chunk 1 WS1 store ──┬── Chunk 2 WS2 schedul
                                            └── Chunk 5 WS5 HQ ─────────┘
 ```
 
+**Critical path: Chunk 3 (worker).** Everything else parallelizes around the
+fake store, but cutover and acceptance stack behind the worker. Chunk 3
+therefore starts on Dec 8 against `FakeJobStore` (from Chunk 1's first
+commit), not after Chunk 1 merges. A slip anywhere lands in the Dec 12–14
+buffer.
+
 | Day | Target |
 |---|---|
-| Dec 7 | Chunk 0 merged; Chunk 1 in review. Chunks 2, 4 and 5 start against the fake store and the C1 schema |
-| Dec 8–9 | Chunks 1, 2, 4 and 5 merged; Chunk 3 in review |
+| Dec 7 | Chunk 0 merged; Chunk 1 in review, with `jobs/models.py` and `jobs/fake.py` pushed first |
+| Dec 8 | Chunks 2, 3, 4 and 5 all in progress against the fake store and the C1 schema |
+| Dec 9 | Chunks 1, 2, 4 and 5 merged; Chunk 3 in review |
 | Dec 10 | Chunk 3 merged; Chunk 6 cutover on a test tenant |
 | Dec 11 | Chunk 7 acceptance run; fixes |
 | Dec 12–14 | Buffer: second acceptance run on a clean tenant; minionsy migrated |
@@ -37,8 +44,10 @@ Chunk 0 (contracts) ── Chunk 1 WS1 store ──┬── Chunk 2 WS2 schedul
 Owner: the epic owner. Files: `openspec/changes/tenant-control-plane/**`.
 
 - [ ] 0.1 Review and merge this OpenSpec. `design.md` is the contract.
-- [ ] 0.2 Post the amendments table (A1–A18) on #212 so implementers see it
-      next to the PDF.
+- [ ] 0.2 Post on #212 that `design.md`'s amendments table (A1–A19) is
+      canonical and supersedes the earlier "Design v2" comment's list,
+      including its numbering, and that A8 (manifest fields in WS2) replaces
+      that comment's WS7.
 - [ ] 0.3 Decide where the acceptance tenant lives: a paid-plan tenant, or a
       free tenant with `sandbox_budget_usd` raised for the test.
 
@@ -131,8 +140,8 @@ Owns `src/minions/scheduled/worker.py`, the `worker` command in
 `src/minions/__main__.py` (the only chunk touching `__main__.py`), and
 `tests/test_worker.py`.
 
-- [ ] 3.1 `minions worker [--once] [--worker-id ID] [--max-seconds 1200]
-      [--limit 5]`. It refuses to start without a database URL.
+- [ ] 3.1 `minions worker [--once] [--worker-id ID] [--max-seconds 1200]`.
+      The loop claims with `limit=1` per iteration (A19). It refuses to start without a database URL.
       `--worker-id` defaults to `gha-<run_id>` or `<hostname>-<pid>`.
 - [ ] 3.2 Each run, in order:
   1. `_apply_pending_migrations()` (from #208);
@@ -167,6 +176,8 @@ Owns `src/minions/scheduled/worker.py`, the `worker` command in
   - a retry finds `source_job_id` and does not re-plan;
   - a busy lock → defer, with the attempt refunded;
   - `--once` drains only due jobs and exits;
+  - jobs are claimed one at a time: with three due jobs, two are still
+    `pending` while the first runs (A19);
   - `--max-seconds` stops claiming;
   - migrations are applied first.
 - [ ] 3.8 A manual end-to-end check on a test tenant (not CI): a due
