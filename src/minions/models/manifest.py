@@ -239,6 +239,13 @@ class Manifest(BaseModel):
     # existing monthly_budget_usd cap still applies). See budget.evaluate().
     sandbox_budget_usd: float | None = None
 
+    # Per-project ritual cadence for tenants (control plane, epic #212, C3).
+    # Interval-based: the next run is the previous one plus this many hours.
+    # Only the job scheduler (scheduled/scheduler.py) reads them; founder
+    # projects keep their workflow crons. v1 sets them by SQL for test tenants.
+    planning_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+    scrum_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+
     risk_thresholds: dict[str, Any] | None = None
 
     dossier: DossierConfig = Field(default_factory=DossierConfig)
