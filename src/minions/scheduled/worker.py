@@ -1,0 +1,406 @@
+"""Tenant job worker: claims due jobs and runs them (epic #212, WS3).
+
+Contract: ``openspec/changes/tenant-control-plane/design.md`` C5.
+
+One ``run_worker_once`` pass, which is what ``minions worker --once`` runs:
+
+1. ``materialize`` (the scheduler) keeps the next occurrences queued. A
+   scheduler failure is reported but does not stop due jobs from running.
+2. ``reap_stale`` returns jobs from dead workers to the queue.
+3. Claim **one** job (A19), run it, finish it, then claim the next, until
+   nothing is due or the time budget is spent.
+
+Each job runs inside ``tenant_scope``, with a heartbeat thread beating every
+60 s, because crew calls block the main thread. Handlers report through
+exceptions:
+
+* ``JobFailedError`` (or any other exception) is a failed attempt: retry with
+  backoff, or dead.
+* ``JobDeferredError`` means "not now, not my fault" (the tenant's execute lock is
+  busy): the attempt is refunded.
+* Returning a string completes the job with that ``outcome`` note.
+
+The ritual entry points catch per-project errors and *return* them, so the
+handlers here translate an ``error`` outcome into ``JobFailedError`` (A14), while
+budget throttling counts as success (A16). Every outcome writes an activity
+row, and a dead job also notifies the operator.
+
+The concrete entry points are injected by the ``worker`` CLI command. This
+module only imports the database for the small helpers at the bottom.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+from uuid import UUID
+
+from minions.activity import ActivityEntry
+from minions.db.connection import tenant_scope
+from minions.jobs.models import Job, JobKind, JobLostError, JobStatus
+from minions.jobs.store import JobStore
+
+logger = logging.getLogger(__name__)
+
+HEARTBEAT_INTERVAL_SECONDS = 60.0
+EXECUTE_LOCK_RETRY = timedelta(minutes=2)
+DEFAULT_MAX_SECONDS = 1200
+
+
+class JobFailedError(Exception):
+    """A handler's work failed in a way the job should retry."""
+
+
+class JobDeferredError(Exception):
+    """A handler cannot run yet for reasons that aren't the job's fault."""
+
+    def __init__(self, reason: str, delay: timedelta = EXECUTE_LOCK_RETRY) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.delay = delay
+
+
+Handler = Callable[[Job], str | None]
+
+
+class Notifier(Protocol):
+    def notify_text(self, *, subject: str, body: str) -> None: ...
+
+
+@dataclass
+class WorkerDeps:
+    store: JobStore
+    handlers: Mapping[JobKind, Handler]
+    materialize: Callable[[datetime], Any] | None = None
+    record_activity: Callable[[ActivityEntry], None] | None = None
+    notifier: Notifier | None = None
+    clock: Callable[[], datetime] = field(default=lambda: datetime.now(tz=UTC))
+    monotonic: Callable[[], float] = time.monotonic
+    heartbeat_interval: float = HEARTBEAT_INTERVAL_SECONDS
+    allow_forced_errors: bool = False
+
+
+@dataclass
+class JobResult:
+    job_id: UUID
+    kind: JobKind
+    tenant_id: UUID
+    project: str | None
+    status: str  # succeeded | retrying | dead | deferred | lost
+    detail: str | None = None
+
+
+@dataclass
+class WorkerReport:
+    results: list[JobResult] = field(default_factory=list)
+    materialize_error: str | None = None
+    reaped: int = 0
+    stopped_for_time: bool = False
+
+    def count(self, status: str) -> int:
+        return sum(1 for r in self.results if r.status == status)
+
+
+# ---- the loop ----------------------------------------------------------------
+
+
+def run_worker_once(
+    deps: WorkerDeps, *, worker_id: str, max_seconds: float = DEFAULT_MAX_SECONDS
+) -> WorkerReport:
+    """Drain the jobs that are due now, one at a time, within ``max_seconds``."""
+    report = WorkerReport()
+    started = deps.monotonic()
+
+    if deps.materialize is not None:
+        try:
+            deps.materialize(deps.clock())
+        except Exception as e:  # noqa: BLE001 — due jobs still run
+            logger.exception("scheduler failed")
+            report.materialize_error = f"{type(e).__name__}: {e}"
+
+    report.reaped = deps.store.reap_stale(now=deps.clock())
+
+    while True:
+        if deps.monotonic() - started >= max_seconds:
+            report.stopped_for_time = True
+            break
+        claimed = deps.store.claim_due(worker_id=worker_id, now=deps.clock(), limit=1)
+        if not claimed:
+            break
+        report.results.append(_run_job(deps, claimed[0], worker_id))
+    return report
+
+
+def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
+    def result(status: str, detail: str | None = None) -> JobResult:
+        return JobResult(job.id, job.kind, job.tenant_id, job.project, status, detail)
+
+    stop = threading.Event()
+    beat = threading.Thread(
+        target=_heartbeat_loop,
+        args=(deps, job.id, worker_id, stop),
+        name=f"heartbeat-{job.id}",
+        daemon=True,
+    )
+    beat.start()
+    try:
+        try:
+            outcome = _invoke(deps, job)
+        except JobDeferredError as deferred:
+            deps.store.defer(
+                job.id,
+                deps.clock() + deferred.delay,
+                reason=f"deferred: {deferred.reason}",
+                worker_id=worker_id,
+            )
+            return result("deferred", deferred.reason)
+        except Exception as e:  # noqa: BLE001 — every failure is recorded on the job
+            error = str(e) if isinstance(e, JobFailedError) else f"{type(e).__name__}: {e}"
+            failed = deps.store.fail(job.id, error, now=deps.clock(), worker_id=worker_id)
+            dead = failed.status == JobStatus.DEAD
+            _record(deps, failed, "job_dead" if dead else "job_retrying", error=failed.last_error)
+            if dead:
+                _notify_dead(deps, failed)
+            return result("dead" if dead else "retrying", failed.last_error)
+        deps.store.complete(job.id, outcome, worker_id=worker_id, now=deps.clock())
+        _record(deps, job, "job_succeeded", outcome=outcome)
+        return result("succeeded", outcome)
+    except JobLostError as lost:
+        # Reaped while running (heartbeat missed); another worker may own it now.
+        logger.warning("job %s lost: %s", job.id, lost)
+        return result("lost", str(lost))
+    finally:
+        stop.set()
+        beat.join(timeout=5)
+
+
+def _invoke(deps: WorkerDeps, job: Job) -> str | None:
+    forced = job.payload.get("force_error")
+    if forced and deps.allow_forced_errors:
+        # Acceptance-test hook (tasks.md 3.3a): only honoured when the worker
+        # runs with MINIONS_ALLOW_FORCED_JOB_ERRORS=1.
+        raise JobFailedError(str(forced))
+    handler = deps.handlers.get(job.kind)
+    if handler is None:
+        raise JobFailedError(f"no handler for job kind {job.kind}")
+    with tenant_scope(str(job.tenant_id)):
+        return handler(job)
+
+
+def _heartbeat_loop(deps: WorkerDeps, job_id: UUID, worker_id: str, stop: threading.Event) -> None:
+    while not stop.wait(deps.heartbeat_interval):
+        try:
+            deps.store.heartbeat(job_id, worker_id=worker_id, now=deps.clock())
+        except JobLostError:
+            return
+        except Exception:  # noqa: BLE001 — a missed beat is retried next interval
+            logger.warning("heartbeat for job %s failed", job_id, exc_info=True)
+
+
+def _record(
+    deps: WorkerDeps,
+    job: Job,
+    event: str,
+    *,
+    outcome: str | None = None,
+    error: str | None = None,
+) -> None:
+    if deps.record_activity is None:
+        return
+    extra: dict[str, Any] = {
+        "job_id": str(job.id),
+        "kind": job.kind.value,
+        "attempt": job.attempts,
+        "max_attempts": job.max_attempts,
+    }
+    if outcome:
+        extra["outcome"] = outcome
+    if event == "job_retrying":
+        extra["next_run_at"] = job.run_at.isoformat()
+    try:
+        deps.record_activity(
+            ActivityEntry(
+                timestamp=deps.clock(),
+                event=event,  # type: ignore[arg-type]
+                run_id=f"job-{job.id}-{job.attempts}",
+                crew=f"job:{job.kind.value}",
+                project=job.project or "",
+                decision_id=str(job.payload.get("decision_id") or ""),
+                agents=(),
+                error=error,
+                tenant_id=str(job.tenant_id),
+                extra=extra,
+            )
+        )
+    except Exception:  # noqa: BLE001 — the queue row is the record of truth
+        logger.warning("could not write activity for job %s", job.id, exc_info=True)
+
+
+def _notify_dead(deps: WorkerDeps, job: Job) -> None:
+    if deps.notifier is None:
+        return
+    subject = f"[minions] job dead: {job.kind.value} for {job.project or job.tenant_id}"
+    body = (
+        f"A tenant job ran out of retries and needs attention.\n\n"
+        f"job:     {job.id}\n"
+        f"tenant:  {job.tenant_id}\n"
+        f"project: {job.project or '-'}\n"
+        f"kind:    {job.kind.value}\n"
+        f"tries:   {job.attempts} of {job.max_attempts}\n\n"
+        f"last error:\n{job.last_error or '(none)'}\n"
+    )
+    try:
+        deps.notifier.notify_text(subject=subject, body=body)
+    except Exception:  # noqa: BLE001 — never let a notification failure lose the job state
+        logger.warning("could not notify about dead job %s", job.id, exc_info=True)
+
+
+# ---- handlers ---------------------------------------------------------------
+
+
+def _manifest_key(job: Job) -> str:
+    if not job.project:
+        raise JobFailedError(f"{job.kind.value} job has no project")
+    return f"{job.tenant_id}:{job.project}"
+
+
+def make_planning_handler(
+    *,
+    run_planning: Callable[[list[str], str], Any],
+    pending_proposal: Callable[[UUID, str], int | None],
+    already_planned: Callable[[UUID], bool],
+) -> Handler:
+    """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport."""
+
+    def handle(job: Job) -> str | None:
+        key = _manifest_key(job)
+        assert job.project is not None
+        sprint = pending_proposal(job.tenant_id, job.project)
+        if sprint is not None:
+            return f"skipped: proposal pending (Sprint {sprint})"
+        if already_planned(job.id):
+            return "skipped: already planned by an earlier attempt"
+        report = run_planning([key], str(job.id))
+        outcomes = list(getattr(report, "outcomes", []))
+        if not outcomes:
+            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+        errors = [o for o in outcomes if o.status == "error"]
+        if errors:
+            raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
+        o = outcomes[0]
+        if o.status == "submitted":
+            return f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
+        return f"{o.status}: {o.error}" if o.error else o.status
+
+    return handle
+
+
+def make_scrum_handler(*, run_scrum: Callable[[list[str]], Any]) -> Handler:
+    def handle(job: Job) -> str | None:
+        report = run_scrum([_manifest_key(job)])
+        outcomes = list(getattr(report, "outcomes", []))
+        if not outcomes:
+            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+        errors = [o for o in outcomes if o.status == "error"]
+        if errors:
+            raise JobFailedError("; ".join(o.error or "scrum failed" for o in errors))
+        return "recorded"
+
+    return handle
+
+
+def make_execute_handler(
+    *,
+    tenant_projects: Callable[[UUID], list[str]],
+    execute: Callable[[list[str]], Any],
+    lock: Callable[[UUID], AbstractContextManager[bool]],
+) -> Handler:
+    """One tenant's execute pass under the tenant's advisory lock (A15)."""
+
+    def handle(job: Job) -> str | None:
+        projects = tenant_projects(job.tenant_id)
+        if not projects:
+            return "skipped: tenant has no projects"
+        with lock(job.tenant_id) as acquired:
+            if not acquired:
+                raise JobDeferredError("another execute pass holds this tenant's lock")
+            report = execute([f"{job.tenant_id}:{p}" for p in projects])
+        errored = [o for o in report.outcomes if o.status == "error"]
+        if errored:
+            raise JobFailedError(
+                "; ".join(f"{o.project}: {o.reason or 'engineer run failed'}" for o in errored)
+            )
+        return f"executed {report.executed}, skipped {report.skipped}, throttled {report.throttled}"
+
+    return handle
+
+
+def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
+    def handle(job: Job) -> str | None:
+        report = sync(job.tenant_id)
+        changed = getattr(report, "changed", 0)
+        errors = getattr(report, "errors", 0)
+        return f"synced: {changed} changed, {errors} errors"
+
+    return handle
+
+
+# ---- database helpers (used by the CLI wiring) ------------------------------------
+
+
+def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
+    """Highest pending sprint proposal number for the project, if any."""
+    from minions.db.connection import connect
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT MAX(sprint_number) FROM decisions
+            WHERE tenant_id = %s AND project = %s AND status = 'pending'
+              AND sprint_number IS NOT NULL
+            """,
+            (str(tenant_id), project),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def planned_by_job(job_id: UUID) -> bool:
+    """Whether a decision already records ``job_id`` as its source (A17)."""
+    from minions.db.connection import connect
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM decisions WHERE payload->>'source_job_id' = %s LIMIT 1",
+            (str(job_id),),
+        )
+        return cur.fetchone() is not None
+
+
+@contextmanager
+def tenant_execute_lock(tenant_id: UUID) -> Iterator[bool]:
+    """Hold the tenant's execute lock for the duration of the block (A15).
+
+    A *transaction*-scoped advisory lock, held by keeping one transaction open
+    for the whole pass. Session-scoped locks are unreliable behind Neon's
+    pooled (PgBouncer, transaction-mode) endpoint; a transaction pins its
+    connection, so this works with or without the pooler. Yields False when
+    another pass already holds the lock.
+    """
+    from minions.db.connection import connect
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"{tenant_id}:execute_approved",),
+        )
+        row = cur.fetchone()
+        acquired = bool(row and row[0])
+        yield acquired
+        # Leaving the block ends the transaction, which releases the lock.
