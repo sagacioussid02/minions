@@ -132,6 +132,7 @@ export type ActivityEvent = z.infer<typeof ActivityEventSchema>;
 export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
+  lifetime_usd: z.number(),
   week_cap_usd: z.number(),
   fraction_of_week_cap: z.number(),
   sandbox_limits: z.array(z.object({

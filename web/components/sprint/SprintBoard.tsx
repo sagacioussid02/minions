@@ -153,7 +153,7 @@ const WINDOW_VALUES = new Set<SprintWindow>(WINDOW_OPTIONS.map((o) => o.value));
 export function SprintBoard({
   initial,
   initialProject = null,
-  initialWindow = "this_week",
+  initialWindow = "last_30d",
 }: {
   initial: Board;
   initialProject?: string | null;
@@ -181,7 +181,7 @@ export function SprintBoard({
   const tab = searchParams.get("project"); // null = All
   const windowParam = searchParams.get("window") as SprintWindow | null;
   const window: SprintWindow =
-    windowParam && WINDOW_VALUES.has(windowParam) ? windowParam : "this_week";
+    windowParam && WINDOW_VALUES.has(windowParam) ? windowParam : "last_30d";
   const view: "swimlane" | "board" =
     searchParams.get("view") === "board" ? "board" : "swimlane";
   const ownerFilter = searchParams.get("agent");
@@ -193,7 +193,7 @@ export function SprintBoard({
   const setTab = (p: string | null) =>
     setParams((sp) => (p ? sp.set("project", p) : sp.delete("project")));
   const setWindow = (w: SprintWindow) =>
-    setParams((sp) => (w === "this_week" ? sp.delete("window") : sp.set("window", w)));
+    setParams((sp) => (w === "last_30d" ? sp.delete("window") : sp.set("window", w)));
   const setView = (v: "swimlane" | "board") =>
     setParams((sp) => (v === "swimlane" ? sp.delete("view") : sp.set("view", v)));
   const setOwnerFilter = (v: string | null) =>

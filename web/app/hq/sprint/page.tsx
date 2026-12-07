@@ -29,7 +29,7 @@ export default async function SprintPage({
   const windowParam = typeof sp.window === "string" ? sp.window : "";
   const window = WINDOWS.has(windowParam as SprintWindow)
     ? (windowParam as SprintWindow)
-    : "this_week";
+    : "last_30d";
   const board = await listSprintBoard(project ?? undefined, window);
   return (
     <div className="relative flex min-h-screen flex-col">
