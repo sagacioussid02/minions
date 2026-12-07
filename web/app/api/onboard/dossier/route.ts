@@ -3,6 +3,7 @@ import { getCurrentTenant } from "@/lib/tenant";
 import { saveOnboardingStep } from "@/lib/onboarding";
 import { sql } from "@/lib/db";
 import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
+import { dispatchViaActions, enqueueJob, ritualKey, wakeWorker } from "@/lib/jobs";
 
 type DossierAnswers = {
   project: string;
@@ -32,9 +33,10 @@ function composeMarkdown(a: DossierAnswers): string {
 
 /**
  * Step C submit (P8): writes a dossier_drafts row per project from the
- * operator's Q&A answers, marks onboarding complete, and dispatches the
- * tenant_bootstrap GitHub Action so the crew starts planning immediately
- * instead of waiting for Monday's cron.
+ * operator's Q&A answers, marks onboarding complete, and queues the first
+ * planning and scrum jobs for every project so the crew starts right away
+ * (control plane C6/A12). The jobs share the scheduler's dedupe keys, so the
+ * scheduler treats them as the first occurrence and never double-plans.
  */
 export async function POST(req: NextRequest) {
   const tenant = await getCurrentTenant();
@@ -81,10 +83,43 @@ export async function POST(req: NextRequest) {
 
   await saveOnboardingStep(tenant.tenant_id, "complete", {});
 
-  // Kick off the tenant's first real sprint now instead of waiting for the
-  // Monday cron. Best-effort: a dispatch failure shouldn't block onboarding
-  // completion — the founder can always trigger it manually.
-  await dispatchTenantWorkflow("tenant_bootstrap.yml", { tenant_id: tenant.tenant_id });
+  // Queue the first planning and scrum for every project, due now. These
+  // rows are durable: a failed wake below only delays them to the next
+  // dispatcher tick. A failed insert is reported, never swallowed.
+  let queued = 0;
+  let failed = 0;
+  for (const { project } of owned) {
+    for (const kind of ["weekly_planning", "scrum"] as const) {
+      try {
+        await enqueueJob(db, {
+          tenantId: tenant.tenant_id,
+          kind,
+          project,
+          dedupeKey: ritualKey(tenant.tenant_id, project, kind),
+          payload: { source: "onboarding" },
+        });
+        queued++;
+      } catch (err) {
+        failed++;
+        console.error(`[onboard] could not queue ${kind} for ${project}`, err);
+      }
+    }
+  }
 
-  return NextResponse.json({ ok: true });
+  if (dispatchViaActions()) {
+    // Cutover fallback: the pre-queue bootstrap run.
+    await dispatchTenantWorkflow("tenant_bootstrap.yml", { tenant_id: tenant.tenant_id });
+  } else if (queued > 0) {
+    await wakeWorker();
+  }
+
+  if (failed > 0) {
+    return NextResponse.json({
+      ok: true,
+      jobs: { queued, failed },
+      warning:
+        "Onboarding is complete, but the crew's first sprint could not be fully queued. Its regular schedule will start it.",
+    });
+  }
+  return NextResponse.json({ ok: true, jobs: { queued, failed } });
 }

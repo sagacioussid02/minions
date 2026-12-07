@@ -1,0 +1,85 @@
+/**
+ * Web side of the tenant job queue (epic #212, WS4). Contract:
+ * openspec/changes/tenant-control-plane/design.md, C1 and C6.
+ *
+ * Approvals and onboarding insert jobs into Postgres in the same request.
+ * The row is the durable record of intent: once inserted, the work happens
+ * even if every dispatch after it fails. After the insert, a best-effort
+ * "wake" dispatch of dispatcher.yml starts a worker now instead of at the
+ * next 5-minute tick (A18).
+ *
+ * The dedupe keys below must match src/minions/jobs/models.py character for
+ * character; web/scripts/jobs-enqueue-test.cjs pins both.
+ */
+import { dispatchTenantWorkflow } from "./actions-dispatch";
+
+export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync";
+
+export function ritualKey(tenantId: string, project: string, kind: "weekly_planning" | "scrum"): string {
+  return `${tenantId}:${project}:${kind}`;
+}
+
+export function executeKey(tenantId: string, decisionId: string): string {
+  return `${tenantId}:execute_approved:${decisionId}`;
+}
+
+type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+
+export type EnqueueInput = {
+  tenantId: string;
+  kind: JobKind;
+  project: string | null;
+  dedupeKey: string;
+  payload?: Record<string, unknown>;
+};
+
+export type EnqueueResult = { id: string; created: boolean };
+
+/**
+ * Insert a job due now, or return the active job that already has this
+ * dedupe key (a double-click, or onboarding submitted twice). Throws on a
+ * database error: callers must report that, never swallow it.
+ */
+export async function enqueueJob(
+  db: Sql,
+  input: EnqueueInput,
+  attempt = 1,
+): Promise<EnqueueResult> {
+  const inserted = (await db`
+    INSERT INTO jobs (tenant_id, project, kind, run_at, dedupe_key, payload)
+    VALUES (
+      ${input.tenantId}::uuid, ${input.project}, ${input.kind}, NOW(),
+      ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb
+    )
+    ON CONFLICT (dedupe_key)
+      WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')
+      DO NOTHING
+    RETURNING id::text
+  `) as Array<{ id: string }>;
+  if (inserted.length > 0) return { id: inserted[0].id, created: true };
+
+  const existing = (await db`
+    SELECT id::text FROM jobs
+    WHERE tenant_id = ${input.tenantId}::uuid
+      AND dedupe_key = ${input.dedupeKey}
+      AND status IN ('pending', 'running')
+  `) as Array<{ id: string }>;
+  if (existing.length > 0) return { id: existing[0].id, created: false };
+  // The active job finished between the two statements: queue a fresh one.
+  if (attempt >= 3) throw new Error(`could not enqueue job ${input.dedupeKey}`);
+  return enqueueJob(db, input, attempt + 1);
+}
+
+/** Old behaviour: dispatch the pre-queue workflows instead of the wake. */
+export function dispatchViaActions(): boolean {
+  return process.env.MINIONS_DISPATCH_VIA_ACTIONS === "1";
+}
+
+/**
+ * Ask Actions to start a worker now. Best-effort: a failure is logged by
+ * dispatchTenantWorkflow and otherwise ignored, because the queued job runs
+ * at the next dispatcher tick either way.
+ */
+export async function wakeWorker(): Promise<boolean> {
+  return dispatchTenantWorkflow("dispatcher.yml", {});
+}

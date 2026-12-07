@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { approveDecision, recordEngineerDispatch } from "@/lib/mutations";
 import { getCurrentTenant } from "@/lib/tenant";
 import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
+import { sql } from "@/lib/db";
+import { dispatchViaActions, enqueueJob, executeKey, wakeWorker } from "@/lib/jobs";
 
 export const dynamic = "force-dynamic";
 
@@ -31,31 +33,59 @@ export async function POST(
       );
     }
 
-    // Tenant approvals dispatch a tenant-scoped execute-approved sweep
-    // immediately, so the real draft PR appears in minutes. The founder's own
-    // approvals ride the org repo's Mon/Wed/Fri cron, so no dispatch there.
-    // The outcome is stored on the decision so the card keeps showing it
-    // (#197). A failed dispatch is not lost: the hourly tenant sweep picks
-    // up every approved, unexecuted tenant decision.
+    // Tenant approvals queue an execute_approved job in this request (C6).
+    // The job row is the durable record: it runs even if everything after
+    // this insert fails. Then a best-effort wake starts a worker now (A18);
+    // with MINIONS_DISPATCH_VIA_ACTIONS=1 the pre-queue workflow is
+    // dispatched instead (cutover fallback). The founder's approvals ride
+    // the org repo's crons and are unchanged.
     const tenant = await getCurrentTenant();
     if (!tenant.founder) {
-      const dispatched = await dispatchTenantWorkflow("tenant_execute_approved.yml", {
-        tenant_id: tenant.tenant_id,
-      });
+      let queued = true;
       try {
-        await recordEngineerDispatch(id, dispatched);
+        await enqueueJob(sql(), {
+          tenantId: tenant.tenant_id,
+          kind: "execute_approved",
+          project: null,
+          dedupeKey: executeKey(tenant.tenant_id, id),
+          payload: { decision_id: id, source: "approval" },
+        });
+      } catch (err) {
+        queued = false;
+        console.error("[approve] could not queue the engineer run", err);
+      }
+
+      const dispatched = dispatchViaActions()
+        ? await dispatchTenantWorkflow("tenant_execute_approved.yml", {
+            tenant_id: tenant.tenant_id,
+          })
+        : queued && (await wakeWorker());
+      try {
+        await recordEngineerDispatch(id, queued || dispatched);
       } catch (err) {
         // The approval itself is saved; the card falls back to the backstop text.
         console.error("[approve] could not record dispatch state", err);
       }
-      if (!dispatched) {
+
+      if (!queued) {
         return NextResponse.json({
           ok: true,
           id,
+          job: "failed",
+          warning:
+            "Approval saved, but the engineer run could not be queued. The hourly safety-net sweep will pick it up.",
+        });
+      }
+      if (dispatchViaActions() && !dispatched) {
+        return NextResponse.json({
+          ok: true,
+          id,
+          job: "queued",
           warning:
             "Approval saved. The engineer run could not be started right away; the hourly backstop sweep will pick it up.",
         });
       }
+      return NextResponse.json({ ok: true, id, job: "queued" });
     }
 
     return NextResponse.json({ ok: true, id });
