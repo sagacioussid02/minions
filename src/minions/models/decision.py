@@ -25,6 +25,7 @@ class DecisionType(StrEnum):
     BUDGET_RAISE = "budget_raise"
     PORTFOLIO_REVIEW = "portfolio_review"
     DOSSIER_REFRESH = "dossier_refresh"
+    CHARTER = "charter"
     OTHER = "other"
 
 
