@@ -992,6 +992,8 @@ function Card({
 }) {
   const qc = useQueryClient();
   const [approvalNote, setApprovalNote] = useState("");
+  const [showReject, setShowReject] = useState(false);
+  const [rejectReason, setRejectReason] = useState("operator rejected");
   const projectColor = colorFor(card.project);
   const ageLabel = formatAgeMinutes(card.age_minutes);
 
@@ -1163,10 +1165,7 @@ function Card({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => {
-                      const reason = prompt("Reason for rejecting?", "operator rejected");
-                      if (reason !== null) reject.mutate(reason);
-                    }}
+                    onClick={() => setShowReject(true)}
                     className="rounded-md bg-[var(--state-danger)]/15 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[var(--state-danger)] hover:bg-[var(--state-danger)]/25 disabled:opacity-40"
                   >
                     Reject
@@ -1183,6 +1182,38 @@ function Card({
                   Auto-merge
                 </button>
               )}
+            </div>
+          )}
+          {showReject && card.column === "awaiting_you" && (
+            <div className="mt-2 rounded-md border border-[var(--state-danger)]/40 bg-[var(--state-danger)]/5 p-2">
+              <label className="block text-xs text-[var(--text-muted)]">
+                Reason for rejecting?
+                <input
+                  type="text"
+                  value={rejectReason}
+                  onChange={(event) => setRejectReason(event.target.value)}
+                  maxLength={500}
+                  className="mt-1 w-full rounded border border-[var(--line)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-primary)]"
+                />
+              </label>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => reject.mutate(rejectReason.trim() || "operator rejected")}
+                  className="rounded-md bg-[var(--state-danger)]/15 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[var(--state-danger)] hover:bg-[var(--state-danger)]/25 disabled:opacity-40"
+                >
+                  Confirm reject
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setShowReject(false)}
+                  className="rounded-md bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           )}
           {errMsg && (
