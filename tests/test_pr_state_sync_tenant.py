@@ -237,3 +237,43 @@ def test_backfilled_stub_keeps_the_decisions_tenant(tmp_path: Path) -> None:
     assert stub is not None
     assert stub.tenant_id == TENANT
     assert stub.pr_state == "merged"
+
+
+def test_a_run_hidden_by_rls_does_not_sink_the_whole_sync(tmp_path: Path) -> None:
+    """A tenant decision whose run was filed under another tenant can't be
+    rebuilt (the hidden row owns the key). That one rebuild fails; the sync
+    carries on with every other PR instead of failing outright."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    store.update(_record(tenant_id=TENANT))
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    hidden = Decision(
+        project="hello-minions",
+        type=DecisionType.FEATURE,
+        summary="Sprint 1 proposal for hello-minions",
+        rationale="r",
+        diff_or_plan="p",
+        risk="low",
+        proposer_role="manager",
+        proposer_agent_id="manager@hello-minions",
+        status=DecisionStatus.EXECUTED,
+        pr_url="https://github.com/minionsy/hello-minions/pull/9",
+        tenant_id=TENANT,
+    )
+    decisions.save(hidden)
+    real_update = store.update
+
+    def update(record: EngineerRunRecord) -> EngineerRunRecord:
+        if record.decision_id == str(hidden.id):
+            raise RuntimeError("new row violates row-level security policy")
+        return real_update(record)
+
+    store.update = update  # type: ignore[method-assign]
+    seen: list[str] = []
+    report = sync_pr_status(
+        store=store,
+        open_github_client=_merged_pr_client(seen),
+        manifests={f"{TENANT}:hello-minions": _tenant_manifest()},
+        decision_store=decisions,
+    )
+    assert [o.error for o in report.outcomes] == [None]
+    assert seen == ["/repos/minionsy/hello-minions/pulls/2"]

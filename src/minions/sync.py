@@ -156,19 +156,26 @@ def _backfill_records_from_decisions(
         pr_number = _pr_number_from_url(d.pr_url)
         if pr_number is None:
             continue
-        store.update(
-            EngineerRunRecord(
-                decision_id=str(d.id),
-                project=d.project,
-                # Without the tenant stamp a tenant decision's stub lands
-                # under the founder and never shows on the tenant's board.
-                tenant_id=d.tenant_id,
-                completed_at=datetime.now(tz=UTC),
-                pr_url=d.pr_url,
-                pr_number=pr_number,
-                branch_name=None,  # unknown — pre-store decision
+        try:
+            store.update(
+                EngineerRunRecord(
+                    decision_id=str(d.id),
+                    project=d.project,
+                    # Without the tenant stamp a tenant decision's stub lands
+                    # under the founder and never shows on the tenant's board.
+                    tenant_id=d.tenant_id,
+                    completed_at=datetime.now(tz=UTC),
+                    pr_url=d.pr_url,
+                    pr_number=pr_number,
+                    branch_name=None,  # unknown — pre-store decision
+                )
             )
-        )
+        except Exception as e:  # noqa: BLE001 — one bad row must not sink the sync
+            # Typically a run filed under another tenant, which RLS hides from
+            # this scope but which still owns the primary key (see migration
+            # 0029). The sync carries on with every other PR.
+            logger.warning("could not backfill a run record for %s: %s", d.id, e)
+            continue
         created += 1
     return created
 
