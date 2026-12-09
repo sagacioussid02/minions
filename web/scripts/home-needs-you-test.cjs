@@ -29,7 +29,8 @@ const cron = load("lib/cron-schedule.ts", {
 });
 const needs = load("lib/needs-you.ts", { "./cron-schedule": cron });
 const roles = load("lib/roles.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles });
+const errors = load("lib/error-presentation.ts");
+const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": errors });
 const vocab = load("lib/vocabulary.ts");
 const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
 const strip = load("components/home/NeedsYouStrip.tsx", {
