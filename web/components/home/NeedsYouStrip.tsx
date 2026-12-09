@@ -1,0 +1,100 @@
+import Link from "next/link";
+import { describe } from "@/lib/activity-renderer";
+import { failureHref, type NeedsYou } from "@/lib/needs-you";
+import type { CostSummary } from "@/lib/schemas";
+
+/** Cut at a word boundary, never mid-word (#244). */
+export function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+}
+
+function Tile({
+  label,
+  children,
+  tone = "muted",
+}: {
+  label: string;
+  children: React.ReactNode;
+  tone?: "muted" | "attention" | "danger";
+}) {
+  const border =
+    tone === "danger"
+      ? "border-[var(--state-danger)]/50"
+      : tone === "attention"
+        ? "border-[var(--accent)]/60"
+        : "border-[var(--line)]";
+  return (
+    <div className={`flex min-w-0 flex-col gap-1 rounded-xl border ${border} bg-[var(--bg-surface)] p-3`}>
+      <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">{label}</div>
+      <div className="min-w-0 text-sm text-[var(--text-primary)]">{children}</div>
+    </div>
+  );
+}
+
+/**
+ * Home's top strip (#243): what needs the owner, above the fold, in one row:
+ * approvals, the latest failure, the next scheduled run, spend vs cap.
+ */
+export function NeedsYouStrip({ data, cost }: { data: NeedsYou; cost: CostSummary }) {
+  const failure = data.latestFailure;
+  const spendFrac = cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0;
+  return (
+    <section aria-label="Needs you" className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <Tile label="Waiting on your approval" tone={data.pendingTotal > 0 ? "attention" : "muted"}>
+        {data.pendingTotal === 0 ? (
+          <span className="text-[var(--text-muted)]">Nothing waiting on you.</span>
+        ) : (
+          <ul className="flex flex-col gap-1">
+            {data.pending.map((p) => (
+              <li key={p.decision_id} className="truncate">
+                <Link
+                  href={`/hq/sprint?project=${encodeURIComponent(p.project)}`}
+                  className="hover:text-[var(--accent)]"
+                  title={p.summary}
+                >
+                  {p.summary}
+                </Link>
+              </li>
+            ))}
+            {data.pendingTotal > data.pending.length && (
+              <li className="text-xs text-[var(--text-muted)]">
+                <Link href="/hq/sprint" className="hover:text-[var(--accent)]">
+                  +{data.pendingTotal - data.pending.length} more on the Sprint board
+                </Link>
+              </li>
+            )}
+          </ul>
+        )}
+      </Tile>
+
+      <Tile label="Latest failure" tone={failure ? "danger" : "muted"}>
+        {failure ? (
+          <Link href={failureHref(failure)} className="block hover:text-[var(--accent)]" title={describe(failure)}>
+            {clip(describe(failure), 140)}
+          </Link>
+        ) : (
+          <span className="text-[var(--text-muted)]">No failures in the last 48 hours.</span>
+        )}
+      </Tile>
+
+      <Tile label="Next scheduled run">
+        {data.nextRun ? (
+          <>
+            <div className="truncate">{data.nextRun.label}</div>
+            <div className="text-xs text-[var(--text-muted)]">{data.nextRun.when}</div>
+          </>
+        ) : (
+          <span className="text-[var(--text-muted)]">Nothing scheduled right now.</span>
+        )}
+      </Tile>
+
+      <Tile label="Spend this week" tone={spendFrac >= 0.9 ? "danger" : "muted"}>
+        <span className="tabular-nums">${cost.week_to_date_usd.toFixed(2)}</span>
+        <span className="text-[var(--text-muted)]"> of ${cost.week_cap_usd.toFixed(0)} cap</span>
+      </Tile>
+    </section>
+  );
+}

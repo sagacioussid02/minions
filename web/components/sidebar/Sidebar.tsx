@@ -167,7 +167,6 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
-      Recorded estimates may be incomplete.
     </div>
   );
 }
