@@ -247,15 +247,15 @@ def sync_pr_status(
     # (#233). Best effort: the report already carries every error.
     by_id = {r.decision_id: r for r in store.list_all()}
     for i, outcome in enumerate(outcomes):
-        record = by_id.get(outcome.decision_id)
-        if record is None:
+        run = by_id.get(outcome.decision_id)
+        if run is None:
             continue
-        outcomes[i] = replace(outcome, pr_url=record.pr_url)
-        if outcome.error and record.sync_error != outcome.error:
+        outcomes[i] = replace(outcome, pr_url=run.pr_url)
+        if outcome.error and run.sync_error != outcome.error:
             try:
-                store.update(record.model_copy(update={"sync_error": outcome.error}))
+                store.update(run.model_copy(update={"sync_error": outcome.error}))
             except Exception:  # noqa: BLE001
-                logger.debug("could not record sync error on %s", record.decision_id)
+                logger.debug("could not record sync error on %s", run.decision_id)
 
     # Best-effort close all the clients we opened.
     for c in clients.values():
