@@ -286,3 +286,48 @@ def test_sync_pr_status_skips_records_without_pr_url(tmp_path: Path) -> None:
         manifests={"p": _make_manifest()},
     )
     assert report.outcomes == []
+
+
+def test_a_failed_refresh_is_recorded_on_the_run_and_cleared_by_the_next(tmp_path: Path) -> None:
+    """#233: HQ must be able to say a PR's state is stale."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    _saved_record(store)
+    failing = True
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if failing:
+            return httpx.Response(502, json={"message": "Bad gateway"})
+        return httpx.Response(
+            200,
+            json={
+                "number": 1,
+                "title": "x",
+                "body": "b",
+                "state": "closed",
+                "merged": True,
+                "merged_at": "2026-12-08T10:00:00Z",
+                "html_url": "https://github.com/o/r/pull/1",
+                "head": {"ref": "b", "sha": "s"},
+                "base": {"ref": "main"},
+            },
+        )
+
+    manifests = {"p": _make_manifest()}
+    report = sync_pr_status(
+        store=store, open_github_client=lambda m: _client(handler), manifests=manifests
+    )
+    assert report.errors == 1
+    assert report.outcomes[0].pr_url == "https://github.com/o/r/pull/1"
+    stale = store.get("dec-1")
+    assert stale is not None
+    assert stale.sync_error
+
+    failing = False
+    report = sync_pr_status(
+        store=store, open_github_client=lambda m: _client(handler), manifests=manifests
+    )
+    assert report.errors == 0
+    fresh = store.get("dec-1")
+    assert fresh is not None
+    assert fresh.sync_error is None
+    assert fresh.pr_state == "merged"

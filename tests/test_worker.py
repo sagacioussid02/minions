@@ -472,9 +472,42 @@ def test_two_execute_jobs_for_one_tenant_never_run_together() -> None:
 # ---- pr sync handler -----------------------------------------------------------------
 
 
-def test_pr_sync_reports_its_counts() -> None:
-    handler = make_pr_sync_handler(sync=lambda t: SimpleNamespace(changed=2, errors=1))
-    assert handler(_job(JobKind.PR_SYNC, project=None)) == "synced: 2 changed, 1 errors"
+def _sync_outcome(error: str | None = None, *, changed: bool = False, n: int = 1) -> Any:
+    return SimpleNamespace(
+        project="hello-minions",
+        pr_url=f"https://github.com/o/r/pull/{n}",
+        error=error,
+        changed=changed,
+    )
+
+
+def test_a_clean_pr_sync_succeeds_with_its_counts() -> None:
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(outcomes=[_sync_outcome(changed=True), _sync_outcome(n=2)])
+    )
+    assert handler(_job(JobKind.PR_SYNC, project=None)) == "synced 2 PRs: 1 changed"
+
+
+def test_a_pr_sync_with_errors_fails_and_names_them() -> None:
+    """#233: "succeeded with 23 errors" must never happen again."""
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(
+            outcomes=[_sync_outcome(changed=True), _sync_outcome("GitHub 502", n=3)]
+        )
+    )
+    with pytest.raises(
+        JobFailedError,
+        match=r"1 of 2 PRs could not be synced: https://github.com/o/r/pull/3: GitHub 502",
+    ):
+        handler(_job(JobKind.PR_SYNC, project=None))
+
+
+def test_a_pr_sync_error_list_is_capped() -> None:
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(outcomes=[_sync_outcome("boom", n=i) for i in range(23)])
+    )
+    with pytest.raises(JobFailedError, match=r"23 of 23 PRs .* \(\+18 more\)$"):
+        handler(_job(JobKind.PR_SYNC, project=None))
 
 
 # ---- CLI -----------------------------------------------------------------------------

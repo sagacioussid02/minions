@@ -333,6 +333,9 @@ export const SprintCardSchema = z.object({
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
   age_minutes: z.number(),
+  // Why the last PR sync couldn't refresh this card's PR (#233): its state may
+  // be stale, so the card says so instead of looking current.
+  sync_error: z.string().nullable().default(null),
   // Outcome of the tenant engineer-run dispatch made at approval time
   // (#197). Null for the founder and for approvals made before it existed.
   engineer_dispatch: z

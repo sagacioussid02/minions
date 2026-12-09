@@ -342,11 +342,25 @@ def make_execute_handler(
 
 
 def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
+    """Sync the tenant's PR states. Any per-PR error fails the job (#233).
+
+    A sync that silently drops PRs leaves HQ confidently wrong, which is
+    worse than a sync that looks broken. The failure is retryable; the
+    scheduler queues the next sync regardless, and a clean one clears it.
+    """
+
     def handle(job: Job) -> str | None:
         report = sync(job.tenant_id)
-        changed = getattr(report, "changed", 0)
-        errors = getattr(report, "errors", 0)
-        return f"synced: {changed} changed, {errors} errors"
+        outcomes = list(getattr(report, "outcomes", []))
+        errored = [o for o in outcomes if getattr(o, "error", None)]
+        if errored:
+            shown = "; ".join(f"{o.pr_url or o.project}: {o.error}" for o in errored[:5])
+            more = f" (+{len(errored) - 5} more)" if len(errored) > 5 else ""
+            raise JobFailedError(
+                f"{len(errored)} of {len(outcomes)} PRs could not be synced: {shown}{more}"
+            )
+        changed = sum(1 for o in outcomes if getattr(o, "changed", False))
+        return f"synced {len(outcomes)} PRs: {changed} changed"
 
     return handle
 

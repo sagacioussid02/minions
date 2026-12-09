@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -38,6 +38,7 @@ class SyncOutcome:
     before: str | None  # previous pr_state
     after: str | None  # new pr_state
     error: str | None = None
+    pr_url: str | None = None
 
     @property
     def changed(self) -> bool:
@@ -110,6 +111,7 @@ def sync_record(
             "pr_state": new_state,
             "merged_at": merged_at,
             "last_synced_at": now,
+            "sync_error": None,
         }
     )
     store.update(updated)
@@ -240,6 +242,20 @@ def sync_pr_status(
             )
             continue
         outcomes.append(sync_record(record, github=gh, store=store, now=now))
+
+    # Record each failure on its run, so HQ can say the PR state is stale
+    # (#233). Best effort: the report already carries every error.
+    by_id = {r.decision_id: r for r in store.list_all()}
+    for i, outcome in enumerate(outcomes):
+        record = by_id.get(outcome.decision_id)
+        if record is None:
+            continue
+        outcomes[i] = replace(outcome, pr_url=record.pr_url)
+        if outcome.error and record.sync_error != outcome.error:
+            try:
+                store.update(record.model_copy(update={"sync_error": outcome.error}))
+            except Exception:  # noqa: BLE001
+                logger.debug("could not record sync error on %s", record.decision_id)
 
     # Best-effort close all the clients we opened.
     for c in clients.values():
