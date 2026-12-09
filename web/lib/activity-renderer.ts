@@ -9,6 +9,7 @@
 
 import { type ActivityEvent } from "./schemas";
 import { prettyRole } from "./roles";
+import { presentError } from "./error-presentation";
 
 function actor(e: ActivityEvent): string {
   const role = e.role ? prettyRole(e.role) : null;
@@ -40,7 +41,7 @@ export function describe(e: ActivityEvent): string {
         ? `${who} wrapped a ${prettyRole(e.crew ?? "")} working session`
         : `${who} working session wrapped`;
     case "crew_failed":
-      return e.error ? `${who} hit a blocker: ${e.error}` : `${who} hit a blocker`;
+      return e.error ? `${who} hit a blocker: ${presentError(e.error).headline}` : `${who} hit a blocker`;
     case "crew_checkin":
       return `${who} checked in and is available`;
     case "decision_submitted":
@@ -82,7 +83,7 @@ export function describe(e: ActivityEvent): string {
           ? ` (try ${p["attempt"]} of ${p["max_attempts"]})`
           : "";
       const verdict = e.event === "job_dead" ? "FAILED, out of retries" : "failed, will retry";
-      return `${label}${where} ${verdict}${attempt}${e.error ? `: ${e.error}` : ""}`;
+      return `${label}${where} ${verdict}${attempt}${e.error ? `: ${presentError(e.error).headline}` : ""}`;
     }
     case "llm_fallback": {
       // #225: a fallback provider served this tenant's LLM calls. Degraded,
@@ -91,14 +92,14 @@ export function describe(e: ActivityEvent): string {
       const step = typeof p["step"] === "string" ? p["step"] : "a fallback";
       const model = typeof p["model"] === "string" ? ` (${p["model"]})` : "";
       const where = e.project ? ` for ${e.project}` : "";
-      return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${e.error}` : ""}`;
+      return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
     }
     case "notification_failed": {
       // #226: a proposal is waiting, but its owner was never told.
       const p = e.payload ?? {};
       const sprint = typeof p["sprint_number"] === "number" ? `Sprint ${p["sprint_number"]} ` : "";
       const where = e.project ? ` for ${e.project}` : "";
-      return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${e.error}` : ""}`;
+      return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${presentError(e.error).headline}` : ""}`;
     }
     case "job_succeeded": {
       const p = e.payload ?? {};
@@ -115,8 +116,9 @@ export function describe(e: ActivityEvent): string {
     case "consultation_answered":
       return `${who} weighed in on a leadership question`;
     default:
-      // Friendly fall-through: "engineer @ AaaG · pr_pushed_4_files"
-      return `${who} · ${e.event}`;
+      // Friendly fall-through: "engineer @ AaaG · pr pushed 4 files" —
+      // never the raw enum name (#244).
+      return `${who} · ${e.event.replace(/_/g, " ")}`;
   }
 }
 

@@ -235,7 +235,8 @@ function SentryTile() {
       </div>
       {total === 0 ? (
         <p className="text-xs text-[var(--text-muted)]">
-          No checks yet — set <code className="font-mono">deploy.production_url</code> on a project.
+          Not configured yet — health checks will appear here once a project declares a
+          production URL.
         </p>
       ) : allGood ? (
         <p className="text-xs text-[var(--text-success,var(--state-success))]">

@@ -37,7 +37,8 @@ export default async function Replay({
       <main className="relative flex-1 overflow-hidden pb-32">
         <AmbientParticles />
         <p className="px-5 pt-3 text-xs text-[var(--text-muted)]">
-          Replay: historical · scrub the timeline below
+          Replay: the workspace as it was. Drag the timeline or press play to move through
+          history — the floor, agents, and activity below all show that moment, not the present.
         </p>
         <div className="relative flex flex-col gap-4 p-6">
           <HeroEvent event={hero} />

@@ -41,7 +41,8 @@ const cron = load("lib/cron-schedule.ts", {
   },
 });
 const roles = load("lib/roles.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles });
+const ep = load("lib/error-presentation.ts");
+const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
 const timestamp = new Date("2026-12-09T17:00:00Z");
 const event = {
