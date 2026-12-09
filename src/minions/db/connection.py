@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -29,17 +30,55 @@ _active_tenant: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+# The NOBYPASSRLS role a tenant-scoped connection switches into. The login
+# role (Neon's ``neondb_owner``) has BYPASSRLS, so without this switch the
+# RLS policies never apply and a "tenant-scoped" read sees every tenant's
+# rows: a tenant's scrum loaded founder decisions and questions and died on
+# their legacy values (#224). Matches the org repo's 0015_tenant_rls design.
+# Override with MINIONS_DB_APP_ROLE; set it to "" only for local databases
+# without the role.
+_APP_ROLE_ENV = "MINIONS_DB_APP_ROLE"
+_DEFAULT_APP_ROLE = "minions_app"
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _app_role() -> str | None:
+    role = os.environ.get(_APP_ROLE_ENV, _DEFAULT_APP_ROLE)
+    if role == "":
+        return None
+    if not _IDENT_RE.match(role):
+        raise ValueError(f"unsafe {_APP_ROLE_ENV}: {role!r}")
+    return role
+
+
 @contextmanager
 def tenant_scope(tenant_id: str) -> Iterator[None]:
     """Scope every ``connect()`` opened in this context to ``tenant_id``.
 
-    Sets the ``app.tenant_id`` Postgres GUC (via ``SET LOCAL``, so it's
-    transaction-scoped and never leaks across connections) on each new
-    connection opened while active, so every INSERT that omits ``tenant_id``
-    picks it up from the column DEFAULT instead of falling back to the
-    founder tenant. Nestable; restores the previous scope on exit.
+    Each connection opened while active switches into the NOBYPASSRLS app
+    role and sets the ``app.tenant_id`` GUC, both transaction-local (``SET
+    LOCAL``), so they never leak across pooled connections. RLS then limits
+    every read and write to that tenant, and an INSERT that omits
+    ``tenant_id`` picks it up from the column DEFAULT. Nestable; restores the
+    previous scope on exit.
     """
     token = _active_tenant.set(str(tenant_id))
+    try:
+        yield
+    finally:
+        _active_tenant.reset(token)
+
+
+@contextmanager
+def unscoped() -> Iterator[None]:
+    """Run ``connect()`` as the login role, outside any tenant scope.
+
+    Only for work that touches no tenant data, such as a store creating its
+    own table on first use. ``minions_app`` may not run DDL, so that setup
+    must not run inside a tenant scope (#224). Restores the previous scope on
+    exit.
+    """
+    token = _active_tenant.set(None)
     try:
         yield
     finally:
@@ -88,7 +127,13 @@ def connect() -> Iterator[Connection]:
     ) as conn:
         tenant_id = _active_tenant.get()
         if tenant_id is not None:
+            role = _app_role()
             with conn.cursor() as cur:
+                if role is not None:
+                    # SET ROLE takes no bound parameter; the name is checked as a
+                    # bare identifier above. LOCAL: it ends with the transaction,
+                    # like the GUC below, so a pooled connection never keeps it.
+                    cur.execute(f'SET LOCAL ROLE "{role}"')
                 # NOTE: SET LOCAL cannot take bound parameters in Postgres
                 # (the server rejects the $1 placeholder), so use the
                 # set_config() function form with is_local = true instead —
