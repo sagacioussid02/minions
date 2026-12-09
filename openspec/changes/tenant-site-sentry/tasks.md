@@ -74,8 +74,11 @@ Files: `web/lib/deployment-webhook.ts`, `web/app/api/github-webhook/route.ts`
       installation and `source.repo`, then does one `jsonb_set` of
       `deploy.production_url`, `production_url_source='deployment'`,
       `production_url_seen_at`, `target='generic'`, filtered by `tenant_id`.
-      It also inserts the per-deploy `site_sentry` job (dedupe on SHA,
-      `run_at = now + 60 s`).
+      *(The per-deploy job insert moved to Chunk 4: `jobs.kind` accepts
+      `site_sentry` only after Chunk 3's migration.)*
+- [ ] Founder Site Sentry and post-deploy verify skip tenant manifests, so
+      a webhook-written tenant URL is never fetched by the plain client or
+      filed under the founder.
 - [ ] Unknown repo or installation: 200 and no writes.
 - [ ] `DeployConfig.production_url_source`, `production_url_seen_at` (optional,
       default None, so old manifests still validate).
@@ -114,6 +117,9 @@ taken), `src/minions/jobs/models.py`, `src/minions/scheduled/scheduler.py`,
 Files: `src/minions/scheduled/site_sentry.py` (per-deploy branch),
 `src/minions/deployments/revert.py` (reuse only).
 
+- [ ] Webhook: after `applyDeploymentUpdate`, insert the per-deploy
+      `site_sentry` job (dedupe `site_sentry_deploy:{tenant}:{project}:{sha}`,
+      `run_at = now + 60 s`), moved here from Chunk 2.
 - [ ] A job with `payload.sha` probes up to 3 times, 60 s apart, in one run.
 - [ ] All 3 fail: one `deploy_check_failed` activity row and one email naming
       the SHA. If the SHA is the merge of a crew-authored PR, open a **draft**
