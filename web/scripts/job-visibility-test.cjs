@@ -167,6 +167,14 @@ test("an LLM fallback renders as a degraded-mode incident", () => {
   );
 });
 
+test("a failed owner notification renders as an incident (#226)", () => {
+  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: "d", decision_summary: null, crew: "weekly_planning", run_id: "r" };
+  assert.equal(
+    renderer.describe({ ...base, event: "notification_failed", error: "Connection unexpectedly closed", payload: { sprint_number: 6 } }),
+    "Sprint 6 proposal for hello-minions is waiting, but the owner NOTIFICATION FAILED: Connection unexpectedly closed",
+  );
+});
+
 // ---- scoping ----------------------------------------------------------------------
 
 test("the tenant-scoping check covers the jobs table", () => {

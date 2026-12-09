@@ -93,6 +93,13 @@ export function describe(e: ActivityEvent): string {
       const where = e.project ? ` for ${e.project}` : "";
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${e.error}` : ""}`;
     }
+    case "notification_failed": {
+      // #226: a proposal is waiting, but its owner was never told.
+      const p = e.payload ?? {};
+      const sprint = typeof p["sprint_number"] === "number" ? `Sprint ${p["sprint_number"]} ` : "";
+      const where = e.project ? ` for ${e.project}` : "";
+      return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${e.error}` : ""}`;
+    }
     case "job_succeeded": {
       const p = e.payload ?? {};
       const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
