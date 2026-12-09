@@ -28,9 +28,10 @@ const cron = load("lib/cron-schedule.ts", {
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
-const q = load("lib/job-queries.ts", { "./cron-schedule": cron });
-const panel = load("components/crew/JobsPanel.tsx", { "@/lib/job-queries": q });
-const renderer = load("lib/activity-renderer.ts", { "./roles": load("lib/roles.ts") });
+const ep = load("lib/error-presentation.ts");
+const q = load("lib/job-queries.ts", { "./cron-schedule": cron, "./error-presentation": ep });
+const panel = load("components/crew/JobsPanel.tsx", { "@/lib/job-queries": q, "@/lib/error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./roles": load("lib/roles.ts"), "./error-presentation": ep });
 
 const NOW = new Date("2026-12-08T12:00:00Z");
 const plain = (v) => JSON.parse(JSON.stringify(v));
@@ -109,7 +110,9 @@ test("the note is the outcome on success and the error on failure, truncated", (
   const long = q.jobNote(job({ status: "dead", last_error: "e".repeat(800) }));
   assert.equal(long.isError, true);
   assert.equal(long.truncated, true);
-  assert.equal(long.text.length, q.ERROR_PREVIEW_CHARS + 1);
+  // #244: the visible text is a short headline; the raw error is the detail.
+  assert.ok(long.text.length <= 161, `headline too long: ${long.text.length}`);
+  assert.equal(long.detail, "e".repeat(800));
   const retrying = q.jobNote(job({ status: "pending", last_error: "LLM 529", outcome: null }));
   assert.equal(retrying.text, "LLM 529");
   assert.equal(q.jobNote(job()), null);

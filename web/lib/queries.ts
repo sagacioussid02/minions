@@ -28,6 +28,7 @@ import {
 } from "./schemas";
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
+import { humanizeEventName } from "./error-presentation";
 import { configuredAgentRoster } from "./roster";
 
 // ---------- Agents ----------
@@ -505,6 +506,11 @@ function liveRunFromRow(
 function summarizeAgentOutput(output: string | null, fallback: string | null): string | null {
   const text = (output ?? fallback ?? "").trim();
   if (!text) return null;
+  // No decision summary: the fallback is a raw activity event name
+  // (`crew_finished`) — never show the enum as prose (#244).
+  if (!output && /^[a-z][a-z0-9_]*$/.test(text)) {
+    return humanizeEventName(text).toLowerCase();
+  }
   const clean = text.replace(/\s+/g, " ");
   return clean.length > 96 ? `${clean.slice(0, 95)}…` : clean;
 }

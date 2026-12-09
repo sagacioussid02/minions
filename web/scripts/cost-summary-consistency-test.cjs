@@ -45,6 +45,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     "./schemas": {},
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
+    "./error-presentation": { humanizeEventName: (n) => n },
     "./roster": { configuredAgentRoster: () => [] },
     "./meetings/rituals": {},
   });
