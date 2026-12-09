@@ -10,6 +10,9 @@ processes.
 
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -23,6 +26,27 @@ if TYPE_CHECKING:
 
 
 DEFAULT_TIMEOUT_HOURS = 72
+# Seconds to wait before each retry of a failed approval notification. The
+# failures seen in production were transient (a database connection reaped
+# while resolving the recipient), so a short retry usually succeeds (#226).
+NOTIFY_RETRY_DELAYS: tuple[float, ...] = (2.0, 10.0)
+
+logger = logging.getLogger(__name__)
+
+
+class NotificationError(RuntimeError):
+    """The Decision was saved as pending, but its owner was never notified.
+
+    Callers must not treat this as "the proposal failed": the proposal exists
+    and is waiting. They must make the notification failure visible.
+    """
+
+    def __init__(self, decision: Decision, cause: BaseException) -> None:
+        super().__init__(
+            f"Decision {decision.id} was saved as pending, but notification failed: {cause}"
+        )
+        self.decision = decision
+        self.cause = cause
 
 
 def submit_for_approval(
@@ -30,21 +54,43 @@ def submit_for_approval(
     *,
     store: DecisionStore,
     notifier: Notifier,
+    retry_delays: tuple[float, ...] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> Decision:
     """Persist a Decision as PENDING and notify the operator.
 
     No-ops for the actual gate are intentional here — the gate lives in the
     operator's response (CLI or magic-link click), which arrives later.
+
+    A failed notification is retried (``retry_delays``, default
+    ``NOTIFY_RETRY_DELAYS``). If it still fails,
+    the failure is stored on the Decision (``notification_error``) and
+    ``NotificationError`` is raised. The Decision stays saved and pending
+    either way.
     """
     decision.status = DecisionStatus.PENDING
     store.save(decision)
+    delays = NOTIFY_RETRY_DELAYS if retry_delays is None else retry_delays
+    pause = sleep or time.sleep
+    last: BaseException | None = None
+    for delay in (0.0, *delays):
+        if delay:
+            pause(delay)
+        try:
+            notifier.notify_approval_request(decision)
+            return decision
+        except Exception as exc:  # noqa: BLE001 — retried, then reported
+            last = exc
+            logger.warning("approval notification for %s failed: %s", decision.id, exc)
+    assert last is not None
+    # Record it on the Decision so HQ can say "the owner wasn't told" (#226).
+    # Best effort: the proposal itself is already saved.
     try:
-        notifier.notify_approval_request(decision)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Decision {decision.id} was saved as pending, but notification failed: {exc}"
-        ) from exc
-    return decision
+        decision.notification_error = f"{type(last).__name__}: {last}"[:500]
+        store.save(decision)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not record the notification failure on %s", decision.id)
+    raise NotificationError(decision, last) from last
 
 
 def resolve(

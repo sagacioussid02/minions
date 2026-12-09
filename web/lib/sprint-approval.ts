@@ -16,6 +16,8 @@ export function approvedCard(card: SprintCard, now: Date = new Date()): SprintCa
     review_status: "not_started",
     review_status_label: "Approved · queued",
     crew_last_action: "Approved; the engineer run is queued.",
+    // The "owner wasn't notified" warning (#226) only applies while pending.
+    notification_error: null,
     execution_job: card.execution_job ?? {
       status: "pending",
       run_at: now.toISOString(),

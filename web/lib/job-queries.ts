@@ -19,6 +19,7 @@ export type RitualState =
   | { project: string; state: "scheduled"; runAt: string }
   | { project: string; state: "running"; runAt: string }
   | { project: string; state: "waiting"; sprint: number }
+  | { project: string; state: "in_flight"; sprint: number }
   | { project: string; state: "none" };
 
 export type JobRow = {
@@ -57,7 +58,28 @@ export async function tenantRitualStates(
         WHERE d.tenant_id = tp.tenant_id
           AND d.project = COALESCE(tp.manifest_json->>'name', tp.project)
           AND d.status = 'pending' AND d.sprint_number IS NOT NULL
-      ) AS pending_sprint
+      ) AS pending_sprint,
+      (
+        -- #229: approved and not finished (no engineer run yet, or its PR is
+        -- still open). Same rule as the scheduler's IN_FLIGHT_SPRINTS_SQL.
+        SELECT MAX(d.sprint_number) FROM decisions d
+        WHERE d.tenant_id = tp.tenant_id
+          AND d.project = COALESCE(tp.manifest_json->>'name', tp.project)
+          AND d.sprint_number IS NOT NULL
+          AND (
+            d.status = 'approved'
+            OR (
+              d.status = 'executed'
+              AND EXISTS (
+                SELECT 1 FROM engineer_runs er
+                WHERE er.decision_id = d.id::text
+                  AND er.tenant_id = tp.tenant_id
+                  AND er.pr_url IS NOT NULL
+                  AND (er.pr_state IS NULL OR er.pr_state = 'open')
+              )
+            )
+          )
+      ) AS in_flight_sprint
     FROM tenant_projects tp
     LEFT JOIN LATERAL (
       SELECT status, run_at FROM jobs
@@ -73,12 +95,19 @@ export async function tenantRitualStates(
     status: string | null;
     run_at: unknown;
     pending_sprint: number | null;
+    in_flight_sprint: number | null;
   }>;
   return rows.map((r) => ritualStateFromRow(r, kind));
 }
 
 export function ritualStateFromRow(
-  r: { project: string; status: string | null; run_at: unknown; pending_sprint: number | null },
+  r: {
+    project: string;
+    status: string | null;
+    run_at: unknown;
+    pending_sprint: number | null;
+    in_flight_sprint?: number | null;
+  },
   kind: RitualKind,
 ): RitualState {
   if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
@@ -86,6 +115,9 @@ export function ritualStateFromRow(
   // No active planning job while a proposal waits is the scheduler's rule (A11).
   if (kind === "weekly_planning" && r.pending_sprint !== null) {
     return { project: r.project, state: "waiting", sprint: Number(r.pending_sprint) };
+  }
+  if (kind === "weekly_planning" && r.in_flight_sprint != null) {
+    return { project: r.project, state: "in_flight", sprint: Number(r.in_flight_sprint) };
   }
   return { project: r.project, state: "none" };
 }
@@ -100,6 +132,8 @@ export function describeRitualState(s: RitualState, now: Date = new Date()): str
     }
     case "waiting":
       return `waiting on your approval of Sprint ${s.sprint}`;
+    case "in_flight":
+      return `waiting on Sprint ${s.sprint} to finish`;
     case "none":
       return "not queued yet";
   }

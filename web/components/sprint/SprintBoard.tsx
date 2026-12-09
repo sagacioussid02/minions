@@ -1147,6 +1147,16 @@ function Card({
           {(card.pr_url || card.iteration_count > 0 || card.column === "review" || card.column === "in_progress") && (
             <ReviewTrail card={card} />
           )}
+          {card.notification_error && (
+            <p
+              role="status"
+              className="mt-2 rounded-md border border-[var(--state-danger)]/45 bg-[var(--state-danger)]/10 px-2 py-1 text-[10px] text-[var(--text-primary)]"
+              title={card.notification_error}
+            >
+              Owner notification failed: nobody was emailed about this proposal. It is
+              waiting on you here.
+            </p>
+          )}
           {card.column === "awaiting_you" && (
             <label className="mt-2 block text-xs text-[var(--text-muted)]">
               Optional note for the engineer

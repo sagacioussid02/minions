@@ -333,6 +333,9 @@ export const SprintCardSchema = z.object({
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
   age_minutes: z.number(),
+  // Set when the owner could not be notified of this pending proposal (#226):
+  // the card says so, because the owner may only find it by looking.
+  notification_error: z.string().nullable().default(null),
   // The latest execute job this Decision's approval queued (#227): the card
   // shows what the engineer run is waiting on, from the queue itself.
   execution_job: z

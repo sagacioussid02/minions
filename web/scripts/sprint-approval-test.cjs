@@ -41,6 +41,7 @@ test("approving moves the card to Approved with a queued engineer run, at once",
   const c = approvedCard(card(), NOW);
   assert.equal(c.column, "approved");
   assert.equal(c.review_status_label, "Approved · queued");
+  assert.equal(approvedCard(card({ notification_error: "boom" }), NOW).notification_error, null);
   assert.deepEqual(plain(c.execution_job), {
     status: "pending", run_at: "2026-12-07T22:44:14.000Z", attempts: 0, last_error: null,
   });

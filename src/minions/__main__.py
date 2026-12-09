@@ -1848,6 +1848,7 @@ def worker(
     from minions.scheduled.tenant_execute import list_tenant_projects
     from minions.scheduled.worker import (
         WorkerDeps,
+        in_flight_sprint,
         make_execute_handler,
         make_planning_handler,
         make_pr_sync_handler,
@@ -1945,6 +1946,7 @@ def worker(
                 run_planning=_plan,
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
+                in_flight=in_flight_sprint,
             ),
             JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
             JobKind.EXECUTE_APPROVED: make_execute_handler(
