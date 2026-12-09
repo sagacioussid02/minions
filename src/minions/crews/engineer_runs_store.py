@@ -76,6 +76,10 @@ class EngineerRunRecord(BaseModel):
     pr_state: str | None = None
     merged_at: datetime | None = None
     last_synced_at: datetime | None = None
+    # Why the last PR-state sync couldn't refresh this run, or None when it
+    # did (#233). HQ shows it on the card so a stale PR state never looks
+    # current.
+    sync_error: str | None = None
 
     # Populated by the PR follow-up sweep.
     ci_conclusion: str | None = None  # "success" / "failure" / "pending" / None

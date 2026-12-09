@@ -336,6 +336,9 @@ export const SprintCardSchema = z.object({
   // Set when the owner could not be notified of this pending proposal (#226):
   // the card says so, because the owner may only find it by looking.
   notification_error: z.string().nullable().default(null),
+  // Why the last PR sync couldn't refresh this card's PR (#233): its state may
+  // be stale, so the card says so instead of looking current.
+  sync_error: z.string().nullable().default(null),
   // The latest execute job this Decision's approval queued (#227): the card
   // shows what the engineer run is waiting on, from the queue itself.
   execution_job: z
