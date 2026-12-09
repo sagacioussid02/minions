@@ -30,7 +30,8 @@ function load(file, imports = {}, extra = "") {
 
 const roles = load("lib/roles.ts");
 const roster = load("lib/roster.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles });
+const ep = load("lib/error-presentation.ts");
+const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
 const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }) };
 const timestamp = new Date("2026-12-05T14:00:00Z");
@@ -64,7 +65,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
   };
   const live = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
-    "./activity-renderer": renderer, "./roster": roster, "./schemas": {},
+    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./schemas": {},
     "./meetings/rituals": {},
   });
   const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@hello-minions");

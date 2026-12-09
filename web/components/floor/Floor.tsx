@@ -19,6 +19,7 @@ import { PoolCapacitySummary } from "@/components/floor/PoolCapacitySummary";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { Avatar } from "@/components/Avatar";
 import { formatDistanceToNowStrict } from "date-fns";
+import { eventPhrase } from "@/lib/vocabulary";
 
 type AgentsResponse = { agents: AgentState[] };
 type MemoryResponse = { memory: AgentMemory[] };
@@ -240,7 +241,7 @@ export function Floor({
         )}
       </div>
 
-      <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 shadow-sm">
+      <div id="pods" className="scroll-mt-20 rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 shadow-sm">
         <div className="mb-3 flex flex-col gap-1">
           <h2 className="text-base font-semibold tracking-tight">Project pods</h2>
           <p className="text-sm text-[var(--text-muted)]">
@@ -775,7 +776,7 @@ function AgentCard({
         title={agent.last_event ?? undefined}
       >
         {agent.last_event_at
-          ? `${agent.last_event ?? "idle"} · ${ageLabel}`
+          ? `${eventPhrase(agent.last_event)} · ${ageLabel}`
           : "never fired · configured only"}
       </div>
 
@@ -802,7 +803,11 @@ function AgentCard({
           className="truncate rounded bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-muted)]"
           title={agent.last_output ?? undefined}
         >
-          {agent.last_output ? `last: ${agent.last_output}` : "last: waiting for first assignment"}
+          {agent.last_output && agent.last_output !== agent.last_event
+            ? `last: ${agent.last_output}`
+            : agent.last_event
+              ? `last: ${eventPhrase(agent.last_event)}`
+              : "last: waiting for first assignment"}
         </div>
       )}
 

@@ -10,6 +10,7 @@
  * no tenant GUC, so RLS doesn't do it for us.
  */
 import { describeTime } from "./cron-schedule";
+import { presentError } from "./error-presentation";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -37,8 +38,6 @@ export type JobRow = {
   /** Dead and not yet superseded by a later success of the same job. */
   pinned: boolean;
 };
-
-export const ERROR_PREVIEW_CHARS = 500;
 
 const toIso = (v: unknown): string => (v instanceof Date ? v.toISOString() : String(v));
 
@@ -204,16 +203,102 @@ export function orderJobs(pinnedDead: JobRow[], recent: JobRow[]): JobRow[] {
   ];
 }
 
-/** The note shown under a job: its outcome, or a preview of its error. */
-export function jobNote(j: JobRow): { text: string; truncated: boolean; isError: boolean } | null {
+/** When a job's row is dated: finish time for finished jobs, else run_at. */
+export function jobTime(j: JobRow): number {
+  return new Date(
+    j.status === "succeeded" || j.status === "dead" ? (j.finished_at ?? j.run_at) : j.run_at,
+  ).getTime();
+}
+
+/** The text two runs must share to count as "the same thing happening". */
+export function jobSignature(j: JobRow): string {
+  return jobNote(j)?.text ?? "";
+}
+
+export type JobGroup = {
+  key: string;
+  kind: string;
+  project: string | null;
+  status: JobRow["status"];
+  signature: string;
+  count: number;
+  latest: JobRow;
+  members: JobRow[];
+  pinned: boolean;
+};
+
+/**
+ * Collapse repeated runs of the same job with the same outcome (#245):
+ * 25 identical dead scrums become one group with a count, so the list
+ * shows distinct states instead of a wall of duplicates. Pinned groups
+ * (an unrecovered failure) sort first, then most recent activity.
+ */
+export function groupJobs(jobs: JobRow[]): JobGroup[] {
+  const map = new Map<string, JobGroup>();
+  for (const j of jobs) {
+    const signature = jobSignature(j);
+    const key = [j.kind, j.project ?? "", j.status, signature].join("|");
+    const g = map.get(key);
+    if (g) {
+      g.count += 1;
+      g.members.push(j);
+      if (jobTime(j) > jobTime(g.latest)) g.latest = j;
+      g.pinned = g.pinned || j.pinned;
+    } else {
+      map.set(key, {
+        key,
+        kind: j.kind,
+        project: j.project,
+        status: j.status,
+        signature,
+        count: 1,
+        latest: j,
+        members: [j],
+        pinned: j.pinned,
+      });
+    }
+  }
+  const groups = [...map.values()];
+  for (const g of groups) g.members.sort((a, b) => jobTime(b) - jobTime(a));
+  return groups.sort((a, b) => Number(b.pinned) - Number(a.pinned) || jobTime(b.latest) - jobTime(a.latest));
+}
+
+/** The next thing that will happen: the earliest queued or running job. */
+export function nextRun(jobs: JobRow[]): JobRow | null {
+  const upcoming = jobs
+    .filter((j) => j.status === "pending" || j.status === "running")
+    .sort((a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime());
+  return upcoming[0] ?? null;
+}
+
+/** Header counts for the jobs list, keyed like JobsPanel's filter. */
+export function jobStatusCounts(jobs: JobRow[]): Record<string, number> {
+  const counts: Record<string, number> = { all: jobs.length };
+  for (const j of jobs) {
+    const key = j.status === "pending" && j.last_error ? "retrying" : j.status;
+    counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/**
+ * The note shown under a job: its outcome, or its error presented for
+ * humans (#244) — `text` is the headline, `detail` the raw error for an
+ * expandable view, `truncated` says the headline is a rewrite/shortening
+ * of the raw text.
+ */
+export function jobNote(
+  j: JobRow,
+): { text: string; detail: string | null; truncated: boolean; isError: boolean } | null {
   if ((j.status === "dead" || j.status === "pending") && j.last_error) {
-    const truncated = j.last_error.length > ERROR_PREVIEW_CHARS;
+    const presented = presentError(j.last_error);
     return {
-      text: truncated ? `${j.last_error.slice(0, ERROR_PREVIEW_CHARS)}…` : j.last_error,
-      truncated,
+      text: presented.headline,
+      detail: presented.detail,
+      truncated: presented.rewritten,
       isError: true,
     };
   }
-  if (j.outcome) return { text: j.outcome, truncated: false, isError: false };
+  if (j.outcome) return { text: j.outcome, detail: null, truncated: false, isError: false };
   return null;
 }

@@ -4,6 +4,9 @@ import { Sidebar } from "@/components/sidebar/Sidebar";
 import { HeroEvent } from "@/components/hero/HeroEvent";
 import { CompanyBenchMeetings } from "@/components/bench/CompanyBenchMeetings";
 import { AmbientParticles } from "@/components/AmbientParticles";
+import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
+import { sql } from "@/lib/db";
+import { loadNeedsYou } from "@/lib/needs-you";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
   costSummary,
@@ -35,6 +38,7 @@ export default async function Home({
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
+  const needsYou = await loadNeedsYou(sql(), tenant.tenant_id, tenant.founder);
 
   return (
     <div className="relative flex min-h-screen">
@@ -59,10 +63,22 @@ export default async function Home({
               )}
             </div>
           )}
-          <HeroEvent event={hero} />
-          <CompanyBenchMeetings agents={agents} meetings={meetings} />
-          <Floor initial={agents} />
-          <River initial={events} />
+          {/* #243: what needs the owner first, then what happened; the crew
+              roster and meetings are reference material, so they fold away. */}
+          <NeedsYouStrip data={needsYou} cost={cost} />
+          <section id="activity" aria-label="Activity" className="scroll-mt-16">
+            <River initial={events} />
+          </section>
+          <details className="group rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-3">
+            <summary className="cursor-pointer text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+              Crew &amp; meetings
+            </summary>
+            <div className="mt-3 flex flex-col gap-4">
+              <HeroEvent event={hero} />
+              <CompanyBenchMeetings agents={agents} meetings={meetings} />
+              <Floor initial={agents} />
+            </div>
+          </details>
         </div>
       </main>
     </div>

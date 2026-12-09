@@ -170,7 +170,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
                   e.stopPropagation();
                   setChatTarget(a);
                 }}
-                className="shrink-0 rounded border border-[var(--accent)]/40 bg-[var(--surface-2)] px-2 py-0.5 text-[10px] text-[var(--accent)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--accent)]/10 focus:opacity-100"
+                className="shrink-0 rounded border border-[var(--accent)]/40 bg-[var(--surface-2)] px-2 py-0.5 text-[10px] text-[var(--accent)] transition hover:bg-[var(--accent)]/10"
                 aria-label={`Talk to ${a.display_name ?? a.role}`}
               >
                 talk

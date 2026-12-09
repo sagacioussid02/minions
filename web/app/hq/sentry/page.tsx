@@ -20,11 +20,8 @@ export default async function SentryPage() {
               Site health
             </h1>
             <p className="text-sm text-[var(--text-muted)]">
-              Continuous synthetic monitoring of each project&apos;s declared{" "}
-              <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">
-                deploy.production_url
-              </code>{" "}
-              + health checks. Probed every 10 min by the Site Sentry cron.
+              Continuous monitoring of each project&apos;s production site and health checks,
+              probed every 10 minutes.
             </p>
           </section>
           <SiteHealthPanel initial={siteHealth} />

@@ -167,7 +167,6 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
-      Recorded estimates may be incomplete.
     </div>
   );
 }
@@ -235,7 +234,8 @@ function SentryTile() {
       </div>
       {total === 0 ? (
         <p className="text-xs text-[var(--text-muted)]">
-          No checks yet — set <code className="font-mono">deploy.production_url</code> on a project.
+          Not configured yet — health checks will appear here once a project declares a
+          production URL.
         </p>
       ) : allGood ? (
         <p className="text-xs text-[var(--text-success,var(--state-success))]">

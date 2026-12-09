@@ -1,4 +1,5 @@
 import { type ActivityEvent } from "@/lib/schemas";
+import { presentError } from "@/lib/error-presentation";
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -14,7 +15,7 @@ export function sentenceOnly(event: ActivityEvent, decisionSummary?: string | nu
       return summary ? `wrapped work on "${summary}"` : "wrapped a working session";
     case "crew_failed":
       return event.error
-        ? `hit a blocker: ${event.error}`
+        ? `hit a blocker: ${presentError(event.error).headline}`
         : summary
           ? `hit a blocker while working on "${summary}"`
           : "hit a blocker";
