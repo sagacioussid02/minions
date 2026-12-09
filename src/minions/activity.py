@@ -84,6 +84,8 @@ Event = Literal[
     "job_succeeded",
     "job_retrying",
     "job_dead",
+    # A pending Decision's owner could not be notified, after retries (#226).
+    "notification_failed",
 ]
 
 

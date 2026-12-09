@@ -486,3 +486,41 @@ def test_friday_digest_does_not_send_when_send_false(
         send=False,
     )
     assert notifier.texts == []
+
+
+def test_a_failed_owner_notification_leaves_the_proposal_submitted_and_loud(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#226: the proposal was created, but the run (and the job) reported a
+    failure and went dead. Now it is submitted, with the notification failure
+    named in the outcome, stored on the Decision, and in the activity log."""
+    from minions import activity
+    from minions.approval import service
+
+    class DeadNotifier(_RecordingNotifier):
+        def notify_approval_request(self, decision: Decision) -> None:
+            raise ConnectionError("Connection unexpectedly closed")
+
+    monkeypatch.setattr(service, "NOTIFY_RETRY_DELAYS", ())
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    log = tmp_path / "activity.jsonl"
+    activity._log_path_override = log
+    activity._force_jsonl = True
+    try:
+        report = run_weekly_planning(
+            projects_dir=projects_dir, store=store, notifier=DeadNotifier(), dry_run=True
+        )
+    finally:
+        activity._log_path_override = None
+        activity._force_jsonl = False
+
+    assert report.submitted == 2
+    assert report.errored == 0
+    for outcome in report.outcomes:
+        assert outcome.error == "owner notification FAILED: Connection unexpectedly closed"
+    for decision in store.list_all():
+        assert decision.status is DecisionStatus.PENDING
+        assert decision.notification_error == "ConnectionError: Connection unexpectedly closed"
+    events = [json.loads(line)["event"] for line in log.read_text().splitlines()]
+    assert events.count("notification_failed") == 2

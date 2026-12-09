@@ -175,6 +175,10 @@ class Decision(BaseModel):
     # retried planning job finds it and does not plan a second time.
     source_job_id: str | None = None
 
+    # Set when the owner could not be notified of this pending Decision after
+    # retries (#226). HQ shows it, so the proposal never waits unseen.
+    notification_error: str | None = None
+
     critique: DevilsAdvocateCritique | None = None
     security_review: SecurityReview | None = None
     portfolio_review: PortfolioReview | None = None

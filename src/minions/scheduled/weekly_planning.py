@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
-from minions.approval.service import submit_for_approval
+from minions.approval.service import NotificationError, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
@@ -230,7 +230,29 @@ def run_weekly_planning(
             if should_security_review(decision) and api_key is not None:
                 with suppress(Exception):
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
-            submit_for_approval(decision, store=store, notifier=notifier)
+            notify_error: str | None = None
+            try:
+                submit_for_approval(decision, store=store, notifier=notifier)
+            except NotificationError as e:
+                # #226: the proposal is saved and waiting; only the owner's
+                # notification failed (after retries). Finish as submitted,
+                # and make the failure loud instead of failing the run.
+                notify_error = f"owner notification FAILED: {e.cause}"
+                append(
+                    ActivityEntry(
+                        timestamp=datetime.now(tz=UTC),
+                        event="notification_failed",
+                        run_id=f"notify-{decision.id}",
+                        crew="weekly_planning",
+                        project=manifest.name,
+                        decision_id=str(decision.id),
+                        agents=("manager",),
+                        error=str(e.cause)[:500],
+                        tenant_id=manifest.tenant_id,
+                        extra={"sprint_number": decision.sprint_number},
+                    ),
+                    path=activity_log_path,
+                )
             if memory_store is not None:
                 with suppress(Exception):
                     for role in ("product_owner", "principal_engineer", "manager"):
@@ -281,6 +303,7 @@ def run_weekly_planning(
                     project=name,
                     status="submitted",
                     decision_id=str(decision.id),
+                    error=notify_error,
                     profile_summary=_summarize_profile(profile),
                 )
             )

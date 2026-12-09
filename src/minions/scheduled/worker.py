@@ -295,7 +295,9 @@ def make_planning_handler(
             raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
         o = outcomes[0]
         if o.status == "submitted":
-            return f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
+            text = f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
+            # #226: a failed owner notification is part of the outcome, not buried.
+            return f"{text}; {o.error}" if o.error else text
         return f"{o.status}: {o.error}" if o.error else o.status
 
     return handle
