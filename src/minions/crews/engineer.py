@@ -1299,4 +1299,15 @@ def _run_ttl_review(
         expected_output="Short Markdown PR review with a verdict and signature.",
     )
     crew = Crew(agents=[ttl], tasks=[task], process=Process.sequential, verbose=False)
-    return str(crew.kickoff())
+    # The engineer's attribution is cleared once its own crew finishes, so this
+    # review set none and its cost was logged with no project (#166).
+    set_attribution(
+        project=manifest.name,
+        decision_id=str(decision.id),
+        role="tech_team_lead",
+        tenant_id=manifest.tenant_id,
+    )
+    try:
+        return str(crew.kickoff())
+    finally:
+        clear_attribution()

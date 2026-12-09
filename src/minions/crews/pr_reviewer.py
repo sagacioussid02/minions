@@ -30,6 +30,7 @@ import textwrap
 from typing import TYPE_CHECKING, Any
 
 from minions.agents.roster import build_named_agent
+from minions.cost import clear_attribution, set_attribution
 from minions.models.roles import Role
 
 if TYPE_CHECKING:
@@ -136,7 +137,18 @@ def run_pr_review(
             process=Process.sequential,
             verbose=False,
         )
-        result = crew.kickoff()
+        # Without attribution the review's cost was logged with no project
+        # and escaped the project's budget and sandbox limit (#166).
+        set_attribution(
+            project=record.project or decision.project,
+            decision_id=record.decision_id,
+            role=f"pr_reviewer:{role}",
+            tenant_id=record.tenant_id,
+        )
+        try:
+            result = crew.kickoff()
+        finally:
+            clear_attribution()
     except Exception:  # noqa: BLE001
         logger.warning(
             "pr_reviewer (%s) LLM dispatch failed; falling back to stub",

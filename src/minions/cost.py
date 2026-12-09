@@ -358,6 +358,15 @@ def cost_by_project(
     return out
 
 
+def untagged_cost(*, path: Path | None = None, tenant_id: str | None = None) -> float:
+    """Spend logged with no project, e.g. a crew that ran without attribution.
+
+    Sandbox limits count it against the tenant's projects so it can't slip
+    past the cap (#166).
+    """
+    return sum(e.cost_usd for e in read_log(path, tenant_id=tenant_id) if not e.project)
+
+
 def month_to_date_cost(
     project: str,
     *,
