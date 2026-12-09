@@ -66,6 +66,13 @@ test("planning without a job, with a proposal waiting, says what it waits on", (
   assert.equal(q.describeRitualState(s, NOW), "waiting on your approval of Sprint 3");
 });
 
+test("planning paused behind an in-flight sprint says so (#229)", () => {
+  const s = q.ritualStateFromRow({ project: "p", status: null, run_at: null, pending_sprint: null, in_flight_sprint: 6 }, "weekly_planning");
+  assert.equal(q.describeRitualState(s, NOW), "waiting on Sprint 6 to finish");
+  const scrum = q.ritualStateFromRow({ project: "p", status: null, run_at: null, pending_sprint: null, in_flight_sprint: 6 }, "scrum");
+  assert.equal(q.describeRitualState(scrum, NOW), "not queued yet");
+});
+
 test("a pending proposal never blocks the scrum display", () => {
   const s = q.ritualStateFromRow({ project: "p", status: null, run_at: null, pending_sprint: 3 }, "scrum");
   assert.equal(q.describeRitualState(s, NOW), "not queued yet");
@@ -149,6 +156,14 @@ test("job failures render as readable incidents in the feed", () => {
   assert.equal(
     renderer.describe({ ...base, event: "job_succeeded", error: null, payload: { kind: "scrum", outcome: "recorded" } }),
     "Scrum for hello-minions done: recorded",
+  );
+});
+
+test("an LLM fallback renders as a degraded-mode incident", () => {
+  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "planning", run_id: "r" };
+  assert.equal(
+    renderer.describe({ ...base, event: "llm_fallback", error: "anthropic: AuthenticationError: 401 invalid x-api-key", payload: { step: "openrouter", kind: "provider", model: "openrouter/anthropic/claude-sonnet-4.6" } }),
+    "LLM DEGRADED for hello-minions: running on openrouter (openrouter/anthropic/claude-sonnet-4.6) because anthropic: AuthenticationError: 401 invalid x-api-key",
   );
 });
 

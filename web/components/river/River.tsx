@@ -152,6 +152,7 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
     event.event === "ritual_missed" ||
     event.event === "job_dead" ||
     event.event === "job_retrying" ||
+    event.event === "llm_fallback" ||
     event.event === "notification_failed";
   const descriptionClassName =
     event.event === "crew_failed" || missedRitual
