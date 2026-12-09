@@ -79,3 +79,31 @@ test("a workflow with several crons reports the soonest one", () => {
   const tuesday = new Date("2026-12-08T12:00:00Z");
   assert.match(cron.describeScheduleFor(cron.CRON_SCHEDULES["crew-heartbeat"], true, tuesday), /^Wed 17:00 UTC/);
 });
+
+// ---- #227: the card shows the execute job's real state --------------------------
+
+function withJob(job) {
+  return { expedited: false, engineer_dispatch: { status: "dispatched", at: "2026-12-05T22:40:00Z" }, execution_job: { attempts: 0, last_error: null, ...job } };
+}
+
+test("a queued job says it is waiting for the runner, and when it next checks", () => {
+  const n = pickupNotice(withJob({ status: "pending", run_at: "2026-12-05T22:44:00Z" }), false, NOW);
+  assert.equal(n.text, "Engineer run queued since 22:44 UTC · waiting for the job runner (next check: 22:55 UTC (in 4m))");
+});
+
+test("a running job reads as in progress", () => {
+  assert.equal(pickupNotice(withJob({ status: "running", run_at: "2026-12-05T22:44:00Z" }), false, NOW).text, "Engineer run in progress");
+});
+
+test("a retrying job shows its error and retry time", () => {
+  const n = pickupNotice(withJob({ status: "pending", run_at: "2026-12-05T23:20:00Z", attempts: 1, last_error: "LLM 529" }), false, NOW);
+  assert.equal(n.tone, "warn");
+  assert.equal(n.text, "Engineer run retrying at 23:20 UTC after: LLM 529");
+});
+
+test("a dead job is a danger notice with its error", () => {
+  const n = pickupNotice(withJob({ status: "dead", run_at: "2026-12-05T22:44:00Z", attempts: 3, last_error: "boom" }), false, NOW);
+  assert.equal(n.tone, "danger");
+  assert.equal(n.text, "Engineer run failed after 3 tries: boom");
+});
+
