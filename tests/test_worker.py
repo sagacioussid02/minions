@@ -545,3 +545,21 @@ def test_the_worker_applies_migrations_before_any_job(monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert order == ["migrate", "schedule"]
     assert "Worker t" in result.output
+
+
+def test_a_submitted_proposal_with_a_failed_notification_says_so() -> None:
+    """#226: the job succeeds (the proposal exists) but its outcome is loud."""
+    handler, _ = _planning(
+        SimpleNamespace(
+            outcomes=[
+                SimpleNamespace(
+                    status="submitted",
+                    decision_id="d1",
+                    error="owner notification FAILED: Connection unexpectedly closed",
+                )
+            ]
+        )
+    )
+    assert handler(_job(JobKind.WEEKLY_PLANNING)) == (
+        "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed"
+    )

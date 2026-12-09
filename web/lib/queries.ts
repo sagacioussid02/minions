@@ -1085,6 +1085,7 @@ export async function listSprintBoard(
       END AS expedited,
       d.payload->>'requested_by_role' AS requested_by_role,
       d.payload->'engineer_dispatch'->>'status' AS dispatch_status,
+      d.payload->>'notification_error' AS notification_error,
       d.payload->'engineer_dispatch'->>'at' AS dispatch_at,
       d.payload->>'proposer_role' AS proposer_role,
       d.payload->>'proposer_display_name' AS proposer_display_name,
@@ -1186,6 +1187,7 @@ export async function listSprintBoard(
     expedited: boolean;
     requested_by_role: string | null;
     dispatch_status: string | null;
+    notification_error: string | null;
     dispatch_at: string | null;
     proposer_role: string | null;
     proposer_display_name: string | null;
@@ -1304,6 +1306,7 @@ export async function listSprintBoard(
         ci_conclusion: r.ci_conclusion,
         sync_error: r.sync_error,
         age_minutes: Math.round(ageMin),
+        notification_error: r.column === "awaiting_you" ? r.notification_error : null,
         engineer_dispatch:
           (r.dispatch_status === "dispatched" || r.dispatch_status === "failed") && r.dispatch_at
             ? { status: r.dispatch_status, at: r.dispatch_at }

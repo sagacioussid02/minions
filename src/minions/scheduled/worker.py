@@ -275,6 +275,7 @@ def make_planning_handler(
     run_planning: Callable[[list[str], str], Any],
     pending_proposal: Callable[[UUID, str], int | None],
     already_planned: Callable[[UUID], bool],
+    in_flight: Callable[[UUID, str], int | None] | None = None,
 ) -> Handler:
     """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport."""
 
@@ -284,6 +285,10 @@ def make_planning_handler(
         sprint = pending_proposal(job.tenant_id, job.project)
         if sprint is not None:
             return f"skipped: proposal pending (Sprint {sprint})"
+        busy = in_flight(job.tenant_id, job.project) if in_flight is not None else None
+        if busy is not None:
+            # #229: planning now would re-propose the work still executing.
+            return f"skipped: Sprint {busy} still in flight"
         if already_planned(job.id):
             return "skipped: already planned by an earlier attempt"
         report = run_planning([key], str(job.id))
@@ -295,7 +300,9 @@ def make_planning_handler(
             raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
         o = outcomes[0]
         if o.status == "submitted":
-            return f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
+            text = f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
+            # #226: a failed owner notification is part of the outcome, not buried.
+            return f"{text}; {o.error}" if o.error else text
         return f"{o.status}: {o.error}" if o.error else o.status
 
     return handle
@@ -393,6 +400,35 @@ def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
         )
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else None
+
+
+def in_flight_sprint(tenant_id: UUID, project: str) -> int | None:
+    """Highest approved sprint for the project that is still in flight (#229).
+
+    Uses the scheduler's definition, so the two always agree. ``project`` is
+    the tenant_projects slug; decisions record the display name.
+    """
+    from minions.db.connection import connect
+    from minions.scheduled.scheduler import IN_FLIGHT_SPRINTS_SQL
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT COALESCE(manifest_json->>'name', project) FROM tenant_projects "
+            "WHERE tenant_id = %s AND project = %s",
+            (str(tenant_id), project),
+        )
+        row = cur.fetchone()
+        name = row[0] if row else project
+        cur.execute(
+            "SELECT sprint FROM ("
+            + IN_FLIGHT_SPRINTS_SQL.replace(
+                "MAX(d.sprint_number)", "MAX(d.sprint_number) AS sprint"
+            )
+            + ") f WHERE f.tenant_id = %s AND f.project = %s",
+            (str(tenant_id), name),
+        )
+        found = cur.fetchone()
+    return int(found[0]) if found and found[0] is not None else None
 
 
 def planned_by_job(job_id: UUID) -> bool:

@@ -7,6 +7,7 @@ standard pipeline (Decision Store + notifier).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
-from minions.approval.service import submit_for_approval
+from minions.approval.service import NotificationError, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
@@ -25,10 +26,13 @@ from minions.crews.planning import PlanningRefusedStaleError, run_planning_crew
 from minions.crews.security import attach_review as attach_security_review
 from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
+from minions.models.decision import DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
@@ -78,6 +82,47 @@ class WeeklyPlanningReport(BaseModel):
     @property
     def throttled(self) -> int:
         return sum(1 for o in self.outcomes if o.status == "throttled")
+
+
+def recent_approved_sprints(
+    store: DecisionStore, manifest: Manifest, *, limit: int = 3
+) -> list[tuple[int, list[str]]]:
+    """Item titles of the project's latest approved or executed sprints (#229).
+
+    The planner gets them as "already approved, don't re-propose". Best
+    effort: an unreadable store means planning goes ahead without them.
+    """
+    try:
+        decisions = store.list_all()
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read prior sprints for %s", manifest.name, exc_info=True)
+        return []
+    approved = sorted(
+        (
+            d
+            for d in decisions
+            if d.project == manifest.name
+            and d.tenant_id == manifest.tenant_id
+            and d.sprint_number is not None
+            and d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
+        ),
+        key=lambda d: d.sprint_number or 0,
+        reverse=True,
+    )[:limit]
+    out: list[tuple[int, list[str]]] = []
+    for d in approved:
+        plan = d.structured_plan
+        titles = (
+            [
+                item.title
+                for section in (plan.features, plan.bugs, plan.tech_debt, plan.ops, plan.docs)
+                for item in section
+            ]
+            if plan is not None
+            else []
+        )
+        out.append((int(d.sprint_number or 0), titles))
+    return out
 
 
 def run_weekly_planning(
@@ -197,6 +242,7 @@ def run_weekly_planning(
                     api_key=api_key,
                     profile=profile,
                     sprint_number=sprint_number,
+                    recent_sprints=recent_approved_sprints(store, manifest),
                 )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
@@ -230,7 +276,29 @@ def run_weekly_planning(
             if should_security_review(decision) and api_key is not None:
                 with suppress(Exception):
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
-            submit_for_approval(decision, store=store, notifier=notifier)
+            notify_error: str | None = None
+            try:
+                submit_for_approval(decision, store=store, notifier=notifier)
+            except NotificationError as e:
+                # #226: the proposal is saved and waiting; only the owner's
+                # notification failed (after retries). Finish as submitted,
+                # and make the failure loud instead of failing the run.
+                notify_error = f"owner notification FAILED: {e.cause}"
+                append(
+                    ActivityEntry(
+                        timestamp=datetime.now(tz=UTC),
+                        event="notification_failed",
+                        run_id=f"notify-{decision.id}",
+                        crew="weekly_planning",
+                        project=manifest.name,
+                        decision_id=str(decision.id),
+                        agents=("manager",),
+                        error=str(e.cause)[:500],
+                        tenant_id=manifest.tenant_id,
+                        extra={"sprint_number": decision.sprint_number},
+                    ),
+                    path=activity_log_path,
+                )
             if memory_store is not None:
                 with suppress(Exception):
                     for role in ("product_owner", "principal_engineer", "manager"):
@@ -281,6 +349,7 @@ def run_weekly_planning(
                     project=name,
                     status="submitted",
                     decision_id=str(decision.id),
+                    error=notify_error,
                     profile_summary=_summarize_profile(profile),
                 )
             )
