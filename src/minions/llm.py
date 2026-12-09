@@ -12,6 +12,7 @@ from typing import TypedDict
 
 from anthropic.resources import Messages
 from crewai import LLM
+from crewai.llms.base_llm import BaseLLM
 
 from minions.models.roles import (
     CadenceProfile,
@@ -43,13 +44,10 @@ def llm_for_tier(
     api_key: str,
     max_tokens: int = 4096,
     temperature: float = 0.3,
-) -> LLM:
-    """Build a CrewAI LLM for the given Anthropic tier."""
-    return LLM(
-        model=f"anthropic/{tier.value}",
-        api_key=api_key,
-        max_tokens=max_tokens,
-        **_temperature_kwargs(tier.value, temperature),
+) -> BaseLLM:
+    """Build a CrewAI LLM for the given Anthropic tier, with provider failover."""
+    return _with_failover(
+        tier.value, api_key=api_key, max_tokens=max_tokens, temperature=temperature
     )
 
 
@@ -62,7 +60,7 @@ def llm_for_role(
     overrides: dict[Role, ModelTier] | None = None,
     max_tokens: int = 4096,
     temperature: float = 0.3,
-) -> LLM:
+) -> BaseLLM:
     """Build a CrewAI LLM for a role, honoring the model registry.
 
     ``tier`` is the role's already-resolved tier (e.g. from a ``MinionAgent``,
@@ -70,9 +68,28 @@ def llm_for_role(
     over it. Defaults preserve current behavior exactly.
     """
     model_id = resolve_model_id(role, cadence=cadence, overrides=overrides, tier=tier)
-    return LLM(
+    return _with_failover(model_id, api_key=api_key, max_tokens=max_tokens, temperature=temperature)
+
+
+def _with_failover(model_id: str, *, api_key: str, max_tokens: int, temperature: float) -> BaseLLM:
+    """The tier's Anthropic LLM, wrapped in the provider failover cascade (#225).
+
+    Returns the plain LLM when failover is disabled or no fallback step has a
+    key configured, so behaviour without fallback keys is unchanged.
+    """
+    from minions.llm_failover import build_failover_llm
+
+    temperature_kwargs = _temperature_kwargs(model_id, temperature)
+    primary = LLM(
         model=f"anthropic/{model_id}",
         api_key=api_key,
         max_tokens=max_tokens,
-        **_temperature_kwargs(model_id, temperature),
+        **temperature_kwargs,
+    )
+    return build_failover_llm(
+        primary,
+        model_id=model_id,
+        api_key=api_key,
+        max_tokens=max_tokens,
+        temperature_kwargs=dict(temperature_kwargs),
     )
