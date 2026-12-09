@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
+from minions.agile.pr_refs import pr_state_line
 from minions.agile.store_factory import AgileStoreLike
 from minions.approval.store_factory import DecisionStoreLike
 from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
@@ -182,11 +183,11 @@ def _next_actions(decisions, runs, open_questions) -> list[str]:
 
 
 def _summary(project, decisions, runs, open_questions, blockers, next_actions) -> str:
-    merged = sum(1 for r in runs if r.pr_state == "merged")
-    open_prs = sum(1 for r in runs if r.pr_state in {None, "open"})
+    # Name the PRs (#258): a bare "1 merged PR(s)" next to a held PR read as
+    # that PR having merged (#255).
     return (
-        f"{project} scrum: {len(decisions)} recent Decision(s), {open_prs} open PR(s), "
-        f"{merged} merged PR(s), {len(open_questions)} open question(s). "
+        f"{project} scrum: {len(decisions)} recent Decision(s), {pr_state_line(runs)}, "
+        f"{len(open_questions)} open question(s). "
         f"Blockers: {len(blockers)}. Next: {next_actions[0]}"
     )
 
