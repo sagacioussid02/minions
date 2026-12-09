@@ -22,7 +22,13 @@ project's own repository, received through the signed GitHub App webhook.
 
 #### Scenario: Missed webhook
 - **WHEN** a project had a successful Pages deploy before the App had the Deployments permission
-- **THEN** the first `site_sentry` job for that project reads the latest successful production deployment and sets the URL
+- **THEN** a discovery `site_sentry` job exists for the project even though it has no URL
+- **AND** that job reads the latest successful production deployment and sets the URL, without probing
+- **AND** the next scheduler pass replaces it with the recurring 10-minute probe job
+
+#### Scenario: Repo that never deploys
+- **WHEN** a tenant project has never had a production deployment
+- **THEN** its discovery job runs at most every 6 hours and no probe job exists
 
 ### Requirement: Probes cannot reach internal addresses
 Every Sentry HTTP request SHALL go through the safe client. It SHALL refuse
@@ -40,6 +46,11 @@ address, including after each redirect.
 #### Scenario: DNS rebinding
 - **WHEN** a host resolves to a public address at check time
 - **THEN** the connection goes to that checked address, not to a fresh lookup
+
+#### Scenario: Certificate expiry uses the checked connection
+- **WHEN** a probe records certificate expiry
+- **THEN** the expiry is read from the TLS handshake of the connection made to the checked address
+- **AND** no second DNS lookup or connection is made for it
 
 #### Scenario: Large or slow responses
 - **WHEN** a response body is larger than 1 MB or takes longer than 10 s
@@ -74,6 +85,11 @@ when it recovers (2 in a row). There SHALL be no email for other ticks.
 #### Scenario: Recovery
 - **WHEN** the failing check then succeeds twice
 - **THEN** exactly one "all clear" email is sent and the Needs-you tile returns to "Site up"
+
+#### Scenario: Flapping, then down for good
+- **WHEN** a check recovers ("all clear" sent), fails again 10 min later, and stays down
+- **THEN** no email is sent at the re-failure
+- **AND** exactly one "down again" email is sent 30 min after the alert reopened
 
 #### Scenario: Notifier down
 - **WHEN** sending the email raises

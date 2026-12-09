@@ -29,11 +29,15 @@ and 6 can start at once.
       → `main` / `/ (root)`, with an `index.html` (the crew can open that
       PR). Confirm `https://minionsy.github.io/hello-minions/` loads and the
       repo's Environments page shows `github-pages` with a successful
-      deployment.
+      deployment. *Pages is on (2026-12-09). `index.html` is still needed
+      before the Chunk 7 break-and-restore drill: a small crew PR, so the
+      drill has a file to delete.*
 - [ ] **O2: Widen the GitHub App.** In the App settings, add
       **Repository permissions → Deployments: Read-only** and subscribe to
       **Deployment status**. Accept the permission update on the minionsy
-      installation (GitHub emails the installing account).
+      installation (GitHub emails the installing account). This gates only
+      the live proof of Chunk 2 (and Chunk 3's discovery read); every chunk
+      can be built and tested against recorded payloads before it.
 
 ## Chunk 1: Safe HTTP client (D4)
 
@@ -46,6 +50,9 @@ Files: `src/minions/sentry/__init__.py`, `src/minions/sentry/safe_http.py`,
       full list in D4, including IPv4-mapped IPv6), connect to the checked
       IP with SNI/Host = hostname.
 - [ ] Manual redirects, each re-checked. Body cap, total timeout.
+- [ ] `SafeResponse.cert_not_after` read from the pinned connection's peer
+      certificate. Test: expiry is recorded with exactly one resolve and one
+      connect per check.
 - [ ] `run_health_checks(..., http=safe_get, scrape_images=False)` injection
       point. The founder path's defaults don't change.
 - [ ] Tests: metadata IP, `localhost`, `10/8`, `172.16/12`, `192.168/16`,
@@ -92,10 +99,15 @@ taken), `src/minions/jobs/models.py`, `src/minions/scheduled/scheduler.py`,
       `MINIONS_FOUNDER_TENANT_ID`), runs the D1 backfill when the URL is
       missing, and returns an outcome string. Site failures are samples, not
       exceptions.
+- [ ] Discovery mode (D3): one `{"mode": "discover"}` job per project with a
+      repo and no deployment-sourced URL, every 6 h, plus one at onboarding.
+      It reads the deployments API, sets the URL like the webhook does, and
+      never probes.
 - [ ] `max_attempts = 1` for this kind.
 - [ ] Tests: samples carry the tenant id; down site → job succeeded; no URL →
-      no recurring job; founder `run_site_sentry` unchanged; scheduler is
-      idempotent.
+      no recurring probe job but one discovery job; discovery finds a
+      pre-permission Pages deploy and the next pass swaps in the probe job;
+      founder `run_site_sentry` unchanged; scheduler is idempotent.
 
 ## Chunk 4: Check each deploy (D5, deploy part)
 
@@ -121,7 +133,8 @@ renderer cases in `web/lib/activity-renderer.ts`.
 - [ ] Activity events `site_down`, `site_recovered`, `deploy_check_failed`
       rendered as sentences.
 - [ ] Tests: 12 failing ticks → 1 email; recovery → 1 all-clear; flapping
-      within the grace window → no second email; notifier raises → job ok.
+      within the grace window → no immediate email; reopened and still down
+      30 min later → one "down again" email; notifier raises → job ok.
 
 ## Chunk 6: HQ (D6)
 

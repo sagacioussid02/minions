@@ -43,11 +43,11 @@ job. Every probe runs in the worker, behind D4.
   `pages-build-deployment` workflow) and Actions-based Pages create a
   deployment in the `github-pages` environment, so the same handler covers
   both.
-- **Backfill for installs that already deployed:** the first `site_sentry`
-  job for a project with no URL reads the latest successful production
-  deployment status through the installation token
-  (`GET /repos/{o}/{r}/deployments?environment=…` then `/statuses`). It does
-  the same thing as the webhook, so a missed event is caught up.
+- **Backfill for installs that already deployed:** the D3 discovery job
+  reads the latest successful production deployment status through the
+  installation token (`GET /repos/{o}/{r}/deployments?environment=…`, then
+  `/statuses`) and applies it exactly as the webhook would. hello-minions is
+  this case: it deployed to Pages before the App had the permission.
 
 ## D2: Manifest fields
 
@@ -80,6 +80,16 @@ class DeployConfig(BaseModel):
   tenant project that has a deployment-sourced `production_url`, with
   dedupe key `site_sentry:{tenant}:{project}`, `run_at = max(last finished +
   10 min, now)`. Missed ticks coalesce into one (A10).
+- **Discovery (projects with no URL yet):** `materialize_jobs` keeps one
+  `site_sentry` job with `payload = {"mode": "discover"}` for each tenant
+  project that has a GitHub repo but no deployment-sourced URL, dedupe key
+  `site_sentry_discover:{tenant}:{project}`, due every **6 hours**, plus a
+  first run as soon as the project is onboarded or the App installation gains
+  the Deployments permission. It only reads the deployments API (D1
+  backfill). It never probes. Once it sets a URL, the next `materialize_jobs`
+  replaces it with the recurring probe job. Without this, a project whose
+  deploy predates the webhook would never get a job, because recurring
+  ticks only exist for projects that already have a URL.
 - **Per deploy:** the webhook inserts a job with dedupe key
   `site_sentry_deploy:{tenant}:{project}:{sha}`, `run_at = now + 60 s` (Pages
   CDN propagation), `payload = {sha, deployment_id, environment_url}`.
@@ -110,6 +120,10 @@ current client until it moves too.
 - No cookies, no auth headers. A fixed `User-Agent: minions-sentry/1`
   identifies us to site owners.
 - Image scraping (`_extract_image_urls`) is off for Sentry probes.
+- **Certificate expiry comes from the probe's own pinned connection**: the
+  peer certificate's `notAfter` from the handshake `safe_get` already made.
+  `_cert_expiry(hostname)` opens its own connection after a separate DNS
+  lookup, so it bypasses these checks and is not used on the tenant path.
 - Errors are recorded as sample text, redacted the same way as job errors.
 
 ## D5: Alert state and the owner email
@@ -121,8 +135,12 @@ current client until it moves too.
   with the same RLS policy, so fresh installs match.
 - Open an alert after **2** consecutive failures; send one email. Close it
   after **2** consecutive successes; send one "all clear". No other emails
-  while it's open. A re-failure within 30 min of closing reopens the alert
-  without a second email.
+  while it's open.
+- **Flapping grace:** a re-failure within 30 min of an "all clear" reopens
+  the alert without an immediate email, so a flapping site doesn't send a
+  pair of emails every few ticks. This defers the email; it never drops it.
+  If the reopened alert is still open 30 min later, one "down again" email
+  goes out. A site that stays down is never left silent.
 - **Deploy check failure:** a per-deploy job probes up to **3 times, 60 s
   apart, within the one job run**. The worker never queues follow-ups
   (control-plane A3), so there are no extra jobs and no attempts spent. If

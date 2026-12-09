@@ -1,6 +1,6 @@
 # Tenant Site Sentry: deployment health and uptime on the tenant's own app
 
-Builds on: `tenant-control-plane` (job queue, scheduler, worker) and the
+Epic: #262 · Builds on: `tenant-control-plane` (job queue, scheduler, worker) and the
 org repo's `ops-site-sentry` / `post-deploy-verification` changes, whose
 probe code this change reuses. First proof: minionsy's `hello-minions`,
 published with GitHub Pages.
