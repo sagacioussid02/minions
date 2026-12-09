@@ -1276,7 +1276,12 @@ export async function listSprintBoard(
       // decision-derived column; once subtasks exist they drive placement.
       const cardTasks = tasksByDecision.get(r.decision_id) ?? [];
       const column: SprintColumn =
-        decisionColumn === "awaiting_you" || cardTasks.length === 0
+        decisionColumn === "awaiting_you" ||
+        cardTasks.length === 0 ||
+        // A terminal PR state is the card's one source of truth (#228):
+        // subtask status must not pull a merged/closed story out of Done.
+        r.pr_state === "merged" ||
+        r.pr_state === "closed"
           ? decisionColumn
           : storyColumnFromTasks(cardTasks, decisionColumn);
       const stalled =
@@ -1595,12 +1600,21 @@ export function sprintReviewState(input: {
   lastAction: string;
   reviewers: SprintReviewer[];
 } {
-  const explicit = explicitSprintReviewState({
-    rawStatus: input.explicit_review_status,
-    rawReviewers: input.explicit_reviewers,
-    mergeBlockedReason: input.merge_blocked_reason,
-    humanHandoffPostedAt: input.human_handoff_posted_at,
-  });
+  // Terminal PR states win over the stored review status (#228): the
+  // payload's review_status is written at review time and is not updated
+  // when the PR later merges or closes, so letting it take precedence
+  // showed an open-PR label next to "PR #N MERGED" on the same card.
+  // pr_state is the synced source of truth — when it is terminal, the
+  // merged/closed branches below derive the one label the card shows.
+  const explicit =
+    input.pr_state === "merged" || input.pr_state === "closed"
+      ? null
+      : explicitSprintReviewState({
+          rawStatus: input.explicit_review_status,
+          rawReviewers: input.explicit_reviewers,
+          mergeBlockedReason: input.merge_blocked_reason,
+          humanHandoffPostedAt: input.human_handoff_posted_at,
+        });
   if (explicit) return explicit;
 
   const creatorStatus =
