@@ -84,6 +84,8 @@ Event = Literal[
     "job_succeeded",
     "job_retrying",
     "job_dead",
+    # A provider failover step served an LLM call (#225): degraded, not silent.
+    "llm_fallback",
 ]
 
 

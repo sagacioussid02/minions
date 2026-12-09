@@ -1,0 +1,37 @@
+{
+  "_comment": "LLM provider failover cascade (#225), read by src/minions/llm_failover.py. Step 1 is always the tier's own Anthropic model. The steps below run in order when the step before failed with a provider-availability error (auth, credit balance, quota, 429, 5xx, timeout). A step is skipped when its key secret is unset (MINIONS_SECRET_<NAME>) or it has no model for the tier's family. key_secret 'anthropic' reuses the primary key. Model ids are provider-specific: confirm them against each provider's model list; a wrong id only skips that step. pricing is USD per million tokens, for cost tracking and the per-call cap; models not listed fall back to the Anthropic table.",
+  "max_call_usd": 0.75,
+  "steps": [
+    {
+      "label": "openrouter",
+      "kind": "provider",
+      "key_secret": "openrouter-api-key",
+      "models": {
+        "opus": "openrouter/anthropic/claude-opus-4.7",
+        "sonnet": "openrouter/anthropic/claude-sonnet-4.6",
+        "haiku": "openrouter/anthropic/claude-haiku-4.5"
+      }
+    },
+    {
+      "label": "anthropic-haiku",
+      "kind": "cheaper",
+      "key_secret": "anthropic",
+      "models": {
+        "opus": "anthropic/claude-haiku-4-5-20251001",
+        "sonnet": "anthropic/claude-haiku-4-5-20251001"
+      }
+    },
+    {
+      "label": "gemini-free",
+      "kind": "free",
+      "key_secret": "gemini-api-key",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "models": {
+        "*": "openai/gemini-2.5-flash"
+      },
+      "pricing": {
+        "gemini-2.5-flash": {"input": 0.0, "output": 0.0}
+      }
+    }
+  ]
+}

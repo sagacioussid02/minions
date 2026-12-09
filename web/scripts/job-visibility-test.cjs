@@ -152,6 +152,14 @@ test("job failures render as readable incidents in the feed", () => {
   );
 });
 
+test("an LLM fallback renders as a degraded-mode incident", () => {
+  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "planning", run_id: "r" };
+  assert.equal(
+    renderer.describe({ ...base, event: "llm_fallback", error: "anthropic: AuthenticationError: 401 invalid x-api-key", payload: { step: "openrouter", kind: "provider", model: "openrouter/anthropic/claude-sonnet-4.6" } }),
+    "LLM DEGRADED for hello-minions: running on openrouter (openrouter/anthropic/claude-sonnet-4.6) because anthropic: AuthenticationError: 401 invalid x-api-key",
+  );
+});
+
 // ---- scoping ----------------------------------------------------------------------
 
 test("the tenant-scoping check covers the jobs table", () => {

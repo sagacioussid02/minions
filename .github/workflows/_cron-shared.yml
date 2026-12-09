@@ -36,6 +36,12 @@ on:
         required: true
       CLERK_SECRET_KEY:
         required: false
+      # LLM failover keys (#225, config/llm_failover.json). Optional: a step
+      # without its key is skipped.
+      MINIONS_SECRET_OPENROUTER_API_KEY:
+        required: false
+      MINIONS_SECRET_GEMINI_API_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -87,6 +93,9 @@ jobs:
           # Resolves tenant approval-email recipients (src/minions/notify/clerk_users.py).
           # Optional: unset just means tenant decisions fall back to manifest.owner.
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          # LLM failover (#225): steps 2 and 4 of the provider cascade.
+          MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
+          MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {

@@ -119,6 +119,22 @@ def get_log_path() -> Path:
 # ---------------------------------------------------------------------------
 
 
+# Exact per-model prices (USD per million tokens) registered at runtime, e.g.
+# by the LLM failover config (#225) for non-Anthropic fallback models. They
+# win over the tier table, so a fallback step is never logged as free when it
+# isn't, or as Anthropic-priced when it's free.
+_MODEL_PRICING: dict[str, dict[str, float]] = {}
+
+
+def register_model_pricing(model: str, *, input_per_m: float, output_per_m: float) -> None:
+    _MODEL_PRICING[_bare_model(model)] = {"input": input_per_m, "output": output_per_m}
+
+
+def _bare_model(model: str) -> str:
+    """'openai/gemini-2.5-flash' and 'gemini-2.5-flash' price the same."""
+    return model.lower().rsplit("/", 1)[-1]
+
+
 def resolve_tier(model: str) -> str | None:
     """Best-effort tier resolution from a LiteLLM-style model id.
 
@@ -142,13 +158,15 @@ def estimate_cost_usd(
     cache_read_tokens: int = 0,
     cache_creation_tokens: int = 0,
 ) -> float:
-    tier = resolve_tier(model)
-    if tier is None:
-        logger.warning("Cannot estimate cost for unknown model %r", model)
-        return 0.0
-    normalized = model.lower().replace("_", "-").replace(".", "-")
-    pricing_key = "opus-4.7" if "opus-4-7" in normalized else tier
-    p = PRICING[pricing_key]
+    p = _MODEL_PRICING.get(_bare_model(model))
+    if p is None:
+        tier = resolve_tier(model)
+        if tier is None:
+            logger.warning("Cannot estimate cost for unknown model %r", model)
+            return 0.0
+        normalized = model.lower().replace("_", "-").replace(".", "-")
+        pricing_key = "opus-4.7" if "opus-4-7" in normalized else tier
+        p = PRICING[pricing_key]
     return (
         (input_tokens + cache_read_tokens * 0.1 + cache_creation_tokens * 1.25) * p["input"]
         + output_tokens * p["output"]

@@ -149,7 +149,10 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
   // Incidents get the highlighted row: a missed ritual, or a queued job that
   // failed (epic #212).
   const missedRitual =
-    event.event === "ritual_missed" || event.event === "job_dead" || event.event === "job_retrying";
+    event.event === "ritual_missed" ||
+    event.event === "job_dead" ||
+    event.event === "job_retrying" ||
+    event.event === "llm_fallback";
   const descriptionClassName =
     event.event === "crew_failed" || missedRitual
       ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"
