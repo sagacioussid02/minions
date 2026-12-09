@@ -85,9 +85,7 @@ def run_pr_review(
     from minions.scheduled.pr_review_loop import StructuredReview as _SRModel
     from minions.scheduled.pr_review_loop import _default_review_builder as _stub
 
-    violations = (
-        find_unverifiable_claims(pr_files, repo_files) if repo_files is not None else []
-    )
+    violations = find_unverifiable_claims(pr_files, repo_files) if repo_files is not None else []
 
     if api_key is None:
         return _apply_claim_guard(
@@ -186,9 +184,27 @@ def _ensure_role(review: StructuredReview, role: str) -> StructuredReview:
 
 _DOC_EXTS = {"md", "markdown", "rst", "txt", "adoc"}
 _PATH_EXTS = {
-    "md", "markdown", "rst", "txt", "adoc", "json", "toml", "yaml", "yml",
-    "lock", "sh", "py", "js", "ts", "tsx", "jsx", "html", "css", "xml",
-    "cfg", "ini",
+    "md",
+    "markdown",
+    "rst",
+    "txt",
+    "adoc",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "lock",
+    "sh",
+    "py",
+    "js",
+    "ts",
+    "tsx",
+    "jsx",
+    "html",
+    "css",
+    "xml",
+    "cfg",
+    "ini",
 }
 _MAX_VIOLATIONS = 10
 
@@ -217,9 +233,7 @@ def _path_exists(target: str, src_dir: str, merged: set[str]) -> bool:
     return bool(candidates & merged)
 
 
-def find_unverifiable_claims(
-    pr_files: list[dict[str, Any]], repo_files: list[str]
-) -> list[str]:
+def find_unverifiable_claims(pr_files: list[dict[str, Any]], repo_files: list[str]) -> list[str]:
     """Return human-readable claims in added docs that the repo contradicts.
 
     ``repo_files`` is the tree on the default branch; the tree checked
@@ -269,7 +283,13 @@ def find_unverifiable_claims(
                 if ext not in _PATH_EXTS:
                     continue
                 if "/" not in token and ext not in {
-                    "md", "markdown", "json", "toml", "yaml", "yml", "txt",
+                    "md",
+                    "markdown",
+                    "json",
+                    "toml",
+                    "yaml",
+                    "yml",
+                    "txt",
                 }:
                     continue
                 target = token[2:] if token.startswith("./") else token
@@ -293,16 +313,13 @@ def find_unverifiable_claims(
     return violations
 
 
-def _apply_claim_guard(
-    review: StructuredReview, violations: list[str]
-) -> StructuredReview:
+def _apply_claim_guard(review: StructuredReview, violations: list[str]) -> StructuredReview:
     """An approve never survives a failed claim check."""
     if not violations or review.verdict != "approve":
         return review
     cited = "; ".join(violations)
     body = (
-        review.body
-        + "\n\n**Automated claim check** — this PR states things that are not "
+        review.body + "\n\n**Automated claim check** — this PR states things that are not "
         "true of the repo:\n"
         + "\n".join(f"- {v}" for v in violations)
         + "\n\nFix the claims (or add the missing files) before this can be approved."
