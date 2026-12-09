@@ -10,7 +10,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from minions.crews.engineer_runs_store import EngineerRunRecord, PRReviewerAssignment
-from minions.crews.pr_reviewer import _ROLE_TO_CREW_ROLE, _parse_loose, run_pr_review
+from minions.crews.pr_reviewer import (
+    _ROLE_TO_CREW_ROLE,
+    _parse_loose,
+    find_unverifiable_claims,
+    run_pr_review,
+)
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.roles import Role
 from minions.scheduled.pr_review_loop import StructuredReview
@@ -102,3 +107,109 @@ def test_parse_loose_handles_bare_json() -> None:
 def test_parse_loose_returns_none_on_garbage() -> None:
     assert _parse_loose("just prose, no json here", role="ttl") is None
     assert _parse_loose("```json\n{bad json}\n```", role="ttl") is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #234: claim check against repo ground truth. The fixture mirrors
+# hello-minions PR #3, whose README claimed a CONTRIBUTING.md, a LICENSE,
+# npm commands and CI that did not exist — and was approved anyway.
+# ---------------------------------------------------------------------------
+
+
+def _readme_pr() -> list[dict]:
+    patch = (
+        "@@ -1,2 +1,12 @@\n"
+        " # hello-minions\n"
+        "+See [Contributing](CONTRIBUTING.md) and the [license](LICENSE).\n"
+        "+Run `npm install` and then `npm test` to get started.\n"
+        "+Setup details live in `docs/setup.md`.\n"
+    )
+    return [
+        {
+            "filename": "README.md",
+            "status": "modified",
+            "additions": 3,
+            "deletions": 0,
+            "patch": patch,
+        }
+    ]
+
+
+def test_claim_check_flags_every_false_claim() -> None:
+    violations = find_unverifiable_claims(_readme_pr(), ["README.md"])
+    joined = " ".join(violations)
+    assert "CONTRIBUTING.md" in joined
+    assert "LICENSE" in joined
+    assert "package.json" in joined
+    assert "docs/setup.md" in joined
+
+
+def test_claim_check_passes_when_claims_are_true() -> None:
+    repo = ["README.md", "CONTRIBUTING.md", "LICENSE", "package.json", "docs/setup.md"]
+    assert find_unverifiable_claims(_readme_pr(), repo) == []
+
+
+def test_claim_check_counts_files_the_pr_itself_adds() -> None:
+    pr = _readme_pr() + [
+        {
+            "filename": "CONTRIBUTING.md",
+            "status": "added",
+            "additions": 5,
+            "deletions": 0,
+            "patch": "@@ -0,0 +1,5 @@\n+# Contributing\n",
+        }
+    ]
+    violations = find_unverifiable_claims(pr, ["README.md"])
+    assert not any("CONTRIBUTING.md" in v for v in violations)
+
+
+def test_review_requests_changes_on_false_claims() -> None:
+    # Stub path (api_key=None) approves a CI-green PR; the claim guard
+    # must still turn that into request_changes citing the claims.
+    review = run_pr_review(
+        role="ttl",
+        decision=_decision(),
+        record=_record(),
+        reviewer=_reviewer(),
+        pr_files=_readme_pr(),
+        prior_comments=[],
+        ci_conclusion="success",
+        ci_details_url=None,
+        api_key=None,
+        repo_files=["README.md"],
+    )
+    assert review.verdict == "request_changes"
+    assert "CONTRIBUTING.md" in review.summary
+
+
+def test_review_approves_when_claims_check_out() -> None:
+    repo = ["README.md", "CONTRIBUTING.md", "LICENSE", "package.json", "docs/setup.md"]
+    review = run_pr_review(
+        role="ttl",
+        decision=_decision(),
+        record=_record(),
+        reviewer=_reviewer(),
+        pr_files=_readme_pr(),
+        prior_comments=[],
+        ci_conclusion="success",
+        ci_details_url=None,
+        api_key=None,
+        repo_files=repo,
+    )
+    assert review.verdict == "approve"
+
+
+def test_review_without_repo_tree_keeps_legacy_behavior() -> None:
+    review = run_pr_review(
+        role="ttl",
+        decision=_decision(),
+        record=_record(),
+        reviewer=_reviewer(),
+        pr_files=_readme_pr(),
+        prior_comments=[],
+        ci_conclusion="success",
+        ci_details_url=None,
+        api_key=None,
+        repo_files=None,
+    )
+    assert review.verdict == "approve"
