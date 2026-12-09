@@ -205,7 +205,11 @@ def test_sync_never_reads_another_tenants_repo_for_a_shared_project_name(
     )
 
     assert seen == []
-    assert report.outcomes[0].error == "manifest not found for project"
+    error = report.outcomes[0].error or ""
+    # Actionable (#254): names the project, the tenant looked up, and who has it.
+    assert error.startswith("manifest not found for project 'hello-minions'")
+    assert f"under tenant {TENANT}" in error
+    assert "exists for: other" in error
 
 
 def test_backfilled_stub_keeps_the_decisions_tenant(tmp_path: Path) -> None:

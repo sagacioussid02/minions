@@ -69,6 +69,11 @@ def tenant_scope(tenant_id: str) -> Iterator[None]:
         _active_tenant.reset(token)
 
 
+def active_tenant() -> str | None:
+    """The tenant ``tenant_scope`` is scoping connections to, or None (founder)."""
+    return _active_tenant.get()
+
+
 @contextmanager
 def unscoped() -> Iterator[None]:
     """Run ``connect()`` as the login role, outside any tenant scope.

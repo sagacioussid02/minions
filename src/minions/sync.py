@@ -180,6 +180,18 @@ def _backfill_records_from_decisions(
     return created
 
 
+def _manifest_missing(tenant_id: str | None, project: str, manifests: dict[str, Manifest]) -> str:
+    """Name the lookup that failed, so the error says what to fix (#254)."""
+    owner = f"tenant {tenant_id}" if tenant_id else "the founder"
+    same_name = sorted(m.tenant_id or "founder" for m in manifests.values() if m.name == project)
+    hint = (
+        f"; a manifest named {project!r} exists for: {', '.join(same_name)}"
+        if same_name
+        else " (founder manifests come from projects/*.yaml, tenant ones from tenant_projects)"
+    )
+    return f"manifest not found for project {project!r} under {owner}{hint}"
+
+
 def sync_pr_status(
     *,
     store: EngineerRunStore,
@@ -225,7 +237,7 @@ def sync_pr_status(
                     project=record.project,
                     before=record.pr_state,
                     after=record.pr_state,
-                    error="manifest not found for project",
+                    error=_manifest_missing(record.tenant_id, record.project, manifests),
                 )
             )
             continue
