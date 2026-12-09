@@ -2,7 +2,6 @@
 
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
 import {
   type CostSummary,
   type HeadlineCounters,
@@ -12,17 +11,6 @@ import {
 import { prettyRole } from "@/lib/roles";
 import { costGaugeState } from "@/lib/cost-gauge";
 import { GuidancePanel } from "@/components/crew/GuidancePanel";
-
-// Every navigable top-level page in the console, in menu order.
-const NAV_ITEMS: ReadonlyArray<readonly [string, string]> = [
-  ["/hq/crew", "Crew"],
-  ["/hq", "Activity"],
-  ["/hq/sprint", "Sprint"],
-  ["/hq/roster", "Roster"],
-  ["/hq/meetings", "Meetings"],
-  ["/hq/sentry", "Sentry"],
-  ["/hq/replay", "Replay"],
-];
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
@@ -50,12 +38,10 @@ export function Sidebar({
   initialCost,
   initialHeadline,
   initialQuestions,
-  isFounder,
 }: {
   initialCost: CostResp;
   initialHeadline: HeadlineResp;
   initialQuestions: Question[];
-  isFounder?: boolean;
 }) {
   const cost = useQuery({
     queryKey: ["cost"],
@@ -72,38 +58,9 @@ export function Sidebar({
     queryFn: fetchQuestions,
     initialData: { questions: initialQuestions },
   });
-  const pathname = usePathname();
-  const navItems = isFounder
-    ? [...NAV_ITEMS, ["/admin/github-app", "GitHub App"] as const]
-    : NAV_ITEMS;
 
   return (
     <aside className="flex w-80 shrink-0 flex-col gap-4 border-r border-[var(--line)] bg-[var(--bg-surface)] p-4">
-      <nav className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
-        <div className="mb-2 text-xs uppercase tracking-wider text-[var(--text-muted)]">
-          Console
-        </div>
-        <div className="grid grid-cols-2 gap-2">
-          {navItems.map(([href, label]) => {
-            const active =
-              href === "/hq" ? pathname === "/hq" : pathname.startsWith(href);
-            return (
-              <Link
-                key={href}
-                href={href}
-                aria-current={active ? "page" : undefined}
-                className={`relative rounded-md border px-2 py-1 text-center text-xs font-medium uppercase tracking-wider hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)] ${
-                  active
-                    ? "border-[var(--accent)] bg-[var(--accent)]/10 text-[var(--text-primary)]"
-                    : "border-[var(--line)] text-[var(--text-muted)]"
-                }`}
-              >
-                {label}
-              </Link>
-            );
-          })}
-        </div>
-      </nav>
       <CostGauge summary={cost.data} />
       <GuidancePanel />
       <Counters c={headline.data} />

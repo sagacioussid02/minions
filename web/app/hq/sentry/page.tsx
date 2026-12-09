@@ -1,5 +1,3 @@
-import Link from "next/link";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
 import { SiteHealthPanel } from "@/components/sentry/SiteHealthPanel";
 import { listSiteHealth } from "@/lib/queries";
 
@@ -12,19 +10,9 @@ export default async function SentryPage() {
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
-        <div className="flex items-center gap-3">
-          <Link href="/hq" className="font-mono text-sm tracking-tight text-[var(--accent)]">
-            ⌬ minions
-          </Link>
-          <span className="text-xs text-[var(--text-muted)]">sentry</span>
-          <span className="text-xs text-[var(--text-muted)]">·</span>
-          <span className="text-xs text-[var(--text-muted)]">
-            {healthy} / {totalProjects} projects green
-          </span>
-        </div>
-        <HeartbeatDot />
-      </header>
+      <p className="px-6 pt-4 text-xs text-[var(--text-muted)]">
+        {healthy} / {totalProjects} projects green
+      </p>
       <main className="flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-6xl space-y-4">
           <section>
