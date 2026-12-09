@@ -56,7 +56,8 @@ function GuidanceEditor({ project }: { project: ProjectGuidance }) {
           value={guidance}
           onChange={(event) => { setGuidance(event.target.value); save.reset(); }}
           maxLength={4000}
-          rows={3}
+          // #243: grow with the instruction so all of it is visible.
+          rows={guidanceRows(guidance)}
           disabled={save.isPending}
           className="mt-1 w-full rounded border border-[var(--line)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]"
         />
@@ -68,4 +69,13 @@ function GuidanceEditor({ project }: { project: ProjectGuidance }) {
       {save.isError && <p role="alert" className="mt-1 text-xs text-[var(--state-danger)]">{save.error.message}</p>}
     </form>
   );
+}
+
+
+/** Enough rows to show the whole instruction, between 3 and 16. */
+export function guidanceRows(text: string, charsPerLine = 48): number {
+  const lines = text
+    .split("\n")
+    .reduce((n, line) => n + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+  return Math.min(16, Math.max(3, lines));
 }

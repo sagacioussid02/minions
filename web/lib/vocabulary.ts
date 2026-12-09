@@ -1,0 +1,30 @@
+/**
+ * How HQ names internal states in prose (#243, #244). Internal enums such as
+ * "crew_finished" never appear as UI text: they go through here.
+ */
+
+const EVENT_PHRASES: Record<string, string> = {
+  crew_started: "started work",
+  crew_finished: "finished a run",
+  crew_failed: "run failed",
+  crew_checkin: "checked in",
+  scrum_created: "posted scrum notes",
+  sprint_planned: "planned a sprint",
+  ritual_missed: "missed a scheduled ritual",
+  monthly_demo_ready: "prepared a demo",
+  pm_answered: "answered as PM",
+  spokesperson_answered: "answered in the Leadership Room",
+  agent_spoke: "spoke in a meeting",
+  guardrail_blocked: "was stopped by a safety rule",
+  job_succeeded: "job done",
+  job_retrying: "job failed, retrying",
+  job_dead: "job failed",
+  llm_fallback: "running on a fallback model",
+  notification_failed: "owner notification failed",
+};
+
+/** A short human phrase for an activity event name. */
+export function eventPhrase(event: string | null | undefined): string {
+  if (!event) return "idle";
+  return EVENT_PHRASES[event] ?? event.replace(/_/g, " ");
+}
