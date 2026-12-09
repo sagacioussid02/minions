@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from minions.cost import cost_by_project, month_to_date_cost
+from minions.cost import cost_by_project, month_to_date_cost, untagged_cost
 
 if TYPE_CHECKING:
     from minions.models.manifest import Manifest
@@ -84,6 +84,11 @@ def evaluate(
         lifetime = cost_by_project(path=cost_log_path, tenant_id=manifest.tenant_id).get(
             manifest.name, 0.0
         )
+        if manifest.tenant_id is not None:
+            # Spend logged without a project is still this tenant's, and HQ
+            # shows it against the same limit (#166). Count it rather than let
+            # it slip past the sandbox cap.
+            lifetime += untagged_cost(path=cost_log_path, tenant_id=manifest.tenant_id)
         lifetime_fraction = lifetime / manifest.sandbox_budget_usd
         fraction = max(fraction, lifetime_fraction)
 

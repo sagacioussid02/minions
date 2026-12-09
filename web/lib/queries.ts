@@ -733,7 +733,7 @@ export async function tenantSandboxLimits(
     FROM tenant_projects tp
     LEFT JOIN cost_log c
       ON c.tenant_id = ${tid}
-      AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+      AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
       AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
     WHERE tp.tenant_id = ${tid}
       AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
@@ -769,9 +769,12 @@ export async function costSummary(): Promise<CostSummary> {
         (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
         COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
       FROM tenant_projects tp
+      -- Spend logged with no project counts against the limit too, as the
+      -- Python budget guard counts it (#166); otherwise the week total could
+      -- exceed the "lifetime" figure shown beside it.
       LEFT JOIN cost_log c
         ON c.tenant_id = ${tid}
-        AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+        AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
       WHERE tp.tenant_id = ${tid}
         AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
       GROUP BY tp.project, tp.manifest_json

@@ -298,3 +298,30 @@ def test_maybe_notify_persists_across_calls(tmp_path: Path) -> None:
     data = json.loads(nfile.read_text())
     month = datetime.now(tz=UTC).strftime("%Y-%m")
     assert "p:warn" in data[month]
+
+
+# ---- untagged spend (#166) ---------------------------------------------------
+
+
+def test_sandbox_cap_counts_the_tenants_untagged_spend(tmp_path: Path) -> None:
+    # A crew that ran without attribution logged its cost with no project.
+    # HQ shows it against the sandbox limit; enforcement counts it too.
+    m = _make_sandbox_manifest(
+        "hello-minions",
+        monthly_budget=100.0,
+        sandbox_budget=2.0,
+        tmp_path=tmp_path,
+        tenant_id="tenant-a",
+    )
+    _seed_cost("hello-minions", 1.0, tenant_id="tenant-a")
+    _seed_cost("", 1.0, tenant_id="tenant-a")
+    _seed_cost("", 5.0, tenant_id="tenant-b")  # another tenant's: never counted
+
+    assert evaluate(m).state == "breach"
+
+
+def test_founder_untagged_spend_does_not_touch_project_caps(tmp_path: Path) -> None:
+    m = _make_sandbox_manifest("p", monthly_budget=100.0, sandbox_budget=2.0, tmp_path=tmp_path)
+    _seed_cost("", 5.0)
+
+    assert evaluate(m).state == "ok"

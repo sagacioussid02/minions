@@ -59,4 +59,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   assert.equal(summary.week_to_date_usd, 0.02);
   assert.equal(summary.sandbox_limits[0].recorded_spend_usd, 0.02);
   assert.equal(summary.week_cap_usd, 25);
+  // #166: spend logged with no project counts against the sandbox limit, so
+  // the "lifetime" figure can never be smaller than the week's total.
+  assert.match(calls[0].text, /OR c\.project IS NULL/);
 });
