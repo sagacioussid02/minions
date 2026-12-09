@@ -7,6 +7,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
+const { withHumanize } = require("./humanize-module.cjs");
 
 function load(file, imports = {}) {
   const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
@@ -17,7 +18,7 @@ function load(file, imports = {}) {
   vm.runInNewContext(compiled, {
     exports: mod,
     Date,
-    require: (name) => (name in imports ? imports[name] : require(name)),
+    require: (name) => (name in imports ? imports[name] : withHumanize(name, require)),
   });
   return mod;
 }
@@ -98,7 +99,7 @@ test("a running job reads as in progress", () => {
 test("a retrying job shows its error and retry time", () => {
   const n = pickupNotice(withJob({ status: "pending", run_at: "2026-12-05T23:20:00Z", attempts: 1, last_error: "LLM 529" }), false, NOW);
   assert.equal(n.tone, "warn");
-  assert.equal(n.text, "Engineer run retrying at 23:20 UTC after: LLM 529");
+  assert.equal(n.text, "Engineer run retrying at 23:20 UTC after: The AI provider was busy (rate limited); it will be retried.");
 });
 
 test("a dead job is a danger notice with its error", () => {

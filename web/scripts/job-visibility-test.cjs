@@ -6,6 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
+const { withHumanize } = require("./humanize-module.cjs");
 const React = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
 
@@ -18,7 +19,7 @@ function load(file, imports = {}) {
   vm.runInNewContext(compiled, {
     exports: mod,
     Date,
-    require: (name) => (name in imports ? imports[name] : require(name)),
+    require: (name) => (name in imports ? imports[name] : withHumanize(name, require)),
   });
   return mod;
 }
@@ -109,9 +110,13 @@ test("the note is the outcome on success and the error on failure, truncated", (
   const long = q.jobNote(job({ status: "dead", last_error: "e".repeat(800) }));
   assert.equal(long.isError, true);
   assert.equal(long.truncated, true);
-  assert.equal(long.text.length, q.ERROR_PREVIEW_CHARS + 1);
+  assert.ok(long.text.length <= 161, "an unknown error shows a clipped sentence");
+  // #244: a known error becomes a sentence; the raw text stays behind "details".
   const retrying = q.jobNote(job({ status: "pending", last_error: "LLM 529", outcome: null }));
-  assert.equal(retrying.text, "LLM 529");
+  assert.equal(retrying.text, "The AI provider was busy (rate limited); it will be retried.");
+  const pydantic = q.jobNote(job({ status: "dead", last_error: "1 validation error for QuestionRecord\nstatus\n  Field required [type=missing, input_value={'role': 'assistant'}]" }));
+  assert.equal(pydantic.text, "A stored QuestionRecord record didn't match the expected format (status).");
+  assert.equal(pydantic.kind, "ValidationError");
   assert.equal(q.jobNote(job()), null);
 });
 
@@ -126,14 +131,17 @@ test("the Jobs panel shows a dead job, pinned, with its error, without SQL", () 
       ],
     }),
   );
-  assert.match(html, /data-job-status="dead"/);
+  // #244: one vocabulary; a job out of retries is "failed" everywhere.
+  assert.match(html, /data-job-status="failed"/);
+  assert.doesNotMatch(html, />dead</);
   assert.match(html, /Engineer run/);
   assert.match(html, /acceptance test/);
   assert.match(html, /try 3\/3/);
   assert.match(html, /data-job-status="retrying"/);
-  assert.match(html, /LLM 529/);
+  assert.match(html, /The AI provider was busy/);
+  assert.match(html, /<pre[^>]*>LLM 529<\/pre>/, "the raw error stays behind details");
   assert.match(html, /submitted proposal abc/);
-  assert.ok(html.indexOf('data-job-status="dead"') < html.indexOf('data-job-status="retrying"'));
+  assert.ok(html.indexOf('data-job-status="failed"') < html.indexOf('data-job-status="retrying"'));
 });
 
 test("an empty history says so", () => {
@@ -151,7 +159,7 @@ test("job failures render as readable incidents in the feed", () => {
   );
   assert.equal(
     renderer.describe({ ...base, event: "job_retrying", error: "LLM 529", payload: { kind: "weekly_planning", attempt: 1, max_attempts: 3 } }),
-    "Sprint planning for hello-minions failed, will retry (try 1 of 3): LLM 529",
+    "Sprint planning for hello-minions failed, will retry (try 1 of 3): The AI provider was busy (rate limited); it will be retried.",
   );
   assert.equal(
     renderer.describe({ ...base, event: "job_succeeded", error: null, payload: { kind: "scrum", outcome: "recorded" } }),
@@ -163,7 +171,7 @@ test("an LLM fallback renders as a degraded-mode incident", () => {
   const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "planning", run_id: "r" };
   assert.equal(
     renderer.describe({ ...base, event: "llm_fallback", error: "anthropic: AuthenticationError: 401 invalid x-api-key", payload: { step: "openrouter", kind: "provider", model: "openrouter/anthropic/claude-sonnet-4.6" } }),
-    "LLM DEGRADED for hello-minions: running on openrouter (openrouter/anthropic/claude-sonnet-4.6) because anthropic: AuthenticationError: 401 invalid x-api-key",
+    "LLM DEGRADED for hello-minions: running on openrouter (openrouter/anthropic/claude-sonnet-4.6). The AI provider rejected the API key.",
   );
 });
 
@@ -171,7 +179,7 @@ test("a failed owner notification renders as an incident (#226)", () => {
   const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: "d", decision_summary: null, crew: "weekly_planning", run_id: "r" };
   assert.equal(
     renderer.describe({ ...base, event: "notification_failed", error: "Connection unexpectedly closed", payload: { sprint_number: 6 } }),
-    "Sprint 6 proposal for hello-minions is waiting, but the owner NOTIFICATION FAILED: Connection unexpectedly closed",
+    "Sprint 6 proposal for hello-minions is waiting, but the owner NOTIFICATION FAILED: Lost the connection to the database; it will be retried.",
   );
 });
 

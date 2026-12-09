@@ -11,6 +11,7 @@
  */
 
 import { sql } from "./db";
+import { unwrapMessage } from "./humanize";
 import { getCurrentTenant, getTenantId } from "./tenant";
 import {
   type ActivityEvent,
@@ -2197,7 +2198,9 @@ function _preview(content: string): string {
 }
 
 function _mapTurnRow(payload: Record<string, unknown>): MeetingTurn {
-  const full = String(payload.content ?? "");
+  // #244: some turns were stored as a serialized chat message
+  // ('{"role": "assistant", "content": "..."}'); show only what was said.
+  const full = unwrapMessage(String(payload.content ?? ""));
   return {
     sequence:
       typeof payload.sequence === "number"

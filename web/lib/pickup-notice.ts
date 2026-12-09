@@ -11,6 +11,7 @@
  */
 import { CRON_SCHEDULES, describeScheduleFor } from "./cron-schedule";
 import type { SprintCard } from "./schemas";
+import { humanizeError } from "./humanize";
 
 export type PickupNotice = {
   tone: "muted" | "warn" | "danger";
@@ -21,6 +22,11 @@ export type PickupNotice = {
 
 type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch"> &
   Partial<Pick<SprintCard, "execution_job">>;
+
+// #244: errors read as sentences here too.
+function human(raw: string): string {
+  return humanizeError(raw)?.headline ?? raw;
+}
 
 function hhmm(iso: string): string {
   const d = new Date(iso);
@@ -68,7 +74,7 @@ export function pickupNotice(
     if (job.status === "dead") {
       return {
         tone: "danger",
-        text: `Engineer run failed after ${job.attempts} tries${job.last_error ? `: ${job.last_error}` : ""}`,
+        text: `Engineer run failed after ${job.attempts} tries${job.last_error ? `: ${human(job.last_error)}` : ""}`,
         title,
       };
     }
@@ -79,7 +85,7 @@ export function pickupNotice(
     if (job.last_error) {
       return {
         tone: "warn",
-        text: `Engineer run retrying at ${hhmm(job.run_at)} after: ${job.last_error}`,
+        text: `Engineer run retrying at ${hhmm(job.run_at)} after: ${human(job.last_error)}`,
         title,
       };
     }

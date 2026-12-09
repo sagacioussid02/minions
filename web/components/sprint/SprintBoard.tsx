@@ -24,6 +24,7 @@ import {
 import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
+import { humanizeError } from "@/lib/humanize";
 import { withApproved } from "@/lib/sprint-approval";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
@@ -1150,7 +1151,8 @@ function Card({
               className="mt-2 rounded-md border border-[var(--state-warn)]/45 bg-[var(--state-warn)]/10 px-2 py-1 text-[10px] text-[var(--text-primary)]"
               title={card.sync_error}
             >
-              PR status couldn&apos;t be refreshed, so it may be out of date: {card.sync_error}
+              PR status couldn&apos;t be refreshed, so it may be out of date:{" "}
+              {humanizeError(card.sync_error)?.headline ?? card.sync_error}
             </p>
           )}
           {(card.pr_url || card.iteration_count > 0 || card.column === "review" || card.column === "in_progress") && (

@@ -1,5 +1,6 @@
 import { formatDistanceToNowStrict } from "date-fns";
 import { jobNote, type JobRow } from "@/lib/job-queries";
+import { jobStatusLabel } from "@/lib/humanize";
 
 const KIND_LABEL: Record<string, string> = {
   weekly_planning: "Sprint planning",
@@ -16,8 +17,7 @@ const STATUS_STYLE: Record<JobRow["status"], string> = {
 };
 
 function statusLabel(j: JobRow): string {
-  if (j.status === "pending" && j.last_error) return "retrying";
-  return j.status;
+  return jobStatusLabel(j.status, j.last_error);
 }
 
 /**
@@ -68,12 +68,16 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
                 </div>
                 {note &&
                   (note.isError ? (
-                    <details className="text-[var(--state-danger)]">
-                      <summary className="cursor-pointer whitespace-pre-wrap break-words">{note.text}</summary>
-                      {note.truncated && (
-                        <pre className="mt-1 whitespace-pre-wrap break-words text-[10px]">{j.last_error}</pre>
-                      )}
-                    </details>
+                    // #244: a sentence first; the raw exception behind "details".
+                    <div className="text-[var(--state-danger)]">
+                      <p className="break-words">{note.text}</p>
+                      <details className="text-[10px] text-[var(--text-muted)]">
+                        <summary className="cursor-pointer select-none">
+                          details{note.kind ? ` · ${note.kind}` : ""}
+                        </summary>
+                        <pre className="mt-1 whitespace-pre-wrap break-words">{j.last_error}</pre>
+                      </details>
+                    </div>
                   ) : (
                     <p className="text-[var(--text-muted)]">{note.text}</p>
                   ))}

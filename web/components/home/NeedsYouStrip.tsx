@@ -1,15 +1,8 @@
 import Link from "next/link";
 import { describe } from "@/lib/activity-renderer";
+import { clip } from "@/lib/humanize";
 import { failureHref, type NeedsYou } from "@/lib/needs-you";
 import type { CostSummary } from "@/lib/schemas";
-
-/** Cut at a word boundary, never mid-word (#244). */
-export function clip(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const cut = text.slice(0, max);
-  const lastSpace = cut.lastIndexOf(" ");
-  return `${(lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
-}
 
 function Tile({
   label,

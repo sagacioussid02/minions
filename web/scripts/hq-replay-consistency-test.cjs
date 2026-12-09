@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const root = path.join(__dirname, "..");
 const modulesDir = process.env.MINIONS_WEB_NODE_MODULES ?? path.join(root, "node_modules");
 const ts = require(path.join(modulesDir, "typescript"));
+const { withHumanize } = require("./humanize-module.cjs");
 
 function load(file, imports) {
   const source = fs.readFileSync(path.join(root, file), "utf8");
@@ -25,7 +26,7 @@ function load(file, imports) {
     process: { env: {} },
     require: (name) => {
       if (name in imports) return imports[name];
-      return require(require.resolve(name, { paths: [modulesDir, __dirname] }));
+      return withHumanize(name, (n) => require(require.resolve(n, { paths: [modulesDir, __dirname] })));
     },
   });
   return exports;

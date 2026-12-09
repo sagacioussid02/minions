@@ -1,5 +1,6 @@
 import { sql } from "@/lib/db";
 import { getMeeting } from "@/lib/queries";
+import { clip, unwrapMessage } from "@/lib/humanize";
 import { getTenantId } from "@/lib/tenant";
 import { MeetingDetailSchema, MeetingTurnSchema } from "@/lib/schemas";
 
@@ -52,7 +53,8 @@ async function fetchTurnsSince(
 }
 
 function mapTurnPayload(payload: Record<string, unknown>) {
-  const full = String(payload.content ?? "");
+  // #244: same as the summary path: show what was said, not a serialized message.
+  const full = unwrapMessage(String(payload.content ?? ""));
   return {
     sequence:
       typeof payload.sequence === "number"
@@ -62,7 +64,7 @@ function mapTurnPayload(payload: Record<string, unknown>) {
     agent_display_name:
       payload.agent_display_name == null ? null : String(payload.agent_display_name),
     role_in_conversation: String(payload.role_in_conversation ?? "other"),
-    content_preview: full.length > 280 ? full.slice(0, 279) + "…" : full,
+    content_preview: clip(full, 280),
     content_full: full,
     created_at: String(payload.created_at ?? new Date().toISOString()),
   };

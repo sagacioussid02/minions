@@ -5,6 +5,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
+const { withHumanize } = require("./humanize-module.cjs");
 
 function loadQueries(imports) {
   const source = fs.readFileSync(path.join(__dirname, "..", "lib/queries.ts"), "utf8");
@@ -20,7 +21,7 @@ function loadQueries(imports) {
     Date,
     console,
     process: { env: {} },
-    require: (name) => name in imports ? imports[name] : require(name),
+    require: (name) => name in imports ? imports[name] : withHumanize(name, require),
   });
   return exports;
 }

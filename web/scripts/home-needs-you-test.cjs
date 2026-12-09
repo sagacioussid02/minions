@@ -6,6 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
+const { withHumanize } = require("./humanize-module.cjs");
 const React = require("react");
 const { renderToStaticMarkup } = require("react-dom/server");
 
@@ -17,7 +18,7 @@ function load(file, imports = {}) {
   const mod = {};
   vm.runInNewContext(compiled, {
     exports: mod, Date, process: { env: {} }, console,
-    require: (name) => (name in imports ? imports[name] : require(name)),
+    require: (name) => (name in imports ? imports[name] : withHumanize(name, require)),
   });
   return mod;
 }
@@ -55,10 +56,11 @@ test("a failure links to where the owner can act on it", () => {
 });
 
 test("text is clipped at a word boundary, never mid-word", () => {
-  const out = strip.clip("1 validation error for QuestionRecord status Input should be open", 40);
+  const { clip } = require("./humanize-module.cjs").humanize();
+  const out = clip("1 validation error for QuestionRecord status Input should be open", 40);
   assert.ok(out.endsWith("…"));
   assert.doesNotMatch(out, /statu…$/);
-  assert.equal(strip.clip("short", 40), "short");
+  assert.equal(clip("short", 40), "short");
 });
 
 test("pods never show a raw event name as prose", () => {

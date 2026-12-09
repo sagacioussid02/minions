@@ -13,6 +13,7 @@ import {
   liveStartedEvents,
 } from "@/lib/stage-grouping";
 import { format } from "date-fns";
+import { humanizeError } from "@/lib/humanize";
 
 type EventsResponse = { events: ActivityEvent[] };
 
@@ -174,7 +175,19 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
         style={{ backgroundColor: `var(--color-role-${tier})` }}
         aria-hidden
       />
-      <span className={descriptionClassName}>{describe(event)}</span>
+      <span className={descriptionClassName}>
+        {describe(event)}
+        {/* #244: the sentence above is the human version; the raw error stays
+            one click away instead of being the row's text. */}
+        {event.error && (
+          <details className="mt-0.5 text-xs text-[var(--text-muted)]">
+            <summary className="cursor-pointer select-none">
+              details{humanizeError(event.error)?.kind ? ` · ${humanizeError(event.error)?.kind}` : ""}
+            </summary>
+            <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[10px]">{event.error}</pre>
+          </details>
+        )}
+      </span>
       <span className="ml-auto flex shrink-0 items-center gap-1.5">
         {links.map((l, i) =>
           l.href.startsWith("http") ? (

@@ -10,6 +10,7 @@
  * no tenant GUC, so RLS doesn't do it for us.
  */
 import { describeTime } from "./cron-schedule";
+import { clip, humanizeError } from "./humanize";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -204,16 +205,21 @@ export function orderJobs(pinnedDead: JobRow[], recent: JobRow[]): JobRow[] {
   ];
 }
 
-/** The note shown under a job: its outcome, or a preview of its error. */
-export function jobNote(j: JobRow): { text: string; truncated: boolean; isError: boolean } | null {
+/**
+ * The note shown under a job: its outcome, or its error as a short human
+ * sentence (#244), with the error class for the "details" disclosure.
+ */
+export function jobNote(
+  j: JobRow,
+): { text: string; truncated: boolean; isError: boolean; kind: string | null } | null {
   if ((j.status === "dead" || j.status === "pending") && j.last_error) {
-    const truncated = j.last_error.length > ERROR_PREVIEW_CHARS;
-    return {
-      text: truncated ? `${j.last_error.slice(0, ERROR_PREVIEW_CHARS)}…` : j.last_error,
-      truncated,
-      isError: true,
-    };
+    const human = humanizeError(j.last_error);
+    const text = clip(human?.headline ?? j.last_error, ERROR_PREVIEW_CHARS);
+    return { text, truncated: text !== j.last_error, isError: true, kind: human?.kind ?? null };
   }
-  if (j.outcome) return { text: j.outcome, truncated: false, isError: false };
+  if (j.outcome) {
+    const text = clip(j.outcome, ERROR_PREVIEW_CHARS);
+    return { text, truncated: text !== j.outcome, isError: false, kind: null };
+  }
   return null;
 }
