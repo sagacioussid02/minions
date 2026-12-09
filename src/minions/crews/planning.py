@@ -127,6 +127,7 @@ def run_planning_crew(
     base_sha: str | None = None,
     profile: ProjectProfile | None = None,
     sprint_number: int | None = None,
+    recent_sprints: list[tuple[int, list[str]]] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -204,6 +205,7 @@ def run_planning_crew(
             princ_min=princ_min,
             mgr_min=mgr_min,
             sprint_number=sprint_number,
+            recent_sprints=recent_sprints,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -221,6 +223,7 @@ def run_planning_crew(
             guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
             sprint_number=sprint_number,
+            recent_sprints=recent_sprints,
         )
 
     try:
@@ -251,6 +254,7 @@ def run_planning_crew(
             guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
             sprint_number=sprint_number,
+            recent_sprints=recent_sprints,
         )
         if retried_text is not None:
             try:
@@ -328,7 +332,12 @@ def _planning_guidance_block(guidance: str) -> str:
     )
 
 
-def _sprint_context_block(sprint_number: int | None, *, today: date | None = None) -> str:
+def _sprint_context_block(
+    sprint_number: int | None,
+    *,
+    today: date | None = None,
+    recent_sprints: list[tuple[int, list[str]]] | None = None,
+) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
     Without this the model wrote "Sprint 1" into every proposal and dated
@@ -345,6 +354,17 @@ def _sprint_context_block(sprint_number: int | None, *, today: date | None = Non
             f"You are planning Sprint {sprint_number} of this project. Call it "
             f"Sprint {sprint_number}; never refer to it by another sprint number."
         )
+    if recent_sprints:
+        # #229: without this the planner re-proposed the sprint still executing.
+        lines.append(
+            "These recent sprints are already approved (done or in progress). Do not "
+            "propose their items again; plan new work that builds on them, or keep "
+            "the sprint small if nothing new is grounded:"
+        )
+        for number, items in recent_sprints:
+            lines.append(
+                f"- Sprint {number}: " + "; ".join(items) if items else f"- Sprint {number}"
+            )
     return "\n\n## Sprint context\n" + "\n".join(lines)
 
 
@@ -358,6 +378,7 @@ def _run_debate_planning_pipeline(
     princ_min: MinionAgent,
     mgr_min: MinionAgent,
     sprint_number: int | None = None,
+    recent_sprints: list[tuple[int, list[str]]] | None = None,
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -392,9 +413,9 @@ def _run_debate_planning_pipeline(
         if profile is not None
         else ""
     )
-    guidance_block = _sprint_context_block(sprint_number) + _planning_guidance_block(
-        manifest.planning_guidance
-    )
+    guidance_block = _sprint_context_block(
+        sprint_number, recent_sprints=recent_sprints
+    ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
         "items that aren't documented."
@@ -620,6 +641,7 @@ def _run_legacy_planning_pipeline(
     guidance: str = "",
     tenant_id: str | None = None,
     sprint_number: int | None = None,
+    recent_sprints: list[tuple[int, list[str]]] | None = None,
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -639,7 +661,9 @@ def _run_legacy_planning_pipeline(
         if profile is not None
         else ""
     )
-    guidance_block = _sprint_context_block(sprint_number) + _planning_guidance_block(guidance)
+    guidance_block = _sprint_context_block(
+        sprint_number, recent_sprints=recent_sprints
+    ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
         "deps, or TODOs that aren't documented."
@@ -712,6 +736,7 @@ def _retry_manager_synthesis(
     guidance: str = "",
     tenant_id: str | None = None,
     sprint_number: int | None = None,
+    recent_sprints: list[tuple[int, list[str]]] | None = None,
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 
@@ -740,7 +765,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}

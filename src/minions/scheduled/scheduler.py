@@ -14,7 +14,9 @@ enqueues follow-ups (A3).
 
 * **Missed periods coalesce** (A10): a worker outage yields one due job,
   not one per missed interval.
-* **No planning while a sprint proposal is pending** (A11).
+* **No planning while a sprint proposal is pending** (A11), **or while an
+  approved sprint is still in flight** (#229): its execution or its PR isn't
+  finished, and planning again would re-propose the same work.
 * **Jobs this scheduler did not create are left alone.** Onboarding's
   run-now jobs share the ritual dedupe key, so the scheduler sees them as
   the active occurrence and adds nothing (A12). Only ``source=scheduler``
@@ -69,6 +71,9 @@ class ProjectInput:
     pending_proposal_sprint: int | None = None
     # When the latest non-pending sprint proposal was approved or rejected.
     last_proposal_resolved_at: datetime | None = None
+    # Highest sprint number that is approved and still in flight: not yet
+    # executed, or executed with its PR still open (#229).
+    in_flight_sprint: int | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,15 @@ class MaterializeReport(BaseModel):
 
 
 # ---- pure scheduling --------------------------------------------------------
+
+
+def planning_blocker(p: ProjectInput) -> str | None:
+    """Why the project must not plan now, or None."""
+    if p.pending_proposal_sprint is not None:
+        return f"waiting on approval of Sprint {p.pending_proposal_sprint}"
+    if p.in_flight_sprint is not None:
+        return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
+    return None
 
 
 def _is_ours(job: Job) -> bool:
@@ -205,14 +219,15 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
     report = MaterializeReport()
 
     for p in inputs.projects:
-        if p.pending_proposal_sprint is not None:
+        blocker = planning_blocker(p)
+        if blocker is not None:
             report.outcomes.append(
                 MaterializeOutcome(
                     tenant_id=p.tenant_id,
                     project=p.project,
                     kind=JobKind.WEEKLY_PLANNING,
                     action="blocked",
-                    reason=f"waiting on approval of Sprint {p.pending_proposal_sprint}",
+                    reason=blocker,
                 )
             )
         else:
@@ -294,6 +309,30 @@ def cadence_hours(raw: dict[str, Any], name: str) -> int:
     return hours
 
 
+# Sprints approved and not finished, per (tenant, project display name): still
+# waiting for the engineer run, or executed with a PR that hasn't merged or
+# closed. Shared with the worker's pre-check so both agree.
+IN_FLIGHT_SPRINTS_SQL = """
+    SELECT d.tenant_id, d.project, MAX(d.sprint_number)
+    FROM decisions d
+    WHERE d.sprint_number IS NOT NULL
+      AND COALESCE(d.payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+      AND (
+          d.status = 'approved'
+          OR (
+              d.status = 'executed'
+              AND EXISTS (
+                  SELECT 1 FROM engineer_runs er
+                  WHERE er.decision_id = d.id::text
+                    AND er.pr_url IS NOT NULL
+                    AND (er.pr_state IS NULL OR er.pr_state = 'open')
+              )
+          )
+      )
+    GROUP BY d.tenant_id, d.project
+"""
+
+
 def load_scheduler_inputs() -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants); the founder is excluded."""
@@ -329,6 +368,8 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         resolved = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+        cur.execute(IN_FLIGHT_SPRINTS_SQL)
+        in_flight = {(r[0], r[1]): int(r[2]) for r in cur.fetchall()}
         cur.execute(
             """
             SELECT d.tenant_id, COUNT(*)
@@ -368,6 +409,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
                 pending_proposal_sprint=pending.get((tenant_id, name)),
                 last_proposal_resolved_at=resolved.get((tenant_id, name)),
+                in_flight_sprint=in_flight.get((tenant_id, name)),
             )
         )
         if tenant_id not in tenant_ids:
