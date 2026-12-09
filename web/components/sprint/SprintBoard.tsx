@@ -1134,6 +1134,15 @@ function Card({
           {!card.live_crew && card.column === "approved" && (
             <PickupLine card={card} />
           )}
+          {card.sync_error && card.pr_url && (
+            <p
+              role="status"
+              className="mt-2 rounded-md border border-[var(--state-warn)]/45 bg-[var(--state-warn)]/10 px-2 py-1 text-[10px] text-[var(--text-primary)]"
+              title={card.sync_error}
+            >
+              PR status couldn&apos;t be refreshed, so it may be out of date: {card.sync_error}
+            </p>
+          )}
           {(card.pr_url || card.iteration_count > 0 || card.column === "review" || card.column === "in_progress") && (
             <ReviewTrail card={card} />
           )}
