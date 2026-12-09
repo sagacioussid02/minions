@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from minions.activity import ActivityEntry, append
+from minions.agile.pr_refs import pr_state_line
 from minions.agile.store_factory import AgileStoreLike
 from minions.approval.store_factory import DecisionStoreLike
 from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
@@ -103,13 +104,11 @@ def _tech_answer(project: str, manifest: Manifest, docs: str) -> str:
 def _status_answer(project: str, decisions, runs, rituals) -> str:
     pending = sum(1 for d in decisions if d.status.value == "pending")
     approved = sum(1 for d in decisions if d.status.value == "approved")
-    open_prs = [r for r in runs if r.pr_state in {None, "open"}]
-    merged = [r for r in runs if r.pr_state == "merged"]
     blocker_bits = [b for ritual in rituals for b in ritual.blockers][:3]
     blocker_text = ", ".join(blocker_bits) if blocker_bits else "none recorded in recent rituals"
     return (
         f"{project} status: {pending} pending Decision(s), {approved} approved "
-        f"Decision(s), {len(open_prs)} open PR(s), {len(merged)} recently merged PR(s). "
+        f"Decision(s), {pr_state_line(runs, merged_label='recently merged')}. "
         f"Current blockers: {blocker_text}."
     )
 
