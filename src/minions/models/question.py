@@ -23,6 +23,9 @@ class QuestionStatus(StrEnum):
     ANSWERED = "answered"
     ESCALATED = "escalated"  # bumped up to the operator
     CANCELLED = "cancelled"
+    # Stored on older production rows; current code doesn't emit it. Kept so
+    # those rows still parse (#224).
+    WITHDRAWN = "withdrawn"
 
 
 class QuestionRecord(BaseModel):
