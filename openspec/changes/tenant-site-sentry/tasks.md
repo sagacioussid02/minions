@@ -1,0 +1,146 @@
+# Tasks: tenant Site Sentry
+
+Rules (as in `tenant-control-plane`):
+
+- One chunk = one branch = one **draft** PR off the latest `main`.
+- Each PR passes pytest, `ruff check`, **`ruff format --check`**, mypy (no
+  new errors), `tsc --noEmit`, eslint and `pnpm check:tenant-scoping`.
+- No new secrets. Founder Sentry and post-deploy paths keep working.
+- Contracts are in `design.md`. A contract problem goes on the epic issue.
+
+## Order
+
+```
+Owner setup (O1, O2) ─────────────────────────────────────────────┐
+Chunk 1 safe client ──┬── Chunk 3 job kind + worker ──┬── Chunk 5 alerts ──┬── Chunk 7 acceptance
+Chunk 2 URL intake ───┴───────────────────────────────┴── Chunk 4 per-deploy ┘
+                                                       Chunk 6 HQ ─────────┘
+```
+
+Chunk 1 blocks every chunk that fetches a tenant URL (3, 4, 5). Chunks 1, 2
+and 6 can start at once.
+
+---
+
+## Owner setup (no code)
+
+- [ ] **O1: Publish hello-minions with GitHub Pages.** In
+      `minionsy/hello-minions`, go to Settings → Pages → Deploy from a branch
+      → `main` / `/ (root)`, with an `index.html` (the crew can open that
+      PR). Confirm `https://minionsy.github.io/hello-minions/` loads and the
+      repo's Environments page shows `github-pages` with a successful
+      deployment.
+- [ ] **O2: Widen the GitHub App.** In the App settings, add
+      **Repository permissions → Deployments: Read-only** and subscribe to
+      **Deployment status**. Accept the permission update on the minionsy
+      installation (GitHub emails the installing account).
+
+## Chunk 1: Safe HTTP client (D4)
+
+Files: `src/minions/sentry/__init__.py`, `src/minions/sentry/safe_http.py`,
+`tests/test_sentry_safe_http.py`.
+
+- [ ] `safe_get(url, *, timeout=10, max_bytes=1_000_000, max_redirects=3) -> SafeResponse`
+      (status, body prefix, latency_ms, final_url, error).
+- [ ] HTTPS + port 443 only. Resolve, refuse any non-global address (the
+      full list in D4, including IPv4-mapped IPv6), connect to the checked
+      IP with SNI/Host = hostname.
+- [ ] Manual redirects, each re-checked. Body cap, total timeout.
+- [ ] `run_health_checks(..., http=safe_get, scrape_images=False)` injection
+      point. The founder path's defaults don't change.
+- [ ] Tests: metadata IP, `localhost`, `10/8`, `172.16/12`, `192.168/16`,
+      `100.64/10`, `::1`, `fc00::/7`, `::ffff:127.0.0.1`, redirect into a
+      private address, rebinding (resolver returns public then private), 1 MB
+      cap, timeout, `http://` refused, `:8443` refused. Network is mocked;
+      no test opens a socket.
+
+## Chunk 2: URL intake from deployments (D1, D2)
+
+Files: `web/lib/deployment-webhook.ts`, `web/app/api/github-webhook/route.ts`
+(the `deployment_status` branch only), `web/scripts/deployment-webhook-test.cjs`,
+`src/minions/models/manifest.py` (two `DeployConfig` fields).
+
+- [ ] `deploymentUpdateFromEvent(event)`: pure function. Accepts only
+      `state=success`, a production environment, and an `https` URL.
+      Returns `{installationId, repo, url, sha, deploymentId}` or null.
+- [ ] `applyDeploymentUpdate(db, update)`: resolves tenant + project by
+      installation and `source.repo`, then does one `jsonb_set` of
+      `deploy.production_url`, `production_url_source='deployment'`,
+      `production_url_seen_at`, `target='generic'`, filtered by `tenant_id`.
+      It also inserts the per-deploy `site_sentry` job (dedupe on SHA,
+      `run_at = now + 60 s`).
+- [ ] Unknown repo or installation: 200 and no writes.
+- [ ] `DeployConfig.production_url_source`, `production_url_seen_at` (optional,
+      default None, so old manifests still validate).
+- [ ] Tests: Pages event → update; preview env ignored; `http://` ignored;
+      `state=failure` ignored; foreign repo ignored; idempotent on replay.
+
+## Chunk 3: `site_sentry` job kind + worker handler (D3)
+
+Files: `src/minions/db/migrations/0030_site_sentry_jobs.sql` (renumber if
+taken), `src/minions/jobs/models.py`, `src/minions/scheduled/scheduler.py`,
+`src/minions/scheduled/site_sentry.py`, the worker handler registration in
+`src/minions/__main__.py`.
+
+- [ ] Migration: widen the `jobs.kind` CHECK. Create `site_alert_state IF NOT
+      EXISTS` with tenant RLS (D5 columns). Additive only.
+- [ ] `JobKind.SITE_SENTRY`. Scheduler keeps one recurring job per monitored
+      project (deployment-sourced URL only), every 10 min, coalescing missed
+      ticks.
+- [ ] `run_tenant_site_sentry(tenant_id, project, *, http)`: probes via
+      Chunk 1, writes samples under `tenant_id` (not
+      `MINIONS_FOUNDER_TENANT_ID`), runs the D1 backfill when the URL is
+      missing, and returns an outcome string. Site failures are samples, not
+      exceptions.
+- [ ] `max_attempts = 1` for this kind.
+- [ ] Tests: samples carry the tenant id; down site → job succeeded; no URL →
+      no recurring job; founder `run_site_sentry` unchanged; scheduler is
+      idempotent.
+
+## Chunk 4: Check each deploy (D5, deploy part)
+
+Files: `src/minions/scheduled/site_sentry.py` (per-deploy branch),
+`src/minions/deployments/revert.py` (reuse only).
+
+- [ ] A job with `payload.sha` probes up to 3 times, 60 s apart, in one run.
+- [ ] All 3 fail: one `deploy_check_failed` activity row and one email naming
+      the SHA. If the SHA is the merge of a crew-authored PR, open a **draft**
+      revert PR through `revert.py` and link it. Never merge.
+- [ ] Tests: human deploy → email, no revert; crew deploy → draft revert;
+      pass on the second probe → nothing sent.
+
+## Chunk 5: Alert state + owner email (D5)
+
+Files: `src/minions/sentry/alerts.py`, `tests/test_sentry_alerts.py`,
+renderer cases in `web/lib/activity-renderer.ts`.
+
+- [ ] State machine: open at 2 failures, close at 2 successes, 30-min reopen
+      grace, one email per transition, rows in `site_alert_state`.
+- [ ] Same notifier and recipient as the sprint-proposal email. A notifier
+      error → `notification_failed` row, job still succeeds.
+- [ ] Activity events `site_down`, `site_recovered`, `deploy_check_failed`
+      rendered as sentences.
+- [ ] Tests: 12 failing ticks → 1 email; recovery → 1 all-clear; flapping
+      within the grace window → no second email; notifier raises → job ok.
+
+## Chunk 6: HQ (D6)
+
+Files: `web/app/hq/sentry/page.tsx`, `web/components/sentry/*`,
+`web/components/home/NeedsYouStrip.tsx`, `web/lib/needs-you.ts`,
+`web/scripts/sentry-tenant-test.cjs`.
+
+- [ ] Sentry page: monitored URL + source + seen-at. Empty states for "App
+      permission missing" and "No deployment yet".
+- [ ] Needs-you site tile, worst state first (D6), linking to `/hq/sentry`.
+- [ ] Every query filters by `tenant_id`. `check:tenant-scoping` passes.
+- [ ] Tests: tile ordering; empty states; tenant A never sees tenant B's
+      samples.
+
+## Chunk 7: Acceptance on hello-minions
+
+- [ ] Run proposal § Acceptance steps 1–6 on minionsy and record the
+      evidence (timestamps, sample rows, email receipts, `cost_log` query) in
+      the epic issue.
+- [ ] Break-and-restore: a PR that deletes `index.html`, merged by the owner
+      (human deploy, so expect an email and no revert); then restore.
+- [ ] Note anything that needed a manual step and file it.
