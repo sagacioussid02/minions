@@ -1128,6 +1128,10 @@ export async function listSprintBoard(
       er.payload->>'superseded_by_pr_url' AS superseded_by_pr_url,
       NULLIF(er.payload->>'superseded_at', '')::timestamptz AS superseded_at,
       NULLIF(er.payload->>'human_handoff_posted_at', '')::timestamptz AS human_handoff_posted_at,
+      ej.status AS exec_job_status,
+      ej.run_at AS exec_job_run_at,
+      ej.attempts AS exec_job_attempts,
+      ej.last_error AS exec_job_error,
       lc.crew AS live_crew_name,
       lc.started_at AS live_crew_started_at,
       lc.agents AS live_crew_agents,
@@ -1135,6 +1139,17 @@ export async function listSprintBoard(
       GREATEST(d.created_at, d.resolved_at, er.completed_at) AS stage_since
     FROM decisions d
     LEFT JOIN engineer_runs er ON er.decision_id = d.id::text AND er.tenant_id = ${tid}
+    LEFT JOIN LATERAL (
+      -- #227: the latest execute job this Decision's approval queued, so the
+      -- card can say what the engineer run is waiting on.
+      SELECT j.status, j.run_at, j.attempts, j.last_error
+      FROM jobs j
+      WHERE j.tenant_id = ${tid}
+        AND j.kind = 'execute_approved'
+        AND j.payload->>'decision_id' = d.id::text
+      ORDER BY j.created_at DESC
+      LIMIT 1
+    ) ej ON TRUE
     LEFT JOIN LATERAL (
       -- Most recent crew_started for this Decision with no matching
       -- crew_finished/crew_failed in the last 10 minutes. Mirrors the
@@ -1210,6 +1225,10 @@ export async function listSprintBoard(
     superseded_by_pr_url: string | null;
     superseded_at: Date | null;
     human_handoff_posted_at: Date | null;
+    exec_job_status: string | null;
+    exec_job_run_at: Date | null;
+    exec_job_attempts: number | null;
+    exec_job_error: string | null;
     live_crew_name: string | null;
     live_crew_started_at: Date | null;
     live_crew_agents: unknown;
@@ -1330,6 +1349,14 @@ export async function listSprintBoard(
           ? r.human_handoff_posted_at.toISOString()
           : null,
         live_crew: liveCrew,
+        execution_job: r.exec_job_status
+          ? {
+              status: r.exec_job_status as "pending" | "running" | "succeeded" | "dead",
+              run_at: (r.exec_job_run_at ?? new Date()).toISOString(),
+              attempts: Number(r.exec_job_attempts ?? 0),
+              last_error: r.exec_job_error,
+            }
+          : null,
       };
     });
 
@@ -1542,7 +1569,7 @@ function sprintWindowBounds(window: SprintWindow): {
   return { since: null, until: null };
 }
 
-function sprintReviewState(input: {
+export function sprintReviewState(input: {
   column: SprintColumn | null;
   ci_conclusion: string | null;
   explicit_review_status: string | null;
@@ -1688,6 +1715,24 @@ function sprintReviewState(input: {
     };
   }
 
+  // #227: "Not in review" for both columns read as "my approval didn't work".
+  // Say which side of the owner's approval the card is on.
+  if (input.column === "awaiting_you") {
+    return {
+      status: "not_started",
+      label: "Awaiting your approval",
+      lastAction: "Waiting for you to approve or reject this proposal.",
+      reviewers,
+    };
+  }
+  if (input.column === "approved") {
+    return {
+      status: "not_started",
+      label: "Approved · queued",
+      lastAction: "Approved; the engineer run is queued.",
+      reviewers,
+    };
+  }
   return {
     status: "not_started",
     label: "Not in review",

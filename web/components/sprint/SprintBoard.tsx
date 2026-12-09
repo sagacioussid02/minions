@@ -24,6 +24,7 @@ import {
 import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
+import { withApproved } from "@/lib/sprint-approval";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
 // Backlog is intentionally absent from the rendered order — the column
@@ -1009,8 +1010,17 @@ function Card({
       if (!r.ok) throw new Error(`approve failed (${r.status})`);
       return await r.json() as { warning?: string };
     },
-    onSuccess: (result) => {
-      if (!result.warning) void invalidate();
+    // #227: show the approved state at once, then always refetch. The old
+    // code skipped the refetch whenever the response carried a warning, so
+    // the card kept its pre-approval look.
+    onMutate: async () => {
+      await qc.cancelQueries({ queryKey: ["sprint-board"] });
+      qc.setQueriesData<Board>({ queryKey: ["sprint-board"] }, (old) =>
+        withApproved(old, card.decision_id),
+      );
+    },
+    onSettled: () => {
+      void invalidate();
     },
   });
   const reject = useMutation({

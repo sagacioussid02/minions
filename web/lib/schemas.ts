@@ -339,6 +339,17 @@ export const SprintCardSchema = z.object({
   // Why the last PR sync couldn't refresh this card's PR (#233): its state may
   // be stale, so the card says so instead of looking current.
   sync_error: z.string().nullable().default(null),
+  // The latest execute job this Decision's approval queued (#227): the card
+  // shows what the engineer run is waiting on, from the queue itself.
+  execution_job: z
+    .object({
+      status: z.enum(["pending", "running", "succeeded", "dead"]),
+      run_at: z.string(),
+      attempts: z.number(),
+      last_error: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
   // Outcome of the tenant engineer-run dispatch made at approval time
   // (#197). Null for the founder and for approvals made before it existed.
   engineer_dispatch: z
