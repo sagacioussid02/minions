@@ -140,6 +140,7 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
 
         pr_files = _LLM_CONTEXT.get((record.decision_id, "files"), [])
         prior_comments = _LLM_CONTEXT.get((record.decision_id, "comments"), [])
+        repo_files = _LLM_CONTEXT.get((record.decision_id, "repo_files"))
         return run_pr_review(
             role=reviewer.role,
             decision=decision,
@@ -149,6 +150,7 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
             prior_comments=prior_comments,
             ci_conclusion=ci_conclusion,
             ci_details_url=details_url,
+            repo_files=repo_files,
             api_key=api_key,
         )
 
@@ -841,6 +843,13 @@ def run_pr_review_loop(
                 with suppress(Exception):
                     _LLM_CONTEXT[(record.decision_id, "comments")] = github.list_issue_comments(
                         number=record.pr_number or 0
+                    )
+                # Repo ground truth for the reviewer's claim check (#234).
+                # Best-effort like the rest: on failure the reviewer gets
+                # repo_files=None and the claim check is skipped.
+                with suppress(Exception):
+                    _LLM_CONTEXT[(record.decision_id, "repo_files")] = github.list_files(
+                        branch=github.get_default_branch()
                     )
 
                 comments_posted = 0
