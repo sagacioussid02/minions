@@ -31,7 +31,7 @@ export function CrewBoard({
         <p className="text-sm text-[var(--text-muted)]">
           Project-level crew details are not available here yet. View tenant-wide pod activity on{" "}
           <Link href="/hq" className="text-[var(--accent)] hover:underline">
-            Activity
+            Home
           </Link>
           .
         </p>

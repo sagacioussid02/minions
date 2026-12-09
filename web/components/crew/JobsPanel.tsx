@@ -27,7 +27,7 @@ function statusLabel(j: JobRow): string {
  */
 export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Date }) {
   return (
-    <section aria-label="Jobs" className="flex flex-col gap-2">
+    <section id="jobs" aria-label="Jobs" className="flex scroll-mt-16 flex-col gap-2">
       <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Jobs</h2>
       {jobs.length === 0 ? (
         <p className="text-sm text-[var(--text-muted)]">No jobs have run for this workspace yet.</p>

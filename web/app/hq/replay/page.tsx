@@ -36,17 +36,9 @@ export default async function Replay({
     <div className="relative flex min-h-screen flex-col">
       <main className="relative flex-1 overflow-hidden pb-32">
         <AmbientParticles />
-        <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-sm tracking-tight text-[var(--accent)]">
-              ⌬ minions
-            </span>
-            <span className="text-xs text-[var(--text-muted)]">replay</span>
-          </div>
-          <span className="text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-            historical · scrub the timeline below
-          </span>
-        </header>
+        <p className="px-5 pt-3 text-xs text-[var(--text-muted)]">
+          Replay: historical · scrub the timeline below
+        </p>
         <div className="relative flex flex-col gap-4 p-6">
           <HeroEvent event={hero} />
           <Floor initial={agents} referenceNow={asOf.toISOString()} />
