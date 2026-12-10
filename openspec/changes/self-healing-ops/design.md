@@ -247,7 +247,8 @@ names it: "this came back after the fix in #270". A recurrence after
 
 - **The affected tenant's HQ:** a Needs-you note while an impact on its
   projects is open, in plain words: what isn't working, since when, and "we're
-  on it". It becomes "fixed" for 24 h after resolution. There are no incident
+  on it". After an hour without failures (the incident stays open for 24 h)
+  it says "no failures since"; after resolution it reads "fixed" for 24 h. There are no incident
   ids, internals or other tenants.
 - **Operator:**
   - one email per new or regressed incident, with the redacted summary, the

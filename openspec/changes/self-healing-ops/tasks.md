@@ -127,12 +127,13 @@ Files (org repo): `projects/minions-platform.yaml`, approval policy.
 ## Chunk 7: HQ note and ops list (D8)
 
 Files: `web/lib/incidents.ts`, the Needs-you note, `web/app/admin/incidents/page.tsx`,
-`web/scripts/incidents-test.cjs`.
+`web/scripts/incidents-test.cjs`. Tenant note in #280; operator list in #278.
 
-- [ ] Tenant note from `incident_impacts` filtered by `tenant_id`: what,
-      since when, "we're on it"; "fixed" for 24 h.
-- [ ] Operator list (operator-only route).
-- [ ] Tests: tenant A never sees tenant B's impact; no incident ids or
+- [x] Tenant note from `incident_impacts` filtered by `tenant_id`: what,
+      since when, "we're on it"; "fixed" for 24 h. While still open but
+      quiet for an hour, it says "no failures since" instead of "failing".
+- [x] Operator list (operator-only route).
+- [x] Tests: tenant A never sees tenant B's impact; no incident ids or
       internals in the tenant note.
 
 ## Chunk 8: Acceptance
