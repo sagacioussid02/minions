@@ -80,8 +80,12 @@ for pr_sync and `project <name> not found in tenant manifests` for scrum. The
 sweep links signatures that start within 30 min of each other in the same
 tenant into one incident, so #269 is one incident.
 
-`redact(text)` is the same substitution, applied to anything that leaves the
-database. A test runs made-up identifiers of every shape we store through it (tenant
+`redact(text, known)` is the same substitution, applied to anything that
+leaves the database. **As built (#276)** it runs a first layer: `known` holds
+the affected tenants' identifiers (project slug and name, repo, site URL,
+owner email, read from `tenant_projects`). Each is replaced wherever it
+appears, quoted or not. Patterns alone can't tell an unquoted slug from a
+word; the sweep knows exactly which identifiers to look for. A test runs made-up identifiers of every shape we store through it (tenant
 id, project, repo, site URL, owner email) and asserts none survive.
 
 ## D3: `incidents` table
