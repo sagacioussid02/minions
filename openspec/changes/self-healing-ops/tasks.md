@@ -22,8 +22,12 @@ Chunk 1 signature + redaction ──┬── Chunk 2 incidents store + sweep �
                                 └──────────────────────────────────────────────────────── Chunk 8 acceptance
 ```
 
-Chunks 1–3 and 7 alone already make the org notice and tell people; 4–6 make
-it fix and learn.
+**Stage 1 (before the Dec 15 beta):** chunks 1, 2, 2b, 3, 7. Notice and tell;
+no LLM, no agent edits the platform.
+
+**Stage 2 (gated on the beta passing):** chunks 4, 5, 6. Don't start them
+until the beta's acceptance is signed off. Chunk 8 runs the Stage 1 half of
+the acceptance before the beta, and the rest after Stage 2.
 
 ---
 
@@ -55,6 +59,20 @@ the hook at the end of `minions worker --once`, `tests/test_incident_sweep.py`.
 - [ ] Tests: #269 replay opens one `high` incident and one email; re-run
       changes nothing; benign skips open nothing; two tenants → `critical`.
 
+## Chunk 2b: Watching the watcher (D1b) — Stage 1
+
+Files: migration (`ops_heartbeats`), the sweep's heartbeat write,
+`/ops/incidents` staleness, and (org repo) the watchdog check in the hourly
+founder cron.
+
+- [ ] Every sweep upserts its heartbeat, including on failure.
+- [ ] Watchdog: sweep not OK for 30 min, or a job due and unclaimed for
+      30 min → one operator email at the start and one at the end of the
+      outage, deduped by start time.
+- [ ] `/ops/incidents` shows the last sweep time, red past 30 min.
+- [ ] Tests: stale heartbeat → one email; still stale an hour later → no
+      second email; recovered → one email; fresh heartbeat → nothing.
+
 ## Chunk 3: Redacted public issue (D4)
 
 Files: `src/minions/incidents/issue.py`, `.github/workflows/dispatcher.yml`
@@ -67,7 +85,7 @@ Files: `src/minions/incidents/issue.py`, `.github/workflows/dispatcher.yml`
 - [ ] Test: the body and every comment contain none of the fixture
       identifiers.
 
-## Chunk 4: The platform as a founder project (D6, org repo)
+## Chunk 4: The platform as a founder project (D6, org repo) — Stage 2
 
 Files (org repo): `projects/minions-platform.yaml`, approval policy.
 
@@ -78,23 +96,27 @@ Files (org repo): `projects/minions-platform.yaml`, approval policy.
       `incidents/redaction.py`.
 - [ ] `minions:incident` issues are claimable only after a diagnosis comment.
 
-## Chunk 5: On-call diagnosis crew (D5, org repo)
+## Chunk 5: On-call diagnosis crew (D5, org repo) — Stage 2
 
 - [ ] Crew (Principal tier) with inputs per D5; merge-window lookup; optional
       failing test on `main`.
-- [ ] One redacted comment; `needs-human` path; $2/incident, $10/day caps
+- [ ] One comment, posted only through `redact_or_none` (None → "Diagnosis
+      ready in incident `<id>`"); fixture test with a diagnosis quoting
+      identifiers; `needs-human` path; $2/incident, $10/day caps
       with cost attribution to the platform project.
 - [ ] Tests: #269 fixtures → the suspected change is a merge that writes
       `production_url_seen_at`; cap reached → `needs-human`, no further spend.
 
-## Chunk 6: Tested fix and lesson (D6, D7)
+## Chunk 6: Tested fix and lesson (D6, D7) — Stage 2
 
 - [ ] Preflight requirement: a new test fails on `main`, passes on the
       branch; otherwise no PR.
 - [ ] PR `Fixes #N` moves the incident to `fix_proposed`.
 - [ ] On `resolved/fixed`, write one `risk` lesson (cause, fix PR, guard),
       scoped to the platform project and the roles involved.
-- [ ] Regression email names the earlier lesson and fix.
+- [ ] Regression after `fixed`: `critical`, the email names the earlier lesson
+      and fix. After `stopped_occurring`: `high`, the email says no fix was
+      merged.
 
 ## Chunk 7: HQ note and ops list (D8)
 

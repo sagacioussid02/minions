@@ -38,6 +38,33 @@ Benign outcomes (`skipped: proposal pending`, `skipped: already planned`,
 real fault must raise, as #270 made Site Sentry do. That keeps the signal
 honest without parsing outcome text.
 
+## D1b: Watching the watcher
+
+The sweep runs inside the dispatcher, so a dead dispatcher (a disabled
+schedule, broken secrets, a crash before the sweep) would silence it too:
+the exact silence this change exists to end. Two checks, neither run by the
+dispatcher:
+
+- **Heartbeat row.** Every sweep upserts `ops_heartbeats(component =
+  'incident_sweep', last_run_at, last_ok_at, last_error)`. A sweep that
+  raises still writes `last_run_at` and the error.
+- **Watchdog (org repo, hourly).** The founder org's hourly cron, a different
+  repo, workflow and notifier, reads that row and the `jobs` table. It emails
+  the operator when:
+  - the sweep hasn't run OK for 30 min (6 ticks);
+  - or any job has been due and unclaimed for 30 min (the dispatcher isn't
+    draining).
+
+  It sends one email when the outage starts and one when it ends, deduped by
+  the outage's start time. It writes no incident (the incident machinery is
+  what's down).
+- **`/ops/incidents`** shows the last sweep time and turns red past 30 min.
+  The page is served by the web app, so it needs no Actions run to show it.
+
+Worst case: the dispatcher dies and the operator hears within about 90
+minutes (30-minute threshold plus the hourly cron). Both repos' schedules
+failing together is the residual risk; the HQ page still shows it.
+
 ## D2: Signature and redaction
 
 `signature(error) -> (text, hash)`. The text is the error with identifiers
@@ -93,7 +120,12 @@ incident_impacts (incident_id, tenant_id, project, kind, job_ids uuid[],
 **Resolution.** An incident resolves when its signal has been clear for 24 h:
 `fixed` if its fix PR merged, else `stopped_occurring` (which still notes "no
 fix merged" on the issue). A resolved signature that fires again reopens the
-same row with `regression = true` and `critical` severity.
+same row with `regression = true`:
+
+- after `fixed`: severity `critical`, and the email names the fix that didn't
+  hold;
+- after `stopped_occurring`: severity `high`, and the email says it "came
+  back; no fix was ever merged". It doesn't claim a fix regressed.
 
 ## D4: The public issue
 
@@ -121,11 +153,18 @@ The founder org adds an on-call crew (Principal tier) that takes
 - the merges in `[first_seen − 24 h, first_seen]`, with their diffs;
 - the code at the traceback location.
 
-Its output is one redacted comment on the issue:
+Its output is one comment on the issue:
 
 - the suspected merge;
 - the cause in two or three sentences;
 - a proposed fix and the test that would catch it.
+
+The crew writes from private evidence, so its prose is not trusted to be
+clean. **The comment is posted only through `redact_or_none`**, the same
+gate as the issue body. When that returns None, the issue gets only
+"Diagnosis ready in incident `<id>`" and the full text stays in the private
+record and the operator email. A fixture test feeds a diagnosis that quotes
+customer identifiers through the gate.
 
 Where it can, it first writes that test and runs it to show it fails on
 `main`. It never runs anything against a customer's repo or site.
@@ -166,8 +205,9 @@ platform project and to the roles that touched the cause (engineer, the
 principal on review), so planning and review see it through the existing
 `list_relevant`.
 
-A regression links back to the earlier lesson, and the email names it: "this
-came back after the fix in #270".
+A regression after a fix links back to the earlier lesson, and the email
+names it: "this came back after the fix in #270". A recurrence after
+`stopped_occurring` has no fix or lesson to name, and its email says so.
 
 ## D8: What people see
 

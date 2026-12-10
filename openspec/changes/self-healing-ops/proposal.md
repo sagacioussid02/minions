@@ -53,6 +53,24 @@ customer is deciding whether to keep the product.
    21:36. We're on it.") and a "fixed" note when it resolves. The operator
    gets one email per new incident.
 
+8. **Watching the watcher.** The sweep records when it last ran. A watchdog
+   on a separate path (the founder org's hourly cron, with its own notifier)
+   emails the operator when the sweep or the dispatcher goes quiet, and
+   `/ops/incidents` shows the last sweep time. A dead dispatcher can't hide
+   itself.
+
+## Stages
+
+**Stage 1, before the Dec 15 beta: notice and tell.** Chunks 1, 2, 2b, 3 and
+7: signatures and redaction, the sweep and its watchdog, the redacted issue,
+and the HQ note. No LLM, no agent touches the platform's code. This makes the
+beta safer on its own.
+
+**Stage 2, gated on the beta passing: diagnose, fix, learn.** Chunks 4–6. They
+start only after the beta's acceptance is signed off, the same discipline as
+the War Room gate. Until then a Stage 1 incident is diagnosed and fixed by
+people, with the issue and evidence already in hand.
+
 ## What stays
 
 - Tenant jobs, retries and dead-lettering are unchanged. The sweep only reads
@@ -81,6 +99,7 @@ customer is deciding whether to keep the product.
 - Web: the tenant's HQ note; the operator's incident list.
 - Org repo: the product repo's manifest (`projects/minions-platform.yaml`)
   with its approval policy, and the on-call diagnosis crew.
+- Org repo (Stage 1): the watchdog check in the hourly founder cron.
 - Cost: detection is SQL. Diagnosis is capped at $2 per incident and $10 a
   day, both configurable.
 

@@ -28,6 +28,19 @@ threshold. Detection SHALL make no LLM calls.
 - **WHEN** the sweep runs twice over the same job rows
 - **THEN** the incidents, counts and emails are unchanged by the second run
 
+### Requirement: The watcher is watched
+The sweep SHALL record each run. A check that does not run in the dispatcher
+SHALL email the operator when the sweep or the dispatcher goes quiet.
+
+#### Scenario: Dispatcher stops
+- **WHEN** no sweep has run OK for 30 minutes
+- **THEN** the next hourly watchdog run emails the operator once
+- **AND** `/ops/incidents` shows the last sweep time in red
+
+#### Scenario: Due jobs pile up
+- **WHEN** a job has been due and unclaimed for 30 minutes
+- **THEN** the watchdog emails the operator once for that outage, and once when it ends
+
 ### Requirement: No customer data in public
 Anything an incident writes outside the database (issue, comment, commit, PR)
 SHALL contain no tenant id, project name, repo name, URL, email or raw error
@@ -49,6 +62,10 @@ suspected merge from the window before the first failure, within its budget.
 #### Scenario: #269's cause
 - **WHEN** the #269 incident is diagnosed
 - **THEN** the suspected change is one of the merges in `[first_seen − 24 h, first_seen]` that writes `deploy.production_url_seen_at`
+
+#### Scenario: Diagnosis prose is redacted mechanically
+- **WHEN** the crew's diagnosis quotes a tenant id and a site URL
+- **THEN** the posted comment contains neither, or is only "Diagnosis ready in incident `<id>`"
 
 #### Scenario: Budget cap
 - **WHEN** diagnosis would exceed $2 for the incident
@@ -80,6 +97,11 @@ A resolved signature that recurs SHALL reopen its incident as a regression.
 - **WHEN** the same signature fails 3 times after resolution
 - **THEN** the same incident reopens with `regression = true` and `critical` severity
 - **AND** the email names the earlier fix
+
+#### Scenario: Recurrence with no fix
+- **WHEN** an incident that resolved as `stopped_occurring` fires again
+- **THEN** it reopens with `regression = true` and `high` severity
+- **AND** the email says no fix was ever merged
 
 ### Requirement: Affected customers are told plainly
 While an incident affects a tenant's project, that tenant's HQ SHALL show
