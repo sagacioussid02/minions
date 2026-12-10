@@ -352,6 +352,6 @@ Rules for every handler:
   tenant migrations (`0012_tenants` … `0025`); prod has both sets. `0027`
   depends on none of them. Going forward, this repo owns the migration
   numbers it ships.
-- **Tenant planning spend.** minionsy's three planning runs on Dec 4–5
+- **Tenant planning spend.** acme-labs's three planning runs on Dec 4–5
   recorded no cost rows (they predate #183's cost changes). Acceptance step
   4 verifies this explicitly instead of assuming it.

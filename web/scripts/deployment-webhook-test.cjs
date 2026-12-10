@@ -26,14 +26,14 @@ const { deploymentUpdateFromEvent, applyDeploymentUpdate, acceptableUrl, enqueue
   "lib/deployment-webhook.ts",
   { "./jobs": jobs },
 );
-const PAGES = "https://minionsy.github.io/hello-minions/";
+const PAGES = "https://acme-labs.github.io/demo-site/";
 
 // The shape GitHub sends for a GitHub Pages deploy.
 function pagesEvent(overrides = {}) {
   return {
     action: "created",
     installation: { id: 42 },
-    repository: { full_name: "minionsy/hello-minions" },
+    repository: { full_name: "acme-labs/demo-site" },
     deployment: { id: 7, sha: "abc1234", environment: "github-pages" },
     deployment_status: {
       state: "success",
@@ -48,7 +48,7 @@ function pagesEvent(overrides = {}) {
 test("a successful GitHub Pages deploy yields the project URL", () => {
   assert.deepEqual({ ...deploymentUpdateFromEvent(pagesEvent()) }, {
     installationId: 42,
-    repo: "minionsy/hello-minions",
+    repo: "acme-labs/demo-site",
     url: PAGES,
     sha: "abc1234",
     deploymentId: 7,
@@ -90,15 +90,15 @@ test("an event without an installation or repository is ignored", () => {
 });
 
 test("only https URLs on 443 without credentials are recorded", () => {
-  assert.equal(acceptableUrl("http://minionsy.github.io/"), null);
-  assert.equal(acceptableUrl("https://minionsy.github.io:8443/"), null);
-  assert.equal(acceptableUrl("https://u:p@minionsy.github.io/"), null);
+  assert.equal(acceptableUrl("http://acme-labs.github.io/"), null);
+  assert.equal(acceptableUrl("https://acme-labs.github.io:8443/"), null);
+  assert.equal(acceptableUrl("https://u:p@acme-labs.github.io/"), null);
   assert.equal(acceptableUrl("javascript:alert(1)"), null);
   assert.equal(acceptableUrl("not a url"), null);
   assert.equal(acceptableUrl(undefined), null);
-  assert.equal(acceptableUrl("https://minionsy.github.io:443/x#frag"), "https://minionsy.github.io/x");
+  assert.equal(acceptableUrl("https://acme-labs.github.io:443/x#frag"), "https://acme-labs.github.io/x");
   const e = pagesEvent();
-  e.deployment_status.environment_url = "http://minionsy.github.io/hello-minions/";
+  e.deployment_status.environment_url = "http://acme-labs.github.io/demo-site/";
   assert.equal(deploymentUpdateFromEvent(e), null);
 });
 
@@ -106,10 +106,10 @@ test("the write is scoped to the installation's tenants, the repo, and newer sta
   const calls = [];
   const db = async (strings, ...values) => {
     calls.push({ text: strings.join("?"), values });
-    return [{ tenant_id: "tenant-a", project: "hello-minions" }];
+    return [{ tenant_id: "tenant-a", project: "demo-site" }];
   };
   const projects = await applyDeploymentUpdate(db, deploymentUpdateFromEvent(pagesEvent()));
-  assert.deepEqual(JSON.parse(JSON.stringify(projects)), [{ tenantId: "tenant-a", project: "hello-minions" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(projects)), [{ tenantId: "tenant-a", project: "demo-site" }]);
   const { text, values } = calls[0];
   assert.match(text, /UPDATE tenant_projects/);
   assert.match(text, /FROM tenant_github_installations gi\s+WHERE gi\.installation_id = \?/);
@@ -120,7 +120,7 @@ test("the write is scoped to the installation's tenants, the repo, and newer sta
   assert.match(text, /'production_url_seen_at', to_jsonb\(\?::timestamptz\)/);
   assert.doesNotMatch(text, /seen_at', \?::text/);
   assert.ok(values.includes(42));
-  assert.ok(values.includes("minionsy/hello-minions"));
+  assert.ok(values.includes("acme-labs/demo-site"));
   assert.ok(values.includes(PAGES));
 });
 
@@ -133,12 +133,12 @@ test("a deploy queues one delayed, single-attempt check keyed by commit", async 
     return [{ id: "job-1" }];
   };
   const update = deploymentUpdateFromEvent(pagesEvent());
-  const n = await enqueueDeployChecks(db, update, [{ tenantId: "tenant-a", project: "hello-minions" }]);
+  const n = await enqueueDeployChecks(db, update, [{ tenantId: "tenant-a", project: "demo-site" }]);
   assert.equal(n, 1);
   const { text, values } = calls[0];
   assert.match(text, /INSERT INTO jobs/);
   assert.match(text, /NOW\(\) \+ make_interval\(secs => \?::int\)/);
-  assert.ok(values.includes(`site_sentry_deploy:tenant-a:hello-minions:${update.sha}`));
+  assert.ok(values.includes(`site_sentry_deploy:tenant-a:demo-site:${update.sha}`));
   assert.ok(values.includes("site_sentry"));
   assert.ok(values.includes(60));
   assert.ok(values.includes(1)); // max_attempts

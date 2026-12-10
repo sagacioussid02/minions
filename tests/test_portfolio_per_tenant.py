@@ -139,7 +139,7 @@ def test_load_tenant_manifests_skips_malformed_json_string(monkeypatch: pytest.M
 
 PAGES_DEPLOY = {
     "target": "generic",
-    "production_url": "https://minionsy.github.io/hello-minions/",
+    "production_url": "https://acme-labs.github.io/demo-site/",
     "production_url_source": "deployment",
     "production_url_seen_at": "2026-12-09 21:17:23+00",  # as stored in production
 }
@@ -179,20 +179,19 @@ def test_jobs_and_pr_sync_name_the_load_error(monkeypatch: pytest.MonkeyPatch) -
     from minions.scheduled.worker import _manifest_missing
     from minions.sync import _manifest_missing as sync_missing
 
-    tenant = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+    tenant = "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10"
     monkeypatch.setattr(
-        mod, "_LOAD_ERRORS", {f"{tenant}:hello-minions": "deploy.production_url_seen_at; bad"}
+        mod, "_LOAD_ERRORS", {f"{tenant}:demo-site": "deploy.production_url_seen_at; bad"}
     )
-    assert sync_missing(tenant, "hello-minions", {}) == (
-        "tenant manifest for project 'hello-minions' failed to load: "
-        "deploy.production_url_seen_at; bad"
+    assert sync_missing(tenant, "demo-site", {}) == (
+        "tenant manifest for project 'demo-site' failed to load: deploy.production_url_seen_at; bad"
     )
 
     from uuid import UUID
 
     from minions.jobs import Job, JobKind
 
-    job = Job(tenant_id=UUID(tenant), project="hello-minions", kind=JobKind.SCRUM, run_at=_now())
+    job = Job(tenant_id=UUID(tenant), project="demo-site", kind=JobKind.SCRUM, run_at=_now())
     assert "failed to load: deploy.production_url_seen_at" in _manifest_missing(job)
     other = Job(tenant_id=UUID(tenant), project="other", kind=JobKind.SCRUM, run_at=_now())
     assert _manifest_missing(other) == "project 'other' not found in tenant manifests"
@@ -210,15 +209,15 @@ def test_a_site_check_fails_loudly_when_the_manifest_does_not_load(
     import minions.config.portfolio_per_tenant as mod
     from minions.sentry.tenant import ManifestNotLoadedError, run_tenant_site_sentry
 
-    tenant = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
-    monkeypatch.setattr(mod, "_LOAD_ERRORS", {f"{tenant}:hello-minions": "deploy.x; bad"})
+    tenant = "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10"
+    monkeypatch.setattr(mod, "_LOAD_ERRORS", {f"{tenant}:demo-site": "deploy.x; bad"})
 
     from uuid import UUID
 
     with pytest.raises(ManifestNotLoadedError, match="failed to load: deploy.x; bad"):
         run_tenant_site_sentry(
             UUID(tenant),
-            "hello-minions",
+            "demo-site",
             load_manifest=lambda _t, _p: None,
             find_deployment=lambda _m: None,
             record_url=lambda *_: False,

@@ -18,20 +18,20 @@ from minions.sentry.alerts import AlertState, mark_open_after_deploy
 from minions.sentry.safe_http import SafeResponse
 from minions.sentry.tenant import MergedPR, run_deploy_check
 
-TENANT = UUID("fc6c42ab-119b-4dd2-96f1-ad379983cb71")
-URL = "https://minionsy.github.io/hello-minions/"
+TENANT = UUID("0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10")
+URL = "https://acme-labs.github.io/demo-site/"
 SHA = "1bcfbde9a8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3"
 T0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 
 MANIFEST = Manifest.model_validate(
     {
-        "name": "hello-minions",
+        "name": "demo-site",
         "description": "d",
         "owner": "o@example.com",
         "weekly_budget_usd": 1,
         "monthly_budget_usd": 1,
         "tenant_id": str(TENANT),
-        "source": {"kind": "github", "repo": "minionsy/hello-minions"},
+        "source": {"kind": "github", "repo": "acme-labs/demo-site"},
         "deploy": {
             "target": "generic",
             "production_url": URL,
@@ -87,12 +87,12 @@ class Deploy:
         if self.revert_fails:
             raise RuntimeError("Resource not accessible by integration")
         self.reverts.append(pr.number)
-        return "https://github.com/minionsy/hello-minions/pull/9"
+        return "https://github.com/acme-labs/demo-site/pull/9"
 
     def run(self) -> str:
         return run_deploy_check(
             TENANT,
-            "hello-minions",
+            "demo-site",
             SHA,
             load_manifest=lambda _t, _p: MANIFEST,
             find_merged_pr=lambda _m, _sha: self.pr,
@@ -111,13 +111,13 @@ CREW_PR = MergedPR(
     number=7,
     node_id="PR_kw7",
     head="minions/eng/add-contributing-1a2b3c4d",
-    html_url="https://github.com/minionsy/hello-minions/pull/7",
+    html_url="https://github.com/acme-labs/demo-site/pull/7",
 )
 HUMAN_PR = MergedPR(
     number=8,
     node_id="PR_kw8",
     head="fix-typo",
-    html_url="https://github.com/minionsy/hello-minions/pull/8",
+    html_url="https://github.com/acme-labs/demo-site/pull/8",
 )
 
 
@@ -140,7 +140,7 @@ def test_a_broken_human_deploy_emails_and_opens_no_revert() -> None:
     assert d.probes == 3 and d.sleeps == [60.0, 60.0]
     assert d.reverts == []
     ((subject, body),) = d.emails
-    assert subject == "Your latest deploy of hello-minions broke the site"
+    assert subject == "Your latest deploy of demo-site broke the site"
     assert SHA[:12] in body and "PR #8" in body
     assert "wasn't from a crew PR" in body
     (row,) = d.activity
@@ -156,10 +156,10 @@ def test_a_broken_crew_deploy_opens_a_draft_revert_and_links_it() -> None:
     out = d.run()
     assert d.reverts == [7]
     ((_, body),) = d.emails
-    assert "https://github.com/minionsy/hello-minions/pull/9" in body
+    assert "https://github.com/acme-labs/demo-site/pull/9" in body
     assert "never merges" in body
     assert d.activity[-1].extra is not None
-    assert d.activity[-1].extra["revert_pr"] == "https://github.com/minionsy/hello-minions/pull/9"
+    assert d.activity[-1].extra["revert_pr"] == "https://github.com/acme-labs/demo-site/pull/9"
     assert "opened draft revert" in out
 
 
@@ -190,7 +190,7 @@ def test_the_deploy_email_counts_as_the_down_email() -> None:
     saved: dict[str, AlertState] = {}
     mark_open_after_deploy(
         TENANT,
-        "hello-minions",
+        "demo-site",
         T0,
         emailed=True,
         load=lambda _t, _p: None,
@@ -213,7 +213,7 @@ def test_the_handler_routes_deploy_jobs_by_sha() -> None:
         run=lambda t, p: seen.append("tick") or "tick",
         run_deploy=lambda t, p, sha: seen.append(sha) or "deploy",
     )
-    base: dict[str, Any] = {"tenant_id": TENANT, "project": "hello-minions", "run_at": T0}
+    base: dict[str, Any] = {"tenant_id": TENANT, "project": "demo-site", "run_at": T0}
     assert handle(Job(kind=JobKind.SITE_SENTRY, **base)) == "tick"
     assert handle(Job(kind=JobKind.SITE_SENTRY, payload={"sha": SHA}, **base)) == "deploy"
     assert seen == ["tick", SHA]
@@ -221,8 +221,8 @@ def test_the_handler_routes_deploy_jobs_by_sha() -> None:
 
 def test_the_deploy_key_matches_the_web() -> None:
     assert (
-        site_sentry_deploy_key(TENANT, "hello-minions", "abc1234")
-        == f"site_sentry_deploy:{TENANT}:hello-minions:abc1234"
+        site_sentry_deploy_key(TENANT, "demo-site", "abc1234")
+        == f"site_sentry_deploy:{TENANT}:demo-site:abc1234"
     )
 
 
@@ -233,13 +233,13 @@ def _client(handler: Any) -> Any:
     from minions.github.client import GitHubClient
 
     return GitHubClient(
-        token="t", repo="minionsy/hello-minions", transport=httpx.MockTransport(handler)
+        token="t", repo="acme-labs/demo-site", transport=httpx.MockTransport(handler)
     )
 
 
 def test_only_the_pr_whose_merge_commit_is_the_sha_is_blamed() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/repos/minionsy/hello-minions/commits/{SHA}/pulls"
+        assert request.url.path == f"/repos/acme-labs/demo-site/commits/{SHA}/pulls"
         return httpx.Response(
             200,
             json=[
@@ -251,7 +251,7 @@ def test_only_the_pr_whose_merge_commit_is_the_sha_is_blamed() -> None:
                     "merged_at": "2026-12-10T11:58:00Z",
                     "merge_commit_sha": SHA,
                     "head": {"ref": "minions/eng/x"},
-                    "html_url": "https://github.com/minionsy/hello-minions/pull/7",
+                    "html_url": "https://github.com/acme-labs/demo-site/pull/7",
                 },
             ],
         )
@@ -261,7 +261,7 @@ def test_only_the_pr_whose_merge_commit_is_the_sha_is_blamed() -> None:
         "number": 7,
         "node_id": "PR_kw7",
         "head": "minions/eng/x",
-        "html_url": "https://github.com/minionsy/hello-minions/pull/7",
+        "html_url": "https://github.com/acme-labs/demo-site/pull/7",
     }
 
 
