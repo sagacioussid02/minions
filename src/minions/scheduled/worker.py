@@ -372,6 +372,22 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
     return handle
 
 
+def make_site_sentry_handler(*, run: Callable[[UUID, str], str]) -> Handler:
+    """Probe the tenant project's deployed site, or find its URL first (#262).
+
+    The worker already holds the tenant's ``tenant_scope``, so samples land
+    under the tenant. A down site is a sample and the job succeeds; only an
+    infrastructure error (database, manifest) fails it.
+    """
+
+    def handle(job: Job) -> str | None:
+        if not job.project:
+            raise JobFailedError("site_sentry job has no project")
+        return run(job.tenant_id, job.project)
+
+    return handle
+
+
 # ---- database helpers (used by the CLI wiring) ------------------------------------
 
 

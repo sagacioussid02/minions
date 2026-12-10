@@ -1833,6 +1833,7 @@ def worker(
     import os
     import socket
     import time as _time
+    from uuid import UUID
 
     from minions.activity import append as append_activity
     from minions.agents.memory_store_factory import make_agent_memory_store
@@ -1853,6 +1854,7 @@ def worker(
         make_planning_handler,
         make_pr_sync_handler,
         make_scrum_handler,
+        make_site_sentry_handler,
         pending_sprint_proposal,
         planned_by_job,
         run_worker_once,
@@ -1926,6 +1928,22 @@ def worker(
     def _tenant_projects(tenant_id: object) -> list[str]:
         return list_tenant_projects(str(tenant_id)).get(str(tenant_id), [])
 
+    def _site_sentry(tenant_id: UUID, project: str) -> str:
+        from minions.sentry.tenant import (
+            find_deployment_via_app,
+            load_tenant_manifest,
+            record_deployment_url,
+            run_tenant_site_sentry,
+        )
+
+        return run_tenant_site_sentry(
+            tenant_id,
+            project,
+            load_manifest=load_tenant_manifest,
+            find_deployment=find_deployment_via_app,
+            record_url=record_deployment_url,
+        )
+
     def _sync(tenant_id: object) -> object:
         manifests = {
             key: m
@@ -1953,6 +1971,7 @@ def worker(
                 tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+            JobKind.SITE_SENTRY: make_site_sentry_handler(run=_site_sentry),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,

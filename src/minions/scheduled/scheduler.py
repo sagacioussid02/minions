@@ -41,12 +41,14 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from minions.jobs.models import (
+    DEFAULT_MAX_ATTEMPTS,
     Job,
     JobKind,
     JobStatus,
     execute_sweep_key,
     pr_sync_key,
     ritual_key,
+    site_sentry_key,
 )
 from minions.jobs.store import JobStore
 from minions.models.manifest import Manifest
@@ -54,6 +56,10 @@ from minions.models.manifest import Manifest
 logger = logging.getLogger(__name__)
 
 SAFETY_NET_INTERVAL = timedelta(hours=1)
+# Tenant Site Sentry (#262, D3): probe a monitored site every 10 minutes;
+# look for a deployment to monitor every 6 hours until one is found.
+SENTRY_PROBE_INTERVAL = timedelta(minutes=10)
+SENTRY_DISCOVER_INTERVAL = timedelta(hours=6)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 
@@ -74,6 +80,10 @@ class ProjectInput:
     # Highest sprint number that is approved and still in flight: not yet
     # executed, or executed with its PR still open (#229).
     in_flight_sprint: int | None = None
+    # Site Sentry (#262): the project's GitHub repo, and its production URL
+    # when one came from the repo's own deployments. No repo, no Sentry job.
+    sentry_repo: str | None = None
+    sentry_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +153,7 @@ def _ensure(
     dedupe_key: str,
     due: datetime,
     now: datetime,
+    max_attempts: int | None = None,
 ) -> None:
     """Keep exactly one active job for ``dedupe_key``, due at ``due`` (or now)."""
     active = store.next_due(tenant_id, kind, project)
@@ -198,6 +209,7 @@ def _ensure(
             dedupe_key=dedupe_key,
             payload={"source": SCHEDULER_SOURCE},
             created_at=now,
+            max_attempts=max_attempts if max_attempts is not None else DEFAULT_MAX_ATTEMPTS,
         )
     )
     report.outcomes.append(
@@ -255,6 +267,29 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             now=now,
         )
 
+    for p in inputs.projects:
+        if p.sentry_repo is None:
+            continue
+        # One job per project. With a URL it probes every 10 min; without one
+        # it looks for a deployment every 6 h (review of #263: a project that
+        # deployed before the webhook could fire still gets found). The first
+        # run is due at once, and finding a URL pulls the next run forward.
+        last = store.last_finished(p.tenant_id, JobKind.SITE_SENTRY, p.project)
+        interval = SENTRY_PROBE_INTERVAL if p.sentry_url else SENTRY_DISCOVER_INTERVAL
+        _ensure(
+            store,
+            report,
+            tenant_id=p.tenant_id,
+            project=p.project,
+            kind=JobKind.SITE_SENTRY,
+            dedupe_key=site_sentry_key(p.tenant_id, p.project),
+            due=(last.run_at + interval) if last else now,
+            now=now,
+            # A failed probe is a sample. Only infrastructure errors fail the
+            # job, and retrying those is the next tick's job, not a backoff.
+            max_attempts=1,
+        )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -307,6 +342,26 @@ def cadence_hours(raw: dict[str, Any], name: str) -> int:
         logger.warning("invalid %s=%r; using %d", name, value, DEFAULT_CADENCE_HOURS)
         return DEFAULT_CADENCE_HOURS
     return hours
+
+
+def sentry_repo(raw: dict[str, Any]) -> str | None:
+    """The project's GitHub ``owner/name`` from its stored manifest, if any."""
+    raw_source = raw.get("source")
+    source: dict[str, Any] = raw_source if isinstance(raw_source, dict) else {}
+    repo = str(source.get("repo") or "").strip()
+    if source.get("kind") != "github" or repo.count("/") != 1 or repo.upper() == "TBD":
+        return None
+    return repo
+
+
+def sentry_url(raw: dict[str, Any]) -> str | None:
+    """The production URL Sentry may probe: only one taken from a deployment."""
+    raw_deploy = raw.get("deploy")
+    deploy: dict[str, Any] = raw_deploy if isinstance(raw_deploy, dict) else {}
+    if deploy.get("production_url_source") != "deployment":
+        return None
+    url = deploy.get("production_url")
+    return url if isinstance(url, str) and url.startswith("https://") else None
 
 
 # Sprints approved and not finished, per (tenant, project display name): still
@@ -410,6 +465,8 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 pending_proposal_sprint=pending.get((tenant_id, name)),
                 last_proposal_resolved_at=resolved.get((tenant_id, name)),
                 in_flight_sprint=in_flight.get((tenant_id, name)),
+                sentry_repo=sentry_repo(raw),
+                sentry_url=sentry_url(raw),
             )
         )
         if tenant_id not in tenant_ids:
