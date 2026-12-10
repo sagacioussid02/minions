@@ -1860,6 +1860,13 @@ def worker(
         help="owner/repo to file a redacted public issue per incident in "
         "(self-healing-ops D4). Off when omitted.",
     ),
+    diagnose_incidents: bool = typer.Option(
+        False,
+        "--diagnose-incidents",
+        help="After each sweep, have the Principal-tier model diagnose one open "
+        "incident against --incident-repo's recent merges (D5). Spends money: "
+        "capped at $2 per incident and $10 a day.",
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -2088,6 +2095,8 @@ def worker(
             + (" (time budget reached)" if report.stopped_for_time else "")
         )
         _run_incident_sweep(incident_repo)
+        if diagnose_incidents:
+            _run_incident_diagnosis(incident_repo)
         if once:
             return
         _time.sleep(poll_seconds)
@@ -2137,6 +2146,51 @@ def _run_incident_sweep(incident_repo: str | None = None) -> None:
                 f"[bold]Incident issues[/bold]: {len(issues.filed)} filed, "
                 f"{len(issues.commented)} updated, {len(issues.failed)} failed"
             )
+
+
+def _run_incident_diagnosis(repo: str | None) -> None:
+    """Diagnose at most one open incident (self-healing-ops D5). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.incidents.diagnosis import (
+        Deps,
+        code_root,
+        diagnose_next,
+        github_candidates,
+        principal_call,
+    )
+    from minions.incidents.store_factory import make_diagnosis_store, make_incident_store
+
+    if not repo:
+        rprint("[yellow]--diagnose-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        call, model = principal_call()
+        rec = diagnose_next(
+            incidents=make_incident_store().list_recent(now - timedelta(days=30)),
+            store=make_diagnosis_store(),
+            deps=Deps(
+                call=call,
+                model=model,
+                candidates=github_candidates(repo, get_github_token()),
+                code_root=code_root(),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - diagnosis is best-effort; jobs keep draining
+        rprint(f"[yellow]Incident diagnosis failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident diagnosis[/bold]: {rec.incident_id} -> {rec.state} "
+            f"(attempt {rec.attempts}, ${rec.cost_usd:.2f} reserved)"
+        )
 
 
 def _incident_tracker(repo: str | None) -> IssueTracker | None:

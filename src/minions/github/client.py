@@ -13,6 +13,7 @@ the final decision.
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -374,6 +375,40 @@ class GitHubClient:
         )
         items = r.json()
         return items if isinstance(items, list) else []
+
+    def list_merged_pull_requests(
+        self, *, base: str, since: datetime, until: datetime, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """PRs merged into ``base`` in ``[since, until]``, newest first.
+        Read-only: the incident diagnosis looks for the change that caused it."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls",
+            params={
+                "state": "closed",
+                "base": base,
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": "100",
+            },
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for pr in items if isinstance(items, list) else []:
+            merged = pr.get("merged_at")
+            if not merged:
+                continue
+            at = datetime.fromisoformat(str(merged).replace("Z", "+00:00"))
+            if since <= at <= until:
+                out.append(
+                    {
+                        "number": int(pr["number"]),
+                        "title": str(pr.get("title") or ""),
+                        "merged_at": at,
+                    }
+                )
+        out.sort(key=lambda p: p["merged_at"], reverse=True)
+        return out[:limit]
 
     def find_pull_request_for_branch(self, *, branch: str) -> PullRequest | None:
         """Return the most recent PR whose head ref is ``branch``, any state."""
