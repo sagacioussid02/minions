@@ -178,6 +178,34 @@ test("a failed owner notification renders as an incident (#226)", () => {
   );
 });
 
+test("site alerts render in the owner's terms (#262)", () => {
+  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "site_sentry", run_id: "r" };
+  const url = "https://minionsy.github.io/hello-minions/";
+  assert.equal(
+    renderer.describe({ ...base, event: "site_down", error: "expected 200, got 404", payload: { url, emailed: true } }),
+    `SITE DOWN: ${url} failed two checks in a row (expected 200, got 404). Owner emailed.`,
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "site_down", error: null, payload: { url, emailed: false } }),
+    `SITE DOWN: ${url} failed two checks in a row.`,
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "site_recovered", error: null, payload: { url, emailed: true } }),
+    `${url} is back up: two checks in a row passed`,
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "deploy_check_failed", error: "expected 200, got 404", payload: { sha: "1bcfbde9a8c7" } }),
+    "DEPLOY BROKE THE SITE: the deploy 1bcfbde of hello-minions failed all 3 checks (expected 200, got 404)",
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "notification_failed", error: "SMTP said no", payload: { alert: "down", url } }),
+    "The site-down email for hello-minions FAILED to send: SMTP said no",
+  );
+  for (const ev of ["site_down", "site_recovered", "deploy_check_failed"]) {
+    assert.doesNotMatch(renderer.describe({ ...base, event: ev, error: null, payload: {} }), /_/);
+  }
+});
+
 // ---- scoping ----------------------------------------------------------------------
 
 test("the tenant-scoping check covers the jobs table", () => {

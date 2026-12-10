@@ -49,6 +49,8 @@ FindDeployment = Callable[[Manifest], FoundDeployment | None]
 RecordUrl = Callable[[UUID, str, FoundDeployment], bool]
 Fetch = Callable[[str, float], SafeResponse]
 Persist = Callable[[str, list[SiteSentryOutcome], datetime], None]
+# After each probe: update the alert (D5). Returns a note for the outcome line.
+OnProbe = Callable[[UUID, str, str, SiteSentryOutcome, datetime], str | None]
 
 
 class DeploymentsNotReadableError(Exception):
@@ -76,6 +78,7 @@ def run_tenant_site_sentry(
     record_url: RecordUrl,
     fetch: Fetch | None = None,
     persist: Persist = _persist_samples,
+    on_probe: OnProbe | None = None,
     now: datetime | None = None,
 ) -> str:
     """Run one tick for ``project`` (the ``tenant_projects`` slug). Returns
@@ -109,7 +112,8 @@ def run_tenant_site_sentry(
         )
 
     outcome = probe(manifest, url, fetch=fetch or _safe_fetch)
-    persist(str(tenant_id), [outcome], now or datetime.now(tz=UTC))
+    at = now or datetime.now(tz=UTC)
+    persist(str(tenant_id), [outcome], at)
     failing = [s for s in outcome.samples if not s.ok]
     if failing:
         first = failing[0]
@@ -119,6 +123,10 @@ def run_tenant_site_sentry(
         )
     else:
         notes.append(f"{len(outcome.samples)} checks ok")
+    if on_probe is not None and outcome.samples:
+        alert = on_probe(tenant_id, project, url, outcome, at)
+        if alert:
+            notes.append(alert)
     return "; ".join(notes)
 
 
