@@ -11,6 +11,7 @@ import {
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
+import { ExpandableText } from "@/components/ExpandableText";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import {
   type SprintBoard as Board,
@@ -1083,16 +1084,17 @@ function Card({
             )}
             <Pill label={card.review_status_label ?? "Not in review"} tone={toneForReview(card.review_status)} />
           </div>
-          <div className="mt-0.5 text-xs font-medium text-[var(--text-primary)]" title={card.summary}>
-            {truncate(card.summary, 90)}
-          </div>
+          <ExpandableText
+            text={card.summary}
+            max={90}
+            className="mt-0.5 block text-xs font-medium text-[var(--text-primary)]"
+          />
           {card.structured_plan?.goal && (
-            <div
-              className="mt-1 line-clamp-2 rounded-md border-l-2 border-[var(--accent)]/60 bg-[var(--bg-surface)]/60 px-2 py-1 text-[11px] font-medium leading-snug text-[var(--text-primary)]"
-              title={card.structured_plan.goal}
-            >
-              🎯 {card.structured_plan.goal}
-            </div>
+            <ExpandableText
+              text={`🎯 ${card.structured_plan.goal}`}
+              max={140}
+              className="mt-1 block rounded-md border-l-2 border-[var(--accent)]/60 bg-[var(--bg-surface)]/60 px-2 py-1 text-[11px] font-medium leading-snug text-[var(--text-primary)]"
+            />
           )}
           {card.sprint_number !== null && (
             <div className="mt-1 text-[10px] font-medium uppercase tracking-wider text-[var(--accent)]">

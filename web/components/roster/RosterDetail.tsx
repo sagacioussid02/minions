@@ -58,9 +58,11 @@ export function RosterDetail({
             >
               {agent.role_tier}
             </span>
-            <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-              {agent.tier}
-            </span>
+            {agent.tier !== "unknown" && (
+              <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                {agent.tier}
+              </span>
+            )}
             {agent.in_flight ? (
               <span className="flex items-center gap-1 text-xs text-emerald-300">
                 <span className="relative inline-flex size-2">

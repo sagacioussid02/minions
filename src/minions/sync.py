@@ -182,6 +182,11 @@ def _backfill_records_from_decisions(
 
 def _manifest_missing(tenant_id: str | None, project: str, manifests: dict[str, Manifest]) -> str:
     """Name the lookup that failed, so the error says what to fix (#254)."""
+    from minions.config.portfolio_per_tenant import manifest_load_error
+
+    broken = manifest_load_error(tenant_id, project)
+    if broken:
+        return f"tenant manifest for project {project!r} failed to load: {broken}"
     owner = f"tenant {tenant_id}" if tenant_id else "the founder"
     same_name = sorted(m.tenant_id or "founder" for m in manifests.values() if m.name == project)
     hint = (

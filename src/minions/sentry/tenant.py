@@ -53,6 +53,10 @@ Persist = Callable[[str, list[SiteSentryOutcome], datetime], None]
 OnProbe = Callable[[UUID, str, str, SiteSentryOutcome, datetime], str | None]
 
 
+class ManifestNotLoadedError(Exception):
+    """The project's stored manifest exists but doesn't validate (#269)."""
+
+
 class DeploymentsNotReadableError(Exception):
     """GitHub would not list the repo's deployments (no permission, or down)."""
 
@@ -85,6 +89,14 @@ def run_tenant_site_sentry(
     the outcome line the job records."""
     manifest = load_manifest(tenant_id, project)
     if manifest is None:
+        from minions.config.portfolio_per_tenant import manifest_load_error
+
+        broken = manifest_load_error(str(tenant_id), project)
+        if broken:
+            # #269: a manifest that won't load is a failure, not a quiet skip.
+            raise ManifestNotLoadedError(
+                f"tenant manifest for project {project!r} failed to load: {broken}"
+            )
         return f"skipped: no manifest for {project}"
 
     notes: list[str] = []
@@ -218,7 +230,9 @@ def record_deployment_url(tenant_id: UUID, project: str, found: FoundDeployment)
               || jsonb_build_object(
                 'production_url', %(url)s::text,
                 'production_url_source', 'deployment',
-                'production_url_seen_at', %(seen_at)s::text,
+                -- to_jsonb keeps ISO 8601; ::text gave "…+00", which the
+                -- model rejected and which hid the whole manifest (#269).
+                'production_url_seen_at', to_jsonb(%(seen_at)s::timestamptz),
                 'target', 'generic'
               )
             )
