@@ -2,8 +2,8 @@
 
 Epic: #262 · Builds on: `tenant-control-plane` (job queue, scheduler, worker) and the
 org repo's `ops-site-sentry` / `post-deploy-verification` changes, whose
-probe code this change reuses. First proof: minionsy's `hello-minions`,
-which they publish with GitHub Pages. minionsy is a real user: the proof
+probe code this change reuses. First proof: the first customer's project,
+which they publish with GitHub Pages. The first customer is a real user: the proof
 observes their tenant and never changes their repo.
 
 ## Why
@@ -17,8 +17,8 @@ machinery exists, but it only serves the founder:
 |---|---|---|
 | Uptime + TLS probes (`scheduled/site_sentry.py`) | yes, ran today | Writes every row under `MINIONS_FOUNDER_TENANT_ID`; runs from a GitHub Actions cron that this repo disables (`MINIONS_DISABLE_CRON`) |
 | Post-merge checks (`post_deploy_verify.py`, `deployments/verifier.py`) | yes | Polls the Vercel API using the founder's token; tenants have no deploy config |
-| Manifest fields (`deploy.production_url`, `deploy.health_checks`) | yes | Onboarding never fills them in; minionsy's manifest has `deploy: null` |
-| `site_health_samples` table + `/hq/sentry` page | yes, tenant-scoped reads | No tenant rows: minionsy has 0 samples |
+| Manifest fields (`deploy.production_url`, `deploy.health_checks`) | yes | Onboarding never fills them in; the customer's manifest has `deploy: null` |
+| `site_health_samples` table + `/hq/sentry` page | yes, tenant-scoped reads | No tenant rows: the customer has 0 samples |
 | Alerts to the owner | founder only | No tenant alert path |
 
 So this change doesn't build a Sentry. It makes the existing one work for
@@ -75,16 +75,16 @@ tenants, safely, and proves it end to end on a real tenant app.
 
 ## Acceptance (the proof run)
 
-Steps 1, 2, 5 and 6 are observed on minionsy's `hello-minions`, as they
+Steps 1, 2, 5 and 6 are observed on the first customer's project, as they
 publish it, without touching their repo. Steps 3 and 4 break a site, so they
 run on an operator-owned drill repo with Pages, never on a customer's.
 
 1. A Pages deploy fires `deployment_status`. Within 10 minutes the project's
-   production URL is `https://minionsy.github.io/hello-minions/` and HQ
+   production URL is `https://<owner>.github.io/<repo>/` and HQ
    shows it as the monitored URL, with "from GitHub Pages deployment" as
    its source.
 2. `/hq/sentry` shows a green `GET /` check with latency and certificate
-   expiry, under minionsy's tenant only (the founder's page and other
+   expiry, under the customer's tenant only (the founder's page and other
    tenants' pages don't show it).
 3. (Drill repo) A commit that breaks the page redeploys. Within 15 minutes
    the check is red, and the owner gets exactly one email and a Needs-you

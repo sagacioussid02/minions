@@ -46,7 +46,7 @@ job. Every probe runs in the worker, behind D4.
 - **Backfill for installs that already deployed:** the D3 discovery job
   reads the latest successful production deployment status through the
   installation token (`GET /repos/{o}/{r}/deployments?environment=…`, then
-  `/statuses`) and applies it exactly as the webhook would. hello-minions is
+  `/statuses`) and applies it exactly as the webhook would. The first customer's project is
   this case: it deployed to Pages before the App had the permission.
 
 ## D2: Manifest fields

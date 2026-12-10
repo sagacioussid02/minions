@@ -24,15 +24,15 @@ and 6 can start at once.
 
 ## Setup (no code)
 
-**Rule: a customer is never asked to change their repo for Sentry.** minionsy
+**Rule: a customer is never asked to change their repo for Sentry.** The customer
 is a real user testing the product, not our sandbox. Sentry monitors whatever
 their repo already deploys (today Pages renders their README: `GET /` is 200),
 and every drill that breaks a site runs on a repo we own.
 
-- [x] **O1: Pages on hello-minions.** Done by minionsy (2026-12-09).
+- [x] **O1: Pages on the customer's project.** Done by the customer (2026-12-09).
       Nothing more is asked of them: no `index.html`, no drill PRs.
 - [x] **O2: Widen the GitHub App.** **Deployments: Read-only** is granted
-      and accepted on the minionsy installation: Sentry's discovery read
+      and accepted on the customer's installation: Sentry's discovery read
       their latest Pages deployment on 2026-12-10 03:48. To confirm in Chunk
       7: the **Deployment status** event subscription delivers.
 - [ ] **O3: Our own drill repo.** An operator-owned repo with Pages and its
@@ -161,7 +161,7 @@ Files: `web/app/hq/sentry/page.tsx`, `web/components/sentry/*`,
 
 ## Chunk 7: Acceptance
 
-- [ ] **On minionsy, read-only.** Observe proposal § Acceptance steps 1, 2,
+- [ ] **On the first customer, read-only.** Observe proposal § Acceptance steps 1, 2,
       5 and 6 from their tenant's rows and HQ: the URL from the deployment,
       green checks under their tenant only, no request to a refused address,
       $0 in `cost_log`. Touch nothing in their repo or settings. Record the

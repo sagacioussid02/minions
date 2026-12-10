@@ -8,8 +8,8 @@ production `deployment_status` event (or the D1 backfill read) for that
 project's own repository, received through the signed GitHub App webhook.
 
 #### Scenario: GitHub Pages deploy sets the URL
-- **WHEN** `minionsy/hello-minions` reports `deployment_status` `success` in environment `github-pages` with `environment_url` `https://minionsy.github.io/hello-minions/`
-- **THEN** the minionsy `hello-minions` manifest has `deploy.production_url` set to that URL and `deploy.production_url_source` = `deployment`
+- **WHEN** `<owner>/<repo>` reports `deployment_status` `success` in environment `github-pages` with `environment_url` `https://<owner>.github.io/<repo>/`
+- **THEN** that tenant project's manifest has `deploy.production_url` set to that URL and `deploy.production_url_source` = `deployment`
 - **AND** a `site_sentry` job for that deploy's SHA is queued
 
 #### Scenario: Another installation's repository
@@ -62,8 +62,8 @@ project with a deployment-sourced production URL, due every 10 minutes, and
 the worker SHALL run it inside that tenant's `tenant_scope`.
 
 #### Scenario: Samples land under the tenant
-- **WHEN** a `site_sentry` job for minionsy runs
-- **THEN** every `site_health_samples` row it writes has minionsy's `tenant_id`
+- **WHEN** a `site_sentry` job for the customer runs
+- **THEN** every `site_health_samples` row it writes has the customer's `tenant_id`
 - **AND** none has the founder's
 
 #### Scenario: A down site does not kill the job
