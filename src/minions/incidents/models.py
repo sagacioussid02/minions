@@ -57,6 +57,12 @@ class Incident:
     resolved_at: datetime | None = None
     resolution: Resolution | None = None
     impacts: list[Impact] = field(default_factory=list)
+    # Set only in the sweep that reopens a resolved incident, for its email;
+    # not stored. The incident's own fix and lesson are cleared at that point,
+    # so a later resolution is never credited to the fix that didn't hold.
+    previous_fix: str | None = None
+    previous_lesson: UUID | None = None
+    previous_resolution: Resolution | None = None
 
     @property
     def occurrences(self) -> int:

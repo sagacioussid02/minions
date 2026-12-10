@@ -294,6 +294,9 @@ class Tracker:
         self.issues[n] = {"body": body, "labels": labels, "state": "open"}
         return n
 
+    def fixing_prs(self, issues: list[int], since: datetime) -> dict[int, object]:
+        return {}
+
     def comment(self, number: int, body: str) -> None:
         self.comments.append((number, body))
 

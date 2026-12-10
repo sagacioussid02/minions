@@ -410,6 +410,31 @@ class GitHubClient:
         out.sort(key=lambda p: p["merged_at"], reverse=True)
         return out[:limit]
 
+    def list_recent_pull_requests(self, *, since: datetime) -> list[dict[str, Any]]:
+        """PRs of any state updated since ``since`` (one page of 100, newest
+        first), with their bodies. Read-only: incidents look for the PR that
+        says it fixes their issue."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls",
+            params={"state": "all", "sort": "updated", "direction": "desc", "per_page": "100"},
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for pr in items if isinstance(items, list) else []:
+            updated = datetime.fromisoformat(str(pr.get("updated_at")).replace("Z", "+00:00"))
+            if updated < since:
+                break
+            out.append(
+                {
+                    "number": int(pr["number"]),
+                    "body": str(pr.get("body") or ""),
+                    "state": str(pr.get("state") or ""),
+                    "merged": bool(pr.get("merged_at")),
+                }
+            )
+        return out
+
     def find_pull_request_for_branch(self, *, branch: str) -> PullRequest | None:
         """Return the most recent PR whose head ref is ``branch``, any state."""
         r = self._request(

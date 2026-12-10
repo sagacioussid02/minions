@@ -50,8 +50,30 @@ def marker(incident_id: object) -> str:
     return f"<!-- minions-incident:{incident_id} -->"
 
 
+@dataclass(frozen=True)
+class FixRef:
+    """A PR whose body says it fixes an incident's issue."""
+
+    number: int
+    merged: bool
+
+
+# GitHub's closing keywords: "Fixes #12", "closes: #12", "Resolved #12".
+_CLOSING = re.compile(r"\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)\b", re.I)
+
+
+def closing_refs(body: str) -> set[int]:
+    return {int(n) for n in _CLOSING.findall(body or "")}
+
+
 class IssueTracker(Protocol):
     """The slice of the GitHub client the publisher needs."""
+
+    def fixing_prs(self, issues: list[int], since: datetime) -> dict[int, FixRef]:
+        """For each issue number, the PR updated since ``since`` that says it
+        fixes it (a merged one wins over an open one). Closed-unmerged PRs
+        don't count."""
+        ...
 
     def find_incident_issue(self, incident_id: str) -> int | None: ...
     def create_issue(self, *, title: str, body: str, labels: list[str]) -> int: ...
@@ -104,6 +126,7 @@ class PublishReport:
     deferred: list[int]  # rate-limited this sweep
     failed: list[str]
     diagnosed: list[int] = field(default_factory=list)  # diagnosis comments posted
+    fixes: list[int] = field(default_factory=list)  # fix PRs linked this sweep
 
 
 # --- composing ------------------------------------------------------------
@@ -192,6 +215,10 @@ def publish(
     known = list(known)
     incidents = list(incidents)
     report = PublishReport(filed=[], commented=[], deferred=[], failed=[])
+    try:
+        _link_fixes(incidents, tracker, save, report)
+    except Exception as e:  # noqa: BLE001 - retried next sweep
+        logger.warning("linking incident fixes failed: %s", e)
     for inc in incidents:
         try:
             _publish_one(inc, tracker, now, known, save, report, diagnoses)
@@ -201,6 +228,40 @@ def publish(
     if diagnoses is not None:
         _post_diagnoses(incidents, tracker, now, known, diagnoses, report)
     return report
+
+
+def _link_fixes(
+    incidents: list[Incident],
+    tracker: IssueTracker,
+    save: Callable[[Incident], None],
+    report: PublishReport,
+) -> None:
+    """An open PR that says it fixes an incident's issue makes the incident
+    ``fix_proposed``; once that PR merges it is the incident's ``fix_pr``, so
+    the incident later resolves as ``fixed`` and gets its lesson (D6, D7)."""
+    waiting = [
+        i
+        for i in incidents
+        if i.issue_number is not None and i.status != "resolved" and i.fix_pr is None
+    ]
+    if not waiting:
+        return
+    since = min(i.first_seen for i in waiting)
+    refs = tracker.fixing_prs([i.issue_number for i in waiting if i.issue_number], since)
+    for inc in waiting:
+        ref = refs.get(inc.issue_number or -1)
+        if ref is None:
+            continue
+        changed = False
+        if ref.merged:
+            inc.fix_pr = f"#{ref.number}"
+            changed = True
+        if inc.status in ("open", "diagnosing"):
+            inc.status = "fix_proposed"
+            changed = True
+        if changed:
+            save(inc)
+            report.fixes.append(ref.number)
 
 
 def _needs_human(inc: Incident, diagnoses: DiagnosisStore | None) -> bool:
@@ -325,6 +386,18 @@ class GitHubIssueTracker:
 
     def comment(self, number: int, body: str) -> None:
         self._gh.comment_on_issue(number=number, body=body)
+
+    def fixing_prs(self, issues: list[int], since: datetime) -> dict[int, FixRef]:
+        wanted = set(issues)
+        out: dict[int, FixRef] = {}
+        for pr in self._gh.list_recent_pull_requests(since=since):
+            if pr["state"] == "closed" and not pr["merged"]:
+                continue
+            for n in closing_refs(pr["body"]) & wanted:
+                ref = FixRef(number=pr["number"], merged=pr["merged"])
+                if n not in out or (ref.merged and not out[n].merged):
+                    out[n] = ref
+        return out
 
     def update(self, number: int, *, state: str, labels: list[str]) -> None:
         self._ensure_labels()

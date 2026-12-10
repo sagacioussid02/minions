@@ -2139,6 +2139,8 @@ def _run_incident_sweep(incident_repo: str | None = None) -> None:
             f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
             f"{len(report.resolved)} resolved"
         )
+    if report is not None and report.lessons:
+        rprint(f"[bold]Incident lessons[/bold]: {len(report.lessons)} recorded")
     if report is not None and report.issues is not None:
         issues = report.issues
         if issues.filed or issues.commented or issues.failed:

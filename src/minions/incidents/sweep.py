@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from minions.activity import ActivityEntry, Event
 from minions.incidents.models import SEVERITY_RANK, Impact, Incident, worse
@@ -42,6 +42,7 @@ RESOLVE_AFTER = timedelta(hours=24)
 REGRESSION_LOOKBACK = timedelta(days=30)
 
 KnownFor = Callable[[str], list[str]]
+LessonFor = Callable[[UUID], str | None]
 Notify = Callable[[str, str], None]
 Record = Callable[[ActivityEntry], None]
 
@@ -54,6 +55,7 @@ class SweepReport:
     resolved: list[str] = field(default_factory=list)
     escalated: list[str] = field(default_factory=list)
     issues: PublishReport | None = None
+    lessons: list[UUID] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -69,6 +71,7 @@ def run_incident_sweep(
     known_for: KnownFor = lambda _t: [],
     notify: Notify = lambda _s, _b: None,
     record: Record = lambda _e: None,
+    lesson_for: LessonFor = lambda _id: None,
 ) -> SweepReport:
     report = SweepReport()
     incidents = store.list_recent(now - REGRESSION_LOOKBACK)
@@ -110,7 +113,7 @@ def run_incident_sweep(
             news = "incident_escalated"
             report.escalated.append(key)
         if news is not None:
-            _announce(inc, news, now, notify, record)
+            _announce(inc, news, now, notify, record, lesson_for)
 
     for inc in incidents:
         if inc.status != "resolved" and now - inc.last_seen >= RESOLVE_AFTER:
@@ -153,6 +156,9 @@ def _place(
             # After a fix that didn't hold: critical. After it merely
             # stopped, no fix ever claimed it: high (review of #274).
             inc.severity = "critical" if inc.resolution == "fixed" else worse(inc.severity, "high")
+            inc.previous_fix, inc.previous_lesson = inc.fix_pr, inc.lesson_id
+            inc.previous_resolution = inc.resolution
+            inc.fix_pr, inc.lesson_id, inc.resolution = None, None, None
             inc.regression = True
             inc.status = "open"
             inc.resolved_at = None
@@ -223,24 +229,34 @@ def _fingerprint(inc: Incident) -> tuple[object, ...]:
 # ---- telling the operator ------------------------------------------------------
 
 
-def _announce(inc: Incident, event: str, now: datetime, notify: Notify, record: Record) -> None:
+def _announce(
+    inc: Incident,
+    event: str,
+    now: datetime,
+    notify: Notify,
+    record: Record,
+    lesson_for: LessonFor = lambda _id: None,
+) -> None:
     if event != "incident_escalated":
         record(_entry(inc, event, now))  # type: ignore[arg-type]
-    subject, body = compose_operator_email(inc, event)
+    lesson = lesson_for(inc.previous_lesson) if inc.previous_lesson else None
+    subject, body = compose_operator_email(inc, event, lesson=lesson)
     try:
         notify(subject, body)
     except Exception as e:  # noqa: BLE001 - the sweep never fails on email
         logger.warning("incident email for %s failed: %s", inc.id, e)
 
 
-def compose_operator_email(inc: Incident, event: str) -> tuple[str, str]:
+def compose_operator_email(
+    inc: Incident, event: str, *, lesson: str | None = None
+) -> tuple[str, str]:
     """Private: goes to the operator only, so it names the tenants."""
     kinds = sorted({i.kind for i in inc.impacts})
     what = ", ".join(kinds) or "jobs"
     if event == "incident_regressed":
         lead = (
-            "came back after its fix"
-            if inc.severity == "critical"
+            f"came back after its fix in {inc.previous_fix}"
+            if inc.previous_fix
             else "came back; no fix was ever merged for it"
         )
         subject = f"Incident REGRESSED ({inc.severity}): {what} failing"
@@ -250,9 +266,13 @@ def compose_operator_email(inc: Incident, event: str) -> tuple[str, str]:
     else:
         lead = "opened"
         subject = f"Incident ({inc.severity}): {what} failing"
+    history: list[str] = []
+    if event == "incident_regressed" and inc.previous_fix and lesson:
+        history = [f"The lesson recorded after that fix: {lesson}", ""]
     lines = [
         f"Incident {inc.id} {lead}.",
         "",
+        *history,
         f"What: {inc.summary}",
         f"Severity: {inc.severity}",
         f"Since: {inc.first_seen:%Y-%m-%d %H:%M} UTC; last {inc.last_seen:%H:%M} UTC",
@@ -376,7 +396,8 @@ def sweep_incidents(
     """One sweep under a Postgres advisory lock, so overlapping dispatcher
     runs never open the same incident twice. None when another run holds
     the lock. With a ``tracker``, then files and updates each incident's
-    public issue (D4), under the same lock so two runs can't file twice."""
+    public issue (D4), under the same lock so two runs can't file twice, and
+    writes the lesson of every incident that resolved as fixed (D7)."""
     from minions.db.connection import connect
     from minions.incidents.store_factory import make_incident_store
 
@@ -386,8 +407,17 @@ def sweep_incidents(
         if not row or not row[0]:
             return None
         try:
+            from minions.incidents.lessons import lesson_text, record_lessons
+            from minions.incidents.store_factory import (
+                make_diagnosis_store,
+                make_lesson_store,
+            )
+
             cadences, known = read_tenant_projects()
+            everyone = {k for ids in known.values() for k in ids}
             store = make_incident_store()
+            diagnoses = make_diagnosis_store()
+            lessons = make_lesson_store()
             report = run_incident_sweep(
                 rows=read_job_rows(now),
                 store=store,
@@ -396,12 +426,10 @@ def sweep_incidents(
                 known_for=lambda t: known.get(t, []),
                 notify=notify,
                 record=record,
+                lesson_for=lesson_text(lessons),
             )
             if tracker is not None:
                 from minions.incidents.issue import publish
-
-                everyone = {k for ids in known.values() for k in ids}
-                from minions.incidents.store_factory import make_diagnosis_store
 
                 report.issues = publish(
                     store.list_recent(now - REGRESSION_LOOKBACK),
@@ -409,8 +437,19 @@ def sweep_incidents(
                     now,
                     everyone,
                     store.save,
-                    diagnoses=make_diagnosis_store(),
+                    diagnoses=diagnoses,
                 )
+            try:
+                report.lessons = record_lessons(
+                    store.list_recent(now - REGRESSION_LOOKBACK),
+                    diagnoses=diagnoses,
+                    lessons=lessons,
+                    known=everyone,
+                    now=now,
+                    save=store.save,
+                )
+            except Exception as e:  # noqa: BLE001 - retried next sweep
+                logger.warning("recording incident lessons failed: %s", e)
             return report
         finally:
             lock.execute("SELECT pg_advisory_unlock(hashtext('minions_incident_sweep'))")

@@ -7,6 +7,7 @@ import os
 
 from minions.db.connection import has_database_url
 from minions.incidents.diagnosis_store import DiagnosisStore, InMemoryDiagnosisStore
+from minions.incidents.lessons import LessonStore
 from minions.incidents.store import IncidentStore, InMemoryIncidentStore
 
 logger = logging.getLogger(__name__)
@@ -29,3 +30,14 @@ def make_diagnosis_store() -> DiagnosisStore:
 
         return PostgresDiagnosisStore()
     return InMemoryDiagnosisStore()
+
+
+def make_lesson_store() -> LessonStore:
+    """The org's agent-learning store (Postgres when configured), where
+    fixed incidents leave their lessons (D7)."""
+    from pathlib import Path
+
+    from minions.learning.store_factory import make_agent_learning_store
+
+    root = Path(__file__).resolve().parents[3]
+    return make_agent_learning_store(root / "data" / "local" / "agent_learning.json")
