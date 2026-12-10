@@ -1,0 +1,47 @@
+name: Ops watchdog
+
+# Watching the watcher (openspec self-healing-ops D1b). Emails the operator
+# when the incident sweep hasn't succeeded for 30 min or a due job has sat
+# unclaimed for 30 min: once when the outage starts, once when it ends.
+#
+# Deliberately standalone: it doesn't go through _cron-shared.yml or the
+# dispatcher, and runs even with MINIONS_DISABLE_CRON, so a broken dispatcher
+# can't silence it. It installs only what the check needs (about 6 s).
+# The founder org repo runs the same check daily, as a backstop for this
+# repo's Actions stopping altogether.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install the check only
+        run: |
+          pip install --no-deps -e .
+          pip install "psycopg[binary]>=3.2.0" "pydantic>=2.9.0" "pyyaml>=6.0.2"
+
+      - name: Check
+        env:
+          MINIONS_NOTIFIER: gmail
+          MINIONS_SECRET_GMAIL_APP_PASSWORD: ${{ secrets.MINIONS_SECRET_GMAIL_APP_PASSWORD }}
+          MINIONS_DATABASE_URL: ${{ secrets.MINIONS_DATABASE_URL }}
+          MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
+        run: python -m minions.incidents.watchdog

@@ -237,10 +237,18 @@ def check(now: datetime, notify: Notify) -> tuple[list[str], Event | None]:
     return problems(health, now), event
 
 
-def operator_notify() -> Notify:
-    """Email the operator via Gmail when configured, else log to stdout.
+class NotConfiguredError(RuntimeError):
+    """Gmail was asked for but can't send: the check must not run silently."""
 
-    Kept free of the CLI's imports so the cron stays light."""
+
+def operator_notify() -> Notify:
+    """Email the operator via Gmail when ``MINIONS_NOTIFIER=gmail``, else
+    write to stdout (local runs).
+
+    Raises ``NotConfiguredError`` when Gmail is asked for without an address
+    or app password: a watchdog that records an outage nobody was told about
+    is worse than a failed run, which GitHub reports itself. Kept free of the
+    CLI's imports so the cron stays light."""
     from minions.notify.operator import operator_email
     from minions.secrets import SecretNotFound, get_secret
 
@@ -255,7 +263,8 @@ def operator_notify() -> Notify:
 
             gmail = GmailNotifier(smtp_user=address, smtp_password=password)
             return lambda subject, body: gmail.notify_text(subject=subject, body=body)
-        logger.warning("MINIONS_NOTIFIER=gmail but no operator address or app password")
+        missing = "app password" if address else "MINIONS_OWNER_EMAIL (portfolio owner is unset)"
+        raise NotConfiguredError(f"MINIONS_NOTIFIER=gmail but no {missing}")
 
     def _stdout(subject: str, body: str) -> None:
         sys.stdout.write(f"{subject}\n\n{body}")
@@ -266,7 +275,12 @@ def operator_notify() -> Notify:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     now = datetime.now(tz=UTC)
-    found, event = check(now, operator_notify())
+    try:
+        notify = operator_notify()
+    except NotConfiguredError as e:
+        sys.stderr.write(f"ops watchdog can't email the operator: {e}\n")
+        return 2
+    found, event = check(now, notify)
     sys.stdout.write(
         f"ops watchdog: {'; '.join(found) if found else 'all clear'}"
         f"{f' (emailed: outage {event})' if event else ''}\n"
