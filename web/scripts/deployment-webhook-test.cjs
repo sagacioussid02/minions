@@ -111,6 +111,9 @@ test("the write is scoped to the installation's tenants, the repo, and newer sta
   assert.match(text, /lower\(tp\.manifest_json->'source'->>'repo'\) = lower\(\?\)/);
   assert.match(text, /production_url_seen_at'\)::timestamptz\s+<= \?::timestamptz/);
   assert.match(text, /'production_url_source', 'deployment'/);
+  // #269: stored as ISO 8601, never Postgres's "…+00" text form.
+  assert.match(text, /'production_url_seen_at', to_jsonb\(\?::timestamptz\)/);
+  assert.doesNotMatch(text, /seen_at', \?::text/);
   assert.ok(values.includes(42));
   assert.ok(values.includes("minionsy/hello-minions"));
   assert.ok(values.includes(PAGES));
