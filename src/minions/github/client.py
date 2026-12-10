@@ -151,6 +151,51 @@ class GitHubClient:
                     return url, str(st.get("created_at") or ""), d.get("sha")
         return None
 
+    def merged_pull_request_for_commit(self, sha: str) -> dict[str, Any] | None:
+        """The merged PR whose merge commit is ``sha`` (a deploy's commit), or
+        None. Only an exact merge-commit match counts, so a PR that merely
+        contains the commit isn't blamed for the deploy."""
+        r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/pulls")
+        for pr in r.json():
+            if pr.get("merged_at") and pr.get("merge_commit_sha") == sha:
+                return {
+                    "number": int(pr["number"]),
+                    "node_id": str(pr["node_id"]),
+                    "head": str((pr.get("head") or {}).get("ref") or ""),
+                    "html_url": str(pr.get("html_url") or ""),
+                }
+        return None
+
+    def open_draft_revert(self, *, pull_request_node_id: str, title: str, body: str) -> str:
+        """Open a **draft** PR reverting a merged PR (GitHub's "Revert"
+        button, GraphQL ``revertPullRequest``). Returns its URL.
+
+        GitHub creates a new ``revert-…`` branch for it; nothing is pushed to
+        a protected branch and nothing is merged. Merging stays with people.
+        """
+        mutation = (
+            "mutation($id: ID!, $title: String!, $body: String!) {"
+            " revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body,"
+            " draft: true}) { revertPullRequest { url } } }"
+        )
+        r = self._request(
+            "POST",
+            "/graphql",
+            json={
+                "query": mutation,
+                "variables": {"id": pull_request_node_id, "title": title, "body": body},
+            },
+        )
+        data = r.json()
+        if data.get("errors"):
+            raise GitHubError(f"revertPullRequest failed: {data['errors'][0].get('message')}")
+        url = (
+            ((data.get("data") or {}).get("revertPullRequest") or {}).get("revertPullRequest") or {}
+        ).get("url")
+        if not isinstance(url, str) or not url:
+            raise GitHubError("revertPullRequest returned no PR")
+        return url
+
     # ---- Repo info ----
 
     def get_repo(self) -> Repo:
