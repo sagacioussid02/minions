@@ -61,16 +61,19 @@ the hook at the end of `minions worker --once`, `tests/test_incident_sweep.py`.
 
 ## Chunk 2b: Watching the watcher (D1b) — Stage 1
 
-Files: migration (`ops_heartbeats`), the sweep's heartbeat write,
-`/ops/incidents` staleness, and (org repo) the watchdog check in the hourly
-founder cron.
+Files: migration `0033_ops_heartbeats.sql`, the sweep's heartbeat write,
+`incidents/watchdog.py`, `.github/workflows/ops_watchdog.yml` (hourly),
+`/admin/incidents`, and (org repo) a daily backstop workflow. Landed in #277
+and minions-org#142.
 
-- [ ] Every sweep upserts its heartbeat, including on failure.
-- [ ] Watchdog: sweep not OK for 30 min, or a job due and unclaimed for
+- [x] Every sweep upserts its heartbeat, including on failure.
+- [x] Watchdog: sweep not OK for 30 min, or a job due and unclaimed for
       30 min → one operator email at the start and one at the end of the
       outage, deduped by start time.
-- [ ] `/ops/incidents` shows the last sweep time, red past 30 min.
-- [ ] Tests: stale heartbeat → one email; still stale an hour later → no
+- [x] `/admin/incidents` shows the last sweep time, red past 30 min.
+- [x] `MINIONS_OWNER_EMAIL` overrides a placeholder portfolio owner, so operator
+      emails from the product repo actually send.
+- [x] Tests: stale heartbeat → one email; still stale an hour later → no
       second email; recovered → one email; fresh heartbeat → nothing.
 
 ## Chunk 3: Redacted public issue (D4)
@@ -120,7 +123,7 @@ Files (org repo): `projects/minions-platform.yaml`, approval policy.
 
 ## Chunk 7: HQ note and ops list (D8)
 
-Files: `web/lib/incidents.ts`, the Needs-you note, `web/app/ops/incidents/page.tsx`,
+Files: `web/lib/incidents.ts`, the Needs-you note, `web/app/admin/incidents/page.tsx`,
 `web/scripts/incidents-test.cjs`.
 
 - [ ] Tenant note from `incident_impacts` filtered by `tenant_id`: what,

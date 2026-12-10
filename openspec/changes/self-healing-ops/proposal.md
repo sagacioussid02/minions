@@ -54,9 +54,9 @@ customer is deciding whether to keep the product.
    gets one email per new incident.
 
 8. **Watching the watcher.** The sweep records when it last ran. A watchdog
-   on a separate path (the founder org's hourly cron, with its own notifier)
-   emails the operator when the sweep or the dispatcher goes quiet, and
-   `/ops/incidents` shows the last sweep time. A dead dispatcher can't hide
+   on a separate path (an hourly standalone workflow, with a daily backstop
+   in the founder org repo) emails the operator when the sweep or the
+   dispatcher goes quiet, and `/admin/incidents` shows the last sweep time. A dead dispatcher can't hide
    itself.
 
 ## Stages
@@ -99,7 +99,7 @@ people, with the issue and evidence already in hand.
 - Web: the tenant's HQ note; the operator's incident list.
 - Org repo: the product repo's manifest (`projects/minions-platform.yaml`)
   with its approval policy, and the on-call diagnosis crew.
-- Org repo (Stage 1): the watchdog check in the hourly founder cron.
+- Org repo (Stage 1): a daily backstop run of the watchdog check.
 - Cost: detection is SQL. Diagnosis is capped at $2 per incident and $10 a
   day, both configurable.
 

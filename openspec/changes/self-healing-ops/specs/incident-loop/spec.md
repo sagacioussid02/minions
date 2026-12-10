@@ -35,7 +35,7 @@ SHALL email the operator when the sweep or the dispatcher goes quiet.
 #### Scenario: Dispatcher stops
 - **WHEN** no sweep has run OK for 30 minutes
 - **THEN** the next hourly watchdog run emails the operator once
-- **AND** `/ops/incidents` shows the last sweep time in red
+- **AND** `/admin/incidents` shows the last sweep time in red
 
 #### Scenario: Due jobs pile up
 - **WHEN** a job has been due and unclaimed for 30 minutes

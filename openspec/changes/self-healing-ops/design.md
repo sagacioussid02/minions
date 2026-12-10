@@ -48,22 +48,45 @@ dispatcher:
 - **Heartbeat row.** Every sweep upserts `ops_heartbeats(component =
   'incident_sweep', last_run_at, last_ok_at, last_error)`. A sweep that
   raises still writes `last_run_at` and the error.
-- **Watchdog (org repo, hourly).** The founder org's hourly cron, a different
-  repo, workflow and notifier, reads that row and the `jobs` table. It emails
-  the operator when:
+- **Watchdog (hourly, plus a daily backstop).** `python -m
+  minions.incidents.watchdog` reads that row and the `jobs` table. It runs from
+  two places, neither of them the dispatcher:
+  - hourly from a standalone workflow in the product repo (`ops_watchdog.yml`).
+    It doesn't use `_cron-shared.yml` and ignores `MINIONS_DISABLE_CRON`.
+    Public-repo minutes are free.
+  - daily from the founder org repo, for the case the hourly one can't see:
+    the product repo's Actions stopping altogether (disabled, or the 60-day
+    inactivity rule for public repos). That's about 30 private minutes a month;
+    an hourly private cron would be about 720, and the org has been cutting its
+    crons for minutes.
+
+  Each installs only the check (psycopg, pydantic, pyyaml; about 6 s).
+  It emails the operator when:
   - the sweep hasn't run OK for 30 min (6 ticks);
   - or any job has been due and unclaimed for 30 min (the dispatcher isn't
     draining).
 
-  It sends one email when the outage starts and one when it ends, deduped by
-  the outage's start time. It writes no incident (the incident machinery is
-  what's down).
-- **`/ops/incidents`** shows the last sweep time and turns red past 30 min.
-  The page is served by the web app, so it needs no Actions run to show it.
+  It sends one email when the outage starts and one when it ends. The open
+  outage is kept on the watchdog's own `ops_heartbeats` row, keyed by its start
+  time and saved only after the email goes out, so a failed send is retried.
+  Both schedules share that row, so whichever notices first sends the only
+  email. It writes no incident (the incident machinery is what's down). If it
+  can't email (no operator address or app password), it exits non-zero
+  instead of recording an outage nobody heard about.
+- **Operator address.** `MINIONS_OWNER_EMAIL` overrides `portfolio.yaml`'s
+  `owner`, and a placeholder owner (`example.com`) is refused. The product
+  repo's portfolio owner is a placeholder, so it needs the secret; the org
+  repo passes its own portfolio owner.
+- **`/admin/incidents`** (founder only, like the other `/admin` pages) shows
+  the sweep's and the watchdog's last runs, red past their thresholds, and
+  the due jobs nobody has claimed. The page is served by the web app, so it
+  needs no Actions run to show it.
 
 Worst case: the dispatcher dies and the operator hears within about 90
-minutes (30-minute threshold plus the hourly cron). Both repos' schedules
-failing together is the residual risk; the HQ page still shows it.
+minutes (30-minute threshold plus the hourly check). If the product repo's
+Actions stop altogether, the daily backstop reports it within about a day.
+Both repos' schedules failing together is the residual risk; the admin page
+still shows it.
 
 ## D2: Signature and redaction
 
@@ -222,7 +245,7 @@ names it: "this came back after the fix in #270". A recurrence after
 - **Operator:**
   - one email per new or regressed incident, with the redacted summary, the
     affected tenants (private, in the email only) and the issue link;
-  - an `/ops/incidents` list.
+  - an `/admin/incidents` list.
 - **Activity:** `incident_opened`, `incident_resolved` and
   `incident_regressed` in the operator feed only.
 
@@ -239,7 +262,7 @@ names it: "this came back after the fix in #270". A recurrence after
 
 - **Noisy signatures:** two different bugs share a signature, or one bug
   makes many. Mitigation: the 30-minute linking window, and the operator can
-  merge or split incidents from `/ops/incidents`.
+  merge or split incidents from `/admin/incidents`.
 - **Redaction misses a new identifier shape.** Mitigation: the issue is built
   from redacted fields only, the unknown-shape fallback, and the fixture test.
 - **The diagnosis is wrong.** It's a comment and a draft PR; the operator's
