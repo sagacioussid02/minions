@@ -4,6 +4,7 @@
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
+import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -22,6 +23,8 @@ export type NeedsYou = {
   pendingTotal: number;
   latestFailure: ActivityEvent | null;
   nextRun: NextRun;
+  /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
+  platform: PlatformNote[];
 };
 
 // Events that mean something went wrong and may need the owner.
@@ -87,6 +90,9 @@ export async function loadNeedsYou(
     nextRun = nextRunFromJob(jobRows[0] ?? null, now);
   }
 
+  // A missing incidents table (an older database) must not break Home.
+  const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
+
   const failure = failureRows[0];
   return {
     pending: pendingRows.slice(0, 3),
@@ -99,6 +105,7 @@ export async function loadNeedsYou(
         }
       : null,
     nextRun,
+    platform,
   };
 }
 
