@@ -2,6 +2,7 @@ import Link from "next/link";
 import { describe } from "@/lib/activity-renderer";
 import { failureHref, type NeedsYou } from "@/lib/needs-you";
 import type { CostSummary } from "@/lib/schemas";
+import type { SiteTile } from "@/lib/sentry";
 
 /** Cut at a word boundary, never mid-word (#244). */
 export function clip(text: string, max: number): string {
@@ -38,11 +39,22 @@ function Tile({
  * Home's top strip (#243): what needs the owner, above the fold, in one row:
  * approvals, the latest failure, the next scheduled run, spend vs cap.
  */
-export function NeedsYouStrip({ data, cost }: { data: NeedsYou; cost: CostSummary }) {
+export function NeedsYouStrip({
+  data,
+  cost,
+  site = null,
+}: {
+  data: NeedsYou;
+  cost: CostSummary;
+  site?: SiteTile | null;
+}) {
   const failure = data.latestFailure;
   const spendFrac = cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0;
   return (
-    <section aria-label="Needs you" className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+    <section
+      aria-label="Needs you"
+      className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${site ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}
+    >
       <Tile label="Waiting on your approval" tone={data.pendingTotal > 0 ? "attention" : "muted"}>
         {data.pendingTotal === 0 ? (
           <span className="text-[var(--text-muted)]">Nothing waiting on you.</span>
@@ -90,6 +102,17 @@ export function NeedsYouStrip({ data, cost }: { data: NeedsYou; cost: CostSummar
           <span className="text-[var(--text-muted)]">Nothing scheduled right now.</span>
         )}
       </Tile>
+
+      {site && (
+        <Tile label="Your site" tone={site.tone}>
+          <Link href="/hq/sentry" className="block hover:text-[var(--accent)]" title={site.detail ?? site.text}>
+            <div className="truncate">{site.text}</div>
+            {site.detail && (
+              <div className="text-xs text-[var(--text-muted)]">{clip(site.detail, 110)}</div>
+            )}
+          </Link>
+        </Tile>
+      )}
 
       <Tile label="Spend this week" tone={spendFrac >= 0.9 ? "danger" : "muted"}>
         <span className="tabular-nums">${cost.week_to_date_usd.toFixed(2)}</span>

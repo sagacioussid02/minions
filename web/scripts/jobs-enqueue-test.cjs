@@ -61,6 +61,7 @@ test("dedupe keys match src/minions/jobs/models.py exactly", () => {
   assert.equal(jobs.ritualKey(TENANT, "hello-minions", "weekly_planning"), `${TENANT}:hello-minions:weekly_planning`);
   assert.equal(jobs.ritualKey(TENANT, "hello-minions", "scrum"), `${TENANT}:hello-minions:scrum`);
   assert.equal(jobs.executeKey(TENANT, "d1"), `${TENANT}:execute_approved:d1`);
+  assert.equal(jobs.siteSentryKey(TENANT, "hello-minions"), `${TENANT}:hello-minions:site_sentry`);
 });
 
 // ---- approve ------------------------------------------------------------------------

@@ -248,3 +248,11 @@ def test_no_permission_raises_with_the_status() -> None:
     with pytest.raises(GitHubError) as e:
         gh.latest_production_deployment()
     assert e.value.status_code == 403
+
+
+def test_site_checks_succeed_quietly_but_failures_still_show() -> None:
+    from minions.scheduled.worker import QUIET_SUCCESS_KINDS
+
+    # A tick every 10 minutes must not write 144 "done" rows a day (#262).
+    assert JobKind.SITE_SENTRY in QUIET_SUCCESS_KINDS
+    assert JobKind.PR_SYNC not in QUIET_SUCCESS_KINDS

@@ -155,6 +155,10 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
            outcome, last_error, created_at, finished_at
     FROM jobs
     WHERE tenant_id = ${tenantId}::uuid
+      -- A site check succeeds every 10 minutes; listing them would push every
+      -- ritual off the panel (#262). Failed and pending ones still show, and
+      -- the Sentry page has the samples.
+      AND NOT (kind = 'site_sentry' AND status = 'succeeded')
     ORDER BY created_at DESC
     LIMIT ${limit}
   `) as Array<Record<string, unknown>>;

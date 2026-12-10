@@ -39,6 +39,7 @@ const KIND_LABEL: Record<string, string> = {
   scrum: "Scrum",
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
+  site_sentry: "Site check",
 };
 
 export async function loadNeedsYou(
@@ -77,6 +78,9 @@ export async function loadNeedsYou(
       SELECT kind, project, run_at
       FROM jobs
       WHERE tenant_id = ${tenantId}::uuid AND status = 'pending'
+        -- Site checks run every 10 minutes; "next run" means the crew's
+        -- next ritual, not the next background probe (#262).
+        AND kind <> 'site_sentry'
       ORDER BY run_at
       LIMIT 1
     `) as Array<{ kind: string; project: string | null; run_at: Date | string }>;
