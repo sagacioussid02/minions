@@ -293,7 +293,7 @@ def test_a_fallback_is_recorded_once_per_tenant_and_step(monkeypatch: pytest.Mon
     rows: list[Any] = []
     monkeypatch.setattr("minions.activity.append", lambda entry, **kw: rows.append(entry))
     monkeypatch.setattr(llm_failover, "_recorded", set())
-    cost.set_attribution(project="hello-minions", role="planning", tenant_id="t1")
+    cost.set_attribution(project="demo-site", role="planning", tenant_id="t1")
     try:
         step = _step("openrouter", FakeLLM())
         llm_failover.record_fallback(step, "anthropic: 401")

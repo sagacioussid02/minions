@@ -38,7 +38,7 @@ const plain = (v) => JSON.parse(JSON.stringify(v));
 
 function job(overrides = {}) {
   return {
-    id: "j1", kind: "weekly_planning", project: "hello-minions", status: "succeeded",
+    id: "j1", kind: "weekly_planning", project: "demo-site", status: "succeeded",
     run_at: "2026-12-08T11:00:00.000Z", attempts: 1, max_attempts: 3, outcome: null,
     last_error: null, created_at: "2026-12-08T11:00:00.000Z", finished_at: "2026-12-08T11:03:00.000Z",
     pinned: false, ...overrides,
@@ -147,40 +147,40 @@ test("an empty history says so", () => {
 // ---- activity feed ------------------------------------------------------------------
 
 test("job failures render as readable incidents in the feed", () => {
-  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "job:scrum", run_id: "r" };
+  const base = { id: 1, ts: NOW.toISOString(), project: "demo-site", role: null, decision_id: null, decision_summary: null, crew: "job:scrum", run_id: "r" };
   assert.equal(
     renderer.describe({ ...base, event: "job_dead", error: "boom", payload: { kind: "scrum", attempt: 3, max_attempts: 3 } }),
-    "Scrum for hello-minions FAILED, out of retries (try 3 of 3): boom",
+    "Scrum for demo-site FAILED, out of retries (try 3 of 3): boom",
   );
   assert.equal(
     renderer.describe({ ...base, event: "job_retrying", error: "LLM 529", payload: { kind: "weekly_planning", attempt: 1, max_attempts: 3 } }),
-    "Sprint planning for hello-minions failed, will retry (try 1 of 3): LLM 529",
+    "Sprint planning for demo-site failed, will retry (try 1 of 3): LLM 529",
   );
   assert.equal(
     renderer.describe({ ...base, event: "job_succeeded", error: null, payload: { kind: "scrum", outcome: "recorded" } }),
-    "Scrum for hello-minions done: recorded",
+    "Scrum for demo-site done: recorded",
   );
 });
 
 test("an LLM fallback renders as a degraded-mode incident", () => {
-  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "planning", run_id: "r" };
+  const base = { id: 1, ts: NOW.toISOString(), project: "demo-site", role: null, decision_id: null, decision_summary: null, crew: "planning", run_id: "r" };
   assert.equal(
     renderer.describe({ ...base, event: "llm_fallback", error: "anthropic: AuthenticationError: 401 invalid x-api-key", payload: { step: "openrouter", kind: "provider", model: "openrouter/anthropic/claude-sonnet-4.6" } }),
-    "LLM DEGRADED for hello-minions: running on openrouter (openrouter/anthropic/claude-sonnet-4.6) because anthropic: AuthenticationError: 401 invalid x-api-key",
+    "LLM DEGRADED for demo-site: running on openrouter (openrouter/anthropic/claude-sonnet-4.6) because anthropic: AuthenticationError: 401 invalid x-api-key",
   );
 });
 
 test("a failed owner notification renders as an incident (#226)", () => {
-  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: "d", decision_summary: null, crew: "weekly_planning", run_id: "r" };
+  const base = { id: 1, ts: NOW.toISOString(), project: "demo-site", role: null, decision_id: "d", decision_summary: null, crew: "weekly_planning", run_id: "r" };
   assert.equal(
     renderer.describe({ ...base, event: "notification_failed", error: "Connection unexpectedly closed", payload: { sprint_number: 6 } }),
-    "Sprint 6 proposal for hello-minions is waiting, but the owner NOTIFICATION FAILED: Connection unexpectedly closed",
+    "Sprint 6 proposal for demo-site is waiting, but the owner NOTIFICATION FAILED: Connection unexpectedly closed",
   );
 });
 
 test("site alerts render in the owner's terms (#262)", () => {
-  const base = { id: 1, ts: NOW.toISOString(), project: "hello-minions", role: null, decision_id: null, decision_summary: null, crew: "site_sentry", run_id: "r" };
-  const url = "https://minionsy.github.io/hello-minions/";
+  const base = { id: 1, ts: NOW.toISOString(), project: "demo-site", role: null, decision_id: null, decision_summary: null, crew: "site_sentry", run_id: "r" };
+  const url = "https://acme-labs.github.io/demo-site/";
   assert.equal(
     renderer.describe({ ...base, event: "site_down", error: "expected 200, got 404", payload: { url, emailed: true } }),
     `SITE DOWN: ${url} failed two checks in a row (expected 200, got 404). Owner emailed.`,
@@ -195,11 +195,11 @@ test("site alerts render in the owner's terms (#262)", () => {
   );
   assert.equal(
     renderer.describe({ ...base, event: "deploy_check_failed", error: "expected 200, got 404", payload: { sha: "1bcfbde9a8c7" } }),
-    "DEPLOY BROKE THE SITE: the deploy 1bcfbde of hello-minions failed all 3 checks (expected 200, got 404)",
+    "DEPLOY BROKE THE SITE: the deploy 1bcfbde of demo-site failed all 3 checks (expected 200, got 404)",
   );
   assert.equal(
     renderer.describe({ ...base, event: "notification_failed", error: "SMTP said no", payload: { alert: "down", url } }),
-    "The site-down email for hello-minions FAILED to send: SMTP said no",
+    "The site-down email for demo-site FAILED to send: SMTP said no",
   );
   for (const ev of ["site_down", "site_recovered", "deploy_check_failed"]) {
     assert.doesNotMatch(renderer.describe({ ...base, event: ev, error: null, payload: {} }), /_/);

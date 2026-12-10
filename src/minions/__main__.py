@@ -1968,6 +1968,34 @@ def worker(
             on_probe=_site_alert,
         )
 
+    def _site_deploy_check(tenant_id: UUID, project: str, sha: str) -> str:
+        from minions.activity import append as append_activity
+        from minions.sentry.alerts import (
+            load_alert_state,
+            mark_open_after_deploy,
+            save_alert_state,
+        )
+        from minions.sentry.tenant import (
+            find_merged_pr_via_app,
+            load_tenant_manifest,
+            open_revert_via_app,
+            run_deploy_check,
+        )
+
+        return run_deploy_check(
+            tenant_id,
+            project,
+            sha,
+            load_manifest=load_tenant_manifest,
+            find_merged_pr=find_merged_pr_via_app,
+            open_revert=open_revert_via_app,
+            send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            record=append_activity,
+            mark_open=lambda t, p, at, emailed: mark_open_after_deploy(
+                t, p, at, emailed=emailed, load=load_alert_state, save=save_alert_state
+            ),
+        )
+
     def _site_alert(
         tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
     ) -> str | None:
@@ -2013,7 +2041,9 @@ def worker(
                 tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-            JobKind.SITE_SENTRY: make_site_sentry_handler(run=_site_sentry),
+            JobKind.SITE_SENTRY: make_site_sentry_handler(
+                run=_site_sentry, run_deploy=_site_deploy_check
+            ),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,

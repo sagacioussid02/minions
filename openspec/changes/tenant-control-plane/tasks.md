@@ -34,7 +34,7 @@ buffer.
 | Dec 9 | Chunks 1, 2, 4 and 5 merged; Chunk 3 in review |
 | Dec 10 | Chunk 3 merged; Chunk 6 cutover on a test tenant |
 | Dec 11 | Chunk 7 acceptance run; fixes |
-| Dec 12–14 | Buffer: second acceptance run on a clean tenant; minionsy migrated |
+| Dec 12–14 | Buffer: second acceptance run on a clean tenant; acme-labs migrated |
 | Dec 15 | Beta |
 
 ---
@@ -300,7 +300,7 @@ Owner: the epic owner, with the implementer of Chunk 3. Record results on
     operator is notified.
 - [ ] 7.8 Zero manual dispatches for the whole run (check the Actions run
       list: only `dispatcher` runs).
-- [ ] 7.9 Migrate minionsy: set its cadence, confirm its pending
+- [ ] 7.9 Migrate acme-labs: set its cadence, confirm its pending
       proposals block planning, and confirm that HQ shows the truth.
 
 ## Cutover

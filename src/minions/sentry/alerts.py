@@ -291,3 +291,34 @@ def save_alert_state(tenant_id: UUID, project: str, s: AlertState, now: datetime
                 now,
             ),
         )
+
+
+def mark_open_after_deploy(
+    tenant_id: UUID,
+    project: str,
+    now: datetime,
+    *,
+    emailed: bool,
+    load: LoadState,
+    save: SaveState,
+) -> None:
+    """A deploy check failed 3 times (Chunk 4): the alert is open, and if
+    the owner got the deploy email it counts as the "down" email, so the
+    next 10-minute tick doesn't send a second one about the same outage."""
+    s = load(tenant_id, project) or AlertState()
+    if s.state == "open":
+        s = replace(s, notified_open=s.notified_open or emailed)
+    else:
+        s = replace(
+            s,
+            state="open",
+            opened_at=now,
+            notified_open=emailed,
+            consecutive_successes=0,
+        )
+    s = replace(
+        s,
+        consecutive_failures=max(s.consecutive_failures, OPEN_AFTER),
+        last_notified_at=now if emailed else s.last_notified_at,
+    )
+    save(tenant_id, project, s, now)

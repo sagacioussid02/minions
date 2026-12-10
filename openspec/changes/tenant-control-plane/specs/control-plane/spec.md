@@ -143,7 +143,7 @@ the operator. HQ SHALL show tenant next-run times and recent jobs from the
 queue only, with the error of any retrying or dead job.
 
 #### Scenario: Next planning from the queue
-- **WHEN** minionsy has a pending planning job at 14:00
+- **WHEN** acme-labs has a pending planning job at 14:00
 - **THEN** the Crew page shows that time, never a cron-JSON time and never "not scheduled"
 
 #### Scenario: Dead job without SQL

@@ -32,7 +32,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     week_to_date_usd: 0.02,
     weekly_budget_usd: 25,
     sandbox_limits: [
-      { project: "hello-minions", limit_usd: 100, recorded_spend_usd: 0.02 },
+      { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },
     ],
   };
   const query = async (strings, ...values) => {

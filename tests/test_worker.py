@@ -319,10 +319,10 @@ def _outcome(status: str, error: str | None = None, decision_id: str | None = No
 
 
 def test_planning_passes_the_compound_key_and_job_id() -> None:
-    job = _job(JobKind.WEEKLY_PLANNING, project="hello-minions")
+    job = _job(JobKind.WEEKLY_PLANNING, project="demo-site")
     handler, calls = _planning(SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")]))
     assert handler(job) == "submitted proposal d1"
-    assert calls == [([f"{A}:hello-minions"], str(job.id))]
+    assert calls == [([f"{A}:demo-site"], str(job.id))]
 
 
 def test_a_planning_error_outcome_fails_the_job() -> None:
@@ -474,7 +474,7 @@ def test_two_execute_jobs_for_one_tenant_never_run_together() -> None:
 
 def _sync_outcome(error: str | None = None, *, changed: bool = False, n: int = 1) -> Any:
     return SimpleNamespace(
-        project="hello-minions",
+        project="demo-site",
         pr_url=f"https://github.com/o/r/pull/{n}",
         error=error,
         changed=changed,

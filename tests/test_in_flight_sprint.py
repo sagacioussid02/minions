@@ -165,7 +165,7 @@ def test_recent_sprints_reach_every_planning_prompt(monkeypatch: Any) -> None:
 def _manifest(tenant: str | None = str(A)) -> Manifest:
     return Manifest.model_validate(
         {
-            "name": "hello-minions",
+            "name": "demo-site",
             "description": "d",
             "source": {"kind": "github", "repo": "o/r", "default_branch": "main"},
             "weekly_budget_usd": 25,
@@ -178,14 +178,14 @@ def _manifest(tenant: str | None = str(A)) -> Manifest:
 
 def _sprint(n: int, status: DecisionStatus, titles: list[str], **kw: Any) -> Decision:
     return Decision(
-        project=kw.get("project", "hello-minions"),
+        project=kw.get("project", "demo-site"),
         type=DecisionType.FEATURE,
         summary=f"Sprint {n} proposal",
         rationale="r",
         diff_or_plan="p",
         risk="low",
         proposer_role="manager",
-        proposer_agent_id="manager@hello-minions",
+        proposer_agent_id="manager@demo-site",
         sprint_number=n,
         status=status,
         tenant_id=kw.get("tenant", str(A)),

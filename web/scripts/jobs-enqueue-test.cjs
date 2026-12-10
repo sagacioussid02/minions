@@ -29,7 +29,7 @@ function approveRoute(opts = {}) {
 }
 
 function onboardRoute(opts = {}) {
-  const { dispatched = true, env = {}, failInserts = false, projects = ["hello-minions"] } = opts;
+  const { dispatched = true, env = {}, failInserts = false, projects = ["demo-site"] } = opts;
   const db = fakeDb({ failInserts });
   const realDb = db;
   const wrapped = async (strings, ...values) => {
@@ -58,10 +58,11 @@ function onboardRoute(opts = {}) {
 test("dedupe keys match src/minions/jobs/models.py exactly", () => {
   // tests/test_jobs_store.py::test_dedupe_keys_are_pinned pins the same strings.
   const { jobs } = loadJobs();
-  assert.equal(jobs.ritualKey(TENANT, "hello-minions", "weekly_planning"), `${TENANT}:hello-minions:weekly_planning`);
-  assert.equal(jobs.ritualKey(TENANT, "hello-minions", "scrum"), `${TENANT}:hello-minions:scrum`);
+  assert.equal(jobs.ritualKey(TENANT, "demo-site", "weekly_planning"), `${TENANT}:demo-site:weekly_planning`);
+  assert.equal(jobs.ritualKey(TENANT, "demo-site", "scrum"), `${TENANT}:demo-site:scrum`);
   assert.equal(jobs.executeKey(TENANT, "d1"), `${TENANT}:execute_approved:d1`);
-  assert.equal(jobs.siteSentryKey(TENANT, "hello-minions"), `${TENANT}:hello-minions:site_sentry`);
+  assert.equal(jobs.siteSentryKey(TENANT, "demo-site"), `${TENANT}:demo-site:site_sentry`);
+  assert.equal(jobs.siteSentryDeployKey(TENANT, "demo-site", "abc1234"), `site_sentry_deploy:${TENANT}:demo-site:abc1234`);
 });
 
 // ---- approve ------------------------------------------------------------------------

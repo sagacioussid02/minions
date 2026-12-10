@@ -46,10 +46,10 @@ def test_each_tenant_is_swept_in_its_own_scope_with_compound_keys() -> None:
         synced.append((connection._active_tenant.get(), tenant_id))
 
     report = run_tenant_execute_sweep(
-        {A: ["hello-minions"], B: ["ideate", "web"]}, execute=execute, sync_prs=sync
+        {A: ["demo-site"], B: ["ideate", "web"]}, execute=execute, sync_prs=sync
     )
 
-    assert seen == [(A, [f"{A}:hello-minions"]), (B, [f"{B}:ideate", f"{B}:web"])]
+    assert seen == [(A, [f"{A}:demo-site"]), (B, [f"{B}:ideate", f"{B}:web"])]
     assert synced == [(A, A), (B, B)]
     assert connection._active_tenant.get() is None
     assert not report.failed

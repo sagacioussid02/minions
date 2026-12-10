@@ -49,7 +49,7 @@ const event = {
   id: 1,
   ts: timestamp.toISOString(),
   event: "ritual_missed",
-  project: "hello-minions",
+  project: "demo-site",
   role: null,
   decision_id: null,
   decision_summary: null,

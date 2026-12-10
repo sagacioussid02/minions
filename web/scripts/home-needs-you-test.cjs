@@ -42,8 +42,8 @@ const NOW = new Date("2026-12-09T04:00:00Z");
 
 test("the next run comes from the earliest queued job", () => {
   assert.deepEqual(
-    JSON.parse(JSON.stringify(needs.nextRunFromJob({ kind: "scrum", project: "hello-minions", run_at: "2026-12-10T07:10:00Z" }, NOW))),
-    { label: "Scrum · hello-minions", when: "Thu 07:10 UTC (in 1d 3h)" },
+    JSON.parse(JSON.stringify(needs.nextRunFromJob({ kind: "scrum", project: "demo-site", run_at: "2026-12-10T07:10:00Z" }, NOW))),
+    { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
   );
   assert.equal(needs.nextRunFromJob({ kind: "pr_sync", project: null, run_at: "2026-12-09T03:55:00Z" }, NOW).when, "due now");
   assert.equal(needs.nextRunFromJob(null, NOW), null);
@@ -72,20 +72,20 @@ test("the strip shows approvals, the latest failure, the next run and spend", ()
   const html = renderToStaticMarkup(
     React.createElement(strip.NeedsYouStrip, {
       data: {
-        pending: [{ decision_id: "d7", project: "hello-minions", summary: "Sprint 7 proposal for hello-minions", sprint_number: 7 }],
+        pending: [{ decision_id: "d7", project: "demo-site", summary: "Sprint 7 proposal for demo-site", sprint_number: 7 }],
         pendingTotal: 1,
         latestFailure: {
-          id: 1, ts: NOW.toISOString(), event: "job_dead", project: "hello-minions", role: null,
+          id: 1, ts: NOW.toISOString(), event: "job_dead", project: "demo-site", role: null,
           decision_id: null, decision_summary: null, crew: "job:scrum", run_id: "r",
           error: "boom", payload: { kind: "scrum", attempt: 3, max_attempts: 3 },
         },
-        nextRun: { label: "Scrum · hello-minions", when: "Thu 07:10 UTC (in 1d 3h)" },
+        nextRun: { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
       },
       cost: { week_to_date_usd: 1.25, week_cap_usd: 25 },
     }),
   );
-  assert.match(html, /Sprint 7 proposal for hello-minions/);
-  assert.match(html, /Scrum for hello-minions FAILED, out of retries/);
+  assert.match(html, /Sprint 7 proposal for demo-site/);
+  assert.match(html, /Scrum for demo-site FAILED, out of retries/);
   assert.match(html, /href="\/hq\/crew#jobs"/);
   assert.match(html, /Thu 07:10 UTC/);
   assert.match(html, /\$1\.25/);

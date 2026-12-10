@@ -307,13 +307,13 @@ def test_sandbox_cap_counts_the_tenants_untagged_spend(tmp_path: Path) -> None:
     # A crew that ran without attribution logged its cost with no project.
     # HQ shows it against the sandbox limit; enforcement counts it too.
     m = _make_sandbox_manifest(
-        "hello-minions",
+        "demo-site",
         monthly_budget=100.0,
         sandbox_budget=2.0,
         tmp_path=tmp_path,
         tenant_id="tenant-a",
     )
-    _seed_cost("hello-minions", 1.0, tenant_id="tenant-a")
+    _seed_cost("demo-site", 1.0, tenant_id="tenant-a")
     _seed_cost("", 1.0, tenant_id="tenant-a")
     _seed_cost("", 5.0, tenant_id="tenant-b")  # another tenant's: never counted
 

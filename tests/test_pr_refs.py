@@ -8,13 +8,13 @@ from minions.agile.pr_refs import pr_refs, pr_state_line
 from minions.crews.engineer_runs_store import EngineerRunRecord
 from minions.scheduled.scrum import _summary
 
-URL = "https://github.com/minionsy/hello-minions/pull/{}"
+URL = "https://github.com/acme-labs/demo-site/pull/{}"
 
 
 def _run(n: int | None, state: str | None, *, url: bool = True) -> EngineerRunRecord:
     return EngineerRunRecord(
         decision_id=f"dec-{n}-{state}",
-        project="hello-minions",
+        project="demo-site",
         completed_at=datetime(2026, 12, 9, tzinfo=UTC),
         pr_url=URL.format(n) if url and n is not None else None,
         pr_number=None,  # stub records carry only the URL
@@ -25,7 +25,7 @@ def _run(n: int | None, state: str | None, *, url: bool = True) -> EngineerRunRe
 def test_scrum_summary_names_the_open_and_the_merged_pr() -> None:
     # The #255 situation: #2 merged, #3 deliberately held open.
     runs = [_run(3, "open"), _run(2, "merged")]
-    summary = _summary("hello-minions", [], runs, [], [], ["next"])
+    summary = _summary("demo-site", [], runs, [], [], ["next"])
     assert "PRs open: #3; merged: #2" in summary
     assert "PR(s)" not in summary
 

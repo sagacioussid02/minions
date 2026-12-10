@@ -26,7 +26,7 @@ from minions.sentry.tenant import (
 )
 
 A = UUID("aaaaaaaa-0000-0000-0000-000000000001")
-PAGES = "https://minionsy.github.io/hello-minions/"
+PAGES = "https://acme-labs.github.io/demo-site/"
 CERT_END = datetime(2027, 2, 26, 23, 45, tzinfo=UTC)
 NOW = datetime(2026, 12, 9, 21, 0, tzinfo=UTC)
 
@@ -34,11 +34,11 @@ NOW = datetime(2026, 12, 9, 21, 0, tzinfo=UTC)
 def _manifest(deploy: dict[str, Any] | None = None) -> Manifest:
     return Manifest.model_validate(
         {
-            "name": "hello-minions",
+            "name": "demo-site",
             "description": "t",
             "source": {
                 "kind": "github",
-                "repo": "minionsy/hello-minions",
+                "repo": "acme-labs/demo-site",
                 "default_branch": "main",
             },
             "weekly_budget_usd": 25,
@@ -97,7 +97,7 @@ def _run(manifest: Manifest | None, fetch: Any, rec: Recorder, find: Any = None)
 
     return run_tenant_site_sentry(
         A,
-        "hello-minions",
+        "demo-site",
         load_manifest=lambda _t, _p: manifest,
         find_deployment=find or no_find,
         record_url=rec.record_url,
@@ -160,7 +160,7 @@ def test_missing_app_permission_is_an_outcome_not_a_failure() -> None:
 
 def test_an_unusable_deployment_url_is_never_recorded_or_fetched() -> None:
     rec, fetch = Recorder(), _fetch(200)
-    found = FoundDeployment(url="http://minionsy.github.io/", seen_at="x", sha=None)
+    found = FoundDeployment(url="http://acme-labs.github.io/", seen_at="x", sha=None)
     outcome = _run(_manifest(), fetch, rec, find=lambda _m: found)
 
     assert outcome.startswith("no URL yet: deployment URL not usable")
@@ -173,16 +173,16 @@ def test_a_manual_url_on_a_tenant_project_is_not_probed() -> None:
 
 
 def test_unknown_project_is_skipped() -> None:
-    assert _run(None, _fetch(200), Recorder()) == "skipped: no manifest for hello-minions"
+    assert _run(None, _fetch(200), Recorder()) == "skipped: no manifest for demo-site"
 
 
 def test_handler_passes_tenant_and_project() -> None:
     seen: list[tuple[UUID, str]] = []
     handle = make_site_sentry_handler(run=lambda t, p: seen.append((t, p)) or "1 checks ok")
-    job = Job(tenant_id=A, project="hello-minions", kind=JobKind.SITE_SENTRY, run_at=NOW)
+    job = Job(tenant_id=A, project="demo-site", kind=JobKind.SITE_SENTRY, run_at=NOW)
 
     assert handle(job) == "1 checks ok"
-    assert seen == [(A, "hello-minions")]
+    assert seen == [(A, "demo-site")]
     with pytest.raises(JobFailedError):
         handle(job.model_copy(update={"project": None}))
 
@@ -200,11 +200,11 @@ def _github(routes: dict[str, Any]) -> GitHubClient:
         return httpx.Response(200, json=body)
 
     return GitHubClient(
-        token="t", repo="minionsy/hello-minions", transport=httpx.MockTransport(handler)
+        token="t", repo="acme-labs/demo-site", transport=httpx.MockTransport(handler)
     )
 
 
-BASE = "/repos/minionsy/hello-minions/deployments"
+BASE = "/repos/acme-labs/demo-site/deployments"
 
 
 def test_latest_pages_deployment_is_found_even_when_marked_inactive() -> None:
