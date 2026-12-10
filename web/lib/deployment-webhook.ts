@@ -12,6 +12,8 @@
  * the safe client (D4). The web never fetches a tenant URL.
  */
 
+import { enqueueJob, siteSentryDeployKey } from "./jobs";
+
 export type DeploymentStatusEvent = {
   action?: string;
   installation?: { id?: number };
@@ -94,7 +96,12 @@ type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unkn
  * rest of the manifest can't be clobbered. A status older than the one that
  * set the current URL is ignored, so a late redelivery can't roll it back.
  */
-export async function applyDeploymentUpdate(db: Sql, update: DeploymentUpdate): Promise<string[]> {
+export type UpdatedProject = { tenantId: string; project: string };
+
+export async function applyDeploymentUpdate(
+  db: Sql,
+  update: DeploymentUpdate,
+): Promise<UpdatedProject[]> {
   const rows = (await db`
     UPDATE tenant_projects tp
     SET manifest_json = tp.manifest_json || jsonb_build_object(
@@ -119,7 +126,37 @@ export async function applyDeploymentUpdate(db: Sql, update: DeploymentUpdate): 
         OR (tp.manifest_json->'deploy'->>'production_url_seen_at')::timestamptz
           <= ${update.seenAt}::timestamptz
       )
-    RETURNING tp.project
-  `) as Array<{ project: string }>;
-  return rows.map((r) => r.project);
+    RETURNING tp.tenant_id::text AS tenant_id, tp.project
+  `) as Array<{ tenant_id: string; project: string }>;
+  return rows.map((r) => ({ tenantId: r.tenant_id, project: r.project }));
+}
+
+/** Seconds after a deploy before its first check: Pages' CDN needs a moment. */
+export const DEPLOY_CHECK_DELAY_S = 60;
+
+/**
+ * Queue one deploy check per project the deploy updated (#262 D3/D5). Keyed
+ * by commit, so a redelivered event queues nothing new. One attempt: a
+ * failing site is the check's outcome, not a reason to run it again.
+ */
+export async function enqueueDeployChecks(
+  db: Sql,
+  update: DeploymentUpdate,
+  projects: UpdatedProject[],
+): Promise<number> {
+  if (!update.sha) return 0;
+  let created = 0;
+  for (const p of projects) {
+    const res = await enqueueJob(db, {
+      tenantId: p.tenantId,
+      kind: "site_sentry",
+      project: p.project,
+      dedupeKey: siteSentryDeployKey(p.tenantId, p.project, update.sha),
+      payload: { sha: update.sha, deployment_id: update.deploymentId, environment_url: update.url },
+      delaySeconds: DEPLOY_CHECK_DELAY_S,
+      maxAttempts: 1,
+    });
+    if (res.created) created += 1;
+  }
+  return created;
 }

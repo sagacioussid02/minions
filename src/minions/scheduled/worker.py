@@ -378,8 +378,15 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
     return handle
 
 
-def make_site_sentry_handler(*, run: Callable[[UUID, str], str]) -> Handler:
+def make_site_sentry_handler(
+    *,
+    run: Callable[[UUID, str], str],
+    run_deploy: Callable[[UUID, str, str], str] | None = None,
+) -> Handler:
     """Probe the tenant project's deployed site, or find its URL first (#262).
+
+    A job whose payload names a ``sha`` came from a deploy (the webhook) and
+    runs the per-deploy check instead: up to 3 probes in this one run.
 
     The worker already holds the tenant's ``tenant_scope``, so samples land
     under the tenant. A down site is a sample and the job succeeds; only an
@@ -389,6 +396,9 @@ def make_site_sentry_handler(*, run: Callable[[UUID, str], str]) -> Handler:
     def handle(job: Job) -> str | None:
         if not job.project:
             raise JobFailedError("site_sentry job has no project")
+        sha = (job.payload or {}).get("sha")
+        if isinstance(sha, str) and sha and run_deploy is not None:
+            return run_deploy(job.tenant_id, job.project, sha)
         return run(job.tenant_id, job.project)
 
     return handle
