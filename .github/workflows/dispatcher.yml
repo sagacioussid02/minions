@@ -43,7 +43,7 @@ jobs:
     uses: ./.github/workflows/_cron-shared.yml
     with:
       command: >-
-        worker --once --max-seconds 1200
+        worker --once --max-seconds 1200 --incident-repo ${{ github.repository }}
         ${{ vars.MINIONS_ALLOW_FORCED_JOB_ERRORS == '1' && '--allow-forced-errors' || '' }}
       run_when_cron_disabled: true
     secrets: inherit

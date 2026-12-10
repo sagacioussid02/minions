@@ -23,6 +23,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from minions.activity import ActivityEntry, Event
@@ -30,6 +31,9 @@ from minions.incidents.models import SEVERITY_RANK, Impact, Incident, worse
 from minions.incidents.redaction import redact_or_none
 from minions.incidents.signals import Cadences, Finding, JobRow, detect
 from minions.incidents.store import IncidentStore
+
+if TYPE_CHECKING:
+    from minions.incidents.issue import IssueTracker, PublishReport
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,7 @@ class SweepReport:
     regressed: list[str] = field(default_factory=list)
     resolved: list[str] = field(default_factory=list)
     escalated: list[str] = field(default_factory=list)
+    issues: PublishReport | None = None
 
     @property
     def changed(self) -> bool:
@@ -361,10 +366,17 @@ def _identifiers(m: dict[str, object]) -> set[str]:
     return out
 
 
-def sweep_incidents(now: datetime, *, notify: Notify, record: Record) -> SweepReport | None:
+def sweep_incidents(
+    now: datetime,
+    *,
+    notify: Notify,
+    record: Record,
+    tracker: IssueTracker | None = None,
+) -> SweepReport | None:
     """One sweep under a Postgres advisory lock, so overlapping dispatcher
     runs never open the same incident twice. None when another run holds
-    the lock."""
+    the lock. With a ``tracker``, then files and updates each incident's
+    public issue (D4), under the same lock so two runs can't file twice."""
     from minions.db.connection import connect
     from minions.incidents.store_factory import make_incident_store
 
@@ -375,14 +387,23 @@ def sweep_incidents(now: datetime, *, notify: Notify, record: Record) -> SweepRe
             return None
         try:
             cadences, known = read_tenant_projects()
-            return run_incident_sweep(
+            store = make_incident_store()
+            report = run_incident_sweep(
                 rows=read_job_rows(now),
-                store=make_incident_store(),
+                store=store,
                 now=now,
                 cadences=cadences,
                 known_for=lambda t: known.get(t, []),
                 notify=notify,
                 record=record,
             )
+            if tracker is not None:
+                from minions.incidents.issue import publish
+
+                everyone = {k for ids in known.values() for k in ids}
+                report.issues = publish(
+                    store.list_recent(now - REGRESSION_LOOKBACK), tracker, now, everyone, store.save
+                )
+            return report
         finally:
             lock.execute("SELECT pg_advisory_unlock(hashtext('minions_incident_sweep'))")
