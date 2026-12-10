@@ -92,8 +92,9 @@ taken), `src/minions/jobs/models.py`, `src/minions/scheduled/scheduler.py`,
 `src/minions/scheduled/site_sentry.py`, the worker handler registration in
 `src/minions/__main__.py`.
 
-- [ ] Migration: widen the `jobs.kind` CHECK. Create `site_alert_state IF NOT
-      EXISTS` with tenant RLS (D5 columns). Additive only.
+- [x] Migration: widen the `jobs.kind` CHECK (`jobs_kind_check`). Additive
+      only. *(`site_alert_state` moved to Chunk 5: it already exists in
+      production with another shape.)*
 - [ ] `JobKind.SITE_SENTRY`. Scheduler keeps one recurring job per monitored
       project (deployment-sourced URL only), every 10 min, coalescing missed
       ticks.
@@ -128,6 +129,10 @@ Files: `src/minions/scheduled/site_sentry.py` (per-deploy branch),
       pass on the second probe → nothing sent.
 
 ## Chunk 5: Alert state + owner email (D5)
+
+- [ ] Migration: `site_alert_state` `CREATE TABLE IF NOT EXISTS` (fresh
+      installs, tenant RLS) plus `ADD COLUMN IF NOT EXISTS` for the D5 columns
+      on the production table.
 
 Files: `src/minions/sentry/alerts.py`, `tests/test_sentry_alerts.py`,
 renderer cases in `web/lib/activity-renderer.ts`.

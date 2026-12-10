@@ -80,6 +80,12 @@ class DeployConfig(BaseModel):
   tenant project that has a deployment-sourced `production_url`, with
   dedupe key `site_sentry:{tenant}:{project}`, `run_at = max(last finished +
   10 min, now)`. Missed ticks coalesce into one (A10).
+- **As built (#267): one job per project, not two modes.** The same
+  `site_sentry` job looks for a deployment when the project has no URL and
+  probes when it has one. It's due every 6 h without a URL and every 10 min
+  with one, and finding a URL pulls the pending run forward. The trigger is
+  the same and there's one dedupe key. The paragraph below is the original
+  two-mode description.
 - **Discovery (projects with no URL yet):** `materialize_jobs` keeps one
   `site_sentry` job with `payload = {"mode": "discover"}` for each tenant
   project that has a GitHub repo but no deployment-sourced URL, dedupe key
@@ -130,9 +136,11 @@ current client until it moves too.
 
 - `site_alert_state` holds `(tenant_id, project, check_path, state,
   consecutive_failures, consecutive_successes, opened_at, last_notified_at)`.
-  It exists in production through the org repo's migrations, but this repo
-  has no migration for it. The D3 migration creates it `IF NOT EXISTS`
-  with the same RLS policy, so fresh installs match.
+  **It already exists in production** (org repo migrations) as
+  `(tenant_id, project, check_path, last_alert_at, last_alert_kind)`, with RLS
+  forced. The alerts chunk's migration creates it `IF NOT EXISTS` for fresh
+  installs **and** adds the missing columns with `ADD COLUMN IF NOT EXISTS`,
+  because a bare `CREATE … IF NOT EXISTS` would do nothing in production.
 - Open an alert after **2** consecutive failures; send one email. Close it
   after **2** consecutive successes; send one "all clear". No other emails
   while it's open.
