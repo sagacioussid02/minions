@@ -165,3 +165,26 @@ def test_recovery_email_states_the_start_in_utc() -> None:
     local = datetime(2026, 12, 10, 5, 0, tzinfo=ZoneInfo("America/Denver"))  # 12:00 UTC
     _, body = compose("ended", Outage(started_at=local, reason="x"), NOW, [])
     assert "started 2026-12-10 12:00 UTC" in body
+
+
+def test_gmail_without_an_address_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    from minions.incidents import watchdog
+
+    monkeypatch.setenv("MINIONS_NOTIFIER", "gmail")
+    monkeypatch.setenv("MINIONS_SECRET_GMAIL_APP_PASSWORD", "x")
+    monkeypatch.delenv(OWNER_ENV, raising=False)
+    monkeypatch.setattr("minions.notify.operator._portfolio_owner", lambda _p: "op@example.com")
+    with pytest.raises(watchdog.NotConfiguredError, match="MINIONS_OWNER_EMAIL"):
+        watchdog.operator_notify()
+    monkeypatch.setattr(watchdog, "check", lambda *_a: pytest.fail("must not check"))
+    assert watchdog.main() == 2
+
+
+def test_console_mode_writes_to_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from minions.incidents import watchdog
+
+    monkeypatch.delenv("MINIONS_NOTIFIER", raising=False)
+    watchdog.operator_notify()("subject", "body\n")
+    assert "subject" in capsys.readouterr().out
