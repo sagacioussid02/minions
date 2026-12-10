@@ -102,25 +102,28 @@ Files (org repo): `projects/minions-platform.yaml`, approval policy.
       `incidents/redaction.py`.
 - [ ] `minions:incident` issues are claimable only after a diagnosis comment.
 
-## Chunk 5: On-call diagnosis crew (D5, org repo) — Stage 2
+## Chunk 5: On-call diagnosis crew (D5) — Stage 2
 
-- [ ] Crew (Principal tier) with inputs per D5; merge-window lookup; optional
-      failing test on `main`.
-- [ ] One comment, posted only through `redact_or_none` (None → "Diagnosis
+Built in the product repo, not the org repo, on the incident store, redaction
+gate and issue publisher already there (#281).
+
+- [x] Crew (Principal tier) with inputs per D5; merge-window lookup. (The
+      optional failing test on `main` moves to 6b.)
+- [x] One comment, posted only through `redact_or_none` (None → "Diagnosis
       ready in incident `<id>`"); fixture test with a diagnosis quoting
       identifiers; `needs-human` path; $2/incident, $10/day caps
       with cost attribution to the platform project.
-- [ ] Tests: #269 fixtures → the suspected change is a merge that writes
+- [x] Tests: #269 fixtures → the suspected change is a merge that writes
       `production_url_seen_at`; cap reached → `needs-human`, no further spend.
 
 ## Chunk 6: Tested fix and lesson (D6, D7) — Stage 2
 
 - [ ] Preflight requirement: a new test fails on `main`, passes on the
       branch; otherwise no PR.
-- [ ] PR `Fixes #N` moves the incident to `fix_proposed`.
-- [ ] On `resolved/fixed`, write one `risk` lesson (cause, fix PR, guard),
+- [x] PR `Fixes #N` moves the incident to `fix_proposed` (#282).
+- [x] On `resolved/fixed`, write one `risk` lesson (cause, fix PR, guard),
       scoped to the platform project and the roles involved.
-- [ ] Regression after `fixed`: `critical`, the email names the earlier lesson
+- [x] Regression after `fixed`: `critical`, the email names the earlier lesson
       and fix. After `stopped_occurring`: `high`, the email says no fix was
       merged.
 
