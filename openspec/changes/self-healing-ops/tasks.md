@@ -1,0 +1,114 @@
+# Tasks: self-healing ops
+
+Rules:
+
+- One chunk = one branch = one **draft** PR off the latest `main` (the
+  product repo unless a chunk says org repo).
+- Each PR passes pytest, `ruff check`, `ruff format --check`, mypy (no new
+  errors), `tsc --noEmit`, eslint and `pnpm check:tenant-scoping`.
+- **No customer data in this public repo**: not in fixtures, specs, issues,
+  PR text or commit messages. Tests use made-up identifiers with the same
+  shapes as #269's (a uuid, a slug, an `https://<owner>.github.io/<repo>/` URL).
+- Contracts are in `design.md`. A contract problem goes on the epic issue.
+
+## Order
+
+```
+Chunk 1 signature + redaction ──┬── Chunk 2 incidents store + sweep ──┬── Chunk 3 public issue
+                                │                                     ├── Chunk 7 HQ note + ops list
+                                │                                     └── Chunk 4 platform project (org repo)
+                                │                                              └── Chunk 5 diagnosis crew
+                                │                                                     └── Chunk 6 tested fix + lesson
+                                └──────────────────────────────────────────────────────── Chunk 8 acceptance
+```
+
+Chunks 1–3 and 7 alone already make the org notice and tell people; 4–6 make
+it fix and learn.
+
+---
+
+## Chunk 1: Signature and redaction (D2)
+
+Files: `src/minions/incidents/signature.py`, `src/minions/incidents/redaction.py`,
+`tests/test_incident_signature.py`.
+
+- [ ] `signature(kind, error) -> Signature(text, hash)` per D2.
+- [ ] `redact(text)` with the same substitutions; `redact_or_none` returns
+      None when a token looks like an identifier it can't classify.
+- [ ] Fixtures: #269's three errors (identifiers replaced) → two signatures; a made-up
+      tenant id, project, repo, site URL and owner email never survive `redact`.
+
+## Chunk 2: Incidents store and sweep (D1, D3)
+
+Files: migration `00NN_incidents.sql`, `src/minions/incidents/{store,store_postgres,store_factory,sweep}.py`,
+the hook at the end of `minions worker --once`, `tests/test_incident_sweep.py`.
+
+- [ ] `incidents` (no tenant data) and `incident_impacts` (forced tenant RLS,
+      added to `check:tenant-scoping`).
+- [ ] Sweep: the three signals with their thresholds, 30-minute linking,
+      benign skips as successes, idempotent.
+- [ ] Resolution after 24 h clear (`fixed` / `stopped_occurring`);
+      regression reopen.
+- [ ] Operator email per new or regressed incident (founder notifier).
+- [ ] Activity: `incident_opened`, `incident_resolved`, `incident_regressed`
+      (operator feed only).
+- [ ] Tests: #269 replay opens one `high` incident and one email; re-run
+      changes nothing; benign skips open nothing; two tenants → `critical`.
+
+## Chunk 3: Redacted public issue (D4)
+
+Files: `src/minions/incidents/issue.py`, `.github/workflows/dispatcher.yml`
+(`issues: write`), `tests/test_incident_issue.py`.
+
+- [ ] File one issue per incident from `incidents` fields only; labels
+      `incident`, `minions:incident`, severity.
+- [ ] Rate-limited comments (1/h) for new impacts, severity, resolution.
+- [ ] Unknown-shape fallback body.
+- [ ] Test: the body and every comment contain none of the fixture
+      identifiers.
+
+## Chunk 4: The platform as a founder project (D6, org repo)
+
+Files (org repo): `projects/minions-platform.yaml`, approval policy.
+
+- [ ] Onboard `sagacioussid02/minions` with the issue work queue,
+      `auto_merge: false`, risk `high`, draft PRs.
+- [ ] `never_auto_approve`: `agents/safety.py`, `github/client.py`,
+      `approval/**`, `db/migrations/**`, `merge_freeze/**`,
+      `incidents/redaction.py`.
+- [ ] `minions:incident` issues are claimable only after a diagnosis comment.
+
+## Chunk 5: On-call diagnosis crew (D5, org repo)
+
+- [ ] Crew (Principal tier) with inputs per D5; merge-window lookup; optional
+      failing test on `main`.
+- [ ] One redacted comment; `needs-human` path; $2/incident, $10/day caps
+      with cost attribution to the platform project.
+- [ ] Tests: #269 fixtures → the suspected change is a merge that writes
+      `production_url_seen_at`; cap reached → `needs-human`, no further spend.
+
+## Chunk 6: Tested fix and lesson (D6, D7)
+
+- [ ] Preflight requirement: a new test fails on `main`, passes on the
+      branch; otherwise no PR.
+- [ ] PR `Fixes #N` moves the incident to `fix_proposed`.
+- [ ] On `resolved/fixed`, write one `risk` lesson (cause, fix PR, guard),
+      scoped to the platform project and the roles involved.
+- [ ] Regression email names the earlier lesson and fix.
+
+## Chunk 7: HQ note and ops list (D8)
+
+Files: `web/lib/incidents.ts`, the Needs-you note, `web/app/ops/incidents/page.tsx`,
+`web/scripts/incidents-test.cjs`.
+
+- [ ] Tenant note from `incident_impacts` filtered by `tenant_id`: what,
+      since when, "we're on it"; "fixed" for 24 h.
+- [ ] Operator list (operator-only route).
+- [ ] Tests: tenant A never sees tenant B's impact; no incident ids or
+      internals in the tenant note.
+
+## Chunk 8: Acceptance
+
+- [ ] Replay #269 in a Neon branch (never production data in place):
+      proposal § Success, end to end, with the evidence on the epic.
+- [ ] Note any manual step and file it.
