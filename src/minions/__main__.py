@@ -192,6 +192,8 @@ _set_activity_log_path(ACTIVITY_LOG_PATH, force_jsonl=False)
 
 
 if TYPE_CHECKING:
+    import datetime as _dt
+
     from minions.approval.store_factory import DecisionStoreLike
     from minions.scheduled.execute_approved import ExecuteApprovedReport
 
@@ -217,8 +219,17 @@ def _notifier() -> Notifier:
             rprint(f"[red]MINIONS_NOTIFIER=gmail but no gmail-app-password secret:[/red] {e}")
             rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
             return ConsoleNotifier()
-        portfolio = load_portfolio_config(CONFIG_PATH)
-        return GmailNotifier(smtp_user=portfolio.owner, smtp_password=password)
+        from minions.notify.operator import OWNER_ENV, operator_email
+
+        address = operator_email(CONFIG_PATH)
+        if address is None:
+            rprint(
+                f"[red]MINIONS_NOTIFIER=gmail but the portfolio owner is a placeholder "
+                f"and {OWNER_ENV} is not set.[/red]"
+            )
+            rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
+            return ConsoleNotifier()
+        return GmailNotifier(smtp_user=address, smtp_password=password)
     return ConsoleNotifier()
 
 
@@ -2089,11 +2100,15 @@ def _run_incident_sweep() -> None:
     def _email(subject: str, body: str) -> None:
         _notifier().notify_text(subject=subject, body=body)
 
+    now = datetime.now(tz=UTC)
     try:
-        report = sweep_incidents(datetime.now(tz=UTC), notify=_email, record=append_activity)
+        report = sweep_incidents(now, notify=_email, record=append_activity)
     except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
         rprint(f"[yellow]Incident sweep failed:[/yellow] {type(e).__name__}: {e}")
+        _sweep_heartbeat(now, f"{type(e).__name__}: {e}")
         return
+    if report is not None:  # None: another run holds the lock and writes its own
+        _sweep_heartbeat(now, None)
     if report is None:
         rprint("[dim]Incident sweep: another run holds the lock[/dim]")
     elif report.changed:
@@ -2102,6 +2117,29 @@ def _run_incident_sweep() -> None:
             f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
             f"{len(report.resolved)} resolved"
         )
+
+
+def _sweep_heartbeat(now: _dt.datetime, error: str | None) -> None:
+    """Tell the watchdog the sweep ran (D1b). Never raises."""
+    from minions.incidents.watchdog import SWEEP, record_heartbeat
+
+    try:
+        record_heartbeat(SWEEP, now, error)
+    except Exception as e:  # noqa: BLE001 - the watchdog notices a missing heartbeat
+        rprint(f"[yellow]Sweep heartbeat failed:[/yellow] {type(e).__name__}: {e}")
+
+
+@cron_app.command("ops-watchdog")
+def cron_ops_watchdog() -> None:
+    """Email the operator when the incident sweep or the job queue has stalled.
+
+    Read-only apart from its own heartbeat row; no LLM calls. The hourly
+    founder cron runs ``python -m minions.incidents.watchdog`` (the same
+    check) so it doesn't need the crews installed.
+    """
+    from minions.incidents.watchdog import main as watchdog_main
+
+    raise typer.Exit(watchdog_main())
 
 
 @app.command("execute-approved-tenant")

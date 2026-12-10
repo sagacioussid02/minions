@@ -34,6 +34,8 @@ on:
         required: true
       MINIONS_DATABASE_URL:
         required: true
+      MINIONS_OWNER_EMAIL:
+        required: false
       CLERK_SECRET_KEY:
         required: false
       # LLM failover keys (#225, config/llm_failover.json). Optional: a step
@@ -85,6 +87,9 @@ jobs:
           LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
           MINIONS_NOTIFIER: gmail
           MINIONS_SECRET_GMAIL_APP_PASSWORD: ${{ secrets.MINIONS_SECRET_GMAIL_APP_PASSWORD }}
+          # Operator emails (incidents, watchdog). The repo's portfolio.yaml
+          # owner is a placeholder, so the real address comes from a secret.
+          MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}
