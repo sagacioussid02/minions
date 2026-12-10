@@ -96,11 +96,35 @@ export function describe(e: ActivityEvent): string {
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
     }
     case "notification_failed": {
-      // #226: a proposal is waiting, but its owner was never told.
       const p = e.payload ?? {};
+      const why = e.error ? `: ${presentError(e.error).headline}` : "";
+      if (typeof p["alert"] === "string") {
+        // #262: the site alert happened, but its email didn't go out.
+        const what = p["alert"] === "recovered" ? "back-up" : "site-down";
+        return `The ${what} email${e.project ? ` for ${e.project}` : ""} FAILED to send${why}`;
+      }
+      // #226: a proposal is waiting, but its owner was never told.
       const sprint = typeof p["sprint_number"] === "number" ? `Sprint ${p["sprint_number"]} ` : "";
       const where = e.project ? ` for ${e.project}` : "";
       return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+    }
+    // Tenant Site Sentry (#262, D5), in the owner's terms.
+    case "site_down": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      const told = p["emailed"] === true ? " Owner emailed." : "";
+      return `SITE DOWN: ${site} failed two checks in a row${e.error ? ` (${e.error})` : ""}.${told}`;
+    }
+    case "site_recovered": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      return `${site} is back up: two checks in a row passed`;
+    }
+    case "deploy_check_failed": {
+      const p = e.payload ?? {};
+      const sha = typeof p["sha"] === "string" ? ` ${p["sha"].slice(0, 7)}` : "";
+      const where = e.project ? ` of ${e.project}` : "";
+      return `DEPLOY BROKE THE SITE: the deploy${sha}${where} failed all 3 checks${e.error ? ` (${e.error})` : ""}`;
     }
     case "job_succeeded": {
       const p = e.payload ?? {};

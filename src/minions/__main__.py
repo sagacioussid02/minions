@@ -222,6 +222,27 @@ def _notifier() -> Notifier:
     return ConsoleNotifier()
 
 
+def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
+    """Email a tenant's owner (Site Sentry, #262 D5).
+
+    Same notifier as the sprint-proposal email, addressed to the tenant's own
+    email from Clerk. Unlike the proposal email there is no fallback to the
+    operator: a tenant's site details only go to that tenant, so a missing
+    address raises and the caller records ``notification_failed``.
+    """
+    from minions.notify.clerk_users import get_tenant_email
+
+    email = get_tenant_email(str(tenant_id))
+    if not email:
+        raise RuntimeError("no email address on file for this workspace's owner")
+    notifier = _notifier()
+    if isinstance(notifier, GmailNotifier):
+        notifier = GmailNotifier(
+            smtp_user=notifier.smtp_user, smtp_password=notifier.smtp_password, recipient=email
+        )
+    notifier.notify_text(subject=subject, body=body)
+
+
 def _resolve_project(name: str, manifests: dict[str, Manifest]) -> Manifest:
     if name in manifests:
         return manifests[name]
@@ -1833,6 +1854,7 @@ def worker(
     import os
     import socket
     import time as _time
+    from datetime import datetime
     from uuid import UUID
 
     from minions.activity import append as append_activity
@@ -1846,6 +1868,7 @@ def worker(
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_execute_approved, run_scrum, run_weekly_planning
     from minions.scheduled.scheduler import load_scheduler_inputs, materialize_jobs
+    from minions.scheduled.site_sentry import SiteSentryOutcome
     from minions.scheduled.tenant_execute import list_tenant_projects
     from minions.scheduled.worker import (
         WorkerDeps,
@@ -1942,6 +1965,25 @@ def worker(
             load_manifest=load_tenant_manifest,
             find_deployment=find_deployment_via_app,
             record_url=record_deployment_url,
+            on_probe=_site_alert,
+        )
+
+    def _site_alert(
+        tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
+    ) -> str | None:
+        from minions.activity import append as append_activity
+        from minions.sentry.alerts import load_alert_state, save_alert_state, update_alert
+
+        return update_alert(
+            tenant_id,
+            project,
+            url,
+            outcome,
+            now,
+            load=load_alert_state,
+            save=save_alert_state,
+            send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            record=append_activity,
         )
 
     def _sync(tenant_id: object) -> object:

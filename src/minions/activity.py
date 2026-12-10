@@ -88,6 +88,11 @@ Event = Literal[
     "llm_fallback",
     # A pending Decision's owner could not be notified, after retries (#226).
     "notification_failed",
+    # Tenant Site Sentry (#262, D5): the site's alert opened or closed, or a
+    # deploy's own check failed.
+    "site_down",
+    "site_recovered",
+    "deploy_check_failed",
 ]
 
 
