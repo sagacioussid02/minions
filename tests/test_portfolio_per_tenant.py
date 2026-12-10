@@ -202,3 +202,24 @@ def _now() -> Any:
     from datetime import UTC, datetime
 
     return datetime.now(tz=UTC)
+
+
+def test_a_site_check_fails_loudly_when_the_manifest_does_not_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import minions.config.portfolio_per_tenant as mod
+    from minions.sentry.tenant import ManifestNotLoadedError, run_tenant_site_sentry
+
+    tenant = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+    monkeypatch.setattr(mod, "_LOAD_ERRORS", {f"{tenant}:hello-minions": "deploy.x; bad"})
+
+    from uuid import UUID
+
+    with pytest.raises(ManifestNotLoadedError, match="failed to load: deploy.x; bad"):
+        run_tenant_site_sentry(
+            UUID(tenant),
+            "hello-minions",
+            load_manifest=lambda _t, _p: None,
+            find_deployment=lambda _m: None,
+            record_url=lambda *_: False,
+        )
