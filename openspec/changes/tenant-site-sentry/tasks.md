@@ -130,15 +130,15 @@ Files: `src/minions/scheduled/site_sentry.py` (per-deploy branch),
 
 ## Chunk 5: Alert state + owner email (D5)
 
-- [ ] Migration: `site_alert_state` `CREATE TABLE IF NOT EXISTS` (fresh
-      installs, tenant RLS) plus `ADD COLUMN IF NOT EXISTS` for the D5 columns
-      on the production table.
+- [x] Migration `0031_site_alerts.sql`: a new `site_alerts` table keyed
+      `(tenant_id, project)`, RLS forced. *(Not `site_alert_state`: its
+      production key has no tenant; see D5.)*
 
 Files: `src/minions/sentry/alerts.py`, `tests/test_sentry_alerts.py`,
 renderer cases in `web/lib/activity-renderer.ts`.
 
 - [ ] State machine: open at 2 failures, close at 2 successes, 30-min reopen
-      grace, one email per transition, rows in `site_alert_state`.
+      grace, one email per transition, rows in `site_alerts`.
 - [ ] Same notifier and recipient as the sprint-proposal email. A notifier
       error → `notification_failed` row, job still succeeds.
 - [ ] Activity events `site_down`, `site_recovered`, `deploy_check_failed`

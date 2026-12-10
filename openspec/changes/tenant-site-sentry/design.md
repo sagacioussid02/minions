@@ -16,7 +16,7 @@ raise it on the epic issue instead of diverging.
  jobs ◄── scheduler: one next site_sentry per monitored project / 10 min (D3)
         │
  worker (tenant_scope) ──► safe probe (D4) ──► site_health_samples
-        │                                     site_alert_state ──► owner email (D5)
+        │                                     site_alerts ──► owner email (D5)
         ▼
  HQ: /hq/sentry · Needs-you site tile                                     (D6)
 ```
@@ -134,13 +134,15 @@ current client until it moves too.
 
 ## D5: Alert state and the owner email
 
-- `site_alert_state` holds `(tenant_id, project, check_path, state,
-  consecutive_failures, consecutive_successes, opened_at, last_notified_at)`.
-  **It already exists in production** (org repo migrations) as
-  `(tenant_id, project, check_path, last_alert_at, last_alert_kind)`, with RLS
-  forced. The alerts chunk's migration creates it `IF NOT EXISTS` for fresh
-  installs **and** adds the missing columns with `ADD COLUMN IF NOT EXISTS`,
-  because a bare `CREATE … IF NOT EXISTS` would do nothing in production.
+- **As built (#272):** alert state lives in a new table, `site_alerts`,
+  keyed `(tenant_id, project)`: `state`, `consecutive_failures`,
+  `consecutive_successes`, `opened_at`, `notified_open`, `cleared_at`,
+  `last_notified_at`, with forced RLS. The production `site_alert_state`
+  (org repo, the founder's Sentry) has `PRIMARY KEY (project, check_path)`
+  with no tenant in the key, so two tenants with a project of the same name
+  would collide. Changing that key would break the founder cron's
+  `ON CONFLICT`, so it is left untouched. The state is per project: a tick
+  is OK when every check passes.
 - Open an alert after **2** consecutive failures; send one email. Close it
   after **2** consecutive successes; send one "all clear". No other emails
   while it's open.
