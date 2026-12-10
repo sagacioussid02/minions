@@ -279,6 +279,28 @@ class GitHubClient:
         r = self._request("POST", f"/repos/{self.repo}/issues", json=payload)
         return _normalize_issue(r.json())
 
+    def update_issue(self, *, number: int, state: str, labels: list[str]) -> None:
+        """Open or close an issue and replace its labels (incident issues, D4)."""
+        if state not in ("open", "closed"):
+            raise ValueError(f"state must be 'open' or 'closed', got {state!r}")
+        self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{number}",
+            json={"state": state, "labels": labels},
+        )
+
+    def ensure_label(self, *, name: str, color: str, description: str = "") -> None:
+        """Create a label if the repo doesn't have it. Idempotent."""
+        try:
+            self._request(
+                "POST",
+                f"/repos/{self.repo}/labels",
+                json={"name": name, "color": color, "description": description},
+            )
+        except GitHubError as e:
+            if e.status_code != 422:  # 422: already exists
+                raise
+
     # ---- Branching ----
 
     def create_branch(self, *, name: str, base_sha: str) -> BranchRef:

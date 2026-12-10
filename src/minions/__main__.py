@@ -195,6 +195,7 @@ if TYPE_CHECKING:
     import datetime as _dt
 
     from minions.approval.store_factory import DecisionStoreLike
+    from minions.incidents.issue import IssueTracker
     from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
@@ -1853,6 +1854,12 @@ def worker(
         "MINIONS_ALLOW_FORCED_JOB_ERRORS=1.",
         hidden=True,
     ),
+    incident_repo: str | None = typer.Option(
+        None,
+        "--incident-repo",
+        help="owner/repo to file a redacted public issue per incident in "
+        "(self-healing-ops D4). Off when omitted.",
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -2080,14 +2087,15 @@ def worker(
             f"{report.reaped} reaped"
             + (" (time budget reached)" if report.stopped_for_time else "")
         )
-        _run_incident_sweep()
+        _run_incident_sweep(incident_repo)
         if once:
             return
         _time.sleep(poll_seconds)
 
 
-def _run_incident_sweep() -> None:
-    """Notice repeating failures after each worker pass (self-healing-ops D1).
+def _run_incident_sweep(incident_repo: str | None = None) -> None:
+    """Notice repeating failures after each worker pass (self-healing-ops D1),
+    and with ``incident_repo`` keep each incident's public issue current (D4).
 
     Never raises: a broken sweep must not stop jobs from draining. Its own
     health is watched separately (D1b).
@@ -2102,7 +2110,12 @@ def _run_incident_sweep() -> None:
 
     now = datetime.now(tz=UTC)
     try:
-        report = sweep_incidents(now, notify=_email, record=append_activity)
+        report = sweep_incidents(
+            now,
+            notify=_email,
+            record=append_activity,
+            tracker=_incident_tracker(incident_repo),
+        )
     except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
         rprint(f"[yellow]Incident sweep failed:[/yellow] {type(e).__name__}: {e}")
         _sweep_heartbeat(now, f"{type(e).__name__}: {e}")
@@ -2117,6 +2130,26 @@ def _run_incident_sweep() -> None:
             f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
             f"{len(report.resolved)} resolved"
         )
+    if report is not None and report.issues is not None:
+        issues = report.issues
+        if issues.filed or issues.commented or issues.failed:
+            rprint(
+                f"[bold]Incident issues[/bold]: {len(issues.filed)} filed, "
+                f"{len(issues.commented)} updated, {len(issues.failed)} failed"
+            )
+
+
+def _incident_tracker(repo: str | None) -> IssueTracker | None:
+    """The public issue tracker, or None when off or without a token."""
+    if not repo:
+        return None
+    from minions.incidents.issue import GitHubIssueTracker
+
+    try:
+        return GitHubIssueTracker(repo, get_github_token())
+    except Exception as e:  # noqa: BLE001 - issues are best-effort; the sweep still runs
+        rprint(f"[yellow]Incident issues off this run:[/yellow] {type(e).__name__}: {e}")
+        return None
 
 
 def _sweep_heartbeat(now: _dt.datetime, error: str | None) -> None:

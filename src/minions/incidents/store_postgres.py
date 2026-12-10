@@ -6,6 +6,8 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
+from psycopg.types.json import Jsonb
+
 from minions.db.connection import connect
 from minions.incidents.models import Impact, Incident
 
@@ -17,7 +19,7 @@ class PostgresIncidentStore:
                 """
                 SELECT id, signature, signatures, summary, severity, status, regression,
                        first_seen, last_seen, issue_number, fix_pr, lesson_id,
-                       resolved_at, resolution
+                       resolved_at, resolution, issue_published, issue_updated_at
                 FROM incidents
                 WHERE status <> 'resolved' OR resolved_at >= %s
                 """,
@@ -58,8 +60,8 @@ class PostgresIncidentStore:
                 INSERT INTO incidents
                     (id, signature, signatures, summary, severity, status, regression,
                      first_seen, last_seen, occurrences, issue_number, fix_pr, lesson_id,
-                     resolved_at, resolution, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                     resolved_at, resolution, issue_published, issue_updated_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     signatures = EXCLUDED.signatures,
                     summary = EXCLUDED.summary,
@@ -74,6 +76,8 @@ class PostgresIncidentStore:
                     lesson_id = EXCLUDED.lesson_id,
                     resolved_at = EXCLUDED.resolved_at,
                     resolution = EXCLUDED.resolution,
+                    issue_published = EXCLUDED.issue_published,
+                    issue_updated_at = EXCLUDED.issue_updated_at,
                     updated_at = NOW()
                 """,
                 (
@@ -92,6 +96,8 @@ class PostgresIncidentStore:
                     incident.lesson_id,
                     incident.resolved_at,
                     incident.resolution,
+                    Jsonb(incident.issue_published) if incident.issue_published else None,
+                    incident.issue_updated_at,
                 ),
             )
             cur.execute("DELETE FROM incident_impacts WHERE incident_id = %s", (incident.id,))
@@ -135,5 +141,7 @@ def _incident(r: tuple[Any, ...], impacts: list[Impact]) -> Incident:
         lesson_id=r[11],
         resolved_at=r[12],
         resolution=r[13],
+        issue_published=r[14],
+        issue_updated_at=r[15],
         impacts=impacts,
     )
