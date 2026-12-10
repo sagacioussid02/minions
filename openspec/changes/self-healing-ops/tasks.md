@@ -64,7 +64,7 @@ the hook at the end of `minions worker --once`, `tests/test_incident_sweep.py`.
 Files: migration `0033_ops_heartbeats.sql`, the sweep's heartbeat write,
 `incidents/watchdog.py`, `.github/workflows/ops_watchdog.yml` (hourly),
 `/admin/incidents`, and (org repo) a daily backstop workflow. Landed in #277
-and minions-org#142.
+(re-landed in #278 after #277 merged first) and minions-org#142.
 
 - [x] Every sweep upserts its heartbeat, including on failure.
 - [x] Watchdog: sweep not OK for 30 min, or a job due and unclaimed for
@@ -79,14 +79,17 @@ and minions-org#142.
 ## Chunk 3: Redacted public issue (D4)
 
 Files: `src/minions/incidents/issue.py`, `.github/workflows/dispatcher.yml`
-(`issues: write`), `tests/test_incident_issue.py`.
+(`--incident-repo`), migration `0034_incident_issues.sql`,
+`tests/test_incident_issue.py`. Landed in #279.
 
-- [ ] File one issue per incident from `incidents` fields only; labels
+- [x] File one issue per incident from `incidents` fields only; labels
       `incident`, `minions:incident`, severity.
-- [ ] Rate-limited comments (1/h) for new impacts, severity, resolution.
-- [ ] Unknown-shape fallback body.
-- [ ] Test: the body and every comment contain none of the fixture
+- [x] Rate-limited comments (1/h) for new impacts, severity, resolution;
+      close on resolution, reopen on regression.
+- [x] Unknown-shape fallback body.
+- [x] Test: the body and every comment contain none of the fixture
       identifiers.
+- [ ] Code location from the traceback: waits on job errors keeping one.
 
 ## Chunk 4: The platform as a founder project (D6, org repo) — Stage 2
 

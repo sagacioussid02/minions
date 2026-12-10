@@ -156,15 +156,22 @@ same row with `regression = true`:
 
 ## D4: The public issue
 
-Filed in the product repo by the dispatcher's `GITHUB_TOKEN` (the workflow
-gains `issues: write`). Title: `Incident: <kind> failing (<summary>)`.
-Labels: `incident`, `minions:incident`, severity.
+Filed in the product repo by the dispatcher's worker
+(`--incident-repo ${{ github.repository }}`), using the worker's existing
+`GITHUB_TOKEN`, so the workflow needs no new permissions. Title:
+`Incident: <kind> failing (<summary>)`. Labels: `incident`, `minions:incident`,
+`severity:<level>`, created if missing. A hidden marker in the body lets a
+sweep that crashed after filing find the issue instead of filing twice, and
+publishing runs under the sweep's advisory lock.
 
 The body is built only from `incidents` (never `incident_impacts`): incident
 id, job kind, redacted signature, first/last seen, occurrences, number of
 affected tenants (not who), and the code location from the traceback when
-there is one. Later changes are rate-limited comments (at most one an hour)
-for new tenants, severity changes and resolution.
+there is one (job errors don't keep tracebacks yet, so not in v1). Later
+changes are rate-limited comments (at most one an hour) for new tenants,
+severity changes, resolution and regression; the issue closes on resolution
+and reopens on a regression. An incident that resolves before it was ever
+filed files nothing.
 
 An issue never contains a tenant id, project name, repo, URL, email or raw
 error. If redaction can't produce a body (an unknown shape), the issue says
