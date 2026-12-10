@@ -25,8 +25,8 @@ Chunk 1 signature + redaction ──┬── Chunk 2 incidents store + sweep �
 **Stage 1 (before the Dec 15 beta):** chunks 1, 2, 2b, 3, 7. Notice and tell;
 no LLM, no agent edits the platform.
 
-**Stage 2 (gated on the beta passing):** chunks 4, 5, 6. Don't start them
-until the beta's acceptance is signed off. Chunk 8 runs the Stage 1 half of
+**Stage 2:** chunks 4, 5, 6. Originally gated on the beta; pulled ahead of
+the Dec 15 launch and built in the product repo (#281, #282, 6b). Chunk 8 runs the Stage 1 half of
 the acceptance before the beta, and the rest after Stage 2.
 
 ---
@@ -91,16 +91,20 @@ Files: `src/minions/incidents/issue.py`, `.github/workflows/dispatcher.yml`
       identifiers.
 - [ ] Code location from the traceback: waits on job errors keeping one.
 
-## Chunk 4: The platform as a founder project (D6, org repo) — Stage 2
+## Chunk 4: The platform as a founder project (D6) — folded into 6b
 
-Files (org repo): `projects/minions-platform.yaml`, approval policy.
+Built in the product repo instead of as an org-repo manifest: the platform's
+manifest is constructed in code (`incidents/fix.py: platform_manifest`), so no
+cron loads it, nothing plans for it, and the PR review loop never sees its PRs
+(no auto-merge). The issue work queue isn't used: a fix starts from a finished
+diagnosis, not from a claimed issue.
 
-- [ ] Onboard `sagacioussid02/minions` with the issue work queue,
-      `auto_merge: false`, risk `high`, draft PRs.
-- [ ] `never_auto_approve`: `agents/safety.py`, `github/client.py`,
-      `approval/**`, `db/migrations/**`, `merge_freeze/**`,
-      `incidents/redaction.py`.
-- [ ] `minions:incident` issues are claimable only after a diagnosis comment.
+- [x] Risk `high`, draft PRs only, the operator merges every one.
+- [x] Protected paths an automated fix never touches: `agents/safety.py`,
+      `github/client.py`, `approval/**`, `db/migrations/**`,
+      `merge_freeze/**`, `incidents/redaction.py`, `.github/**`. A diagnosis
+      naming one is not proposed; output touching one opens no PR.
+- [x] A fix runs only after a diagnosis (the diagnosis comment precedes it).
 
 ## Chunk 5: On-call diagnosis crew (D5) — Stage 2
 
@@ -118,8 +122,16 @@ gate and issue publisher already there (#281).
 
 ## Chunk 6: Tested fix and lesson (D6, D7) — Stage 2
 
-- [ ] Preflight requirement: a new test fails on `main`, passes on the
-      branch; otherwise no PR.
+- [x] 6b: a `done` diagnosis becomes a high-risk `bug` Decision for
+      `minions-platform` (operator approval); once approved the engineer
+      (Sonnet tier) writes the fix and one test from the diagnosis and the
+      full text of the files it names, never from raw sample errors. Output
+      naming a known customer identifier is refused.
+- [x] Preflight requirement: in a scratch copy of `main` (secrets stripped,
+      network cut where the runner allows), the new test fails with only the
+      test applied and passes with the fix; otherwise no PR. One retry with
+      the failure; $3/fix, $10/day caps. Draft PR says `Fixes #N`.
+      `worker --fix-incidents`; state in `incident_fixes` (migration 0036).
 - [x] PR `Fixes #N` moves the incident to `fix_proposed` (#282).
 - [x] On `resolved/fixed`, write one `risk` lesson (cause, fix PR, guard),
       scoped to the platform project and the roles involved.
