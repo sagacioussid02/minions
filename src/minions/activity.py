@@ -93,6 +93,10 @@ Event = Literal[
     "site_down",
     "site_recovered",
     "deploy_check_failed",
+    # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
+    "incident_opened",
+    "incident_resolved",
+    "incident_regressed",
 ]
 
 

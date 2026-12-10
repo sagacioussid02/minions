@@ -126,6 +126,23 @@ export function describe(e: ActivityEvent): string {
       const where = e.project ? ` of ${e.project}` : "";
       return `DEPLOY BROKE THE SITE: the deploy${sha}${where} failed all 3 checks${e.error ? ` (${e.error})` : ""}`;
     }
+    // Self-healing ops (#274): the operator's feed only. The summary is
+    // already redacted, so it is safe to show.
+    case "incident_opened":
+    case "incident_regressed": {
+      const p = e.payload ?? {};
+      const sev = typeof p["severity"] === "string" ? p["severity"].toUpperCase() : "";
+      const what = typeof p["summary"] === "string" ? p["summary"] : "a repeating failure";
+      const tenants = typeof p["tenants"] === "number" && p["tenants"] > 1 ? ` across ${p["tenants"]} tenants` : "";
+      const verb = e.event === "incident_regressed" ? "INCIDENT CAME BACK" : "INCIDENT";
+      return `${verb}${sev ? ` (${sev})` : ""}: ${what}${tenants}`;
+    }
+    case "incident_resolved": {
+      const p = e.payload ?? {};
+      const what = typeof p["summary"] === "string" ? p["summary"] : "an incident";
+      const how = p["resolution"] === "fixed" ? "fixed" : "stopped happening, no fix merged";
+      return `Incident resolved (${how}): ${what}`;
+    }
     case "job_succeeded": {
       const p = e.payload ?? {};
       const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";

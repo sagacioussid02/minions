@@ -206,6 +206,23 @@ test("site alerts render in the owner's terms (#262)", () => {
   }
 });
 
+test("incidents render for the operator in plain words (#274)", () => {
+  const base = { id: 1, ts: NOW.toISOString(), project: "", role: null, decision_id: null, decision_summary: null, crew: "incidents", run_id: "r", error: null };
+  const summary = "<n> of <n> PRs could not be synced: <url>: manifest not found for project <name>";
+  assert.equal(
+    renderer.describe({ ...base, event: "incident_opened", payload: { severity: "high", summary, tenants: 1 } }),
+    `INCIDENT (HIGH): ${summary}`,
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "incident_regressed", payload: { severity: "critical", summary, tenants: 2 } }),
+    `INCIDENT CAME BACK (CRITICAL): ${summary} across 2 tenants`,
+  );
+  assert.equal(
+    renderer.describe({ ...base, event: "incident_resolved", payload: { summary, resolution: "stopped_occurring" } }),
+    `Incident resolved (stopped happening, no fix merged): ${summary}`,
+  );
+});
+
 // ---- scoping ----------------------------------------------------------------------
 
 test("the tenant-scoping check covers the jobs table", () => {

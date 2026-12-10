@@ -2069,9 +2069,39 @@ def worker(
             f"{report.reaped} reaped"
             + (" (time budget reached)" if report.stopped_for_time else "")
         )
+        _run_incident_sweep()
         if once:
             return
         _time.sleep(poll_seconds)
+
+
+def _run_incident_sweep() -> None:
+    """Notice repeating failures after each worker pass (self-healing-ops D1).
+
+    Never raises: a broken sweep must not stop jobs from draining. Its own
+    health is watched separately (D1b).
+    """
+    from datetime import UTC, datetime
+
+    from minions.activity import append as append_activity
+    from minions.incidents.sweep import sweep_incidents
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        report = sweep_incidents(datetime.now(tz=UTC), notify=_email, record=append_activity)
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]Incident sweep failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if report is None:
+        rprint("[dim]Incident sweep: another run holds the lock[/dim]")
+    elif report.changed:
+        rprint(
+            f"[bold]Incidents[/bold]: {len(report.opened)} opened, "
+            f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
+            f"{len(report.resolved)} resolved"
+        )
 
 
 @app.command("execute-approved-tenant")
