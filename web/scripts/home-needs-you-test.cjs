@@ -27,7 +27,8 @@ const cron = load("lib/cron-schedule.ts", {
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
-const needs = load("lib/needs-you.ts", { "./cron-schedule": cron });
+const incidents = load("lib/incidents.ts");
+const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents });
 const roles = load("lib/roles.ts");
 const errors = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": errors });
