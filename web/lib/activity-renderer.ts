@@ -26,6 +26,7 @@ const JOB_LABEL: Record<string, string> = {
   scrum: "Scrum",
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
+  site_sentry: "Site check",
 };
 
 export function describe(e: ActivityEvent): string {

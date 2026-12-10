@@ -13,7 +13,7 @@
  */
 import { dispatchTenantWorkflow } from "./actions-dispatch";
 
-export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync";
+export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync" | "site_sentry";
 
 export function ritualKey(tenantId: string, project: string, kind: "weekly_planning" | "scrum"): string {
   return `${tenantId}:${project}:${kind}`;
@@ -21,6 +21,11 @@ export function ritualKey(tenantId: string, project: string, kind: "weekly_plann
 
 export function executeKey(tenantId: string, decisionId: string): string {
   return `${tenantId}:execute_approved:${decisionId}`;
+}
+
+/** The scheduler's recurring Sentry job per project (#262). */
+export function siteSentryKey(tenantId: string, project: string): string {
+  return `${tenantId}:${project}:site_sentry`;
 }
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;

@@ -130,9 +130,11 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
               <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[var(--text-muted)]">
                 {a.project ?? "portfolio"}
               </span>
-              <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[var(--text-muted)]">
-                {a.tier}
-              </span>
+              {a.tier !== "unknown" && (
+                <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[var(--text-muted)]">
+                  {a.tier}
+                </span>
+              )}
               {a.seats > 1 && (
                 <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[var(--text-muted)]">
                   {a.seats} seats

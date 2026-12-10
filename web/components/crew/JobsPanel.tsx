@@ -17,6 +17,7 @@ const KIND_LABEL: Record<string, string> = {
   scrum: "Scrum",
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
+  site_sentry: "Site check",
 };
 
 const STATUS_STYLE: Record<JobRow["status"], string> = {

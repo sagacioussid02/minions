@@ -184,7 +184,7 @@ def find_deployment_via_app(manifest: Manifest) -> FoundDeployment | None:
         return None
     try:
         token = get_installation_token(manifest.tenant_id)
-    except Exception as e:  # noqa: BLE001: reported in the outcome, not a crash
+    except Exception as e:  # noqa: BLE001 - reported in the outcome, not a crash
         raise DeploymentsNotReadableError(f"no GitHub App access ({e})") from e
     client: GitHubClient = GitHubClient(token=token, repo=repo)
     try:
