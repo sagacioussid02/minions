@@ -401,8 +401,15 @@ def sweep_incidents(
                 from minions.incidents.issue import publish
 
                 everyone = {k for ids in known.values() for k in ids}
+                from minions.incidents.store_factory import make_diagnosis_store
+
                 report.issues = publish(
-                    store.list_recent(now - REGRESSION_LOOKBACK), tracker, now, everyone, store.save
+                    store.list_recent(now - REGRESSION_LOOKBACK),
+                    tracker,
+                    now,
+                    everyone,
+                    store.save,
+                    diagnoses=make_diagnosis_store(),
                 )
             return report
         finally:

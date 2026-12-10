@@ -21,10 +21,11 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
+from minions.incidents.diagnosis_store import DiagnosisStore
 from minions.incidents.models import Incident
 from minions.incidents.redaction import redact_or_none
 
@@ -32,12 +33,14 @@ logger = logging.getLogger(__name__)
 
 COMMENT_EVERY = timedelta(hours=1)
 LABELS = ("incident", "minions:incident")
+NEEDS_HUMAN = "needs-human"
 LABEL_COLORS = {
     "incident": ("d73a4a", "Something in production is failing"),
     "minions:incident": ("5319e7", "Filed by the incident sweep"),
     "severity:critical": ("b60205", ""),
     "severity:high": ("d93f0b", ""),
     "severity:medium": ("fbca04", ""),
+    NEEDS_HUMAN: ("e99695", "The automated diagnosis can't settle this one"),
 }
 TITLE_SUMMARY = 80
 _KIND = re.compile(r"^[a-z][a-z0-9_]{0,40}$")  # our job kinds, never tenant text
@@ -100,6 +103,7 @@ class PublishReport:
     commented: list[int]
     deferred: list[int]  # rate-limited this sweep
     failed: list[str]
+    diagnosed: list[int] = field(default_factory=list)  # diagnosis comments posted
 
 
 # --- composing ------------------------------------------------------------
@@ -114,8 +118,8 @@ def safe_summary(inc: Incident, known: Iterable[str]) -> str | None:
     return redact_or_none(inc.summary, known)
 
 
-def labels_for(inc: Incident) -> list[str]:
-    return [*LABELS, f"severity:{inc.severity}"]
+def labels_for(inc: Incident, *, needs_human: bool = False) -> list[str]:
+    return [*LABELS, f"severity:{inc.severity}", *([NEEDS_HUMAN] if needs_human else [])]
 
 
 def compose_issue(inc: Incident, known: Iterable[str]) -> tuple[str, str]:
@@ -180,18 +184,63 @@ def publish(
     now: datetime,
     known: Iterable[str],
     save: Callable[[Incident], None],
+    diagnoses: DiagnosisStore | None = None,
 ) -> PublishReport:
-    """File, comment, close or reopen as needed. One incident's failure never
-    stops the rest; it is retried next sweep."""
+    """File, comment, close or reopen as needed, then post each finished
+    diagnosis once (D5). One incident's failure never stops the rest; it is
+    retried next sweep."""
     known = list(known)
+    incidents = list(incidents)
     report = PublishReport(filed=[], commented=[], deferred=[], failed=[])
     for inc in incidents:
         try:
-            _publish_one(inc, tracker, now, known, save, report)
+            _publish_one(inc, tracker, now, known, save, report, diagnoses)
         except Exception as e:  # noqa: BLE001 - retried next sweep
             logger.warning("incident issue for %s failed: %s", inc.id, e)
             report.failed.append(str(inc.id))
+    if diagnoses is not None:
+        _post_diagnoses(incidents, tracker, now, known, diagnoses, report)
     return report
+
+
+def _needs_human(inc: Incident, diagnoses: DiagnosisStore | None) -> bool:
+    if diagnoses is None:
+        return False
+    rec = diagnoses.get(str(inc.id))
+    return rec is not None and rec.state == "needs_human"
+
+
+def _post_diagnoses(
+    incidents: list[Incident],
+    tracker: IssueTracker,
+    now: datetime,
+    known: list[str],
+    diagnoses: DiagnosisStore,
+    report: PublishReport,
+) -> None:
+    """One comment per diagnosis, through the gate. Waits for the issue."""
+    from minions.incidents.diagnosis import compose_public_comment
+
+    by_id = {str(i.id): i for i in incidents}
+    for rec in diagnoses.unposted():
+        inc = by_id.get(rec.incident_id)
+        if inc is None or inc.issue_number is None:
+            continue
+        try:
+            text = compose_public_comment(rec, inc, known)
+            if _leaks(text, known):
+                text = f"Diagnosis ready in incident `{inc.id}`.\n"
+            tracker.comment(inc.issue_number, text)
+            if rec.state == "needs_human":
+                state = "closed" if inc.status == "resolved" else "open"
+                tracker.update(
+                    inc.issue_number, state=state, labels=labels_for(inc, needs_human=True)
+                )
+            diagnoses.mark_posted(rec.incident_id, now)
+            report.diagnosed.append(inc.issue_number)
+        except Exception as e:  # noqa: BLE001 - retried next sweep
+            logger.warning("diagnosis comment for %s failed: %s", inc.id, e)
+            report.failed.append(str(inc.id))
 
 
 def _publish_one(
@@ -201,6 +250,7 @@ def _publish_one(
     known: list[str],
     save: Callable[[Incident], None],
     report: PublishReport,
+    diagnoses: DiagnosisStore | None = None,
 ) -> None:
     current = Published.of(inc)
     if inc.issue_number is None:
@@ -236,7 +286,11 @@ def _publish_one(
         report.commented.append(inc.issue_number)
     if before.status != current.status or before.severity != current.severity:
         state = "closed" if current.status == "resolved" else "open"
-        tracker.update(inc.issue_number, state=state, labels=labels_for(inc))
+        tracker.update(
+            inc.issue_number,
+            state=state,
+            labels=labels_for(inc, needs_human=_needs_human(inc, diagnoses)),
+        )
     inc.issue_published = current.dump()
     inc.issue_updated_at = now
     save(inc)
