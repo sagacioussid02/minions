@@ -6,6 +6,7 @@ import { applyPrStateUpdate, prStateUpdateFromEvent, type PullRequestEvent } fro
 import {
   applyDeploymentUpdate,
   deploymentUpdateFromEvent,
+  enqueueDeployChecks,
   type DeploymentStatusEvent,
 } from "@/lib/deployment-webhook";
 
@@ -55,8 +56,12 @@ export async function POST(req: NextRequest) {
   if (event === "deployment_status") {
     const update = deploymentUpdateFromEvent(payload as DeploymentStatusEvent);
     if (update) {
-      const projects = await applyDeploymentUpdate(sql(), update);
-      return NextResponse.json({ ok: true, projects });
+      const db = sql();
+      const updated = await applyDeploymentUpdate(db, update);
+      // A queue failure throws: GitHub redelivers, and the replay re-queues
+      // the same commit's check without duplicating it.
+      const checks = await enqueueDeployChecks(db, update, updated);
+      return NextResponse.json({ ok: true, projects: updated.map((u) => u.project), checks });
     }
   }
 

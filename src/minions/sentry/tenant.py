@@ -32,6 +32,7 @@ from minions.scheduled.site_sentry import ProbeSample, SiteSentryOutcome, _persi
 from minions.sentry.safe_http import RefusedURLError, SafeResponse, check_url, safe_get
 
 if TYPE_CHECKING:
+    from minions.activity import ActivityEntry
     from minions.github.client import GitHubClient
 
 logger = logging.getLogger(__name__)
@@ -251,3 +252,205 @@ def record_deployment_url(tenant_id: UUID, project: str, found: FoundDeployment)
             },
         )
         return bool(cur.rowcount)
+
+
+# ---- per-deploy check (D5, Chunk 4) ----------------------------------------------
+
+CREW_BRANCH_PREFIX = "minions/eng/"
+DEPLOY_PROBES = 3
+DEPLOY_PROBE_GAP_S = 60.0
+
+
+@dataclass(frozen=True)
+class MergedPR:
+    number: int
+    node_id: str
+    head: str
+    html_url: str
+
+
+FindMergedPR = Callable[[Manifest, str], MergedPR | None]
+OpenRevert = Callable[[Manifest, MergedPR, str], str]
+SendEmail = Callable[[str, str], None]
+Record = Callable[["ActivityEntry"], None]
+MarkOpen = Callable[[UUID, str, datetime, bool], None]
+
+
+def run_deploy_check(
+    tenant_id: UUID,
+    project: str,
+    sha: str,
+    *,
+    load_manifest: LoadManifest,
+    find_merged_pr: FindMergedPR,
+    open_revert: OpenRevert,
+    send: SendEmail,
+    record: Record,
+    mark_open: MarkOpen,
+    fetch: Fetch | None = None,
+    persist: Persist = _persist_samples,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> str:
+    """Check one deploy: up to 3 probes, 60 s apart, in this one run (D5).
+
+    One pass is enough. If all 3 fail, the owner gets one email naming the
+    commit. If that commit is the merge of a crew PR, a **draft** revert PR is
+    opened and linked; nothing is ever merged. A human deploy gets the email
+    only. A site failure is the outcome, not a job failure.
+    """
+    import time
+
+    from minions.activity import ActivityEntry as Entry
+
+    wait = sleep or time.sleep
+    now = clock or (lambda: datetime.now(tz=UTC))
+    short = sha[:7]
+    manifest = load_manifest(tenant_id, project)
+    if manifest is None:
+        return f"skipped: no manifest for {project}"
+    url = monitored_url(manifest)
+    if url is None:
+        return f"skipped: deploy {short} has no monitored URL"
+
+    outcome: SiteSentryOutcome | None = None
+    for attempt in range(1, DEPLOY_PROBES + 1):
+        if attempt > 1:
+            wait(DEPLOY_PROBE_GAP_S)
+        outcome = probe(manifest, url, fetch=fetch or _safe_fetch)
+        persist(str(tenant_id), [outcome], now())
+        if outcome.samples and all(s.ok for s in outcome.samples):
+            return f"deploy {short} ok (check {attempt} of {DEPLOY_PROBES})"
+    failing = [s for s in outcome.samples if not s.ok] if outcome else []
+    reason = (failing[0].error or f"HTTP {failing[0].status_code}") if failing else "no checks ran"
+    notes = [f"deploy {short} failed all {DEPLOY_PROBES} checks ({reason})"]
+
+    pr: MergedPR | None = None
+    revert_url: str | None = None
+    try:
+        pr = find_merged_pr(manifest, sha)
+    except Exception as e:  # noqa: BLE001 - the email still goes out
+        notes.append(f"could not look up the PR: {e}")
+    if pr is not None and pr.head.startswith(CREW_BRANCH_PREFIX):
+        try:
+            revert_url = open_revert(manifest, pr, url)
+            notes.append(f"opened draft revert {revert_url}")
+        except Exception as e:  # noqa: BLE001 - reported, never retried blindly
+            notes.append(f"could not open a revert PR: {e}")
+
+    at = now()
+    subject, body = compose_deploy_email(project, url, sha, failing, pr, revert_url)
+    emailed = True
+    try:
+        send(subject, body)
+        notes.append("emailed the owner")
+    except Exception as e:  # noqa: BLE001 - a notifier problem never fails the job
+        emailed = False
+        notes.append(f"owner email FAILED: {e}")
+        record(
+            Entry(
+                timestamp=at,
+                event="notification_failed",
+                run_id=f"deploy-{project}-{short}",
+                crew="site_sentry",
+                project=project,
+                decision_id="",
+                agents=(),
+                error=str(e)[:500],
+                tenant_id=str(tenant_id),
+                extra={"alert": "deploy", "url": url, "sha": sha},
+            )
+        )
+    record(
+        Entry(
+            timestamp=at,
+            event="deploy_check_failed",
+            run_id=f"deploy-{project}-{short}",
+            crew="site_sentry",
+            project=project,
+            decision_id="",
+            agents=(),
+            error=reason[:500],
+            tenant_id=str(tenant_id),
+            extra={
+                "url": url,
+                "sha": sha,
+                "pr": pr.html_url if pr else None,
+                "revert_pr": revert_url,
+                "emailed": emailed,
+            },
+        )
+    )
+    mark_open(tenant_id, project, at, emailed)
+    return "; ".join(notes)
+
+
+def compose_deploy_email(
+    project: str,
+    url: str,
+    sha: str,
+    failing: list[ProbeSample],
+    pr: MergedPR | None,
+    revert_url: str | None,
+) -> tuple[str, str]:
+    lines = [f"  {s.check_path}: {s.error or f'HTTP {s.status_code}'}" for s in failing[:5]]
+    source = f"PR #{pr.number} ({pr.html_url})" if pr else f"commit {sha[:7]}"
+    if revert_url:
+        action = (
+            f"The crew opened a draft PR that reverts it: {revert_url}\n"
+            "Review it and merge it if you want the old version back. Minions never merges it."
+        )
+    elif pr is not None and pr.head.startswith(CREW_BRANCH_PREFIX):
+        action = "The crew tried to open a revert PR and couldn't; see HQ for why."
+    else:
+        action = "This deploy wasn't from a crew PR, so no revert was opened."
+    body = (
+        f"Your latest deploy of {project} ({source}, commit {sha[:12]}) went live, "
+        f"and {url} failed all {DEPLOY_PROBES} checks over the next few minutes.\n\n"
+        "What failed:\n" + ("\n".join(lines) or "  (no detail)") + f"\n\n{action}\n\n"
+        "Minions keeps checking the site every 10 minutes and will email you once it's back.\n"
+    )
+    return f"Your latest deploy of {project} broke the site", body
+
+
+# ---- per-deploy production wiring -------------------------------------------------
+
+
+def find_merged_pr_via_app(manifest: Manifest, sha: str) -> MergedPR | None:
+    from minions.github.app_auth import get_installation_token
+    from minions.github.client import GitHubClient
+
+    if manifest.tenant_id is None or not manifest.source.repo:
+        return None
+    client = GitHubClient(
+        token=get_installation_token(manifest.tenant_id), repo=manifest.source.repo
+    )
+    try:
+        found = client.merged_pull_request_for_commit(sha)
+    finally:
+        client.close()
+    return MergedPR(**found) if found else None
+
+
+def open_revert_via_app(manifest: Manifest, pr: MergedPR, url: str) -> str:
+    from minions.github.app_auth import get_installation_token
+    from minions.github.client import GitHubClient
+
+    if manifest.tenant_id is None or not manifest.source.repo:
+        raise ValueError("not a tenant GitHub project")
+    client = GitHubClient(
+        token=get_installation_token(manifest.tenant_id), repo=manifest.source.repo
+    )
+    try:
+        return client.open_draft_revert(
+            pull_request_node_id=pr.node_id,
+            title=f"Revert #{pr.number}: it broke {url}",
+            body=(
+                f"Minions Site Sentry: after #{pr.number} deployed, {url} failed "
+                f"{DEPLOY_PROBES} checks in a row. This draft reverts it.\n\n"
+                "It is not merged automatically. Merge it if you want the previous "
+                "version back, or close it and fix forward."
+            ),
+        )
+    finally:
+        client.close()
