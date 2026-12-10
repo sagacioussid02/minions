@@ -22,22 +22,21 @@ and 6 can start at once.
 
 ---
 
-## Owner setup (no code)
+## Setup (no code)
 
-- [ ] **O1: Publish hello-minions with GitHub Pages.** In
-      `minionsy/hello-minions`, go to Settings → Pages → Deploy from a branch
-      → `main` / `/ (root)`, with an `index.html` (the crew can open that
-      PR). Confirm `https://minionsy.github.io/hello-minions/` loads and the
-      repo's Environments page shows `github-pages` with a successful
-      deployment. *Pages is on (2026-12-09). `index.html` is still needed
-      before the Chunk 7 break-and-restore drill: a small crew PR, so the
-      drill has a file to delete.*
-- [ ] **O2: Widen the GitHub App.** In the App settings, add
-      **Repository permissions → Deployments: Read-only** and subscribe to
-      **Deployment status**. Accept the permission update on the minionsy
-      installation (GitHub emails the installing account). This gates only
-      the live proof of Chunk 2 (and Chunk 3's discovery read); every chunk
-      can be built and tested against recorded payloads before it.
+**Rule: a customer is never asked to change their repo for Sentry.** minionsy
+is a real user testing the product, not our sandbox. Sentry monitors whatever
+their repo already deploys (today Pages renders their README: `GET /` is 200),
+and every drill that breaks a site runs on a repo we own.
+
+- [x] **O1: Pages on hello-minions.** Done by minionsy (2026-12-09).
+      Nothing more is asked of them: no `index.html`, no drill PRs.
+- [x] **O2: Widen the GitHub App.** **Deployments: Read-only** is granted
+      and accepted on the minionsy installation: Sentry's discovery read
+      their latest Pages deployment on 2026-12-10 03:48. To confirm in Chunk
+      7: the **Deployment status** event subscription delivers.
+- [ ] **O3: Our own drill repo.** An operator-owned repo with Pages and its
+      own tenant, for the break-and-restore drill. Never a customer repo.
 
 ## Chunk 1: Safe HTTP client (D4)
 
@@ -160,11 +159,14 @@ Files: `web/app/hq/sentry/page.tsx`, `web/components/sentry/*`,
 - [ ] Tests: tile ordering; empty states; tenant A never sees tenant B's
       samples.
 
-## Chunk 7: Acceptance on hello-minions
+## Chunk 7: Acceptance
 
-- [ ] Run proposal § Acceptance steps 1–6 on minionsy and record the
-      evidence (timestamps, sample rows, email receipts, `cost_log` query) in
-      the epic issue.
-- [ ] Break-and-restore: a PR that deletes `index.html`, merged by the owner
-      (human deploy, so expect an email and no revert); then restore.
+- [ ] **On minionsy, read-only.** Observe proposal § Acceptance steps 1, 2,
+      5 and 6 from their tenant's rows and HQ: the URL from the deployment,
+      green checks under their tenant only, no request to a refused address,
+      $0 in `cost_log`. Touch nothing in their repo or settings. Record the
+      evidence (timestamps, sample rows, `cost_log` query) in the epic.
+- [ ] **On our drill repo (O3).** Steps 3 and 4: a commit that breaks the
+      page (human deploy: one email, no revert), a crew PR that breaks it
+      (one email plus a draft revert), then restore (one "back up").
 - [ ] Note anything that needed a manual step and file it.

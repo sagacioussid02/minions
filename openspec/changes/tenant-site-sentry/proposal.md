@@ -3,7 +3,8 @@
 Epic: #262 · Builds on: `tenant-control-plane` (job queue, scheduler, worker) and the
 org repo's `ops-site-sentry` / `post-deploy-verification` changes, whose
 probe code this change reuses. First proof: minionsy's `hello-minions`,
-published with GitHub Pages.
+which they publish with GitHub Pages. minionsy is a real user: the proof
+observes their tenant and never changes their repo.
 
 ## Why
 
@@ -74,7 +75,9 @@ tenants, safely, and proves it end to end on a real tenant app.
 
 ## Acceptance (the proof run)
 
-On minionsy's `hello-minions`, with GitHub Pages turned on:
+Steps 1, 2, 5 and 6 are observed on minionsy's `hello-minions`, as they
+publish it, without touching their repo. Steps 3 and 4 break a site, so they
+run on an operator-owned drill repo with Pages, never on a customer's.
 
 1. A Pages deploy fires `deployment_status`. Within 10 minutes the project's
    production URL is `https://minionsy.github.io/hello-minions/` and HQ
@@ -83,10 +86,11 @@ On minionsy's `hello-minions`, with GitHub Pages turned on:
 2. `/hq/sentry` shows a green `GET /` check with latency and certificate
    expiry, under minionsy's tenant only (the founder's page and other
    tenants' pages don't show it).
-3. A commit that breaks the page (for example a deleted `index.html`)
-   redeploys. Within 15 minutes the check is red, and the owner gets
-   exactly one email and a Needs-you tile.
-4. Restoring the page turns it green and sends exactly one "all clear".
+3. (Drill repo) A commit that breaks the page redeploys. Within 15 minutes
+   the check is red, and the owner gets exactly one email and a Needs-you
+   tile. A crew PR that breaks it also gets a draft revert PR.
+4. (Drill repo) Restoring the page turns it green and sends exactly one
+   "all clear".
 5. Probing `http://169.254.169.254/`, `http://localhost`, a private
    address, or a URL that redirects to one is refused. Tests prove this, and
    no request leaves the worker.
