@@ -50,6 +50,8 @@ class Incident:
     status: Status = "open"
     regression: bool = False
     issue_number: int | None = None
+    issue_published: dict[str, object] | None = None  # what the issue last said (D4)
+    issue_updated_at: datetime | None = None
     fix_pr: str | None = None
     lesson_id: UUID | None = None
     resolved_at: datetime | None = None

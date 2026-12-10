@@ -1,0 +1,277 @@
+"""The public issue for an incident (openspec self-healing-ops D4).
+
+The product repo is public. An incident's issue and its comments are built
+from the incident's own fields only (redacted summary, severity, status,
+times, counts), never from ``impacts``' tenant ids, projects or raw errors.
+Every piece of free text goes through ``redact_or_none`` with every tenant's
+known identifiers; if that can't vouch for it, the issue says "Details in
+incident ``<id>``" and nothing else.
+
+One issue per incident. Later changes (more workspaces affected, a severity
+change, resolution, regression) become at most one comment an hour; an issue
+closes when its incident resolves and reopens on a regression.
+
+A hidden marker (``<!-- minions-incident:<id> -->``) in the body lets a sweep
+that crashed between creating the issue and saving its number find it again
+instead of filing a duplicate.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Protocol
+
+from minions.incidents.models import Incident
+from minions.incidents.redaction import redact_or_none
+
+logger = logging.getLogger(__name__)
+
+COMMENT_EVERY = timedelta(hours=1)
+LABELS = ("incident", "minions:incident")
+LABEL_COLORS = {
+    "incident": ("d73a4a", "Something in production is failing"),
+    "minions:incident": ("5319e7", "Filed by the incident sweep"),
+    "severity:critical": ("b60205", ""),
+    "severity:high": ("d93f0b", ""),
+    "severity:medium": ("fbca04", ""),
+}
+TITLE_SUMMARY = 80
+_KIND = re.compile(r"^[a-z][a-z0-9_]{0,40}$")  # our job kinds, never tenant text
+
+
+def marker(incident_id: object) -> str:
+    return f"<!-- minions-incident:{incident_id} -->"
+
+
+class IssueTracker(Protocol):
+    """The slice of the GitHub client the publisher needs."""
+
+    def find_incident_issue(self, incident_id: str) -> int | None: ...
+    def create_issue(self, *, title: str, body: str, labels: list[str]) -> int: ...
+    def comment(self, number: int, body: str) -> None: ...
+    def update(self, number: int, *, state: str, labels: list[str]) -> None: ...
+
+
+@dataclass(frozen=True)
+class Published:
+    """What the issue last told the public."""
+
+    severity: str
+    status: str
+    tenants: int
+    regression: bool
+
+    @classmethod
+    def of(cls, inc: Incident) -> Published:
+        return cls(
+            severity=inc.severity,
+            status="resolved" if inc.status == "resolved" else "open",
+            tenants=inc.tenant_count,
+            regression=inc.regression,
+        )
+
+    @classmethod
+    def load(cls, raw: dict[str, object] | None) -> Published | None:
+        if not raw:
+            return None
+        return cls(
+            severity=str(raw.get("severity", "")),
+            status=str(raw.get("status", "")),
+            tenants=int(str(raw.get("tenants", 0))),
+            regression=bool(raw.get("regression", False)),
+        )
+
+    def dump(self) -> dict[str, object]:
+        return {
+            "severity": self.severity,
+            "status": self.status,
+            "tenants": self.tenants,
+            "regression": self.regression,
+        }
+
+
+@dataclass
+class PublishReport:
+    filed: list[int]
+    commented: list[int]
+    deferred: list[int]  # rate-limited this sweep
+    failed: list[str]
+
+
+# --- composing ------------------------------------------------------------
+
+
+def kinds(inc: Incident) -> list[str]:
+    return sorted({i.kind for i in inc.impacts if _KIND.match(i.kind)})
+
+
+def safe_summary(inc: Incident, known: Iterable[str]) -> str | None:
+    """The summary, if the gate vouches for it."""
+    return redact_or_none(inc.summary, known)
+
+
+def labels_for(inc: Incident) -> list[str]:
+    return [*LABELS, f"severity:{inc.severity}"]
+
+
+def compose_issue(inc: Incident, known: Iterable[str]) -> tuple[str, str]:
+    known = list(known)
+    what = ", ".join(kinds(inc)) or "jobs"
+    summary = safe_summary(inc, known)
+    if summary is None:
+        return f"Incident: {what} failing", f"{marker(inc.id)}\nDetails in incident `{inc.id}`.\n"
+    short = summary if len(summary) <= TITLE_SUMMARY else summary[: TITLE_SUMMARY - 1] + "…"
+    lines = [
+        marker(inc.id),
+        f"**Severity:** {inc.severity}"
+        + (" · **regression** of a resolved incident" if inc.regression else ""),
+        f"**Job kinds:** {what}",
+        f"**Error (redacted):** `{summary}`",
+        f"**First seen:** {_utc(inc.first_seen)} · **last seen:** {_utc(inc.last_seen)}",
+        f"**Failures:** {inc.occurrences} across {_workspaces(inc.tenant_count)}",
+        f"**Incident:** `{inc.id}`",
+        "",
+        "Filed by the incident sweep. This issue names no customer: identifiers are",
+        "replaced with placeholders, and tenant details stay in the private incident",
+        "record.",
+    ]
+    return f"Incident: {what} failing ({short})", "\n".join(lines) + "\n"
+
+
+def compose_comment(before: Published, now_: Published, inc: Incident) -> str | None:
+    """What changed since the issue last spoke, or None if nothing public did."""
+    lines: list[str] = []
+    if before.status == "resolved" and now_.status == "open":
+        lines.append("Failing again: reopened as a regression.")
+    if now_.tenants > before.tenants:
+        lines.append(f"Now affecting {_workspaces(now_.tenants)}.")
+    if now_.severity != before.severity:
+        lines.append(f"Severity is now **{now_.severity}** (was {before.severity}).")
+    if before.status == "open" and now_.status == "resolved":
+        how = "a fix merged" if inc.resolution == "fixed" else "no failures for 24 h"
+        lines.append(f"Resolved: {how}. {inc.occurrences} failures in all.")
+    return "\n\n".join(lines) + "\n" if lines else None
+
+
+def _utc(t: datetime) -> str:
+    return f"{t.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+
+
+def _workspaces(n: int) -> str:
+    return f"{n} workspace" + ("" if n == 1 else "s")
+
+
+def _leaks(text: str, known: Iterable[str]) -> bool:
+    """Last check on the finished text: no known identifier anywhere."""
+    lowered = text.lower()
+    return any(k.strip().lower() in lowered for k in known if k and len(k.strip()) >= 3)
+
+
+# --- publishing -----------------------------------------------------------
+
+
+def publish(
+    incidents: Iterable[Incident],
+    tracker: IssueTracker,
+    now: datetime,
+    known: Iterable[str],
+    save: Callable[[Incident], None],
+) -> PublishReport:
+    """File, comment, close or reopen as needed. One incident's failure never
+    stops the rest; it is retried next sweep."""
+    known = list(known)
+    report = PublishReport(filed=[], commented=[], deferred=[], failed=[])
+    for inc in incidents:
+        try:
+            _publish_one(inc, tracker, now, known, save, report)
+        except Exception as e:  # noqa: BLE001 - retried next sweep
+            logger.warning("incident issue for %s failed: %s", inc.id, e)
+            report.failed.append(str(inc.id))
+    return report
+
+
+def _publish_one(
+    inc: Incident,
+    tracker: IssueTracker,
+    now: datetime,
+    known: list[str],
+    save: Callable[[Incident], None],
+    report: PublishReport,
+) -> None:
+    current = Published.of(inc)
+    if inc.issue_number is None:
+        if inc.status == "resolved":
+            return  # over before it was ever filed: nothing to tell
+        number = tracker.find_incident_issue(str(inc.id))
+        if number is None:
+            title, body = compose_issue(inc, known)
+            if _leaks(title + body, known):
+                title, body = (
+                    "Incident: jobs failing",
+                    f"{marker(inc.id)}\nDetails in incident `{inc.id}`.\n",
+                )
+            number = tracker.create_issue(title=title, body=body, labels=labels_for(inc))
+            report.filed.append(number)
+        inc.issue_number = number
+        inc.issue_published = current.dump()
+        inc.issue_updated_at = now
+        save(inc)
+        return
+
+    before = Published.load(inc.issue_published) or current
+    if before == current:
+        return
+    if inc.issue_updated_at is not None and now - inc.issue_updated_at < COMMENT_EVERY:
+        report.deferred.append(inc.issue_number)
+        return
+    text = compose_comment(before, current, inc)
+    if text is not None:
+        if _leaks(text, known):
+            text = f"Updated: details in incident `{inc.id}`.\n"
+        tracker.comment(inc.issue_number, text)
+        report.commented.append(inc.issue_number)
+    if before.status != current.status or before.severity != current.severity:
+        state = "closed" if current.status == "resolved" else "open"
+        tracker.update(inc.issue_number, state=state, labels=labels_for(inc))
+    inc.issue_published = current.dump()
+    inc.issue_updated_at = now
+    save(inc)
+
+
+class GitHubIssueTracker:
+    """``IssueTracker`` over the scoped GitHub client, for one repo."""
+
+    def __init__(self, repo: str, token: str) -> None:
+        from minions.github.client import GitHubClient
+
+        self._gh = GitHubClient(token=token, repo=repo)
+        self._labels_ready = False
+
+    def _ensure_labels(self) -> None:
+        if self._labels_ready:
+            return
+        for name, (color, description) in LABEL_COLORS.items():
+            self._gh.ensure_label(name=name, color=color, description=description)
+        self._labels_ready = True
+
+    def find_incident_issue(self, incident_id: str) -> int | None:
+        tag = marker(incident_id)
+        for issue in self._gh.list_open_issues(label="minions:incident", per_page=100):
+            if tag in (issue.body or ""):
+                return issue.number
+        return None
+
+    def create_issue(self, *, title: str, body: str, labels: list[str]) -> int:
+        self._ensure_labels()
+        return self._gh.create_issue(title=title, body=body, labels=labels).number
+
+    def comment(self, number: int, body: str) -> None:
+        self._gh.comment_on_issue(number=number, body=body)
+
+    def update(self, number: int, *, state: str, labels: list[str]) -> None:
+        self._ensure_labels()
+        self._gh.update_issue(number=number, state=state, labels=labels)
