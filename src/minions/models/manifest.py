@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -157,6 +157,14 @@ class DeployConfig(BaseModel):
     check_image_assets: bool = True
     max_image_assets: int = 5
     max_wait_minutes: int = 15
+    # Tenant Site Sentry (openspec tenant-site-sentry D2). "deployment" means
+    # the URL came from a successful production deployment_status of the
+    # project's own repo; only those URLs are probed for tenants. "manual"
+    # (or None) is the founder's YAML. ``production_url_seen_at`` is the time
+    # of the deployment status that set it, so a late, older event can't
+    # overwrite a newer URL.
+    production_url_source: Literal["manual", "deployment"] | None = None
+    production_url_seen_at: datetime | None = None
 
 
 class FlowControl(BaseModel):
