@@ -7,6 +7,7 @@ import os
 
 from minions.db.connection import has_database_url
 from minions.incidents.diagnosis_store import DiagnosisStore, InMemoryDiagnosisStore
+from minions.incidents.fix_store import FixStore, InMemoryFixStore
 from minions.incidents.lessons import LessonStore
 from minions.incidents.store import IncidentStore, InMemoryIncidentStore
 
@@ -30,6 +31,15 @@ def make_diagnosis_store() -> DiagnosisStore:
 
         return PostgresDiagnosisStore()
     return InMemoryDiagnosisStore()
+
+
+def make_fix_store() -> FixStore:
+    backend = (os.environ.get("MINIONS_STORE_BACKEND") or "").lower()
+    if backend == "postgres" or (backend != "json" and has_database_url()):
+        from minions.incidents.fix_store_postgres import PostgresFixStore
+
+        return PostgresFixStore()
+    return InMemoryFixStore()
 
 
 def make_lesson_store() -> LessonStore:
