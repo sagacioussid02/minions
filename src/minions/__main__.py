@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import typer
 from rich import print as rprint
@@ -1867,6 +1867,14 @@ def worker(
         "incident against --incident-repo's recent merges (D5). Spends money: "
         "capped at $2 per incident and $10 a day.",
     ),
+    fix_incidents: bool = typer.Option(
+        False,
+        "--fix-incidents",
+        help="Propose a fix Decision for each diagnosed incident; once you approve "
+        "one, write the fix and a test, and open a draft PR in --incident-repo only "
+        "if the test fails on main and passes with the fix (D6). You merge it. "
+        "Spends money: capped at $3 per fix and $10 a day.",
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -2097,6 +2105,8 @@ def worker(
         _run_incident_sweep(incident_repo)
         if diagnose_incidents:
             _run_incident_diagnosis(incident_repo)
+        if fix_incidents:
+            _run_incident_fixes(incident_repo)
         if once:
             return
         _time.sleep(poll_seconds)
@@ -2192,6 +2202,84 @@ def _run_incident_diagnosis(repo: str | None) -> None:
         rprint(
             f"[bold]Incident diagnosis[/bold]: {rec.incident_id} -> {rec.state} "
             f"(attempt {rec.attempts}, ${rec.cost_usd:.2f} reserved)"
+        )
+
+
+def _run_incident_fixes(repo: str | None) -> None:
+    """Propose fixes for diagnosed incidents and run at most one approved fix
+    (self-healing-ops D6). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.approval.service import submit_for_approval
+    from minions.approval.store import DecisionStore
+    from minions.incidents.fix import (
+        FixDeps,
+        engineer_call,
+        engineer_open_pr,
+        fix_next,
+        propose_fixes,
+        sandbox_tests,
+    )
+    from minions.incidents.store_factory import (
+        make_diagnosis_store,
+        make_fix_store,
+        make_incident_store,
+    )
+    from minions.incidents.sweep import read_tenant_projects
+
+    if not repo:
+        rprint("[yellow]--fix-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        incidents = make_incident_store().list_recent(now - timedelta(days=30))
+        diagnoses, fixes = make_diagnosis_store(), make_fix_store()
+        decisions = _store()
+        notifier = _notifier()
+        proposed = propose_fixes(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            submit=lambda d: submit_for_approval(
+                d, store=cast(DecisionStore, decisions), notifier=notifier
+            ),
+            now=now,
+            notify=_email,
+        )
+        if proposed:
+            rprint(f"[bold]Incident fixes[/bold]: {len(proposed)} proposed for approval")
+        if not fixes.pending():
+            return
+        _, known = read_tenant_projects()
+        call, model = engineer_call()
+        token = get_github_token()
+        rec = fix_next(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            get_decision=decisions.get,
+            deps=FixDeps(
+                call=call,
+                model=model,
+                repo_root=Path.cwd(),
+                run_tests=sandbox_tests(Path.cwd()),
+                open_pr=engineer_open_pr(repo, token, decisions.save),
+                known=sorted({k for ids in known.values() for k in ids}),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - fixes are best-effort; jobs keep draining
+        rprint(f"[yellow]Incident fixes failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident fix[/bold]: {rec.incident_id} -> {rec.state}"
+            + (f" (PR #{rec.pr_number})" if rec.pr_number else "")
         )
 
 
