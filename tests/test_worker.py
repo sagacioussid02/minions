@@ -93,7 +93,7 @@ def test_each_kind_runs_its_handler_inside_the_tenant_scope() -> None:
 
     assert {k for k, _ in seen} == set(JobKind)
     assert all(scope == str(A) for _, scope in seen)
-    assert report.count("succeeded") == 4
+    assert report.count("succeeded") == len(JobKind)
     assert connection._active_tenant.get() is None
 
 

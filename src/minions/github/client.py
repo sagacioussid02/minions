@@ -33,6 +33,8 @@ class ProtectedBranchError(RuntimeError):
 
 
 _PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
+# Environments treated as production when GitHub does not flag it itself (#262).
+_PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"github-pages", "production"})
 
 
 class GitHubClient:
@@ -115,6 +117,39 @@ class GitHubClient:
                 f"refusing to operate on protected branch {branch!r}. "
                 f"Create a feature branch (e.g., minions/<role>/<summary>) and open a PR."
             )
+
+    # ---- Deployments (read-only; tenant Site Sentry, #262) ----
+
+    def latest_production_deployment(
+        self, *, max_deployments: int = 10
+    ) -> tuple[str, str, str | None] | None:
+        """``(environment_url, status_created_at, sha)`` of the newest
+        production deployment that reported success, or None.
+
+        Production means GitHub flagged it (``production_environment``) or
+        its environment is ``github-pages`` or ``production``. A deployment's
+        latest status becomes ``inactive`` once a newer one succeeds, so the
+        whole status history is checked, not only the latest entry. Needs the
+        App's "Deployments: read" permission; without it GitHub answers 403
+        and this raises ``GitHubError``.
+        """
+        r = self._request(
+            "GET", f"/repos/{self.repo}/deployments", params={"per_page": max_deployments}
+        )
+        for d in r.json():
+            env = str(d.get("environment") or "").strip().lower()
+            if not (d.get("production_environment") is True or env in _PRODUCTION_ENVIRONMENTS):
+                continue
+            statuses = self._request(
+                "GET",
+                f"/repos/{self.repo}/deployments/{d['id']}/statuses",
+                params={"per_page": 30},
+            ).json()
+            for st in statuses:
+                url = st.get("environment_url")
+                if st.get("state") == "success" and isinstance(url, str) and url:
+                    return url, str(st.get("created_at") or ""), d.get("sha")
+        return None
 
     # ---- Repo info ----
 
