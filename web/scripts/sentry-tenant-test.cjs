@@ -1,0 +1,122 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// Epic #262, D6: the tenant's site in HQ, worst state first.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+const React = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod, Date, URL, console,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+const sentry = load("lib/sentry.ts");
+const NOW = new Date("2026-12-09T22:00:00Z");
+const PAGES = "https://minionsy.github.io/hello-minions/";
+
+function check(over = {}) {
+  return {
+    check_path: "/", ok: true, status_code: 200, latency_ms: 120, error: null,
+    last_check_at: "2026-12-09T21:58:00Z", last_ok_at: "2026-12-09T21:58:00Z", last_failed_at: null,
+    p50_ms_24h: 110, p99_ms_24h: 300, uptime_24h: 1, samples_24h: 12, ...over,
+  };
+}
+function project(over = {}, checks = [check()]) {
+  return {
+    project: "hello-minions", ok: checks.every((c) => c.ok), checks,
+    cert_expires_at: "2027-02-26T23:45:44Z", cert_days_until: 79, cert_severity: "ok", ...over,
+  };
+}
+function target(over = {}) {
+  return {
+    project: "hello-minions", repo: "minionsy/hello-minions", url: PAGES, source: "deployment",
+    seenAt: "2026-12-09T21:17:23Z", lastOutcome: "1 checks ok", lastRunAt: "2026-12-09T21:58:00Z", ...over,
+  };
+}
+const health = (...projects) => ({ projects, renewals: [] });
+
+test("a site that's up shows up, with latency", () => {
+  assert.deepEqual({ ...sentry.siteTile(health(project()), [target()], NOW) }, {
+    tone: "muted", text: "hello-minions is up", detail: "120 ms",
+  });
+});
+
+test("down beats everything, naming the check and the last time it was OK", () => {
+  const down = project({}, [check({ ok: false, status_code: 404, error: "expected 200, got 404", last_ok_at: "2026-12-09T21:00:00Z" })]);
+  const tile = sentry.siteTile(health(down, project({ project: "other", cert_days_until: 2 })), [target()], NOW);
+  assert.equal(tile.tone, "danger");
+  assert.equal(tile.text, "hello-minions is down");
+  assert.equal(tile.detail, "/: expected 200, got 404 · last OK 1 h ago");
+});
+
+test("a certificate expiring soon comes next", () => {
+  const tile = sentry.siteTile(health(project({ cert_days_until: 6 })), [target()], NOW);
+  assert.equal(tile.tone, "danger");
+  assert.equal(tile.text, "hello-minions's certificate expires in 6 days");
+  assert.equal(sentry.siteTile(health(project({ cert_days_until: 12 })), [target()], NOW).tone, "attention");
+});
+
+test("waiting on the App permission asks the owner to act", () => {
+  const t = target({ url: null, source: null, lastOutcome: "no URL yet: waiting for the GitHub App's Deployments permission" });
+  const tile = sentry.siteTile(health(), [t], NOW);
+  assert.equal(tile.tone, "attention");
+  assert.equal(tile.text, "Sentry is off");
+  assert.match(tile.detail, /Deployments permission/);
+});
+
+test("no deployment yet says how to publish; nothing to watch means no tile", () => {
+  const t = target({ url: null, source: null, lastOutcome: "no URL yet: no successful production deployment found" });
+  assert.match(sentry.siteTile(health(), [t], NOW).detail, /GitHub Pages works/);
+  assert.equal(sentry.siteTile(health(), [target({ repo: null, url: null, source: null })], NOW), null);
+  assert.equal(sentry.siteTile(health(), [], NOW), null);
+});
+
+test("a typed-in URL is not treated as monitored", () => {
+  assert.equal(sentry.monitoredUrl(target({ source: "manual" })), null);
+  assert.equal(sentry.monitoredUrl(target()), PAGES);
+});
+
+test("targets are read for one tenant, with that tenant's latest site check", async () => {
+  const calls = [];
+  const db = async (strings, ...values) => {
+    calls.push({ text: strings.join("?"), values });
+    return [{ project: "hello-minions", repo: "minionsy/hello-minions", url: PAGES, source: "deployment",
+      seen_at: "2026-12-09T21:17:23Z", last_outcome: "1 checks ok", last_run_at: new Date("2026-12-09T21:58:00Z") }];
+  };
+  const [t] = await sentry.loadSentryTargets(db, "tenant-a");
+  assert.equal(t.lastRunAt, "2026-12-09T21:58:00.000Z");
+  const { text, values } = calls[0];
+  assert.match(text, /WHERE tp\.tenant_id = \?::uuid/);
+  assert.match(text, /jobs\.tenant_id = tp\.tenant_id/);
+  assert.match(text, /jobs\.kind = 'site_sentry'/);
+  assert.deepEqual(values, ["tenant-a"]);
+});
+
+test("the Sentry page lists the URL and its source, or what's missing", () => {
+  const { SentryTargets } = load("components/sentry/SentryTargets.tsx", { "@/lib/sentry": sentry });
+  const html = renderToStaticMarkup(
+    React.createElement(SentryTargets, {
+      now: NOW,
+      targets: [
+        target(),
+        target({ project: "api", repo: "minionsy/api", url: null, source: null,
+          lastOutcome: "no URL yet: waiting for the GitHub App's Deployments permission" }),
+      ],
+    }),
+  );
+  assert.match(html, /href="https:\/\/minionsy\.github\.io\/hello-minions\/"/);
+  assert.match(html, /from GitHub Pages deployment, 43 min ago/);
+  assert.match(html, /Approve the GitHub App&#x27;s Deployments permission/);
+});

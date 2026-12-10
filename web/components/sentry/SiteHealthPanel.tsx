@@ -23,7 +23,14 @@ async function fetchSiteHealth(): Promise<SiteHealth> {
   return r.json();
 }
 
-export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
+export function SiteHealthPanel({
+  initial,
+  quietWhenEmpty = false,
+}: {
+  initial: SiteHealth;
+  /** Render nothing when empty: the page already explains (Sentry targets). */
+  quietWhenEmpty?: boolean;
+}) {
   const q = useQuery({
     queryKey: ["site-health"],
     queryFn: fetchSiteHealth,
@@ -34,6 +41,7 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
   const renewals = q.data.renewals ?? [];
 
   if (projects.length === 0 && renewals.length === 0) {
+    if (quietWhenEmpty) return null;
     return (
       <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
         <p className="font-medium text-[var(--text-primary)]">Site health isn&apos;t configured yet</p>

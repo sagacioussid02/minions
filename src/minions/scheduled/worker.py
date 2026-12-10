@@ -66,6 +66,11 @@ class JobDeferredError(Exception):
         self.delay = delay
 
 
+# Kinds that succeed many times a day and write no "done" activity row: a
+# Site Sentry tick every 10 minutes would bury the feed (#262). Their
+# failures are still recorded, and Sentry reports state changes itself.
+QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset({JobKind.SITE_SENTRY})
+
 Handler = Callable[[Job], str | None]
 
 
@@ -169,7 +174,8 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
                 _notify_dead(deps, failed)
             return result("dead" if dead else "retrying", failed.last_error)
         deps.store.complete(job.id, outcome, worker_id=worker_id, now=deps.clock())
-        _record(deps, job, "job_succeeded", outcome=outcome)
+        if job.kind not in QUIET_SUCCESS_KINDS:
+            _record(deps, job, "job_succeeded", outcome=outcome)
         return result("succeeded", outcome)
     except JobLostError as lost:
         # Reaped while running (heartbeat missed); another worker may own it now.
