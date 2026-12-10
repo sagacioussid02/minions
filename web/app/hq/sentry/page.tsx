@@ -1,10 +1,18 @@
+import { SentryTargets } from "@/components/sentry/SentryTargets";
 import { SiteHealthPanel } from "@/components/sentry/SiteHealthPanel";
+import { sql } from "@/lib/db";
 import { listSiteHealth } from "@/lib/queries";
+import { loadSentryTargets } from "@/lib/sentry";
+import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
 export default async function SentryPage() {
-  const siteHealth = await listSiteHealth();
+  const tenant = await getCurrentTenant();
+  const [siteHealth, targets] = await Promise.all([
+    listSiteHealth(),
+    loadSentryTargets(sql(), tenant.tenant_id),
+  ]);
   const totalProjects = siteHealth.projects.length;
   const healthy = siteHealth.projects.filter((p) => p.ok).length;
 
@@ -24,7 +32,8 @@ export default async function SentryPage() {
               probed every 10 minutes.
             </p>
           </section>
-          <SiteHealthPanel initial={siteHealth} />
+          <SentryTargets targets={targets} />
+          <SiteHealthPanel initial={siteHealth} quietWhenEmpty={targets.length > 0} />
         </div>
       </main>
     </div>

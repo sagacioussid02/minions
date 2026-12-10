@@ -563,3 +563,25 @@ def test_a_submitted_proposal_with_a_failed_notification_says_so() -> None:
     assert handler(_job(JobKind.WEEKLY_PLANNING)) == (
         "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed"
     )
+
+
+def test_site_check_success_is_quiet_but_its_failure_is_not() -> None:
+    # A site_sentry tick runs every 10 minutes; "done" rows would bury rituals (#262).
+    store = FakeJobStore()
+    activity: list[ActivityEntry] = []
+    store.enqueue(_job(JobKind.SITE_SENTRY))
+    run_worker_once(
+        _deps(store, {JobKind.SITE_SENTRY: lambda j: "1 checks ok"}, activity=activity),
+        worker_id="w",
+    )
+    assert _only(store).status is JobStatus.SUCCEEDED
+    assert _only(store).outcome == "1 checks ok"
+    assert activity == []
+
+    def boom(_: Job) -> str:
+        raise RuntimeError("probe crashed")
+
+    store2 = FakeJobStore()
+    store2.enqueue(_job(JobKind.SITE_SENTRY, max_attempts=1))
+    run_worker_once(_deps(store2, {JobKind.SITE_SENTRY: boom}, activity=activity), worker_id="w")
+    assert [e.event for e in activity] == ["job_dead"]
