@@ -104,7 +104,8 @@ export async function applyDeploymentUpdate(db: Sql, update: DeploymentUpdate): 
       || jsonb_build_object(
         'production_url', ${update.url}::text,
         'production_url_source', 'deployment',
-        'production_url_seen_at', ${update.seenAt}::text,
+        -- ISO 8601 whatever the parameter is typed as (#269).
+        'production_url_seen_at', to_jsonb(${update.seenAt}::timestamptz),
         'target', 'generic'
       )
     )

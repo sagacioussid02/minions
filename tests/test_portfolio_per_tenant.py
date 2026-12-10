@@ -133,3 +133,72 @@ def test_load_tenant_manifests_skips_malformed_json_string(monkeypatch: pytest.M
     manifests = load_tenant_manifests()
     assert "11111111-1111-1111-1111-111111111111:corrupt" not in manifests
     assert "22222222-2222-2222-2222-222222222222:ok" in manifests
+
+
+# ---- #269: a deploy timestamp in Postgres text form hid the whole manifest ----
+
+PAGES_DEPLOY = {
+    "target": "generic",
+    "production_url": "https://minionsy.github.io/hello-minions/",
+    "production_url_source": "deployment",
+    "production_url_seen_at": "2026-12-09 21:17:23+00",  # as stored in production
+}
+
+
+def test_a_postgres_text_timestamp_still_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    _patch_connect(monkeypatch, [("t1", "acme", {**VALID_MANIFEST, "deploy": PAGES_DEPLOY})])
+    m = load_tenant_manifests()["t1:acme"]
+    assert m.deploy is not None
+    assert m.deploy.production_url_seen_at == datetime(2026, 12, 9, 21, 17, 23, tzinfo=UTC)
+
+
+def test_a_row_that_fails_to_load_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
+    from minions.config.portfolio_per_tenant import manifest_load_error
+
+    bad = {**VALID_MANIFEST, "deploy": {**PAGES_DEPLOY, "production_url_seen_at": "yesterday"}}
+    _patch_connect(monkeypatch, [("t1", "acme", bad), ("t1", "ok", VALID_MANIFEST)])
+    loaded = load_tenant_manifests()
+    assert "t1:acme" not in loaded
+    assert "t1:ok" in loaded
+    reason = manifest_load_error("t1", "acme")
+    assert reason is not None
+    assert "production_url_seen_at" in reason
+    assert manifest_load_error("t1", "ok") is None
+    assert manifest_load_error(None, "acme") is None
+
+    # The next clean load forgets the old failure.
+    _patch_connect(monkeypatch, [("t1", "acme", VALID_MANIFEST)])
+    load_tenant_manifests()
+    assert manifest_load_error("t1", "acme") is None
+
+
+def test_jobs_and_pr_sync_name_the_load_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import minions.config.portfolio_per_tenant as mod
+    from minions.scheduled.worker import _manifest_missing
+    from minions.sync import _manifest_missing as sync_missing
+
+    tenant = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+    monkeypatch.setattr(
+        mod, "_LOAD_ERRORS", {f"{tenant}:hello-minions": "deploy.production_url_seen_at; bad"}
+    )
+    assert sync_missing(tenant, "hello-minions", {}) == (
+        "tenant manifest for project 'hello-minions' failed to load: "
+        "deploy.production_url_seen_at; bad"
+    )
+
+    from uuid import UUID
+
+    from minions.jobs import Job, JobKind
+
+    job = Job(tenant_id=UUID(tenant), project="hello-minions", kind=JobKind.SCRUM, run_at=_now())
+    assert "failed to load: deploy.production_url_seen_at" in _manifest_missing(job)
+    other = Job(tenant_id=UUID(tenant), project="other", kind=JobKind.SCRUM, run_at=_now())
+    assert _manifest_missing(other) == "project 'other' not found in tenant manifests"
+
+
+def _now() -> Any:
+    from datetime import UTC, datetime
+
+    return datetime.now(tz=UTC)

@@ -264,6 +264,16 @@ def _notify_dead(deps: WorkerDeps, job: Job) -> None:
 # ---- handlers ---------------------------------------------------------------
 
 
+def _manifest_missing(job: Job) -> str:
+    """Why the job's manifest wasn't there: its load error if it had one (#269)."""
+    from minions.config.portfolio_per_tenant import manifest_load_error
+
+    broken = manifest_load_error(str(job.tenant_id) if job.tenant_id else None, job.project or "")
+    if broken:
+        return f"tenant manifest for project {job.project!r} failed to load: {broken}"
+    return f"project {job.project!r} not found in tenant manifests"
+
+
 def _manifest_key(job: Job) -> str:
     if not job.project:
         raise JobFailedError(f"{job.kind.value} job has no project")
@@ -294,7 +304,7 @@ def make_planning_handler(
         report = run_planning([key], str(job.id))
         outcomes = list(getattr(report, "outcomes", []))
         if not outcomes:
-            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+            raise JobFailedError(_manifest_missing(job))
         errors = [o for o in outcomes if o.status == "error"]
         if errors:
             raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
@@ -313,7 +323,7 @@ def make_scrum_handler(*, run_scrum: Callable[[list[str]], Any]) -> Handler:
         report = run_scrum([_manifest_key(job)])
         outcomes = list(getattr(report, "outcomes", []))
         if not outcomes:
-            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+            raise JobFailedError(_manifest_missing(job))
         errors = [o for o in outcomes if o.status == "error"]
         if errors:
             raise JobFailedError("; ".join(o.error or "scrum failed" for o in errors))

@@ -210,7 +210,9 @@ def record_deployment_url(tenant_id: UUID, project: str, found: FoundDeployment)
               || jsonb_build_object(
                 'production_url', %(url)s::text,
                 'production_url_source', 'deployment',
-                'production_url_seen_at', %(seen_at)s::text,
+                -- to_jsonb keeps ISO 8601; ::text gave "…+00", which the
+                -- model rejected and which hid the whole manifest (#269).
+                'production_url_seen_at', to_jsonb(%(seen_at)s::timestamptz),
                 'target', 'generic'
               )
             )
