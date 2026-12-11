@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +18,7 @@ from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
 from minions.models.agile import AgileRitualRecord
 from minions.models.decision import DecisionStatus
 from minions.models.manifest import load_active_manifests
+from minions.models.question import QuestionRecord
 from minions.questions.store_factory import QuestionStoreLike
 
 
@@ -92,8 +94,18 @@ def run_scrum(
                 else []
             )
             open_questions = [q for q in questions if q.live]
-            blockers = _blockers(decisions, runs, open_questions)
-            next_actions = _next_actions(decisions, runs, open_questions)
+            prior = _prior_blockers(agile_store, project)
+            items = _blocker_items(
+                decisions, runs, open_questions, now=now,
+                max_retries=manifest.flow_control.max_retries_per_pr,
+            )  # fmt: skip
+            if questions_store is not None and not dry_run:
+                # question-deadlines D6: a blocker the crew can't clear becomes
+                # the PO's question; one stuck three scrums running is judged now.
+                _raise_to_po(items, prior, open_questions, questions_store, lookup_name, now)
+                _judge_now(items, prior, questions_store, now)
+            blockers = [b.text for b in items]
+            next_actions = _next_actions(decisions, items)
             summary = _summary(lookup_name, decisions, runs, open_questions, blockers, next_actions)
             record = AgileRitualRecord(
                 project=project,
@@ -152,31 +164,167 @@ def run_scrum(
     )
 
 
-def _blockers(decisions, runs, open_questions) -> list[str]:
-    blockers: list[str] = []
+@dataclass
+class _Blocker:
+    text: str  # stable across scrums: compared with the last two
+    action: str  # who acts, and when
+    run: Any = None
+    question: QuestionRecord | None = None
+
+
+def _day(when: datetime | None) -> str:
+    return f"{when:%a %b} {when.day}" if when else "soon"
+
+
+def _question_action(q: QuestionRecord, now: datetime) -> str:
+    if q.judgment_queued_at is not None:
+        return "The PO's meeting is deciding it now; you'll be told and can override"
+    if q.asked_at is None:
+        return "The PO takes it on the next sweep and asks you"
+    if q.authority == "owner":
+        return f"With you (high risk); dropped on {_day(q.decide_at)} unless you answer"
+    if q.decide_at is not None and q.decide_at <= now:
+        return "The PO decides it on the next sweep"
+    return (
+        f"The PO asked you on {_day(q.asked_at)}; decides on {_day(q.decide_at)} unless you answer"
+    )
+
+
+def _blocker_items(
+    decisions: list[Any],
+    runs: list[Any],
+    open_questions: list[QuestionRecord],
+    *,
+    now: datetime,
+    max_retries: int = 2,
+) -> list[_Blocker]:
+    """Every blocker names who acts and when (question-deadlines D6)."""
+    items: list[_Blocker] = []
     for run in runs:
+        n = run.pr_number or "?"
+        owner = run.owner_agent_id or "The PR's engineer"
+        tries = f"retry {min(run.followup_attempts + 1, max_retries)} of {max_retries}"
         if run.ci_conclusion == "failure":
-            blockers.append(f"PR #{run.pr_number or '?'} has failing CI")
-        if run.review_status in {"changes_requested", "merge_blocked", "conflict_queued"}:
-            blockers.append(f"PR #{run.pr_number or '?'} review status is {run.review_status}")
+            items.append(_Blocker(f"PR #{n} has failing CI", f"{owner} is on it ({tries})", run))
+        if run.review_status == "changes_requested":
+            items.append(
+                _Blocker(f"PR #{n} has changes requested", f"{owner} is on it ({tries})", run)
+            )
+        elif run.review_status == "conflict_queued":
+            items.append(
+                _Blocker(f"PR #{n} has a merge conflict", f"{owner} rebases it ({tries})", run)
+            )
+        elif run.review_status == "merge_blocked":
+            items.append(
+                _Blocker(
+                    f"PR #{n} is crew-approved but blocked by branch protection",
+                    f"You: review and merge PR #{n}; only people merge past branch protection",
+                    run,
+                )
+            )
     for decision in decisions:
         if decision.status is DecisionStatus.PENDING:
-            blockers.append(f"Decision {str(decision.id)[:8]} is awaiting operator approval")
-    for question in open_questions[:3]:
-        blockers.append(f"Question {str(question.id)[:8]} is {question.status.value}")
-    return _dedupe(blockers)
+            items.append(
+                _Blocker(
+                    f"Decision {str(decision.id)[:8]} is waiting for your approval",
+                    f'You: approve or reject "{str(decision.summary)[:80]}" in HQ',
+                )
+            )
+    for q in open_questions[:5]:
+        items.append(
+            _Blocker(
+                f'Question {str(q.id)[:8]}: "{q.question.strip()[:100]}"',
+                _question_action(q, now),
+                question=q,
+            )
+        )
+    out: list[_Blocker] = []
+    seen: set[str] = set()
+    for item in items:
+        if item.text not in seen:
+            seen.add(item.text)
+            out.append(item)
+    return out
 
 
-def _next_actions(decisions, runs, open_questions) -> list[str]:
-    actions: list[str] = []
+def _prior_blockers(agile_store: AgileStoreLike, project: str) -> list[set[str]]:
+    """The blockers of this project's last two scrums, newest first."""
+    try:
+        rituals = [r for r in agile_store.list_rituals(project) if r.ritual == "scrum"]
+    except Exception:  # noqa: BLE001 - without history nothing is raised
+        return []
+    rituals.sort(key=lambda r: r.period_end, reverse=True)
+    return [set(r.blockers) for r in rituals[:2]]
+
+
+SCRUM_BLOCKER = "scrum-blocker:"
+
+
+def _raise_to_po(
+    items: list[_Blocker],
+    prior: list[set[str]],
+    open_questions: list[QuestionRecord],
+    questions_store: QuestionStoreLike,
+    project: str,
+    now: datetime,
+) -> None:
+    """A PR blocker seen in the last scrum too becomes the PO's question, so
+    the deadline clock applies to it. Once per blocker while it's live."""
+    if not prior:
+        return
+    live_keys = {q.context for q in open_questions if q.context}
+    for item in items:
+        if item.run is None or item.question is not None or item.text not in prior[0]:
+            continue
+        if "branch protection" in item.text:
+            continue  # already the owner's own action
+        key = f"{SCRUM_BLOCKER}{item.text}"
+        if key in live_keys:
+            continue
+        q = QuestionRecord(
+            project=project,
+            asker_role="scrum",
+            asker_agent_id=f"scrum@{project}",
+            target_role="product_owner",
+            question=(
+                f"{item.text} and the crew hasn't cleared it in two scrums. "
+                "Give it another round, narrow it, or close it?"
+            ),
+            context=key,
+            related_pr_url=item.run.pr_url,
+            created_at=now,
+        )
+        questions_store.save(q)
+        item.action = f"{item.action}; raised to the PO as question {str(q.id)[:8]}"
+
+
+def _judge_now(
+    items: list[_Blocker],
+    prior: list[set[str]],
+    questions_store: QuestionStoreLike,
+    now: datetime,
+) -> None:
+    """A question blocking three scrums running skips its remaining reminders:
+    the PO judges it on the next sweep (D6)."""
+    if len(prior) < 2:
+        return
+    for item in items:
+        q = item.question
+        if q is None or not all(item.text in p for p in prior):
+            continue
+        if q.authority != "po" or q.asked_at is None or q.judgment_queued_at is not None:
+            continue
+        if q.decide_at is not None and q.decide_at <= now:
+            continue
+        q.decide_at = now
+        questions_store.save(q)
+        item.action = "Blocked three scrums running: the PO decides it on the next sweep"
+
+
+def _next_actions(decisions: list[Any], items: list[_Blocker]) -> list[str]:
+    actions = [f"{b.text}: {b.action}" for b in items]
     if any(d.status is DecisionStatus.APPROVED for d in decisions):
-        actions.append("Engineer crew should pick up approved Decisions on the next execute sweep")
-    if any(r.ci_conclusion == "failure" for r in runs):
-        actions.append("Creator agent should inspect failed checks and queue or open a fix")
-    if any(r.review_status == "merge_blocked" for r in runs):
-        actions.append("Operator should review crew-approved PRs blocked by branch protection")
-    if open_questions:
-        actions.append("Product Owner or PM should answer open questions before planning more work")
+        actions.append("Engineer crew picks up approved Decisions on the next execute sweep")
     if not actions:
         actions.append("Product Owner should identify the next valuable sprint-sized improvement")
     return actions
@@ -190,14 +338,3 @@ def _summary(project, decisions, runs, open_questions, blockers, next_actions) -
         f"{len(open_questions)} open question(s). "
         f"Blockers: {len(blockers)}. Next: {next_actions[0]}"
     )
-
-
-def _dedupe(items: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        if item in seen:
-            continue
-        seen.add(item)
-        out.append(item)
-    return out

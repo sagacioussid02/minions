@@ -333,7 +333,7 @@ def test_scrum_records_blockers_and_next_actions(
     alpha = next(o for o in report.outcomes if o.project == "alpha")
     assert alpha.status == "recorded"
     assert any("failing CI" in b for b in alpha.blockers)
-    assert any("awaiting operator approval" in b for b in alpha.blockers)
+    assert any("waiting for your approval" in b for b in alpha.blockers)
     ritual = agile.list_rituals("alpha")[0]
     assert ritual.ritual == "scrum"
     assert "alpha scrum" in ritual.summary

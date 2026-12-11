@@ -26,6 +26,7 @@ function load(file, imports = {}) {
 const stub = new Proxy({}, { get: () => () => ({}) });
 const inbox = load("components/crew/QuestionsInbox.tsx", {
   react: { useState: () => ["", () => {}] },
+  "next/link": { __esModule: true, default: () => null },
   "@tanstack/react-query": stub,
   "react/jsx-runtime": { jsx: () => null, jsxs: () => null, Fragment: null },
 });
@@ -88,4 +89,14 @@ test("a crew decision says who decided and invites an override", () => {
   assert.equal(inbox.answerLabel(q), "override");
   assert.equal(inbox.answerLabel({ ...q, status: "dropped" }), "reopen");
   assert.equal(inbox.answerLabel({ ...q, status: "asked" }), "answer");
+});
+
+// D7: the inbox shows risk, who holds the question, and reminders sent.
+test("question facts name risk, holder and reminders", () => {
+  assert.deepEqual(
+    [...inbox.questionFacts({ ...base, risk: "high", authority: "owner", nudges_sent: 2 })],
+    ["high risk", "only you decide", "reminded 2×"],
+  );
+  assert.deepEqual([...inbox.questionFacts({ ...base, risk: "low", authority: "po", nudges_sent: 0 })], ["low risk"]);
+  assert.deepEqual([...inbox.questionFacts(base)], []);
 });

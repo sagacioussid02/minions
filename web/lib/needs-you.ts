@@ -25,7 +25,20 @@ export type NeedsYou = {
   nextRun: NextRun;
   /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
   platform: PlatformNote[];
+  /** Questions waiting on the owner and their deadlines (question-deadlines D7). */
+  questions: QuestionsWaiting;
 };
+
+export type QuestionsWaiting = {
+  total: number;
+  /** When the PO decides the next one, unless the owner answers (ISO). */
+  nextDecide: string | null;
+  /** High-risk ones only the owner can decide, and when the next is dropped. */
+  highRisk: number;
+  nextDrop: string | null;
+};
+
+const NO_QUESTIONS: QuestionsWaiting = { total: 0, nextDecide: null, highRisk: 0, nextDrop: null };
 
 // Events that mean something went wrong and may need the owner.
 export const FAILURE_EVENTS = [
@@ -93,6 +106,32 @@ export async function loadNeedsYou(
   // A missing incidents table (an older database) must not break Home.
   const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
 
+  const questionRows = (await db`
+    SELECT count(*)::int AS total,
+           min((payload->>'decide_at')::timestamptz)
+             FILTER (WHERE COALESCE(payload->>'authority', 'po') <> 'owner') AS next_decide,
+           count(*) FILTER (WHERE payload->>'authority' = 'owner')::int AS high_risk,
+           min((payload->>'decide_at')::timestamptz)
+             FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
+    FROM questions
+    WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
+  `.catch(() => [])) as Array<{
+    total: number;
+    next_decide: Date | string | null;
+    high_risk: number;
+    next_drop: Date | string | null;
+  }>;
+  const qr = questionRows[0];
+  const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
+  const questions: QuestionsWaiting = qr
+    ? {
+        total: Number(qr.total),
+        nextDecide: iso(qr.next_decide),
+        highRisk: Number(qr.high_risk),
+        nextDrop: iso(qr.next_drop),
+      }
+    : NO_QUESTIONS;
+
   const failure = failureRows[0];
   return {
     pending: pendingRows.slice(0, 3),
@@ -106,7 +145,37 @@ export async function loadNeedsYou(
       : null,
     nextRun,
     platform,
+    questions,
   };
+}
+
+function day(isoDate: string): string {
+  return new Date(isoDate).toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+/** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */
+export function questionsLine(q: QuestionsWaiting, now: Date = new Date()): string | null {
+  if (q.total === 0) return null;
+  const parts = [`${q.total} question${q.total === 1 ? "" : "s"}`];
+  if (q.nextDecide) {
+    parts.push(
+      new Date(q.nextDecide).getTime() <= now.getTime()
+        ? "the PO is deciding one now"
+        : `the PO decides the next one ${day(q.nextDecide)}`,
+    );
+  }
+  if (q.highRisk > 0) {
+    parts.push(
+      q.nextDrop
+        ? `${q.highRisk} high-risk drop${q.highRisk === 1 ? "s" : ""} ${day(q.nextDrop)}`
+        : `${q.highRisk} high-risk`,
+    );
+  }
+  return parts.join(" · ");
 }
 
 export function nextRunFromJob(

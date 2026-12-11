@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { describe } from "@/lib/activity-renderer";
-import { failureHref, type NeedsYou } from "@/lib/needs-you";
+import { failureHref, questionsLine, type NeedsYou } from "@/lib/needs-you";
 import type { CostSummary } from "@/lib/schemas";
 import type { SiteTile } from "@/lib/sentry";
 
@@ -57,7 +57,7 @@ export function NeedsYouStrip({
     <section
       id="needs-you"
       aria-label="Needs you"
-      className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${site ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}
+      className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${site ? "xl:grid-cols-6" : "xl:grid-cols-5"}`}
     >
       {platform.length > 0 && (
         <div
@@ -106,6 +106,19 @@ export function NeedsYouStrip({
               </li>
             )}
           </ul>
+        )}
+      </Tile>
+
+      <Tile
+        label="Questions for you"
+        tone={(data.questions?.highRisk ?? 0) > 0 ? "danger" : (data.questions?.total ?? 0) > 0 ? "attention" : "muted"}
+      >
+        {data.questions && questionsLine(data.questions) ? (
+          <Link href="/hq/crew#questions" className="block hover:text-[var(--accent)]">
+            {questionsLine(data.questions)}
+          </Link>
+        ) : (
+          <span className="text-[var(--text-muted)]">No questions waiting on you.</span>
         )}
       </Tile>
 

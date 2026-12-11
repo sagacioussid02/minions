@@ -69,7 +69,7 @@ Each chunk is one PR, based on main.
       note. The next meeting's PO and judge prompts include the project's
       recent corrections; two or more raise the risk floor to medium.
 - [ ] `risk` notes (a follow-up reverted, or an incident traced to it): needs
-      follow-ups linked to PRs; moved to chunk 4.
+      follow-ups linked to PRs; deferred past this change.
 - [x] Follow-ups reach the next sprint plan as planning guidance with the
       answers and drops (`questions/outcomes.py`), so they pass the normal
       approval gate. An override replaces the crew's decision there before
@@ -77,11 +77,17 @@ Each chunk is one PR, based on main.
 
 ## Chunk 4: Scrum and HQ (D6, D7)
 
-- [ ] Scrum next actions name an owner and a date; non-question blockers
-      become PO questions; three scrums in a row means judge now.
-- [ ] "Needs you" questions tile; the inbox shows clock, risk, authority,
-      the meeting record, Override and Reopen.
-- [ ] Meetings render `judgment` rituals.
+- [x] Scrum next actions name who acts ("You: ...", "{owner} is on it (retry
+      k of n)"). A PR blocker seen in two scrums in a row becomes a PO
+      question (`scrum-blocker:` context, deduped; branch protection stays
+      the owner's). A question blocking three scrums running is judged on the
+      next sweep (`decide_at = now`; PO authority only).
+- [x] "Needs you" questions tile (count, next PO decision, high-risk drop
+      date) linking to `/hq/crew#questions`; the inbox shows clock, risk,
+      authority, reminders sent, the meeting record, Override and Reopen.
+- [x] Meetings render `judgment` rituals (landed with chunk 3).
+- Moved: OVERRIDE email replies belong in the org repo (the email inbox
+  lives there). `risk` learning notes wait for follow-ups linked to PRs.
 
 ## Chunk 5: The backlog (D8)
 
