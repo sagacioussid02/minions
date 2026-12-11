@@ -91,6 +91,20 @@ Each chunk is one PR, based on main.
 
 ## Chunk 5: The backlog (D8)
 
-- [ ] `minions questions triage [--apply]`: dry run by default; one digest;
-      5 meetings a day per tenant.
-- [ ] Run it on production with the owner's go-ahead.
+- [x] The backlog goes through `minions questions sweep [--apply]` (dry run
+      by default) rather than a separate `triage` command: it is the same
+      D2 pass, and it already sends one email per workspace. Meetings are
+      capped at 5 a day per workspace (`MINIONS_JUDGMENT_MAX_PER_DAY`); past
+      the cap the PO waits for the next day's budget.
+- [x] Ran on production when the owner turned on `MINIONS_QUESTION_SWEEP`:
+      the 2026-12-11 06:59 UTC sweep withdrew 37 of the backlog questions
+      (PR merged or closed; 39 withdrawn in all).
+- [ ] The 3 still live (one escalated, two open) are asked in one email
+      once the product dispatcher can send Gmail. Every send from it has
+      dropped (`SMTPServerDisconnected`) since `MINIONS_OWNER_EMAIL` was set
+      on 2026-12-10; before that it fell back to the console. The sweep saves
+      nothing when its email fails, so it retries every pass. Gmail errors
+      now name the step that failed (connect, login, send).
+- [ ] Each first-ask entry carrying the PO's likely call and the judge's
+      provisional risk: not built. The owner-only check marks risk before
+      any model runs; the rest is scored at the meeting.

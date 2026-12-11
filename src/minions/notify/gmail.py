@@ -37,6 +37,13 @@ from minions.models.decision import Decision
 
 logger = logging.getLogger(__name__)
 
+_HINTS = {
+    "login": (
+        ". Check the App Password was generated for the sending address "
+        "(MINIONS_OWNER_EMAIL or the portfolio owner)."
+    ),
+}
+
 
 class GmailNotifier:
     """Sends approval and resolution emails via Gmail SMTP."""
@@ -103,15 +110,24 @@ class GmailNotifier:
         if self._smtp_send is not None:
             self._smtp_send(msg)
             return
+        stage = "connect"
         try:
-            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT) as server:
+            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT, timeout=30) as server:
+                stage = "login"
                 server.login(self.smtp_user, self.smtp_password)
+                stage = "send"
                 server.send_message(msg)
         except smtplib.SMTPAuthenticationError as e:
             raise RuntimeError(
                 "Gmail SMTP auth failed — check that the App Password is correct and "
                 "2FA is enabled on the account. Generate a new one at "
                 "https://myaccount.google.com/apppasswords."
+            ) from e
+        except (smtplib.SMTPException, OSError) as e:
+            # Name the step, so a dropped connection says whether Gmail refused
+            # the account (login) or the message (send). Never the password.
+            raise RuntimeError(
+                f"Gmail SMTP failed at {stage} ({type(e).__name__}: {e}){_HINTS.get(stage, '')}"
             ) from e
 
     def _compose_approval(
