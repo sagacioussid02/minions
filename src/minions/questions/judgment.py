@@ -42,8 +42,8 @@ from minions.models.question import QuestionRecord, QuestionStatus, Risk
 
 logger = logging.getLogger(__name__)
 
-PO, DA, JUDGE = "product_owner", "devils_advocate", "principal_engineer"
-SEAT_NAMES = {PO: "Product Owner", DA: "Devil's Advocate", JUDGE: "Judge"}
+PO, DA, JUDGE, CTO = "product_owner", "devils_advocate", "principal_engineer", "cto"
+SEAT_NAMES = {PO: "Product Owner", DA: "Devil's Advocate", JUDGE: "Judge", CTO: "CTO"}
 CREW = "judgment"
 
 MAX_OUTPUT_TOKENS = 1_200
@@ -134,6 +134,17 @@ class Ruling(BaseModel):
         return str(v).lower().strip()
 
 
+class CtoReply(BaseModel):
+    """The CTO's one job (D5): a lower-risk step, or a note to the owner."""
+
+    step: str = Field(default="", max_length=2_000)
+    rationale: str = Field(default="", max_length=3_000)
+    follow_ups: list[str] = Field(default_factory=list)
+    options: list[str] = Field(default_factory=list)
+    pick: str = ""
+    costs: str = ""
+
+
 class MeetingError(RuntimeError):
     """A seat's reply could not be read; the meeting can't decide."""
 
@@ -162,6 +173,8 @@ class MeetingResult:
     ruling: Ruling | None = None
     turns: list[Turn] = field(default_factory=list)
     cost_usd: float = 0.0
+    decided_by: str = PO
+    recommendation: str | None = None
 
 
 def max_risk(*risks: str | None) -> Risk:
@@ -216,7 +229,19 @@ def _question_block(q: QuestionRecord) -> str:
     return "\n".join(lines)
 
 
-def _po_messages(q: QuestionRecord, state: str) -> list[dict[str, str]]:
+def _corrections_block(corrections: list[str]) -> str:
+    if not corrections:
+        return ""
+    lines = "\n".join(f"- {c[:300]}" for c in corrections[:5])
+    return (
+        "\n\nThe owner overrode earlier crew decisions in this project. Learn from "
+        f"these; don't repeat the call they corrected:\n{lines}"
+    )
+
+
+def _po_messages(
+    q: QuestionRecord, state: str, corrections: list[str] | None = None
+) -> list[dict[str, str]]:
     system = textwrap.dedent(
         f"""\
         You are the Product Owner. The owner was asked this question three
@@ -234,14 +259,21 @@ def _po_messages(q: QuestionRecord, state: str) -> list[dict[str, str]]:
         changes scope; high = money, credentials, legal, security, data
         deletion, the project's goals or target users, or not reversible."""
     )
-    user = f"{_question_block(q)}\n\n<state>\n{state[:MAX_STATE_CHARS]}\n</state>"
+    user = (
+        f"{_question_block(q)}\n\n<state>\n{state[:MAX_STATE_CHARS]}\n</state>"
+        + _corrections_block(corrections or [])
+    )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
 def _revise_messages(
-    q: QuestionRecord, state: str, first: Proposal, challenge: Challenge
+    q: QuestionRecord,
+    state: str,
+    first: Proposal,
+    challenge: Challenge,
+    corrections: list[str] | None = None,
 ) -> list[dict[str, str]]:
-    msgs = _po_messages(q, state)
+    msgs = _po_messages(q, state, corrections)
     msgs.append({"role": "assistant", "content": first.model_dump_json()})
     msgs.append(
         {
@@ -281,7 +313,11 @@ def _da_messages(q: QuestionRecord, state: str, proposal: Proposal) -> list[dict
 
 
 def _judge_messages(
-    q: QuestionRecord, proposal: Proposal, challenge: Challenge, floor: str | None
+    q: QuestionRecord,
+    proposal: Proposal,
+    challenge: Challenge,
+    floor: str | None,
+    corrections: list[str] | None = None,
 ) -> list[dict[str, str]]:
     system = textwrap.dedent(
         f"""\
@@ -307,7 +343,36 @@ def _judge_messages(
         f"{_question_block(q)}\n\n"
         f"Risk floor set before this meeting: {floor or 'none'}\n"
         f"Proposal:\n{proposal.model_dump_json()}\n\n"
-        f"Devil's Advocate:\n{challenge.model_dump_json()}"
+        f"Devil's Advocate:\n{challenge.model_dump_json()}" + _corrections_block(corrections or [])
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _cto_messages(q: QuestionRecord, state: str, meeting: MeetingResult) -> list[dict[str, str]]:
+    system = textwrap.dedent(
+        f"""\
+        You are the CTO. The Product Owner's meeting would not decide this
+        question. You have one job: find a smaller, lower-risk step that
+        unblocks the work without settling the risky part (for example "ship
+        text-only ingestion behind a flag; decide on PDF later"). If there is
+        none, write the owner a recommendation instead.
+
+        {_RULES}
+
+        JSON fields: step (the lower-risk step, or "" if there is none),
+        rationale, follow_ups (list), options (list of the owner's choices),
+        pick (the crew's recommended option), costs (what each option costs
+        in work or money, one line)."""
+    )
+    record = [f"Why the meeting escalated: {meeting.reason}"]
+    if meeting.proposal is not None:
+        record.append(f"The PO proposed: {meeting.proposal.decision}")
+    if meeting.challenge is not None:
+        record.append(f"Devil's Advocate: {meeting.challenge.strongest_objection}")
+    if meeting.ruling is not None:
+        record.append(f"Judge: {_say_ruling(meeting.ruling)}")
+    user = f"{_question_block(q)}\n\n<state>\n{state[:MAX_STATE_CHARS]}\n</state>\n\n" + "\n".join(
+        record
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -346,6 +411,7 @@ def hold_meeting(
     worst_case_usd: Callable[[str], float],
     floor: Risk | None = None,
     cap_usd: float | None = None,
+    corrections: list[str] | None = None,
 ) -> MeetingResult:
     """Run the three seats. Never raises for a model's content; a provider
     outage propagates so the job retries."""
@@ -370,13 +436,15 @@ def hold_meeting(
     proposal: Proposal | None = None
     challenge: Challenge | None = None
     try:
-        proposal = _parse(Proposal, ask(PO, _po_messages(q, state)), PO)
+        proposal = _parse(Proposal, ask(PO, _po_messages(q, state, corrections)), PO)
         turns.append(Turn(PO, _say_proposal(proposal)))
         challenge = _parse(Challenge, ask(DA, _da_messages(q, state, proposal)), DA)
         turns.append(Turn(DA, _say_challenge(challenge)))
         if challenge.verdict != "support":
             proposal = _parse(
-                Proposal, ask(PO, _revise_messages(q, state, proposal, challenge)), PO
+                Proposal,
+                ask(PO, _revise_messages(q, state, proposal, challenge, corrections)),
+                PO,
             )
             turns.append(Turn(PO, _say_proposal(proposal)))
             challenge = _parse(Challenge, ask(DA, _da_messages(q, state, proposal)), DA)
@@ -386,7 +454,9 @@ def hold_meeting(
                 "the Devil's Advocate still opposes after the revision round",
                 proposal.risk, proposal=proposal, challenge=challenge,
             )  # fmt: skip
-        ruling = _parse(Ruling, ask(JUDGE, _judge_messages(q, proposal, challenge, floor)), JUDGE)
+        ruling = _parse(
+            Ruling, ask(JUDGE, _judge_messages(q, proposal, challenge, floor, corrections)), JUDGE
+        )
         turns.append(Turn(JUDGE, _say_ruling(ruling)))
     except OverBudgetError as e:
         return stop(str(e), proposal.risk if proposal else None,
@@ -416,6 +486,81 @@ def hold_meeting(
     )  # fmt: skip
 
 
+def hold_cto(
+    q: QuestionRecord,
+    meeting: MeetingResult,
+    *,
+    state: str,
+    call: Call,
+    worst_case_usd: Callable[[str], float],
+    floor: Risk | None = None,
+    cap_usd: float | None = None,
+) -> MeetingResult:
+    """The CTO's step after an escalated meeting (D5): a lower-risk step the
+    judge re-scores with the same rubric, or a recommendation to the owner.
+    Its own cap; the meeting's turns and cost carry over."""
+    cap = meeting_cap_usd() if cap_usd is None else cap_usd
+    turns = list(meeting.turns)
+    spent = 0.0
+
+    def ask(seat: str, messages: list[dict[str, str]]) -> str:
+        nonlocal spent
+        cost = worst_case_usd(seat)
+        if spent + cost > cap:
+            raise OverBudgetError(f"the CTO step reached its ${cap:.2f} cap")
+        spent += cost
+        return call(seat, messages)
+
+    def to_owner(reason: str, risk: str | None, note: str | None) -> MeetingResult:
+        return MeetingResult(
+            "escalated", reason, max_risk(floor, meeting.risk, risk),
+            meeting.risk_reason, proposal=meeting.proposal, challenge=meeting.challenge,
+            ruling=meeting.ruling, turns=turns, cost_usd=meeting.cost_usd + spent,
+            recommendation=note,
+        )  # fmt: skip
+
+    try:
+        reply = _parse(CtoReply, ask(CTO, _cto_messages(q, state, meeting)), CTO)
+    except (OverBudgetError, MeetingError) as e:
+        return to_owner(f"{meeting.reason}; the CTO step failed: {e}", None, None)
+    note_lines = [f"Options: {'; '.join(reply.options)}" if reply.options else ""]
+    if reply.pick:
+        note_lines.append(f"The crew's pick: {reply.pick}")
+    if reply.costs:
+        note_lines.append(f"What each costs: {reply.costs}")
+    note = "\n".join(x for x in note_lines if x) or None
+    step = reply.step.strip()
+    turns.append(
+        Turn(
+            CTO,
+            f"Lower-risk step: {step}\nWhy: {reply.rationale}"
+            if step
+            else (note or "No lower-risk step; the owner decides."),
+        )  # fmt: skip
+    )
+    if not step or acts_around_gates(" ".join([step, *reply.follow_ups])):
+        return to_owner(meeting.reason, None, note)
+
+    proposal = Proposal(
+        decision=step, rationale=reply.rationale, follow_ups=reply.follow_ups,
+        risk="medium", risk_reason="the CTO's lower-risk step",
+    )  # fmt: skip
+    challenge = meeting.challenge or Challenge(verdict="support")
+    try:
+        ruling = _parse(Ruling, ask(JUDGE, _judge_messages(q, proposal, challenge, floor)), JUDGE)
+    except (OverBudgetError, MeetingError) as e:
+        return to_owner(f"{meeting.reason}; the CTO's step could not be judged: {e}", None, note)
+    turns.append(Turn(JUDGE, _say_ruling(ruling)))
+    risk = max_risk(floor, ruling.risk)
+    if risk == "high" or ruling.verdict != "decide" or not ruling.objections_answered:
+        return to_owner(f"{meeting.reason}; the CTO's step was judged {ruling.risk}", risk, note)
+    return MeetingResult(
+        "decided", ruling.reason, risk, ruling.risk_reason, proposal=proposal,
+        challenge=challenge, ruling=ruling, turns=turns, cost_usd=meeting.cost_usd + spent,
+        decided_by=CTO,
+    )  # fmt: skip
+
+
 # ---- applying the outcome --------------------------------------------------------
 
 
@@ -440,11 +585,13 @@ def apply_result(
         q.status = QuestionStatus.DECIDED
         q.decision = result.proposal.decision
         q.answer = result.proposal.decision
-        q.answered_by = "product_owner"
+        q.answered_by = result.decided_by
+        q.decided_by = result.decided_by
         q.answered_at = now
         return
     # Back to the owner with a fresh clock: reminders at 24 h and 72 h, then
-    # dropped. The CTO's lower-risk step joins in chunk 3.
+    # dropped (D5). The CTO already looked for a lower-risk step.
+    q.recommendation = result.recommendation
     q.status = QuestionStatus.ASKED
     q.authority = "owner"
     q.risk = "high" if result.risk == "high" else result.risk
@@ -456,11 +603,13 @@ def apply_result(
 
 
 def compose_email(q: QuestionRecord, result: MeetingResult) -> tuple[str, str]:
-    """What the owner hears after the meeting (D5b; the low-risk digest is chunk 3)."""
+    """What the owner hears after the meeting (D5b). Low-risk decisions wait
+    for the daily digest instead (see ``compose_digest``)."""
     lines = [f"Project: {q.project}", f"Question: {q.question.strip()[:500]}", ""]
     if result.outcome == "decided" and result.proposal is not None:
         p = result.proposal
-        subject = f"[minions/{q.project}] The PO decided: {q.question.strip()[:60]}"
+        who = "The CTO" if result.decided_by == CTO else "The PO"
+        subject = f"[minions/{q.project}] {who} decided: {q.question.strip()[:60]}"
         lines += [
             f"Decision ({result.risk} risk): {p.decision}",
             f"Why: {p.rationale}",
@@ -488,6 +637,8 @@ def compose_email(q: QuestionRecord, result: MeetingResult) -> tuple[str, str]:
             lines.append(f"The PO's proposal was: {result.proposal.decision}")
         if result.challenge and result.challenge.strongest_objection:
             lines.append(f"Devil's advocate: {result.challenge.strongest_objection}")
+        if result.recommendation:
+            lines += ["", "The CTO's recommendation:", result.recommendation]
         lines += [
             "",
             f"Only you can decide it now. If you don't answer by {due}, it is dropped and "
@@ -511,6 +662,8 @@ class JudgmentDeps:
     send: Callable[[str, str], None]  # subject, body: to this workspace's owner
     record_turns: Callable[[str, QuestionRecord, list[Turn]], None]  # run id, question, turns
     owner_deadline: timedelta = timedelta(hours=96)
+    # The owner's past overrides in this project, newest first (D5b learning).
+    corrections_for: Callable[[QuestionRecord], list[str]] = lambda _q: []
 
 
 class WaitForBudgetError(RuntimeError):
@@ -528,20 +681,32 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
         return f"skipped: question is {q.status.value} (held by {q.authority or 'nobody'})"
 
     count, usd = deps.spent_today(now)
-    worst = sum(deps.worst_case_usd(s) for s in (PO, DA, PO, DA, JUDGE))
-    if count >= daily_meetings() or usd + min(worst, meeting_cap_usd()) > daily_cap_usd():
+    meeting_worst = sum(deps.worst_case_usd(s) for s in (PO, DA, PO, DA, JUDGE))
+    cto_worst = sum(deps.worst_case_usd(s) for s in (CTO, JUDGE))
+    worst = min(meeting_worst, meeting_cap_usd()) + min(cto_worst, meeting_cap_usd())
+    if count >= daily_meetings() or usd + worst > daily_cap_usd():
         raise WaitForBudgetError(f"today's meeting cap is reached ({count} meetings, ${usd:.2f})")
 
     run_id = f"judgment-{q.id}-{now:%Y%m%d%H%M}"
     floor: Risk | None = q.risk
+    corrections = deps.corrections_for(q)
+    if len(corrections) >= 2:
+        # Overridden twice here: score at least one level higher (D5b).
+        floor = max_risk(floor, "medium")
     reason = owner_only_reason(q)
-    if reason is not None:  # high before any model runs
+    if reason is not None:  # high before any model runs; no PO or CTO decides it
         result = MeetingResult("escalated", f"high risk: {reason}", "high", reason)
     else:
+        state = deps.state_for(q)
         result = hold_meeting(
-            q, state=deps.state_for(q), call=deps.call,
-            worst_case_usd=deps.worst_case_usd, floor=floor,
+            q, state=state, call=deps.call, worst_case_usd=deps.worst_case_usd,
+            floor=floor, corrections=corrections,
         )  # fmt: skip
+        if result.outcome == "escalated":
+            result = hold_cto(
+                q, result, state=state, call=deps.call,
+                worst_case_usd=deps.worst_case_usd, floor=floor,
+            )  # fmt: skip
     apply_result(q, result, now=now, run_id=run_id, owner_deadline=deps.owner_deadline)
     deps.save(q)
     if result.turns:
@@ -549,10 +714,13 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
             deps.record_turns(run_id, q, result.turns)
         except Exception as e:  # noqa: BLE001 - the question holds the record
             logger.warning("meeting transcript for %s failed: %s", q.id, e)
-    try:
-        deps.send(*compose_email(q, result))
-    except Exception as e:  # noqa: BLE001 - the outcome is saved; HQ shows it
-        logger.warning("meeting email for %s failed: %s", q.id, e)
+    if result.outcome == "decided" and result.risk == "low":
+        pass  # goes out in the daily digest (the sweep), not on its own
+    else:
+        try:
+            deps.send(*compose_email(q, result))
+        except Exception as e:  # noqa: BLE001 - the outcome is saved; HQ shows it
+            logger.warning("meeting email for %s failed: %s", q.id, e)
     return (
         f"{result.outcome} ({result.risk} risk, ${result.cost_usd:.2f} reserved): {result.reason}"
     )
@@ -560,8 +728,12 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
 
 # ---- production wiring -----------------------------------------------------------
 
-_SEAT_ROLES = {PO: "product_owner", DA: "devils_advocate", JUDGE: "principal_engineer"}
-_ROLE_IN_CONVERSATION: dict[str, Any] = {PO: "pitch", DA: "rebuttal", JUDGE: "synthesis"}
+_SEAT_ROLES = {
+    PO: "product_owner", DA: "devils_advocate", JUDGE: "principal_engineer", CTO: "cto",
+}  # fmt: skip
+_ROLE_IN_CONVERSATION: dict[str, Any] = {
+    PO: "pitch", DA: "rebuttal", JUDGE: "synthesis", CTO: "other",
+}  # fmt: skip
 _PROMPT_TOKENS = 7_000  # the largest prompt this module builds, over-counted
 
 
@@ -748,3 +920,43 @@ def transcript_recorder(tenant_id: str) -> Callable[[str, QuestionRecord, list[T
         )
 
     return record
+
+
+# ---- the daily digest (D5b) -------------------------------------------------------
+
+
+def compose_digest(decided: list[QuestionRecord]) -> tuple[str, str]:
+    """One email for a workspace's low-risk decisions since the last digest."""
+    n = len(decided)
+    subject = f"[minions] The crew decided {n} low-risk question{'s' if n != 1 else ''}"
+    lines = [
+        "These questions waited four days without an answer, so the crew decided them.",
+        "Each was low risk and survived the devil's advocate. Answer any of them to",
+        "override it: HQ → Crew → Questions.",
+        "",
+    ]
+    for q in decided:
+        who = "CTO" if q.decided_by == CTO else "PO"
+        lines += [
+            f"[{q.project}] {q.question.strip()[:200]}",
+            f"  {who} decided: {q.decision}",
+        ]
+        if q.devils_advocate:
+            lines.append(f"  Devil's advocate: {q.devils_advocate[:200]}")
+        lines += [f'  Override: `minions questions answer {q.id} -a "..."`', ""]
+    return subject, "\n".join(lines).rstrip() + "\n"
+
+
+def correction_fact(q: QuestionRecord) -> str:
+    """The learning note an override leaves for the PO and the judge."""
+    return (
+        f'On "{q.question.strip()[:160]}" the crew decided "{(q.overridden_decision or "")[:160]}"; '
+        f'the owner overrode it with "{(q.answer or "")[:200]}".'
+    )
+
+
+def pattern_fact(q: QuestionRecord) -> str:
+    return (
+        f'On "{q.question.strip()[:160]}" the crew decided "{(q.decision or "")[:200]}" '
+        f"at {q.risk or 'unknown'} risk and the owner let it stand."
+    )

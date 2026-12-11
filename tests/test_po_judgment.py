@@ -14,6 +14,7 @@ from minions.jobs.models import Job, JobKind, po_judgment_key
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.questions import judgment as jm
 from minions.questions.judgment import (
+    CTO,
     DA,
     JUDGE,
     PO,
@@ -231,11 +232,12 @@ class Workspace:
 
 
 def test_decided_question_records_the_meeting_and_tells_the_owner() -> None:
-    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling()]})
+    # Medium risk: emailed at once (low risk waits for the daily digest, chunk 3).
+    seats = Seats(**{PO: [proposal(risk="medium")], DA: [challenge()], JUDGE: [ruling()]})
     w = Workspace(_q(), seats)
     out = w.run()
     q = w.saved[-1]
-    assert out.startswith("decided (low risk")
+    assert out.startswith("decided (medium risk")
     assert q.status is QuestionStatus.DECIDED and q.answered_by == "product_owner"
     assert q.decision == q.answer == "Ship the email flow first; defer SSO."
     assert q.devils_advocate == "SSO users exist" and q.judge_verdict
@@ -247,7 +249,12 @@ def test_decided_question_records_the_meeting_and_tells_the_owner() -> None:
 
 
 def test_escalated_question_goes_back_to_the_owner_with_a_fresh_clock() -> None:
-    seats = Seats(**{PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")]})
+    # The CTO finds no lower-risk step (chunk 3), so the owner decides.
+    no_step = json.dumps({"step": "", "options": ["A", "B"], "pick": "A"})
+    seats = Seats(**{
+        PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")],
+        CTO: [no_step],
+    })  # fmt: skip
     w = Workspace(_q(), seats)
     w.run()
     q = w.saved[-1]

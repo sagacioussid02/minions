@@ -73,6 +73,11 @@ function AnswerForm({ q }: { q: Question }) {
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
       {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
+      {q.recommendation && q.status !== "decided" && (
+        <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
+          CTO&apos;s recommendation: {q.recommendation}
+        </p>
+      )}
       <div className="flex gap-2">
         <input
           value={answer}
@@ -86,7 +91,7 @@ function AnswerForm({ q }: { q: Question }) {
           disabled={!answer.trim() || send.isPending}
           className="rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-3 text-xs uppercase tracking-wider disabled:opacity-40"
         >
-          {send.isPending ? "…" : "answer"}
+          {send.isPending ? "…" : answerLabel(q)}
         </button>
       </div>
       {send.isError && (
@@ -100,6 +105,10 @@ function AnswerForm({ q }: { q: Question }) {
 
 /** What happens if the owner stays silent (question-deadlines D1). Null before the PO asks. */
 export function questionClock(q: Question, now: Date = new Date()): string | null {
+  if (q.status === "decided") {
+    const who = q.decided_by === "cto" ? "The CTO" : "The Product Owner";
+    return `${who} decided: ${q.decision ?? "(see the meeting)"}. Answer to override it.`;
+  }
   if (q.status === "dropped") {
     return `Dropped: ${q.dropped_reason ?? "no answer in time"}. Answer it to reopen.`;
   }
@@ -115,4 +124,11 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   return late
     ? "The Product Owner is deciding this now. You'll be told and can override."
     : `The Product Owner decides on ${day} unless you answer.`;
+}
+
+/** The button says what answering does: override a crew decision, reopen a drop. */
+export function answerLabel(q: Question): string {
+  if (q.status === "decided") return "override";
+  if (q.status === "dropped") return "reopen";
+  return "answer";
 }

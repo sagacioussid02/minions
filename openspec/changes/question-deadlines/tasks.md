@@ -50,17 +50,30 @@ Each chunk is one PR, based on main.
   - the judge can't lower risk;
   - the cap;
   - no merge.
-- [ ] Follow-ups are recorded on the question but not yet filed as work;
-      that lands with chunk 3's override (which cancels unstarted ones).
+- [x] Follow-ups are recorded on the question (planned through chunk 3).
 
 ## Chunk 3: Higher authority, telling the owner, learning (D5, D5b)
 
-- [ ] CTO step: a lower-risk alternative re-judged, or a recommendation to
-      the owner with the same nudges; drop and tell.
-- [ ] Decision email (medium) and daily digest (low); HQ Override and
-      Reopen; `OVERRIDE` email replies where the inbox is configured.
-- [ ] Learning records: pattern, correction, risk; the next meeting's
-      prompts include recent corrections.
+- [x] CTO step: after an escalated meeting (never for owner-only topics),
+      one CTO call looks for a lower-risk step; the judge re-scores it with
+      the same rubric, and low or medium means `decided` by the CTO.
+      Otherwise the owner gets the CTO's recommendation (options, pick,
+      costs) with the same reminders, then the question is dropped.
+- [x] Decision email (medium) and daily digest (low, at most one a day per
+      workspace); HQ Override (answering a decided question) and Reopen
+      (answering a dropped one).
+- [ ] `OVERRIDE` email replies where the inbox is configured: moved to
+      chunk 4 (needs a signed token per question in the email).
+- [x] Learning records: an override is a `correction` note
+      (`kind="preference"`); a decision that stood for 7 days is a `pattern`
+      note. The next meeting's PO and judge prompts include the project's
+      recent corrections; two or more raise the risk floor to medium.
+- [ ] `risk` notes (a follow-up reverted, or an incident traced to it): needs
+      follow-ups linked to PRs; moved to chunk 4.
+- [x] Follow-ups reach the next sprint plan as planning guidance with the
+      answers and drops (`questions/outcomes.py`), so they pass the normal
+      approval gate. An override replaces the crew's decision there before
+      anything starts.
 
 ## Chunk 4: Scrum and HQ (D6, D7)
 

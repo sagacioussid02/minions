@@ -30,15 +30,22 @@ export async function POST(req: NextRequest) {
   }
 
   const db = sql();
+  // question-deadlines D5b: answering a crew decision overrides it (the sweep
+  // turns that into the PO's correction note); answering a dropped question
+  // reopens it. SET reads the row's old status and payload.
+  const at = new Date().toISOString();
   const updated = (await db`
     UPDATE questions
     SET status = 'answered',
-        payload = payload || jsonb_build_object(
-          'status', 'answered', 'answer', ${answer}::text, 'answered_by', 'operator'::text,
-          'answered_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-        )
+        payload = payload || jsonb_build_object('status', 'answered', 'answer', ${answer}::text,
+            'answered_by', 'operator'::text, 'answered_at', ${at}::text)
+          || CASE status
+               WHEN 'decided' THEN jsonb_build_object('overridden_at', ${at}::text,
+                 'overridden_decision', COALESCE(payload->>'decision', payload->>'answer'))
+               WHEN 'dropped' THEN jsonb_build_object('reopened_at', ${at}::text)
+               ELSE '{}'::jsonb END
     WHERE id = ${questionId} AND tenant_id = ${tenant.tenant_id}
-      AND status IN ('open', 'escalated', 'asked', 'dropped')
+      AND status IN ('open', 'escalated', 'asked', 'dropped', 'decided')
     RETURNING payload->>'context' AS context
   `) as { context: string | null }[];
   if (updated.length === 0) {

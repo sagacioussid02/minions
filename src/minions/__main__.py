@@ -1652,6 +1652,7 @@ def cron_weekly(
         sprints_path=SPRINTS_PATH,
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        question_outcomes=_question_outcomes,
     )
     rprint(
         f"\n[bold]Weekly planning sweep[/bold] — "
@@ -1778,6 +1779,7 @@ def bootstrap_tenant(
             sprints_path=SPRINTS_PATH,
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            question_outcomes=_question_outcomes,
         )
         rprint(
             f"\n[bold]Tenant bootstrap[/bold] {tenant_id} — "
@@ -1960,6 +1962,7 @@ def worker(
             sprints_path=SPRINTS_PATH,
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            question_outcomes=_question_outcomes,
             source_job_id=source_job_id,
         )
 
@@ -2200,6 +2203,63 @@ def _queue_judgment(tenant_id: str, question: Any) -> None:
     )
 
 
+def _question_outcomes(manifest: Manifest) -> list[Any]:
+    """Settled questions for one project, read with its own tenant id
+    (question-deadlines D5b). The founder's projects carry none, so they use
+    MINIONS_FOUNDER_TENANT_ID; without it there is nothing safe to read."""
+    from minions.db.connection import has_database_url
+    from minions.questions.outcomes import read_outcomes
+
+    tenant = manifest.tenant_id or os.environ.get("MINIONS_FOUNDER_TENANT_ID")
+    if not tenant or not has_database_url():
+        return []
+    return read_outcomes(str(tenant), manifest.name)
+
+
+_CORRECTION_SOURCE = "question_override"
+_PATTERN_SOURCE = "question_decision"
+
+
+def _question_learning(tenant_id: str, question: Any, kind: str) -> None:
+    """The PO's learning note from one meeting outcome (question-deadlines
+    D5b), written under the question's own tenant."""
+    from minions.db.connection import tenant_scope
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.models.learning import AgentLearningRecord
+    from minions.questions.judgment import correction_fact, pattern_fact
+
+    correction = kind == "correction"
+    record = AgentLearningRecord(
+        agent_id=f"product_owner@{question.project}",
+        role="product_owner",
+        project=question.project,
+        kind="preference" if correction else "product",
+        fact=correction_fact(question) if correction else pattern_fact(question),
+        source_type=_CORRECTION_SOURCE if correction else _PATTERN_SOURCE,
+        source_id=str(question.id),
+        confidence="high" if correction else "medium",
+    )
+    with tenant_scope(tenant_id):
+        make_agent_learning_store(AGENT_LEARNING_PATH).save(record)
+
+
+def _question_corrections(question: Any) -> list[str]:
+    """The owner's past overrides in this project, newest first. Runs inside
+    the job's tenant scope."""
+    from minions.learning.store_factory import make_agent_learning_store
+
+    try:
+        records = make_agent_learning_store(AGENT_LEARNING_PATH).list_relevant(
+            role="product_owner", project=question.project, kind="preference", limit=200,
+            include_global=False,
+        )  # fmt: skip
+    except Exception:  # noqa: BLE001 - learning is best-effort
+        return []
+    mine = [r for r in records if r.source_type == _CORRECTION_SOURCE]
+    mine.sort(key=lambda r: r.created_at, reverse=True)
+    return [r.fact for r in mine[:10]]
+
+
 def _po_judgment(tenant_id: Any, question_id: str) -> str:
     """Run one judged meeting inside the job's tenant scope (D4)."""
     from datetime import UTC, datetime
@@ -2250,6 +2310,7 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
         spent_today=spent_today_sql,
         send=lambda subject, body: _question_send(tid, subject, body),
         record_turns=transcript_recorder(tid),
+        corrections_for=_question_corrections,
     )
     return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
 
@@ -2283,6 +2344,7 @@ def _run_question_sweep() -> None:
             send=_question_send,
             record=append_activity,
             queue_judgment=_queue_judgment,
+            learn=_question_learning,
         )
     except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
         rprint(f"[yellow]Question sweep failed:[/yellow] {type(e).__name__}: {e}")
