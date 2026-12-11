@@ -231,6 +231,39 @@ class GitHubClient:
             out.append(_normalize_issue(item))
         return out
 
+    def list_closed_issues(self, *, since: datetime, limit: int = 20) -> list[dict[str, Any]]:
+        """Issues closed since ``since``, newest first (PRs filtered out).
+        Read-only: planning needs to know what's already done (#299)."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/issues",
+            params={
+                "state": "closed",
+                "since": since.isoformat(),
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": "100",
+            },
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for it in items if isinstance(items, list) else []:
+            if "pull_request" in it or not it.get("closed_at"):
+                continue
+            at = datetime.fromisoformat(str(it["closed_at"]).replace("Z", "+00:00"))
+            if at < since:
+                continue  # `since` filters on updated_at; a comment can bump an old close
+            out.append(
+                {
+                    "number": int(it["number"]),
+                    "title": str(it.get("title") or ""),
+                    "closed_at": at,
+                    "state_reason": it.get("state_reason"),
+                }
+            )
+        out.sort(key=lambda i: i["closed_at"], reverse=True)
+        return out[:limit]
+
     def get_issue(self, number: int) -> Issue:
         r = self._request("GET", f"/repos/{self.repo}/issues/{number}")
         return _normalize_issue(r.json())
