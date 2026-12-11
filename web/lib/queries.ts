@@ -890,7 +890,16 @@ const MEANINGFUL_EVENTS = [
   "question_submitted",
   "question_escalated",
   "engineer_run_completed",
+  "incident_opened",
+  "incident_regressed",
+  "incident_resolved",
+  "crew_failed",
+  "scrum_created",
 ];
+
+/** How far back the hero looks. Older than this, the strip says nothing
+ * rather than presenting a months-old event as the latest news. */
+export const HERO_WINDOW_DAYS = 7;
 
 /** Most attention-worthy recent event for the page hero strip. */
 export async function getHeroEvent(): Promise<HeroEvent> {
@@ -901,6 +910,7 @@ export async function getHeroEvent(): Promise<HeroEvent> {
     FROM activity_log
     WHERE tenant_id = ${tid}
       AND event = ANY(${MEANINGFUL_EVENTS})
+      AND ts > NOW() - make_interval(days => ${HERO_WINDOW_DAYS})
     ORDER BY ts DESC
     LIMIT 1
   `) as Array<{
@@ -922,6 +932,7 @@ export async function getHeroEvent(): Promise<HeroEvent> {
       FROM activity_log
       WHERE tenant_id = ${tid}
         AND event = 'crew_finished'
+        AND ts > NOW() - make_interval(days => ${HERO_WINDOW_DAYS})
       ORDER BY ts DESC
       LIMIT 1
     `) as typeof rows;
@@ -1901,6 +1912,56 @@ function mapReviewLastAction(
     default:
       return "Waiting for the PR to reach crew review.";
   }
+}
+
+// ---------- Open PRs (the "Open PRs" counter, listed) ----------
+
+export type OpenPr = {
+  project: string;
+  prUrl: string;
+  prNumber: number | null;
+  title: string | null;
+  branch: string | null;
+  openedAt: string | null;
+  reviewStatus: string | null;
+  ci: string | null;
+  blockedReason: string | null;
+};
+
+/** The same rows the headline's open_prs counts, newest first. */
+export async function listOpenPrs(): Promise<OpenPr[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const rows = (await s`
+    SELECT er.project, er.pr_url, er.completed_at, er.payload,
+           d.payload->>'summary' AS decision_summary
+    FROM engineer_runs er
+    LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
+    WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
+    ORDER BY er.completed_at DESC NULLS LAST
+  `) as Array<{
+    project: string;
+    pr_url: string;
+    completed_at: Date | null;
+    payload: Record<string, unknown> | null;
+    decision_summary: string | null;
+  }>;
+  return rows.map((r) => {
+    const p = r.payload ?? {};
+    const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
+    const m = /\/pull\/(\d+)/.exec(r.pr_url);
+    return {
+      project: r.project,
+      prUrl: r.pr_url,
+      prNumber: m ? Number(m[1]) : null,
+      title: r.decision_summary,
+      branch: str("branch_name"),
+      openedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
+      reviewStatus: str("review_status"),
+      ci: str("ci_conclusion"),
+      blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason"),
+    };
+  });
 }
 
 // ---------- Headline counters ----------

@@ -32,6 +32,17 @@ export type IncidentSummary = {
   occurrences: number;
   resolution: string | null;
   tenants: number;
+  /** Founder-only page: the latest raw sample error and the projects hit. */
+  sample: string | null;
+  projects: string | null;
+  diagnosis: {
+    state: string;
+    cause: string | null;
+    fix: string | null;
+    error: string | null;
+  } | null;
+  fixState: string | null;
+  fixPr: number | null;
 };
 
 export type OpsHealth = {
@@ -101,13 +112,24 @@ export async function readOpsHealth(db: Sql, now: Date): Promise<OpsHealth> {
     WHERE status = 'pending' AND run_at <= ${new Date(now.getTime() - STALE_MS)}
   `) as { count: number; oldest: unknown }[];
 
-  // tenant-scoping: allow-global — only the number of affected tenants, never which.
+  // tenant-scoping: allow-global — the founder's ops page (the route redirects
+  // everyone else): the number of affected tenants, their project names and
+  // the latest sample error, never tenant ids.
   const rows = (await db`
     SELECT i.id, i.summary, i.severity, i.status, i.regression, i.first_seen, i.last_seen,
            i.occurrences, i.resolution,
            (SELECT COUNT(DISTINCT x.tenant_id)::int FROM incident_impacts x
-             WHERE x.incident_id = i.id) AS tenants
+             WHERE x.incident_id = i.id) AS tenants,
+           (SELECT left(x.sample_error, 600) FROM incident_impacts x
+             WHERE x.incident_id = i.id ORDER BY x.last_seen DESC LIMIT 1) AS sample,
+           (SELECT string_agg(DISTINCT x.project, ', ') FROM incident_impacts x
+             WHERE x.incident_id = i.id) AS projects,
+           d.state AS diagnosis_state, d.result->>'cause' AS cause,
+           d.result->>'fix' AS proposed_fix, left(d.error, 300) AS diagnosis_error,
+           f.state AS fix_state, f.pr_number AS fix_pr
     FROM incidents i
+    LEFT JOIN incident_diagnoses d ON d.incident_id = i.id
+    LEFT JOIN incident_fixes f ON f.incident_id = i.id
     WHERE i.status <> 'resolved' OR i.resolved_at >= ${new Date(now.getTime() - 14 * 86400000)}
     ORDER BY (i.status = 'resolved'), i.last_seen DESC
     LIMIT 50
@@ -128,6 +150,18 @@ export async function readOpsHealth(db: Sql, now: Date): Promise<OpsHealth> {
       occurrences: Number(r.occurrences ?? 0),
       resolution: (r.resolution as string | null) ?? null,
       tenants: Number(r.tenants ?? 0),
+      sample: (r.sample as string | null) ?? null,
+      projects: (r.projects as string | null) ?? null,
+      diagnosis: r.diagnosis_state
+        ? {
+            state: String(r.diagnosis_state),
+            cause: (r.cause as string | null) ?? null,
+            fix: (r.proposed_fix as string | null) ?? null,
+            error: (r.diagnosis_error as string | null) ?? null,
+          }
+        : null,
+      fixState: (r.fix_state as string | null) ?? null,
+      fixPr: r.fix_pr == null ? null : Number(r.fix_pr),
     })),
   };
 }

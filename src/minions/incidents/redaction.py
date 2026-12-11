@@ -44,7 +44,14 @@ _SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # 7-40 hex with at least one digit and one letter: commit SHAs, not words.
     (re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b", re.I), "<sha>"),
+    # Provider request ids ("req_011Cht…", "msg_…"): they differ per call, so
+    # left in they split one failure into many incidents. Only these prefixes:
+    # any other long token (a leaked key) still makes the gate refuse.
+    (re.compile(r"\b(?:req|request|msg|run|trace)_[A-Za-z0-9]{12,}\b"), "<id>"),
     (re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\""), "<name>"),
+    # Versioned API routes made of plain lowercase words (/v1/messages). Any
+    # other absolute path can carry an owner/repo and still makes the gate refuse.
+    (re.compile(r"(?<![\w.<>:/-])/v\d+(?:/[a-z_]+)+(?![\w./-])"), "<api>"),
     (
         re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|io|dev|app|net|org|ai|co|sh|cloud)\b", re.I),
         "<host>",

@@ -351,3 +351,25 @@ def test_the_migration_keys_and_scopes_what_the_store_writes() -> None:
     assert "ON incidents (signature) WHERE status <> 'resolved'" in sql
     assert "ALTER TABLE incident_impacts FORCE ROW LEVEL SECURITY" in sql
     assert "PRIMARY KEY (incident_id, tenant_id, project, kind)" in sql
+
+
+# ---- a pointer summary still reads in the operator's own feed --------------------
+
+
+def test_the_feed_shows_the_error_when_the_public_summary_is_a_pointer() -> None:
+    ops = Ops()
+    leaked = f"push failed: token ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4 rejected for {PROJECT}"
+    rows = [row("pr_sync", T0 + timedelta(minutes=m), error=leaked) for m in (0, 20, 40)]
+    ops.sweep(rows, T0 + timedelta(hours=1))
+    (inc,) = ops.incidents
+    assert inc.summary.startswith("details in incident ")  # public: still a pointer
+    (entry,) = ops.activity
+    detail = entry.extra["detail"]
+    assert isinstance(detail, str) and detail.startswith("push failed: token")
+    assert A not in detail  # the tenant id is replaced even in the private feed
+
+
+def test_a_readable_summary_needs_no_detail() -> None:
+    ops = Ops()
+    ops.sweep(_269_rows(), T0 + timedelta(hours=2))
+    assert ops.activity[0].extra["detail"] is None

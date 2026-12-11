@@ -28,7 +28,7 @@ from uuid import UUID, uuid4
 
 from minions.activity import ActivityEntry, Event
 from minions.incidents.models import SEVERITY_RANK, Impact, Incident, worse
-from minions.incidents.redaction import redact_or_none
+from minions.incidents.redaction import redact, redact_or_none
 from minions.incidents.signals import Cadences, Finding, JobRow, detect
 from minions.incidents.store import IncidentStore
 
@@ -176,7 +176,7 @@ def _place(
             id=new_id,
             signature=f.sig.hash,
             signatures=[f.sig.hash],
-            summary=summary or f"details in incident {new_id}",
+            summary=summary or f"{POINTER}{new_id}",
             severity=f.severity,
             first_seen=f.first_seen,
             last_seen=f.last_seen,
@@ -301,12 +301,27 @@ def _entry(inc: Incident, event: Event, now: datetime) -> ActivityEntry:
         extra={
             "incident_id": str(inc.id),
             "summary": inc.summary,
+            "detail": private_detail(inc),
             "severity": inc.severity,
             "tenants": inc.tenant_count,
             "occurrences": inc.occurrences,
             "resolution": inc.resolution,
         },
     )
+
+
+POINTER = "details in incident "
+
+
+def private_detail(inc: Incident) -> str | None:
+    """Readable text for the operator's own feed when the public summary is
+    only a pointer: the latest sample with identifier shapes replaced. The
+    feed is the founder's (no tenant id), never public."""
+    if not inc.summary.startswith(POINTER) or not inc.impacts:
+        return None
+    latest = max(inc.impacts, key=lambda i: i.last_seen)
+    text = redact(latest.sample_error, [latest.tenant_id])
+    return text[:240].rstrip() + ("…" if len(text) > 240 else "")
 
 
 # ---- production wiring ---------------------------------------------------------

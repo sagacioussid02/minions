@@ -55,6 +55,7 @@ export function NeedsYouStrip({
   const spendFrac = cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0;
   return (
     <section
+      id="needs-you"
       aria-label="Needs you"
       className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${site ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}
     >

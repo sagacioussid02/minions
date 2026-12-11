@@ -14,7 +14,7 @@ export function HeroEvent({ event }: { event: HeroEventT }) {
   if (!event) {
     return (
       <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg-surface)] px-5 py-3 text-base text-[var(--text-muted)]">
-        Quiet floor. No meaningful events recorded yet.
+        Quiet floor. Nothing notable in the last week.
       </div>
     );
   }

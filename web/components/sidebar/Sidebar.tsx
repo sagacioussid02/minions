@@ -172,11 +172,13 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
 }
 
 function Counters({ c }: { c: HeadlineCounters }) {
-  const items: Array<[string, number]> = [
-    ["Open PRs", c.open_prs],
-    ["Pending approvals", c.pending_approvals],
-    ["Agents active (5m)", c.agents_active_5min],
-    ["Queued fixes", c.queued_fixes],
+  // Each count links to the list it counts (#284 triage: "7 open PRs, no way
+  // to see them"). Agents active has no list of its own; the floor shows them.
+  const items: Array<[string, number, string]> = [
+    ["Open PRs", c.open_prs, "/hq/prs"],
+    ["Pending approvals", c.pending_approvals, "/hq#needs-you"],
+    ["Agents active (5m)", c.agents_active_5min, "/hq/roster"],
+    ["Queued fixes", c.queued_fixes, "/hq/prs"],
   ];
   return (
     <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
@@ -184,11 +186,15 @@ function Counters({ c }: { c: HeadlineCounters }) {
         Right now
       </div>
       <dl className="grid grid-cols-2 gap-y-2">
-        {items.map(([label, n]) => (
-          <div key={label}>
+        {items.map(([label, n, href]) => (
+          <Link
+            key={label}
+            href={href}
+            className="-m-1 rounded-md p-1 hover:bg-[var(--bg-surface)]"
+          >
             <dt className="text-xs text-[var(--text-muted)]">{label}</dt>
             <dd className="text-xl font-semibold tabular-nums">{n}</dd>
-          </div>
+          </Link>
         ))}
       </dl>
     </div>
