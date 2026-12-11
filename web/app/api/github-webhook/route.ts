@@ -3,13 +3,21 @@ import crypto from "node:crypto";
 import { sql } from "@/lib/db";
 import { getGithubAppConfig } from "@/lib/github-app-config";
 import { applyPrStateUpdate, prStateUpdateFromEvent, type PullRequestEvent } from "@/lib/pr-webhook";
+import {
+  applyDeploymentUpdate,
+  deploymentUpdateFromEvent,
+  enqueueDeployChecks,
+  type DeploymentStatusEvent,
+} from "@/lib/deployment-webhook";
 
 /**
  * GitHub App webhook (P7). Production-only sync: in local dev the App webhook
  * is disabled (localhost isn't reachable) and the install→tenant mapping is
  * done via the Setup-URL redirect instead. Here we verify the signature,
  * clean up on uninstall, and sync crew PR state when a PR is merged, closed
- * or reopened (needs the App's "Pull requests" event subscription). This
+ * or reopened (needs the App's "Pull requests" event subscription). A
+ * successful production deployment sets the project's Sentry URL (#262;
+ * needs "Deployments: read" and the "Deployment status" subscription). This
  * route is in the middleware public allowlist.
  */
 
@@ -42,6 +50,18 @@ export async function POST(req: NextRequest) {
     const id = payload.installation?.id;
     if (id) {
       await sql()`DELETE FROM tenant_github_installations WHERE installation_id = ${id}`;
+    }
+  }
+
+  if (event === "deployment_status") {
+    const update = deploymentUpdateFromEvent(payload as DeploymentStatusEvent);
+    if (update) {
+      const db = sql();
+      const updated = await applyDeploymentUpdate(db, update);
+      // A queue failure throws: GitHub redelivers, and the replay re-queues
+      // the same commit's check without duplicating it.
+      const checks = await enqueueDeployChecks(db, update, updated);
+      return NextResponse.json({ ok: true, projects: updated.map((u) => u.project), checks });
     }
   }
 

@@ -13,6 +13,7 @@ the final decision.
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -33,6 +34,8 @@ class ProtectedBranchError(RuntimeError):
 
 
 _PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
+# Environments treated as production when GitHub does not flag it itself (#262).
+_PRODUCTION_ENVIRONMENTS: frozenset[str] = frozenset({"github-pages", "production"})
 
 
 class GitHubClient:
@@ -115,6 +118,84 @@ class GitHubClient:
                 f"refusing to operate on protected branch {branch!r}. "
                 f"Create a feature branch (e.g., minions/<role>/<summary>) and open a PR."
             )
+
+    # ---- Deployments (read-only; tenant Site Sentry, #262) ----
+
+    def latest_production_deployment(
+        self, *, max_deployments: int = 10
+    ) -> tuple[str, str, str | None] | None:
+        """``(environment_url, status_created_at, sha)`` of the newest
+        production deployment that reported success, or None.
+
+        Production means GitHub flagged it (``production_environment``) or
+        its environment is ``github-pages`` or ``production``. A deployment's
+        latest status becomes ``inactive`` once a newer one succeeds, so the
+        whole status history is checked, not only the latest entry. Needs the
+        App's "Deployments: read" permission; without it GitHub answers 403
+        and this raises ``GitHubError``.
+        """
+        r = self._request(
+            "GET", f"/repos/{self.repo}/deployments", params={"per_page": max_deployments}
+        )
+        for d in r.json():
+            env = str(d.get("environment") or "").strip().lower()
+            if not (d.get("production_environment") is True or env in _PRODUCTION_ENVIRONMENTS):
+                continue
+            statuses = self._request(
+                "GET",
+                f"/repos/{self.repo}/deployments/{d['id']}/statuses",
+                params={"per_page": 30},
+            ).json()
+            for st in statuses:
+                url = st.get("environment_url")
+                if st.get("state") == "success" and isinstance(url, str) and url:
+                    return url, str(st.get("created_at") or ""), d.get("sha")
+        return None
+
+    def merged_pull_request_for_commit(self, sha: str) -> dict[str, Any] | None:
+        """The merged PR whose merge commit is ``sha`` (a deploy's commit), or
+        None. Only an exact merge-commit match counts, so a PR that merely
+        contains the commit isn't blamed for the deploy."""
+        r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/pulls")
+        for pr in r.json():
+            if pr.get("merged_at") and pr.get("merge_commit_sha") == sha:
+                return {
+                    "number": int(pr["number"]),
+                    "node_id": str(pr["node_id"]),
+                    "head": str((pr.get("head") or {}).get("ref") or ""),
+                    "html_url": str(pr.get("html_url") or ""),
+                }
+        return None
+
+    def open_draft_revert(self, *, pull_request_node_id: str, title: str, body: str) -> str:
+        """Open a **draft** PR reverting a merged PR (GitHub's "Revert"
+        button, GraphQL ``revertPullRequest``). Returns its URL.
+
+        GitHub creates a new ``revert-…`` branch for it; nothing is pushed to
+        a protected branch and nothing is merged. Merging stays with people.
+        """
+        mutation = (
+            "mutation($id: ID!, $title: String!, $body: String!) {"
+            " revertPullRequest(input: {pullRequestId: $id, title: $title, body: $body,"
+            " draft: true}) { revertPullRequest { url } } }"
+        )
+        r = self._request(
+            "POST",
+            "/graphql",
+            json={
+                "query": mutation,
+                "variables": {"id": pull_request_node_id, "title": title, "body": body},
+            },
+        )
+        data = r.json()
+        if data.get("errors"):
+            raise GitHubError(f"revertPullRequest failed: {data['errors'][0].get('message')}")
+        url = (
+            ((data.get("data") or {}).get("revertPullRequest") or {}).get("revertPullRequest") or {}
+        ).get("url")
+        if not isinstance(url, str) or not url:
+            raise GitHubError("revertPullRequest returned no PR")
+        return url
 
     # ---- Repo info ----
 
@@ -199,6 +280,28 @@ class GitHubClient:
         r = self._request("POST", f"/repos/{self.repo}/issues", json=payload)
         return _normalize_issue(r.json())
 
+    def update_issue(self, *, number: int, state: str, labels: list[str]) -> None:
+        """Open or close an issue and replace its labels (incident issues, D4)."""
+        if state not in ("open", "closed"):
+            raise ValueError(f"state must be 'open' or 'closed', got {state!r}")
+        self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{number}",
+            json={"state": state, "labels": labels},
+        )
+
+    def ensure_label(self, *, name: str, color: str, description: str = "") -> None:
+        """Create a label if the repo doesn't have it. Idempotent."""
+        try:
+            self._request(
+                "POST",
+                f"/repos/{self.repo}/labels",
+                json={"name": name, "color": color, "description": description},
+            )
+        except GitHubError as e:
+            if e.status_code != 422:  # 422: already exists
+                raise
+
     # ---- Branching ----
 
     def create_branch(self, *, name: str, base_sha: str) -> BranchRef:
@@ -272,6 +375,65 @@ class GitHubClient:
         )
         items = r.json()
         return items if isinstance(items, list) else []
+
+    def list_merged_pull_requests(
+        self, *, base: str, since: datetime, until: datetime, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """PRs merged into ``base`` in ``[since, until]``, newest first.
+        Read-only: the incident diagnosis looks for the change that caused it."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls",
+            params={
+                "state": "closed",
+                "base": base,
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": "100",
+            },
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for pr in items if isinstance(items, list) else []:
+            merged = pr.get("merged_at")
+            if not merged:
+                continue
+            at = datetime.fromisoformat(str(merged).replace("Z", "+00:00"))
+            if since <= at <= until:
+                out.append(
+                    {
+                        "number": int(pr["number"]),
+                        "title": str(pr.get("title") or ""),
+                        "merged_at": at,
+                    }
+                )
+        out.sort(key=lambda p: p["merged_at"], reverse=True)
+        return out[:limit]
+
+    def list_recent_pull_requests(self, *, since: datetime) -> list[dict[str, Any]]:
+        """PRs of any state updated since ``since`` (one page of 100, newest
+        first), with their bodies. Read-only: incidents look for the PR that
+        says it fixes their issue."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls",
+            params={"state": "all", "sort": "updated", "direction": "desc", "per_page": "100"},
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for pr in items if isinstance(items, list) else []:
+            updated = datetime.fromisoformat(str(pr.get("updated_at")).replace("Z", "+00:00"))
+            if updated < since:
+                break
+            out.append(
+                {
+                    "number": int(pr["number"]),
+                    "body": str(pr.get("body") or ""),
+                    "state": str(pr.get("state") or ""),
+                    "merged": bool(pr.get("merged_at")),
+                }
+            )
+        return out
 
     def find_pull_request_for_branch(self, *, branch: str) -> PullRequest | None:
         """Return the most recent PR whose head ref is ``branch``, any state."""

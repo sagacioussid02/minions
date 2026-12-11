@@ -131,7 +131,7 @@ def register_model_pricing(model: str, *, input_per_m: float, output_per_m: floa
 
 
 def _bare_model(model: str) -> str:
-    """'openai/gemini-2.5-flash' and 'gemini-2.5-flash' price the same."""
+    """'openai/gemini-3.5-flash-lite' and 'gemini-3.5-flash-lite' price the same."""
     return model.lower().rsplit("/", 1)[-1]
 
 

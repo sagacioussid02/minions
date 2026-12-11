@@ -270,8 +270,8 @@ def test_the_wrapper_looks_like_the_primary() -> None:
 
 def test_free_tier_spend_is_logged_at_its_real_price() -> None:
     _config()  # registers the config's pricing
-    assert estimate_cost_usd("gemini-2.5-flash", 1_000_000, 1_000_000) == 0.0
-    assert estimate_cost_usd("openai/gemini-2.5-flash", 1_000_000, 1_000_000) == 0.0
+    assert estimate_cost_usd("gemini-3.5-flash-lite", 1_000_000, 1_000_000) == 0.0
+    assert estimate_cost_usd("openai/gemini-3.5-flash-lite", 1_000_000, 1_000_000) == 0.0
     # OpenRouter's Claude models price like Anthropic's.
     assert estimate_cost_usd("anthropic/claude-sonnet-4.6", 1_000_000, 0) == 3.0
 
@@ -293,7 +293,7 @@ def test_a_fallback_is_recorded_once_per_tenant_and_step(monkeypatch: pytest.Mon
     rows: list[Any] = []
     monkeypatch.setattr("minions.activity.append", lambda entry, **kw: rows.append(entry))
     monkeypatch.setattr(llm_failover, "_recorded", set())
-    cost.set_attribution(project="hello-minions", role="planning", tenant_id="t1")
+    cost.set_attribution(project="demo-site", role="planning", tenant_id="t1")
     try:
         step = _step("openrouter", FakeLLM())
         llm_failover.record_fallback(step, "anthropic: 401")

@@ -18,7 +18,7 @@ function load(file) {
 }
 
 const { prStateUpdateFromEvent, applyPrStateUpdate } = load("lib/pr-webhook.ts");
-const URL = "https://github.com/minionsy/hello-minions/pull/2";
+const URL = "https://github.com/acme-labs/demo-site/pull/2";
 
 function event(action, pr) {
   return { action, installation: { id: 42 }, pull_request: { html_url: URL, ...pr } };

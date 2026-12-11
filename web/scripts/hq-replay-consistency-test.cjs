@@ -106,12 +106,12 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     boundValues = values;
     if (queryText.includes("LEFT JOIN decisions d")) {
       return [{
-        id: 8n, ts, event: "crew_failed", project: "hello-minions", role: "manager",
+        id: 8n, ts, event: "crew_failed", project: "demo-site", role: "manager",
         decision_id: "decision-1", decision_summary: "Fix issue one", crew: "planning",
         run_id: "run-1", error: "Connection unexpectedly closed", payload: {},
       }];
     }
-    return [{ project: "hello-minions" }];
+    return [{ project: "demo-site" }];
   };
   const tenant = {
     getTenantId: async () => "tenant-a",
@@ -139,14 +139,14 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
   assert.equal(result[0].error, "Connection unexpectedly closed");
 
   const managerRow = {
-    project: "hello-minions", role: "manager", last_event_at: ts,
+    project: "demo-site", role: "manager", last_event_at: ts,
     last_event: "crew_failed", last_decision_id: "decision-1", errored_recently: true,
   };
   const stateSql = async (strings, ...values) => {
     const query = strings.join("?");
     assert.ok(values.includes("tenant-a"));
     return query.includes("tenant_projects")
-      ? [{ project: "hello-minions" }]
+      ? [{ project: "demo-site" }]
       : [managerRow];
   };
   const replay = load("lib/queries-asof.ts", {
@@ -154,11 +154,11 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     "./db": { sql: () => stateSql },
   });
   const agents = await replay.listActiveAgentsAt(asOf);
-  assert.equal(agents.length, roster.configuredAgentRoster(["hello-minions"]).length);
-  const manager = agents.find((agent) => agent.id === "manager@hello-minions");
+  assert.equal(agents.length, roster.configuredAgentRoster(["demo-site"]).length);
+  const manager = agents.find((agent) => agent.id === "manager@demo-site");
   assert.equal(manager.last_event, "crew_failed");
   assert.equal(manager.status, "blocked");
-  assert.ok(agents.some((agent) => agent.id === "product_owner@hello-minions"));
+  assert.ok(agents.some((agent) => agent.id === "product_owner@demo-site"));
   assert.ok(agents.some((agent) => agent.id === "ceo@shared"));
 });
 
@@ -166,7 +166,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   const ts = new Date("2026-12-05T13:00:00.000Z");
   let liveQuery = "";
   const row = {
-    project: "hello-minions",
+    project: "demo-site",
     role: "manager",
     last_event_at: ts,
     last_event: "crew_failed",
@@ -192,7 +192,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
       return [row];
     }
     if (query.includes("WITH agent_events")) return [];
-    return [{ project: "hello-minions" }];
+    return [{ project: "demo-site" }];
   };
   const roster = load("lib/roster.ts", {});
   const live = load("lib/queries.ts", {
@@ -208,7 +208,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./schemas": {},
     "./meetings/rituals": {},
   });
-  const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@hello-minions");
+  const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@demo-site");
   assert.match(liveQuery, /WHEN r\.last_event = 'crew_failed' THEN 'blocked'/);
   assert.equal(manager.status, "blocked");
   assert.equal(manager.detail, "Last run failed");
@@ -219,7 +219,7 @@ test("Crew dashboard uses canonical live agent status instead of inferred issue 
     assert.ok(values.includes("tenant-a"));
     const query = strings.join("?");
     if (query.includes("FROM agent_profiles")) {
-      return [{ agent_id: "manager@hello-minions", role: "manager", display_name: "M", specialties: [] }];
+      return [{ agent_id: "manager@demo-site", role: "manager", display_name: "M", specialties: [] }];
     }
     return [];
   };
@@ -228,7 +228,7 @@ test("Crew dashboard uses canonical live agent status instead of inferred issue 
     "./tenant": { getTenantId: async () => "tenant-a" },
     "./queries": {
       listActiveAgents: async () => [{
-        id: "manager@hello-minions",
+        id: "manager@demo-site",
         status: "blocked",
         detail: "Last run failed",
       }],

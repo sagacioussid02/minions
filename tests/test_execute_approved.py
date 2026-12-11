@@ -98,6 +98,32 @@ def test_skips_dry_run_decisions(tmp_path: Path) -> None:
     assert "dry-run" in (report.outcomes[0].reason or "")
 
 
+def test_leaves_platform_incident_fixes_to_the_worker(tmp_path: Path) -> None:
+    from minions.incidents.diagnosis import PLATFORM_PROJECT
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    store.save(_decision(PLATFORM_PROJECT))
+    calls: list[str] = []
+
+    def runner(decision: Decision, *_a: Any, **_k: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(decision_id=str(decision.id), pr_url="x", dry_run=False)
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+    )
+
+    assert calls == []
+    assert [o.status for o in report.outcomes] == ["skipped"]  # not "error"
+    assert "incident fix" in (report.outcomes[0].reason or "")
+
+
 def test_skips_decisions_that_already_have_engineer_run(tmp_path: Path) -> None:
     store = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "engineer_runs.json")

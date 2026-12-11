@@ -4,6 +4,7 @@
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
+import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -22,6 +23,8 @@ export type NeedsYou = {
   pendingTotal: number;
   latestFailure: ActivityEvent | null;
   nextRun: NextRun;
+  /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
+  platform: PlatformNote[];
 };
 
 // Events that mean something went wrong and may need the owner.
@@ -39,6 +42,7 @@ const KIND_LABEL: Record<string, string> = {
   scrum: "Scrum",
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
+  site_sentry: "Site check",
 };
 
 export async function loadNeedsYou(
@@ -77,11 +81,17 @@ export async function loadNeedsYou(
       SELECT kind, project, run_at
       FROM jobs
       WHERE tenant_id = ${tenantId}::uuid AND status = 'pending'
+        -- Site checks run every 10 minutes; "next run" means the crew's
+        -- next ritual, not the next background probe (#262).
+        AND kind <> 'site_sentry'
       ORDER BY run_at
       LIMIT 1
     `) as Array<{ kind: string; project: string | null; run_at: Date | string }>;
     nextRun = nextRunFromJob(jobRows[0] ?? null, now);
   }
+
+  // A missing incidents table (an older database) must not break Home.
+  const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
 
   const failure = failureRows[0];
   return {
@@ -95,6 +105,7 @@ export async function loadNeedsYou(
         }
       : null,
     nextRun,
+    platform,
   };
 }
 

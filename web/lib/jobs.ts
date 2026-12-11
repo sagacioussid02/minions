@@ -13,7 +13,7 @@
  */
 import { dispatchTenantWorkflow } from "./actions-dispatch";
 
-export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync";
+export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync" | "site_sentry";
 
 export function ritualKey(tenantId: string, project: string, kind: "weekly_planning" | "scrum"): string {
   return `${tenantId}:${project}:${kind}`;
@@ -21,6 +21,16 @@ export function ritualKey(tenantId: string, project: string, kind: "weekly_plann
 
 export function executeKey(tenantId: string, decisionId: string): string {
   return `${tenantId}:execute_approved:${decisionId}`;
+}
+
+/** One deploy check per deployed commit (#262 D3); pins site_sentry_deploy_key. */
+export function siteSentryDeployKey(tenantId: string, project: string, sha: string): string {
+  return `site_sentry_deploy:${tenantId}:${project}:${sha}`;
+}
+
+/** The scheduler's recurring Sentry job per project (#262). */
+export function siteSentryKey(tenantId: string, project: string): string {
+  return `${tenantId}:${project}:site_sentry`;
 }
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -31,6 +41,10 @@ export type EnqueueInput = {
   project: string | null;
   dedupeKey: string;
   payload?: Record<string, unknown>;
+  /** Run this many seconds from now instead of at once. */
+  delaySeconds?: number;
+  /** Defaults to the table's 3. */
+  maxAttempts?: number;
 };
 
 export type EnqueueResult = { id: string; created: boolean };
@@ -46,10 +60,12 @@ export async function enqueueJob(
   attempt = 1,
 ): Promise<EnqueueResult> {
   const inserted = (await db`
-    INSERT INTO jobs (tenant_id, project, kind, run_at, dedupe_key, payload)
+    INSERT INTO jobs (tenant_id, project, kind, dedupe_key, payload, run_at, max_attempts)
     VALUES (
-      ${input.tenantId}::uuid, ${input.project}, ${input.kind}, NOW(),
-      ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb
+      ${input.tenantId}::uuid, ${input.project}, ${input.kind},
+      ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb,
+      NOW() + make_interval(secs => ${input.delaySeconds ?? 0}::int),
+      ${input.maxAttempts ?? 3}::int
     )
     ON CONFLICT (dedupe_key)
       WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')

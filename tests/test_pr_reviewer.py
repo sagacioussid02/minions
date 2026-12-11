@@ -111,7 +111,7 @@ def test_parse_loose_returns_none_on_garbage() -> None:
 
 # ---------------------------------------------------------------------------
 # Issue #234: claim check against repo ground truth. The fixture mirrors
-# hello-minions PR #3, whose README claimed a CONTRIBUTING.md, a LICENSE,
+# demo-site PR #3, whose README claimed a CONTRIBUTING.md, a LICENSE,
 # npm commands and CI that did not exist — and was approved anyway.
 # ---------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ def test_parse_loose_returns_none_on_garbage() -> None:
 def _readme_pr() -> list[dict]:
     patch = (
         "@@ -1,2 +1,12 @@\n"
-        " # hello-minions\n"
+        " # demo-site\n"
         "+See [Contributing](CONTRIBUTING.md) and the [license](LICENSE).\n"
         "+Run `npm install` and then `npm test` to get started.\n"
         "+Setup details live in `docs/setup.md`.\n"

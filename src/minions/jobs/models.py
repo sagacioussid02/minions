@@ -36,6 +36,9 @@ class JobKind(StrEnum):
     SCRUM = "scrum"
     EXECUTE_APPROVED = "execute_approved"
     PR_SYNC = "pr_sync"
+    # Tenant Site Sentry (#262): probe the project's deployed app, or find its
+    # URL first. A down site is a sample, not a job failure.
+    SITE_SENTRY = "site_sentry"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -129,3 +132,14 @@ def execute_sweep_key(tenant_id: UUID | str) -> str:
 
 def pr_sync_key(tenant_id: UUID | str) -> str:
     return f"{tenant_id}:{JobKind.PR_SYNC.value}"
+
+
+def site_sentry_key(tenant_id: UUID | str, project: str) -> str:
+    """The scheduler's one recurring Sentry job per tenant project (#262)."""
+    return f"{tenant_id}:{project}:{JobKind.SITE_SENTRY.value}"
+
+
+def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str:
+    """One deploy check per deployed commit (#262 D3). The web inserts it
+    from the ``deployment_status`` webhook; this pins the same string."""
+    return f"site_sentry_deploy:{tenant_id}:{project}:{sha}"

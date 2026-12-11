@@ -93,7 +93,7 @@ def test_each_kind_runs_its_handler_inside_the_tenant_scope() -> None:
 
     assert {k for k, _ in seen} == set(JobKind)
     assert all(scope == str(A) for _, scope in seen)
-    assert report.count("succeeded") == 4
+    assert report.count("succeeded") == len(JobKind)
     assert connection._active_tenant.get() is None
 
 
@@ -319,10 +319,10 @@ def _outcome(status: str, error: str | None = None, decision_id: str | None = No
 
 
 def test_planning_passes_the_compound_key_and_job_id() -> None:
-    job = _job(JobKind.WEEKLY_PLANNING, project="hello-minions")
+    job = _job(JobKind.WEEKLY_PLANNING, project="demo-site")
     handler, calls = _planning(SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")]))
     assert handler(job) == "submitted proposal d1"
-    assert calls == [([f"{A}:hello-minions"], str(job.id))]
+    assert calls == [([f"{A}:demo-site"], str(job.id))]
 
 
 def test_a_planning_error_outcome_fails_the_job() -> None:
@@ -474,7 +474,7 @@ def test_two_execute_jobs_for_one_tenant_never_run_together() -> None:
 
 def _sync_outcome(error: str | None = None, *, changed: bool = False, n: int = 1) -> Any:
     return SimpleNamespace(
-        project="hello-minions",
+        project="demo-site",
         pr_url=f"https://github.com/o/r/pull/{n}",
         error=error,
         changed=changed,
@@ -563,3 +563,25 @@ def test_a_submitted_proposal_with_a_failed_notification_says_so() -> None:
     assert handler(_job(JobKind.WEEKLY_PLANNING)) == (
         "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed"
     )
+
+
+def test_site_check_success_is_quiet_but_its_failure_is_not() -> None:
+    # A site_sentry tick runs every 10 minutes; "done" rows would bury rituals (#262).
+    store = FakeJobStore()
+    activity: list[ActivityEntry] = []
+    store.enqueue(_job(JobKind.SITE_SENTRY))
+    run_worker_once(
+        _deps(store, {JobKind.SITE_SENTRY: lambda j: "1 checks ok"}, activity=activity),
+        worker_id="w",
+    )
+    assert _only(store).status is JobStatus.SUCCEEDED
+    assert _only(store).outcome == "1 checks ok"
+    assert activity == []
+
+    def boom(_: Job) -> str:
+        raise RuntimeError("probe crashed")
+
+    store2 = FakeJobStore()
+    store2.enqueue(_job(JobKind.SITE_SENTRY, max_attempts=1))
+    run_worker_once(_deps(store2, {JobKind.SITE_SENTRY: boom}, activity=activity), worker_id="w")
+    assert [e.event for e in activity] == ["job_dead"]

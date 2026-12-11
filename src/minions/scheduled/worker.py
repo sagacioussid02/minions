@@ -66,6 +66,11 @@ class JobDeferredError(Exception):
         self.delay = delay
 
 
+# Kinds that succeed many times a day and write no "done" activity row: a
+# Site Sentry tick every 10 minutes would bury the feed (#262). Their
+# failures are still recorded, and Sentry reports state changes itself.
+QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset({JobKind.SITE_SENTRY})
+
 Handler = Callable[[Job], str | None]
 
 
@@ -169,7 +174,8 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
                 _notify_dead(deps, failed)
             return result("dead" if dead else "retrying", failed.last_error)
         deps.store.complete(job.id, outcome, worker_id=worker_id, now=deps.clock())
-        _record(deps, job, "job_succeeded", outcome=outcome)
+        if job.kind not in QUIET_SUCCESS_KINDS:
+            _record(deps, job, "job_succeeded", outcome=outcome)
         return result("succeeded", outcome)
     except JobLostError as lost:
         # Reaped while running (heartbeat missed); another worker may own it now.
@@ -264,6 +270,16 @@ def _notify_dead(deps: WorkerDeps, job: Job) -> None:
 # ---- handlers ---------------------------------------------------------------
 
 
+def _manifest_missing(job: Job) -> str:
+    """Why the job's manifest wasn't there: its load error if it had one (#269)."""
+    from minions.config.portfolio_per_tenant import manifest_load_error
+
+    broken = manifest_load_error(str(job.tenant_id) if job.tenant_id else None, job.project or "")
+    if broken:
+        return f"tenant manifest for project {job.project!r} failed to load: {broken}"
+    return f"project {job.project!r} not found in tenant manifests"
+
+
 def _manifest_key(job: Job) -> str:
     if not job.project:
         raise JobFailedError(f"{job.kind.value} job has no project")
@@ -294,7 +310,7 @@ def make_planning_handler(
         report = run_planning([key], str(job.id))
         outcomes = list(getattr(report, "outcomes", []))
         if not outcomes:
-            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+            raise JobFailedError(_manifest_missing(job))
         errors = [o for o in outcomes if o.status == "error"]
         if errors:
             raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
@@ -313,7 +329,7 @@ def make_scrum_handler(*, run_scrum: Callable[[list[str]], Any]) -> Handler:
         report = run_scrum([_manifest_key(job)])
         outcomes = list(getattr(report, "outcomes", []))
         if not outcomes:
-            raise JobFailedError(f"project {job.project!r} not found in tenant manifests")
+            raise JobFailedError(_manifest_missing(job))
         errors = [o for o in outcomes if o.status == "error"]
         if errors:
             raise JobFailedError("; ".join(o.error or "scrum failed" for o in errors))
@@ -368,6 +384,32 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
             )
         changed = sum(1 for o in outcomes if getattr(o, "changed", False))
         return f"synced {len(outcomes)} PRs: {changed} changed"
+
+    return handle
+
+
+def make_site_sentry_handler(
+    *,
+    run: Callable[[UUID, str], str],
+    run_deploy: Callable[[UUID, str, str], str] | None = None,
+) -> Handler:
+    """Probe the tenant project's deployed site, or find its URL first (#262).
+
+    A job whose payload names a ``sha`` came from a deploy (the webhook) and
+    runs the per-deploy check instead: up to 3 probes in this one run.
+
+    The worker already holds the tenant's ``tenant_scope``, so samples land
+    under the tenant. A down site is a sample and the job succeeds; only an
+    infrastructure error (database, manifest) fails it.
+    """
+
+    def handle(job: Job) -> str | None:
+        if not job.project:
+            raise JobFailedError("site_sentry job has no project")
+        sha = (job.payload or {}).get("sha")
+        if isinstance(sha, str) and sha and run_deploy is not None:
+            return run_deploy(job.tenant_id, job.project, sha)
+        return run(job.tenant_id, job.project)
 
     return handle
 

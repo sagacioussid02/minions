@@ -27,10 +27,10 @@
       "key_secret": "gemini-api-key",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
       "models": {
-        "*": "openai/gemini-2.5-flash"
+        "*": "openai/gemini-3.5-flash-lite"
       },
       "pricing": {
-        "gemini-2.5-flash": {"input": 0.0, "output": 0.0}
+        "gemini-3.5-flash-lite": {"input": 0.0, "output": 0.0}
       }
     }
   ]

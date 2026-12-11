@@ -26,6 +26,7 @@ def load_tenant_manifests() -> dict[str, Manifest]:
     every other project's cron run.
     """
     manifests: dict[str, Manifest] = {}
+    errors: dict[str, str] = {}
     with connect() as conn, conn.cursor() as cur:
         cur.execute("SELECT tenant_id, project, manifest_json FROM tenant_projects")
         rows = cur.fetchall()
@@ -41,5 +42,27 @@ def load_tenant_manifests() -> dict[str, Manifest]:
             logger.warning(
                 "tenant_projects row %s/%s failed to parse/validate: %s", tenant_id, project, e
             )
+            errors[f"{tenant_id}:{project}"] = _first_line(e)
 
+    _LOAD_ERRORS.clear()
+    _LOAD_ERRORS.update(errors)
     return manifests
+
+
+# Why each skipped row failed, from the last load in this process (#269):
+# a job that can't find its manifest names the parse problem instead of
+# "not found", which sent the last investigation looking in the wrong place.
+_LOAD_ERRORS: dict[str, str] = {}
+
+
+def manifest_load_error(tenant_id: str | None, project: str) -> str | None:
+    """The reason the tenant's manifest for ``project`` failed to load, if it did."""
+    if not tenant_id:
+        return None
+    return _LOAD_ERRORS.get(f"{tenant_id}:{project}")
+
+
+def _first_line(e: Exception) -> str:
+    # A pydantic ValidationError is multi-line; keep the field and the message.
+    lines = [ln.strip() for ln in str(e).splitlines() if ln.strip()]
+    return "; ".join(lines[1:3]) if len(lines) > 1 else (lines[0] if lines else repr(e))

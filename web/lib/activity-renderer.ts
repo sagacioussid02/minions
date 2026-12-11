@@ -26,6 +26,7 @@ const JOB_LABEL: Record<string, string> = {
   scrum: "Scrum",
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
+  site_sentry: "Site check",
 };
 
 export function describe(e: ActivityEvent): string {
@@ -95,11 +96,62 @@ export function describe(e: ActivityEvent): string {
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
     }
     case "notification_failed": {
-      // #226: a proposal is waiting, but its owner was never told.
       const p = e.payload ?? {};
+      const why = e.error ? `: ${presentError(e.error).headline}` : "";
+      if (typeof p["alert"] === "string") {
+        // #262: the site alert happened, but its email didn't go out.
+        const what = p["alert"] === "recovered" ? "back-up" : "site-down";
+        return `The ${what} email${e.project ? ` for ${e.project}` : ""} FAILED to send${why}`;
+      }
+      // #226: a proposal is waiting, but its owner was never told.
       const sprint = typeof p["sprint_number"] === "number" ? `Sprint ${p["sprint_number"]} ` : "";
       const where = e.project ? ` for ${e.project}` : "";
       return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+    }
+    // Tenant Site Sentry (#262, D5), in the owner's terms.
+    case "site_down": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      const told = p["emailed"] === true ? " Owner emailed." : "";
+      return `SITE DOWN: ${site} failed two checks in a row${e.error ? ` (${e.error})` : ""}.${told}`;
+    }
+    case "site_recovered": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      return `${site} is back up: two checks in a row passed`;
+    }
+    case "deploy_check_failed": {
+      const p = e.payload ?? {};
+      const sha = typeof p["sha"] === "string" ? ` ${p["sha"].slice(0, 7)}` : "";
+      const where = e.project ? ` of ${e.project}` : "";
+      return `DEPLOY BROKE THE SITE: the deploy${sha}${where} failed all 3 checks${e.error ? ` (${e.error})` : ""}`;
+    }
+    // Self-healing ops (#274): the operator's feed only. ``detail`` is the
+    // readable private text when the public summary is only a pointer.
+    case "incident_opened":
+    case "incident_regressed": {
+      const p = e.payload ?? {};
+      const sev = typeof p["severity"] === "string" ? p["severity"].toUpperCase() : "";
+      const what =
+        typeof p["detail"] === "string" && p["detail"]
+          ? p["detail"]
+          : typeof p["summary"] === "string"
+            ? p["summary"]
+            : "a repeating failure";
+      const tenants = typeof p["tenants"] === "number" && p["tenants"] > 1 ? ` across ${p["tenants"]} tenants` : "";
+      const verb = e.event === "incident_regressed" ? "INCIDENT CAME BACK" : "INCIDENT";
+      return `${verb}${sev ? ` (${sev})` : ""}: ${what}${tenants}`;
+    }
+    case "incident_resolved": {
+      const p = e.payload ?? {};
+      const what =
+        typeof p["detail"] === "string" && p["detail"]
+          ? p["detail"]
+          : typeof p["summary"] === "string"
+            ? p["summary"]
+            : "an incident";
+      const how = p["resolution"] === "fixed" ? "fixed" : "stopped happening, no fix merged";
+      return `Incident resolved (${how}): ${what}`;
     }
     case "job_succeeded": {
       const p = e.payload ?? {};
@@ -131,6 +183,10 @@ export function deepLinks(e: ActivityEvent): Array<{ label: string; href: string
   if (prUrl) {
     const m = /\/pull\/(\d+)/.exec(prUrl);
     out.push({ label: m ? `#${m[1]}` : "PR", href: prUrl });
+  }
+  const incidentId = e.payload?.["incident_id"];
+  if (e.event.startsWith("incident_") && typeof incidentId === "string") {
+    out.push({ label: "incident", href: `/admin/incidents#incident-${incidentId}` });
   }
   // crew-transcripts: agent_spoke rows link to the full per-run conversation,
   // anchored to this message's position in the thread.

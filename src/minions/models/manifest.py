@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -157,6 +157,27 @@ class DeployConfig(BaseModel):
     check_image_assets: bool = True
     max_image_assets: int = 5
     max_wait_minutes: int = 15
+    # Tenant Site Sentry (openspec tenant-site-sentry D2). "deployment" means
+    # the URL came from a successful production deployment_status of the
+    # project's own repo; only those URLs are probed for tenants. "manual"
+    # (or None) is the founder's YAML. ``production_url_seen_at`` is the time
+    # of the deployment status that set it, so a late, older event can't
+    # overwrite a newer URL.
+    production_url_source: Literal["manual", "deployment"] | None = None
+    production_url_seen_at: datetime | None = None
+
+    @field_validator("production_url_seen_at", mode="before")
+    @classmethod
+    def _postgres_timestamp_text(cls, v: object) -> object:
+        # Rows written before #269 hold Postgres's text form of a timestamptz
+        # ("2026-12-09 21:17:23+00"), which pydantic rejects; that one field
+        # made the whole tenant manifest unloadable. fromisoformat reads both.
+        if isinstance(v, str):
+            try:
+                return datetime.fromisoformat(v)
+            except ValueError:
+                return v
+        return v
 
 
 class FlowControl(BaseModel):
@@ -314,6 +335,6 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     try:
         manifests.update(load_tenant_manifests())
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
-        logger.debug("load_tenant_manifests failed, continuing without it: %s", e)
+        logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
     return manifests

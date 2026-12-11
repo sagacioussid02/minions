@@ -88,7 +88,11 @@ def run_post_deploy_verify(
 ) -> DeploymentSweepReport:
     """Run the verifier sweep across active projects."""
     started = datetime.now(tz=UTC).isoformat()
-    manifests = load_active_manifests(projects_dir)
+    # Founder projects only: tenant deploys are checked by the tenant Site
+    # Sentry job through the safe client (#262).
+    manifests = {
+        n: m for n, m in load_active_manifests(projects_dir).items() if m.tenant_id is None
+    }
     if projects:
         wanted = {p.lower() for p in projects}
         manifests = {n: m for n, m in manifests.items() if n.lower() in wanted}

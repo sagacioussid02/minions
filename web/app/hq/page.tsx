@@ -7,6 +7,7 @@ import { AmbientParticles } from "@/components/AmbientParticles";
 import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { sql } from "@/lib/db";
 import { loadNeedsYou } from "@/lib/needs-you";
+import { loadSentryTargets, siteTile } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
   costSummary,
@@ -16,6 +17,7 @@ import {
   listMeetings,
   listOpenQuestions,
   listRecentEvents,
+  listSiteHealth,
 } from "@/lib/queries";
 
 export const dynamic = "force-dynamic"; // always SSR fresh
@@ -38,7 +40,12 @@ export default async function Home({
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
-  const needsYou = await loadNeedsYou(sql(), tenant.tenant_id, tenant.founder);
+  const [needsYou, siteHealth, sentryTargets] = await Promise.all([
+    loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
+    listSiteHealth(),
+    loadSentryTargets(sql(), tenant.tenant_id),
+  ]);
+  const site = siteTile(siteHealth, sentryTargets);
 
   return (
     <div className="relative flex min-h-screen">
@@ -65,7 +72,7 @@ export default async function Home({
           )}
           {/* #243: what needs the owner first, then what happened; the crew
               roster and meetings are reference material, so they fold away. */}
-          <NeedsYouStrip data={needsYou} cost={cost} />
+          <NeedsYouStrip data={needsYou} cost={cost} site={site} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
             <River initial={events} />
           </section>

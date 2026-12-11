@@ -37,7 +37,7 @@ const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async ()
 const timestamp = new Date("2026-12-05T14:00:00Z");
 const error = "Connection unexpectedly closed while planning.\nRetry details are available here.";
 const row = {
-  project: "hello-minions", role: "manager", last_event_at: timestamp,
+  project: "demo-site", role: "manager", last_event_at: timestamp,
   last_event: "crew_failed", last_error: error, last_decision_id: null,
   errored_recently: true, cost_today_usd: 0, in_flight: false,
   display_name: null, last_output: "crew_failed", live_run_id: null,
@@ -68,7 +68,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./schemas": {},
     "./meetings/rituals": {},
   });
-  const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@hello-minions");
+  const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@demo-site");
   assert.equal(agent.last_error, error);
   assert.ok(agent.recent_events[0].sentence.includes(error));
 
@@ -84,7 +84,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./queries": live, "./roster": roster,
   });
   const past = (await replay.listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
-    .find((item) => item.id === "manager@hello-minions");
+    .find((item) => item.id === "manager@demo-site");
   assert.ok(past);
   assert.equal(past.last_event, "crew_failed");
   assert.equal(past.last_error, error);
@@ -93,7 +93,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer, "./queries": live,
     "./roster": roster,
   }).listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
-    .find((item) => item.id === "manager@hello-minions");
+    .find((item) => item.id === "manager@demo-site");
   assert.ok(finished);
   assert.equal(finished.last_error, null);
 });
@@ -110,7 +110,7 @@ test("a failed role card renders the complete error", () => {
     "@/components/Avatar": { Avatar: () => null },
   }, "\nexports.testAgentCard = AgentCard; exports.testProjectTile = ProjectTile;");
   const agent = {
-    ...row, id: "manager@hello-minions", role_tier: "engineering", seats: 1,
+    ...row, id: "manager@demo-site", role_tier: "engineering", seats: 1,
     last_event_at: timestamp.toISOString(), recent_events: [], live_run: null,
   };
   const html = renderToStaticMarkup(React.createElement(floor.testAgentCard, {
