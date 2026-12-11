@@ -177,6 +177,14 @@ class ProjectProfile(BaseModel):
 
     generated_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
 
+    @property
+    def is_small(self) -> bool:
+        """Nothing documented to work on (#299 D4): no open issues (read from
+        GitHub, not assumed), no tasks.md work left, no TODOs."""
+        issues_known = self.github_facts or self.source_kind == "local"
+        tasks_left = self.tasks_md is not None and self.tasks_md.remaining > 0
+        return issues_known and not self.open_issues and not tasks_left and not self.todo_count
+
     def facts_block(self) -> list[str]:
         """The facts section: first in the prompt, and it says it wins (#299)."""
         out = [
@@ -202,6 +210,12 @@ class ProjectProfile(BaseModel):
         out.append(
             f"- CI configured: {'yes (' + ', '.join(self.ci_files) + ')' if self.has_ci else 'no'}."
         )
+        if self.is_small:
+            out.append(
+                f"- Small repo: no open issues, no tasks.md work, no TODOs. Propose at most "
+                f"{SMALL_REPO_CAP} items, each naming the file it changes. Leave categories "
+                "empty rather than invent work to fill them."
+            )
         if not self.github_facts:
             out.append(
                 "- Issue and PR state: unavailable this run. Don't assume an issue is "
@@ -387,6 +401,7 @@ def build_profile(
 
 
 DONE_WINDOW = timedelta(days=21)
+SMALL_REPO_CAP = 2  # sprint items for a repo with nothing documented to do
 
 
 def _done_refs(gh: GitHubClient, *, base: str) -> tuple[list[DoneRef], list[DoneRef]]:

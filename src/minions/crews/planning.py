@@ -26,11 +26,18 @@ from minions.activity import crew_run
 from minions.agents.base import MinionAgent
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
-from minions.crews.plan_grounding import RefLookup, drop_ungrounded, grounding_violations
+from minions.crews.plan_grounding import (
+    RefLookup,
+    cap_items,
+    drop_ungrounded,
+    grounding_violations,
+    small_repo_violations,
+)
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
+from minions.onboarding.profile import SMALL_REPO_CAP
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +62,17 @@ class PlanningRefusedStaleError(RuntimeError):
         self.project = project
         self.freshness = freshness
         self.queued = queued
+
+
+def _small_repo_rules(plan: StructuredSprintPlan) -> list[str]:
+    """The retry's instructions for a small repo (#299 D4)."""
+    out = [str(v) for v in small_repo_violations(plan)]
+    if plan.total_items() > SMALL_REPO_CAP:
+        out.append(
+            f"small repo: propose at most {SMALL_REPO_CAP} items (got {plan.total_items()}); "
+            "leave categories empty rather than fill them"
+        )
+    return out
 
 
 class PlanningNothingGroundedError(RuntimeError):
@@ -257,13 +275,18 @@ def run_planning_crew(
     except ValueError as exc:
         logger.warning("invalid sprint plan for %s: %s", project, exc)
         structured_plan = None
+    small = profile is not None and profile.is_small
     composition_violations = []
     if structured_plan is None:
         composition_violations.append("the sprint is not valid structured JSON")
     else:
         composition_violations.extend(_plan_actionability_violations(structured_plan))
-        if not composition_violations:
+        if not composition_violations and not small:
+            # #299 D4: a small repo's cap overrides the category floor, so
+            # the floor can't force invented items back in.
             composition_violations.extend(structured_plan.validate_composition())
+        if small:
+            composition_violations.extend(_small_repo_rules(structured_plan))
         if profile is not None:
             # #299: items that contradict the repo's facts get the same one
             # corrective retry; what still contradicts them is dropped below.
@@ -298,7 +321,7 @@ def run_planning_crew(
                 logger.warning("invalid sprint plan after retry for %s: %s", project, exc)
         if structured_plan is None or _plan_actionability_violations(structured_plan):
             raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
-        if remaining := structured_plan.validate_composition():
+        if not small and (remaining := structured_plan.validate_composition()):
             logger.warning(
                 "sprint composition still invalid after retry for %s: %s — submitting grounded items",
                 project,
@@ -308,9 +331,13 @@ def run_planning_crew(
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
     if profile is not None:
-        structured_plan, dropped = drop_ungrounded(
-            structured_plan, grounding_violations(structured_plan, profile, ref_lookup)
-        )
+        violations = grounding_violations(structured_plan, profile, ref_lookup)
+        if small:
+            violations += small_repo_violations(structured_plan)
+        structured_plan, dropped = drop_ungrounded(structured_plan, violations)
+        if small:
+            structured_plan, over = cap_items(structured_plan, SMALL_REPO_CAP)
+            dropped += over
         if dropped:
             logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
         if structured_plan.total_items() == 0:

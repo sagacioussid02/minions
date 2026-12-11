@@ -219,3 +219,45 @@ def drop_ungrounded(
                 keep.append(item)
         update[section] = keep
     return plan.model_copy(update=update), dropped
+
+
+# ---- small repos (#299 D4) -----------------------------------------------------
+
+_FILE_EXTS = (
+    "md|markdown|rst|txt|py|js|jsx|ts|tsx|mjs|cjs|json|ya?ml|toml|ini|cfg|lock|sh|html|css|"
+    "scss|go|rs|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|sql|xml|env\\.example"
+)
+_NAMES_FILE = re.compile(
+    rf"(?<![\w@])(?:[\w.-]+/)*[\w-]+\.(?:{_FILE_EXTS})\b"  # hello.py, docs/setup.md
+    r"|(?<![\w])\.(?:github|gitignore|editorconfig|gitattributes|nvmrc|python-version)\b"
+    r"|\b(?:README|LICENSE|CHANGELOG|CONTRIBUTING|Makefile|Dockerfile|Procfile)\b",
+    re.IGNORECASE,
+)
+
+
+def small_repo_violations(plan: StructuredSprintPlan) -> list[Violation]:
+    """On a small repo every item names the file it changes; vague items
+    are how invented work gets in."""
+    out: list[Violation] = []
+    for section in SECTIONS:
+        for i, item in enumerate(getattr(plan, section)):
+            if not any(_NAMES_FILE.search(t) for t in _texts(item)):
+                out.append(Violation(section, i, item.title, "names no file it changes"))
+    return out
+
+
+def cap_items(plan: StructuredSprintPlan, cap: int) -> tuple[StructuredSprintPlan, list[str]]:
+    """Keep the first ``cap`` items in section order; name the rest."""
+    kept = 0
+    update: dict[str, list[PlanItem]] = {}
+    dropped: list[str] = []
+    for section in SECTIONS:
+        keep: list[PlanItem] = []
+        for item in getattr(plan, section):
+            if kept < cap:
+                keep.append(item)
+                kept += 1
+            else:
+                dropped.append(f'"{item.title}" (over the {cap}-item cap for a small repo)')
+        update[section] = keep
+    return (plan.model_copy(update=update), dropped) if dropped else (plan, [])
