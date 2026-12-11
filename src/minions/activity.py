@@ -74,6 +74,8 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    # #299: every proposed item contradicted the repo's facts, so no sprint.
+    "sprint_skipped",
     "ritual_missed",
     "monthly_demo_ready",
     "pm_answered",
