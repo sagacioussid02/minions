@@ -62,7 +62,7 @@ that the next meeting's PO and judge see.
 
 ### Requirement: Moot questions close themselves
 The sweep SHALL withdraw a question, with its reason, when its related PR is
-merged or closed, its related Decision is no longer pending, or an older
+merged or closed, its related Decision was rejected or timed out, or an older
 live question in the same project asks the same thing. No LLM is used.
 
 #### Scenario: The PR merged months ago

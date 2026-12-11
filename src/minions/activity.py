@@ -97,6 +97,12 @@ Event = Literal[
     "incident_opened",
     "incident_resolved",
     "incident_regressed",
+    # Question deadlines (openspec question-deadlines D2): the sweep's moves.
+    "question_asked",
+    "question_nudged",
+    "question_withdrawn",
+    "question_judgment_queued",
+    "question_dropped",
 ]
 
 

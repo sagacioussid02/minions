@@ -90,6 +90,9 @@ jobs:
           # Operator emails (incidents, watchdog). The repo's portfolio.yaml
           # owner is a placeholder, so the real address comes from a secret.
           MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
+          # The founder's own workspace: its questions go to the operator
+          # address above, every other workspace's to its own owner.
+          MINIONS_FOUNDER_TENANT_ID: ${{ secrets.MINIONS_FOUNDER_TENANT_ID }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}

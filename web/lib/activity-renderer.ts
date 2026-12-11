@@ -128,6 +128,30 @@ export function describe(e: ActivityEvent): string {
     }
     // Self-healing ops (#274): the operator's feed only. ``detail`` is the
     // readable private text when the public summary is only a pointer.
+    // Question deadlines (question-deadlines D2): the sweep's moves.
+    case "question_asked":
+    case "question_nudged":
+    case "question_withdrawn":
+    case "question_judgment_queued":
+    case "question_dropped": {
+      const p = e.payload ?? {};
+      const q = typeof p["question"] === "string" ? `"${p["question"]}"` : "a question";
+      const reason = typeof p["reason"] === "string" && p["reason"] ? ` (${p["reason"]})` : "";
+      switch (e.event) {
+        case "question_asked":
+          return p["authority"] === "owner"
+            ? `High-risk question for the owner: ${q}`
+            : `The PO asked the owner: ${q}`;
+        case "question_nudged":
+          return `The PO reminded the owner: ${q}`;
+        case "question_withdrawn":
+          return `Question closed as moot${reason}: ${q}`;
+        case "question_judgment_queued":
+          return `No answer in time: the PO will decide ${q}`;
+        default:
+          return `Dropped with no answer${reason}: ${q}`;
+      }
+    }
     case "incident_opened":
     case "incident_regressed": {
       const p = e.payload ?? {};

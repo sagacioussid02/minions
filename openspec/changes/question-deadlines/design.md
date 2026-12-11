@@ -76,7 +76,8 @@ applies:
 
 1. **Moot?** The question is withdrawn, with its reason, when:
    - its `related_pr_url` PR is merged or closed;
-   - its `related_decision_id` is no longer pending;
+   - its `related_decision_id` was rejected or timed out (an executed
+     Decision shipped without the answer, so its question still stands);
    - an older live question in the same project has the same normalized text.
 2. **Role question unanswered for 24 h** → into the PO's bucket; ask the
    owner.

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -23,9 +24,23 @@ class QuestionStatus(StrEnum):
     ANSWERED = "answered"
     ESCALATED = "escalated"  # bumped up to the operator
     CANCELLED = "cancelled"
-    # Stored on older production rows; current code doesn't emit it. Kept so
-    # those rows still parse (#224).
+    # Closed without an answer because it became moot: its PR or Decision
+    # settled, or an older question asks the same thing (question-deadlines D2).
     WITHDRAWN = "withdrawn"
+    # question-deadlines D1: the owner was emailed and the clock is running.
+    ASKED = "asked"
+    # The crew decided after the owner stayed silent (D4).
+    DECIDED = "decided"
+    # High risk, owner silent past the deadline: closed, owner told (D5).
+    DROPPED = "dropped"
+
+
+# Statuses still waiting on someone. Scrum blockers, HQ and the question
+# sweep read these; everything else is closed.
+LIVE_STATUSES = frozenset({QuestionStatus.OPEN, QuestionStatus.ESCALATED, QuestionStatus.ASKED})
+
+Risk = Literal["low", "medium", "high"]
+Authority = Literal["po", "cto", "owner"]
 
 
 class QuestionRecord(BaseModel):
@@ -54,3 +69,24 @@ class QuestionRecord(BaseModel):
     escalation_reason: str | None = None
 
     created_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
+
+    # --- question-deadlines D1. All optional so older rows still parse. ---
+    asked_at: datetime | None = None  # when the owner was first emailed
+    nudges_sent: int = 0  # reminders after the ask; each step is sent once
+    last_nudged_at: datetime | None = None
+    decide_at: datetime | None = None  # when the crew judges (or drops) it
+    risk: Risk | None = None
+    risk_reason: str | None = None
+    authority: Authority | None = None  # who holds it now
+    judgment_queued_at: datetime | None = None  # the meeting was requested
+    meeting_run_id: str | None = None
+    decision: str | None = None
+    decision_rationale: str | None = None
+    devils_advocate: str | None = None
+    judge_verdict: str | None = None
+    withdrawn_reason: str | None = None
+    dropped_reason: str | None = None
+
+    @property
+    def live(self) -> bool:
+        return self.status in LIVE_STATUSES

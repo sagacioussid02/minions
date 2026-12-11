@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
           'answered_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
         )
     WHERE id = ${questionId} AND tenant_id = ${tenant.tenant_id}
-      AND status IN ('open', 'escalated')
+      AND status IN ('open', 'escalated', 'asked', 'dropped')
     RETURNING id
   `) as { id: string }[];
   if (updated.length === 0) {

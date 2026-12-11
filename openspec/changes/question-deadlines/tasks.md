@@ -4,19 +4,24 @@ Each chunk is one PR, based on main.
 
 ## Chunk 1: Lifecycle, sweep, moot check (D1, D2)
 
-- [ ] Statuses `asked`, `decided`, `dropped`; `withdrawn` written again;
+- [x] Statuses `asked`, `decided`, `dropped`; `withdrawn` written again;
       payload fields per D1. Old rows still parse.
-- [ ] `questions/sweep.py`:
+- [x] `questions/sweep.py`:
   - role questions open for 24 h → into the PO's bucket;
   - ask, then nudge at 24 h and 72 h;
   - withdraw moot questions;
-  - queue `po_judgment` at 96 h;
+  - queue `po_judgment` at 96 h (the hook is in; chunk 2 wires the job,
+    until then a due question waits, reported as "due for the PO");
   - drop high-risk questions the owner didn't answer.
 
   Advisory lock; runs at most every 15 minutes; activity rows.
-- [ ] Owner-only patterns → `high` (deterministic).
-- [ ] Worker wiring (`--question-sweep`), turned on in the dispatcher.
-- [ ] Tests: the clock, idempotent nudges, moot rules, role-question pickup,
+- [x] Owner-only patterns → `high` (deterministic).
+- [x] Worker wiring (`--question-sweep`), turned on in the dispatcher by the
+      repo variable `MINIONS_QUESTION_SWEEP=1`; `minions questions sweep`
+      previews it (dry run) and `--apply` runs it once.
+- [x] HQ inbox shows the clock; a question dropped in the last 14 days can
+      be answered there to reopen it.
+- [x] Tests: the clock, idempotent nudges, moot rules, role-question pickup,
       the drop.
 
 ## Chunk 2: The judged meeting (D3, D4)

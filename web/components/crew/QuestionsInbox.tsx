@@ -72,6 +72,7 @@ function AnswerForm({ q }: { q: Question }) {
       </div>
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
+      {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
       <div className="flex gap-2">
         <input
           value={answer}
@@ -95,4 +96,23 @@ function AnswerForm({ q }: { q: Question }) {
       )}
     </form>
   );
+}
+
+/** What happens if the owner stays silent (question-deadlines D1). Null before the PO asks. */
+export function questionClock(q: Question, now: Date = new Date()): string | null {
+  if (q.status === "dropped") {
+    return `Dropped: ${q.dropped_reason ?? "no answer in time"}. Answer it to reopen.`;
+  }
+  if (!q.decide_at) return null;
+  const at = new Date(q.decide_at);
+  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const late = at.getTime() <= now.getTime();
+  if (q.authority === "owner") {
+    return late
+      ? "High risk: past its deadline, it is dropped on the next sweep unless you answer."
+      : `High risk: only you can decide. Dropped on ${day} unless you answer.`;
+  }
+  return late
+    ? "The Product Owner is deciding this now. You'll be told and can override."
+    : `The Product Owner decides on ${day} unless you answer.`;
 }

@@ -22,6 +22,10 @@ name: Job runner (tenant control plane)
 # founder's crons (run from the org repo) don't double-run here. This is the
 # tenants' only runner, so it must run anyway.
 #
+# Question deadlines (openspec question-deadlines): set the repo variable
+# MINIONS_QUESTION_SWEEP=1 to turn on the sweep after each pass. Preview it
+# first with `minions questions sweep` (a dry run).
+#
 # Acceptance testing: set the repo variable MINIONS_ALLOW_FORCED_JOB_ERRORS=1
 # to let a job's payload.force_error fail it on purpose (tasks.md 7.7). Unset
 # it afterwards.
@@ -45,5 +49,6 @@ jobs:
       command: >-
         worker --once --max-seconds 1200 --incident-repo ${{ github.repository }} --diagnose-incidents --fix-incidents
         ${{ vars.MINIONS_ALLOW_FORCED_JOB_ERRORS == '1' && '--allow-forced-errors' || '' }}
+        ${{ vars.MINIONS_QUESTION_SWEEP == '1' && '--question-sweep' || '' }}
       run_when_cron_disabled: true
     secrets: inherit

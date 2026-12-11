@@ -257,7 +257,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     LEFT JOIN LATERAL (
       SELECT q.payload->>'target_role' AS target_role
       FROM questions q
-      WHERE q.status = 'open'
+      WHERE q.status IN ('open', 'asked')
         AND q.tenant_id = ${tid}
         AND q.payload->>'asker_agent_id' = (r.role || '@' || COALESCE(r.project, 'shared'))
       ORDER BY q.created_at DESC
@@ -843,9 +843,18 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'related_pr_url' AS related_pr_url,
       status,
       created_at,
-      (payload->>'escalated_at')::timestamptz AS escalated_at
+      (payload->>'escalated_at')::timestamptz AS escalated_at,
+      (payload->>'decide_at')::timestamptz AS decide_at,
+      payload->>'risk' AS risk,
+      payload->>'authority' AS authority,
+      payload->>'dropped_reason' AS dropped_reason
     FROM questions
-    WHERE status IN ('open', 'escalated') AND tenant_id = ${tid}
+    WHERE tenant_id = ${tid}
+      AND (
+        status IN ('open', 'escalated', 'asked')
+        -- Dropped in the last two weeks: answering one reopens it.
+        OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
+      )
     ORDER BY created_at DESC
     LIMIT 50
   `) as Array<{
@@ -858,9 +867,13 @@ export async function listOpenQuestions(): Promise<Question[]> {
     context: string | null;
     related_decision_id: string | null;
     related_pr_url: string | null;
-    status: "open" | "escalated";
+    status: "open" | "escalated" | "asked" | "dropped";
     created_at: Date;
     escalated_at: Date | null;
+    decide_at: Date | null;
+    risk: "low" | "medium" | "high" | null;
+    authority: "po" | "cto" | "owner" | null;
+    dropped_reason: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -876,6 +889,10 @@ export async function listOpenQuestions(): Promise<Question[]> {
     status: r.status,
     created_at: r.created_at.toISOString(),
     escalated_at: r.escalated_at ? r.escalated_at.toISOString() : null,
+    decide_at: r.decide_at ? r.decide_at.toISOString() : null,
+    risk: r.risk,
+    authority: r.authority,
+    dropped_reason: r.dropped_reason,
   }));
 }
 
@@ -889,6 +906,7 @@ const MEANINGFUL_EVENTS = [
   "audit_finding_created",
   "question_submitted",
   "question_escalated",
+  "question_dropped",
   "engineer_run_completed",
   "incident_opened",
   "incident_regressed",
