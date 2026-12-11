@@ -369,6 +369,14 @@ def run_execute_approved(
             if task is not None and not dry_run:
                 with suppress(Exception):
                     task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+            if result.claim_violations and not dry_run:
+                # #290: false claims twice. Keep the run, with its reason, so
+                # the next sweep doesn't pay for the same false claims again;
+                # the owner re-plans or answers instead.
+                with suppress(Exception):
+                    engineer_runs_store.save(
+                        result, project=manifest.name, tenant_id=manifest.tenant_id
+                    )
             outcomes.append(
                 ExecuteOutcome(
                     decision_id=str(decision.id),

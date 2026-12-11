@@ -514,6 +514,16 @@ class GitHubClient:
             return None
         return body.get("sha")
 
+    def branch_protected(self, branch: str) -> bool | None:
+        """GitHub's ``protected`` flag for ``branch`` (needs only read access).
+        None when it can't be read. Read-only (#290)."""
+        try:
+            body = self._request("GET", f"/repos/{self.repo}/branches/{branch}").json()
+        except GitHubError:
+            return None
+        flag = body.get("protected") if isinstance(body, dict) else None
+        return flag if isinstance(flag, bool) else None
+
     def get_text_file(self, *, path: str, branch: str) -> str | None:
         """Read a UTF-8 text file through the GitHub Contents API.
 

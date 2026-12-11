@@ -224,6 +224,41 @@ _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 _BACKTICK_PATH_RE = re.compile(r"`([\w./-]+\.[A-Za-z0-9]{1,6})`")
 _PKG_CMD_RE = re.compile(r"\b(npm|yarn|pnpm)\s+(install|ci|run|test|start|exec|x)\b")
 _WORKFLOW_REF_RE = re.compile(r"actions/workflows/([\w.-]+)")
+# #290: prose claims about infrastructure, checked against the merged tree
+# and the default branch's protection. Disclosures ("there is no CI yet")
+# are true and pass; "provisional until CI lands" is not written as fact.
+_CI_TERM_RE = re.compile(
+    r"\b(?:CI|continuous integration|GitHub Actions|status checks?|required checks?|"
+    r"workflow runs?|CI pipeline|build pipeline)\b",
+    re.IGNORECASE,
+)
+_CI_ASSERT_RE = re.compile(
+    r"\b(?:runs?|ran|passes|passing|green|verif(?:y|ies|ied)|enforce[sd]?|enforcing|"
+    r"required|requires|blocks?|gates?|configured|set up|live|triggered|on every)\b",
+    re.IGNORECASE,
+)
+_PROTECTION_RE = re.compile(
+    r"\b(?:branch protection|protected branch|(?:main|master|default branch) is protected|"
+    r"required reviewers?|requires? (?:an? )?(?:approving )?(?:review|approval)s? before merg)",
+    re.IGNORECASE,
+)
+_DISCLOSURE_RE = re.compile(
+    r"\bno (?:CI|continuous integration|workflows?|branch protection|status checks?|"
+    r"required checks?)\b"
+    r"|\b(?:not|isn't|aren't|is not|are not)\s+(?:yet\s+)?(?:configured|set up|enabled|"
+    r"protected|running|in place|live)\b"
+    r"|\bwithout (?:CI|branch protection|status checks)\b"
+    r"|\b(?:will be|to be|needs to be) (?:added|configured|set up|enabled|turned on)\b"
+    r"|\b(?:planned|TODO|not yet)\b"
+    r"|\bonce\b.{0,60}\b(?:lands|is added|exists|is set up|is configured)\b",
+    re.IGNORECASE,
+)
+_PIP_REQ_RE = re.compile(r"\bpip3? install -r ([\w./-]+)")
+_PY_TOOL_RE = re.compile(r"\b(poetry|uv)\s+(install|run|sync|add)\b")
+_MAKE_RE = re.compile(r"(?:^|[`$\s])make\s+[a-z][\w-]*")
+_COMPOSE_RE = re.compile(r"\bdocker(?:-compose| compose)\b")
+_DOCKER_BUILD_RE = re.compile(r"\bdocker build\b")
+_COMPOSE_FILES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 
 
 def _is_doc_file(filename: str) -> bool:
@@ -245,12 +280,20 @@ def _path_exists(target: str, src_dir: str, merged: set[str]) -> bool:
     return bool(candidates & merged)
 
 
-def find_unverifiable_claims(pr_files: list[dict[str, Any]], repo_files: list[str]) -> list[str]:
+def find_unverifiable_claims(
+    pr_files: list[dict[str, Any]],
+    repo_files: list[str],
+    *,
+    branch_protected: bool | None = None,
+    branch: str = "main",
+) -> list[str]:
     """Return human-readable claims in added docs that the repo contradicts.
 
     ``repo_files`` is the tree on the default branch; the tree checked
     is that plus every file this PR adds or modifies (minus removals),
-    i.e. the repo as it would look if the PR merged.
+    i.e. the repo as it would look if the PR merged. ``branch_protected``
+    is GitHub's ``protected`` flag for ``branch``; None (unknown) skips
+    the branch-protection check.
     """
     merged: set[str] = set(repo_files)
     for f in pr_files:
@@ -322,7 +365,50 @@ def find_unverifiable_claims(pr_files: list[dict[str, Any]], repo_files: list[st
                         f"`{src}` references workflow `{workflow}`, but "
                         f".github/workflows/{workflow} does not exist in the repo"
                     )
+            for message in _infrastructure_claims(line, src, merged, branch_protected, branch):
+                flag(message)
     return violations
+
+
+def _has_ci(merged: set[str]) -> bool:
+    return any(p.startswith(".github/workflows/") and p.endswith((".yml", ".yaml")) for p in merged)
+
+
+def _infrastructure_claims(
+    line: str, src: str, merged: set[str], branch_protected: bool | None, branch: str
+) -> list[str]:
+    """CI, branch protection and tooling a doc line states as fact (#290)."""
+    out: list[str] = []
+    disclosed = bool(_DISCLOSURE_RE.search(line))
+    if (
+        not disclosed
+        and not _has_ci(merged)
+        and _CI_TERM_RE.search(line)
+        and _CI_ASSERT_RE.search(line)
+    ):
+        out.append(
+            f"`{src}` describes CI as running, but the repo has no CI workflow "
+            "(.github/workflows is empty) and this PR adds none"
+        )
+    if not disclosed and branch_protected is False and _PROTECTION_RE.search(line):
+        out.append(
+            f"`{src}` says `{branch}` is protected, but GitHub reports it has no branch protection"
+        )
+    m = _PIP_REQ_RE.search(line)
+    if m and not _path_exists(m.group(1).lstrip("./"), "", merged):
+        out.append(f"`{src}` tells readers to run `{m.group(0)}`, but {m.group(1)} does not exist")
+    m2 = _PY_TOOL_RE.search(line)
+    if m2 and "pyproject.toml" not in merged:
+        out.append(
+            f"`{src}` tells readers to run `{m2.group(0)}`, but the repo has no pyproject.toml"
+        )
+    if _MAKE_RE.search(line) and "Makefile" not in merged:
+        out.append(f"`{src}` tells readers to run `make`, but the repo has no Makefile")
+    if _COMPOSE_RE.search(line) and not any(f in merged for f in _COMPOSE_FILES):
+        out.append(f"`{src}` uses Docker Compose, but the repo has no compose file")
+    if _DOCKER_BUILD_RE.search(line) and "Dockerfile" not in merged:
+        out.append(f"`{src}` tells readers to run `docker build`, but the repo has no Dockerfile")
+    return out
 
 
 def _apply_claim_guard(review: StructuredReview, violations: list[str]) -> StructuredReview:

@@ -131,6 +131,9 @@ class EngineerResult(BaseModel):
     preflight_failure_step: str | None = None
     preflight_failure_tail: str | None = None
     preflight_retries: int = 0
+    # #290: false claims the deterministic check found in the docs and PR
+    # body before the PR opened (after the engineer's one retry).
+    claim_violations: list[str] = Field(default_factory=list)
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -300,6 +303,135 @@ def _run_preflight_gate(
     )
 
 
+PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
+
+
+def claim_violations(
+    files: list[FilePatch], pr_body: str, github: GitHubClient, branch: str
+) -> list[str] | None:
+    """False claims in the docs and PR body, against the repo as it would
+    be after merging (#290). None when the repo tree can't be read: unknown,
+    not clean."""
+    from minions.crews.pr_reviewer import _is_doc_file, find_unverifiable_claims
+
+    try:
+        repo_files = github.list_files(branch=branch)
+    except Exception:  # noqa: BLE001 - no tree, no verdict
+        return None
+    protected: bool | None = None
+    with suppress(Exception):
+        protected = github.branch_protected(branch)
+    pr_files: list[dict[str, object]] = []
+    for f in files:
+        entry: dict[str, object] = {"filename": f.path, "status": "added", "patch": ""}
+        if _is_doc_file(f.path):
+            old = None
+            if f.operation == "update":
+                with suppress(Exception):
+                    old = github.get_text_file(path=f.path, branch=branch)
+            before = set((old or "").splitlines())
+            added = [line for line in f.content.splitlines() if line not in before]
+            entry["patch"] = "\n".join("+" + line for line in added)
+            entry["status"] = "modified" if old is not None else "added"
+        pr_files.append(entry)
+    pr_files.append(
+        {
+            "filename": PR_BODY_NAME,
+            "status": "added",
+            "patch": "\n".join("+" + line for line in pr_body.splitlines()),
+        }
+    )
+    found = find_unverifiable_claims(
+        pr_files, repo_files, branch_protected=protected, branch=branch
+    )
+    return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
+
+
+def _record_claim_block(
+    decision: Decision, manifest: Manifest, violations: list[str], reason: str
+) -> None:
+    """The stop, in the project's own activity feed (#290). Never raises."""
+    try:
+        from datetime import UTC, datetime
+
+        from minions.activity import ActivityEntry, append
+
+        append(
+            ActivityEntry(
+                timestamp=datetime.now(tz=UTC),
+                event="guardrail_blocked",
+                run_id=f"claim-check-{decision.id}",
+                crew="guardrail:claim_check",
+                project=manifest.name,
+                decision_id=str(decision.id),
+                agents=("claim_check", "engineer"),
+                error=reason[:200],
+                tenant_id=manifest.tenant_id,
+                extra={"claims": [v[:200] for v in violations[:5]]},
+            )
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("claim-check activity entry failed", exc_info=True)
+
+
+def _run_claim_gate(
+    *,
+    decision: Decision,
+    manifest: Manifest,
+    github: GitHubClient,
+    api_key: str | None,
+    eng_min: MinionAgent,
+    output: EngineerOutput,
+    allowed_files: list[FilePatch],
+    base_branch: str,
+    task: SprintTask | None,
+    retry_attempt: int,
+    existing_pr_number: int | None,
+) -> tuple[EngineerOutput, list[FilePatch], list[str] | None, str | None]:
+    """Check the PR's claims before it exists; on failure, retry once (#290).
+
+    Returns ``(output, files, violations, skip_reason)``; violations is None
+    when the repo tree couldn't be read (unchecked). A second failure
+    opens no PR: a claim about CI, protection or files the repo lacks is
+    false today, whatever later sprints plan.
+    """
+    violations = claim_violations(allowed_files, output.pr_body, github, base_branch)
+    if not violations:
+        return output, allowed_files, violations, None
+    logger.warning("claim check failed for %s: %s", decision.id, "; ".join(violations))
+    if api_key is None:
+        return (
+            output,
+            allowed_files,
+            violations,
+            ("claim check failed and no api_key for retry: " + "; ".join(violations)),
+        )
+    retry = _run_engineer_llm(
+        decision,
+        manifest,
+        eng_min,
+        github,
+        base_branch,
+        api_key,
+        task=task,
+        retry_attempt=retry_attempt + 1,
+        existing_pr_number=existing_pr_number,
+        claim_failure=violations,
+    )
+    retry_files, _ = filter_files(retry.files)
+    if not retry_files:
+        return output, allowed_files, violations, "claim-check retry produced no allowed files"
+    again = claim_violations(retry_files, retry.pr_body, github, base_branch)
+    if not again:
+        return retry, retry_files, again, None
+    return (
+        retry,
+        retry_files,
+        again,
+        ("claim check failed twice; no PR opened: " + "; ".join(again)),
+    )
+
+
 def filter_files(files: list[FilePatch]) -> tuple[list[FilePatch], list[str]]:
     allowed: list[FilePatch] = []
     rejected: list[str] = []
@@ -420,6 +552,35 @@ def run_engineer_crew(
             ),
             dry_run=dry_run,
         )
+
+    # Claim gate (#290): the docs and PR body may only state what the repo
+    # makes true. Before preflight, so a retried file set is preflighted too.
+    claims: list[str] | None = None
+    if not dry_run:
+        output, allowed_files, claims, claim_skip = _run_claim_gate(
+            decision=decision,
+            manifest=manifest,
+            github=github,
+            api_key=api_key if output_override is None else None,
+            eng_min=eng_min,
+            output=output,
+            allowed_files=allowed_files,
+            base_branch=base_branch,
+            task=task,
+            retry_attempt=retry_attempt,
+            existing_pr_number=existing_pr_number,
+        )
+        if claim_skip is not None:
+            _record_claim_block(decision, manifest, claims or [], claim_skip)
+            return EngineerResult(
+                decision_id=str(decision.id),
+                task_id=str(task.id) if task else None,
+                files_rejected=rejected,
+                skipped=True,
+                skip_reason=claim_skip,
+                claim_violations=claims or [],
+                dry_run=False,
+            )
 
     # Preflight gate (Phase 4 of engineer-preflight-execution). Runs the
     # project's own build/test commands against a scratch checkout with the
@@ -573,6 +734,11 @@ def run_engineer_crew(
             existing_pr_number=existing_pr_number,
             retry_attempt=retry_attempt,
             preflight_state=preflight_state,
+            claim_check=(
+                "passed: every doc and PR-body claim checked against the repo"
+                if claims is not None
+                else "could not run (repo tree unreadable): check claims yourself"
+            ),
             owner_agent_id=eng_min.name,
         )
 
@@ -595,6 +761,7 @@ def _run_engineer_live_path(
     existing_pr_number: int | None = None,
     retry_attempt: int = 0,
     preflight_state: dict[str, object] | None = None,
+    claim_check: str = "not run",
     owner_agent_id: str | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
@@ -695,7 +862,16 @@ def _run_engineer_live_path(
 
     review_comment = None
     if api_key is not None and pr_number is not None and pr_url is not None:
-        review_comment = _run_ttl_review(decision, manifest, output, allowed_files, pr_url, api_key)
+        review_comment = _run_ttl_review(
+            decision,
+            manifest,
+            output,
+            allowed_files,
+            pr_url,
+            api_key,
+            claim_check=claim_check,
+            repo_facts=_repo_facts(github, base_branch),
+        )
         try:
             github.comment_on_pull_request(number=pr_number, body=review_comment)
         except GitHubError:
@@ -964,6 +1140,7 @@ def _run_engineer_llm(
     is_review_response: bool = False,
     existing_pr_number: int | None = None,
     preflight_failure: object | None = None,
+    claim_failure: list[str] | None = None,
 ) -> EngineerOutput:
     from crewai import Crew, Process, Task
 
@@ -1033,6 +1210,27 @@ def _run_engineer_llm(
             ## Files with conflicts
             {marker_block}
             """
+        )
+    elif claim_failure:
+        listed = "\n".join(f"- {c}" for c in claim_failure)
+        mode_block = (
+            textwrap.dedent(
+                f"""\
+            ## MODE: claim-check retry (attempt #{retry_attempt})
+
+            Your previous file set states things that are NOT true of this
+            repo. The PR has NOT been opened. Every sentence in the docs and
+            the PR description must be true of the repo as it will be after
+            this PR merges. CI, branch protection, commands and files that
+            don't exist are false today; "until CI lands" or "once confirmed"
+            doesn't make them true. Either remove the claim, state plainly
+            that the thing doesn't exist yet, or add the missing file in this
+            PR.
+
+            ## False claims found
+            """
+            )
+            + listed
         )
     elif preflight_failure is not None:
         failed_step = getattr(getattr(preflight_failure, "failed_step", None), "step", "build")
@@ -1241,6 +1439,47 @@ def _parse_output_loose(text: str) -> EngineerOutput:
         )
 
 
+def _repo_facts(github: GitHubClient, branch: str) -> str:
+    """What the repo has today, for the reviewer (#290). Best-effort."""
+    lines: list[str] = []
+    try:
+        files = github.list_files(branch=branch)
+        workflows = [f for f in files if f.startswith(".github/workflows/")]
+        lines.append(
+            "- CI workflows: " + (", ".join(workflows) if workflows else "none (no CI exists)")
+        )
+        manifests = [
+            m
+            for m in ("package.json", "requirements.txt", "pyproject.toml", "go.mod", "Makefile")
+            if m in files
+        ]
+        lines.append("- Package manifests: " + (", ".join(manifests) or "none"))
+    except Exception:  # noqa: BLE001
+        lines.append("- Repo tree: could not be read")
+    protected: bool | None = None
+    with suppress(Exception):
+        protected = github.branch_protected(branch)
+    lines.append(
+        f"- `{branch}` branch protection: " + {True: "on", False: "off", None: "unknown"}[protected]
+    )
+    return "\n".join(lines)
+
+
+_TTL_CONTENT_BUDGET = 12_000  # chars of file content shown to the reviewer
+
+
+def _ttl_file_block(allowed_files: list[FilePatch]) -> str:
+    """The files themselves, not their sizes: a review that can't read the
+    diff approves whatever the PR body says (#290)."""
+    out: list[str] = []
+    budget = _TTL_CONTENT_BUDGET
+    for f in allowed_files:
+        body = f.content if len(f.content) <= budget else f.content[:budget] + "\n…(truncated)"
+        budget = max(0, budget - len(body))
+        out.append(f"### {f.operation} `{f.path}`\n```\n{body}\n```")
+    return "\n\n".join(out)
+
+
 def _run_ttl_review(
     decision: Decision,
     manifest: Manifest,
@@ -1248,6 +1487,9 @@ def _run_ttl_review(
     allowed_files: list[FilePatch],
     pr_url: str,
     api_key: str,
+    *,
+    claim_check: str = "not run",
+    repo_facts: str = "(unknown)",
 ) -> str:
     from crewai import Crew, Process, Task
 
@@ -1261,9 +1503,7 @@ def _run_ttl_review(
     )
     ttl = make_crewai_agent(ttl_min, api_key=api_key)
 
-    files_summary = "\n".join(
-        f"- {f.operation} `{f.path}` ({len(f.content)} chars)" for f in allowed_files
-    )
+    files_block = _ttl_file_block(allowed_files)
 
     description = textwrap.dedent(
         f"""\
@@ -1276,8 +1516,14 @@ def _run_ttl_review(
         Body:
         {output.pr_body}
 
+        ## Repo facts (current default branch)
+        {repo_facts}
+
+        ## Automated claim check
+        {claim_check}
+
         ## Files changed ({len(allowed_files)})
-        {files_summary}
+        {files_block}
 
         ## Source Decision
         {decision.summary}
@@ -1286,6 +1532,12 @@ def _run_ttl_review(
         ## Your task
         Write a short PR review comment in Markdown. Cover:
           - Does the change address the approved Decision faithfully?
+          - Is every statement in the files and the PR body true of the repo
+            after merge? Check them against the repo facts. A doc that
+            describes CI, branch protection, commands or files that don't
+            exist is false, not "provisional": never approve it on the hope
+            that later work makes it true, and never invent a caveat the PR
+            doesn't contain.
           - Any concerns: scope creep, missing tests, risky paths, breaking changes?
           - Verdict: **APPROVE** or **REQUEST_CHANGES** (only flag issues that would block merge).
 
