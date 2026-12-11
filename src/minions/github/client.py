@@ -264,6 +264,24 @@ class GitHubClient:
         out.sort(key=lambda i: i["closed_at"], reverse=True)
         return out[:limit]
 
+    def ref_state(self, number: int) -> str | None:
+        """What ``#number`` is now: open_issue, closed_issue, open_pr,
+        merged_pr, closed_pr, or missing. None when it can't be read.
+        Read-only: planning checks the numbers a plan names (#299)."""
+        try:
+            item = self._request("GET", f"/repos/{self.repo}/issues/{number}").json()
+        except GitHubError as e:
+            return "missing" if e.status_code in (404, 410) else None
+        if not isinstance(item, dict):
+            return None
+        closed = item.get("state") == "closed"
+        pr = item.get("pull_request")
+        if isinstance(pr, dict):
+            if pr.get("merged_at"):
+                return "merged_pr"
+            return "closed_pr" if closed else "open_pr"
+        return "closed_issue" if closed else "open_issue"
+
     def get_issue(self, number: int) -> Issue:
         r = self._request("GET", f"/repos/{self.repo}/issues/{number}")
         return _normalize_issue(r.json())

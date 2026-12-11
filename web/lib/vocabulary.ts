@@ -10,6 +10,7 @@ const EVENT_PHRASES: Record<string, string> = {
   crew_checkin: "checked in",
   scrum_created: "posted scrum notes",
   sprint_planned: "planned a sprint",
+  sprint_skipped: "skipped a sprint: nothing grounded",
   ritual_missed: "missed a scheduled ritual",
   monthly_demo_ready: "prepared a demo",
   pm_answered: "answered as PM",

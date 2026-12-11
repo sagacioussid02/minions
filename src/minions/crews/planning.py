@@ -26,6 +26,7 @@ from minions.activity import crew_run
 from minions.agents.base import MinionAgent
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
+from minions.crews.plan_grounding import RefLookup, drop_ungrounded, grounding_violations
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
@@ -54,6 +55,19 @@ class PlanningRefusedStaleError(RuntimeError):
         self.project = project
         self.freshness = freshness
         self.queued = queued
+
+
+class PlanningNothingGroundedError(RuntimeError):
+    """Every item the crew proposed contradicted the repo's facts (#299 D3).
+
+    The week is skipped rather than proposing work the engineer can't do.
+    ``dropped`` names each item and why.
+    """
+
+    def __init__(self, *, project: str, dropped: list[str]) -> None:
+        super().__init__(f"nothing grounded to plan for {project}")
+        self.project = project
+        self.dropped = dropped
 
 
 def _dossier_grounding_note(profile: ProjectProfile | None) -> str:
@@ -139,6 +153,7 @@ def run_planning_crew(
     profile: ProjectProfile | None = None,
     sprint_number: int | None = None,
     recent_sprints: list[tuple[int, list[str]]] | None = None,
+    ref_lookup: RefLookup | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -249,6 +264,12 @@ def run_planning_crew(
         composition_violations.extend(_plan_actionability_violations(structured_plan))
         if not composition_violations:
             composition_violations.extend(structured_plan.validate_composition())
+        if profile is not None:
+            # #299: items that contradict the repo's facts get the same one
+            # corrective retry; what still contradicts them is dropped below.
+            composition_violations.extend(
+                str(v) for v in grounding_violations(structured_plan, profile, ref_lookup)
+            )
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -285,6 +306,15 @@ def run_planning_crew(
             )
     if structured_plan is None:
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
+    dropped: list[str] = []
+    if profile is not None:
+        structured_plan, dropped = drop_ungrounded(
+            structured_plan, grounding_violations(structured_plan, profile, ref_lookup)
+        )
+        if dropped:
+            logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
+        if structured_plan.total_items() == 0:
+            raise PlanningNothingGroundedError(project=project, dropped=dropped)
     # Fill the legacy diff_or_plan from the structured plan so email + every
     # existing UI surface keeps rendering exactly as before. The planning
     # conversation tail (profile snapshot etc.) is appended for traceability.
@@ -303,6 +333,8 @@ def run_planning_crew(
         else f"Sprint proposal for {project}"
     )
     dossier_note = _grounding_note(profile)
+    if dropped:
+        dossier_note += f" Dropped {len(dropped)} ungrounded item(s): " + "; ".join(dropped) + "."
     return Decision(
         project=project,
         type=DecisionType.FEATURE,
@@ -768,7 +800,10 @@ def _retry_manager_synthesis(
                 and one or two bugs, where grounded work exists. Produce at
                 least one actionable item grounded in the project profile,
                 operator guidance, or previous output. Prefer open issues and
-                do not invent work merely to fill a category.
+                do not invent work merely to fill a category. The profile's
+                Facts section is current and wins over memory and guidance:
+                rewrite or remove any item that contradicts it (closed issues,
+                merged PRs, another stack's tooling, CI that doesn't exist).
 
                 Violations:
                 {violation_lines}
