@@ -108,7 +108,11 @@ function IncidentList({
       ) : (
         <ul className="space-y-3">
           {items.map((i) => (
-            <li key={i.id} className="border-t border-[var(--line)] pt-3 first:border-0 first:pt-0">
+            <li
+              key={i.id}
+              id={`incident-${i.id}`}
+              className="scroll-mt-6 border-t border-[var(--line)] pt-3 first:border-0 first:pt-0 target:rounded target:bg-[var(--accent)]/10"
+            >
               <div className="flex flex-wrap items-baseline gap-x-3">
                 <span className={`font-medium uppercase ${SEVERITY_TONE[i.severity]}`}>{i.severity}</span>
                 {i.regression && <span className="text-red-500">regression</span>}
@@ -117,6 +121,13 @@ function IncidentList({
                 </span>
               </div>
               <div className="mt-1 font-mono text-xs break-all text-[var(--text-primary)]">{i.summary}</div>
+              {i.sample && (
+                <div className="mt-1 font-mono text-xs break-all text-[var(--text-secondary)]">
+                  <span className="text-[var(--text-muted)]">Latest error{i.projects ? ` (${i.projects})` : ""}: </span>
+                  {i.sample}
+                </div>
+              )}
+              <IncidentDiagnosis i={i} />
               <div className="mt-1 text-[var(--text-secondary)]">
                 {i.occurrences} failure{i.occurrences === 1 ? "" : "s"} across {i.tenants} workspace
                 {i.tenants === 1 ? "" : "s"} · first {ago(i.firstSeen, now)} · last {ago(i.lastSeen, now)}
@@ -126,5 +137,31 @@ function IncidentList({
         </ul>
       )}
     </section>
+  );
+}
+
+const DIAGNOSIS_LABEL: Record<string, string> = {
+  running: "Diagnosing now",
+  done: "Diagnosed",
+  needs_human: "Needs you",
+  failed: "Diagnosis failed",
+};
+
+function IncidentDiagnosis({ i }: { i: IncidentSummary }) {
+  const d = i.diagnosis;
+  if (!d) return <div className="mt-1 text-xs text-[var(--text-muted)]">Not diagnosed yet.</div>;
+  return (
+    <div className="mt-2 rounded border border-[var(--line)] p-2 text-xs text-[var(--text-secondary)]">
+      <span className="font-medium text-[var(--text-primary)]">{DIAGNOSIS_LABEL[d.state] ?? d.state}</span>
+      {d.cause && <div className="mt-1">Cause: {d.cause}</div>}
+      {d.fix && <div className="mt-1">Proposed fix: {d.fix}</div>}
+      {d.state === "failed" && d.error && <div className="mt-1 font-mono break-all">{d.error}</div>}
+      {i.fixState && (
+        <div className="mt-1">
+          Fix: {i.fixState}
+          {i.fixPr ? ` (PR #${i.fixPr})` : ""}
+        </div>
+      )}
+    </div>
   );
 }
