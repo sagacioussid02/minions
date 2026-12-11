@@ -159,6 +159,11 @@ export async function respond(args: {
   history: MessageRow[];
   userMessage: string;
   context: ChatContext;
+  /**
+   * Caller-supplied context for this turn only (e.g. the Sprint page's Talk
+   * button, #294). Appended to the system prompt; never persisted.
+   */
+  contextNote?: string | null;
   apiKey: string;
   model?: string;
   client?: Anthropic;
@@ -167,7 +172,10 @@ export async function respond(args: {
   fetchImpl?: typeof fetch;
 }): Promise<ChatReply> {
   const chosen = args.model ?? selectModelFor(args.context);
-  const system = renderSystemPrompt(args.context);
+  const baseSystem = renderSystemPrompt(args.context);
+  const system = args.contextNote
+    ? `${baseSystem}\n\n## Context supplied by the operator for this conversation\n${args.contextNote}`
+    : baseSystem;
 
   const messages: Turn[] = args.history.map((m) => ({
     role: m.role === "user" ? ("user" as const) : ("assistant" as const),

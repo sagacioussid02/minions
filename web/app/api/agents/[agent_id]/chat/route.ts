@@ -144,6 +144,7 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
       history,
       userMessage: body.message,
       context,
+      contextNote: body.context_note ?? null,
       apiKey,
       fallbackKey: freeFallbackAllowed(Boolean(tenant.founder)) ? fallbackKey() : null,
     });

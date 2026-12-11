@@ -12,8 +12,11 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import { ExpandableText } from "@/components/ExpandableText";
+import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
+import { SprintCrewList } from "@/components/sprint/SprintCrewList";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import {
+  type AgentState,
   type SprintBoard as Board,
   type SprintCard,
   type SprintColumn,
@@ -26,8 +29,21 @@ import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
 import { withApproved } from "@/lib/sprint-approval";
+import {
+  buildSprintCrew,
+  memberAsAgent,
+  sprintContextNote,
+  type SprintCrewMember,
+} from "@/lib/sprint-crew";
 import { decisionStatusLine, stripApprovalSection } from "@/lib/sprint-status";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
+
+async function fetchAgents(): Promise<AgentState[]> {
+  const r = await fetch("/api/agents", { cache: "no-store" });
+  if (!r.ok) throw new Error("agents fetch failed");
+  const body = await r.json();
+  return body.agents as AgentState[];
+}
 
 // Backlog is intentionally absent from the rendered order — the column
 // still exists in the schema for compatibility, but it's unused in
@@ -157,10 +173,12 @@ export function SprintBoard({
   initial,
   initialProject = null,
   initialWindow = "last_30d",
+  initialAgents = [],
 }: {
   initial: Board;
   initialProject?: string | null;
   initialWindow?: SprintWindow;
+  initialAgents?: AgentState[];
 }) {
   // The URL is the single source of truth for navigation state — so views are
   // shareable, survive the 5s refetch/refresh, and the browser Back button
@@ -225,6 +243,37 @@ export function SprintBoard({
   });
 
   const board = data ?? initial;
+
+  // The roster the header strip's crew list reads (#294) — same query key
+  // as the Roster page, so the two views share one cache entry.
+  const { data: agentsData } = useQuery({
+    queryKey: ["roster"],
+    queryFn: fetchAgents,
+    initialData: initialAgents,
+    refetchInterval: 15_000,
+  });
+  const agents = agentsData ?? initialAgents;
+
+  // Talk-in-place (#294): the chat panel is the Roster's own, opened with a
+  // sprint context note so the agent's first answer knows its cards.
+  const [chatTarget, setChatTarget] = useState<{
+    agent: AgentState;
+    context: string;
+  } | null>(null);
+  const handleTalk = useCallback(
+    (args: {
+      project: string;
+      sprint_number: number | null;
+      goal: string | null;
+      member: SprintCrewMember;
+    }) => {
+      setChatTarget({
+        agent: memberAsAgent(args.member, args.project),
+        context: sprintContextNote(args),
+      });
+    },
+    [],
+  );
 
   // Deep-link / URL-driven drawer: resolve ?task=<id> against the loaded board.
   const selectedTask = useMemo<Task | null>(() => {
@@ -322,7 +371,13 @@ export function SprintBoard({
             <ViewToggle view={view} onChange={setView} />
           </div>
         </div>
-        <SprintHeaderStrip cards={filteredCards} activeProject={tab} onSelectProject={setTab} />
+        <SprintHeaderStrip
+          cards={filteredCards}
+          activeProject={tab}
+          onSelectProject={setTab}
+          agents={agents}
+          onTalk={handleTalk}
+        />
         {filteredCards.length === 0 ? (
           <EmptyBoard
             window={window}
@@ -355,6 +410,13 @@ export function SprintBoard({
                 ?.structured_plan?.discussion ?? []
             }
             onClose={closeTask}
+          />
+        )}
+        {chatTarget && (
+          <AgentChatPanel
+            agent={chatTarget.agent}
+            sprintContext={chatTarget.context}
+            onClose={() => setChatTarget(null)}
           />
         )}
       </div>
@@ -512,10 +574,19 @@ function SprintHeaderStrip({
   cards,
   activeProject,
   onSelectProject,
+  agents,
+  onTalk,
 }: {
   cards: SprintCard[];
   activeProject: string | null;
   onSelectProject: (project: string | null) => void;
+  agents: AgentState[];
+  onTalk: (args: {
+    project: string;
+    sprint_number: number | null;
+    goal: string | null;
+    member: SprintCrewMember;
+  }) => void;
 }) {
   const byProject = useMemo(() => {
     const map = new Map<string, SprintCard[]>();
@@ -578,6 +649,17 @@ function SprintHeaderStrip({
               <Pill label={`${review} review`} tone="success" />
               {blocked > 0 && <Pill label={`${blocked} blocked`} tone="danger" />}
             </div>
+            <SprintCrewList
+              crew={buildSprintCrew(
+                sprint !== undefined
+                  ? projectCards.filter((card) => card.sprint_number === sprint)
+                  : projectCards,
+                agents,
+              )}
+              onTalk={(member) =>
+                onTalk({ project, sprint_number: sprint ?? null, goal: goal ?? null, member })
+              }
+            />
           </div>
         );
       })}
