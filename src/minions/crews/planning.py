@@ -74,6 +74,17 @@ def _dossier_grounding_note(profile: ProjectProfile | None) -> str:
     return f" (dossier freshness={freshness})"
 
 
+def _grounding_note(profile: ProjectProfile | None) -> str:
+    """What grounded this Decision (#299): the repo profile, whether its
+    GitHub facts were read, and the dossier."""
+    if profile is None:
+        return " (no repo profile: planned without current facts)"
+    at = f" at {profile.recent_commits[0].sha}" if profile.recent_commits else ""
+    facts = "issues and PRs read" if profile.github_facts else "issue and PR state unavailable"
+    dossier = _dossier_grounding_note(profile).strip(" ()")
+    return f" (grounded in the repo profile{at}; {facts}" + (f"; {dossier})" if dossier else ")")
+
+
 def build_queued_discovery_decision(
     *, manifest: Manifest, freshness: str, age_days: int | None = None
 ) -> Decision:
@@ -291,7 +302,7 @@ def run_planning_crew(
         if sprint_number is not None
         else f"Sprint proposal for {project}"
     )
-    dossier_note = _dossier_grounding_note(profile)
+    dossier_note = _grounding_note(profile)
     return Decision(
         project=project,
         type=DecisionType.FEATURE,
@@ -944,6 +955,12 @@ def _conversation_signal_summary(profile: ProjectProfile | None) -> str:
     if profile is None:
         return "project profile unavailable; proposal must stay conservative."
     parts: list[str] = []
+    if profile.stack.kinds:
+        parts.append(f"stack={'+'.join(profile.stack.kinds)}")
+    if profile.recently_closed:
+        parts.append(f"closed in 21d={len(profile.recently_closed)}")
+    if profile.recently_merged:
+        parts.append(f"merged in 21d={len(profile.recently_merged)}")
     if profile.tasks_md is not None:
         parts.append(f"tasks.md remaining={profile.tasks_md.remaining}")
     if profile.open_issues:

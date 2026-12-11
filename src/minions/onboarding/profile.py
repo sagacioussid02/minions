@@ -110,6 +110,30 @@ class IssueRef(BaseModel):
     age_days: int | None = None
 
 
+class DoneRef(BaseModel):
+    """An issue closed or a PR merged recently: work that is already done."""
+
+    number: int
+    title: str
+    age_days: int
+    not_planned: bool = False  # closed as "not planned", not completed
+
+
+class StackFacts(BaseModel):
+    """What the repo is built with, from its files (#299). Planning reads
+    this so it can't propose npm work for a Python repo."""
+
+    kinds: list[str] = Field(default_factory=list)  # primary first; [] = unknown
+    from_manifests: bool = False  # False: inferred from file extensions only
+    run_hint: str | None = None
+    manifests_present: list[str] = Field(default_factory=list)
+    manifests_absent: list[str] = Field(default_factory=list)
+
+    @property
+    def primary(self) -> str:
+        return self.kinds[0] if self.kinds else "unknown"
+
+
 class CommitRef(BaseModel):
     sha: str  # short
     subject: str
@@ -137,6 +161,14 @@ class ProjectProfile(BaseModel):
     open_issues: list[IssueRef] = Field(default_factory=list)
     recent_commits: list[CommitRef] = Field(default_factory=list)
 
+    # #299: current facts that outrank memory, guidance and earlier sprints.
+    stack: StackFacts = Field(default_factory=StackFacts)
+    recently_closed: list[DoneRef] = Field(default_factory=list)
+    recently_merged: list[DoneRef] = Field(default_factory=list)
+    # True when issue and PR state came from GitHub; False when there was no
+    # client or a read failed, so "no open issues" would not be a fact.
+    github_facts: bool = False
+
     # Populated by ``build_profile`` when a dossier store is supplied. The
     # planning crew consumes the digest as additional grounding; freshness
     # gates the planning crew's behaviour (see ``crews/planning.py``).
@@ -145,9 +177,57 @@ class ProjectProfile(BaseModel):
 
     generated_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
 
+    def facts_block(self) -> list[str]:
+        """The facts section: first in the prompt, and it says it wins (#299)."""
+        out = [
+            "## Facts (current; these outrank memory, operator guidance and earlier sprints)",
+            "",
+        ]
+        st = self.stack
+        if st.kinds:
+            how = "from its package manifests" if st.from_manifests else "from file types only"
+            line = f"- Stack: {', '.join(st.kinds)} ({how})."
+            if st.run_hint:
+                line += f" Run or test with `{st.run_hint}`."
+            out.append(line)
+        else:
+            out.append("- Stack: unknown (no source files or manifests recognised).")
+        if st.manifests_absent:
+            out.append(
+                "- Not in the repo: "
+                + ", ".join(st.manifests_absent)
+                + ". Don't plan work that assumes them; adding one for this repo's own "
+                "stack is fine."
+            )
+        out.append(
+            f"- CI configured: {'yes (' + ', '.join(self.ci_files) + ')' if self.has_ci else 'no'}."
+        )
+        if not self.github_facts:
+            out.append(
+                "- Issue and PR state: unavailable this run. Don't assume an issue is "
+                "open or a PR is pending; say so if an item depends on it."
+            )
+            return out
+        out.append(
+            f"- Open issues: {len(self.open_issues)}"
+            + (" (listed below)." if self.open_issues else ".")
+        )
+        if self.recently_closed:
+            out.append("- Closed in the last 21 days (done; never plan these as open work):")
+            for i in self.recently_closed[:10]:
+                why = " as not planned" if i.not_planned else ""
+                out.append(f"  - #{i.number} {i.title} (closed{why} {i.age_days}d ago)")
+        if self.recently_merged:
+            out.append("- PRs merged in the last 21 days (shipped):")
+            for pr in self.recently_merged[:10]:
+                out.append(f"  - PR #{pr.number} {pr.title} ({pr.age_days}d ago)")
+        return out
+
     def to_planning_context(self) -> str:
         """Compact Markdown rendering for the planning crew prompt."""
         out: list[str] = [f"# Project profile — {self.project}", ""]
+        out.extend(self.facts_block())
+        out.append("")
         out.append(f"- Source: `{self.source_kind}` at `{self.source_path}`")
         if self.repo:
             out.append(f"- Repo: `{self.repo}` (default branch: `{self.default_branch}`)")
@@ -159,10 +239,6 @@ class ProjectProfile(BaseModel):
             for p in self.package_files:
                 dc = f" — {p.dep_count} deps" if p.dep_count is not None else ""
                 out.append(f"  - `{p.path}` ({p.kind}{dc})")
-        out.append(
-            f"- CI configured: {self.has_ci}"
-            + (f" ({', '.join(self.ci_files)})" if self.ci_files else "")
-        )
         if self.tasks_md:
             t = self.tasks_md
             out.append(
@@ -236,6 +312,7 @@ def build_profile(
     recent_commits = _git_recent_commits(root, limit=commit_limit)
 
     open_issues: list[IssueRef] = []
+    github_facts = False
     if github_client is not None and manifest.source.kind == "github":
         try:
             raw = github_client.list_open_issues(per_page=issue_limit)
@@ -253,8 +330,18 @@ def build_profile(
                         age_days=age,
                     )
                 )
+            github_facts = True
         except Exception:  # noqa: BLE001 — GitHub fetch is opportunistic enrichment
             open_issues = []
+    recently_closed: list[DoneRef] = []
+    recently_merged: list[DoneRef] = []
+    if github_facts and github_client is not None:
+        try:
+            recently_closed, recently_merged = _done_refs(
+                github_client, base=manifest.source.default_branch
+            )
+        except Exception:  # noqa: BLE001 — without these, "open" isn't a fact
+            github_facts = False
 
     dossier_digest = None
     dossier_freshness: str | None = None
@@ -290,9 +377,104 @@ def build_profile(
         todo_count=todo_count,
         open_issues=open_issues,
         recent_commits=recent_commits,
+        stack=_stack_facts(root, package_files, languages),
+        recently_closed=recently_closed,
+        recently_merged=recently_merged,
+        github_facts=github_facts,
         dossier_digest=dossier_digest,
         dossier_freshness=dossier_freshness,
     )
+
+
+DONE_WINDOW = timedelta(days=21)
+
+
+def _done_refs(gh: GitHubClient, *, base: str) -> tuple[list[DoneRef], list[DoneRef]]:
+    now = datetime.now(tz=UTC)
+    since = now - DONE_WINDOW
+    closed = [
+        DoneRef(
+            number=i["number"],
+            title=i["title"],
+            age_days=(now - i["closed_at"]).days,
+            not_planned=i.get("state_reason") == "not_planned",
+        )
+        for i in gh.list_closed_issues(since=since)
+    ]
+    merged = [
+        DoneRef(number=p["number"], title=p["title"], age_days=(now - p["merged_at"]).days)
+        for p in gh.list_merged_pull_requests(base=base, since=since, until=now)
+    ]
+    return closed, merged
+
+
+_STACK_BY_PACKAGE: dict[str, str] = {
+    "npm": "node", "python": "python", "go": "go", "rust": "rust", "ruby": "ruby",
+}  # fmt: skip
+_STACK_BY_EXT: dict[str, str] = {
+    "py": "python", "js": "node", "jsx": "node", "ts": "node", "tsx": "node",
+    "mjs": "node", "cjs": "node", "go": "go", "rs": "rust", "rb": "ruby",
+}  # fmt: skip
+_MANIFESTS: tuple[str, ...] = (
+    "package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml", "Gemfile",
+)  # fmt: skip
+
+
+def _stack_facts(
+    root: Path, package_files: list[PackageFile], languages: dict[str, int]
+) -> StackFacts:
+    """The repo's stack from its manifests, else its file types (#299)."""
+    present = sorted({Path(p.path).name for p in package_files})
+    absent = [m for m in _MANIFESTS if m not in present]
+    kinds: list[str] = []
+    for p in package_files:
+        k = _STACK_BY_PACKAGE.get(p.kind)
+        if k and k not in kinds:
+            kinds.append(k)
+    from_manifests = bool(kinds)
+    if not kinds:
+        weights: dict[str, int] = {}
+        for ext, n in languages.items():
+            k = _STACK_BY_EXT.get(ext)
+            if k:
+                weights[k] = weights.get(k, 0) + n
+        kinds = sorted(weights, key=lambda k: -weights[k])
+    return StackFacts(
+        kinds=kinds,
+        from_manifests=from_manifests,
+        run_hint=_run_hint(root, kinds[0] if kinds else None),
+        manifests_present=present,
+        manifests_absent=absent,
+    )
+
+
+def _run_hint(root: Path, kind: str | None) -> str | None:
+    """How a person runs it: a package script, the preflight test command,
+    or the only top-level script."""
+    if kind == "node":
+        pkg_scripts = _package_scripts(root / "package.json")
+        for name in ("start", "dev", "test"):
+            if name in pkg_scripts:
+                return "npm start" if name == "start" else f"npm run {name}"
+    from minions.preflight.autodetect import autodetect
+
+    test = autodetect(root).test
+    if test:
+        return test
+    if kind == "python":
+        entry = sorted(p.name for p in root.glob("*.py") if p.is_file())
+        if len(entry) == 1:
+            return f"python {entry[0]}"
+    return None
+
+
+def _package_scripts(path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return scripts if isinstance(scripts, dict) else {}
 
 
 # ---------------------------------------------------------------------------
