@@ -41,10 +41,17 @@ def answer_question(
     q = store.get(question_id)
     if q is None:
         raise KeyError(question_id)
+    now = datetime.now(UTC)
+    if q.status is QuestionStatus.DECIDED:
+        # The owner overrides the crew's decision (question-deadlines D5b).
+        q.overridden_decision = q.decision or q.answer
+        q.overridden_at = now
+    elif q.status is QuestionStatus.DROPPED:
+        q.reopened_at = now
     q.status = QuestionStatus.ANSWERED
     q.answer = answer
     q.answered_by = answered_by
-    q.answered_at = datetime.now(UTC)
+    q.answered_at = now
     store.save(q)
     return q
 

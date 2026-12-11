@@ -80,3 +80,12 @@ test("the judged meeting is a three-seat ritual in Meetings", () => {
   assert.equal(r.multi_agent, true);
   assert.deepEqual(Object.keys(r.seat_layout).sort(), ["devils_advocate", "principal_engineer", "product_owner"]);
 });
+
+test("a crew decision says who decided and invites an override", () => {
+  const q = { ...base, status: "decided", decision: "Ship email first", decided_by: "cto" };
+  assert.equal(inbox.questionClock(q, NOW), "The CTO decided: Ship email first. Answer to override it.");
+  assert.match(inbox.questionClock({ ...q, decided_by: "product_owner" }, NOW), /^The Product Owner decided/);
+  assert.equal(inbox.answerLabel(q), "override");
+  assert.equal(inbox.answerLabel({ ...q, status: "dropped" }), "reopen");
+  assert.equal(inbox.answerLabel({ ...q, status: "asked" }), "answer");
+});

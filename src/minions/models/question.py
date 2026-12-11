@@ -87,6 +87,14 @@ class QuestionRecord(BaseModel):
     follow_ups: list[str] = Field(default_factory=list)
     meeting_at: datetime | None = None  # when the judged meeting ran
     meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
+    # --- D5, D5b ---
+    decided_by: str | None = None  # "product_owner" or "cto"
+    recommendation: str | None = None  # the CTO's note to the owner when it won't decide
+    digested_at: datetime | None = None  # a low-risk decision went out in the daily digest
+    overridden_decision: str | None = None  # the crew's decision the owner replaced
+    overridden_at: datetime | None = None
+    reopened_at: datetime | None = None  # answered after it was dropped
+    learning_recorded_at: datetime | None = None  # its pattern/correction note was written
     withdrawn_reason: str | None = None
     dropped_reason: str | None = None
 

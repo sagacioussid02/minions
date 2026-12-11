@@ -28,9 +28,11 @@ from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
 from minions.models.decision import DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.models.question import QuestionRecord
 from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
+from minions.questions.outcomes import planning_notes
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +146,7 @@ def run_weekly_planning(
     memory_store: AgentMemoryStoreLike | None = None,
     dossier_store: DossierStoreLike | None = None,
     source_job_id: str | None = None,
+    question_outcomes: Callable[[Manifest], list[QuestionRecord]] | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -235,9 +238,22 @@ def run_weekly_planning(
                 except Exception:  # noqa: BLE001
                     sprint_number = None
 
+            planning_manifest = manifest
+            if question_outcomes is not None:
+                # question-deadlines D5b: answers, crew decisions and drops
+                # reach the plan as guidance, behind the normal approval gate.
+                try:
+                    notes = planning_notes(
+                        question_outcomes(manifest), manifest.name, datetime.now(UTC)
+                    )
+                except Exception:  # noqa: BLE001 - planning goes ahead without them
+                    notes = ""
+                if notes:
+                    merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
+                    planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
             try:
                 decision = run_planning_crew(
-                    manifest,
+                    planning_manifest,
                     dry_run=dry_run,
                     api_key=api_key,
                     profile=profile,

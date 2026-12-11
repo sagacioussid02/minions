@@ -36,9 +36,23 @@ export async function POST(req: NextRequest) {
         payload = payload || jsonb_build_object(
           'status', 'answered', 'answer', ${answer}::text, 'answered_by', 'operator'::text,
           'answered_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+        ) || (
+          -- question-deadlines D5b: answering a crew decision overrides it (the
+          -- sweep turns that into the PO's correction note); answering a
+          -- dropped question reopens it. SET reads the row's old values.
+          CASE status
+            WHEN 'decided' THEN jsonb_build_object(
+              'overridden_decision', COALESCE(payload->>'decision', payload->>'answer'),
+              'overridden_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+            )
+            WHEN 'dropped' THEN jsonb_build_object(
+              'reopened_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+            )
+            ELSE '{}'::jsonb
+          END
         )
     WHERE id = ${questionId} AND tenant_id = ${tenant.tenant_id}
-      AND status IN ('open', 'escalated', 'asked', 'dropped')
+      AND status IN ('open', 'escalated', 'asked', 'dropped', 'decided')
     RETURNING payload->>'context' AS context
   `) as { context: string | null }[];
   if (updated.length === 0) {

@@ -53,6 +53,11 @@ Send = Callable[[str, str, str], None]  # tenant_id, subject, body
 Save = Callable[[QuestionRecord], None]
 Record = Callable[[ActivityEntry], None]
 QueueJudgment = Callable[[str, QuestionRecord], None]  # tenant_id, question
+# tenant_id, question, "correction" | "pattern": writes the PO's learning note
+Learn = Callable[[str, QuestionRecord, str], None]
+
+DIGEST_EVERY = timedelta(hours=24)  # low-risk decisions: at most one digest a day
+PATTERN_AFTER = timedelta(days=7)  # a decision nobody overrode for a week stood
 
 # Topics only the owner may settle (D3). Matched on the question itself, not
 # its context: contexts quote PR threads where "token" means LLM tokens.
@@ -117,13 +122,21 @@ class QuestionSweepReport:
     judgment_queued: list[str] = field(default_factory=list)
     judgment_due: list[str] = field(default_factory=list)  # due, nothing to queue it with yet
     dropped: list[str] = field(default_factory=list)
+    digested: list[str] = field(default_factory=list)
+    learned: list[str] = field(default_factory=list)
     emails: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
         return bool(
-            self.withdrawn or self.asked or self.nudged or self.judgment_queued or self.dropped
+            self.withdrawn
+            or self.asked
+            or self.nudged
+            or self.judgment_queued
+            or self.dropped
+            or self.digested
+            or self.learned
         )
 
 
@@ -187,13 +200,21 @@ def run_question_sweep(
     record: Record = lambda _e: None,
     queue_judgment: QueueJudgment | None = None,
     clocks: Clocks | None = None,
+    learn: Learn | None = None,
 ) -> QuestionSweepReport:
     clocks = clocks or Clocks()
     report = QuestionSweepReport()
     by_tenant: dict[str, list[QuestionRecord]] = {}
+    settled: dict[str, list[QuestionRecord]] = {}  # decided or answered after a meeting
     for item in items:
         if item.record.live:
             by_tenant.setdefault(item.tenant_id, []).append(item.record)
+        elif item.record.status in (QuestionStatus.DECIDED, QuestionStatus.ANSWERED):
+            settled.setdefault(item.tenant_id, []).append(item.record)
+    for tenant_id, done in sorted(settled.items()):
+        _digest(tenant_id, done, now=now, save=save, send=send, report=report)
+        if learn is not None:
+            _learn(tenant_id, done, now=now, save=save, learn=learn, report=report)
 
     for tenant_id, questions in sorted(by_tenant.items()):
         questions.sort(key=lambda q: (q.created_at, str(q.id)))
@@ -272,6 +293,78 @@ def run_question_sweep(
                 "question_dropped": report.dropped,
             }[event].append(str(q.id))
     return report
+
+
+def _digest(
+    tenant_id: str,
+    done: list[QuestionRecord],
+    *,
+    now: datetime,
+    save: Save,
+    send: Send,
+    report: QuestionSweepReport,
+) -> None:
+    """Low-risk decisions reach the owner in one email a day (D5b)."""
+    from minions.questions.judgment import compose_digest
+
+    pending = [
+        q for q in done
+        if q.status is QuestionStatus.DECIDED and q.risk == "low" and q.digested_at is None
+    ]  # fmt: skip
+    if not pending:
+        return
+    last = max((q.digested_at for q in done if q.digested_at), default=None)
+    if last is not None and now - last < DIGEST_EVERY:
+        return
+    pending.sort(key=lambda q: q.meeting_at or q.created_at)
+    try:
+        send(tenant_id, *compose_digest(pending))
+    except Exception as e:  # noqa: BLE001 - nothing marked; retried next sweep
+        report.errors.append(f"digest to {tenant_id}: {type(e).__name__}: {e}")
+        return
+    report.emails += 1
+    for q in pending:
+        q.digested_at = now
+        try:
+            save(q)
+        except Exception as e:  # noqa: BLE001
+            report.errors.append(f"save {q.id}: {type(e).__name__}: {e}")
+            continue
+        report.digested.append(str(q.id))
+
+
+def _learn(
+    tenant_id: str,
+    done: list[QuestionRecord],
+    *,
+    now: datetime,
+    save: Save,
+    learn: Learn,
+    report: QuestionSweepReport,
+) -> None:
+    """Each meeting's outcome teaches the PO (D5b): an override is a
+    correction; a decision that stood for a week is a pattern."""
+    for q in done:
+        if q.learning_recorded_at is not None or q.meeting_at is None:
+            continue
+        if q.status is QuestionStatus.ANSWERED and q.overridden_decision:
+            kind = "correction"
+        elif q.status is QuestionStatus.DECIDED and now - q.meeting_at >= PATTERN_AFTER:
+            kind = "pattern"
+        else:
+            continue
+        try:
+            learn(tenant_id, q, kind)
+        except Exception as e:  # noqa: BLE001 - retried next sweep
+            report.errors.append(f"learn {q.id}: {type(e).__name__}: {e}")
+            continue
+        q.learning_recorded_at = now
+        try:
+            save(q)
+        except Exception as e:  # noqa: BLE001
+            report.errors.append(f"save {q.id}: {type(e).__name__}: {e}")
+            continue
+        report.learned.append(str(q.id))
 
 
 def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
@@ -397,10 +490,15 @@ def compose_email(mail: _Mail, now: datetime) -> tuple[str, str]:
 
 # ---- production wiring ---------------------------------------------------------
 
-_LIVE_SQL = (
-    "SELECT tenant_id::text, payload FROM questions "
-    "WHERE status IN ('open', 'escalated', 'asked') ORDER BY created_at"
-)
+_LIVE_SQL = """
+    SELECT tenant_id::text, payload FROM questions
+    WHERE status IN ('open', 'escalated', 'asked')
+       -- settled by a meeting: still owed a digest or a learning note
+       OR (status IN ('decided', 'answered')
+           AND payload->>'meeting_at' IS NOT NULL
+           AND (payload->>'meeting_at')::timestamptz > now() - interval '30 days')
+    ORDER BY created_at
+"""
 
 
 def read_live_questions(conn: Connection) -> list[LiveQuestion]:
@@ -427,6 +525,7 @@ def sweep_questions(
     send: Send,
     record: Record,
     queue_judgment: QueueJudgment | None = None,
+    learn: Learn | None = None,
 ) -> QuestionSweepReport | None:
     """One sweep under a Postgres advisory lock, so two overlapping worker
     passes can't send the same reminder. None when another run holds the
@@ -463,6 +562,7 @@ def sweep_questions(
                 record=record,
                 queue_judgment=queue_judgment,
                 clocks=Clocks.from_env(),
+                learn=learn,
             )
             record_heartbeat(HEARTBEAT, now, "; ".join(report.errors)[:500] or None)
             return report
