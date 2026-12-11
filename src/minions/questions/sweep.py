@@ -43,6 +43,9 @@ logger = logging.getLogger(__name__)
 LOCK_KEY = "minions_question_sweep"
 HEARTBEAT = "question_sweep"  # its ops_heartbeats row
 MIN_INTERVAL = timedelta(minutes=15)  # the dispatcher runs every 5
+# A meeting whose job died (provider outage past its retries) is queued
+# again after a day. The job's dedupe key stops a second one while it runs.
+REQUEUE_AFTER = timedelta(hours=24)
 
 PrState = Callable[[str], str | None]  # url -> "open" | "merged" | "closed" | None (unknown)
 DecisionState = Callable[[UUID], str | None]  # id -> status value | None (unknown)
@@ -230,7 +233,7 @@ def run_question_sweep(
                     )
                     mail.dropped.append(q)
                     pending.append((q, "question_dropped"))
-                elif q.judgment_queued_at is None:
+                elif q.judgment_queued_at is None or now - q.judgment_queued_at >= REQUEUE_AFTER:
                     if queue_judgment is None:
                         report.judgment_due.append(str(q.id))
                         continue

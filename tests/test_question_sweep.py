@@ -98,7 +98,7 @@ def test_ask_then_two_reminders_then_the_po_judges_once() -> None:
     assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
     assert not w.sweep(T0 + 90 * H).changed
 
-    for now in (T0 + 96 * H, T0 + 97 * H, T0 + 120 * H):
+    for now in (T0 + 96 * H, T0 + 97 * H, T0 + 119 * H):
         w.sweep(now, judge=True)
     assert w.queued == [q.id]  # however many sweeps run
     assert w.get(q).judgment_queued_at == T0 + 96 * H
