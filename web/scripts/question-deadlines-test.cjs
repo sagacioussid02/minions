@@ -72,3 +72,11 @@ test("the feed reads each sweep move", () => {
   assert.match(renderer.describe(ev("question_judgment_queued", {})), /the PO will decide/);
   assert.match(renderer.describe(ev("question_dropped", { reason: "high risk" })), /Dropped with no answer \(high risk\)/);
 });
+
+test("the judged meeting is a three-seat ritual in Meetings", () => {
+  const rituals = load("lib/meetings/rituals.ts");
+  const r = rituals.ritualFor("judgment");
+  assert.equal(r.label, "PO judgment");
+  assert.equal(r.multi_agent, true);
+  assert.deepEqual(Object.keys(r.seat_layout).sort(), ["devils_advocate", "principal_engineer", "product_owner"]);
+});

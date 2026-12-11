@@ -414,6 +414,26 @@ def make_site_sentry_handler(
     return handle
 
 
+def make_po_judgment_handler(*, run: Callable[[UUID, str], str]) -> Handler:
+    """The PO's judged meeting on one question (question-deadlines D4).
+
+    A workspace past today's meeting cap defers an hour; a provider outage
+    fails the job so it retries with backoff.
+    """
+    from minions.questions.judgment import WaitForBudgetError
+
+    def handle(job: Job) -> str | None:
+        qid = (job.payload or {}).get("question_id")
+        if not isinstance(qid, str) or not qid:
+            raise JobFailedError("po_judgment job has no question_id")
+        try:
+            return run(job.tenant_id, qid)
+        except WaitForBudgetError as e:
+            raise JobDeferredError(str(e), timedelta(hours=1)) from e
+
+    return handle
+
+
 # ---- database helpers (used by the CLI wiring) ------------------------------------
 
 

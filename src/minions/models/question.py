@@ -84,6 +84,9 @@ class QuestionRecord(BaseModel):
     decision_rationale: str | None = None
     devils_advocate: str | None = None
     judge_verdict: str | None = None
+    follow_ups: list[str] = Field(default_factory=list)
+    meeting_at: datetime | None = None  # when the judged meeting ran
+    meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
     withdrawn_reason: str | None = None
     dropped_reason: str | None = None
 

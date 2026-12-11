@@ -1,0 +1,366 @@
+"""The PO's judged meeting (openspec question-deadlines D3, D4)."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from minions.jobs.models import Job, JobKind, po_judgment_key
+from minions.models.question import QuestionRecord, QuestionStatus
+from minions.questions import judgment as jm
+from minions.questions.judgment import (
+    DA,
+    JUDGE,
+    PO,
+    JudgmentDeps,
+    WaitForBudgetError,
+    acts_around_gates,
+    free_tier_allowed,
+    hold_meeting,
+    max_risk,
+    run_judgment,
+)
+from minions.questions.sweep import LiveQuestion, run_question_sweep
+from minions.scheduled.worker import JobDeferredError, JobFailedError, make_po_judgment_handler
+
+NOW = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+H = timedelta(hours=1)
+
+
+def _q(text: str = "Which onboarding flow ships first?", **kw: Any) -> QuestionRecord:
+    fields: dict[str, Any] = {
+        "project": "demo-site",
+        "asker_role": "product_owner",
+        "asker_agent_id": "product_owner@demo-site",
+        "target_role": "operator",
+        "question": text,
+        "status": QuestionStatus.ASKED,
+        "authority": "po",
+        "asked_at": NOW - 96 * H,
+        "nudges_sent": 2,
+        "decide_at": NOW,
+        "judgment_queued_at": NOW,
+        "created_at": NOW - 100 * H,
+    }
+    fields.update(kw)
+    return QuestionRecord.model_validate(fields)
+
+
+def proposal(decision: str = "Ship the email flow first; defer SSO.", **kw: Any) -> str:
+    body = {
+        "decision": decision,
+        "rationale": "Smallest step; email covers the first users.",
+        "alternatives": ["SSO first"],
+        "reversible": True,
+        "follow_ups": ["Open an issue for SSO next sprint"],
+        "risk": "low",
+        "risk_reason": "reversible within a sprint",
+    }
+    body.update(kw)
+    return "```json\n" + json.dumps(body) + "\n```"
+
+
+def challenge(verdict: str = "support", strongest: str = "SSO users exist") -> str:
+    return json.dumps(
+        {"objections": [strongest], "verdict": verdict, "strongest_objection": strongest}
+    )
+
+
+def ruling(risk: str = "low", answered: bool = True, verdict: str = "decide") -> str:
+    return json.dumps(
+        {
+            "risk": risk,
+            "risk_reason": "rubric",
+            "objections_answered": answered,
+            "verdict": verdict,
+            "reason": "fits the charter",
+        }
+    )
+
+
+class Seats:
+    """Scripted replies per seat, and a log of who was called."""
+
+    def __init__(self, **replies: list[str]) -> None:
+        self.replies = {seat: list(v) for seat, v in replies.items()}
+        self.calls: list[str] = []
+        self.prompts: list[list[dict[str, str]]] = []
+
+    def __call__(self, seat: str, messages: list[dict[str, str]]) -> str:
+        self.calls.append(seat)
+        self.prompts.append(messages)
+        return self.replies[seat].pop(0)
+
+
+def meet(seats: Seats, q: QuestionRecord | None = None, **kw: Any) -> jm.MeetingResult:
+    return hold_meeting(
+        q or _q(), state="Project goal: a demo site", call=seats,
+        worst_case_usd=lambda _s: 0.05, **kw,
+    )  # fmt: skip
+
+
+def test_low_risk_supported_proposal_is_decided() -> None:
+    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling()]})
+    r = meet(seats)
+    assert r.outcome == "decided" and r.risk == "low"
+    assert seats.calls == [PO, DA, JUDGE]
+    assert [t.seat for t in r.turns] == [PO, DA, JUDGE]
+    assert r.cost_usd == pytest.approx(0.15)
+
+
+def test_devils_advocate_gets_the_project_state() -> None:
+    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling()]})
+    meet(seats)
+    da_prompt = seats.prompts[1]
+    assert "CURRENT state" in da_prompt[0]["content"]
+    assert "Project goal: a demo site" in da_prompt[1]["content"]
+    assert "Ship the email flow first" in da_prompt[1]["content"]
+
+
+def test_revise_gives_the_po_one_round_then_the_da_looks_again() -> None:
+    seats = Seats(**{
+        PO: [proposal(), proposal(answers_to_objections="SSO users get a waitlist")],
+        DA: [challenge("revise"), challenge("support")],
+        JUDGE: [ruling()],
+    })  # fmt: skip
+    r = meet(seats)
+    assert seats.calls == [PO, DA, PO, DA, JUDGE] and r.outcome == "decided"
+    assert "SSO users get a waitlist" in r.turns[2].content
+
+
+def test_still_opposed_after_revision_is_escalated_without_a_judge() -> None:
+    seats = Seats(**{
+        PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")],
+    })  # fmt: skip
+    r = meet(seats)
+    assert r.outcome == "escalated" and "still opposes" in r.reason
+    assert JUDGE not in seats.calls
+
+
+@pytest.mark.parametrize(
+    ("floor", "po", "judge", "final"),
+    [
+        (None, "medium", "low", "medium"),  # the judge can't lower the PO's call
+        (None, "low", "medium", "medium"),  # but can raise it
+        ("medium", "low", "low", "medium"),  # nor lower a floor set before
+    ],
+)
+def test_risk_only_goes_up(floor: Any, po: str, judge: str, final: str) -> None:
+    seats = Seats(**{PO: [proposal(risk=po)], DA: [challenge()], JUDGE: [ruling(judge)]})
+    r = meet(seats, floor=floor)
+    assert r.risk == final and r.outcome == "decided"
+
+
+def test_high_risk_from_the_judge_is_escalated() -> None:
+    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling("high")]})
+    r = meet(seats)
+    assert r.outcome == "escalated" and r.risk == "high"
+
+
+def test_unanswered_objections_are_escalated() -> None:
+    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling(answered=False)]})
+    r = meet(seats)
+    assert r.outcome == "escalated" and "objections not answered" in r.reason
+
+
+@pytest.mark.parametrize(
+    ("decision", "acts"),
+    [
+        ("Merge the PR as it is.", True),
+        ("Approve the sprint proposal so work can start.", True),
+        ("Turn on auto-merge for this repo.", True),
+        ("Close the PR without merging it; reopen as two smaller PRs.", False),
+        ("Ask for one more review round on the tests.", False),
+        ("Do not approve the proposal yet; narrow it to the login page.", False),
+    ],
+)
+def test_a_meeting_never_merges_or_approves(decision: str, acts: bool) -> None:
+    assert acts_around_gates(decision) is acts
+    seats = Seats(**{PO: [proposal(decision)], DA: [challenge()], JUDGE: [ruling()]})
+    r = meet(seats)
+    assert (r.outcome == "escalated") is acts
+
+
+def test_meeting_stops_at_its_cap() -> None:
+    seats = Seats(**{PO: [proposal(), proposal()], DA: [challenge("revise")]})
+    r = hold_meeting(_q(), state="", call=seats, worst_case_usd=lambda _s: 0.3, cap_usd=0.75)
+    assert r.outcome == "escalated" and "$0.75 cap" in r.reason
+    assert seats.calls == [PO, DA]  # the third call would pass the cap
+    assert r.cost_usd == pytest.approx(0.6)
+
+
+def test_unreadable_reply_is_escalated() -> None:
+    seats = Seats(**{PO: ["I think we should ship it."]})
+    r = meet(seats)
+    assert r.outcome == "escalated" and "unreadable" in r.reason
+
+
+def test_max_risk() -> None:
+    assert max_risk(None, "low") == "low"
+    assert max_risk("medium", "low", "high") == "high"
+    assert max_risk(None, None) == "medium"  # nothing known: not low
+
+
+# ---- the job --------------------------------------------------------------------
+
+
+class Workspace:
+    def __init__(self, q: QuestionRecord, seats: Seats, spent: tuple[int, float] = (0, 0.0)):
+        self.q = q
+        self.saved: list[QuestionRecord] = []
+        self.emails: list[tuple[str, str]] = []
+        self.turns: list[tuple[str, list[jm.Turn]]] = []
+        self.deps = JudgmentDeps(
+            get=lambda _id: self.q.model_copy(deep=True),
+            save=lambda q: self.saved.append(q.model_copy(deep=True)),
+            state_for=lambda _q: "Project goal: a demo site",
+            call=seats,
+            worst_case_usd=lambda _s: 0.05,
+            spent_today=lambda _now: spent,
+            send=lambda s, b: self.emails.append((s, b)),
+            record_turns=lambda run, _q, turns: self.turns.append((run, turns)),
+        )
+
+    def run(self) -> str:
+        return run_judgment(str(self.q.id), deps=self.deps, now=NOW)
+
+
+def test_decided_question_records_the_meeting_and_tells_the_owner() -> None:
+    seats = Seats(**{PO: [proposal()], DA: [challenge()], JUDGE: [ruling()]})
+    w = Workspace(_q(), seats)
+    out = w.run()
+    q = w.saved[-1]
+    assert out.startswith("decided (low risk")
+    assert q.status is QuestionStatus.DECIDED and q.answered_by == "product_owner"
+    assert q.decision == q.answer == "Ship the email flow first; defer SSO."
+    assert q.devils_advocate == "SSO users exist" and q.judge_verdict
+    assert q.follow_ups == ["Open an issue for SSO next sprint"]
+    assert q.meeting_run_id and q.meeting_at == NOW and q.meeting_cost_usd == pytest.approx(0.15)
+    assert len(w.turns) == 1 and len(w.turns[0][1]) == 3
+    subject, body = w.emails[0]
+    assert "The PO decided" in subject and "override" in body and "SSO users exist" in body
+
+
+def test_escalated_question_goes_back_to_the_owner_with_a_fresh_clock() -> None:
+    seats = Seats(**{PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")]})
+    w = Workspace(_q(), seats)
+    w.run()
+    q = w.saved[-1]
+    assert q.status is QuestionStatus.ASKED and q.authority == "owner"
+    assert q.asked_at == NOW and q.nudges_sent == 0 and q.decide_at == NOW + 96 * H
+    assert "Needs you" in w.emails[0][0] and "dropped" in w.emails[0][1]
+
+    # The sweep now treats it as the owner's: reminders, then dropped. No meeting.
+    queued: list[str] = []
+    rows = {q.id: q}
+    for hours in (24, 72, 96):
+        run_question_sweep(
+            [LiveQuestion("t", r) for r in rows.values()], now=NOW + hours * H,
+            save=lambda r: rows.__setitem__(r.id, r), pr_state=lambda _u: None,
+            decision_state=lambda _d: None, send=lambda *_a: None,
+            queue_judgment=lambda _t, r: queued.append(str(r.id)),
+        )  # fmt: skip
+    assert rows[q.id].status is QuestionStatus.DROPPED and queued == []
+
+
+def test_owner_only_question_is_escalated_before_any_model() -> None:
+    seats = Seats()
+    w = Workspace(_q("Should we raise the monthly budget?"), seats)
+    out = w.run()
+    assert seats.calls == [] and out.startswith("escalated (high risk")
+    assert w.saved[-1].authority == "owner" and w.turns == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": QuestionStatus.ANSWERED},
+        {"authority": "owner"},
+        {"status": QuestionStatus.WITHDRAWN},
+    ],
+)
+def test_nothing_runs_once_the_question_moved_on(change: dict[str, Any]) -> None:
+    seats = Seats()
+    w = Workspace(_q(**change), seats)
+    assert w.run().startswith("skipped") and seats.calls == [] and w.saved == []
+
+
+@pytest.mark.parametrize("spent", [(5, 0.0), (1, 2.9)])
+def test_daily_cap_waits(spent: tuple[int, float]) -> None:
+    w = Workspace(_q(), Seats(), spent=spent)
+    with pytest.raises(WaitForBudgetError):
+        w.run()
+
+
+def test_handler_defers_on_the_daily_cap_and_fails_without_a_question() -> None:
+    def run(_t: Any, _q: str) -> str:
+        raise WaitForBudgetError("cap")
+
+    handle = make_po_judgment_handler(run=run)
+    job = Job(tenant_id=uuid4(), project="demo-site", kind=JobKind.PO_JUDGMENT, run_at=NOW,
+              payload={"question_id": str(uuid4())})  # fmt: skip
+    with pytest.raises(JobDeferredError):
+        handle(job)
+    with pytest.raises(JobFailedError):
+        handle(job.model_copy(update={"payload": {}}))
+
+
+def test_sweep_requeues_a_meeting_whose_job_died() -> None:
+    q = _q(judgment_queued_at=NOW)
+    queued: list[str] = []
+
+    def sweep(at: datetime) -> None:
+        run_question_sweep(
+            [LiveQuestion("t", q)], now=at, save=lambda _r: None,
+            pr_state=lambda _u: None, decision_state=lambda _d: None,
+            send=lambda *_a: None, queue_judgment=lambda _t, r: queued.append(str(r.id)),
+        )  # fmt: skip
+
+    sweep(NOW + 2 * H)
+    assert queued == []
+    sweep(NOW + 25 * H)
+    assert queued == [str(q.id)]
+
+
+def test_one_job_per_question_and_authority() -> None:
+    t, qid = uuid4(), uuid4()
+    assert po_judgment_key(t, qid, "po") != po_judgment_key(t, qid, "cto")
+
+
+def test_free_tier_only_for_the_founder_unless_opted_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MINIONS_CHAT_FREE_FALLBACK", raising=False)
+    assert free_tier_allowed(True) and not free_tier_allowed(False)
+    monkeypatch.setenv("MINIONS_CHAT_FREE_FALLBACK", "all")
+    assert free_tier_allowed(False)
+
+
+def test_migration_allows_every_job_kind() -> None:
+    sql = (
+        Path(__file__).resolve().parents[1] / "src/minions/db/migrations/0037_po_judgment_jobs.sql"
+    ).read_text()
+    for kind in JobKind:
+        assert f"'{kind.value}'" in sql
+
+
+def test_project_state_lists_what_the_devils_advocate_needs() -> None:
+    q = _q()
+    answered = _q("Who is the user?", status=QuestionStatus.ANSWERED, answer="Indie devs",
+                  answered_by="operator", answered_at=NOW - H)  # fmt: skip
+    other = _q("Which analytics?", status=QuestionStatus.ESCALATED)
+
+    class Run:
+        pr_url = "https://github.com/acme-labs/demo-site/pull/7"
+        pr_state = "open"
+        completed_at = NOW
+
+    text = jm.project_state(
+        q, tenant_id="t", questions=[q, answered, other], decisions=[], runs=[Run()]
+    )
+    assert "pull/7 (open)" in text
+    assert "Which analytics?" in text
+    assert "A: Indie devs" in text

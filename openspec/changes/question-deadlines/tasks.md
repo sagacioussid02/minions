@@ -26,20 +26,32 @@ Each chunk is one PR, based on main.
 
 ## Chunk 2: The judged meeting (D3, D4)
 
-- [ ] Migration `0037`: `jobs.kind` gains `po_judgment`.
-- [ ] Three seats: the PO's proposal (one revision round); the devil's
-      advocate with the project's current state (reusing
-      `crews/devils_advocate.py`); the judge's rubric (Principal tier,
-      separate call, can only raise risk).
-- [ ] `agile_rituals` row `judgment`; caps; tenants skip the free tier.
-- [ ] PR-loop options (another round, narrow, close); never merges.
-- [ ] Tests:
+- [x] Migration `0037`: `jobs.kind` gains `po_judgment`. The sweep queues one
+      job per question and authority, and queues it again after 24 h if the
+      job died.
+- [x] Three seats: the PO's proposal (one revision round); the devil's
+      advocate with the project's current state (the Devil's Advocate role
+      and stance, as one direct call rather than the planning crew's CrewAI
+      task); the judge's rubric (Principal tier, separate call, can only
+      raise risk).
+- [x] The meeting is recorded as transcript turns with `crew="judgment"`,
+      which is what Meetings reads (the `judgment` ritual is added to both
+      sides); caps ($0.75 a meeting, $3 and 5 meetings a workspace a day);
+      tenants skip the free tier unless `MINIONS_CHAT_FREE_FALLBACK=all`.
+- [x] PR-loop options (another round, narrow, close); a proposal that would
+      merge or approve anything is escalated.
+- [x] The owner is emailed every outcome. Until chunk 3's CTO step, an
+      escalation goes straight back to the owner with a fresh clock and is
+      dropped if unanswered.
+- [x] Tests:
   - low → decided;
-  - unanswered objection → CTO;
+  - unanswered objection → escalated;
   - high before any model;
   - the judge can't lower risk;
   - the cap;
   - no merge.
+- [ ] Follow-ups are recorded on the question but not yet filed as work;
+      that lands with chunk 3's override (which cancels unstarted ones).
 
 ## Chunk 3: Higher authority, telling the owner, learning (D5, D5b)
 

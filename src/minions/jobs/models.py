@@ -39,6 +39,9 @@ class JobKind(StrEnum):
     # Tenant Site Sentry (#262): probe the project's deployed app, or find its
     # URL first. A down site is a sample, not a job failure.
     SITE_SENTRY = "site_sentry"
+    # Question deadlines (D4): the PO's judged meeting on one question the
+    # owner left unanswered past its deadline.
+    PO_JUDGMENT = "po_judgment"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -143,3 +146,8 @@ def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str
     """One deploy check per deployed commit (#262 D3). The web inserts it
     from the ``deployment_status`` webhook; this pins the same string."""
     return f"site_sentry_deploy:{tenant_id}:{project}:{sha}"
+
+
+def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:
+    """One active meeting per question and authority (question-deadlines D2)."""
+    return f"{tenant_id}:{JobKind.PO_JUDGMENT.value}:{question_id}:{authority}"

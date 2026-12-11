@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import typer
 from rich import print as rprint
@@ -1915,6 +1915,7 @@ def worker(
         in_flight_sprint,
         make_execute_handler,
         make_planning_handler,
+        make_po_judgment_handler,
         make_pr_sync_handler,
         make_scrum_handler,
         make_site_sentry_handler,
@@ -2084,6 +2085,7 @@ def worker(
             JobKind.SITE_SENTRY: make_site_sentry_handler(
                 run=_site_sentry, run_deploy=_site_deploy_check
             ),
+            JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
@@ -2169,6 +2171,89 @@ def _run_incident_sweep(incident_repo: str | None = None) -> None:
             )
 
 
+def _question_send(tenant_id: str, subject: str, body: str) -> None:
+    """Question email: the founder's go to the operator; a tenant's only ever
+    to that tenant's own owner."""
+    if tenant_id == (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""):
+        _notifier().notify_text(subject=subject, body=body)
+    else:
+        _send_to_tenant(tenant_id, subject, body)
+
+
+def _queue_judgment(tenant_id: str, question: Any) -> None:
+    """Queue the PO's judged meeting for one question (question-deadlines D4)."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.jobs.models import Job, JobKind, po_judgment_key
+    from minions.jobs.store_factory import make_job_store
+
+    make_job_store().enqueue(
+        Job(
+            tenant_id=UUID(tenant_id),
+            project=question.project,
+            kind=JobKind.PO_JUDGMENT,
+            run_at=datetime.now(tz=UTC),
+            dedupe_key=po_judgment_key(tenant_id, question.id, question.authority or "po"),
+            payload={"question_id": str(question.id)},
+        )
+    )
+
+
+def _po_judgment(tenant_id: Any, question_id: str) -> str:
+    """Run one judged meeting inside the job's tenant scope (D4)."""
+    from datetime import UTC, datetime
+
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.questions import make_question_store
+    from minions.questions.judgment import (
+        JudgmentDeps,
+        free_tier_allowed,
+        project_state,
+        run_judgment,
+        seat_call,
+        spent_today_sql,
+        transcript_recorder,
+        worst_case_usd,
+    )
+
+    tid = str(tenant_id)
+    founder = tid == (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "")
+    store = make_question_store(QUESTIONS_PATH)
+    q = store.get(question_id)
+    project = q.project if q is not None else ""
+
+    def _state(question: Any) -> str:
+        try:
+            runs = make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(question.project)
+        except Exception:  # noqa: BLE001 - state is best-effort
+            runs = []
+        try:
+            decisions = _store().list_all()
+        except Exception:  # noqa: BLE001
+            decisions = []
+        return project_state(
+            question, tenant_id=tid, questions=store.list_all(), decisions=decisions, runs=runs
+        )
+
+    deps = JudgmentDeps(
+        get=store.get,
+        save=store.save,
+        state_for=_state,
+        call=seat_call(
+            tenant_id=tid,
+            project=project,
+            question_id=question_id,
+            allow_free=free_tier_allowed(founder),
+        ),  # fmt: skip
+        worst_case_usd=worst_case_usd,
+        spent_today=spent_today_sql,
+        send=lambda subject, body: _question_send(tid, subject, body),
+        record_turns=transcript_recorder(tid),
+    )
+    return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
+
+
 def _run_question_sweep() -> None:
     """Question deadlines after each worker pass (question-deadlines D2).
 
@@ -2180,16 +2265,7 @@ def _run_question_sweep() -> None:
     from minions.activity import append as append_activity
     from minions.questions.sweep import github_pr_state, sweep_questions
 
-    founder = os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
     decisions = _store()
-
-    def _send(tenant_id: str, subject: str, body: str) -> None:
-        # The founder's questions go to the operator; a tenant's only ever
-        # to that tenant's own owner.
-        if tenant_id == founder:
-            _notifier().notify_text(subject=subject, body=body)
-        else:
-            _send_to_tenant(tenant_id, subject, body)
 
     def _decision_state(decision_id: UUID) -> str | None:
         d = decisions.get(decision_id)
@@ -2204,8 +2280,9 @@ def _run_question_sweep() -> None:
             datetime.now(tz=UTC),
             pr_state=github_pr_state(token),
             decision_state=_decision_state,
-            send=_send,
+            send=_question_send,
             record=append_activity,
+            queue_judgment=_queue_judgment,
         )
     except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
         rprint(f"[yellow]Question sweep failed:[/yellow] {type(e).__name__}: {e}")

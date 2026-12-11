@@ -2391,7 +2391,7 @@ export async function listMeetings(opts?: {
       -- most recent. Without this the LIMIT drops planning/discoverer/etc.
       (CASE WHEN rw.crew IN (
         'planning', 'discoverer', 'portfolio_review', 'monthly_portfolio_review',
-        'code_auditor', 'scrum', 'backlog_proposer'
+        'code_auditor', 'scrum', 'backlog_proposer', 'judgment'
       ) THEN 0 ELSE 1 END),
       CASE
         WHEN COALESCE(rl.finished_ok, false) OR COALESCE(rl.failed, false) THEN 1
