@@ -33,7 +33,7 @@ def _manifest(name: str, tenant_id: str | None, url: str) -> Manifest:
 
 
 def test_webhook_written_deploy_fields_parse() -> None:
-    m = _manifest("hello-minions", "tenant-a", "https://minionsy.github.io/hello-minions/")
+    m = _manifest("demo-site", "tenant-a", "https://acme-labs.github.io/demo-site/")
     assert m.deploy.production_url_source == "deployment"
     assert m.deploy.production_url_seen_at == datetime(2026, 12, 9, 21, 0, tzinfo=UTC)
 
@@ -56,8 +56,8 @@ def test_old_manifests_still_parse() -> None:
 def mixed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     manifests = {
         "founder-app": _manifest("founder-app", None, "https://founder.example/"),
-        "tenant-a:hello-minions": _manifest(
-            "hello-minions", "tenant-a", "https://minionsy.github.io/hello-minions/"
+        "tenant-a:demo-site": _manifest(
+            "demo-site", "tenant-a", "https://acme-labs.github.io/demo-site/"
         ),
     }
     probed: list[str] = []

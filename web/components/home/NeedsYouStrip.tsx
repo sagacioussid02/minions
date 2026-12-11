@@ -37,7 +37,9 @@ function Tile({
 
 /**
  * Home's top strip (#243): what needs the owner, above the fold, in one row:
- * approvals, the latest failure, the next scheduled run, spend vs cap.
+ * approvals, the latest failure, the next scheduled run, spend vs cap. Above
+ * them, while a platform incident touches this workspace, what isn't working
+ * (self-healing-ops D8).
  */
 export function NeedsYouStrip({
   data,
@@ -49,12 +51,37 @@ export function NeedsYouStrip({
   site?: SiteTile | null;
 }) {
   const failure = data.latestFailure;
+  const platform = data.platform ?? [];
   const spendFrac = cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0;
   return (
     <section
+      id="needs-you"
       aria-label="Needs you"
       className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${site ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}
     >
+      {platform.length > 0 && (
+        <div
+          role="status"
+          className="col-span-full flex flex-col gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-3 text-sm"
+        >
+          {platform.map((note) => (
+            <div
+              key={note.text}
+              className={
+                note.tone === "danger"
+                  ? "text-[var(--state-danger)]"
+                  : note.tone === "watch"
+                    ? "text-[var(--state-warn)]"
+                    : "text-[var(--state-success)]"
+              }
+            >
+              {note.tone === "danger" ? "▲ " : note.tone === "watch" ? "● " : "✓ "}
+              {note.text}
+            </div>
+          ))}
+        </div>
+      )}
+
       <Tile label="Waiting on your approval" tone={data.pendingTotal > 0 ? "attention" : "muted"}>
         {data.pendingTotal === 0 ? (
           <span className="text-[var(--text-muted)]">Nothing waiting on you.</span>

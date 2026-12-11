@@ -5,13 +5,13 @@ from __future__ import annotations
 from minions.crews.engineer_runs_store_postgres import _record
 from minions.db.connection import tenant_scope
 
-TENANT = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+TENANT = "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10"
 PAYLOAD = {
     "decision_id": "dec-4",
-    "project": "hello-minions",
+    "project": "demo-site",
     "tenant_id": None,
     "completed_at": "2026-12-09T12:31:58Z",
-    "pr_url": "https://github.com/minionsy/hello-minions/pull/4",
+    "pr_url": "https://github.com/acme-labs/demo-site/pull/4",
 }
 
 

@@ -11,7 +11,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { buildAgentContext } from "@/lib/agent-chat/context";
-import { respond } from "@/lib/agent-chat/chat";
+import { fallbackKey, freeFallbackAllowed, respond } from "@/lib/agent-chat/chat";
 import {
   agentChatSpendTodayAllTenantsUsd,
   agentChatSpendTodayUsd,
@@ -145,6 +145,7 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
       userMessage: body.message,
       context,
       apiKey,
+      fallbackKey: freeFallbackAllowed(Boolean(tenant.founder)) ? fallbackKey() : null,
     });
 
     const agentMsg = await appendMessage({

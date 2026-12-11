@@ -31,14 +31,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _decision(**overrides: Any) -> Decision:
     base: dict[str, Any] = {
-        "project": "hello-minions",
+        "project": "demo-site",
         "type": DecisionType.FEATURE,
-        "summary": "Sprint 2 proposal for hello-minions",
+        "summary": "Sprint 2 proposal for demo-site",
         "rationale": "r",
         "diff_or_plan": "Sprint 2 plan text",
         "risk": "low",
         "proposer_role": "manager",
-        "proposer_agent_id": "manager@hello-minions",
+        "proposer_agent_id": "manager@demo-site",
         "sprint_number": 2,
     }
     base.update(overrides)
@@ -55,7 +55,7 @@ def test_resave_cannot_replace_a_stored_plan(tmp_path: Path) -> None:
 
     rewritten = original.model_copy(
         update={
-            "summary": "Sprint 1 proposal for hello-minions",
+            "summary": "Sprint 1 proposal for demo-site",
             "diff_or_plan": "Sprint 1 plan text",
             "sprint_number": 1,
             "status": DecisionStatus.EXECUTED,
@@ -66,7 +66,7 @@ def test_resave_cannot_replace_a_stored_plan(tmp_path: Path) -> None:
 
     stored = store.get(original.id)
     assert stored is not None
-    assert stored.summary == "Sprint 2 proposal for hello-minions"
+    assert stored.summary == "Sprint 2 proposal for demo-site"
     assert stored.diff_or_plan == "Sprint 2 plan text"
     assert stored.sprint_number == 2
     # Bookkeeping still moves forward.
@@ -133,7 +133,7 @@ def pg_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]
     return calls
 
 
-@pytest.mark.parametrize("tenant_id", [None, "fc6c42ab-119b-4dd2-96f1-ad379983cb71"])
+@pytest.mark.parametrize("tenant_id", [None, "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10"])
 def test_postgres_upsert_keeps_stored_content_and_approval_time(
     pg_calls: list[tuple[str, tuple[Any, ...]]], tenant_id: str | None
 ) -> None:

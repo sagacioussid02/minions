@@ -32,7 +32,7 @@ const SCOPED_TABLES = [
   "dossier_drafts", "engineer_runs", "interview_consultations", "interview_messages",
   "jobs",
   "interview_task_proposals", "interview_threads", "pm_answers", "questions",
-  "site_alert_state", "site_alerts", "site_health_samples", "sprint_counters", "tasks",
+  "incident_impacts", "site_alert_state", "site_alerts", "site_health_samples", "sprint_counters", "tasks",
 ];
 
 // Scan every TypeScript file under app/ and lib/. The guard used to list

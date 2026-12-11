@@ -137,3 +137,9 @@ def pr_sync_key(tenant_id: UUID | str) -> str:
 def site_sentry_key(tenant_id: UUID | str, project: str) -> str:
     """The scheduler's one recurring Sentry job per tenant project (#262)."""
     return f"{tenant_id}:{project}:{JobKind.SITE_SENTRY.value}"
+
+
+def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str:
+    """One deploy check per deployed commit (#262 D3). The web inserts it
+    from the ``deployment_status`` webhook; this pins the same string."""
+    return f"site_sentry_deploy:{tenant_id}:{project}:{sha}"

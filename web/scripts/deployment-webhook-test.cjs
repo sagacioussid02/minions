@@ -8,27 +8,32 @@ const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
 
-function load(file) {
+function load(file, imports = {}) {
   const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(compiled, { exports, require, URL, Date });
+  vm.runInNewContext(compiled, {
+    exports, URL, Date, JSON,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
   return exports;
 }
 
-const { deploymentUpdateFromEvent, applyDeploymentUpdate, acceptableUrl } = load(
+const jobs = load("lib/jobs.ts", { "./actions-dispatch": { dispatchTenantWorkflow: async () => true } });
+const { deploymentUpdateFromEvent, applyDeploymentUpdate, acceptableUrl, enqueueDeployChecks } = load(
   "lib/deployment-webhook.ts",
+  { "./jobs": jobs },
 );
-const PAGES = "https://minionsy.github.io/hello-minions/";
+const PAGES = "https://acme-labs.github.io/demo-site/";
 
 // The shape GitHub sends for a GitHub Pages deploy.
 function pagesEvent(overrides = {}) {
   return {
     action: "created",
     installation: { id: 42 },
-    repository: { full_name: "minionsy/hello-minions" },
+    repository: { full_name: "acme-labs/demo-site" },
     deployment: { id: 7, sha: "abc1234", environment: "github-pages" },
     deployment_status: {
       state: "success",
@@ -43,7 +48,7 @@ function pagesEvent(overrides = {}) {
 test("a successful GitHub Pages deploy yields the project URL", () => {
   assert.deepEqual({ ...deploymentUpdateFromEvent(pagesEvent()) }, {
     installationId: 42,
-    repo: "minionsy/hello-minions",
+    repo: "acme-labs/demo-site",
     url: PAGES,
     sha: "abc1234",
     deploymentId: 7,
@@ -85,15 +90,15 @@ test("an event without an installation or repository is ignored", () => {
 });
 
 test("only https URLs on 443 without credentials are recorded", () => {
-  assert.equal(acceptableUrl("http://minionsy.github.io/"), null);
-  assert.equal(acceptableUrl("https://minionsy.github.io:8443/"), null);
-  assert.equal(acceptableUrl("https://u:p@minionsy.github.io/"), null);
+  assert.equal(acceptableUrl("http://acme-labs.github.io/"), null);
+  assert.equal(acceptableUrl("https://acme-labs.github.io:8443/"), null);
+  assert.equal(acceptableUrl("https://u:p@acme-labs.github.io/"), null);
   assert.equal(acceptableUrl("javascript:alert(1)"), null);
   assert.equal(acceptableUrl("not a url"), null);
   assert.equal(acceptableUrl(undefined), null);
-  assert.equal(acceptableUrl("https://minionsy.github.io:443/x#frag"), "https://minionsy.github.io/x");
+  assert.equal(acceptableUrl("https://acme-labs.github.io:443/x#frag"), "https://acme-labs.github.io/x");
   const e = pagesEvent();
-  e.deployment_status.environment_url = "http://minionsy.github.io/hello-minions/";
+  e.deployment_status.environment_url = "http://acme-labs.github.io/demo-site/";
   assert.equal(deploymentUpdateFromEvent(e), null);
 });
 
@@ -101,10 +106,10 @@ test("the write is scoped to the installation's tenants, the repo, and newer sta
   const calls = [];
   const db = async (strings, ...values) => {
     calls.push({ text: strings.join("?"), values });
-    return [{ project: "hello-minions" }];
+    return [{ tenant_id: "tenant-a", project: "demo-site" }];
   };
   const projects = await applyDeploymentUpdate(db, deploymentUpdateFromEvent(pagesEvent()));
-  assert.deepEqual([...projects], ["hello-minions"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(projects)), [{ tenantId: "tenant-a", project: "demo-site" }]);
   const { text, values } = calls[0];
   assert.match(text, /UPDATE tenant_projects/);
   assert.match(text, /FROM tenant_github_installations gi\s+WHERE gi\.installation_id = \?/);
@@ -115,6 +120,49 @@ test("the write is scoped to the installation's tenants, the repo, and newer sta
   assert.match(text, /'production_url_seen_at', to_jsonb\(\?::timestamptz\)/);
   assert.doesNotMatch(text, /seen_at', \?::text/);
   assert.ok(values.includes(42));
-  assert.ok(values.includes("minionsy/hello-minions"));
+  assert.ok(values.includes("acme-labs/demo-site"));
   assert.ok(values.includes(PAGES));
+});
+
+// ---- Chunk 4: one deploy check per deployed commit ---------------------------------
+
+test("a deploy queues one delayed, single-attempt check keyed by commit", async () => {
+  const calls = [];
+  const db = async (strings, ...values) => {
+    calls.push({ text: strings.join("?"), values });
+    return [{ id: "job-1" }];
+  };
+  const update = deploymentUpdateFromEvent(pagesEvent());
+  const n = await enqueueDeployChecks(db, update, [{ tenantId: "tenant-a", project: "demo-site" }]);
+  assert.equal(n, 1);
+  const { text, values } = calls[0];
+  assert.match(text, /INSERT INTO jobs/);
+  assert.match(text, /NOW\(\) \+ make_interval\(secs => \?::int\)/);
+  assert.ok(values.includes(`site_sentry_deploy:tenant-a:demo-site:${update.sha}`));
+  assert.ok(values.includes("site_sentry"));
+  assert.ok(values.includes(60));
+  assert.ok(values.includes(1)); // max_attempts
+  const payload = JSON.parse(values.find((v) => typeof v === "string" && v.startsWith("{")));
+  assert.equal(payload.sha, update.sha);
+  assert.equal(payload.environment_url, PAGES);
+});
+
+test("a deploy without a commit, or that updated nothing, queues nothing", async () => {
+  const db = async () => {
+    throw new Error("should not query");
+  };
+  const update = deploymentUpdateFromEvent(pagesEvent());
+  assert.equal(await enqueueDeployChecks(db, { ...update, sha: null }, [{ tenantId: "t", project: "p" }]), 0);
+  assert.equal(await enqueueDeployChecks(db, update, []), 0);
+});
+
+test("other enqueues keep running now with the default attempts", async () => {
+  const calls = [];
+  const db = async (strings, ...values) => {
+    calls.push(values);
+    return [{ id: "j" }];
+  };
+  await jobs.enqueueJob(db, { tenantId: "t", kind: "scrum", project: "p", dedupeKey: "k" });
+  assert.ok(calls[0].includes(0));
+  assert.ok(calls[0].includes(3));
 });

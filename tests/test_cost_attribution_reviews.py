@@ -47,7 +47,7 @@ def test_ttl_review_cost_is_attributed_to_the_project(
 
     manifest = Manifest.model_validate(
         {
-            "name": "hello-minions",
+            "name": "demo-site",
             "description": "t",
             "source": {"kind": "local", "path": str(tmp_path), "default_branch": "main"},
             "weekly_budget_usd": 1,
@@ -57,13 +57,13 @@ def test_ttl_review_cost_is_attributed_to_the_project(
         }
     )
     decision = Decision(
-        project="hello-minions",
+        project="demo-site",
         type=DecisionType.FEATURE,
         summary="s",
         rationale="r",
         risk="low",
         proposer_role="product_owner",
-        proposer_agent_id="product_owner@hello-minions",
+        proposer_agent_id="product_owner@demo-site",
     )
     out = EngineerOutput(pr_title="t", pr_body="b", files=[])
 
@@ -71,7 +71,7 @@ def test_ttl_review_cost_is_attributed_to_the_project(
 
     assert _FakeCrew.seen == [
         {
-            "project": "hello-minions",
+            "project": "demo-site",
             "decision_id": str(decision.id),
             "role": "tech_team_lead",
             "tenant_id": "tenant-a",

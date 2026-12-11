@@ -32,6 +32,7 @@ from minions.dossiers.refresh import (
     is_dossier_refresh_decision,
 )
 from minions.dossiers.store_factory import DossierStoreLike
+from minions.incidents.diagnosis import PLATFORM_PROJECT
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
 
@@ -175,6 +176,19 @@ def run_execute_approved(
                     project=decision.project,
                     status="skipped",
                     reason="dry-run decision (no real plan)",
+                )
+            )
+            continue
+
+        if decision.project == PLATFORM_PROJECT:
+            # Incident fixes for the platform itself run in the worker's
+            # incident step (self-healing-ops D6), behind their own test gate.
+            outcomes.append(
+                ExecuteOutcome(
+                    decision_id=str(decision.id),
+                    project=decision.project,
+                    status="skipped",
+                    reason="platform incident fix (the worker's incident step runs it)",
                 )
             )
             continue

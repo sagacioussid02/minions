@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import typer
 from rich import print as rprint
@@ -192,7 +192,10 @@ _set_activity_log_path(ACTIVITY_LOG_PATH, force_jsonl=False)
 
 
 if TYPE_CHECKING:
+    import datetime as _dt
+
     from minions.approval.store_factory import DecisionStoreLike
+    from minions.incidents.issue import IssueTracker
     from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
@@ -217,8 +220,17 @@ def _notifier() -> Notifier:
             rprint(f"[red]MINIONS_NOTIFIER=gmail but no gmail-app-password secret:[/red] {e}")
             rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
             return ConsoleNotifier()
-        portfolio = load_portfolio_config(CONFIG_PATH)
-        return GmailNotifier(smtp_user=portfolio.owner, smtp_password=password)
+        from minions.notify.operator import OWNER_ENV, operator_email
+
+        address = operator_email(CONFIG_PATH)
+        if address is None:
+            rprint(
+                f"[red]MINIONS_NOTIFIER=gmail but the portfolio owner is a placeholder "
+                f"and {OWNER_ENV} is not set.[/red]"
+            )
+            rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
+            return ConsoleNotifier()
+        return GmailNotifier(smtp_user=address, smtp_password=password)
     return ConsoleNotifier()
 
 
@@ -1842,6 +1854,27 @@ def worker(
         "MINIONS_ALLOW_FORCED_JOB_ERRORS=1.",
         hidden=True,
     ),
+    incident_repo: str | None = typer.Option(
+        None,
+        "--incident-repo",
+        help="owner/repo to file a redacted public issue per incident in "
+        "(self-healing-ops D4). Off when omitted.",
+    ),
+    diagnose_incidents: bool = typer.Option(
+        False,
+        "--diagnose-incidents",
+        help="After each sweep, have the Principal-tier model diagnose one open "
+        "incident against --incident-repo's recent merges (D5). Spends money: "
+        "capped at $2 per incident and $10 a day.",
+    ),
+    fix_incidents: bool = typer.Option(
+        False,
+        "--fix-incidents",
+        help="Propose a fix Decision for each diagnosed incident; once you approve "
+        "one, write the fix and a test, and open a draft PR in --incident-repo only "
+        "if the test fails on main and passes with the fix (D6). You merge it. "
+        "Spends money: capped at $3 per fix and $10 a day.",
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -1968,6 +2001,34 @@ def worker(
             on_probe=_site_alert,
         )
 
+    def _site_deploy_check(tenant_id: UUID, project: str, sha: str) -> str:
+        from minions.activity import append as append_activity
+        from minions.sentry.alerts import (
+            load_alert_state,
+            mark_open_after_deploy,
+            save_alert_state,
+        )
+        from minions.sentry.tenant import (
+            find_merged_pr_via_app,
+            load_tenant_manifest,
+            open_revert_via_app,
+            run_deploy_check,
+        )
+
+        return run_deploy_check(
+            tenant_id,
+            project,
+            sha,
+            load_manifest=load_tenant_manifest,
+            find_merged_pr=find_merged_pr_via_app,
+            open_revert=open_revert_via_app,
+            send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            record=append_activity,
+            mark_open=lambda t, p, at, emailed: mark_open_after_deploy(
+                t, p, at, emailed=emailed, load=load_alert_state, save=save_alert_state
+            ),
+        )
+
     def _site_alert(
         tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
     ) -> str | None:
@@ -2013,7 +2074,9 @@ def worker(
                 tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-            JobKind.SITE_SENTRY: make_site_sentry_handler(run=_site_sentry),
+            JobKind.SITE_SENTRY: make_site_sentry_handler(
+                run=_site_sentry, run_deploy=_site_deploy_check
+            ),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
@@ -2039,9 +2102,232 @@ def worker(
             f"{report.reaped} reaped"
             + (" (time budget reached)" if report.stopped_for_time else "")
         )
+        _run_incident_sweep(incident_repo)
+        if diagnose_incidents:
+            _run_incident_diagnosis(incident_repo)
+        if fix_incidents:
+            _run_incident_fixes(incident_repo)
         if once:
             return
         _time.sleep(poll_seconds)
+
+
+def _run_incident_sweep(incident_repo: str | None = None) -> None:
+    """Notice repeating failures after each worker pass (self-healing-ops D1),
+    and with ``incident_repo`` keep each incident's public issue current (D4).
+
+    Never raises: a broken sweep must not stop jobs from draining. Its own
+    health is watched separately (D1b).
+    """
+    from datetime import UTC, datetime
+
+    from minions.activity import append as append_activity
+    from minions.incidents.sweep import sweep_incidents
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    now = datetime.now(tz=UTC)
+    try:
+        report = sweep_incidents(
+            now,
+            notify=_email,
+            record=append_activity,
+            tracker=_incident_tracker(incident_repo),
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]Incident sweep failed:[/yellow] {type(e).__name__}: {e}")
+        _sweep_heartbeat(now, f"{type(e).__name__}: {e}")
+        return
+    if report is not None:  # None: another run holds the lock and writes its own
+        _sweep_heartbeat(now, None)
+    if report is None:
+        rprint("[dim]Incident sweep: another run holds the lock[/dim]")
+    elif report.changed:
+        rprint(
+            f"[bold]Incidents[/bold]: {len(report.opened)} opened, "
+            f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
+            f"{len(report.resolved)} resolved"
+        )
+    if report is not None and report.lessons:
+        rprint(f"[bold]Incident lessons[/bold]: {len(report.lessons)} recorded")
+    if report is not None and report.issues is not None:
+        issues = report.issues
+        if issues.filed or issues.commented or issues.failed:
+            rprint(
+                f"[bold]Incident issues[/bold]: {len(issues.filed)} filed, "
+                f"{len(issues.commented)} updated, {len(issues.failed)} failed"
+            )
+
+
+def _run_incident_diagnosis(repo: str | None) -> None:
+    """Diagnose at most one open incident (self-healing-ops D5). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.incidents.diagnosis import (
+        Deps,
+        code_root,
+        diagnose_next,
+        github_candidates,
+        principal_call,
+    )
+    from minions.incidents.store_factory import make_diagnosis_store, make_incident_store
+
+    if not repo:
+        rprint("[yellow]--diagnose-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        call, model = principal_call()
+        rec = diagnose_next(
+            incidents=make_incident_store().list_recent(now - timedelta(days=30)),
+            store=make_diagnosis_store(),
+            deps=Deps(
+                call=call,
+                model=model,
+                candidates=github_candidates(repo, get_github_token()),
+                code_root=code_root(),
+                known=_known_identifiers(),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - diagnosis is best-effort; jobs keep draining
+        rprint(f"[yellow]Incident diagnosis failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident diagnosis[/bold]: {rec.incident_id} -> {rec.state} "
+            f"(attempt {rec.attempts}, ${rec.cost_usd:.2f} reserved)"
+        )
+
+
+def _run_incident_fixes(repo: str | None) -> None:
+    """Propose fixes for diagnosed incidents and run at most one approved fix
+    (self-healing-ops D6). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.approval.service import submit_for_approval
+    from minions.approval.store import DecisionStore
+    from minions.incidents.fix import (
+        FixDeps,
+        engineer_call,
+        engineer_open_pr,
+        fix_next,
+        propose_fixes,
+        sandbox_tests,
+    )
+    from minions.incidents.store_factory import (
+        make_diagnosis_store,
+        make_fix_store,
+        make_incident_store,
+    )
+
+    if not repo:
+        rprint("[yellow]--fix-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        incidents = make_incident_store().list_recent(now - timedelta(days=30))
+        diagnoses, fixes = make_diagnosis_store(), make_fix_store()
+        decisions = _store()
+        notifier = _notifier()
+        proposed = propose_fixes(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            submit=lambda d: submit_for_approval(
+                d, store=cast(DecisionStore, decisions), notifier=notifier
+            ),
+            now=now,
+            notify=_email,
+        )
+        if proposed:
+            rprint(f"[bold]Incident fixes[/bold]: {len(proposed)} proposed for approval")
+        if not fixes.pending():
+            return
+        call, model = engineer_call()
+        token = get_github_token()
+        rec = fix_next(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            get_decision=decisions.get,
+            deps=FixDeps(
+                call=call,
+                model=model,
+                repo_root=Path.cwd(),
+                run_tests=sandbox_tests(Path.cwd()),
+                open_pr=engineer_open_pr(repo, token, decisions.save),
+                known=_known_identifiers(),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - fixes are best-effort; jobs keep draining
+        rprint(f"[yellow]Incident fixes failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident fix[/bold]: {rec.incident_id} -> {rec.state}"
+            + (f" (PR #{rec.pr_number})" if rec.pr_number else "")
+        )
+
+
+def _known_identifiers() -> list[str]:
+    """Every tenant's identifiers, replaced before evidence reaches a model."""
+    from minions.incidents.sweep import read_tenant_projects
+
+    try:
+        _, known = read_tenant_projects()
+    except Exception as e:  # noqa: BLE001 - the per-impact tenant and project still go
+        rprint(f"[yellow]Tenant identifiers unavailable:[/yellow] {type(e).__name__}: {e}")
+        return []
+    return sorted({k for ids in known.values() for k in ids})
+
+
+def _incident_tracker(repo: str | None) -> IssueTracker | None:
+    """The public issue tracker, or None when off or without a token."""
+    if not repo:
+        return None
+    from minions.incidents.issue import GitHubIssueTracker
+
+    try:
+        return GitHubIssueTracker(repo, get_github_token())
+    except Exception as e:  # noqa: BLE001 - issues are best-effort; the sweep still runs
+        rprint(f"[yellow]Incident issues off this run:[/yellow] {type(e).__name__}: {e}")
+        return None
+
+
+def _sweep_heartbeat(now: _dt.datetime, error: str | None) -> None:
+    """Tell the watchdog the sweep ran (D1b). Never raises."""
+    from minions.incidents.watchdog import SWEEP, record_heartbeat
+
+    try:
+        record_heartbeat(SWEEP, now, error)
+    except Exception as e:  # noqa: BLE001 - the watchdog notices a missing heartbeat
+        rprint(f"[yellow]Sweep heartbeat failed:[/yellow] {type(e).__name__}: {e}")
+
+
+@cron_app.command("ops-watchdog")
+def cron_ops_watchdog() -> None:
+    """Email the operator when the incident sweep or the job queue has stalled.
+
+    Read-only apart from its own heartbeat row; no LLM calls. The hourly
+    founder cron runs ``python -m minions.incidents.watchdog`` (the same
+    check) so it doesn't need the crews installed.
+    """
+    from minions.incidents.watchdog import main as watchdog_main
+
+    raise typer.Exit(watchdog_main())
 
 
 @app.command("execute-approved-tenant")

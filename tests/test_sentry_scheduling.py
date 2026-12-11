@@ -25,15 +25,15 @@ from minions.scheduled.scheduler import (
 A = UUID("aaaaaaaa-0000-0000-0000-000000000001")
 CREATED = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 NOW = datetime(2026, 12, 9, 21, 0, tzinfo=UTC)
-PAGES = "https://minionsy.github.io/hello-minions/"
+PAGES = "https://acme-labs.github.io/demo-site/"
 
 
 def _project(**overrides: Any) -> ProjectInput:
     base: dict[str, Any] = {
         "tenant_id": A,
-        "project": "hello-minions",
+        "project": "demo-site",
         "created_at": CREATED,
-        "sentry_repo": "minionsy/hello-minions",
+        "sentry_repo": "acme-labs/demo-site",
     }
     base.update(overrides)
     return ProjectInput(**base)
@@ -59,9 +59,9 @@ def test_a_github_project_without_a_url_gets_a_discovery_run_at_once() -> None:
 
     (job,) = _sentry(store)
     assert job.run_at == NOW
-    assert job.project == "hello-minions"
+    assert job.project == "demo-site"
     assert job.max_attempts == 1
-    assert job.dedupe_key == site_sentry_key(A, "hello-minions")
+    assert job.dedupe_key == site_sentry_key(A, "demo-site")
 
 
 def test_without_a_url_it_looks_again_in_six_hours() -> None:
@@ -107,8 +107,8 @@ def test_no_repo_no_sentry_job_and_reruns_are_idempotent() -> None:
 
 
 def test_repo_and_url_read_from_the_stored_manifest() -> None:
-    gh = {"source": {"kind": "github", "repo": "minionsy/hello-minions"}}
-    assert sentry_repo(gh) == "minionsy/hello-minions"
+    gh = {"source": {"kind": "github", "repo": "acme-labs/demo-site"}}
+    assert sentry_repo(gh) == "acme-labs/demo-site"
     assert sentry_repo({"source": {"kind": "local", "path": "/x"}}) is None
     assert sentry_repo({"source": {"kind": "github", "repo": "TBD"}}) is None
     assert sentry_repo({}) is None

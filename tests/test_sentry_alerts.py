@@ -11,8 +11,8 @@ from minions.activity import ActivityEntry
 from minions.scheduled.site_sentry import ProbeSample, SiteSentryOutcome
 from minions.sentry.alerts import AlertState, step, update_alert
 
-TENANT = UUID("fc6c42ab-119b-4dd2-96f1-ad379983cb71")
-URL = "https://minionsy.github.io/hello-minions/"
+TENANT = UUID("0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10")
+URL = "https://acme-labs.github.io/demo-site/"
 T0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
 TICK = timedelta(minutes=10)
 
@@ -26,7 +26,7 @@ def _outcome(ok: bool) -> SiteSentryOutcome:
         error=None if ok else "expected 200, got 404",
         cert_expires_at=None,
     )
-    return SiteSentryOutcome(project="hello-minions", status="probed", samples=[sample])
+    return SiteSentryOutcome(project="demo-site", status="probed", samples=[sample])
 
 
 class Site:
@@ -44,7 +44,7 @@ class Site:
         self.now += after
         note = update_alert(
             TENANT,
-            "hello-minions",
+            "demo-site",
             URL,
             _outcome(ok),
             self.now,
@@ -84,7 +84,7 @@ def test_twelve_failing_ticks_send_one_email() -> None:
     site = Site()
     for _ in range(12):
         site.tick(ok=False)
-    assert site.subjects == ["hello-minions is down"]
+    assert site.subjects == ["demo-site is down"]
     assert site.events == ["site_down"]
     assert site.state is not None and site.state.state == "open"
 
@@ -94,10 +94,10 @@ def test_recovery_sends_one_all_clear() -> None:
     for _ in range(3):
         site.tick(ok=False)
     site.tick(ok=True)
-    assert site.subjects == ["hello-minions is down"]  # one pass doesn't close it
+    assert site.subjects == ["demo-site is down"]  # one pass doesn't close it
     for _ in range(5):
         site.tick(ok=True)
-    assert site.subjects == ["hello-minions is down", "hello-minions is back up"]
+    assert site.subjects == ["demo-site is down", "demo-site is back up"]
     assert site.events == ["site_down", "site_recovered"]
 
 
@@ -109,7 +109,7 @@ def test_flapping_within_the_grace_window_sends_nothing_at_once() -> None:
     site.tick(ok=True)  # all clear
     site.tick(ok=False)
     site.tick(ok=False)  # reopened 20 min after the all clear
-    assert site.subjects == ["hello-minions is down", "hello-minions is back up"]
+    assert site.subjects == ["demo-site is down", "demo-site is back up"]
     assert site.events[-1] == "site_down"
 
 
@@ -122,7 +122,7 @@ def test_reopened_and_still_down_30_minutes_later_sends_down_again() -> None:
     site.tick(ok=False)
     assert len(site.emails) == 2  # 20 min after the reopen: still waiting
     site.tick(ok=False)  # 30 min
-    assert site.emails[-1] == (reopened_at + timedelta(minutes=30), "hello-minions is down again")
+    assert site.emails[-1] == (reopened_at + timedelta(minutes=30), "demo-site is down again")
     for _ in range(6):
         site.tick(ok=False)
     assert len(site.emails) == 3
@@ -147,7 +147,7 @@ def test_a_silent_reopen_that_recovers_sends_no_all_clear() -> None:
     site = Site()
     for ok in (False, False, True, True, False, False, True, True):
         site.tick(ok=ok)
-    assert site.subjects == ["hello-minions is down", "hello-minions is back up"]
+    assert site.subjects == ["demo-site is down", "demo-site is back up"]
     assert site.events == ["site_down", "site_recovered", "site_down", "site_recovered"]
 
 
@@ -162,7 +162,7 @@ def test_a_notifier_error_never_fails_the_job_and_retries_next_probe() -> None:
 
     site.send_fails = False
     site.tick(ok=False)
-    assert site.subjects == ["hello-minions is down"]  # the retry, not "down again"
+    assert site.subjects == ["demo-site is down"]  # the retry, not "down again"
     site.tick(ok=False)
     assert len(site.emails) == 1
 
@@ -173,7 +173,7 @@ def test_activity_rows_carry_the_tenant_and_the_failure() -> None:
     site.tick(ok=False)
     (row,) = site.activity
     assert row.tenant_id == str(TENANT)
-    assert row.project == "hello-minions"
+    assert row.project == "demo-site"
     assert row.error == "expected 200, got 404"
     assert row.extra == {"url": URL, "emailed": True}
 
@@ -181,11 +181,11 @@ def test_activity_rows_carry_the_tenant_and_the_failure() -> None:
 def test_the_email_names_the_url_and_what_failed() -> None:
     from minions.sentry.alerts import compose
 
-    subject, body = compose("down", "hello-minions", URL, _outcome(False), AlertState())
-    assert subject == "hello-minions is down"
+    subject, body = compose("down", "demo-site", URL, _outcome(False), AlertState())
+    assert subject == "demo-site is down"
     assert URL in body
     assert "/: expected 200, got 404" in body
-    _, back = compose("recovered", "hello-minions", URL, _outcome(True), AlertState(opened_at=T0))
+    _, back = compose("recovered", "demo-site", URL, _outcome(True), AlertState(opened_at=T0))
     assert "at 12:00 UTC on Dec 10" in back
 
 
@@ -203,13 +203,13 @@ def test_the_tick_hands_each_probe_to_the_alert_and_reports_it() -> None:
 
     manifest = Manifest.model_validate(
         {
-            "name": "hello-minions",
+            "name": "demo-site",
             "description": "d",
             "owner": "o@example.com",
             "weekly_budget_usd": 1,
             "monthly_budget_usd": 1,
             "tenant_id": str(TENANT),
-            "source": {"kind": "github", "repo": "minionsy/hello-minions"},
+            "source": {"kind": "github", "repo": "acme-labs/demo-site"},
             "deploy": {
                 "target": "generic",
                 "production_url": URL,
@@ -222,7 +222,7 @@ def test_the_tick_hands_each_probe_to_the_alert_and_reports_it() -> None:
     def on_probe(
         t: UUID, p: str, url: str, outcome: SiteSentryOutcome, now: datetime
     ) -> str | None:
-        assert t == TENANT and p == "hello-minions"
+        assert t == TENANT and p == "demo-site"
         seen.append((url, all(s.ok for s in outcome.samples)))
         return "alert opened"
 
@@ -240,7 +240,7 @@ def test_the_tick_hands_each_probe_to_the_alert_and_reports_it() -> None:
 
     out = run_tenant_site_sentry(
         TENANT,
-        "hello-minions",
+        "demo-site",
         load_manifest=lambda _t, _p: manifest,
         find_deployment=lambda _m: None,
         record_url=lambda *_: False,

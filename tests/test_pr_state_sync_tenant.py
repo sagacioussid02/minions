@@ -30,7 +30,7 @@ from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest
 from minions.sync import sync_pr_status
 
-TENANT = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+TENANT = "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10"
 
 
 class _Cursor:
@@ -73,9 +73,9 @@ def pg_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[Any, ...]
 def _record(**overrides: Any) -> EngineerRunRecord:
     base: dict[str, Any] = {
         "decision_id": "dec-1",
-        "project": "hello-minions",
+        "project": "demo-site",
         "completed_at": datetime(2026, 12, 6, tzinfo=UTC),
-        "pr_url": "https://github.com/minionsy/hello-minions/pull/2",
+        "pr_url": "https://github.com/acme-labs/demo-site/pull/2",
         "pr_number": 2,
     }
     base.update(overrides)
@@ -132,10 +132,10 @@ def test_migration_matches_the_key_the_store_upserts_on() -> None:
 # ---- sync_pr_status with tenant manifests -----------------------------------
 
 
-def _tenant_manifest(tenant_id: str = TENANT, repo: str = "minionsy/hello-minions") -> Manifest:
+def _tenant_manifest(tenant_id: str = TENANT, repo: str = "acme-labs/demo-site") -> Manifest:
     return Manifest.model_validate(
         {
-            "name": "hello-minions",
+            "name": "demo-site",
             "description": "t",
             "source": {"kind": "github", "repo": repo, "default_branch": "main"},
             "weekly_budget_usd": 25.0,
@@ -158,7 +158,7 @@ def _merged_pr_client(seen: list[str]) -> Callable[[Manifest], GitHubClient]:
                 "state": "closed",
                 "merged": True,
                 "merged_at": "2026-12-06T04:33:00Z",
-                "html_url": "https://github.com/minionsy/hello-minions/pull/2",
+                "html_url": "https://github.com/acme-labs/demo-site/pull/2",
                 "head": {"ref": "b", "sha": "s"},
                 "base": {"ref": "main"},
             },
@@ -180,11 +180,11 @@ def test_sync_resolves_tenant_manifests_by_tenant_and_name(tmp_path: Path) -> No
     report = sync_pr_status(
         store=store,
         open_github_client=_merged_pr_client(seen),
-        manifests={f"{TENANT}:hello-minions": _tenant_manifest()},
+        manifests={f"{TENANT}:demo-site": _tenant_manifest()},
     )
 
     assert [o.error for o in report.outcomes] == [None]
-    assert seen == ["/repos/minionsy/hello-minions/pulls/2"]
+    assert seen == ["/repos/acme-labs/demo-site/pulls/2"]
     synced = store.get("dec-1")
     assert synced is not None
     assert synced.pr_state == "merged"
@@ -201,13 +201,13 @@ def test_sync_never_reads_another_tenants_repo_for_a_shared_project_name(
         store=store,
         open_github_client=_merged_pr_client(seen),
         # Same display name, different tenant: must not match.
-        manifests={"other:hello-minions": _tenant_manifest("other", "someone/else")},
+        manifests={"other:demo-site": _tenant_manifest("other", "someone/else")},
     )
 
     assert seen == []
     error = report.outcomes[0].error or ""
     # Actionable (#254): names the project, the tenant looked up, and who has it.
-    assert error.startswith("manifest not found for project 'hello-minions'")
+    assert error.startswith("manifest not found for project 'demo-site'")
     assert f"under tenant {TENANT}" in error
     assert "exists for: other" in error
 
@@ -216,16 +216,16 @@ def test_backfilled_stub_keeps_the_decisions_tenant(tmp_path: Path) -> None:
     store = EngineerRunStore(tmp_path / "runs.json")
     decisions = DecisionStore(tmp_path / "decisions.json")
     decision = Decision(
-        project="hello-minions",
+        project="demo-site",
         type=DecisionType.FEATURE,
-        summary="Sprint 1 proposal for hello-minions",
+        summary="Sprint 1 proposal for demo-site",
         rationale="r",
         diff_or_plan="p",
         risk="low",
         proposer_role="manager",
-        proposer_agent_id="manager@hello-minions",
+        proposer_agent_id="manager@demo-site",
         status=DecisionStatus.EXECUTED,
-        pr_url="https://github.com/minionsy/hello-minions/pull/2",
+        pr_url="https://github.com/acme-labs/demo-site/pull/2",
         tenant_id=TENANT,
     )
     decisions.save(decision)
@@ -233,7 +233,7 @@ def test_backfilled_stub_keeps_the_decisions_tenant(tmp_path: Path) -> None:
     sync_pr_status(
         store=store,
         open_github_client=_merged_pr_client([]),
-        manifests={f"{TENANT}:hello-minions": _tenant_manifest()},
+        manifests={f"{TENANT}:demo-site": _tenant_manifest()},
         decision_store=decisions,
     )
 
@@ -251,16 +251,16 @@ def test_a_run_hidden_by_rls_does_not_sink_the_whole_sync(tmp_path: Path) -> Non
     store.update(_record(tenant_id=TENANT))
     decisions = DecisionStore(tmp_path / "decisions.json")
     hidden = Decision(
-        project="hello-minions",
+        project="demo-site",
         type=DecisionType.FEATURE,
-        summary="Sprint 1 proposal for hello-minions",
+        summary="Sprint 1 proposal for demo-site",
         rationale="r",
         diff_or_plan="p",
         risk="low",
         proposer_role="manager",
-        proposer_agent_id="manager@hello-minions",
+        proposer_agent_id="manager@demo-site",
         status=DecisionStatus.EXECUTED,
-        pr_url="https://github.com/minionsy/hello-minions/pull/9",
+        pr_url="https://github.com/acme-labs/demo-site/pull/9",
         tenant_id=TENANT,
     )
     decisions.save(hidden)
@@ -276,8 +276,8 @@ def test_a_run_hidden_by_rls_does_not_sink_the_whole_sync(tmp_path: Path) -> Non
     report = sync_pr_status(
         store=store,
         open_github_client=_merged_pr_client(seen),
-        manifests={f"{TENANT}:hello-minions": _tenant_manifest()},
+        manifests={f"{TENANT}:demo-site": _tenant_manifest()},
         decision_store=decisions,
     )
     assert [o.error for o in report.outcomes] == [None]
-    assert seen == ["/repos/minionsy/hello-minions/pulls/2"]
+    assert seen == ["/repos/acme-labs/demo-site/pulls/2"]

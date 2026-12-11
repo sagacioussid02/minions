@@ -63,7 +63,7 @@ def store(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> It
 def _job(**overrides: Any) -> Job:
     base: dict[str, Any] = {
         "tenant_id": A,
-        "project": "hello-minions",
+        "project": "demo-site",
         "kind": JobKind.WEEKLY_PLANNING,
         "run_at": T0,
         "created_at": T0 - timedelta(hours=1),
@@ -210,7 +210,7 @@ def test_complete_records_the_outcome(store: Any) -> None:
     store.enqueue(_job())
     job = _claim_one(store)
     store.complete(job.id, "skipped: proposal pending", worker_id="w1", now=T0)
-    done = store.last_finished(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    done = store.last_finished(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert done is not None
     assert done.status is JobStatus.SUCCEEDED
     assert done.outcome == "skipped: proposal pending"
@@ -241,7 +241,7 @@ def test_defer_refunds_the_attempt(store: Any) -> None:
     job = _claim_one(store)
     later = T0 + timedelta(minutes=2)
     store.defer(job.id, later, reason="deferred: execute lock busy", worker_id="w1")
-    pending = store.next_due(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    pending = store.next_due(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert pending is not None
     assert pending.status is JobStatus.PENDING
     assert pending.attempts == 0
@@ -262,7 +262,7 @@ def test_reaping_clears_a_note_left_by_an_earlier_defer(store: Any) -> None:
     store.defer(_claim_one(store).id, T0, reason="deferred: execute lock busy")
     _claim_one(store)
     store.reap_stale(now=T0 + timedelta(minutes=16))
-    job = store.next_due(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    job = store.next_due(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert job is not None
     assert job.outcome is None
 
@@ -275,7 +275,7 @@ def test_stale_running_jobs_are_reaped_with_the_attempt_kept(store: Any) -> None
     _claim_one(store)
     now = T0 + timedelta(minutes=16)
     assert store.reap_stale(now=now) == 1
-    job = store.next_due(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    job = store.next_due(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert job is not None
     assert job.status is JobStatus.PENDING
     assert job.attempts == 1
@@ -295,7 +295,7 @@ def test_a_reaped_job_out_of_attempts_goes_dead(store: Any) -> None:
     store.enqueue(_job(max_attempts=1))
     _claim_one(store)
     assert store.reap_stale(now=T0 + timedelta(minutes=16)) == 1
-    dead = store.last_finished(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    dead = store.last_finished(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert dead is not None
     assert dead.status is JobStatus.DEAD
 
@@ -349,7 +349,7 @@ def test_last_finished_picks_the_latest_run(store: Any) -> None:
     for minutes in (30, 10):
         store.enqueue(_job(run_at=T0 - timedelta(minutes=minutes)))
         store.complete(_claim_one(store).id, now=T0)
-    latest = store.last_finished(A, JobKind.WEEKLY_PLANNING, "hello-minions")
+    latest = store.last_finished(A, JobKind.WEEKLY_PLANNING, "demo-site")
     assert latest is not None
     assert latest.run_at == T0 - timedelta(minutes=10)
 
@@ -369,10 +369,8 @@ def test_backoff_schedule() -> None:
 def test_dedupe_keys_are_pinned() -> None:
     """web/lib/jobs.ts mirrors these strings; changing one breaks dedupe."""
     d = UUID("dddddddd-0000-0000-0000-000000000004")
-    assert ritual_key(A, "hello-minions", JobKind.WEEKLY_PLANNING) == (
-        f"{A}:hello-minions:weekly_planning"
-    )
-    assert ritual_key(A, "hello-minions", "scrum") == f"{A}:hello-minions:scrum"
+    assert ritual_key(A, "demo-site", JobKind.WEEKLY_PLANNING) == (f"{A}:demo-site:weekly_planning")
+    assert ritual_key(A, "demo-site", "scrum") == f"{A}:demo-site:scrum"
     assert execute_key(A, d) == f"{A}:execute_approved:{d}"
     assert execute_sweep_key(A) == f"{A}:execute_approved:sweep"
     assert pr_sync_key(A) == f"{A}:pr_sync"

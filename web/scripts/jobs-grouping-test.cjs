@@ -42,7 +42,7 @@ const ERR =
 
 function job(overrides = {}) {
   return {
-    id: "j1", kind: "scrum", project: "hello-minions", status: "dead",
+    id: "j1", kind: "scrum", project: "demo-site", status: "dead",
     run_at: "2026-12-08T11:00:00.000Z", attempts: 3, max_attempts: 3, outcome: null,
     last_error: ERR, created_at: "2026-12-08T11:00:00.000Z", finished_at: "2026-12-08T11:03:00.000Z",
     pinned: true, ...overrides,
