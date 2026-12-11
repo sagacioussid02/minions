@@ -126,3 +126,29 @@ test("the spend disclaimer appears once", () => {
   const sidebar = fs.readFileSync(path.join(__dirname, "../components/sidebar/Sidebar.tsx"), "utf8");
   assert.equal((sidebar.match(/may be incomplete/g) || []).length, 1);
 });
+
+// question-deadlines D7: the owner sees questions waiting and the next deadline.
+test("the questions line names the next PO decision and the high-risk drop", () => {
+  const q = { total: 3, nextDecide: "2026-12-14T10:00:00Z", highRisk: 1, nextDrop: "2026-12-15T10:00:00Z" };
+  const line = needs.questionsLine(q, NOW);
+  assert.match(line, /^3 questions · the PO decides the next one /);
+  assert.match(line, /1 high-risk drops /);
+  assert.equal(needs.questionsLine({ ...q, nextDecide: "2026-12-01T00:00:00Z" }, NOW).includes("deciding one now"), true);
+  assert.equal(needs.questionsLine({ total: 0, nextDecide: null, highRisk: 0, nextDrop: null }, NOW), null);
+});
+
+test("the strip links waiting questions to the inbox", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: {
+        pending: [], pendingTotal: 0, latestFailure: null, nextRun: null,
+        questions: { total: 2, nextDecide: null, highRisk: 0, nextDrop: null },
+      },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(html, /href="\/hq\/crew#questions"/);
+  assert.match(html, /2 questions/);
+  const inbox = fs.readFileSync(path.join(__dirname, "../components/crew/QuestionsInbox.tsx"), "utf8");
+  assert.match(inbox, /id="questions"/);
+});

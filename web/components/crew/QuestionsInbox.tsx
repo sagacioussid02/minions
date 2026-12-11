@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type Question } from "@/lib/schemas";
@@ -20,6 +21,7 @@ export function QuestionsInbox() {
   if (open.length === 0) return null;
   return (
     <section
+      id="questions"
       aria-label="Questions for you"
       className="rounded-xl border border-[var(--accent)]/50 bg-[var(--accent)]/5 p-4"
     >
@@ -73,6 +75,7 @@ function AnswerForm({ q }: { q: Question }) {
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
       {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
+      <QuestionMeta q={q} />
       {q.recommendation && q.status !== "decided" && (
         <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
           CTO&apos;s recommendation: {q.recommendation}
@@ -131,4 +134,35 @@ export function answerLabel(q: Question): string {
   if (q.status === "decided") return "override";
   if (q.status === "dropped") return "reopen";
   return "answer";
+}
+
+/** Risk, who holds it, reminders sent: the clock's context (question-deadlines D7). */
+export function questionFacts(q: Question): string[] {
+  const facts: string[] = [];
+  if (q.risk) facts.push(`${q.risk} risk`);
+  if (q.authority === "owner") facts.push("only you decide");
+  else if (q.authority === "cto") facts.push("with the CTO");
+  const n = q.nudges_sent ?? 0;
+  if (n > 0) facts.push(`reminded ${n}×`);
+  return facts;
+}
+
+function QuestionMeta({ q }: { q: Question }) {
+  const facts = questionFacts(q);
+  if (facts.length === 0 && !q.meeting_run_id) return null;
+  return (
+    <p className="flex flex-wrap gap-x-2 text-[11px] text-[var(--text-muted)]">
+      {facts.map((f) => (
+        <span key={f}>{f}</span>
+      ))}
+      {q.meeting_run_id && (
+        <Link
+          href={`/hq/meetings/${encodeURIComponent(q.meeting_run_id)}`}
+          className="underline hover:text-[var(--accent)]"
+        >
+          see the meeting
+        </Link>
+      )}
+    </p>
+  );
 }

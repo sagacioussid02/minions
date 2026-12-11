@@ -167,6 +167,9 @@ export const QuestionSchema = z.object({
   decision: z.string().nullable().optional(),
   decided_by: z.string().nullable().optional(),
   recommendation: z.string().nullable().optional(),
+  // D7: how many reminders went out, and the judged meeting's record.
+  nudges_sent: z.number().optional(),
+  meeting_run_id: z.string().nullable().optional(),
 });
 export type Question = z.infer<typeof QuestionSchema>;
 

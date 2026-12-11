@@ -850,7 +850,9 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'dropped_reason' AS dropped_reason,
       payload->>'decision' AS decision,
       payload->>'decided_by' AS decided_by,
-      payload->>'recommendation' AS recommendation
+      payload->>'recommendation' AS recommendation,
+      COALESCE((payload->>'nudges_sent')::int, 0) AS nudges_sent,
+      payload->>'meeting_run_id' AS meeting_run_id
     FROM questions
     WHERE tenant_id = ${tid}
       AND (
@@ -882,6 +884,8 @@ export async function listOpenQuestions(): Promise<Question[]> {
     decision: string | null;
     decided_by: string | null;
     recommendation: string | null;
+    nudges_sent: number;
+    meeting_run_id: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -904,6 +908,8 @@ export async function listOpenQuestions(): Promise<Question[]> {
     decision: r.decision,
     decided_by: r.decided_by,
     recommendation: r.recommendation,
+    nudges_sent: Number(r.nudges_sent),
+    meeting_run_id: r.meeting_run_id,
   }));
 }
 
