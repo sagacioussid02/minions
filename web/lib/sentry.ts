@@ -166,7 +166,34 @@ export function siteTile(
     return { tone: "muted", text: label, detail: worst !== null ? `${worst} ms` : null };
   }
 
+  // #300: a URL from the repo's deployments but no sample yet is set up and
+  // waiting, never "not configured" and never counted as up.
+  const waiting = targets.find((t) => monitoredUrl(t) && !watched.has(t.project));
+  if (waiting) {
+    return { tone: "muted", text: "Waiting for the first check", detail: monitoredUrl(waiting) };
+  }
+
   const pending = unset.find((t) => t.repo);
   if (pending) return { tone: "muted", text: "No site monitored yet", detail: setupHint(pending).text };
   return null;
+}
+
+/** What `/api/site-health` returns: samples plus the targets they belong to,
+ * so every surface decides from the same two inputs (#300). */
+export type SiteView = SiteHealth & { targets: SentryTarget[] };
+
+/** Sites up out of sites watched. Watched: a monitored target or one with
+ * samples (the founder's sites have samples without a tenant target).
+ * A target with no sample yet is waiting: in the total, never green. */
+export function siteCounts(
+  health: SiteHealth,
+  targets: SentryTarget[],
+): { green: number; total: number; waiting: number } {
+  const sampled = new Set(health.projects.map((p) => p.project));
+  const waiting = targets.filter((t) => monitoredUrl(t) && !sampled.has(t.project)).length;
+  return {
+    green: health.projects.filter((p) => p.ok).length,
+    total: sampled.size + waiting,
+    waiting,
+  };
 }

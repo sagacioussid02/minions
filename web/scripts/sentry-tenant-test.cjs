@@ -120,3 +120,37 @@ test("the Sentry page lists the URL and its source, or what's missing", () => {
   assert.match(html, /from GitHub Pages deployment, 43 min ago/);
   assert.match(html, /Approve the GitHub App&#x27;s Deployments permission/);
 });
+
+// #300: the sidebar and the Home strip read one site state.
+test("a deployed site with no check yet is waiting, not unconfigured and not green", () => {
+  const tile = sentry.siteTile(health(), [target()], NOW);
+  assert.equal(tile.text, "Waiting for the first check");
+  assert.deepEqual({ ...sentry.siteCounts(health(), [target()]) }, { green: 0, total: 1, waiting: 1 });
+});
+
+test("site counts: sampled sites count even without a tenant target", () => {
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), [target()]) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), []) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(), []) }, { green: 0, total: 0, waiting: 0 });
+});
+
+const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
+const sidebar = load("components/sidebar/Sidebar.tsx", {
+  "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData, isError: false }) },
+  "next/link": { __esModule: true, default: Link },
+  "@/lib/sentry": sentry,
+  "@/lib/roles": { prettyRole: (r) => r },
+  "@/lib/cost-gauge": { costGaugeState: () => "has_data" },
+  "@/components/crew/GuidancePanel": { GuidancePanel: () => null },
+});
+
+test("the sidebar's first paint is the server's site state, never an empty 'not configured'", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(sidebar.SentryTile, { initial: { ...health(project()), targets: [target()] } }),
+  );
+  assert.match(html, /1 \/ 1/);
+  assert.match(html, /demo-site is up/);
+  assert.doesNotMatch(html, /[Nn]ot configured/);
+  const source = fs.readFileSync(path.join(__dirname, "../components/sidebar/Sidebar.tsx"), "utf8");
+  assert.doesNotMatch(source, /initialData:\s*\{\s*projects:\s*\[\]/);
+});
