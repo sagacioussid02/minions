@@ -21,29 +21,33 @@ the work moves. The PO's job is to remove blockers: by asking, or by deciding.
 
 ## What changes
 
-- **Every escalated question gets a deadline.** It is emailed when it
-  escalates and reminded once at day 3, which names the deadline. On day 7
-  the crew decides it. The intervals can be configured.
-- **A moot question closes itself** first, with no LLM. Its PR merged or
-  closed, its Decision was resolved, or a newer question asks the same thing.
-- **The crew decides at the deadline.** The PO chairs a short huddle with the
-  role that asked and the role it was meant for. Technical questions add the
-  Principal. The huddle records a decision with its reasons and confidence.
-  It shows in Meetings like any ritual, and the work resumes.
-- **The owner can always override.** The decision email says what was decided
-  and why. Replying `OVERRIDE <answer>` (or using HQ) replaces it, and the
-  affected work is re-planned.
-- **Some questions only the owner can answer**: money, credentials, legal and
-  licensing, and the safety rules. The crew never decides these. The work
-  behind them is parked, so it stops blocking scrums, and HQ lists them
-  under "Only you".
-- **Scrum blockers get owners.** A question blocker becomes a scheduled
-  huddle with a date. A blocker that shows up in three scrums in a row
-  triggers its huddle right away.
-- **HQ "Needs you" counts questions.** It shows how many there are and when
-  the crew will decide the next one.
-- **The backlog is triaged once.** Moot questions close. The rest go through
-  huddles a few a day. The owner gets one digest email, not 40.
+- **The PO owns every blocker.** Escalated questions and scrum blockers both
+  go into the PO's bucket. The PO asks the owner first and nudges at 24 h and
+  72 h. Each nudge says what happens if the owner stays silent.
+- **Then the PO decides, judged.** In one recorded meeting:
+  1. the PO proposes;
+  2. the **devil's advocate** challenges the proposal against the project's
+     current state (charter, sprint, open PRs, incidents, budget);
+  3. an **LLM judge** with a fixed rubric scores the risk and checks that
+     the objections were answered.
+
+  Low and medium risk are decided automatically. The owner is told: one
+  email for medium, a daily digest for low.
+- **High risk leaves the PO's bucket.** The CTO looks for a lower-risk step
+  that unblocks the work. If there isn't one, it goes to the owner with a
+  recommendation and the same nudges. If nobody answers, it's dropped, and
+  the owner is told what that leaves undone.
+- **Owner-only subjects are always high risk**: money, credentials, legal and
+  licensing, security, data deletion, the safety rules, and the charter's
+  goals.
+- **The PO learns.** Decisions that land, decisions the owner overrides, and
+  decisions that cause a revert or incident become learning notes. The
+  judge's next risk call takes them into account.
+- **A moot question closes itself**, with no LLM. Its PR merged or closed,
+  its Decision was resolved, or a newer question asks the same thing.
+- **HQ "Needs you" counts questions**, with each one's clock and risk.
+- **The backlog is triaged once.** Moot questions close. The rest enter the
+  PO's bucket with one digest email, and meetings run at most 5 a day.
 
 ## Out of scope
 
