@@ -160,3 +160,31 @@ def test_a_diagnosis_quoting_customer_identifiers_never_leaks() -> None:
 
 def test_redaction_is_deterministic() -> None:
     assert redact(PR_SYNC, KNOWN) == redact(PR_SYNC, KNOWN)
+
+
+def test_provider_request_ids_neither_split_incidents_nor_hide_the_error() -> None:
+    # One credit outage, two calls: Anthropic gives each a request id. Left in,
+    # each call became its own incident whose summary was only a pointer.
+    def err(rid: str) -> str:
+        return (
+            "all LLM providers exhausted: anthropic: BadRequestError: 400 Your credit "
+            f"balance is too low (request_id: {rid}, path: /v1/messages, "
+            "type: invalid_request_error)"
+        )
+
+    a, b = err("req_011ChtnHEnQntZ1AMYbYvwF8"), err("req_011ChtsvJ3Uxc1ENdcxtMHdy")
+    assert signature("weekly_planning", a).hash == signature("weekly_planning", b).hash
+    public = redact_or_none(a)
+    assert public is not None and "credit balance is too low" in public
+    assert "req_" not in public and "/v1/messages" not in public
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "GET /repos/acme-labs/demo-site/pulls returned 404",  # not an API-version route
+        "token sk_live_A1b2C3d4E5f6G7h8I9j0K1 leaked",  # not a request-id prefix
+    ],
+)
+def test_the_new_shapes_stay_narrow(text: str) -> None:
+    assert redact_or_none(text) is None

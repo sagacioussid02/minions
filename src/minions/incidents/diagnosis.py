@@ -3,9 +3,10 @@
 After each sweep the worker takes at most one open incident, most severe
 first, and asks the Principal-tier model what broke. The evidence:
 
-* the private record: the redacted summary plus up to three raw sample
-  errors (these name tenants; they go to the model and the operator, never
-  to the public);
+* the private record: the redacted summary plus up to three sample errors,
+  with every known customer identifier replaced first (the call may land on
+  a fallback provider, even a free tier that trains on prompts; the operator
+  still sees the raw samples in the private record);
 * the product repo's PRs merged in the 24 h before the incident started,
   with their diffs;
 * where the error's literal text appears in the code (job errors keep no
@@ -44,7 +45,7 @@ from minions.incidents.diagnosis_store import (
     claimable,
 )
 from minions.incidents.models import Incident
-from minions.incidents.redaction import redact_or_none
+from minions.incidents.redaction import redact, redact_or_none
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,7 @@ class Deps:
     model: str
     candidates: Callable[[Incident], list[Candidate]]
     code_root: Path | None = None
+    known: list[str] = field(default_factory=list)  # replaced in samples before any call
 
 
 # --- evidence ---------------------------------------------------------------
@@ -139,12 +141,18 @@ def find_code(fragments: Iterable[str], root: Path, *, limit: int = 3) -> list[C
 
 
 def build_messages(
-    inc: Incident, candidates: list[Candidate], hits: list[CodeHit]
+    inc: Incident,
+    candidates: list[Candidate],
+    hits: list[CodeHit],
+    known: Iterable[str] = (),
 ) -> list[dict[str, str]]:
+    known = list(known)
     kinds = ", ".join(sorted({i.kind for i in inc.impacts})) or "unknown"
     samples = []
     for imp in inc.impacts[:MAX_SAMPLES]:
-        samples.append(f"- {imp.kind}: {imp.sample_error[:MAX_SAMPLE_CHARS]}")
+        names = [*known, imp.tenant_id, imp.project]
+        sample = redact(imp.sample_error, names)[:MAX_SAMPLE_CHARS]
+        samples.append(f"- {imp.kind}: {sample}")
     merges = []
     for c in candidates:
         files = "\n".join(
@@ -163,7 +171,7 @@ def build_messages(
             f"First seen {inc.first_seen:%Y-%m-%d %H:%M} UTC, last seen "
             f"{inc.last_seen:%Y-%m-%d %H:%M} UTC, {inc.occurrences} failures across "
             f"{inc.tenant_count} workspace(s).",
-            "## Sample raw errors (private: never quote these identifiers back)",
+            "## Sample errors (customer identifiers replaced with placeholders)",
             "\n".join(samples) or "(none)",
             "## PRs merged into main in the 24 h before it started",
             "\n\n".join(merges) or "(none)",
@@ -343,7 +351,7 @@ def diagnose_next(
     try:
         candidates = deps.candidates(inc)
         hits = find_code(literal_fragments(inc.summary), deps.code_root) if deps.code_root else []
-        text = deps.call(build_messages(inc, candidates, hits), str(inc.id))
+        text = deps.call(build_messages(inc, candidates, hits, deps.known), str(inc.id))
         result = parse_reply(text, candidates)
     except Exception as e:  # noqa: BLE001 - recorded, refunded, retried
         rec.state, rec.finished_at = "failed", now

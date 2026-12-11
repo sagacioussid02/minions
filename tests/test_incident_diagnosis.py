@@ -144,7 +144,10 @@ def test_269_evidence_holds_the_merge_that_writes_production_url_seen_at() -> No
     user = build_messages(inc, [CAUSE_PR, OTHER_PR], hits)[1]["content"]
     assert "PR #268" in user and "production_url_seen_at" in user
     assert "src/minions/scheduled/worker.py" in user
-    assert RAW in user  # the model sees the private sample; the public never does
+    # The model sees the error's shape, never the customer's identifiers: the
+    # call may land on a fallback provider's free tier.
+    assert "not found in tenant manifests" in user
+    assert "demo-site" not in user and TENANT not in user
 
 
 def test_the_prompt_is_bounded() -> None:

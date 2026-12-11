@@ -2191,6 +2191,7 @@ def _run_incident_diagnosis(repo: str | None) -> None:
                 model=model,
                 candidates=github_candidates(repo, get_github_token()),
                 code_root=code_root(),
+                known=_known_identifiers(),
             ),
             now=now,
             notify=_email,
@@ -2225,7 +2226,6 @@ def _run_incident_fixes(repo: str | None) -> None:
         make_fix_store,
         make_incident_store,
     )
-    from minions.incidents.sweep import read_tenant_projects
 
     if not repo:
         rprint("[yellow]--fix-incidents needs --incident-repo; skipped[/yellow]")
@@ -2254,7 +2254,6 @@ def _run_incident_fixes(repo: str | None) -> None:
             rprint(f"[bold]Incident fixes[/bold]: {len(proposed)} proposed for approval")
         if not fixes.pending():
             return
-        _, known = read_tenant_projects()
         call, model = engineer_call()
         token = get_github_token()
         rec = fix_next(
@@ -2268,7 +2267,7 @@ def _run_incident_fixes(repo: str | None) -> None:
                 repo_root=Path.cwd(),
                 run_tests=sandbox_tests(Path.cwd()),
                 open_pr=engineer_open_pr(repo, token, decisions.save),
-                known=sorted({k for ids in known.values() for k in ids}),
+                known=_known_identifiers(),
             ),
             now=now,
             notify=_email,
@@ -2281,6 +2280,18 @@ def _run_incident_fixes(repo: str | None) -> None:
             f"[bold]Incident fix[/bold]: {rec.incident_id} -> {rec.state}"
             + (f" (PR #{rec.pr_number})" if rec.pr_number else "")
         )
+
+
+def _known_identifiers() -> list[str]:
+    """Every tenant's identifiers, replaced before evidence reaches a model."""
+    from minions.incidents.sweep import read_tenant_projects
+
+    try:
+        _, known = read_tenant_projects()
+    except Exception as e:  # noqa: BLE001 - the per-impact tenant and project still go
+        rprint(f"[yellow]Tenant identifiers unavailable:[/yellow] {type(e).__name__}: {e}")
+        return []
+    return sorted({k for ids in known.values() for k in ids})
 
 
 def _incident_tracker(repo: str | None) -> IssueTracker | None:
