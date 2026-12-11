@@ -26,6 +26,7 @@ import { prettyRole } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
 import { withApproved } from "@/lib/sprint-approval";
+import { decisionStatusLine, stripApprovalSection } from "@/lib/sprint-status";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
 // Backlog is intentionally absent from the rendered order — the column
@@ -1049,6 +1050,9 @@ function Card({
   const busy = approve.isPending || reject.isPending || merge.isPending || Boolean(approve.data?.warning);
   const errMsg = approve.error?.message ?? reject.error?.message ?? merge.error?.message;
   const owner = primaryOwner(card);
+  // #293: once the Decision is resolved, its stored proposal body still
+  // pleads for approval — render it without that stale section.
+  const proposalBody = stripApprovalSection(card.diff_or_plan, card.decision_status);
 
   return (
     <li
@@ -1102,17 +1106,23 @@ function Card({
             </div>
           )}
           <SubtaskProgress tasks={card.tasks} />
-          {(card.rationale || card.diff_or_plan) && (
+          {(card.rationale || proposalBody) && (
             <details className="mt-2 text-xs">
               <summary className="cursor-pointer text-[var(--accent)]">View proposal</summary>
+              <p
+                role="status"
+                className="mt-2 border-l-2 border-[var(--accent)]/60 bg-[var(--bg-surface)]/60 px-2 py-1 font-medium text-[var(--text-primary)]"
+              >
+                {decisionStatusLine(card)}
+              </p>
               {card.rationale && (
                 <p className="mt-2 whitespace-pre-wrap break-words">{card.rationale}</p>
               )}
               <p className="mt-2 text-[10px] text-[var(--text-muted)]">
                 {proposalIdentity(card)}
               </p>
-              {card.diff_or_plan && (
-                <div className="mt-2 whitespace-pre-wrap break-words">{card.diff_or_plan}</div>
+              {proposalBody && (
+                <div className="mt-2 whitespace-pre-wrap break-words">{proposalBody}</div>
               )}
             </details>
           )}

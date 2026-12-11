@@ -326,6 +326,11 @@ export type AgentMemory = z.infer<typeof AgentMemorySchema>;
 export const SprintCardSchema = z.object({
   decision_id: z.string(),
   project: z.string(),
+  // The Decision's own status and when the owner resolved it (#293): with
+  // pr_state these are the card's only state sources — no cached label.
+  decision_status: z.string(),
+  resolved_at: z.string().datetime().nullable(),
+  pr_state: z.string().nullable(),
   column: SprintColumnSchema,
   type: z.string(),
   risk: z.enum(["low", "medium", "high"]),
