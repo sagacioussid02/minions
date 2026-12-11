@@ -91,7 +91,7 @@ def run_scrum(
                 if questions_store is not None
                 else []
             )
-            open_questions = [q for q in questions if q.status.value in {"open", "escalated"}]
+            open_questions = [q for q in questions if q.live]
             blockers = _blockers(decisions, runs, open_questions)
             next_actions = _next_actions(decisions, runs, open_questions)
             summary = _summary(lookup_name, decisions, runs, open_questions, blockers, next_actions)

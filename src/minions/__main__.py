@@ -1875,6 +1875,13 @@ def worker(
         "if the test fails on main and passes with the fix (D6). You merge it. "
         "Spends money: capped at $3 per fix and $10 a day.",
     ),
+    question_sweep: bool = typer.Option(
+        False,
+        "--question-sweep",
+        help="After each pass, run the question deadlines sweep (question-deadlines "
+        "D2): withdraw moot questions, ask the owner, remind at 24 h and 72 h, drop "
+        "unanswered high-risk ones. One email per workspace per sweep; no LLM.",
+    ),
 ) -> None:
     """Run tenant jobs from the queue (tenant control plane, epic #212).
 
@@ -2107,6 +2114,8 @@ def worker(
             _run_incident_diagnosis(incident_repo)
         if fix_incidents:
             _run_incident_fixes(incident_repo)
+        if question_sweep:
+            _run_question_sweep()
         if once:
             return
         _time.sleep(poll_seconds)
@@ -2158,6 +2167,58 @@ def _run_incident_sweep(incident_repo: str | None = None) -> None:
                 f"[bold]Incident issues[/bold]: {len(issues.filed)} filed, "
                 f"{len(issues.commented)} updated, {len(issues.failed)} failed"
             )
+
+
+def _run_question_sweep() -> None:
+    """Question deadlines after each worker pass (question-deadlines D2).
+
+    Never raises: a broken sweep must not stop jobs from draining.
+    """
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.activity import append as append_activity
+    from minions.questions.sweep import github_pr_state, sweep_questions
+
+    founder = os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
+    decisions = _store()
+
+    def _send(tenant_id: str, subject: str, body: str) -> None:
+        # The founder's questions go to the operator; a tenant's only ever
+        # to that tenant's own owner.
+        if tenant_id == founder:
+            _notifier().notify_text(subject=subject, body=body)
+        else:
+            _send_to_tenant(tenant_id, subject, body)
+
+    def _decision_state(decision_id: UUID) -> str | None:
+        d = decisions.get(decision_id)
+        return d.status.value if d is not None else None
+
+    try:
+        token: str | None = get_github_token(validate=False)
+    except Exception:  # noqa: BLE001 - without a token PR states are unknown, never moot
+        token = None
+    try:
+        report = sweep_questions(
+            datetime.now(tz=UTC),
+            pr_state=github_pr_state(token),
+            decision_state=_decision_state,
+            send=_send,
+            record=append_activity,
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]Question sweep failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if report is None or not (report.changed or report.errors or report.judgment_due):
+        return
+    rprint(
+        f"[bold]Questions[/bold]: {len(report.withdrawn)} withdrawn, {len(report.asked)} asked, "
+        f"{len(report.nudged)} reminded, {len(report.dropped)} dropped, "
+        f"{len(report.judgment_due)} due for the PO, {report.emails} email(s)"
+    )
+    for err in report.errors:
+        rprint(f"  [yellow]{err}[/yellow]")
 
 
 def _run_incident_diagnosis(repo: str | None) -> None:
@@ -2939,7 +3000,9 @@ def cron_agent_memory_demote() -> None:
 @questions_app.command("list")
 def list_questions(
     status: str = typer.Option(
-        "open", "--status", help="open / answered / escalated / cancelled / all"
+        "open",
+        "--status",
+        help="open / asked / escalated / answered / decided / dropped / withdrawn / cancelled / all",
     ),
 ) -> None:
     """List Question Records by status."""
@@ -3002,6 +3065,17 @@ def show_question(question_id: str = typer.Argument(...)) -> None:
         rprint(
             f"\n[yellow]Escalated[/yellow] at {q.escalated_at}: {q.escalation_reason or '(no reason given)'}"
         )
+    if q.asked_at:
+        rprint(
+            f"\n[bold]Asked[/bold] {q.asked_at:%Y-%m-%d %H:%M} UTC · reminders sent: {q.nudges_sent}"
+            f" · held by: {q.authority or 'po'}"
+            + (f" · risk: {q.risk} ({q.risk_reason})" if q.risk else "")
+        )
+    if q.decide_at and q.live:
+        then = "dropped" if q.authority == "owner" else "decided by the PO"
+        rprint(f"[bold]Deadline[/bold] {q.decide_at:%Y-%m-%d %H:%M} UTC: {then} unless answered")
+    if q.withdrawn_reason or q.dropped_reason:
+        rprint(f"\n[dim]Closed: {q.withdrawn_reason or q.dropped_reason}[/dim]")
 
 
 @questions_app.command("answer")
@@ -3037,6 +3111,69 @@ def escalate_question_cmd(
         raise typer.Exit(1)
     escalated = escalate_question(matches[0].id, store=store, notifier=_notifier(), reason=reason)
     rprint(f"[yellow]↑ escalated[/yellow] {escalated.id} to operator")
+
+
+@questions_app.command("sweep")
+def sweep_questions_cmd(
+    apply: bool = typer.Option(
+        False, "--apply", help="Send the emails and save. Default: a dry run that changes nothing."
+    ),
+) -> None:
+    """Run the question deadlines sweep once (question-deadlines D2, D8).
+
+    The dry run reads every workspace's live questions and prints what the
+    sweep would do: withdraw, ask, remind, drop, and the emails it would
+    send (one per workspace). Nothing is saved or sent.
+    """
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.db.connection import connect
+    from minions.questions.sweep import (
+        Clocks,
+        github_pr_state,
+        read_live_questions,
+        run_question_sweep,
+    )
+
+    if apply:
+        _run_question_sweep()
+        return
+    decisions = _store()
+
+    def _decision_state(decision_id: UUID) -> str | None:
+        d = decisions.get(decision_id)
+        return d.status.value if d is not None else None
+
+    try:
+        token: str | None = get_github_token(validate=False)
+    except Exception:  # noqa: BLE001 - PR states unknown, never moot
+        token = None
+    emails: list[tuple[str, str, str]] = []
+    with connect() as conn:
+        items = read_live_questions(conn)
+    report = run_question_sweep(
+        items,
+        now=datetime.now(tz=UTC),
+        save=lambda _q: None,
+        pr_state=github_pr_state(token),
+        decision_state=_decision_state,
+        send=lambda t, subj, body: emails.append((t, subj, body)),
+        clocks=Clocks.from_env(),
+    )
+    rprint(
+        f"[bold]Dry run[/bold] over {len(items)} live question(s): "
+        f"{len(report.withdrawn)} withdrawn, {len(report.asked)} asked, "
+        f"{len(report.nudged)} reminded, {len(report.dropped)} dropped, "
+        f"{len(report.judgment_due)} due for the PO"
+    )
+    founder = os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
+    for tenant_id, subject, body in emails:
+        who = "you (founder)" if tenant_id == founder else f"workspace {tenant_id[:8]}…"
+        rprint(f"\n[bold]Email to {who}:[/bold] {subject}")
+        if tenant_id == founder:
+            console.print(body, markup=False, highlight=False)
+    rprint("\n[dim]Nothing was saved or sent. Re-run with --apply to do it.[/dim]")
 
 
 @app.command("ask-pm")

@@ -155,9 +155,14 @@ export const QuestionSchema = z.object({
   context: z.string().nullable(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
-  status: z.enum(["open", "answered", "escalated", "cancelled"]),
+  status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped"]),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
+  // question-deadlines D1: the clock, set once the PO asks the owner.
+  decide_at: z.string().datetime().nullable().optional(),
+  risk: z.enum(["low", "medium", "high"]).nullable().optional(),
+  authority: z.enum(["po", "cto", "owner"]).nullable().optional(),
+  dropped_reason: z.string().nullable().optional(),
 });
 export type Question = z.infer<typeof QuestionSchema>;
 
