@@ -1107,6 +1107,7 @@ export async function listSprintBoard(
       d.id::text AS decision_id,
       d.project,
       d.type,
+      d.status AS decision_status,
       d.risk,
       d.created_at,
       d.resolved_at,
@@ -1245,6 +1246,7 @@ export async function listSprintBoard(
     decision_id: string;
     project: string;
     type: string;
+    decision_status: string;
     risk: "low" | "medium" | "high";
     created_at: Date;
     resolved_at: Date | null;
@@ -1365,6 +1367,9 @@ export async function listSprintBoard(
       return {
         decision_id: r.decision_id,
         project: r.project,
+        decision_status: r.decision_status,
+        resolved_at: r.resolved_at ? r.resolved_at.toISOString() : null,
+        pr_state: r.pr_state,
         column,
         type: r.type,
         risk: r.risk,
