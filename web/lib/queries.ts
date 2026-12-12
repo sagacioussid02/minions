@@ -1016,6 +1016,11 @@ import {
   type AgentMemory,
   StructuredSprintPlanSchema,
 } from "./schemas";
+import {
+  mergeDeclaredChecks,
+  type DeclaredCheck,
+  type DeclaredProjectChecks,
+} from "./sentry";
 
 /**
  * Build the kanban view of the org.
@@ -2706,6 +2711,8 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     }
     bucket.checks.push({
       check_path: r.check_path,
+      name: null,
+      state: r.ok ? "verified" : "failing",
       ok: r.ok,
       status_code: r.status_code,
       latency_ms: r.latency_ms,
@@ -2734,7 +2741,50 @@ export async function listSiteHealth(): Promise<SiteHealth> {
   });
 
   const renewals = await listRenewals(tid);
-  return { projects, renewals };
+  // #309: the manifest's declared checks are the denominator — a declared
+  // check with no sample joins its project as unverified, never invisible.
+  const declared = await listDeclaredChecks(tid);
+  return mergeDeclaredChecks({ projects, renewals }, declared);
+}
+
+/** Each tenant project's declared Sentry checks, read from its manifest. */
+async function listDeclaredChecks(tid: string): Promise<DeclaredProjectChecks[]> {
+  const s = sql();
+  const rows = (await s`
+    SELECT
+      COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+      (tp.manifest_json->'deploy'->>'production_url_source' = 'deployment'
+       AND tp.manifest_json->'deploy'->>'production_url' IS NOT NULL) AS monitored,
+      tp.manifest_json->'deploy'->'health_checks' AS health_checks
+    FROM tenant_projects tp
+    WHERE tp.tenant_id = ${tid}::uuid
+  `) as Array<{ project: string; monitored: boolean | null; health_checks: unknown }>;
+  return rows.map((r) => ({
+    project: r.project,
+    monitored: r.monitored === true,
+    checks: declaredChecksFrom(r.health_checks),
+  }));
+}
+
+function declaredChecksFrom(raw: unknown): DeclaredCheck[] {
+  const parsed = typeof raw === "string" ? safeJsonParse(raw) : raw;
+  if (!Array.isArray(parsed)) return [];
+  const out: DeclaredCheck[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const { path, name } = item as { path?: unknown; name?: unknown };
+    if (typeof path !== "string" || !path) continue;
+    out.push({ path, name: typeof name === "string" && name ? name : null });
+  }
+  return out;
+}
+
+function safeJsonParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 // Renewal severity thresholds mirror the Python collector (site_sentry.py).

@@ -207,6 +207,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./roster": roster,
     "./schemas": {},
     "./meetings/rituals": {},
+    "./sentry": load("lib/sentry.ts", {}),
   });
   const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@demo-site");
   assert.match(liveQuery, /WHEN r\.last_event = 'crew_failed' THEN 'blocked'/);
