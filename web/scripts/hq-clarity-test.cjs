@@ -124,7 +124,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts"),
-    "./schemas": {}, "./meetings/rituals": {},
+    "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
   });
   const [pr] = JSON.parse(JSON.stringify(await queries.listOpenPrs()));
   assert.deepEqual(pr, {

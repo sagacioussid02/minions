@@ -135,10 +135,20 @@ def run_health_checks(
 # ---------------------------------------------------------------------------
 
 
+def _status_matches(actual: int, expected: int | list[int]) -> bool:
+    return actual in ([expected] if isinstance(expected, int) else expected)
+
+
+def _expected_label(expected: int | list[int]) -> str:
+    if isinstance(expected, int):
+        return str(expected)
+    return "one of [" + ", ".join(str(s) for s in expected) + "]"
+
+
 def _probe(
     *,
     url: str,
-    expected_status: int,
+    expected_status: int | list[int],
     expect_body_contains: str | None,
     timeout: float,
     kind: str,
@@ -148,7 +158,7 @@ def _probe(
         with httpx.Client(timeout=timeout, follow_redirects=True) as c:
             r = c.get(url)
         latency_ms = int((time.monotonic() - started) * 1000)
-        ok = r.status_code == expected_status
+        ok = _status_matches(r.status_code, expected_status)
         if ok and expect_body_contains:
             ok = expect_body_contains in r.text
         return HealthCheckResult(
@@ -160,8 +170,8 @@ def _probe(
             error=None
             if ok
             else (
-                f"expected {expected_status}, got {r.status_code}"
-                if r.status_code != expected_status
+                f"expected {_expected_label(expected_status)}, got {r.status_code}"
+                if not _status_matches(r.status_code, expected_status)
                 else f"body missing marker {expect_body_contains!r}"
             ),
             ok=ok,
@@ -183,7 +193,7 @@ def _probe_with(
     fetch: Fetcher,
     *,
     url: str,
-    expected_status: int,
+    expected_status: int | list[int],
     expect_body_contains: str | None,
     timeout: float,
 ) -> HealthCheckResult:
@@ -191,8 +201,8 @@ def _probe_with(
     if resp.status is None:
         error: str | None = resp.error or "no response"
         ok = False
-    elif resp.status != expected_status:
-        error, ok = f"expected {expected_status}, got {resp.status}", False
+    elif not _status_matches(resp.status, expected_status):
+        error, ok = f"expected {_expected_label(expected_status)}, got {resp.status}", False
     elif expect_body_contains and expect_body_contains not in resp.text:
         marker = f"body missing marker {expect_body_contains!r}" + (
             " (first 1 MB checked)" if resp.truncated else ""
