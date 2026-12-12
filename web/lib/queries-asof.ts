@@ -20,7 +20,9 @@ import {
 } from "./schemas";
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
-import { getTenantId } from "./tenant";
+import { getCurrentTenant, getTenantId } from "./tenant";
+import { tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
+import { configuredAgentRoster } from "./roster";
 
 const MEANINGFUL_EVENTS = [
   "pr_opened",
@@ -35,10 +37,34 @@ const MEANINGFUL_EVENTS = [
 
 export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
   const s = sql();
-  const tid = await getTenantId();
+  const tenant = await getCurrentTenant();
+  const tid = tenant.tenant_id;
+  const projectRows = (tenant.founder
+    ? await s`
+        SELECT DISTINCT project FROM (
+          SELECT COALESCE(manifest_json->>'name', project) AS project
+          FROM tenant_projects WHERE tenant_id = ${tid}
+          UNION ALL
+          SELECT project FROM decisions WHERE tenant_id = ${tid} AND created_at <= ${asOf}::timestamptz
+          UNION ALL
+          SELECT project FROM activity_log WHERE tenant_id = ${tid} AND ts <= ${asOf}::timestamptz
+          UNION ALL
+          SELECT project FROM cost_log WHERE tenant_id = ${tid} AND ts <= ${asOf}::timestamptz
+        ) all_projects
+        WHERE project IS NOT NULL AND project NOT IN ('p', '')
+      `
+    : await s`
+        SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
+        FROM tenant_projects WHERE tenant_id = ${tid}
+      `) as Array<{ project: string | null }>;
+  const projects = projectRows
+    .map((row) => row.project)
+    .filter((project): project is string => Boolean(project))
+    .sort();
+  const configured = configuredAgentRoster(projects);
   const rows = (await s`
     WITH all_events AS (
-      SELECT project, role, ts, event, decision_id, error
+      SELECT project, role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE tenant_id = ${tid}
         AND ts <= ${asOf}::timestamptz
@@ -51,7 +77,8 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.error
+        al.error,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -61,7 +88,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         AND al.ts > ${asOf}::timestamptz - INTERVAL '30 days'
         AND al.payload ? 'agents'
       UNION ALL
-      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error
+      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
       FROM cost_log
       WHERE tenant_id = ${tid}
         AND ts <= ${asOf}::timestamptz
@@ -73,8 +100,9 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         project,
         role,
         MAX(ts) AS last_event_at,
-        (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
-        (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
+        (ARRAY_AGG(event ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(error ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_error,
+        (ARRAY_AGG(decision_id ORDER BY ts DESC, event_id DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > ${asOf}::timestamptz - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
       GROUP BY project, role
@@ -84,6 +112,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       r.role,
       r.last_event_at,
       r.last_event,
+      r.last_error,
       r.last_decision_id,
       r.errored_recently
     FROM recent r
@@ -93,14 +122,20 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     role: string;
     last_event_at: Date | null;
     last_event: string | null;
+    last_error: string | null;
     last_decision_id: string | null;
     errored_recently: boolean | null;
   }>;
 
   const asOfMs = asOf.getTime();
-  return rows.map((r) => {
+  const observed = rows.map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
-    const inFlight = last !== null && asOfMs - last < 90_000;
+    // A terminal event decides the status before the recency rule: a run
+    // whose last event is crew_failed is not "running" just because it
+    // happened within the in-flight window (issue #173).
+    const failed = r.last_event === "crew_failed";
+    const finished = r.last_event === "crew_finished";
+    const inFlight = !failed && !finished && last !== null && asOfMs - last < 90_000;
     return {
       id: `${r.role}@${r.project ?? "shared"}`,
       display_name: null,
@@ -111,20 +146,55 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
       seats: 1,
       last_event_at: r.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r.last_event,
+      last_error: failed ? r.last_error : null,
       last_output: r.last_event,
       last_decision_id: r.last_decision_id,
       in_flight: inFlight,
-      errored: Boolean(r.errored_recently),
+      errored: failed || Boolean(r.errored_recently),
       cost_today_usd: 0,
       recent_events: [],
       // Replay/as-of mode does not reconstruct the "currently running"
       // window, nor the blocked/reviewing/assigned presence signals —
       // those are only meaningful for live state.
       live_run: null,
-      status: inFlight ? "running" : "available",
+      status: failed ? "blocked" as const : inFlight ? "running" as const : "available" as const,
+      detail: failed ? "Last run failed" : null,
+    };
+  });
+
+  const observedById = new Map(observed.map((agent) => [agent.id, agent]));
+  const configuredIds = new Set<string>();
+  const agents = configured.map(({ project, role, seats }) => {
+    const id = `${role}@${project ?? "shared"}`;
+    configuredIds.add(id);
+    const existing = observedById.get(id);
+    if (existing) return { ...existing, seats };
+    return {
+      id,
+      display_name: null,
+      role,
+      role_tier: tierFor(role),
+      project,
+      tier: "unknown",
+      seats,
+      last_event_at: null,
+      last_event: null,
+      last_error: null,
+      last_output: null,
+      last_decision_id: null,
+      in_flight: false,
+      errored: false,
+      cost_today_usd: 0,
+      recent_events: [],
+      live_run: null,
+      status: "available" as const,
       detail: null,
     };
   });
+  for (const agent of observed) {
+    if (!configuredIds.has(agent.id)) agents.push(agent);
+  }
+  return agents;
 }
 
 export async function listRecentEventsAt(
@@ -135,21 +205,23 @@ export async function listRecentEventsAt(
   const tid = await getTenantId();
   const rows = (await s`
     SELECT
-      id::int8 AS id,
-      ts,
-      event,
-      project,
-      role,
-      decision_id,
-      NULL::text AS decision_summary,
-      crew,
-      run_id,
-      error,
-      payload
+      activity_log.id::int8 AS id,
+      activity_log.ts,
+      activity_log.event,
+      activity_log.project,
+      activity_log.role,
+      activity_log.decision_id,
+      d.payload->>'summary' AS decision_summary,
+      activity_log.crew,
+      activity_log.run_id,
+      activity_log.error,
+      activity_log.payload
     FROM activity_log
-    WHERE tenant_id = ${tid}
-      AND ts <= ${asOf}::timestamptz
-    ORDER BY id DESC
+    LEFT JOIN decisions d ON d.id::text = activity_log.decision_id AND d.tenant_id = ${tid}
+    WHERE activity_log.tenant_id = ${tid}
+      AND activity_log.ts <= ${asOf}::timestamptz
+      AND activity_log.ts > ${asOf}::timestamptz - INTERVAL '60 minutes'
+    ORDER BY activity_log.id DESC
     LIMIT ${limit}
   `) as Array<{
     id: number | bigint;
@@ -262,21 +334,24 @@ export async function activityTimeRange(): Promise<{
 export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
   const s = sql();
   const tid = await getTenantId();
-  const WEEKLY_CAP_USD = Number(process.env.MINIONS_WEEKLY_CAP_USD ?? "50");
   const rows = (await s`
     SELECT
       COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd
+      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd,
+      COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
     FROM cost_log
     WHERE tenant_id = ${tid}
       AND ts <= ${asOf}::timestamptz
-      AND ts >= DATE_TRUNC('week', ${asOf}::timestamptz)
-  `) as Array<{ today_usd: number; week_to_date_usd: number }>;
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
+  `) as Array<{ today_usd: number; week_to_date_usd: number; lifetime_usd: number }>;
+  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
+  const weekCap = await tenantWeeklyBudget(tid);
+  const sandboxLimits = await tenantSandboxLimits(tid, asOf);
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
-    week_cap_usd: WEEKLY_CAP_USD,
-    fraction_of_week_cap: WEEKLY_CAP_USD ? row.week_to_date_usd / WEEKLY_CAP_USD : 0,
+    lifetime_usd: row.lifetime_usd,
+    week_cap_usd: weekCap,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
+    sandbox_limits: sandboxLimits,
   };
 }

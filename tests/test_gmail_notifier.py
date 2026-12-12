@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import smtplib
 from email.message import Message
+
+import pytest
 
 from minions.models.decision import (
     Decision,
@@ -196,3 +199,41 @@ def test_each_approval_request_has_fresh_tokens(monkeypatch):
         text_part = msg.get_payload()[0].get_payload()
         assert "approve:" in text_part
         assert "reject:" in text_part
+
+
+class _FakeSMTP:
+    """smtplib.SMTP_SSL stand-in that drops the connection at one step."""
+
+    fail_at = "login"
+
+    def __init__(self, *_a: object, **_k: object) -> None:
+        if self.fail_at == "connect":
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+    def __enter__(self) -> _FakeSMTP:
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        return None
+
+    def login(self, *_a: object) -> None:
+        if self.fail_at == "login":
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+    def send_message(self, *_a: object) -> None:
+        if self.fail_at == "send":
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+
+@pytest.mark.parametrize("stage", ["connect", "login", "send"])
+def test_a_dropped_connection_names_the_step(monkeypatch, stage):
+    monkeypatch.setattr(_FakeSMTP, "fail_at", stage)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _FakeSMTP)
+    n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
+    with pytest.raises(RuntimeError) as err:
+        n.notify_text(subject="s", body="b")
+    msg = str(err.value)
+    assert f"failed at {stage}" in msg
+    assert "SMTPServerDisconnected" in msg
+    assert "s3cret-app-pw" not in msg
+    assert ("App Password" in msg) == (stage == "login")

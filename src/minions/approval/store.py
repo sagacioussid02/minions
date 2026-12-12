@@ -15,6 +15,28 @@ from uuid import UUID
 
 from minions.models.decision import Decision, DecisionStatus
 
+# What the owner reads when approving is what was proposed (issue #199).
+# Once a Decision is stored, a later save keeps these fields as they were:
+# a re-save after approval, execution or sync may change status and add
+# bookkeeping, but never the plan itself. A field that is still empty (for
+# example a sprint number that `minions sprints backfill` fills in later)
+# may be set once.
+IMMUTABLE_PROPOSAL_FIELDS: tuple[str, ...] = (
+    "summary",
+    "diff_or_plan",
+    "structured_plan",
+    "sprint_number",
+)
+
+
+def keep_proposal_content(existing: dict, incoming: dict) -> dict:
+    """``incoming`` with the stored proposal's content fields restored."""
+    merged = dict(incoming)
+    for field in IMMUTABLE_PROPOSAL_FIELDS:
+        if existing.get(field) is not None:
+            merged[field] = existing[field]
+    return merged
+
 
 class DecisionStore:
     """JSON-file backed store. Atomic writes via tempfile + os.replace
@@ -42,7 +64,11 @@ class DecisionStore:
 
     def save(self, decision: Decision) -> None:
         data = self._load_all()
-        data[str(decision.id)] = decision.model_dump(mode="json")
+        incoming = decision.model_dump(mode="json")
+        existing = data.get(str(decision.id))
+        data[str(decision.id)] = (
+            keep_proposal_content(existing, incoming) if existing is not None else incoming
+        )
         self._save_all(data)
 
     def get(self, decision_id: UUID | str) -> Decision | None:

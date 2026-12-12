@@ -17,7 +17,9 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -28,6 +30,13 @@ from minions.models.deployment import (
     HealthCheckResult,
 )
 from minions.models.manifest import DeployConfig
+
+if TYPE_CHECKING:
+    from minions.sentry.safe_http import SafeResponse
+
+# ``fetch(url, timeout)``: the tenant Sentry passes ``safe_http.safe_get``
+# here so a tenant URL is never fetched by the plain client below.
+Fetcher = Callable[[str, float], "SafeResponse"]
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +49,13 @@ def run_health_checks(
     *,
     config: DeployConfig,
     record: DeploymentRecord,
+    fetch: Fetcher | None = None,
 ) -> DeploymentRecord:
     """Run every configured probe + (optionally) check image assets.
+
+    With ``fetch`` set (the tenant Sentry), every path probe goes through it
+    and image assets are never scraped: URLs pulled from a tenant page are
+    not ours to fetch (openspec tenant-site-sentry D4).
 
     Mutates ``record`` in place: appends ``HealthCheckResult`` entries,
     sets ``started_at`` / ``verified_at``, computes terminal status.
@@ -70,19 +84,28 @@ def run_health_checks(
 
     for check in checks:
         url = urljoin(base.rstrip("/") + "/", check.path.lstrip("/"))
-        result = _probe(
-            url=url,
-            expected_status=check.expect_status,
-            expect_body_contains=check.expect_body_contains,
-            timeout=check.timeout_seconds,
-            kind="path",
-        )
+        if fetch is not None:
+            result = _probe_with(
+                fetch,
+                url=url,
+                expected_status=check.expect_status,
+                expect_body_contains=check.expect_body_contains,
+                timeout=check.timeout_seconds,
+            )
+        else:
+            result = _probe(
+                url=url,
+                expected_status=check.expect_status,
+                expect_body_contains=check.expect_body_contains,
+                timeout=check.timeout_seconds,
+                kind="path",
+            )
         results.append(result)
 
     # 2. image-asset probes (if any). Fetch home-page HTML, pull N <img>
     #    URLs, GET each. Skip if any of the path probes already failed
     #    (no point spamming a broken site).
-    if config.check_image_assets and all(r.ok for r in results):
+    if fetch is None and config.check_image_assets and all(r.ok for r in results):
         home_url = base.rstrip("/") + "/"
         home_html = _fetch_text(home_url, timeout=10.0)
         if home_html is not None:
@@ -154,6 +177,39 @@ def _probe(
             error=f"{type(e).__name__}: {e}",
             ok=False,
         )
+
+
+def _probe_with(
+    fetch: Fetcher,
+    *,
+    url: str,
+    expected_status: int,
+    expect_body_contains: str | None,
+    timeout: float,
+) -> HealthCheckResult:
+    resp = fetch(url, timeout)
+    if resp.status is None:
+        error: str | None = resp.error or "no response"
+        ok = False
+    elif resp.status != expected_status:
+        error, ok = f"expected {expected_status}, got {resp.status}", False
+    elif expect_body_contains and expect_body_contains not in resp.text:
+        marker = f"body missing marker {expect_body_contains!r}" + (
+            " (first 1 MB checked)" if resp.truncated else ""
+        )
+        error, ok = marker, False
+    else:
+        error, ok = None, True
+    return HealthCheckResult(
+        url=url,
+        kind="path",
+        expected_status=expected_status,
+        actual_status=resp.status,
+        latency_ms=resp.latency_ms,
+        error=error,
+        ok=ok,
+        cert_not_after=resp.cert_not_after,
+    )
 
 
 def _fetch_text(url: str, *, timeout: float) -> str | None:

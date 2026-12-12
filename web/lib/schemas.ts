@@ -20,6 +20,7 @@ export const AgentStateSchema = z.object({
   seats: z.number().int().positive(), // Number of seats for this role on this floor.
   last_event_at: z.string().datetime().nullable(),
   last_event: z.string().nullable(),
+  last_error: z.string().nullable(),
   last_output: z.string().nullable(),
   last_decision_id: z.string().nullable(),
   in_flight: z.boolean(),
@@ -131,8 +132,14 @@ export type ActivityEvent = z.infer<typeof ActivityEventSchema>;
 export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
+  lifetime_usd: z.number(),
   week_cap_usd: z.number(),
   fraction_of_week_cap: z.number(),
+  sandbox_limits: z.array(z.object({
+    project: z.string(),
+    limit_usd: z.number(),
+    recorded_spend_usd: z.number(),
+  })),
 });
 export type CostSummary = z.infer<typeof CostSummarySchema>;
 
@@ -148,9 +155,21 @@ export const QuestionSchema = z.object({
   context: z.string().nullable(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
-  status: z.enum(["open", "answered", "escalated", "cancelled"]),
+  status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
+  // question-deadlines D1: the clock, set once the PO asks the owner.
+  decide_at: z.string().datetime().nullable().optional(),
+  risk: z.enum(["low", "medium", "high"]).nullable().optional(),
+  authority: z.enum(["po", "cto", "owner"]).nullable().optional(),
+  dropped_reason: z.string().nullable().optional(),
+  // D5, D5b: the crew's decision (answering overrides it) and the CTO's note.
+  decision: z.string().nullable().optional(),
+  decided_by: z.string().nullable().optional(),
+  recommendation: z.string().nullable().optional(),
+  // D7: how many reminders went out, and the judged meeting's record.
+  nudges_sent: z.number().optional(),
+  meeting_run_id: z.string().nullable().optional(),
 });
 export type Question = z.infer<typeof QuestionSchema>;
 
@@ -307,6 +326,11 @@ export type AgentMemory = z.infer<typeof AgentMemorySchema>;
 export const SprintCardSchema = z.object({
   decision_id: z.string(),
   project: z.string(),
+  // The Decision's own status and when the owner resolved it (#293): with
+  // pr_state these are the card's only state sources — no cached label.
+  decision_status: z.string(),
+  resolved_at: z.string().datetime().nullable(),
+  pr_state: z.string().nullable(),
   column: SprintColumnSchema,
   type: z.string(),
   risk: z.enum(["low", "medium", "high"]),
@@ -317,6 +341,8 @@ export const SprintCardSchema = z.object({
   expedited: z.boolean(),
   requested_by_role: z.string().nullable(),
   summary: z.string(),
+  rationale: z.string().nullable(),
+  diff_or_plan: z.string().nullable(),
   proposer_role: z.string().nullable(),
   proposer_display_name: z.string().nullable(),
   avatar_seed: z.string(),
@@ -324,6 +350,31 @@ export const SprintCardSchema = z.object({
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
   age_minutes: z.number(),
+  // Set when the owner could not be notified of this pending proposal (#226):
+  // the card says so, because the owner may only find it by looking.
+  notification_error: z.string().nullable().default(null),
+  // Why the last PR sync couldn't refresh this card's PR (#233): its state may
+  // be stale, so the card says so instead of looking current.
+  sync_error: z.string().nullable().default(null),
+  // The latest execute job this Decision's approval queued (#227): the card
+  // shows what the engineer run is waiting on, from the queue itself.
+  execution_job: z
+    .object({
+      status: z.enum(["pending", "running", "succeeded", "dead"]),
+      run_at: z.string(),
+      attempts: z.number(),
+      last_error: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  // Outcome of the tenant engineer-run dispatch made at approval time
+  // (#197). Null for the founder and for approvals made before it existed.
+  engineer_dispatch: z
+    .object({ status: z.enum(["dispatched", "failed"]), at: z.string() })
+    .nullable(),
+  // When the crew submitted this proposal (ISO). Fixed for a given
+  // decision, so cards with similar plans stay distinguishable (#199).
+  proposed_at: z.string(),
   stalled: z.boolean(),
   has_security_review: z.boolean(),
   has_devils_advocate: z.boolean(),
@@ -361,6 +412,9 @@ export type SprintCard = z.infer<typeof SprintCardSchema>;
 export const SprintBoardSchema = z.object({
   projects: z.array(z.string()), // for the tab strip; sorted
   cards: z.array(SprintCardSchema),
+  // Pickup schedules differ by workspace: the founder rides the org repo's
+  // Mon/Wed/Fri sweeps, tenants get a dispatch plus an hourly backstop (#201).
+  viewer_is_founder: z.boolean(),
 });
 export type SprintBoard = z.infer<typeof SprintBoardSchema>;
 

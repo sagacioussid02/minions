@@ -9,13 +9,15 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from minions.db.connection import connect
+from minions.db.connection import connect, unscoped
 from minions.models.learning import AgentLearningRecord, LearningKind
 
 
 class PostgresAgentLearningStore:
     def _ensure_table(self) -> None:
-        with connect() as conn, conn.cursor() as cur:
+        # Schema setup, not tenant data: run as the login role, because the
+        # tenant RLS role may not run DDL (#224).
+        with unscoped(), connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS agent_learning (

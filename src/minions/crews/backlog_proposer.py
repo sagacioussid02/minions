@@ -82,13 +82,16 @@ def run_backlog_proposer(
     if api_key is None:
         raise ValueError("api_key required when dry_run=False and no override")
 
-    set_attribution(project=manifest.name, decision_id=None, role="product_owner")
+    set_attribution(
+        project=manifest.name, decision_id=None, role="product_owner", tenant_id=manifest.tenant_id
+    )
     try:
         with crew_run(
             crew="backlog_proposer",
             project=manifest.name,
             agents=["product_owner", "senior_engineer"],
             decision_id=None,
+            tenant_id=manifest.tenant_id,
         ):
             raw = _llm_propose(manifest, dossier, api_key, max_candidates)
     finally:

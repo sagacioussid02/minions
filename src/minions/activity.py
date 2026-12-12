@@ -74,11 +74,37 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    # #299: every proposed item contradicted the repo's facts, so no sprint.
+    "sprint_skipped",
+    "ritual_missed",
     "monthly_demo_ready",
     "pm_answered",
     "spokesperson_answered",
     "agent_spoke",  # per-task transcript message (see crew-transcripts)
     "guardrail_blocked",  # safety layer refused an unsafe action
+    # Tenant control plane job outcomes (epic #212). Written by the worker.
+    "job_succeeded",
+    "job_retrying",
+    "job_dead",
+    # A provider failover step served an LLM call (#225): degraded, not silent.
+    "llm_fallback",
+    # A pending Decision's owner could not be notified, after retries (#226).
+    "notification_failed",
+    # Tenant Site Sentry (#262, D5): the site's alert opened or closed, or a
+    # deploy's own check failed.
+    "site_down",
+    "site_recovered",
+    "deploy_check_failed",
+    # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
+    "incident_opened",
+    "incident_resolved",
+    "incident_regressed",
+    # Question deadlines (openspec question-deadlines D2): the sweep's moves.
+    "question_asked",
+    "question_nudged",
+    "question_withdrawn",
+    "question_judgment_queued",
+    "question_dropped",
 ]
 
 
@@ -124,8 +150,10 @@ class ActivityEntry:
             # Merge into the top-level dict so the UI's `event.payload[<key>]`
             # access pattern stays unchanged.
             for k, v in self.extra.items():
-                if k not in d:  # never let extra clobber a core field
+                if k not in d and k != "tenant_id":  # never let extra clobber a core field
                     d[k] = v
+        if self.tenant_id is not None:
+            d["tenant_id"] = self.tenant_id
         return d
 
 
@@ -172,6 +200,7 @@ def read_log(path: Path | None = None) -> list[ActivityEntry]:
                     decision_id=d.get("decision_id", ""),
                     agents=tuple(d.get("agents", [])),
                     error=d.get("error"),
+                    tenant_id=d.get("tenant_id"),
                 )
             )
         except (ValueError, KeyError):
@@ -227,13 +256,13 @@ def _pg_read_log() -> list[ActivityEntry]:
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT ts, event, run_id, crew, project, decision_id, payload, error "
+            "SELECT ts, event, run_id, crew, project, decision_id, payload, error, tenant_id "
             "FROM activity_log ORDER BY ts ASC"
         )
         rows = cur.fetchall()
     out: list[ActivityEntry] = []
     for row in rows:
-        ts, event, run_id, crew, project, decision_id, payload, error = row
+        ts, event, run_id, crew, project, decision_id, payload, error, tenant_id = row
         # Pull agents from payload (column-less by design).
         agents: tuple[str, ...] = ()
         if payload:
@@ -249,6 +278,7 @@ def _pg_read_log() -> list[ActivityEntry]:
                 decision_id=decision_id or "",
                 agents=agents,
                 error=error,
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
             )
         )
     return out
@@ -355,6 +385,7 @@ def crew_run(
     project: str,
     agents: list[str],
     decision_id: str | None = None,
+    tenant_id: str | None = None,
     path: Path | None = None,
 ) -> Iterator[str]:
     """Context manager that brackets a crew run with start/finish events.
@@ -376,6 +407,7 @@ def crew_run(
         project=project,
         decision_id=str(decision_id or ""),
         agents=tuple(agents),
+        tenant_id=tenant_id,
     )
     try:
         append(start, path=path)
@@ -396,6 +428,7 @@ def crew_run(
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
                     error=str(e)[:200],
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )
@@ -413,6 +446,7 @@ def crew_run(
                     project=project,
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )
