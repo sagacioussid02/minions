@@ -131,9 +131,18 @@ class HealthCheck(BaseModel):
     """One probe against the deployed site after a merge."""
 
     path: str  # "/" or "/api/health"
-    expect_status: int = 200
+    # Display label for HQ ("Guest auth"); falls back to the path.
+    name: str | None = None
+    # One acceptable status, or the set of them — an auth endpoint that
+    # must reject anonymous calls is expect_status=[401, 403], not 200.
+    expect_status: int | list[int] = 200
     expect_body_contains: str | None = None
     timeout_seconds: float = 10.0
+
+    def expected_statuses(self) -> list[int]:
+        if isinstance(self.expect_status, int):
+            return [self.expect_status]
+        return list(self.expect_status)
 
 
 class DeployConfig(BaseModel):
