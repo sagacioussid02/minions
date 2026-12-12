@@ -256,3 +256,64 @@ def test_site_checks_succeed_quietly_but_failures_still_show() -> None:
     # A tick every 10 minutes must not write 144 "done" rows a day (#262).
     assert JobKind.SITE_SENTRY in QUIET_SUCCESS_KINDS
     assert JobKind.PR_SYNC not in QUIET_SUCCESS_KINDS
+
+
+# ---- named checks with status sets (#309) -------------------------------------
+
+AUTH_CHECKS = {
+    **MONITORED,
+    "health_checks": [
+        {"path": "/", "expect_status": 200},
+        {"path": "/api/me", "name": "Guest auth", "expect_status": [401, 403]},
+    ],
+}
+
+
+def _fetch_by_fragment(statuses: dict[str, int | None]) -> Any:
+    def fetch(url: str, timeout: float) -> SafeResponse:
+        status = next((s for frag, s in statuses.items() if frag in url), None)
+        return SafeResponse(
+            url=url,
+            final_url=url,
+            status=status,
+            body=b"<h1>hello</h1>",
+            truncated=False,
+            latency_ms=120,
+            cert_not_after=CERT_END if status else None,
+            error=None if status else "no response",
+        )
+
+    return fetch
+
+
+def test_an_auth_check_accepts_a_rejection_status() -> None:
+    rec = Recorder()
+    fetch = _fetch_by_fragment({"api/me": 401, "": 200})
+    outcome = _run(_manifest(AUTH_CHECKS), fetch, rec)
+
+    assert outcome == "2 checks ok"
+    [(_, [o])] = rec.persisted
+    assert [(s.check_path, s.ok) for s in o.samples] == [("/", True), ("/api/me", True)]
+
+
+def test_an_auth_check_fails_when_the_endpoint_answers_200() -> None:
+    rec = Recorder()
+    fetch = _fetch_by_fragment({"api/me": 200, "": 200})
+    outcome = _run(_manifest(AUTH_CHECKS), fetch, rec)
+
+    assert "1 of 2 checks failing" in outcome
+    [(_, [o])] = rec.persisted
+    auth = next(s for s in o.samples if s.check_path == "/api/me")
+    assert not auth.ok
+    assert auth.error is not None and "one of [401, 403]" in auth.error
+
+
+def test_health_check_names_and_status_sets_validate() -> None:
+    from minions.models.manifest import HealthCheck
+
+    check = HealthCheck.model_validate(
+        {"path": "/api/me", "name": "Guest auth", "expect_status": [401, 403]}
+    )
+    assert check.name == "Guest auth"
+    assert check.expected_statuses() == [401, 403]
+    assert HealthCheck(path="/").expected_statuses() == [200]
