@@ -23,7 +23,14 @@ async function fetchSiteHealth(): Promise<SiteHealth> {
   return r.json();
 }
 
-export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
+export function SiteHealthPanel({
+  initial,
+  quietWhenEmpty = false,
+}: {
+  initial: SiteHealth;
+  /** Render nothing when empty: the page already explains (Sentry targets). */
+  quietWhenEmpty?: boolean;
+}) {
   const q = useQuery({
     queryKey: ["site-health"],
     queryFn: fetchSiteHealth,
@@ -34,16 +41,16 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
   const renewals = q.data.renewals ?? [];
 
   if (projects.length === 0 && renewals.length === 0) {
+    if (quietWhenEmpty) return null;
     return (
       <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
-        No site-health samples yet. Configure{" "}
-        <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">
-          deploy.production_url
-        </code>{" "}
-        + <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">health_checks</code>{" "}
-        in a project manifest, then wait for the next{" "}
-        <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">Site Sentry</code>{" "}
-        cron run.
+        <p className="font-medium text-[var(--text-primary)]">Site health isn&apos;t configured yet</p>
+        <p className="mx-auto mt-1 max-w-md">
+          Sentry probes each project&apos;s production URL and health checks every 10 minutes
+          and shows uptime, latency, and certificate renewals here. No project has declared a
+          production URL yet, so there is nothing to watch — checks appear automatically once
+          one does.
+        </p>
       </div>
     );
   }

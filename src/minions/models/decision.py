@@ -25,6 +25,7 @@ class DecisionType(StrEnum):
     BUDGET_RAISE = "budget_raise"
     PORTFOLIO_REVIEW = "portfolio_review"
     DOSSIER_REFRESH = "dossier_refresh"
+    CHARTER = "charter"
     OTHER = "other"
 
 
@@ -169,6 +170,14 @@ class Decision(BaseModel):
     # NULL for Decisions created before sprint numbering shipped; bulk-fillable
     # via `minions sprints backfill <project>`.
     sprint_number: int | None = None
+
+    # The job that produced this proposal (tenant control plane, A17). A
+    # retried planning job finds it and does not plan a second time.
+    source_job_id: str | None = None
+
+    # Set when the owner could not be notified of this pending Decision after
+    # retries (#226). HQ shows it, so the proposal never waits unseen.
+    notification_error: str | None = None
 
     critique: DevilsAdvocateCritique | None = None
     security_review: SecurityReview | None = None

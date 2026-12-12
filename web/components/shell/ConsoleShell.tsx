@@ -1,0 +1,59 @@
+"use client";
+
+import { UserButton } from "@clerk/nextjs";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { HeartbeatDot } from "@/components/HeartbeatDot";
+
+// Every top-level console section, in menu order. One list, rendered on every
+// /hq page by app/hq/layout.tsx (#242). "Home" is /hq, where the activity
+// feed lives; there is no separate Activity page.
+export const CONSOLE_NAV: ReadonlyArray<readonly [string, string]> = [
+  ["/hq", "Home"],
+  ["/hq/crew", "Crew"],
+  ["/hq/sprint", "Sprint"],
+  ["/hq/roster", "Roster"],
+  ["/hq/meetings", "Meetings"],
+  ["/hq/sentry", "Sentry"],
+  ["/hq/replay", "Replay"],
+];
+
+export function isActive(href: string, pathname: string): boolean {
+  return href === "/hq" ? pathname === "/hq" : pathname === href || pathname.startsWith(`${href}/`);
+}
+
+/** The one console header: same markup on every /hq page. */
+export function ConsoleShell({ isFounder = false }: { isFounder?: boolean }) {
+  const pathname = usePathname() ?? "/hq";
+  const items = isFounder ? [...CONSOLE_NAV, ["/admin/github-app", "GitHub App"] as const] : CONSOLE_NAV;
+  return (
+    <header className="sticky top-0 z-30 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[var(--line)] bg-[var(--bg-surface)]/95 px-5 py-2.5 backdrop-blur">
+      <Link href="/hq" className="font-mono text-sm tracking-tight text-[var(--accent)]">
+        ⌬ minions
+      </Link>
+      <nav aria-label="Console" className="flex flex-1 flex-wrap items-center gap-1">
+        {items.map(([href, label]) => {
+          const active = isActive(href, pathname);
+          return (
+            <Link
+              key={href}
+              href={href}
+              aria-current={active ? "page" : undefined}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium uppercase tracking-wider transition-colors ${
+                active
+                  ? "bg-[var(--accent)]/10 text-[var(--text-primary)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {label}
+            </Link>
+          );
+        })}
+      </nav>
+      <div className="flex items-center gap-3">
+        <HeartbeatDot />
+        <UserButton />
+      </div>
+    </header>
+  );
+}

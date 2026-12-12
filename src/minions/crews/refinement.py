@@ -169,6 +169,7 @@ def refine_decision(
         project=decision.project,
         agents=["manager"],
         decision_id=str(decision.id),
+        tenant_id=decision.tenant_id,
     ):
         for category, items in _iter_plan_sections(plan):
             for item in items:
