@@ -10,36 +10,105 @@ from psycopg.types.json import Jsonb
 
 from minions.crews.engineer import EngineerResult
 from minions.crews.engineer_runs_store import EngineerRunRecord
-from minions.db.connection import connect
+from minions.db.connection import active_tenant, connect
+
+
+def _task_key(task_id: str | None) -> str:
+    """Primary-key component for ``task_id``: empty string when it is NULL.
+
+    The table's primary key is ``(decision_id, task_key)`` (migration
+    0012_engineer_runs_composite_key). A NOT NULL ``task_key`` lets the
+    legacy single-task case share that key without relying on Postgres's
+    "NULL is never equal to NULL" rule.
+    """
+    return task_id or ""
+
+
+def _record(raw: object) -> EngineerRunRecord:
+    """Build a record from a row's payload, owning tenant filled in.
+
+    A row written without the tenant in its payload (the org repo's issue
+    work queue writes runs that way) still carries the tenant in its
+    ``tenant_id`` column, set by the column DEFAULT from the session's
+    tenant. Inside a ``tenant_scope``, RLS returns only the active tenant's
+    rows, so a payload with no tenant belongs to that tenant. Without this,
+    PR sync looked the run up as a founder run and failed with "manifest not
+    found for project" (#254).
+    """
+    data = dict(raw) if isinstance(raw, dict) else json.loads(str(raw))
+    tenant = active_tenant()
+    if tenant is not None and not data.get("tenant_id"):
+        data["tenant_id"] = tenant
+    return EngineerRunRecord.model_validate(data)
 
 
 class PostgresEngineerRunStore:
-    """Backed by the ``engineer_runs`` table, keyed by decision_id."""
+    """Backed by ``engineer_runs``, keyed by (decision_id, task_key).
+
+    The upsert must name the table's real primary key. An ``ON CONFLICT``
+    target that matches no unique constraint is a hard SQL error, and every
+    caller wraps ``save`` in ``suppress(Exception)``. That combination lost
+    every engineer run after the composite key landed in production: the
+    PR opened, but no row recorded it, so HQ could never see it merge
+    (issue #198).
+    """
 
     def _upsert(self, record: EngineerRunRecord) -> EngineerRunRecord:
         payload = record.model_dump(mode="json")
         with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO engineer_runs (
-                    decision_id, project, pr_url, pr_state, completed_at, payload
-                ) VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (decision_id) DO UPDATE SET
-                    project = EXCLUDED.project,
-                    pr_url = EXCLUDED.pr_url,
-                    pr_state = EXCLUDED.pr_state,
-                    completed_at = EXCLUDED.completed_at,
-                    payload = EXCLUDED.payload
-                """,
-                (
-                    record.decision_id,
-                    record.project,
-                    record.pr_url,
-                    record.pr_state,
-                    record.completed_at,
-                    Jsonb(payload),
-                ),
-            )
+            if record.tenant_id is not None:
+                # Stamp the owning tenant explicitly. Relying on the column
+                # DEFAULT (the app.tenant_id GUC) misfiles tenant runs that
+                # are written from an unscoped process, such as the shared
+                # PR sync, under the founder tenant.
+                cur.execute(
+                    """
+                    INSERT INTO engineer_runs (
+                        decision_id, task_key, project, pr_url, pr_state,
+                        completed_at, payload, tenant_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (decision_id, task_key) DO UPDATE SET
+                        project = EXCLUDED.project,
+                        pr_url = EXCLUDED.pr_url,
+                        pr_state = EXCLUDED.pr_state,
+                        completed_at = EXCLUDED.completed_at,
+                        payload = EXCLUDED.payload
+                    """,
+                    (
+                        record.decision_id,
+                        _task_key(record.task_id),
+                        record.project,
+                        record.pr_url,
+                        record.pr_state,
+                        record.completed_at,
+                        Jsonb(payload),
+                        record.tenant_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO engineer_runs (
+                        decision_id, task_key, project, pr_url, pr_state,
+                        completed_at, payload
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (decision_id, task_key) DO UPDATE SET
+                        project = EXCLUDED.project,
+                        pr_url = EXCLUDED.pr_url,
+                        pr_state = EXCLUDED.pr_state,
+                        completed_at = EXCLUDED.completed_at,
+                        payload = EXCLUDED.payload
+                    """,
+                    (
+                        record.decision_id,
+                        _task_key(record.task_id),
+                        record.project,
+                        record.pr_url,
+                        record.pr_state,
+                        record.completed_at,
+                        Jsonb(payload),
+                    ),
+                )
         with suppress(Exception):
             from minions.learning.capture import capture_engineer_run
             from minions.learning.store_postgres import PostgresAgentLearningStore
@@ -70,25 +139,23 @@ class PostgresEngineerRunStore:
 
     def get(self, decision_id: str) -> EngineerRunRecord | None:
         with connect() as conn, conn.cursor() as cur:
+            # A multi-task sprint has one row per task. Return the most
+            # recent, so the answer does not depend on physical row order.
             cur.execute(
-                "SELECT payload FROM engineer_runs WHERE decision_id = %s",
+                "SELECT payload FROM engineer_runs WHERE decision_id = %s "
+                "ORDER BY completed_at DESC LIMIT 1",
                 (decision_id,),
             )
             row = cur.fetchone()
         if row is None:
             return None
-        return EngineerRunRecord.model_validate(
-            row[0] if isinstance(row[0], dict) else json.loads(row[0])
-        )
+        return _record(row[0])
 
     def list_all(self) -> list[EngineerRunRecord]:
         with connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT payload FROM engineer_runs ORDER BY completed_at DESC")
             rows = cur.fetchall()
-        return [
-            EngineerRunRecord.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return [_record(r[0]) for r in rows]
 
     def list_by_project(self, project: str) -> list[EngineerRunRecord]:
         with connect() as conn, conn.cursor() as cur:
@@ -97,10 +164,7 @@ class PostgresEngineerRunStore:
                 (project,),
             )
             rows = cur.fetchall()
-        return [
-            EngineerRunRecord.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return [_record(r[0]) for r in rows]
 
     def update(self, record: EngineerRunRecord) -> EngineerRunRecord:
         return self._upsert(record)
