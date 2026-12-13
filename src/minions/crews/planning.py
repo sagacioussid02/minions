@@ -26,10 +26,18 @@ from minions.activity import crew_run
 from minions.agents.base import MinionAgent
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
+from minions.crews.plan_grounding import (
+    RefLookup,
+    cap_items,
+    drop_ungrounded,
+    grounding_violations,
+    small_repo_violations,
+)
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
+from minions.onboarding.profile import SMALL_REPO_CAP
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,30 @@ class PlanningRefusedStaleError(RuntimeError):
         self.queued = queued
 
 
+def _small_repo_rules(plan: StructuredSprintPlan) -> list[str]:
+    """The retry's instructions for a small repo (#299 D4)."""
+    out = [str(v) for v in small_repo_violations(plan)]
+    if plan.total_items() > SMALL_REPO_CAP:
+        out.append(
+            f"small repo: propose at most {SMALL_REPO_CAP} items (got {plan.total_items()}); "
+            "leave categories empty rather than fill them"
+        )
+    return out
+
+
+class PlanningNothingGroundedError(RuntimeError):
+    """Every item the crew proposed contradicted the repo's facts (#299 D3).
+
+    The week is skipped rather than proposing work the engineer can't do.
+    ``dropped`` names each item and why.
+    """
+
+    def __init__(self, *, project: str, dropped: list[str]) -> None:
+        super().__init__(f"nothing grounded to plan for {project}")
+        self.project = project
+        self.dropped = dropped
+
+
 def _dossier_grounding_note(profile: ProjectProfile | None) -> str:
     """Short rationale tail noting how the dossier influenced this Decision."""
     if profile is None or profile.dossier_freshness is None:
@@ -72,6 +104,17 @@ def _dossier_grounding_note(profile: ProjectProfile | None) -> str:
     if freshness == "ok":
         return f" (grounded against PROJECT_DOSSIER.md at commit {digest.commit_sha[:8]})"
     return f" (dossier freshness={freshness})"
+
+
+def _grounding_note(profile: ProjectProfile | None) -> str:
+    """What grounded this Decision (#299): the repo profile, whether its
+    GitHub facts were read, and the dossier."""
+    if profile is None:
+        return " (no repo profile: planned without current facts)"
+    at = f" at {profile.recent_commits[0].sha}" if profile.recent_commits else ""
+    facts = "issues and PRs read" if profile.github_facts else "issue and PR state unavailable"
+    dossier = _dossier_grounding_note(profile).strip(" ()")
+    return f" (grounded in the repo profile{at}; {facts}" + (f"; {dossier})" if dossier else ")")
 
 
 def build_queued_discovery_decision(
@@ -128,6 +171,7 @@ def run_planning_crew(
     profile: ProjectProfile | None = None,
     sprint_number: int | None = None,
     recent_sprints: list[tuple[int, list[str]]] | None = None,
+    ref_lookup: RefLookup | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -231,13 +275,24 @@ def run_planning_crew(
     except ValueError as exc:
         logger.warning("invalid sprint plan for %s: %s", project, exc)
         structured_plan = None
+    small = profile is not None and profile.is_small
     composition_violations = []
     if structured_plan is None:
         composition_violations.append("the sprint is not valid structured JSON")
     else:
         composition_violations.extend(_plan_actionability_violations(structured_plan))
-        if not composition_violations:
+        if not composition_violations and not small:
+            # #299 D4: a small repo's cap overrides the category floor, so
+            # the floor can't force invented items back in.
             composition_violations.extend(structured_plan.validate_composition())
+        if small:
+            composition_violations.extend(_small_repo_rules(structured_plan))
+        if profile is not None:
+            # #299: items that contradict the repo's facts get the same one
+            # corrective retry; what still contradicts them is dropped below.
+            composition_violations.extend(
+                str(v) for v in grounding_violations(structured_plan, profile, ref_lookup)
+            )
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -266,7 +321,7 @@ def run_planning_crew(
                 logger.warning("invalid sprint plan after retry for %s: %s", project, exc)
         if structured_plan is None or _plan_actionability_violations(structured_plan):
             raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
-        if remaining := structured_plan.validate_composition():
+        if not small and (remaining := structured_plan.validate_composition()):
             logger.warning(
                 "sprint composition still invalid after retry for %s: %s — submitting grounded items",
                 project,
@@ -274,6 +329,19 @@ def run_planning_crew(
             )
     if structured_plan is None:
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
+    dropped: list[str] = []
+    if profile is not None:
+        violations = grounding_violations(structured_plan, profile, ref_lookup)
+        if small:
+            violations += small_repo_violations(structured_plan)
+        structured_plan, dropped = drop_ungrounded(structured_plan, violations)
+        if small:
+            structured_plan, over = cap_items(structured_plan, SMALL_REPO_CAP)
+            dropped += over
+        if dropped:
+            logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
+        if structured_plan.total_items() == 0:
+            raise PlanningNothingGroundedError(project=project, dropped=dropped)
     # Fill the legacy diff_or_plan from the structured plan so email + every
     # existing UI surface keeps rendering exactly as before. The planning
     # conversation tail (profile snapshot etc.) is appended for traceability.
@@ -291,7 +359,9 @@ def run_planning_crew(
         if sprint_number is not None
         else f"Sprint proposal for {project}"
     )
-    dossier_note = _dossier_grounding_note(profile)
+    dossier_note = _grounding_note(profile)
+    if dropped:
+        dossier_note += f" Dropped {len(dropped)} ungrounded item(s): " + "; ".join(dropped) + "."
     return Decision(
         project=project,
         type=DecisionType.FEATURE,
@@ -757,7 +827,10 @@ def _retry_manager_synthesis(
                 and one or two bugs, where grounded work exists. Produce at
                 least one actionable item grounded in the project profile,
                 operator guidance, or previous output. Prefer open issues and
-                do not invent work merely to fill a category.
+                do not invent work merely to fill a category. The profile's
+                Facts section is current and wins over memory and guidance:
+                rewrite or remove any item that contradicts it (closed issues,
+                merged PRs, another stack's tooling, CI that doesn't exist).
 
                 Violations:
                 {violation_lines}
@@ -944,6 +1017,12 @@ def _conversation_signal_summary(profile: ProjectProfile | None) -> str:
     if profile is None:
         return "project profile unavailable; proposal must stay conservative."
     parts: list[str] = []
+    if profile.stack.kinds:
+        parts.append(f"stack={'+'.join(profile.stack.kinds)}")
+    if profile.recently_closed:
+        parts.append(f"closed in 21d={len(profile.recently_closed)}")
+    if profile.recently_merged:
+        parts.append(f"merged in 21d={len(profile.recently_merged)}")
     if profile.tasks_md is not None:
         parts.append(f"tasks.md remaining={profile.tasks_md.remaining}")
     if profile.open_issues:

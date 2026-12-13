@@ -2,7 +2,7 @@ import { SentryTargets } from "@/components/sentry/SentryTargets";
 import { SiteHealthPanel } from "@/components/sentry/SiteHealthPanel";
 import { sql } from "@/lib/db";
 import { listSiteHealth } from "@/lib/queries";
-import { loadSentryTargets } from "@/lib/sentry";
+import { checkCounts, loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
@@ -14,12 +14,14 @@ export default async function SentryPage() {
     loadSentryTargets(sql(), tenant.tenant_id),
   ]);
   const totalProjects = siteHealth.projects.length;
-  const healthy = siteHealth.projects.filter((p) => p.ok).length;
+  const counts = siteHealth.projects.map((p) => checkCounts(p));
+  const verified = counts.reduce((n, c) => n + c.verified, 0);
+  const totalChecks = counts.reduce((n, c) => n + c.total, 0);
 
   return (
     <div className="relative flex min-h-screen flex-col">
       <p className="px-6 pt-4 text-xs text-[var(--text-muted)]">
-        {healthy} / {totalProjects} projects green
+        {verified} / {totalChecks} checks verified · {totalProjects} projects
       </p>
       <main className="flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-6xl space-y-4">

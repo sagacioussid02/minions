@@ -1,8 +1,8 @@
 import { Suspense } from "react";
 import { SprintBoard } from "@/components/sprint/SprintBoard";
 import { AmbientParticles } from "@/components/AmbientParticles";
-import { listSprintBoard } from "@/lib/queries";
-import type { SprintWindow } from "@/lib/schemas";
+import { listActiveAgents, listSprintBoard } from "@/lib/queries";
+import type { AgentState, SprintWindow } from "@/lib/schemas";
 
 export const dynamic = "force-dynamic";
 
@@ -29,6 +29,8 @@ export default async function SprintPage({
     ? (windowParam as SprintWindow)
     : "last_30d";
   const board = await listSprintBoard(project ?? undefined, window);
+  // Best-effort: the crew strip (#294) degrades to task-only names without it.
+  const agents = await listActiveAgents().catch(() => [] as AgentState[]);
   return (
     <div className="relative flex min-h-screen flex-col">
       <main className="relative flex-1 overflow-hidden">
@@ -39,6 +41,7 @@ export default async function SprintPage({
               initial={board}
               initialProject={project}
               initialWindow={window}
+              initialAgents={agents}
             />
           </Suspense>
         </div>

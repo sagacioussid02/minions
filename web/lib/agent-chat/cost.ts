@@ -22,10 +22,14 @@ import { getTenantId } from "../tenant";
 
 // Anthropic public pricing as of 2026-Q2 (USD per 1M tokens). Unknown
 // models cost 0 — we'd rather under-report than block.
+// This table mirrors src/minions/cost.py PRICING exactly — the Python
+// crews and this chat surface write to the same cost_log, so a call must
+// cost the same whichever runtime recorded it (#166). The parity is
+// enforced by scripts/agent-chat-pricing-parity-test.cjs.
 const PRICING: Record<string, { input: number; output: number }> = {
   "haiku-4.5": { input: 1.0, output: 5.0 },
   "sonnet-4.6": { input: 3.0, output: 15.0 },
-  "opus-4.7": { input: 15.0, output: 75.0 },
+  "opus-4.7": { input: 5.0, output: 25.0 },
   haiku: { input: 1.0, output: 5.0 },
   sonnet: { input: 3.0, output: 15.0 },
   opus: { input: 15.0, output: 75.0 },
@@ -58,7 +62,12 @@ export function estimateCostUsd(
 ): number {
   const tier = resolveTier(model);
   if (!tier) return 0;
-  const p = PRICING[tier];
+  // Mirror cost.py: an opus-4.7 id prices at the opus-4.7 row, not the
+  // legacy opus tier — without this, the versioned row is never reached
+  // and the same call bills 3x here versus the Python crews (#166).
+  const normalized = model.toLowerCase().replace(/_/g, "-").replace(/\./g, "-");
+  const key = normalized.includes("opus-4-7") ? "opus-4.7" : tier;
+  const p = PRICING[key];
   return (inputTokens * p.input + outputTokens * p.output) / 1_000_000;
 }
 

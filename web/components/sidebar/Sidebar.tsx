@@ -6,11 +6,11 @@ import {
   type CostSummary,
   type HeadlineCounters,
   type Question,
-  type SiteHealth,
 } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
 import { costGaugeState } from "@/lib/cost-gauge";
 import { GuidancePanel } from "@/components/crew/GuidancePanel";
+import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
@@ -38,10 +38,12 @@ export function Sidebar({
   initialCost,
   initialHeadline,
   initialQuestions,
+  initialSite,
 }: {
   initialCost: CostResp;
   initialHeadline: HeadlineResp;
   initialQuestions: Question[];
+  initialSite: SiteView;
 }) {
   const cost = useQuery({
     queryKey: ["cost"],
@@ -64,7 +66,7 @@ export function Sidebar({
       <CostGauge summary={cost.data} />
       <GuidancePanel />
       <Counters c={headline.data} />
-      <SentryTile />
+      <SentryTile initial={initialSite} />
       <QuestionsInbox qs={questions.data.questions} />
     </aside>
   );
@@ -201,26 +203,40 @@ function Counters({ c }: { c: HeadlineCounters }) {
   );
 }
 
-// Compact site-health tile. Client-fetches /api/site-health so the home
-// page server component doesn't need to take a new prop.
-async function fetchSiteHealth(): Promise<SiteHealth> {
+// Compact site-health tile. Seeded from the page's server snapshot and
+// decided by the same siteTile() as the Home strip (#300): it never paints
+// an empty "not configured" before the fetch lands.
+async function fetchSiteView(): Promise<SiteView> {
   const r = await fetch("/api/site-health", { cache: "no-store" });
   if (!r.ok) throw new Error("site-health fetch failed");
   return r.json();
 }
 
-function SentryTile() {
+const TILE_TONE = {
+  muted: "text-[var(--text-muted)]",
+  attention: "text-[var(--state-warning,#b7791f)]",
+  danger: "text-[var(--state-danger)]",
+} as const;
+
+export function SentryTile({ initial }: { initial: SiteView }) {
   const q = useQuery({
-    queryKey: ["site-health"],
-    queryFn: fetchSiteHealth,
-    initialData: { projects: [], renewals: [] } as SiteHealth,
+    queryKey: ["site-view"],
+    queryFn: fetchSiteView,
+    initialData: initial,
     refetchInterval: 30_000,
   });
-  const projects = q.data.projects;
-  const total = projects.length;
-  const green = projects.filter((p) => p.ok).length;
-  const allGood = total === 0 || green === total;
-  const dot = allGood ? "var(--state-success)" : "var(--state-danger)";
+  const view = q.data;
+  const targets = view.targets ?? [];
+  const tile = siteTile(view, targets);
+  const { green, total } = siteCounts(view, targets);
+  const dot =
+    tile?.tone === "danger"
+      ? "var(--state-danger)"
+      : tile?.tone === "attention"
+        ? "var(--state-warning,#b7791f)"
+        : total > 0 && green === total
+          ? "var(--state-success)"
+          : "var(--text-muted)";
 
   return (
     <Link
@@ -234,22 +250,26 @@ function SentryTile() {
           style={{ backgroundColor: dot }}
           aria-hidden
         />
-        <span className="ml-auto font-mono text-[10px]">
-          {green} / {total}
-        </span>
+        {total > 0 && (
+          <span className="ml-auto font-mono text-[10px]">
+            {green} / {total}
+          </span>
+        )}
       </div>
-      {total === 0 ? (
-        <p className="text-xs text-[var(--text-muted)]">
-          Not configured yet — health checks will appear here once a project declares a
-          production URL.
-        </p>
-      ) : allGood ? (
-        <p className="text-xs text-[var(--text-success,var(--state-success))]">
-          All projects healthy.
+      {tile ? (
+        <p className={`text-xs ${TILE_TONE[tile.tone]}`}>
+          {tile.text}
+          {tile.detail && <span className="text-[var(--text-muted)]"> · {tile.detail}</span>}
         </p>
       ) : (
-        <p className="text-xs text-[var(--state-danger)]">
-          {total - green} project{total - green === 1 ? "" : "s"} failing — open Sentry.
+        <p className="text-xs text-[var(--text-muted)]">
+          No site to watch yet. Sentry starts once a project&apos;s repo has a production
+          deployment.
+        </p>
+      )}
+      {q.isError && (
+        <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+          Couldn&apos;t refresh; showing the last known state.
         </p>
       )}
     </Link>

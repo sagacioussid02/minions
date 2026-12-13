@@ -6,6 +6,19 @@ const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
 
+function loadModule(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod, Date, console, process: { env: {} },
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
 function loadQueries(imports) {
   const source = fs.readFileSync(path.join(__dirname, "..", "lib/queries.ts"), "utf8");
   const compiled = ts.transpileModule(source, {
@@ -48,6 +61,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     "./error-presentation": { humanizeEventName: (n) => n },
     "./roster": { configuredAgentRoster: () => [] },
     "./meetings/rituals": {},
+    "./sentry": loadModule("lib/sentry.ts"),
   });
 
   const summary = await queries.costSummary();

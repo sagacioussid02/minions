@@ -7,7 +7,7 @@
  * GitHub. `siteTile` turns targets plus the latest samples into the one line
  * the Home "Needs you" strip shows, worst state first.
  */
-import type { SiteHealth } from "./schemas";
+import type { SiteHealth, SiteHealthCheck, SiteHealthProject } from "./schemas";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -111,10 +111,11 @@ export function siteTile(
   targets: SentryTarget[],
   now: Date = new Date(),
 ): SiteTile | null {
-  const down = health.projects.filter((p) => !p.ok);
+  const isFailing = (c: SiteHealthCheck) => (c.state ? c.state === "failing" : !c.ok);
+  const down = health.projects.filter((p) => p.checks.some(isFailing));
   if (down.length > 0) {
     const p = down[0];
-    const failing = p.checks.find((c) => !c.ok);
+    const failing = p.checks.find(isFailing);
     const lastOk = p.checks
       .map((c) => c.last_ok_at)
       .filter((x): x is string => !!x)
@@ -156,6 +157,21 @@ export function siteTile(
     return { tone: "attention", text: "Sentry is off", detail: setupHint(needsOwner).text };
   }
 
+  // #309: a project whose declared checks have not all run is not "up" —
+  // it is partially verified, and the tile says exactly how far it got.
+  const partial = health.projects
+    .map((p) => ({ p, counts: checkCounts(p) }))
+    .filter(({ counts }) => counts.unverified > 0)
+    .sort((a, b) => a.counts.verified - b.counts.verified);
+  if (partial.length > 0) {
+    const { p, counts } = partial[0];
+    return {
+      tone: "attention",
+      text: `${p.project}: ${counts.verified} of ${counts.total} checks verified`,
+      detail: "Some checks have not run yet, so Sentry is not counting them as up.",
+    };
+  }
+
   if (health.projects.length > 0) {
     const latencies = health.projects
       .flatMap((p) => p.checks.map((c) => c.latency_ms))
@@ -166,7 +182,134 @@ export function siteTile(
     return { tone: "muted", text: label, detail: worst !== null ? `${worst} ms` : null };
   }
 
+  // #300: a URL from the repo's deployments but no sample yet is set up and
+  // waiting, never "not configured" and never counted as up.
+  const waiting = targets.find((t) => monitoredUrl(t) && !watched.has(t.project));
+  if (waiting) {
+    return { tone: "muted", text: "Waiting for the first check", detail: monitoredUrl(waiting) };
+  }
+
   const pending = unset.find((t) => t.repo);
   if (pending) return { tone: "muted", text: "No site monitored yet", detail: setupHint(pending).text };
   return null;
+}
+
+/** A check the tenant declared in their manifest (#309). */
+export type DeclaredCheck = { path: string; name: string | null };
+
+/** The declared check set for one project, and whether Sentry monitors it
+ * (a production URL that came from the repo's own deployments). */
+export type DeclaredProjectChecks = {
+  project: string;
+  monitored: boolean;
+  checks: DeclaredCheck[];
+};
+
+const UNVERIFIED_AT = "1970-01-01T00:00:00.000Z";
+
+function unverifiedCheck(dc: DeclaredCheck): SiteHealthCheck {
+  return {
+    check_path: dc.path,
+    name: dc.name,
+    state: "unverified",
+    ok: false,
+    status_code: null,
+    latency_ms: null,
+    error: null,
+    last_check_at: UNVERIFIED_AT,
+    last_ok_at: null,
+    last_failed_at: null,
+    p50_ms_24h: 0,
+    p99_ms_24h: 0,
+    uptime_24h: 1,
+    samples_24h: 0,
+  };
+}
+
+/**
+ * Fold the manifest's declared checks into the sampled health (#309): the
+ * declared set is the denominator. A declared check with a sample keeps it
+ * (and gains its declared name); a declared check with no sample appears as
+ * **unverified** instead of vanishing — absence must never read as health.
+ * A monitored project with no samples at all appears with every check
+ * unverified. Projects Sentry doesn't monitor are untouched, and so are
+ * sampled checks nobody declared.
+ */
+export function mergeDeclaredChecks(
+  health: SiteHealth,
+  declared: DeclaredProjectChecks[],
+): SiteHealth {
+  const byProject = new Map(health.projects.map((p) => [p.project, p]));
+  for (const d of declared) {
+    if (!d.monitored) continue;
+    const declaredChecks = d.checks.length > 0 ? d.checks : [{ path: "/", name: null }];
+    let project = byProject.get(d.project);
+    if (!project) {
+      project = {
+        project: d.project,
+        ok: false,
+        checks: [],
+        cert_expires_at: null,
+        cert_days_until: null,
+        cert_severity: null,
+      };
+      health.projects.push(project);
+      byProject.set(d.project, project);
+    }
+    for (const dc of declaredChecks) {
+      const existing = project.checks.find((c) => c.check_path === dc.path);
+      if (existing) {
+        if (dc.name) existing.name = dc.name;
+      } else {
+        project.checks.push(unverifiedCheck(dc));
+      }
+    }
+  }
+  return health;
+}
+
+/** The one headline every Sentry surface shares (#309): how many of the
+ * project's checks are actually verified, with the rest accounted for. */
+export function checkCounts(project: SiteHealthProject): {
+  verified: number;
+  failing: number;
+  unverified: number;
+  total: number;
+} {
+  let verified = 0;
+  let failing = 0;
+  let unverified = 0;
+  for (const c of project.checks) {
+    // Fall back to `ok` for a check built before states existed.
+    const state = c.state ?? (c.ok ? "verified" : "failing");
+    if (state === "verified") verified += 1;
+    else if (state === "failing") failing += 1;
+    else unverified += 1;
+  }
+  return { verified, failing, unverified, total: project.checks.length };
+}
+
+/** What `/api/site-health` returns: samples plus the targets they belong to,
+ * so every surface decides from the same two inputs (#300). */
+export type SiteView = SiteHealth & { targets: SentryTarget[] };
+
+/** Sites up out of sites watched. Watched: a monitored target or one with
+ * samples (the founder's sites have samples without a tenant target).
+ * A target with no sample yet is waiting: in the total, never green.
+ * Green now means every declared check is verified (#309): a project with
+ * an unverified check is waiting, and one with a failing check is neither. */
+export function siteCounts(
+  health: SiteHealth,
+  targets: SentryTarget[],
+): { green: number; total: number; waiting: number } {
+  const sampled = new Set(health.projects.map((p) => p.project));
+  const missing = targets.filter((t) => monitoredUrl(t) && !sampled.has(t.project)).length;
+  let green = 0;
+  let waitingProjects = 0;
+  for (const p of health.projects) {
+    const counts = checkCounts(p);
+    if (counts.total > 0 && counts.verified === counts.total) green += 1;
+    else if (counts.failing === 0 && counts.unverified > 0) waitingProjects += 1;
+  }
+  return { green, total: sampled.size + missing, waiting: waitingProjects + missing };
 }

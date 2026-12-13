@@ -12,6 +12,10 @@ import type { SprintBoard, SprintCard } from "./schemas";
 export function approvedCard(card: SprintCard, now: Date = new Date()): SprintCard {
   return {
     ...card,
+    // The state line (#293) reads these, so the optimistic card must flip
+    // them too or it would keep saying "Waiting for your approval".
+    decision_status: "approved",
+    resolved_at: now.toISOString(),
     column: "approved",
     review_status: "not_started",
     review_status_label: "Approved · queued",

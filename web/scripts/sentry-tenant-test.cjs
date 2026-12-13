@@ -120,3 +120,94 @@ test("the Sentry page lists the URL and its source, or what's missing", () => {
   assert.match(html, /from GitHub Pages deployment, 43 min ago/);
   assert.match(html, /Approve the GitHub App&#x27;s Deployments permission/);
 });
+
+// #300: the sidebar and the Home strip read one site state.
+test("a deployed site with no check yet is waiting, not unconfigured and not green", () => {
+  const tile = sentry.siteTile(health(), [target()], NOW);
+  assert.equal(tile.text, "Waiting for the first check");
+  assert.deepEqual({ ...sentry.siteCounts(health(), [target()]) }, { green: 0, total: 1, waiting: 1 });
+});
+
+test("site counts: sampled sites count even without a tenant target", () => {
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), [target()]) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), []) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(), []) }, { green: 0, total: 0, waiting: 0 });
+});
+
+const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
+const sidebar = load("components/sidebar/Sidebar.tsx", {
+  "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData, isError: false }) },
+  "next/link": { __esModule: true, default: Link },
+  "@/lib/sentry": sentry,
+  "@/lib/roles": { prettyRole: (r) => r },
+  "@/lib/cost-gauge": { costGaugeState: () => "has_data" },
+  "@/components/crew/GuidancePanel": { GuidancePanel: () => null },
+});
+
+test("the sidebar's first paint is the server's site state, never an empty 'not configured'", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(sidebar.SentryTile, { initial: { ...health(project()), targets: [target()] } }),
+  );
+  assert.match(html, /1 \/ 1/);
+  assert.match(html, /demo-site is up/);
+  assert.doesNotMatch(html, /[Nn]ot configured/);
+  const source = fs.readFileSync(path.join(__dirname, "../components/sidebar/Sidebar.tsx"), "utf8");
+  assert.doesNotMatch(source, /initialData:\s*\{\s*projects:\s*\[\]/);
+});
+
+// #309: the declared checks are the denominator; no sample means unverified.
+test("a declared check with no sample is unverified, never invisible or green", () => {
+  const h = health(project({}, [check({ name: null, state: "verified" })]));
+  const merged = sentry.mergeDeclaredChecks(h, [
+    {
+      project: "demo-site", monitored: true,
+      checks: [{ path: "/", name: null }, { path: "/api/me", name: "Guest auth" }],
+    },
+  ]);
+  const [p] = merged.projects;
+  assert.equal(p.checks.length, 2);
+  const auth = p.checks.find((c) => c.check_path === "/api/me");
+  assert.equal(auth.state, "unverified");
+  assert.equal(auth.name, "Guest auth");
+  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 1, failing: 0, unverified: 1, total: 2 });
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 0, total: 1, waiting: 1 });
+  const tile = sentry.siteTile(merged, [target()], NOW);
+  assert.equal(tile.tone, "attention");
+  assert.equal(tile.text, "demo-site: 1 of 2 checks verified");
+});
+
+test("a monitored project with no samples at all appears, all unverified", () => {
+  const merged = sentry.mergeDeclaredChecks(health(), [
+    { project: "demo-site", monitored: true, checks: [{ path: "/api/me", name: "Guest auth" }] },
+  ]);
+  assert.equal(merged.projects.length, 1);
+  assert.deepEqual(
+    { ...sentry.checkCounts(merged.projects[0]) },
+    { verified: 0, failing: 0, unverified: 1, total: 1 },
+  );
+});
+
+test("a monitored project with no declared checks gets the default '/' probe", () => {
+  const merged = sentry.mergeDeclaredChecks(health(), [
+    { project: "demo-site", monitored: true, checks: [] },
+  ]);
+  assert.equal(merged.projects[0].checks[0].check_path, "/");
+  assert.equal(merged.projects[0].checks[0].state, "unverified");
+});
+
+test("an unmonitored project's declarations change nothing", () => {
+  const merged = sentry.mergeDeclaredChecks(health(), [
+    { project: "demo-site", monitored: false, checks: [{ path: "/api/me", name: "Guest auth" }] },
+  ]);
+  assert.equal(merged.projects.length, 0);
+});
+
+test("a declared name lands on the sampled check it belongs to", () => {
+  const h = health(project({}, [check({ check_path: "/api/me", name: null, state: "verified" })]));
+  const merged = sentry.mergeDeclaredChecks(h, [
+    { project: "demo-site", monitored: true, checks: [{ path: "/api/me", name: "Guest auth" }] },
+  ]);
+  assert.equal(merged.projects[0].checks[0].name, "Guest auth");
+  assert.equal(merged.projects[0].checks[0].state, "verified");
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 1, total: 1, waiting: 0 });
+});

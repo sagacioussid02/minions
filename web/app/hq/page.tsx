@@ -53,6 +53,7 @@ export default async function Home({
         initialCost={cost}
         initialHeadline={headline}
         initialQuestions={questions}
+        initialSite={{ ...siteHealth, targets: sentryTargets }}
       />
       <main className="relative flex-1 overflow-y-auto">
         <AmbientParticles />

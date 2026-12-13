@@ -231,6 +231,57 @@ class GitHubClient:
             out.append(_normalize_issue(item))
         return out
 
+    def list_closed_issues(self, *, since: datetime, limit: int = 20) -> list[dict[str, Any]]:
+        """Issues closed since ``since``, newest first (PRs filtered out).
+        Read-only: planning needs to know what's already done (#299)."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/issues",
+            params={
+                "state": "closed",
+                "since": since.isoformat(),
+                "sort": "updated",
+                "direction": "desc",
+                "per_page": "100",
+            },
+        )
+        items = r.json()
+        out: list[dict[str, Any]] = []
+        for it in items if isinstance(items, list) else []:
+            if "pull_request" in it or not it.get("closed_at"):
+                continue
+            at = datetime.fromisoformat(str(it["closed_at"]).replace("Z", "+00:00"))
+            if at < since:
+                continue  # `since` filters on updated_at; a comment can bump an old close
+            out.append(
+                {
+                    "number": int(it["number"]),
+                    "title": str(it.get("title") or ""),
+                    "closed_at": at,
+                    "state_reason": it.get("state_reason"),
+                }
+            )
+        out.sort(key=lambda i: i["closed_at"], reverse=True)
+        return out[:limit]
+
+    def ref_state(self, number: int) -> str | None:
+        """What ``#number`` is now: open_issue, closed_issue, open_pr,
+        merged_pr, closed_pr, or missing. None when it can't be read.
+        Read-only: planning checks the numbers a plan names (#299)."""
+        try:
+            item = self._request("GET", f"/repos/{self.repo}/issues/{number}").json()
+        except GitHubError as e:
+            return "missing" if e.status_code in (404, 410) else None
+        if not isinstance(item, dict):
+            return None
+        closed = item.get("state") == "closed"
+        pr = item.get("pull_request")
+        if isinstance(pr, dict):
+            if pr.get("merged_at"):
+                return "merged_pr"
+            return "closed_pr" if closed else "open_pr"
+        return "closed_issue" if closed else "open_issue"
+
     def get_issue(self, number: int) -> Issue:
         r = self._request("GET", f"/repos/{self.repo}/issues/{number}")
         return _normalize_issue(r.json())
@@ -462,6 +513,16 @@ class GitHubClient:
             # Path is a directory; not what the caller asked for.
             return None
         return body.get("sha")
+
+    def branch_protected(self, branch: str) -> bool | None:
+        """GitHub's ``protected`` flag for ``branch`` (needs only read access).
+        None when it can't be read. Read-only (#290)."""
+        try:
+            body = self._request("GET", f"/repos/{self.repo}/branches/{branch}").json()
+        except GitHubError:
+            return None
+        flag = body.get("protected") if isinstance(body, dict) else None
+        return flag if isinstance(flag, bool) else None
 
     def get_text_file(self, *, path: str, branch: str) -> str | None:
         """Read a UTF-8 text file through the GitHub Contents API.

@@ -67,6 +67,14 @@ export function describe(e: ActivityEvent): string {
       return `${who} published scrum notes`;
     case "sprint_planned":
       return `${who} prepared the sprint plan`;
+    case "sprint_skipped": {
+      // #299: every proposed item contradicted the repo's facts.
+      const p = e.payload ?? {};
+      const n = typeof p["sprint_number"] === "number" ? ` ${p["sprint_number"]}` : "";
+      const dropped = Array.isArray(p["dropped"]) ? p["dropped"].length : 0;
+      const where = e.project ? ` for ${e.project}` : "";
+      return `No sprint${n}${where}: all ${dropped || ""} proposed item${dropped === 1 ? "" : "s"} contradicted the repo (closed issues, another stack's tools, or CI that doesn't exist)`.replace("all  ", "all ");
+    }
     case "ritual_missed": {
       const label =
         typeof e.payload?.["label"] === "string" ? e.payload["label"] : "Scheduled ritual";

@@ -33,6 +33,8 @@ export function sentenceOnly(event: ActivityEvent, decisionSummary?: string | nu
       return "answered in the Leadership Room";
     case "sprint_planned":
       return summary ? `planned sprint work around "${summary}"` : "planned sprint work";
+    case "sprint_skipped":
+      return "skipped this sprint: every proposed item contradicted the repo";
     case "agent_spoke": {
       const p = event.payload ?? {};
       const name = String(

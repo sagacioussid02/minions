@@ -326,6 +326,11 @@ export type AgentMemory = z.infer<typeof AgentMemorySchema>;
 export const SprintCardSchema = z.object({
   decision_id: z.string(),
   project: z.string(),
+  // The Decision's own status and when the owner resolved it (#293): with
+  // pr_state these are the card's only state sources — no cached label.
+  decision_status: z.string(),
+  resolved_at: z.string().datetime().nullable(),
+  pr_state: z.string().nullable(),
   column: SprintColumnSchema,
   type: z.string(),
   risk: z.enum(["low", "medium", "high"]),
@@ -567,6 +572,12 @@ export type HeadlineCounters = z.infer<typeof HeadlineCountersSchema>;
 
 export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
+  // Display label from the manifest declaration ("Guest auth"); null → path.
+  name: z.string().nullable(),
+  // verified: latest sample passed. failing: latest sample failed.
+  // unverified: declared in the manifest but no sample yet (#309) — its own
+  // state, never folded into green and never shown as a failure.
+  state: z.enum(["verified", "failing", "unverified"]),
   ok: z.boolean(),
   status_code: z.number().nullable(),
   latency_ms: z.number().nullable(),

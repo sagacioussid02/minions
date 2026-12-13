@@ -602,3 +602,39 @@ def test_fresh_pr_decision_has_no_in_place_fields(tmp_path: Path) -> None:
     assert captured.get("target_branch") is None
     assert captured.get("existing_pr_number") is None
     assert captured.get("retry_attempt") == 0
+
+
+def test_a_claim_check_stop_is_kept_so_the_next_sweep_does_not_pay_again(
+    tmp_path: Path,
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    calls: list[str] = []
+
+    def false_claims(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="claim check failed twice; no PR opened: README describes CI",
+            claim_violations=["`README.md` describes CI as running, but …"],
+            dry_run=False,
+        )
+
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": runs,
+        "open_github_client": _fake_github_client,
+        "dry_run": False,
+        "runner": false_claims,
+    }
+    first = run_execute_approved(**kwargs)
+    assert first.skipped == 1
+    kept = runs.get(str(d.id))
+    assert kept is not None and kept.skipped and "claim check" in (kept.skip_reason or "")
+    second = run_execute_approved(**kwargs)
+    assert "already" in (second.outcomes[0].reason or "")
+    assert len(calls) == 1

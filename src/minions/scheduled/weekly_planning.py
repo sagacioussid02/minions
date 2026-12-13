@@ -11,7 +11,7 @@ import logging
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel, Field
 
@@ -22,7 +22,11 @@ from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
-from minions.crews.planning import PlanningRefusedStaleError, run_planning_crew
+from minions.crews.planning import (
+    PlanningNothingGroundedError,
+    PlanningRefusedStaleError,
+    run_planning_crew,
+)
 from minions.crews.security import attach_review as attach_security_review
 from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
@@ -39,6 +43,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.agile.store_factory import AgileStoreLike
+    from minions.crews.plan_grounding import RefLookup
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
 
@@ -259,9 +264,40 @@ def run_weekly_planning(
                     profile=profile,
                     sprint_number=sprint_number,
                     recent_sprints=recent_approved_sprints(store, manifest),
+                    ref_lookup=_ref_lookup(gh),
                 )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
+            except PlanningNothingGroundedError as nothing:
+                # #299 D3: say why there's no sprint, rather than propose
+                # work the engineer can't build.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner", "principal_engineer", "manager"),
+                            tenant_id=manifest.tenant_id,
+                            extra={
+                                "sprint_number": sprint_number,
+                                "dropped": [d[:200] for d in nothing.dropped[:8]],
+                            },
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="skipped",
+                        error="nothing grounded to plan: " + "; ".join(nothing.dropped)[:500],
+                        profile_summary=_summarize_profile(profile),
+                    )
+                )
+                continue
             except PlanningRefusedStaleError as refused:
                 # Plant the queued-discovery decision so the next cron-discovery
                 # sweep picks it up; record an outcome and move on.
@@ -374,6 +410,14 @@ def run_weekly_planning(
 
     finished = datetime.now(tz=UTC).isoformat()
     return WeeklyPlanningReport(started_at=started, finished_at=finished, outcomes=outcomes)
+
+
+def _ref_lookup(gh: object | None) -> RefLookup | None:
+    """``#N`` -> its state on GitHub, for the plan's grounding check (#299)."""
+    state = getattr(gh, "ref_state", None)
+    if state is None:
+        return None
+    return cast("RefLookup", state)
 
 
 def _summarize_profile(profile: ProjectProfile | None) -> str | None:

@@ -36,7 +36,7 @@ class HealthCheckResult(BaseModel):
 
     url: str
     kind: str  # "path" | "image" | other
-    expected_status: int = 200
+    expected_status: int | list[int] = 200
     actual_status: int | None = None
     latency_ms: int | None = None
     error: str | None = None
