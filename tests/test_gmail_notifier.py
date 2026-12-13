@@ -202,11 +202,19 @@ def test_each_approval_request_has_fresh_tokens(monkeypatch):
 
 
 class _FakeSMTP:
-    """smtplib.SMTP_SSL stand-in that drops the connection at one step."""
+    """SMTP stand-in that drops the connection at one step.
 
-    fail_at = "login"
+    Stands in for both ``smtplib.SMTP_SSL`` (port 465) and ``smtplib.SMTP``
+    (port 587): records whether STARTTLS ran and what was sent.
+    """
+
+    fail_at: str | None = "login"
+    instances: list[_FakeSMTP] = []
 
     def __init__(self, *_a: object, **_k: object) -> None:
+        self.started_tls = False
+        self.sent: list[object] = []
+        type(self).instances.append(self)
         if self.fail_at == "connect":
             raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
 
@@ -216,19 +224,35 @@ class _FakeSMTP:
     def __exit__(self, *_a: object) -> None:
         return None
 
+    def starttls(self) -> None:
+        self.started_tls = True
+
+    def ehlo(self) -> None:
+        return None
+
     def login(self, *_a: object) -> None:
         if self.fail_at == "login":
             raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
 
-    def send_message(self, *_a: object) -> None:
+    def send_message(self, msg: object) -> None:
         if self.fail_at == "send":
             raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        self.sent.append(msg)
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_smtp() -> None:
+    _FakeSMTP.instances = []
+    _FakeSMTP.fail_at = "login"
+    _DropOn465.instances = []
+    _Working587.instances = []
 
 
 @pytest.mark.parametrize("stage", ["connect", "login", "send"])
 def test_a_dropped_connection_names_the_step(monkeypatch, stage):
     monkeypatch.setattr(_FakeSMTP, "fail_at", stage)
     monkeypatch.setattr(smtplib, "SMTP_SSL", _FakeSMTP)
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
     n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
     with pytest.raises(RuntimeError) as err:
         n.notify_text(subject="s", body="b")
@@ -237,3 +261,73 @@ def test_a_dropped_connection_names_the_step(monkeypatch, stage):
     assert "SMTPServerDisconnected" in msg
     assert "s3cret-app-pw" not in msg
     assert ("App Password" in msg) == (stage == "login")
+
+
+# ---------- #312: a port dropped pre-acceptance falls back to the other port ----------
+
+
+class _DropOn465(_FakeSMTP):
+    """Port 465 fake: always drops at ``fail_at``."""
+
+    instances: list[_FakeSMTP] = []
+
+
+class _Working587(_FakeSMTP):
+    """Port 587 fake: never drops."""
+
+    fail_at = None
+    instances: list[_FakeSMTP] = []
+
+
+@pytest.mark.parametrize("stage", ["connect", "login"])
+def test_a_drop_on_465_falls_back_to_587_and_delivers(monkeypatch, stage):
+    monkeypatch.setattr(_DropOn465, "fail_at", stage)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _DropOn465)
+    monkeypatch.setattr(smtplib, "SMTP", _Working587)
+    n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
+    n.notify_text(subject="s", body="b")  # must not raise
+    delivered = [m for inst in _Working587.instances for m in inst.sent]
+    assert len(delivered) == 1
+    assert all(inst.started_tls for inst in _Working587.instances)
+
+
+def test_a_drop_at_send_on_465_does_not_fall_back(monkeypatch):
+    # At send the server may already have accepted the message; a retry on
+    # the other port could deliver it twice, so the failure stays loud.
+    monkeypatch.setattr(_DropOn465, "fail_at", "send")
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _DropOn465)
+    monkeypatch.setattr(smtplib, "SMTP", _Working587)
+    n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
+    with pytest.raises(RuntimeError) as err:
+        n.notify_text(subject="s", body="b")
+    assert "failed at send" in str(err.value)
+    assert _Working587.instances == []
+
+
+def test_an_auth_failure_on_465_does_not_fall_back(monkeypatch):
+    # Wrong credentials get the same answer on both ports; the dedicated
+    # auth error must surface immediately.
+    class _AuthRefused(_FakeSMTP):
+        def login(self, *_a: object) -> None:
+            raise smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted")
+
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _AuthRefused)
+    monkeypatch.setattr(smtplib, "SMTP", _Working587)
+    n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
+    with pytest.raises(RuntimeError) as err:
+        n.notify_text(subject="s", body="b")
+    assert "auth failed" in str(err.value)
+    assert _Working587.instances == []
+
+
+def test_both_ports_dropped_names_both_attempts(monkeypatch):
+    monkeypatch.setattr(_FakeSMTP, "fail_at", "login")
+    monkeypatch.setattr(smtplib, "SMTP_SSL", _FakeSMTP)
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
+    n = GmailNotifier(smtp_user="owner@acme-labs.dev", smtp_password="s3cret-app-pw")
+    with pytest.raises(RuntimeError) as err:
+        n.notify_text(subject="s", body="b")
+    msg = str(err.value)
+    assert "failed at login" in msg
+    assert "port 587" in msg
+    assert "s3cret-app-pw" not in msg
