@@ -52,6 +52,7 @@ def attach_review(
         project=decision.project,
         decision_id=str(decision.id),
         role="security_champion",
+        tenant_id=decision.tenant_id,
     )
     try:
         with crew_run(
@@ -59,6 +60,7 @@ def attach_review(
             project=decision.project,
             agents=["security_champion"],
             decision_id=str(decision.id),
+            tenant_id=decision.tenant_id,
         ):
             result = review(
                 decision,

@@ -8,6 +8,8 @@ legacy `diff_or_plan` field.
 
 from __future__ import annotations
 
+import pytest
+
 from minions.crews.planning import _parse_structured_plan
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 
@@ -72,14 +74,10 @@ def test_parser_trims_trailing_prose() -> None:
     assert plan.features == []
 
 
-def test_parser_falls_back_when_invalid() -> None:
+def test_parser_rejects_unstructured_output() -> None:
     text = "totally not json, just some prose about a sprint"
-    plan = _parse_structured_plan(text, project="Demo")
-    # Fallback wraps the raw text as a single feature item; the sprint is
-    # never dropped just because parsing failed.
-    assert len(plan.features) == 1
-    assert "totally not json" in plan.features[0].acceptance_criteria
-    assert "Demo" in plan.goal
+    with pytest.raises(ValueError, match="invalid structured sprint plan"):
+        _parse_structured_plan(text, project="Demo")
 
 
 def test_structured_plan_round_trips_through_decision() -> None:
