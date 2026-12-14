@@ -62,6 +62,16 @@ timezone comes from its manifest's `timezone`, defaulting to UTC.
 for the war-room project, where independent means no shared files in the
 plan. Spend caps apply to the sum.
 
+Implementation (chunk 4): plan items gain an optional `files` list, which
+refinement copies onto the task. The first claim is the highest-priority
+task; another P0/P1 task joins only when it and every claimed task declared
+files and none overlap (a directory overlaps the paths under it), so
+unknown files fall back to the serial queue. The runs happen in one pass
+(each opens its own draft PR on its own branch). `max_runs`, the open-PR
+cap and the per-run budget check still apply to every claim. P2 tasks of
+the live room are the parking lot: not claimed while it is live, run in the
+normal cadence once it ends, and listed on the Crew page.
+
 ## D6. UI
 
 - **Banner** (every `/hq` and `/admin` page): outcome, project, time left,

@@ -205,3 +205,70 @@ export async function endWarRoom(db: Db, tenantId: string, reason: string): Prom
 export function isUniqueViolation(err: unknown): boolean {
   return Boolean(err && typeof err === "object" && (err as { code?: unknown }).code === "23505");
 }
+
+/** How long after a war room ends its parking lot stays on the Crew page. */
+export const PARKING_LOT_DAYS = 14;
+
+export type ParkedItem = { id: string; title: string; status: string; pr_url: string | null };
+export type ParkingLot = {
+  project: string;
+  outcome: string;
+  ended_at: string;
+  items: ParkedItem[];
+};
+
+/** "queued" → what the owner reads next to a parked item. */
+export function parkedStatusLabel(status: string): string {
+  switch (status) {
+    case "queued":
+    case "unassigned":
+      return "next up";
+    case "in_progress":
+      return "in progress";
+    case "review":
+      return "PR open";
+    case "done":
+      return "done";
+    case "blocked":
+      return "blocked";
+    default:
+      return status;
+  }
+}
+
+/**
+ * The parking lot (#178 D3/D6): the P2 work filed under the tenant's most
+ * recent war room, shown once that room has ended. P2 work is not run while
+ * the room is live; it is queued again when the room ends. The Crew page
+ * asks only while no war room is live.
+ */
+export async function getParkingLot(db: Db, tenantId: string): Promise<ParkingLot | null> {
+  const rooms = (await db`
+    SELECT id::text AS id, project, outcome, COALESCE(ended_at, ends_at) AS ended_at
+    FROM war_rooms
+    WHERE tenant_id = ${tenantId}
+      AND (status = 'ended' OR ends_at <= NOW())
+      AND COALESCE(ended_at, ends_at) > NOW() - make_interval(days => ${PARKING_LOT_DAYS})
+    ORDER BY COALESCE(ended_at, ends_at) DESC
+    LIMIT 1
+  `) as Array<{ id: string; project: string; outcome: string; ended_at: string | Date }>;
+  const room = rooms[0];
+  if (!room) return null;
+  const items = (await db`
+    SELECT id::text AS id, title, status, pr_url
+    FROM tasks
+    WHERE tenant_id = ${tenantId}
+      AND payload->>'war_room_id' = ${room.id}
+      AND payload->>'war_room_priority' = 'p2'
+      AND status <> 'cancelled'
+    ORDER BY created_at
+    LIMIT 50
+  `) as ParkedItem[];
+  if (items.length === 0) return null;
+  return {
+    project: room.project,
+    outcome: room.outcome,
+    ended_at: new Date(room.ended_at).toISOString(),
+    items,
+  };
+}

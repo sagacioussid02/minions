@@ -228,6 +228,9 @@ def _create_task_for_item(
         payload["war_room_priority"] = war_room_priority
         if decision.war_room_id:
             payload["war_room_id"] = decision.war_room_id
+    # #178 D5: the planned files decide which P0/P1 tasks may run in parallel.
+    if item.files:
+        payload["files"] = list(item.files)
     task = Task(
         decision_id=decision.id,
         project=decision.project,

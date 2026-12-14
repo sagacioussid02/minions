@@ -47,8 +47,16 @@ Each chunk is one PR, based on main.
 
 ## Chunk 4: Fan-out and the parking lot (D5, D6)
 
-- [ ] Parallel claims for independent P0/P1 items, within caps.
-- [ ] Drive-by findings to the parking lot; shown after the war room ends.
+- [x] Plan items carry `files` (the repo paths they change); the war-room
+      brief asks for them on P0/P1 items; refinement copies them to the task.
+- [x] Parallel claims for independent P0/P1 items, within caps:
+      `execute_approved` claims up to `MINIONS_WAR_ROOM_FANOUT` (default 3,
+      max 5) P0/P1 tasks of a sprint per pass when their files are declared
+      and disjoint; `max_runs`, the open-PR cap and the budget still apply to
+      each run. Unknown files run alone.
+- [x] Drive-by findings to the parking lot: the brief tells the crew to put
+      them in P2; P2 tasks of the live room are not claimed and run once it
+      ends; the Crew page lists them for 14 days after it ends.
 
 ## Chunk 5: Acceptance
 

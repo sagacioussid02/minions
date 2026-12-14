@@ -49,6 +49,21 @@ class PlanItem(BaseModel):
     # War Room mode (#178, D2): the item's relation to the declared outcome,
     # set by the planning crew only while a war room is live; None otherwise.
     war_room_priority: WarRoomPriority | None = None
+    # The repo paths the item expects to change (#178 D5). Optional; while a
+    # war room is live, P0/P1 items whose files don't overlap run in parallel.
+    files: list[str] = Field(default_factory=list)
+
+    @field_validator("files", mode="before")
+    @classmethod
+    def _files_list(cls, v: object) -> object:
+        """A bad files value is dropped, not fatal (it only enables fan-out)."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            return [str(f).strip() for f in v if str(f).strip()]
+        return []
 
     @field_validator("war_room_priority", mode="before")
     @classmethod
