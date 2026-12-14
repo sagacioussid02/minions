@@ -88,6 +88,9 @@ Event = Literal[
     "job_dead",
     # A provider failover step served an LLM call (#225): degraded, not silent.
     "llm_fallback",
+    # No cross-account fallback step is usable, so a provider outage would
+    # stop the tenant's crews (#284). A config warning, once per tenant.
+    "llm_fallback_unconfigured",
     # A pending Decision's owner could not be notified, after retries (#226).
     "notification_failed",
     # Tenant Site Sentry (#262, D5): the site's alert opened or closed, or a

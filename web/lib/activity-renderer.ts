@@ -103,6 +103,15 @@ export function describe(e: ActivityEvent): string {
       const where = e.project ? ` for ${e.project}` : "";
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
     }
+    case "llm_fallback_unconfigured": {
+      // #284: a config warning before any outage — the cascade has no step
+      // billed to another account, so an Anthropic credit or key outage
+      // would stop this tenant's crews.
+      const p = e.payload ?? {};
+      const steps = Array.isArray(p["steps"]) ? (p["steps"] as unknown[]).map(String) : [];
+      const which = steps.length ? ` (${steps.join(", ")} have no key)` : "";
+      return `No fallback AI provider is configured${which}: an Anthropic outage will stop this workspace's crews`;
+    }
     case "notification_failed": {
       const p = e.payload ?? {};
       const why = e.error ? `: ${presentError(e.error).headline}` : "";

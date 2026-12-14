@@ -252,8 +252,26 @@ def test_steps_without_a_key_are_skipped() -> None:
     assert [s.label for s in llm.steps] == ["anthropic", "anthropic-haiku"]
 
 
-def test_haiku_has_no_cheaper_step_and_no_keys_means_no_wrapper() -> None:
-    assert isinstance(_build({}, model_id="claude-haiku-4-5-20251001"), FakeLLM)
+def test_haiku_with_no_keys_is_wrapped_so_its_skipped_steps_stay_visible() -> None:
+    # #284: no usable fallback is still worth naming at outage time, so the
+    # primary is wrapped rather than returned bare.
+    llm = _build({}, model_id="claude-haiku-4-5-20251001")
+    assert isinstance(llm, FailoverLLM)
+    assert [s.label for s in llm.steps] == ["anthropic"]
+    assert llm.skipped == [
+        "openrouter: skipped, no key configured",
+        "gemini-free: skipped, no key configured",
+    ]
+
+
+def test_a_config_with_no_step_for_the_tier_returns_the_primary_bare() -> None:
+    assert isinstance(
+        build_failover_llm(
+            _primary(), model_id="claude-sonnet-4-6", api_key="k", max_tokens=1000,
+            temperature_kwargs={}, config=FailoverConfig(), secret={}.get,
+        ),
+        FakeLLM,
+    )  # fmt: skip
 
 
 def test_failover_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,3 +322,118 @@ def test_a_fallback_is_recorded_once_per_tenant_and_step(monkeypatch: pytest.Mon
     assert rows[0].event == "llm_fallback"
     assert rows[0].tenant_id == "t1"
     assert rows[0].extra == {"step": "openrouter", "kind": "provider", "model": "x/openrouter"}
+
+
+# ---- exhaustion and config legibility (#284) ----------------------------------------------
+
+CREDIT = StatusError(400, "Your credit balance is too low to access the Anthropic API")
+
+
+def _build_with(primary: FakeLLM, secrets: dict[str, str], **kw: Any) -> Any:
+    return build_failover_llm(
+        primary, model_id="claude-sonnet-4-6", api_key="anthropic-key", max_tokens=1000,
+        temperature_kwargs={}, config=_config(), secret=secrets.get,
+        budget_guard=lambda step: None, on_fallback=lambda step, reason: None, **kw,
+    )  # fmt: skip
+
+
+def test_a_credit_outage_with_no_fallback_keys_names_every_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _primary()
+    primary.result = CREDIT
+    llm = _build_with(primary, {}, on_unconfigured=lambda labels: None)
+    # The cheaper step shares the primary key, so it fails the same way.
+    haiku = FakeLLM(CREDIT)
+    llm.steps[1].llm = haiku
+    with pytest.raises(LLMProvidersExhaustedError) as e:
+        llm.call("hi")
+    assert [r.split(":")[0] for r in e.value.reasons] == [
+        "anthropic", "openrouter", "anthropic-haiku", "gemini-free",
+    ]  # fmt: skip
+    assert "credit balance" in e.value.reasons[0]
+    assert e.value.reasons[1] == "openrouter: skipped, no key configured"
+    assert "credit balance" in e.value.reasons[2]
+    assert e.value.reasons[3] == "gemini-free: skipped, no key configured"
+    assert str(e.value).startswith("all LLM providers exhausted: anthropic: ")
+
+
+def test_a_primary_only_cascade_raises_exhausted_with_its_skipped_steps() -> None:
+    primary = FakeLLM(CREDIT)
+    primary.model = "claude-haiku-4-5-20251001"  # type: ignore[attr-defined]
+    llm = build_failover_llm(
+        primary, model_id="claude-haiku-4-5-20251001", api_key="k", max_tokens=1000,
+        temperature_kwargs={}, config=_config(), secret={}.get,
+        on_unconfigured=lambda labels: None,
+    )  # fmt: skip
+    with pytest.raises(LLMProvidersExhaustedError) as e:
+        llm.call("hi")
+    assert e.value.reasons[1:] == [
+        "openrouter: skipped, no key configured",
+        "gemini-free: skipped, no key configured",
+    ]
+
+
+def test_a_request_error_on_a_primary_only_cascade_still_surfaces_as_is() -> None:
+    primary = FakeLLM(StatusError(400, "messages: field required"))
+    primary.model = "claude-haiku-4-5-20251001"  # type: ignore[attr-defined]
+    llm = build_failover_llm(
+        primary, model_id="claude-haiku-4-5-20251001", api_key="k", max_tokens=1000,
+        temperature_kwargs={}, config=_config(), secret={}.get,
+        on_unconfigured=lambda labels: None,
+    )  # fmt: skip
+    with pytest.raises(StatusError):
+        llm.call("hi")
+
+
+def test_no_cross_account_key_is_flagged_and_any_one_clears_it() -> None:
+    assert _build_with(_primary(), {}).unconfigured_cross_account == ["openrouter", "gemini-free"]
+    assert _build_with(_primary(), {"gemini-api-key": "gm"}).unconfigured_cross_account == []
+    assert _build_with(_primary(), {"openrouter-api-key": "or"}).unconfigured_cross_account == []
+
+
+def test_the_unconfigured_warning_fires_on_calls_not_at_build() -> None:
+    seen: list[list[str]] = []
+    llm = _build_with(_primary(), {}, on_unconfigured=seen.append)
+    assert seen == []
+    llm.call("hi")
+    asyncio.run(llm.acall("hi"))
+    assert seen == [["openrouter", "gemini-free"], ["openrouter", "gemini-free"]]
+
+
+def test_the_unconfigured_warning_is_one_activity_row_per_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from minions import cost
+
+    rows: list[Any] = []
+    monkeypatch.setattr("minions.activity.append", lambda entry, **kw: rows.append(entry))
+    monkeypatch.setattr(llm_failover, "_warned_unconfigured", set())
+    llm = _build_with(_primary(), {})
+    cost.set_attribution(project="demo-site", role="planning", tenant_id="t1")
+    try:
+        for _ in range(5):
+            llm.call("hi")
+        cost.set_attribution(project="demo-site", role="planning", tenant_id="t2")
+        llm.call("hi")
+    finally:
+        cost.clear_attribution()
+    assert [r.tenant_id for r in rows] == ["t1", "t2"]
+    assert rows[0].event == "llm_fallback_unconfigured"
+    assert rows[0].extra == {"steps": ["openrouter", "gemini-free"]}
+    assert "an Anthropic outage will stop this tenant's crews" in (rows[0].error or "")
+
+
+def test_the_unconfigured_warning_skips_unattributed_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: list[Any] = []
+    monkeypatch.setattr("minions.activity.append", lambda entry, **kw: rows.append(entry))
+    monkeypatch.setattr(llm_failover, "_warned_unconfigured", set())
+    _build_with(_primary(), {}).call("hi")
+    assert rows == []
+
+
+def test_a_broken_unconfigured_hook_never_breaks_the_call() -> None:
+    def boom(labels: list[str]) -> None:
+        raise RuntimeError("activity log down")
+
+    assert _build_with(_primary(), {}, on_unconfigured=boom).call("hi") == "ok"

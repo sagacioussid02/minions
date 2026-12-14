@@ -36,6 +36,15 @@ never a way past the cap.
 Degraded mode is never silent: the first time a tenant is served by a
 fallback step (per step, per process), an ``llm_fallback`` activity row
 records which step and why, and HQ shows it as an incident.
+
+Exhaustion is legible too (#284): a configured step that was skipped (no key
+secret, or it could not be built) still appears in the exhausted error, in
+cascade order, as "<label>: skipped, no key configured", so the job error
+tells "no fallback configured" apart from "the fallback also broke". And a
+cascade with no cross-account step (one billed to a different account than
+the primary key, so it can survive an Anthropic credit or key outage) writes
+one ``llm_fallback_unconfigured`` activity row per tenant per process, on
+its first call, before any outage.
 """
 
 from __future__ import annotations
@@ -128,6 +137,13 @@ class FailoverLLM(BaseLLM):
     _budget_guard: Callable[[FailoverStep], None] | None = PrivateAttr(default=None)
     _on_fallback: Callable[[FailoverStep, str], None] | None = PrivateAttr(default=None)
     _served_by: str | None = PrivateAttr(default=None)
+    # #284: configured steps that never made it into the cascade, as
+    # (number of real steps before it, "<label>: skipped, <why>").
+    _skipped: list[tuple[int, str]] = PrivateAttr(default_factory=list)
+    # #284: labels of the configured cross-account steps when none of them
+    # is usable; empty when one is, or none is configured for this tier.
+    _unconfigured: list[str] = PrivateAttr(default_factory=list)
+    _on_unconfigured: Callable[[list[str]], None] | None = PrivateAttr(default=None)
 
     @classmethod
     def build(
@@ -137,6 +153,9 @@ class FailoverLLM(BaseLLM):
         max_call_usd: float = DEFAULT_MAX_CALL_USD,
         budget_guard: Callable[[FailoverStep], None] | None = None,
         on_fallback: Callable[[FailoverStep, str], None] | None = None,
+        skipped: list[tuple[int, str]] | None = None,
+        unconfigured: list[str] | None = None,
+        on_unconfigured: Callable[[list[str]], None] | None = None,
     ) -> FailoverLLM:
         if not steps:
             raise ValueError("a failover LLM needs at least the primary step")
@@ -154,6 +173,9 @@ class FailoverLLM(BaseLLM):
         inst._max_call_usd = max_call_usd
         inst._budget_guard = budget_guard
         inst._on_fallback = on_fallback
+        inst._skipped = list(skipped or [])
+        inst._unconfigured = list(unconfigured or [])
+        inst._on_unconfigured = on_unconfigured
         return inst
 
     def __getattr__(self, name: str) -> Any:
@@ -174,6 +196,16 @@ class FailoverLLM(BaseLLM):
         return self._steps
 
     @property
+    def skipped(self) -> list[str]:
+        """Configured steps left out of the cascade, with why (#284)."""
+        return [text for _, text in self._skipped]
+
+    @property
+    def unconfigured_cross_account(self) -> list[str]:
+        """Cross-account steps configured for this tier but unusable (#284)."""
+        return list(self._unconfigured)
+
+    @property
     def served_by(self) -> str | None:
         """Label of the step that served the most recent call."""
         return self._served_by
@@ -189,6 +221,7 @@ class FailoverLLM(BaseLLM):
         return int(self._steps[0].llm.get_context_window_size())
 
     def call(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        self._warn_unconfigured()
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
@@ -213,9 +246,10 @@ class FailoverLLM(BaseLLM):
                 except Exception:  # noqa: BLE001 — visibility must not break the call
                     logger.warning("could not record LLM fallback", exc_info=True)
             return result
-        raise LLMProvidersExhaustedError(reasons)
+        raise LLMProvidersExhaustedError(self._with_skipped(reasons))
 
     async def acall(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        self._warn_unconfigured()
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
@@ -238,7 +272,28 @@ class FailoverLLM(BaseLLM):
                 except Exception:  # noqa: BLE001
                     logger.warning("could not record LLM fallback", exc_info=True)
             return result
-        raise LLMProvidersExhaustedError(reasons)
+        raise LLMProvidersExhaustedError(self._with_skipped(reasons))
+
+    def _with_skipped(self, reasons: list[str]) -> list[str]:
+        """Every configured step's outcome, in cascade order (#284).
+
+        On exhaustion each real step contributed exactly one reason (its
+        failure or its refusal), so ``reasons[i]`` is step ``i``'s; skipped
+        steps slot in after the real step that preceded them in the config.
+        """
+        out: list[str] = []
+        for index, reason in enumerate(reasons):
+            out.append(reason)
+            out.extend(text for after, text in self._skipped if after == index + 1)
+        return out
+
+    def _warn_unconfigured(self) -> None:
+        if not self._unconfigured or self._on_unconfigured is None:
+            return
+        try:
+            self._on_unconfigured(self._unconfigured)
+        except Exception:  # noqa: BLE001 — a warning must not break the call
+            logger.warning("could not record unconfigured LLM fallback", exc_info=True)
 
     def _sync_stop(self, step: FailoverStep) -> None:
         # CrewAI's executor appends its stop words to the agent's LLM; pass them on.
@@ -333,11 +388,16 @@ def build_failover_llm(
     secret: Callable[[str], str | None] | None = None,
     budget_guard: Callable[[FailoverStep], None] | None = None,
     on_fallback: Callable[[FailoverStep, str], None] | None = None,
+    on_unconfigured: Callable[[list[str]], None] | None = None,
 ) -> BaseLLM:
     """Wrap ``primary`` in the configured cascade.
 
     Returns ``primary`` unchanged when failover is disabled
-    (``MINIONS_LLM_FAILOVER=0``) or no other step is usable.
+    (``MINIONS_LLM_FAILOVER=0``) or when the config offers this tier no other
+    step at all. When the config does offer steps but none is usable (no key
+    secret, or the step can't be built), ``primary`` is still wrapped, so an
+    outage's error names those skipped steps instead of only the primary's
+    failure (#284).
     """
     if os.environ.get("MINIONS_LLM_FAILOVER", "1") == "0":
         return primary  # type: ignore[no-any-return]
@@ -346,14 +406,24 @@ def build_failover_llm(
     family = _family(model_id)
     in_p, out_p = _price(model_id)
     steps = [FailoverStep("anthropic", "primary", primary, f"anthropic/{model_id}", in_p, out_p)]
+    skipped: list[tuple[int, str]] = []
+    cross_configured: list[str] = []
+    cross_built = False
     for spec in config.steps:
         models: dict[str, str] = spec.get("models") or {}
         model = models.get(family or "", models.get("*"))
         if not model or model.endswith(model_id):
             continue  # no model for this family, or the primary itself
+        label = str(spec.get("label") or model)
         key_name = spec.get("key_secret", "")
+        # A step billed to another account can survive a primary-account
+        # outage (zero balance, dead key); one on the primary key cannot.
+        cross_account = key_name != "anthropic"
+        if cross_account:
+            cross_configured.append(label)
         key = api_key if key_name == "anthropic" else secret(key_name)
         if not key:
+            skipped.append((len(steps), f"{label}: skipped, no key configured"))
             continue
         kwargs: dict[str, Any] = {"model": model, "api_key": key, "max_tokens": max_tokens}
         if spec.get("base_url"):
@@ -364,11 +434,13 @@ def build_failover_llm(
             llm = LLM(**kwargs)
         except Exception:  # noqa: BLE001 — a step that can't be built is skipped
             logger.warning("could not build LLM failover step %s", spec.get("label"), exc_info=True)
+            skipped.append((len(steps), f"{label}: skipped, could not be built"))
             continue
+        cross_built = cross_built or cross_account
         step_in, step_out = _price(model)
         steps.append(
             FailoverStep(
-                str(spec.get("label") or model),
+                label,
                 spec.get("kind", "provider"),
                 llm,
                 model,
@@ -376,13 +448,18 @@ def build_failover_llm(
                 step_out,
             )
         )
-    if len(steps) == 1:
+    if len(steps) == 1 and not skipped:
         return primary  # type: ignore[no-any-return]
     return FailoverLLM.build(
         steps,
         max_call_usd=config.max_call_usd,
         budget_guard=budget_guard if budget_guard is not None else tenant_budget_guard,
         on_fallback=on_fallback if on_fallback is not None else record_fallback,
+        skipped=skipped,
+        unconfigured=[] if cross_built else cross_configured,
+        on_unconfigured=(
+            on_unconfigured if on_unconfigured is not None else record_unconfigured_fallback
+        ),
     )
 
 
@@ -473,5 +550,46 @@ def record_fallback(step: FailoverStep, reason: str) -> None:
             error=reason or None,
             tenant_id=tenant_id or None,
             extra={"step": step.label, "kind": step.kind, "model": step.model},
+        )
+    )
+
+
+_warned_unconfigured: set[str] = set()
+
+
+def record_unconfigured_fallback(labels: list[str]) -> None:
+    """Warn once per tenant per process that no cross-account fallback is usable (#284).
+
+    Without a step billed to another account, an Anthropic credit or key
+    outage stops this tenant's crews: the cascade has nowhere to go. Say so
+    before that outage, as one ``llm_fallback_unconfigured`` activity row,
+    not one per call. Founder / unattributed calls are skipped: the
+    operator's own config is not a tenant's to act on.
+    """
+    from minions.activity import ActivityEntry, append
+    from minions.cost import get_attribution
+
+    attr = get_attribution()
+    tenant_id = attr.get("tenant_id") or ""
+    if not tenant_id or tenant_id in _warned_unconfigured:
+        return
+    _warned_unconfigured.add(tenant_id)
+    names = ", ".join(labels)
+    logger.warning("LLM failover: no cross-account fallback usable (%s)", names)
+    append(
+        ActivityEntry(
+            timestamp=datetime.now(tz=UTC),
+            event="llm_fallback_unconfigured",
+            run_id="llm-fallback-unconfigured",
+            crew=attr.get("role") or "llm",
+            project=attr.get("project") or "",
+            decision_id=attr.get("decision_id") or "",
+            agents=(),
+            error=(
+                f"no fallback provider configured ({names} skipped: no key) — "
+                "an Anthropic outage will stop this tenant's crews"
+            ),
+            tenant_id=tenant_id,
+            extra={"steps": labels},
         )
     )

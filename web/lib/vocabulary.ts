@@ -21,6 +21,7 @@ const EVENT_PHRASES: Record<string, string> = {
   job_retrying: "job failed, retrying",
   job_dead: "job failed",
   llm_fallback: "running on a fallback model",
+  llm_fallback_unconfigured: "has no fallback AI provider",
   notification_failed: "owner notification failed",
 };
 
