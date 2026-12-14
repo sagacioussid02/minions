@@ -66,7 +66,7 @@ const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
  */
 export function digestSince(
   events: ActivityEvent[],
-  needsYou: NeedsYou,
+  needsYou: Pick<NeedsYou, "pendingTotal" | "questions">,
   cost: CostSummary,
   siteHealth: SiteHealth,
   sinceIso: string | null,
@@ -167,6 +167,23 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
         STATUS_RANK[x.status] - STATUS_RANK[y.status] ||
         (y.lastEventAt ?? "").localeCompare(x.lastEventAt ?? ""),
     );
+}
+
+/** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
+export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
+  "open",
+  "escalated",
+  "asked",
+]);
+
+/**
+ * How many questions are waiting on the owner, from the /api/questions
+ * list. That list also carries recently-dropped questions (answering one
+ * reopens it), so the count filters by status — the same set loadNeedsYou
+ * counts server-side, never a second definition.
+ */
+export function waitingQuestionTotal(questions: Array<{ status: string }>): number {
+  return questions.filter((q) => WAITING_QUESTION_STATUSES.has(q.status)).length;
 }
 
 /** One project's owner guidance, as read from tenant_projects. */
