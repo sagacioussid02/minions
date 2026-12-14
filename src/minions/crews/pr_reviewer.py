@@ -395,7 +395,7 @@ def _infrastructure_claims(
             f"`{src}` says `{branch}` is protected, but GitHub reports it has no branch protection"
         )
     m = _PIP_REQ_RE.search(line)
-    if m and not _path_exists(m.group(1).lstrip("./"), "", merged):
+    if m and not _path_exists(m.group(1).removeprefix("./"), "", merged):
         out.append(f"`{src}` tells readers to run `{m.group(0)}`, but {m.group(1)} does not exist")
     m2 = _PY_TOOL_RE.search(line)
     if m2 and "pyproject.toml" not in merged:

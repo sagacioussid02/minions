@@ -46,6 +46,9 @@ class JobKind(StrEnum):
     # blocker question while a war room is live. Separate from
     # weekly_planning so the weekly schedule is untouched.
     WAR_ROOM_REPLAN = "war_room_replan"
+    # Crew initiative (#337): the Manager and PE triage the project's signals
+    # and file what the crew can take on by itself. Daily, opt-in per project.
+    INITIATIVE = "initiative"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -150,6 +153,11 @@ def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str
     """One deploy check per deployed commit (#262 D3). The web inserts it
     from the ``deployment_status`` webhook; this pins the same string."""
     return f"site_sentry_deploy:{tenant_id}:{project}:{sha}"
+
+
+def initiative_key(tenant_id: UUID | str, project: str) -> str:
+    """One active initiative run per tenant project (#337)."""
+    return f"{tenant_id}:{project}:{JobKind.INITIATIVE.value}"
 
 
 def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:

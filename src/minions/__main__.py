@@ -206,6 +206,7 @@ if TYPE_CHECKING:
 
     from minions.approval.store_factory import DecisionStoreLike
     from minions.incidents.issue import IssueTracker
+    from minions.initiative.run import InitiativeReport
     from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
@@ -1937,9 +1938,11 @@ def worker(
     from minions.scheduled.site_sentry import SiteSentryOutcome
     from minions.scheduled.tenant_execute import list_tenant_projects
     from minions.scheduled.worker import (
+        JobFailedError,
         WorkerDeps,
         in_flight_sprint,
         make_execute_handler,
+        make_initiative_handler,
         make_planning_handler,
         make_po_judgment_handler,
         make_pr_sync_handler,
@@ -2037,6 +2040,22 @@ def worker(
             on_probe=_site_alert,
         )
 
+    def _initiative(tenant_id: UUID, project: str) -> str:
+        from minions.sentry.tenant import load_tenant_manifest
+
+        m = load_tenant_manifest(tenant_id, project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {project}")
+        report = _initiative_run([m], ask=True, dry_run=False)
+        (run,) = report.projects
+        if not run.ran:
+            return f"initiative skipped: {run.why_not}"
+        filed = sum(1 for _, r in run.filed if r.outcome in ("started", "proposed"))
+        return (
+            f"initiative: {run.signals} signal(s), {len(run.filed)} proposal(s), "
+            f"{filed} filed, ${run.spent_usd:.3f} reserved"
+        )
+
     def _site_deploy_check(tenant_id: UUID, project: str, sha: str) -> str:
         from minions.activity import append as append_activity
         from minions.sentry.alerts import (
@@ -2114,6 +2133,7 @@ def worker(
                 run=_site_sentry, run_deploy=_site_deploy_check
             ),
             JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
+            JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
             # #178 D4: a war room re-plans while its sprint is still in flight
             # (the planner is told what's in flight), but never over a pending
             # proposal.
@@ -2991,6 +3011,109 @@ def cron_post_deploy_verify(
             f"  {icon} {o.project} sha={(o.merge_sha or '?')[:8]} "
             f"{details}{revert}  ({o.reason or o.status})"
         )
+
+
+def _initiative_run(
+    manifests: list[Manifest], *, ask: bool, dry_run: bool, tree: bool = False
+) -> InitiativeReport:
+    """Build the real dependencies and run crew initiative (#337)."""
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.initiative.capacity import gather
+    from minions.initiative.collect import CollectContext
+    from minions.initiative.collectors import DEFAULT_COLLECTORS
+    from minions.initiative.readers import (
+        dossier_reader,
+        health_samples_reader,
+        learning_facts_reader,
+    )
+    from minions.initiative.run import run_initiative
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.initiative.triage import model_for_role, role_call
+    from minions.tasks.store_factory import make_task_store
+    from minions.war_room.priority import tenant_for
+
+    initiative_store = make_initiative_store()
+    decisions = _store()
+    tasks = make_task_store(TASKS_PATH)
+    runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    dossiers = make_dossier_store(DOSSIER_DRAFTS_PATH)
+    api_key = get_anthropic_api_key() if ask else ""
+
+    def context_for(m: Manifest, tid: str) -> CollectContext:
+        repo_root = None
+        if tree:
+            from minions.working_tree import resolve_working_tree
+
+            repo_root = resolve_working_tree(m, cache_dir=REPO_ROOT / "data" / "repos")
+        return CollectContext(
+            manifest=m,
+            tenant_id=tid,
+            gh=_open_github_client(m, required=False),
+            repo_root=repo_root,
+            health_samples=health_samples_reader(tid, m.name),
+            learning_facts=learning_facts_reader(tid, m.name),
+            dossier_markdown=dossier_reader(dossiers, m.name, tid),
+        )
+
+    return run_initiative(
+        manifests,
+        tenant_for=lambda m: tenant_for(m.tenant_id),
+        capacity_for=lambda m: gather(
+            m,
+            initiative_store=initiative_store,
+            task_store=tasks,
+            decision_store=decisions,
+            engineer_runs_store=runs,
+        ),
+        context_for=context_for,
+        model_for=model_for_role,
+        call_for=(lambda m, tid: role_call(m, tid, api_key=api_key)) if ask else None,
+        collectors=DEFAULT_COLLECTORS,
+        initiative_store=initiative_store,
+        decision_store=decisions,
+        notifier=_notifier(),
+        dry_run=dry_run,
+    )
+
+
+@cron_app.command("initiative")
+def cron_initiative(
+    project: str | None = typer.Option(None, "--project", help="One project (default: all)."),
+    ask: bool = typer.Option(
+        False,
+        "--ask/--no-ask",
+        help="Ask the Manager and Principal Engineer (spends up to "
+        "initiative.max_usd_per_run per project). Files nothing unless --no-dry-run.",
+    ),
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="--no-dry-run asks the models and files proposals."
+    ),
+    tree: bool = typer.Option(
+        False, "--tree/--no-tree", help="Use the working tree too (enables the TODO scan)."
+    ),
+) -> None:
+    """Crew initiative (#337): what the crew could take on by itself.
+
+    Default: a preview. Signals, capacity and what each model call would cost
+    at worst; no model call, nothing filed. ``--ask`` asks the models and shows
+    the proposals with their tiers. ``--no-dry-run`` asks and files them.
+    """
+    manifests = list(load_active_manifests(PROJECTS_DIR).values())
+    if project is not None:
+        manifests = [m for m in manifests if m.name == project]
+        if not manifests:
+            rprint(f"[red]no active project named {project}[/red]")
+            raise typer.Exit(1)
+    ask = ask or not dry_run
+    try:
+        report = _initiative_run(
+            sorted(manifests, key=lambda m: m.name), ask=ask, dry_run=dry_run, tree=tree
+        )
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
+    rprint(report.to_markdown())
 
 
 @cron_app.command("site-sentry")
@@ -4415,10 +4538,6 @@ def db_backfill() -> None:
         rprint(f"\n[bold]Total:[/bold] {moved} rows backfilled to Postgres.")
 
 
-if __name__ == "__main__":
-    app()
-
-
 # ---- War Room mode (openspec war-room-mode, #178) -------------------------------------
 
 
@@ -4558,6 +4677,47 @@ def initiative_resume(
         rprint(f"Initiative was not paused on {project}.")
 
 
+@initiative_app.command("eval")
+def initiative_eval(
+    ask: bool = typer.Option(
+        False,
+        "--ask/--no-ask",
+        help="Run the real Manager and Principal Engineer on every case "
+        "(about $0.03 a case). Default: replay each case's reference reply, no model call.",
+    ),
+    case: str | None = typer.Option(None, "--case", help="One case id."),
+) -> None:
+    """Score initiative triage on the labelled cases (#337 task 4.4).
+
+    Precision (grounded and labelled proposals over all proposals) must be at
+    least 70%, and nothing on a protected path may be tiered auto.
+    """
+    from minions.initiative.evals import TENANT, _manifest, load_cases, run_eval
+    from minions.initiative.triage import role_call
+
+    cases = load_cases()
+    if case is not None:
+        cases = [c for c in cases if c.id == case]
+        if not cases:
+            rprint(f"[red]no eval case named {case}[/red]")
+            raise typer.Exit(1)
+    call_for = None
+    if ask:
+        try:
+            call = role_call(_manifest(), TENANT, api_key=get_anthropic_api_key())
+        except SecretNotFound as e:
+            rprint(f"[red]Missing API key:[/red] {e}")
+            raise typer.Exit(1) from e
+
+        def call_for(_case: object) -> object:
+            return call
+
+    report = run_eval(cases, call_for=call_for)
+    rprint(report.to_markdown())
+    if not report.passed:
+        raise typer.Exit(1)
+
+
 @initiative_app.command("signals")
 def initiative_signals(
     project: str = typer.Argument(..., help="Project to collect signals for."),
@@ -4627,3 +4787,7 @@ def initiative_signals(
     for r in result.reports:
         state = r.error or (f"skipped: {r.skipped}" if r.skipped else f"{r.signals} signal(s)")
         rprint(f"[dim]{r.name}: {state} ({r.seconds:g}s)[/dim]")
+
+
+if __name__ == "__main__":
+    app()

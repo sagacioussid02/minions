@@ -101,11 +101,20 @@ def classify_paths(
     """Path check: a predicted path matches a protected glob."""
     patterns = [(g, glob_to_regex(g)) for g in never_globs(manifest, risky_paths)]
     for path in paths:
-        norm = path.lstrip("./")
+        norm = repo_path(path)
         for glob, rx in patterns:
             if rx.match(norm):
                 return PolicyResult(False, f"{path} matches protected path '{glob}'")
     return PolicyResult(True, "no predicted path is protected")
+
+
+def repo_path(path: str) -> str:
+    """``./a/b`` and ``/a/b`` as ``a/b``. Only the prefix goes: ``lstrip("./")``
+    would also eat the dot of ``.env`` or ``.github``."""
+    path = path.strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lstrip("/")
 
 
 _RX_CACHE: dict[str, re.Pattern[str]] = {}
@@ -116,7 +125,7 @@ def glob_to_regex(glob: str) -> re.Pattern[str]:
     cached = _RX_CACHE.get(glob)
     if cached is not None:
         return cached
-    g = glob.lstrip("./")
+    g = repo_path(glob)
     out: list[str] = []
     i = 0
     while i < len(g):

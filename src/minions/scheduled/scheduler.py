@@ -46,6 +46,7 @@ from minions.jobs.models import (
     JobKind,
     JobStatus,
     execute_sweep_key,
+    initiative_key,
     pr_sync_key,
     ritual_key,
     site_sentry_key,
@@ -60,6 +61,7 @@ SAFETY_NET_INTERVAL = timedelta(hours=1)
 # look for a deployment to monitor every 6 hours until one is found.
 SENTRY_PROBE_INTERVAL = timedelta(minutes=10)
 SENTRY_DISCOVER_INTERVAL = timedelta(hours=6)
+INITIATIVE_INTERVAL = timedelta(hours=24)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 
@@ -84,6 +86,10 @@ class ProjectInput:
     # when one came from the repo's own deployments. No repo, no Sentry job.
     sentry_repo: str | None = None
     sentry_url: str | None = None
+    # Crew initiative (#337) runs only where the tenant's manifest says
+    # ``initiative: {enabled: true}`` in so many words: the manifest default
+    # is on, but turning it on for a workspace is the owner's call.
+    initiative_opt_in: bool = False
 
 
 @dataclass(frozen=True)
@@ -308,6 +314,25 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             max_attempts=1,
         )
 
+    from minions.initiative.capacity import kill_switch_on
+
+    for p in inputs.projects:
+        if not p.initiative_opt_in or kill_switch_on():
+            continue
+        last = store.last_finished(p.tenant_id, JobKind.INITIATIVE, p.project)
+        _ensure(
+            store,
+            report,
+            tenant_id=p.tenant_id,
+            project=p.project,
+            kind=JobKind.INITIATIVE,
+            dedupe_key=initiative_key(p.tenant_id, p.project),
+            due=(last.run_at + INITIATIVE_INTERVAL) if last else now,
+            now=now,
+            # A provider outage retries once; the next day's run is the rest.
+            max_attempts=2,
+        )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -406,6 +431,12 @@ IN_FLIGHT_SPRINTS_SQL = """
 """
 
 
+def initiative_opt_in(raw: dict[str, object]) -> bool:
+    """The tenant manifest turns initiative on explicitly (#337)."""
+    cfg = raw.get("initiative")
+    return isinstance(cfg, dict) and cfg.get("enabled") is True
+
+
 def load_scheduler_inputs() -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants); the founder is excluded."""
@@ -484,6 +515,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 in_flight_sprint=in_flight.get((tenant_id, name)),
                 sentry_repo=sentry_repo(raw),
                 sentry_url=sentry_url(raw),
+                initiative_opt_in=initiative_opt_in(raw),
             )
         )
         if tenant_id not in tenant_ids:

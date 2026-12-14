@@ -22,6 +22,7 @@ from minions.initiative.collect import (
     evidence_id,
 )
 from minions.initiative.models import Evidence, Signal
+from minions.initiative.policy import repo_path
 
 # ---- health: a configured check stuck failing ---------------------------------
 
@@ -294,7 +295,7 @@ def collect_hotspots(ctx: CollectContext) -> list[Signal]:
     for title, body in hot_spot_items(markdown):
         evidence = []
         for m in _PATH_REF.finditer(body):
-            path, line = m[1].lstrip("./"), m[2]
+            path, line = repo_path(m[1]), m[2]
             if path not in files:
                 continue
             if line is not None:
@@ -409,7 +410,7 @@ def error_locations(output: str) -> list[tuple[str, int, str]]:
         m = _ERROR_AT.match(line)
         if not m:
             continue
-        key = (m["path"].lstrip("./"), int(m["line"]))
+        key = (repo_path(m["path"]), int(m["line"]))
         if key in seen:
             continue
         seen.add(key)

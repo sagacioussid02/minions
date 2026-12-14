@@ -416,6 +416,18 @@ def make_site_sentry_handler(
     return handle
 
 
+def make_initiative_handler(*, run: Callable[[UUID, str], str]) -> Handler:
+    """Crew initiative for one tenant project (#337): signals, the Manager's
+    and PE's triage, then grounded, tiered filing. Spend is capped per run."""
+
+    def handle(job: Job) -> str | None:
+        if not job.project:
+            raise JobFailedError("initiative job has no project")
+        return run(job.tenant_id, job.project)
+
+    return handle
+
+
 def make_po_judgment_handler(*, run: Callable[[UUID, str], str]) -> Handler:
     """The PO's judged meeting on one question (question-deadlines D4).
 
