@@ -41,7 +41,7 @@ export function River({
     queryFn: fetchEvents,
     initialData: { events: initial },
     enabled: !referenceNow,
-    refetchInterval: referenceNow ? false : 3_000,
+    refetchInterval: referenceNow ? false : 20_000,
   });
 
   const live = useMemo(() => liveStartedEvents(data.events), [data.events]);
