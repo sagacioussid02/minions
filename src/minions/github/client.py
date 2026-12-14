@@ -341,6 +341,16 @@ class GitHubClient:
             json={"state": state, "labels": labels},
         )
 
+    def add_labels(self, *, number: int, labels: list[str]) -> None:
+        """Add labels to an issue or pull request, keeping the ones it has."""
+        if not labels:
+            return
+        self._request(
+            "POST",
+            f"/repos/{self.repo}/issues/{number}/labels",
+            json={"labels": labels},
+        )
+
     def ensure_label(self, *, name: str, color: str, description: str = "") -> None:
         """Create a label if the repo doesn't have it. Idempotent."""
         try:

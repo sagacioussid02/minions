@@ -15,6 +15,8 @@ import { ExpandableText } from "@/components/ExpandableText";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { SprintCrewList } from "@/components/sprint/SprintCrewList";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
+import { WarRoomChip } from "@/components/war-room/WarRoomChip";
+import { warRoomPriorityOf } from "@/lib/war-room";
 import {
   type AgentState,
   type SprintBoard as Board,
@@ -970,6 +972,7 @@ function SubtaskCard({
           {task.title}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-1 text-[9px] text-[var(--text-muted)]">
+          <WarRoomChip priority={warRoomPriorityOf(task.payload)} />
           <span className="rounded bg-[var(--bg-surface)] px-1 font-mono uppercase">
             {task.estimated_effort}
           </span>
@@ -1553,6 +1556,7 @@ function StructuredPlanMini({
                             </span>
                           )}
                         </span>
+                        <WarRoomChip priority={item.war_room_priority} />
                         <span className="rounded bg-[var(--bg-surface)] px-1 font-mono text-[9px] uppercase text-[var(--text-muted)]">
                           {item.estimated_effort}
                         </span>

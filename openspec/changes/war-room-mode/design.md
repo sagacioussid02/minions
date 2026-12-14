@@ -26,6 +26,11 @@ p2 | null`, on Decisions, Questions and Tasks. It is stamped at creation
 (like `tenant_id`, PR #176 discipline) and never inferred later: work created
 outside a war room stays `null`. The GitHub label is derived from it.
 
+Storage: Decisions and Tasks already persist a JSON payload, so the field
+lives there (Tasks also record `war_room_id`, which the banner counts by);
+no column or migration is needed. Questions take the field in chunk 3,
+with blocker escalation.
+
 ## D3. Who labels
 
 The planning crew, when a war room is live on its project, gets the outcome

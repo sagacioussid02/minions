@@ -29,6 +29,25 @@ export type WarRoom = {
   declared_by: string;
 };
 
+export type WarRoomPriority = "p0" | "p1" | "p2";
+export type WarRoomCounts = { p0: number; p1: number };
+
+/** A task's war-room label, from its payload (#178 D2). */
+export function warRoomPriorityOf(payload: Record<string, unknown> | null | undefined): WarRoomPriority | null {
+  const v = payload?.war_room_priority;
+  return v === "p0" || v === "p1" || v === "p2" ? v : null;
+}
+
+/** "2 P0 · 1 P1 open", "nothing open yet" — the banner's work line. */
+export function describeCounts(counts: WarRoomCounts | null): string | null {
+  if (!counts) return null;
+  if (counts.p0 === 0 && counts.p1 === 0) return "no P0/P1 work open";
+  const parts = [];
+  if (counts.p0) parts.push(`${counts.p0} P0`);
+  if (counts.p1) parts.push(`${counts.p1} P1`);
+  return `${parts.join(" · ")} open`;
+}
+
 export type DeclareInput = { project: string; outcome: string; hours: number };
 
 /** The feature flag: on only when `MINIONS_WAR_ROOM=1`. */
@@ -94,6 +113,22 @@ export async function getLiveWarRoom(db: Db, tenantId: string): Promise<WarRoom 
     ends_at: new Date(r.ends_at).toISOString(),
     created_at: new Date(r.created_at).toISOString(),
   };
+}
+
+/** Open P0/P1 tasks planned under this war room (banner counts). */
+export async function warRoomCounts(db: Db, tenantId: string, roomId: string): Promise<WarRoomCounts> {
+  const rows = (await db`
+    SELECT payload->>'war_room_priority' AS priority, COUNT(*)::int AS n
+    FROM tasks
+    WHERE tenant_id = ${tenantId}
+      AND payload->>'war_room_id' = ${roomId}
+      AND payload->>'war_room_priority' IN ('p0', 'p1')
+      AND status NOT IN ('done', 'cancelled')
+    GROUP BY 1
+  `) as Array<{ priority: string; n: number }>;
+  const counts: WarRoomCounts = { p0: 0, p1: 0 };
+  for (const r of rows) if (r.priority === "p0" || r.priority === "p1") counts[r.priority] = Number(r.n);
+  return counts;
 }
 
 /** Projects a war room can target: the tenant's onboarded projects (plus, for

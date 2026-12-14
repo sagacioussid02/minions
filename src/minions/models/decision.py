@@ -198,6 +198,12 @@ class Decision(BaseModel):
     # that case.
     tenant_id: str | None = None
 
+    # War Room mode (#178, D2): the most urgent label among the sprint's
+    # items and the war room it was planned under. Stamped at creation;
+    # None for work planned outside a war room.
+    war_room_priority: Literal["p0", "p1", "p2"] | None = None
+    war_room_id: str | None = None
+
     @model_validator(mode="after")
     def _apply_role_priority_defaults(self) -> Decision:
         """Auto-stamp priority/expedited from ``requested_by_role`` if untouched.

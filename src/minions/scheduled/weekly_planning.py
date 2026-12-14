@@ -37,6 +37,7 @@ from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
 from minions.questions.outcomes import planning_notes
+from minions.war_room.priority import live_room_for
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +266,8 @@ def run_weekly_planning(
                     sprint_number=sprint_number,
                     recent_sprints=recent_approved_sprints(store, manifest),
                     ref_lookup=_ref_lookup(gh),
+                    # #178: a live war room on this project steers the plan.
+                    war_room=live_room_for(manifest.name, manifest.tenant_id),
                 )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
