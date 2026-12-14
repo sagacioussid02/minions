@@ -22,11 +22,19 @@ async function fetchEvents(): Promise<EventsResponse> {
   return r.json();
 }
 
-export function River({ initial }: { initial: ActivityEvent[] }) {
+export function River({
+  initial,
+  referenceNow,
+}: {
+  initial: ActivityEvent[];
+  referenceNow?: string;
+}) {
   const { data } = useQuery({
-    queryKey: ["events"],
+    queryKey: ["events", referenceNow ?? "live"],
     queryFn: fetchEvents,
     initialData: { events: initial },
+    enabled: !referenceNow,
+    refetchInterval: referenceNow ? false : 3_000,
   });
 
   const live = useMemo(() => liveStartedEvents(data.events), [data.events]);
@@ -138,10 +146,27 @@ function LiveRow({ event }: { event: ActivityEvent }) {
 
 function ActivityRow({ event }: { event: ActivityEvent }) {
   const tier = event.role ? tierFor(event.role) : "engineering";
+  // Incidents get the highlighted row: a missed ritual, or a queued job that
+  // failed (epic #212).
+  const missedRitual =
+    event.event === "ritual_missed" ||
+    event.event === "job_dead" ||
+    event.event === "job_retrying" ||
+    event.event === "llm_fallback" ||
+    event.event === "llm_fallback_unconfigured" ||
+    event.event === "notification_failed";
+  const descriptionClassName =
+    event.event === "crew_failed" || missedRitual
+      ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"
+      : "truncate text-[var(--text-primary)]";
   const links = deepLinks(event);
   const ts = format(new Date(event.ts), "HH:mm:ss");
   return (
-    <li className="row-in flex items-center gap-3 px-4 py-2 text-sm">
+    <li
+      className={`row-in flex items-center gap-3 px-4 py-2 text-sm ${
+        missedRitual ? "border-l-2 border-rose-500 bg-rose-50/70" : ""
+      }`}
+    >
       <span className="w-20 shrink-0 font-mono text-xs text-[var(--text-muted)]">
         {ts}
       </span>
@@ -150,9 +175,7 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
         style={{ backgroundColor: `var(--color-role-${tier})` }}
         aria-hidden
       />
-      <span className="truncate text-[var(--text-primary)]">
-        {describe(event)}
-      </span>
+      <span className={descriptionClassName}>{describe(event)}</span>
       <span className="ml-auto flex shrink-0 items-center gap-1.5">
         {links.map((l, i) =>
           l.href.startsWith("http") ? (
@@ -205,7 +228,7 @@ function RunRow({ group }: { group: Extract<EventGroup, { kind: "run" }> }) {
         />
         <span className="truncate text-[var(--text-primary)]">
           <span className="font-medium">{crewLabel}</span>
-          {projectLabel} — worked for {duration}
+          {projectLabel} — {group.failed ? "failed" : `worked for ${duration}`}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)]">
@@ -219,6 +242,13 @@ function RunRow({ group }: { group: Extract<EventGroup, { kind: "run" }> }) {
           </span>
         </span>
       </button>
+      {group.failed && group.events
+        .filter((event) => event.event === "crew_failed" && event.error)
+        .map((event) => (
+          <div key={`error-${event.id}`} className="whitespace-pre-wrap break-words px-4 pb-2 text-sm text-rose-900">
+            {event.error}
+          </div>
+        ))}
       {open && (
         <ul className="border-t border-[var(--line)] bg-[var(--bg-elevated)]/30">
           {group.events.map((e) => (

@@ -32,14 +32,18 @@ from minions.dossiers.refresh import (
     is_dossier_refresh_decision,
 )
 from minions.dossiers.store_factory import DossierStoreLike
+from minions.incidents.diagnosis import PLATFORM_PROJECT
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.war_room.fanout import is_labelled, pick_tasks
+from minions.war_room.priority import live_room_for
 
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.github.client import GitHubClient
     from minions.models.task import Task
     from minions.tasks.store_factory import TaskStoreLike
+    from minions.war_room.store import WarRoomStoreLike
 
 
 EngineerRunner = Callable[..., EngineerResult]
@@ -107,6 +111,7 @@ def run_execute_approved(
     memory_store: AgentMemoryStoreLike | None = None,
     dossier_store: DossierStoreLike | None = None,
     projects: list[str] | None = None,
+    war_room_store: WarRoomStoreLike | None = None,
 ) -> ExecuteApprovedReport:
     """Iterate approved Decisions and run the engineer crew on each.
 
@@ -127,6 +132,10 @@ def run_execute_approved(
     (e.g. tenant-scoped ``"<tenant_id>:<project>"`` compound keys) — used by
     the tenant-scoped dispatch so a visitor's approval isn't stuck waiting
     for the founder's own shared cron.
+
+    While a war room is live on a sprint's project (#178 D5) one pass may
+    claim several independent P0/P1 tasks of that sprint (see
+    ``minions.war_room.fanout``), and its P2 tasks stay parked until it ends.
 
     ``runner`` defaults to ``run_engineer_crew`` and is injectable for tests.
     """
@@ -179,14 +188,45 @@ def run_execute_approved(
             )
             continue
 
-        task: Task | None = None
+        if decision.project == PLATFORM_PROJECT:
+            # Incident fixes for the platform itself run in the worker's
+            # incident step (self-healing-ops D6), behind their own test gate.
+            outcomes.append(
+                ExecuteOutcome(
+                    decision_id=str(decision.id),
+                    project=decision.project,
+                    status="skipped",
+                    reason="platform incident fix (the worker's incident step runs it)",
+                )
+            )
+            continue
+
+        picks: list[Task | None] = [None]
         has_tasks = False
         if task_store is not None:
             tasks = task_store.list_by_decision(decision.id)
             has_tasks = len(tasks) > 0
             queued = [t for t in tasks if t.status == "queued"]
             if queued:
-                task = sorted(queued, key=lambda t: t.created_at)[0]
+                # #178 D5: a live war room fans out P0/P1 work and parks P2.
+                # Only labelled work looks the war room up.
+                room = (
+                    live_room_for(decision.project, decision.tenant_id, store=war_room_store)
+                    if any(is_labelled(t) for t in queued)
+                    else None
+                )
+                claims, parked = pick_tasks(queued, room)
+                if not claims:
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="skipped",
+                            reason=(f"{len(parked)} P2 task(s) parked until the war room ends"),
+                        )
+                    )
+                    continue
+                picks = list(claims)
             elif has_tasks:
                 outcomes.append(
                     ExecuteOutcome(
@@ -221,217 +261,235 @@ def run_execute_approved(
             )
             continue
 
-        # Per-project flow-control: refuse to spend tokens on a fresh
-        # engineer run when the project is already at its open-PR cap.
-        # Dossier refresh + in-place fix decisions are exempt — they
-        # don't open NEW PRs and blocking them would deadlock the queue.
-        is_fresh_pr_decision = not (
-            (getattr(decision, "model_extra", None) or {}).get("existing_pr_branch")
-        )
-        if is_fresh_pr_decision and not _is_dossier_refresh_decision_safe(decision):
-            open_prs = distinct_open_pr_count(
-                project=decision.project,
-                engineer_runs_store=engineer_runs_store,
-                tenant_id=decision.tenant_id,
+        for task in picks:
+            if successful >= max_runs:
+                capped = True
+                break
+            # Per-project flow-control: refuse to spend tokens on a fresh
+            # engineer run when the project is already at its open-PR cap.
+            # Dossier refresh + in-place fix decisions are exempt — they
+            # don't open NEW PRs and blocking them would deadlock the queue.
+            is_fresh_pr_decision = not (
+                (getattr(decision, "model_extra", None) or {}).get("existing_pr_branch")
             )
-            cap = manifests_by_key.get((decision.tenant_id, decision.project))
-            cap_value = cap.flow_control.max_open_prs if cap is not None else 5
-            if open_prs >= cap_value:
+            if is_fresh_pr_decision and not _is_dossier_refresh_decision_safe(decision):
+                open_prs = distinct_open_pr_count(
+                    project=decision.project,
+                    engineer_runs_store=engineer_runs_store,
+                    tenant_id=decision.tenant_id,
+                )
+                cap = manifests_by_key.get((decision.tenant_id, decision.project))
+                cap_value = cap.flow_control.max_open_prs if cap is not None else 5
+                if open_prs >= cap_value:
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="throttled",
+                            reason=(
+                                f"open_pr_cap={cap_value} reached "
+                                f"({open_prs} open) — merge or close existing PRs first"
+                            ),
+                        )
+                    )
+                    continue
+
+            if manifest.source.kind != "github" or not manifest.source.repo:
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=f"project source.kind={manifest.source.kind} not supported by engineer crew",
+                    )
+                )
+                continue
+
+            github = open_github_client(manifest)
+            if github is None:
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="error",
+                        reason="failed to open GitHub client",
+                    )
+                )
+                continue
+
+            # In-place fix mode: pr_followup + pr_review_loop stamp these
+            # fields on fix Decisions so the engineer commits onto the
+            # original PR's branch instead of opening a new PR. Pydantic
+            # extra='allow' preserves them; access via model_extra.
+            extra = getattr(decision, "model_extra", None) or {}
+            target_branch = extra.get("existing_pr_branch")
+            existing_pr_number = extra.get("existing_pr_number")
+            retry_attempt = int(extra.get("retry_attempt") or 0)
+            is_conflict_resolution = bool(extra.get("conflict_resolution"))
+
+            # Dossier refreshes ride through the same engineer-crew machinery,
+            # but they bypass the LLM entirely — the markdown body was already
+            # produced + verified by the discoverer crew. Build the override here.
+            output_override: EngineerOutput | None = None
+            if is_dossier_refresh_decision(decision):
+                if dossier_store is None:
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="error",
+                            reason="dossier refresh approved but no dossier_store wired in",
+                        )
+                    )
+                    continue
+                draft_id = draft_id_from_decision(decision)
+                draft = dossier_store.get(draft_id) if draft_id else None
+                if draft is None:
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="error",
+                            reason=f"linked dossier draft {draft_id!r} not found",
+                        )
+                    )
+                    continue
+                output_override = build_dossier_engineer_output(draft, manifest)
+
+            try:
+                if task is not None and not dry_run:
+                    task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
+                with github:
+                    result = runner(
+                        decision,
+                        manifest,
+                        github=github,
+                        dry_run=dry_run,
+                        api_key=api_key,
+                        cost_log_path=cost_log_path,
+                        task=task,
+                        target_branch=target_branch,
+                        existing_pr_number=existing_pr_number,
+                        retry_attempt=retry_attempt,
+                        is_conflict_resolution=is_conflict_resolution,
+                        output_override=output_override,
+                    )
+            except BudgetBreachError as e:
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
                         project=decision.project,
                         status="throttled",
-                        reason=(
-                            f"open_pr_cap={cap_value} reached "
-                            f"({open_prs} open) — merge or close existing PRs first"
-                        ),
+                        reason=str(e),
                     )
                 )
                 continue
-
-        if manifest.source.kind != "github" or not manifest.source.repo:
-            outcomes.append(
-                ExecuteOutcome(
-                    decision_id=str(decision.id),
-                    project=decision.project,
-                    status="skipped",
-                    reason=f"project source.kind={manifest.source.kind} not supported by engineer crew",
-                )
-            )
-            continue
-
-        github = open_github_client(manifest)
-        if github is None:
-            outcomes.append(
-                ExecuteOutcome(
-                    decision_id=str(decision.id),
-                    project=decision.project,
-                    status="error",
-                    reason="failed to open GitHub client",
-                )
-            )
-            continue
-
-        # In-place fix mode: pr_followup + pr_review_loop stamp these
-        # fields on fix Decisions so the engineer commits onto the
-        # original PR's branch instead of opening a new PR. Pydantic
-        # extra='allow' preserves them; access via model_extra.
-        extra = getattr(decision, "model_extra", None) or {}
-        target_branch = extra.get("existing_pr_branch")
-        existing_pr_number = extra.get("existing_pr_number")
-        retry_attempt = int(extra.get("retry_attempt") or 0)
-        is_conflict_resolution = bool(extra.get("conflict_resolution"))
-
-        # Dossier refreshes ride through the same engineer-crew machinery,
-        # but they bypass the LLM entirely — the markdown body was already
-        # produced + verified by the discoverer crew. Build the override here.
-        output_override: EngineerOutput | None = None
-        if is_dossier_refresh_decision(decision):
-            if dossier_store is None:
+            except Exception as e:  # noqa: BLE001 — surface every failure in the report
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
                         project=decision.project,
                         status="error",
-                        reason="dossier refresh approved but no dossier_store wired in",
+                        reason=f"{type(e).__name__}: {e}",
                     )
                 )
                 continue
-            draft_id = draft_id_from_decision(decision)
-            draft = dossier_store.get(draft_id) if draft_id else None
-            if draft is None:
-                outcomes.append(
-                    ExecuteOutcome(
-                        decision_id=str(decision.id),
-                        project=decision.project,
-                        status="error",
-                        reason=f"linked dossier draft {draft_id!r} not found",
-                    )
-                )
-                continue
-            output_override = build_dossier_engineer_output(draft, manifest)
 
-        try:
-            if task is not None and not dry_run:
-                task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
-            with github:
-                result = runner(
-                    decision,
-                    manifest,
-                    github=github,
-                    dry_run=dry_run,
-                    api_key=api_key,
-                    cost_log_path=cost_log_path,
-                    task=task,
-                    target_branch=target_branch,
-                    existing_pr_number=existing_pr_number,
-                    retry_attempt=retry_attempt,
-                    is_conflict_resolution=is_conflict_resolution,
-                    output_override=output_override,
-                )
-        except BudgetBreachError as e:
-            outcomes.append(
-                ExecuteOutcome(
-                    decision_id=str(decision.id),
-                    project=decision.project,
-                    status="throttled",
-                    reason=str(e),
-                )
-            )
-            continue
-        except Exception as e:  # noqa: BLE001 — surface every failure in the report
-            outcomes.append(
-                ExecuteOutcome(
-                    decision_id=str(decision.id),
-                    project=decision.project,
-                    status="error",
-                    reason=f"{type(e).__name__}: {e}",
-                )
-            )
-            continue
-
-        if result.skipped:
-            if task is not None and not dry_run:
-                with suppress(Exception):
-                    task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
-            outcomes.append(
-                ExecuteOutcome(
-                    decision_id=str(decision.id),
-                    project=decision.project,
-                    status="skipped",
-                    reason=result.skip_reason or "engineer crew skipped",
-                )
-            )
-            continue
-
-        # Persist the engineer run + mark Decision EXECUTED. Mirror `minions
-        # implement` so dashboard + sync paths see the same state. Dry-run
-        # diagnostics must stay read-only; otherwise a diagnostic sweep can
-        # create an engineer_runs row that prevents the real sweep from
-        # picking the Decision up later.
-        if not dry_run:
-            with suppress(Exception):
-                engineer_runs_store.save(
-                    result, project=manifest.name, tenant_id=manifest.tenant_id
-                )
-
-            if task is not None:
-                with suppress(Exception):
-                    task_store.update_status(  # type: ignore[union-attr]
-                        task.id,
-                        "review",
-                        pr_url=result.pr_url,
-                        pr_number=result.pr_number,
-                    )
-                if memory_store is not None:
+            if result.skipped:
+                if task is not None and not dry_run:
                     with suppress(Exception):
-                        _record_task_memory(memory_store, task, decision, result)
-
-            persisted = store.get(decision.id)
-            if persisted is not None:
-                persisted.pr_url = result.pr_url
-                if not has_tasks or _all_tasks_claimed(task_store, decision.id):  # type: ignore[arg-type]
-                    persisted.status = DecisionStatus.EXECUTED
-                store.save(persisted)
-
-            # Dossier-specific: flip the linked draft to pr_open so
-            # ``minions dossier show`` reflects the in-flight PR.
-            if is_dossier_refresh_decision(decision) and dossier_store is not None:
-                draft_id = draft_id_from_decision(decision)
-                if draft_id:
-                    linked = dossier_store.get(draft_id)
-                    if linked is not None:
-                        from minions.models.dossier import DossierStatus
-
-                        linked.status = DossierStatus.PR_OPEN
-                        linked.pr_url = result.pr_url
-                        linked.pr_number = result.pr_number
-                        with suppress(Exception):
-                            dossier_store.save(linked)
-
-            # Best-effort relay back into the spokesperson thread. Only fires
-            # for Decisions whose raw payload has spike_source +
-            # thread_id (set by the TS-side createSpikeDecision). Never
-            # raises — relay failure must not block the EXECUTED transition.
-            with suppress(Exception):
-                from minions.spokesperson.interview_relay import relay_spike_answer
-
-                relay_spike_answer(
-                    decision_id=str(decision.id),
-                    project=manifest.name,
-                    engineer_result=result,
+                        task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                if result.claim_violations and not dry_run:
+                    # #290: false claims twice. Keep the run, with its reason, so
+                    # the next sweep doesn't pay for the same false claims again;
+                    # the owner re-plans or answers instead.
+                    with suppress(Exception):
+                        engineer_runs_store.save(
+                            result,
+                            project=manifest.name,
+                            tenant_id=manifest.tenant_id,
+                            repo=manifest.source.repo,
+                        )
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=result.skip_reason or "engineer crew skipped",
+                    )
                 )
+                continue
 
-        outcomes.append(
-            ExecuteOutcome(
-                decision_id=str(decision.id),
-                project=decision.project,
-                status="executed",
-                pr_url=result.pr_url,
+            # Persist the engineer run + mark Decision EXECUTED. Mirror `minions
+            # implement` so dashboard + sync paths see the same state. Dry-run
+            # diagnostics must stay read-only; otherwise a diagnostic sweep can
+            # create an engineer_runs row that prevents the real sweep from
+            # picking the Decision up later.
+            if not dry_run:
+                with suppress(Exception):
+                    engineer_runs_store.save(
+                        result,
+                        project=manifest.name,
+                        tenant_id=manifest.tenant_id,
+                        repo=manifest.source.repo,
+                    )
+
+                if task is not None:
+                    with suppress(Exception):
+                        task_store.update_status(  # type: ignore[union-attr]
+                            task.id,
+                            "review",
+                            pr_url=result.pr_url,
+                            pr_number=result.pr_number,
+                        )
+                    if memory_store is not None:
+                        with suppress(Exception):
+                            _record_task_memory(memory_store, task, decision, result)
+
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.pr_url = result.pr_url
+                    if not has_tasks or _all_tasks_claimed(task_store, decision.id):  # type: ignore[arg-type]
+                        persisted.status = DecisionStatus.EXECUTED
+                    store.save(persisted)
+
+                # Dossier-specific: flip the linked draft to pr_open so
+                # ``minions dossier show`` reflects the in-flight PR.
+                if is_dossier_refresh_decision(decision) and dossier_store is not None:
+                    draft_id = draft_id_from_decision(decision)
+                    if draft_id:
+                        linked = dossier_store.get(draft_id)
+                        if linked is not None:
+                            from minions.models.dossier import DossierStatus
+
+                            linked.status = DossierStatus.PR_OPEN
+                            linked.pr_url = result.pr_url
+                            linked.pr_number = result.pr_number
+                            with suppress(Exception):
+                                dossier_store.save(linked)
+
+                # Best-effort relay back into the spokesperson thread. Only fires
+                # for Decisions whose raw payload has spike_source +
+                # thread_id (set by the TS-side createSpikeDecision). Never
+                # raises — relay failure must not block the EXECUTED transition.
+                with suppress(Exception):
+                    from minions.spokesperson.interview_relay import relay_spike_answer
+
+                    relay_spike_answer(
+                        decision_id=str(decision.id),
+                        project=manifest.name,
+                        engineer_result=result,
+                    )
+
+            outcomes.append(
+                ExecuteOutcome(
+                    decision_id=str(decision.id),
+                    project=decision.project,
+                    status="executed",
+                    pr_url=result.pr_url,
+                )
             )
-        )
-        successful += 1
+            successful += 1
 
     return ExecuteApprovedReport(
         started_at=started,

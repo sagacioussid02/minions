@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
 import {
   getAgentProfile,
+  listAgentWork,
   listActiveAgents,
   listTasksForProject,
 } from "@/lib/queries";
@@ -33,17 +33,12 @@ export default async function RosterDetailPage({
     : [];
 
   const profile = await getAgentProfile(id);
+  const work = await listAgentWork(id);
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 border-b border-[var(--line)] px-6 py-2 text-xs">
         <div className="flex items-center gap-3">
-          <Link
-            href="/hq"
-            className="font-mono text-sm tracking-tight text-[var(--accent)]"
-          >
-            ⌬ minions
-          </Link>
           <Link
             href="/hq/roster"
             className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -54,10 +49,9 @@ export default async function RosterDetailPage({
             /{agent.display_name ?? agent.role}
           </span>
         </div>
-        <HeartbeatDot />
-      </header>
+      </nav>
       <main className="relative flex-1 px-6 py-6">
-        <RosterDetail agent={agent} tasks={tasks} profile={profile} />
+        <RosterDetail agent={agent} tasks={tasks} profile={profile} work={work} />
       </main>
     </div>
   );
