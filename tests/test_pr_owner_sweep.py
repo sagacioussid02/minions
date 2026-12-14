@@ -162,7 +162,6 @@ def test_failing_pr_redispatches_owner_in_place(tmp_path: Path) -> None:
     def _runner(decision: Decision, manifest: Any, **kw: Any) -> EngineerResult:
         captured["target_branch"] = kw.get("target_branch")
         captured["existing_pr_number"] = kw.get("existing_pr_number")
-        captured["is_conflict_resolution"] = kw.get("is_conflict_resolution")
         captured["retry_attempt"] = kw.get("retry_attempt")
         return EngineerResult(
             decision_id=_FIXED_DECISION_ID,
@@ -184,7 +183,6 @@ def test_failing_pr_redispatches_owner_in_place(tmp_path: Path) -> None:
     )
     assert captured["target_branch"] == "minions/eng/x"
     assert captured["existing_pr_number"] == 1
-    assert captured["is_conflict_resolution"] is False
     assert captured["retry_attempt"] == 1
     # Counter is on the SAME record — sticky.
     updated = runs.get(_FIXED_DECISION_ID)

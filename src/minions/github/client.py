@@ -392,6 +392,67 @@ class GitHubClient:
                 return
             raise
 
+    # ---- Git data (merge commits; see crews/branch_update.py) ----
+
+    def get_merge_base(self, *, base: str, head: str) -> str:
+        r = self._request("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+        return str(r.json()["merge_base_commit"]["sha"])
+
+    def get_commit_tree_sha(self, commit_sha: str) -> str:
+        r = self._request("GET", f"/repos/{self.repo}/git/commits/{commit_sha}")
+        return str(r.json()["tree"]["sha"])
+
+    def get_tree_entries(self, commit_sha: str) -> dict[str, tuple[str, str]]:
+        """``{path: (mode, sha)}`` for every file at ``commit_sha``."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/git/trees/{self.get_commit_tree_sha(commit_sha)}",
+            params={"recursive": "1"},
+        )
+        body = r.json()
+        if body.get("truncated"):
+            raise GitHubError(f"tree of {commit_sha} is too large to list")
+        return {
+            item["path"]: (item["mode"], item["sha"])
+            for item in body.get("tree", [])
+            if item.get("type") != "tree"
+        }
+
+    def get_blob(self, sha: str) -> bytes:
+        r = self._request("GET", f"/repos/{self.repo}/git/blobs/{sha}")
+        return base64.b64decode(r.json()["content"])
+
+    def create_tree(self, *, base_tree: str, entries: list[dict[str, str | None]]) -> str:
+        r = self._request(
+            "POST",
+            f"/repos/{self.repo}/git/trees",
+            json={"base_tree": base_tree, "tree": entries},
+        )
+        return str(r.json()["sha"])
+
+    def create_commit(self, *, message: str, tree: str, parents: list[str]) -> str:
+        r = self._request(
+            "POST",
+            f"/repos/{self.repo}/git/commits",
+            json={"message": message, "tree": tree, "parents": parents},
+        )
+        return str(r.json()["sha"])
+
+    def update_branch_ref(self, *, branch: str, sha: str) -> None:
+        """Fast-forward ``branch`` to ``sha``. Refuses protected branches."""
+        self._check_not_protected(branch, operation="update_branch_ref")
+        self._request(
+            "PATCH",
+            f"/repos/{self.repo}/git/refs/heads/{branch}",
+            json={"sha": sha, "force": False},
+        )
+
+    def list_commits_ahead_of(self, *, base: str, head: str) -> list[dict[str, Any]]:
+        """Commits on ``head`` that ``base`` does not have (at most 250)."""
+        r = self._request("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+        commits: list[dict[str, Any]] = r.json().get("commits", [])
+        return commits
+
     def list_branches(self, *, prefix: str | None = None) -> list[BranchRef]:
         """List branches in the repo, optionally filtered by name prefix.
 

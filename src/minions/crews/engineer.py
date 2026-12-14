@@ -162,15 +162,16 @@ _MINIONS_RUN_ID_TRAILER = re.compile(r"^Minions-Run-Id:\s*\S+\s*$", re.MULTILINE
 
 
 def _branch_has_operator_commits(github: GitHubClient, branch: str) -> bool:
-    """True iff any commit on ``branch`` lacks our ``Minions-Run-Id`` trailer.
+    """True iff a commit this branch adds lacks our ``Minions-Run-Id`` trailer.
 
     The engineer crew + branch sweeper share this rule: a single
     operator-authored commit (no trailer) makes the branch off-limits
     forever. Prevents the in-place fix path from clobbering manual
-    operator edits.
+    operator edits. Only commits ahead of the default branch count: the
+    history the branch shares with it is full of other people's commits.
     """
     try:
-        commits = github.list_branch_commits(branch=branch, limit=100)
+        commits = github.list_commits_ahead_of(base=github.get_default_branch(), head=branch)
     except Exception:  # noqa: BLE001 — refuse to act on uncertain state
         return True
     for c in commits:
