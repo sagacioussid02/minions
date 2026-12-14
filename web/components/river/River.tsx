@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { describe, deepLinks } from "@/lib/activity-renderer";
+import { eventEvidence, type EventEvidence } from "@/lib/evidence";
 import { type ActivityEvent } from "@/lib/schemas";
 import { prettyRole, tierFor } from "@/lib/roles";
 import {
@@ -161,12 +162,14 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
       : "truncate text-[var(--text-primary)]";
   const links = deepLinks(event);
   const ts = format(new Date(event.ts), "HH:mm:ss");
+  const evidence = eventEvidence(event);
   return (
     <li
-      className={`row-in flex items-center gap-3 px-4 py-2 text-sm ${
+      className={`row-in px-4 py-2 text-sm ${
         missedRitual ? "border-l-2 border-rose-500 bg-rose-50/70" : ""
       }`}
     >
+      <div className="flex items-center gap-3">
       <span className="w-20 shrink-0 font-mono text-xs text-[var(--text-muted)]">
         {ts}
       </span>
@@ -199,7 +202,58 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
           ),
         )}
       </span>
+      </div>
+      {evidence && <EvidencePanel evidence={evidence} />}
     </li>
+  );
+}
+
+/**
+ * "Show me why" (#347 Phase 2): the evidence behind a feed claim, derived
+ * by lib/evidence.ts from the event row itself. What the payload does not
+ * carry is listed as missing — the gap is shown, never filled in.
+ */
+function EvidencePanel({ evidence }: { evidence: EventEvidence }) {
+  return (
+    <details className="group ml-24 mt-1">
+      <summary className="cursor-pointer text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--accent)]">
+        Show me why
+      </summary>
+      <div className="mt-1.5 rounded-md border border-[var(--line)] bg-[var(--bg-elevated)]/60 px-3 py-2">
+        <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+          {evidence.title}
+        </div>
+        {evidence.items.length > 0 && (
+          <dl className="mt-1 flex flex-col gap-1">
+            {evidence.items.map((item, i) => (
+              <div key={i} className="flex gap-2 text-xs">
+                <dt className="w-24 shrink-0 text-[var(--text-muted)]">{item.label}</dt>
+                <dd className="min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                  {item.href ? (
+                    <a
+                      href={item.href}
+                      {...(item.href.startsWith("http")
+                        ? { target: "_blank", rel: "noreferrer" }
+                        : {})}
+                      className="text-[var(--accent)] hover:underline"
+                    >
+                      {item.value}
+                    </a>
+                  ) : (
+                    item.value
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {evidence.missing.length > 0 && (
+          <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+            Not recorded: {evidence.missing.join("; ")}.
+          </p>
+        )}
+      </div>
+    </details>
   );
 }
 
