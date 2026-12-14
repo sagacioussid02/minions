@@ -165,7 +165,7 @@ function primaryOwner(card: SprintCard): string | null {
   return best;
 }
 
-const CLOSED_REVIEW_STATES = new Set(["closed", "superseded"]);
+const CLOSED_REVIEW_STATES = new Set(["closed", "superseded", "rejected", "timed_out"]);
 
 const WINDOW_VALUES = new Set<SprintWindow>(WINDOW_OPTIONS.map((o) => o.value));
 
@@ -485,7 +485,7 @@ function FilterRow({
           checked={showClosed}
           onChange={(e) => onShowClosedChange(e.target.checked)}
         />
-        <span>Show closed/superseded</span>
+        <span>Show closed/rejected</span>
       </label>
     </div>
   );
@@ -1672,8 +1672,11 @@ function toneForReview(status: SprintCard["review_status"]): "success" | "warn" 
       return "success";
     case "changes_requested":
       return "danger";
+    case "rejected":
+      return "danger";
     case "superseded":
     case "closed":
+    case "timed_out":
     case "fix_queued":
     case "needs_operator":
       return "warn";
