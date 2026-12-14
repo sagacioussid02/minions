@@ -226,6 +226,10 @@ export const SprintReviewStatusSchema = z.enum([
   "merged",
   "superseded",
   "closed",
+  // #260: a proposal the owner rejected, or one that expired unanswered.
+  // Closed states: listed under "Show closed", never on the default board.
+  "rejected",
+  "timed_out",
 ]);
 export type SprintReviewStatus = z.infer<typeof SprintReviewStatusSchema>;
 
@@ -330,6 +334,8 @@ export const SprintCardSchema = z.object({
   // pr_state these are the card's only state sources — no cached label.
   decision_status: z.string(),
   resolved_at: z.string().datetime().nullable(),
+  // The reason recorded when the Decision was rejected or timed out (#260).
+  resolved_reason: z.string().nullable(),
   pr_state: z.string().nullable(),
   column: SprintColumnSchema,
   type: z.string(),

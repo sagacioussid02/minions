@@ -1116,6 +1116,7 @@ export async function listSprintBoard(
       d.risk,
       d.created_at,
       d.resolved_at,
+      NULLIF(d.payload->>'resolved_reason', '') AS resolved_reason,
       COALESCE(d.payload->>'summary', '(no summary)') AS summary,
       d.payload->>'rationale' AS rationale,
       d.payload->>'diff_or_plan' AS diff_or_plan,
@@ -1154,7 +1155,10 @@ export async function listSprintBoard(
       (d.payload ? 'critique') AS has_devils_advocate,
       CASE
         WHEN d.status = 'pending' THEN 'awaiting_you'
-        WHEN d.status IN ('rejected', 'timed_out') THEN NULL
+        -- #260: a rejected or expired proposal is closed, not gone. It sits
+        -- in Done with a Rejected/Expired state, which the board lists only
+        -- under "Show closed", so the owner can see what they turned down.
+        WHEN d.status IN ('rejected', 'timed_out') THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'merged' THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'closed' THEN 'done'
         WHEN d.status = 'executed' AND er.payload->>'ci_conclusion' = 'failure' THEN 'in_progress'
@@ -1255,6 +1259,7 @@ export async function listSprintBoard(
     risk: "low" | "medium" | "high";
     created_at: Date;
     resolved_at: Date | null;
+    resolved_reason: string | null;
     summary: string;
     rationale: string | null;
     diff_or_plan: string | null;
@@ -1331,8 +1336,11 @@ export async function listSprintBoard(
       // subtasks are done). Decisions in pre-execution states keep their
       // decision-derived column; once subtasks exist they drive placement.
       const cardTasks = tasksByDecision.get(r.decision_id) ?? [];
+      const closedUnexecuted =
+        r.decision_status === "rejected" || r.decision_status === "timed_out";
       const column: SprintColumn =
         decisionColumn === "awaiting_you" ||
+        closedUnexecuted ||
         cardTasks.length === 0 ||
         // A terminal PR state is the card's one source of truth (#228):
         // subtask status must not pull a merged/closed story out of Done.
@@ -1355,6 +1363,8 @@ export async function listSprintBoard(
         r.pr_number !== null;
       const proposerRole = r.proposer_role ?? "system";
       const review = sprintReviewState({
+        decision_status: r.decision_status,
+        resolved_reason: r.resolved_reason,
         column: r.column,
         ci_conclusion: r.ci_conclusion,
         explicit_review_status: r.explicit_review_status,
@@ -1374,6 +1384,7 @@ export async function listSprintBoard(
         project: r.project,
         decision_status: r.decision_status,
         resolved_at: r.resolved_at ? r.resolved_at.toISOString() : null,
+        resolved_reason: r.resolved_reason,
         pr_state: r.pr_state,
         column,
         type: r.type,
@@ -1640,6 +1651,8 @@ function sprintWindowBounds(window: SprintWindow): {
 }
 
 export function sprintReviewState(input: {
+  decision_status?: string | null;
+  resolved_reason?: string | null;
   column: SprintColumn | null;
   ci_conclusion: string | null;
   explicit_review_status: string | null;
@@ -1659,6 +1672,21 @@ export function sprintReviewState(input: {
   lastAction: string;
   reviewers: SprintReviewer[];
 } {
+  // #260: a proposal that was never approved has no PR and no review; its
+  // Decision's own resolution is the whole story.
+  if (input.decision_status === "rejected" || input.decision_status === "timed_out") {
+    const rejected = input.decision_status === "rejected";
+    const reason = input.resolved_reason?.trim();
+    return {
+      status: rejected ? "rejected" : "timed_out",
+      label: rejected ? "Rejected" : "Expired",
+      lastAction: rejected
+        ? `Rejected by the owner${reason ? `: ${reason}` : "."}`
+        : `Expired before anyone approved it${reason ? ` (${reason})` : "."}`,
+      reviewers: [],
+    };
+  }
+
   // Terminal PR states win over the stored review status (#228): the
   // payload's review_status is written at review time and is not updated
   // when the PR later merges or closes, so letting it take precedence
