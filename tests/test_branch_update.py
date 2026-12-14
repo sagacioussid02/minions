@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from minions.approval.store import DecisionStore
-from minions.crews.branch_update import Hunk, update_branch_with_base
+from minions.crews.branch_update import Hunk, llm_resolver, update_branch_with_base
 from minions.crews.engineer import _branch_has_operator_commits
 from minions.crews.engineer_runs_store import EngineerRunStore
 from minions.questions.store import QuestionStore
@@ -166,6 +166,25 @@ def test_dry_run_reads_only_and_never_calls_the_model() -> None:
     result = _update(repo, resolver=resolver, dry_run=True)
     assert result.resolved_files == ["app.py"]
     assert repo.pushed == []
+
+
+def test_resolver_asks_about_the_block_and_reads_the_answer(monkeypatch: Any) -> None:
+    prompts: list[str] = []
+    answers = ['Sure:\n{"replacements": ["    return 1"]}', '{"replacements": null}', "no"]
+
+    class _LLM:
+        def call(self, prompt: str) -> str:
+            prompts.append(prompt)
+            return answers[len(prompts) - 1]
+
+    monkeypatch.setattr("minions.llm.llm_for_role", lambda *a, **k: _LLM())
+    resolve = llm_resolver(record=_record(), api_key="k")
+    hunk = Hunk(ours="ours\n", ancestor="", theirs="theirs\n", before="def f():\n")
+    assert resolve("app.py", [hunk]) == ["    return 1"]
+    assert "ours" in prompts[0]
+    assert "theirs" in prompts[0]
+    assert resolve("app.py", [hunk]) is None
+    assert resolve("app.py", [hunk]) is None
 
 
 def _sweep(tmp_path: Path, repo: _Repo, **record: Any):
