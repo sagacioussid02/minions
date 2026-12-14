@@ -1,0 +1,140 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// Issue #287 (part D): a tenant owner has one place for everything their
+// crew is waiting on them for — sprint approvals, escalations, questions.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+const React = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    Date,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+function marker(name) {
+  function Marker(props) {
+    return React.createElement("div", { "data-marker": name, "data-props": JSON.stringify(props ?? {}) });
+  }
+  Marker.displayName = `Marker(${name})`;
+  return Marker;
+}
+function Link(p) {
+  return React.createElement("a", { href: p.href, className: p.className }, p.children);
+}
+const link = { __esModule: true, default: Link };
+
+const inbox = load("lib/decisions-inbox.ts");
+const TID = "00000000-0000-0000-0000-000000000001";
+
+function question(over) {
+  return {
+    id: "q1", project: "demo-site", asker_role: "product_owner", asker_agent_id: "po@demo-site",
+    target_role: "owner", question: "Ship the pricing page first?", context: null,
+    related_decision_id: null, related_pr_url: null, status: "asked",
+    created_at: "2026-12-13T10:00:00.000Z", escalated_at: null, ...over,
+  };
+}
+
+test("approvals read the tenant's pending, non-dry-run decisions", async () => {
+  let seen = null;
+  const db = async (strings, ...values) => {
+    seen = { text: strings.join("?"), values };
+    return [{ decision_id: "d7", project: "demo-site", summary: "Sprint 7", sprint_number: 7, risk: "low", created_at: new Date("2026-12-13T09:00:00Z") }];
+  };
+  const rows = await inbox.listPendingApprovals(db, TID);
+  assert.match(seen.text, /tenant_id = \?::uuid AND status = 'pending'/);
+  assert.match(seen.text, /NOT LIKE '%\[DRY RUN\]%'/);
+  assert.deepEqual(seen.values, [TID]);
+  assert.equal(rows[0].created_at, "2026-12-13T09:00:00.000Z");
+});
+
+test("an approval links to its project and sprint on the board", () => {
+  assert.equal(inbox.approvalHref({ project: "demo-site", sprint_number: 7 }), "/hq/sprint?project=demo-site&sprint=7");
+  assert.equal(inbox.approvalHref({ project: "my site", sprint_number: null }), "/hq/sprint?project=my%20site");
+});
+
+test("escalations are split out from ordinary questions", () => {
+  const { escalations, questions } = inbox.splitQuestions([
+    question({ id: "a" }),
+    question({ id: "b", status: "escalated" }),
+    question({ id: "c", status: "open" }),
+  ]);
+  assert.deepEqual(escalations.map((q) => q.id), ["b"]);
+  assert.deepEqual(questions.map((q) => q.id), ["a", "c"]);
+});
+
+function page(tenant, approvals) {
+  return load("app/hq/decisions/page.tsx", {
+    "next/link": link,
+    "@/components/decisions/CrewQuestions": { CrewQuestions: marker("crew-questions") },
+    "@/lib/db": { sql: () => async () => [] },
+    "@/lib/decisions-inbox": { ...inbox, listPendingApprovals: async () => approvals },
+    "@/lib/tenant": { getCurrentTenant: async () => tenant },
+  });
+}
+
+test("a tenant's Decisions page has approvals, then the crew's escalations and questions", async () => {
+  const html = renderToStaticMarkup(
+    await page({ tenant_id: TID, founder: false }, [
+      { decision_id: "d7", project: "demo-site", summary: "Sprint 7: pricing page", sprint_number: 7, risk: "low", created_at: "2026-12-13T09:00:00.000Z" },
+    ]).default(),
+  );
+  assert.match(html, /<h1[^>]*>Decisions<\/h1>/);
+  assert.match(html, /id="approvals"[^>]*data-count="1"/);
+  assert.match(html, /Sprint 7: pricing page/);
+  assert.match(html, /href="\/hq\/sprint\?project=demo-site&amp;sprint=7"[^>]*>Review &amp; approve/);
+  assert.match(html, /data-marker="crew-questions"/);
+  assert.ok(html.indexOf('id="approvals"') < html.indexOf("crew-questions"));
+});
+
+test("an empty Decisions page says nothing is waiting", async () => {
+  const html = renderToStaticMarkup(await page({ tenant_id: TID, founder: false }, []).default());
+  assert.match(html, /Nothing waiting on your approval\./);
+});
+
+test("the founder's questions stay on the Operator page", async () => {
+  const html = renderToStaticMarkup(await page({ tenant_id: TID, founder: true }, []).default());
+  assert.doesNotMatch(html, /crew-questions/);
+  assert.match(html, /href="\/admin#questions"/);
+});
+
+function crewQuestions(data) {
+  return load("components/decisions/CrewQuestions.tsx", {
+    "@tanstack/react-query": { useQuery: () => ({ data, isError: false, isLoading: false }) },
+    "@/components/crew/QuestionsInbox": { AnswerForm: marker("answer-form") },
+    "@/lib/decisions-inbox": inbox,
+  });
+}
+
+test("escalations and questions each get a section with an answer form per item", () => {
+  const m = crewQuestions({ questions: [question({ id: "a" }), question({ id: "b", status: "escalated" }), question({ id: "c" })] });
+  const html = renderToStaticMarkup(React.createElement(m.CrewQuestions));
+  assert.match(html, /id="escalations"[^>]*data-count="1"/);
+  assert.match(html, /id="questions"[^>]*data-count="2"/);
+  assert.equal((html.match(/data-marker="answer-form"/g) ?? []).length, 3);
+  assert.ok(html.indexOf('id="escalations"') < html.indexOf('id="questions"'));
+});
+
+test("with nothing asked, both sections say so", () => {
+  const html = renderToStaticMarkup(React.createElement(crewQuestions({ questions: [] }).CrewQuestions));
+  assert.match(html, /Nothing escalated to you\./);
+  assert.match(html, /No questions waiting on you\./);
+});
+
+test("Decisions is in the console nav for everyone", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "components/shell/ConsoleShell.tsx"), "utf8");
+  assert.match(src, /\["\/hq\/decisions", "Decisions"\]/);
+});

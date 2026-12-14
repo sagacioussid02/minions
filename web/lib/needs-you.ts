@@ -31,11 +31,10 @@ export type NeedsYou = {
 
 /**
  * Where "Questions for you" lives (#287): the platform operator answers on
- * the Operator page; a tenant owner on the Crew page, until tenants get
- * their own decisions surface.
+ * the Operator page; a tenant owner on the Decisions page.
  */
 export function questionsInboxHref(isFounder: boolean): string {
-  return isFounder ? "/admin#questions" : "/hq/crew#questions";
+  return isFounder ? "/admin#questions" : "/hq/decisions#questions";
 }
 
 export type QuestionsWaiting = {
