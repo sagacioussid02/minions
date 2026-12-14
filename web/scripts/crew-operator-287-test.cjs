@@ -54,6 +54,8 @@ function crewPage(tenant, jobsSeen) {
       recentJobs: async (_db, tid) => { jobsSeen.push(tid); return []; },
     },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
+    "@/components/war-room/DeclareWarRoomForm": { DeclareWarRoomForm: marker("declare-war-room") },
+    "@/lib/war-room": { warRoomEnabled: () => false, getLiveWarRoom: async () => null, warRoomProjects: async () => [] },
   });
 }
 
@@ -108,6 +110,7 @@ test("a tenant owner is sent back to HQ from the Operator page and its layout", 
     "next/navigation": navigation,
     "@/components/shell/ConsoleShell": { ConsoleShell: marker("shell") },
     "@/lib/tenant": { getCurrentTenant: async () => TENANT },
+    "@/components/war-room/WarRoomSlot": { WarRoomSlot: () => null },
   });
   await assert.rejects(layout.default({ children: null }), (e) => e instanceof Redirect && e.message === "/hq");
 });
@@ -117,6 +120,7 @@ test("the Operator pages keep the console header", async () => {
     "next/navigation": navigation,
     "@/components/shell/ConsoleShell": { ConsoleShell: marker("shell") },
     "@/lib/tenant": { getCurrentTenant: async () => FOUNDER },
+    "@/components/war-room/WarRoomSlot": { WarRoomSlot: () => null },
   });
   const html = renderToStaticMarkup(await layout.default({ children: React.createElement("p", null, "page") }));
   assert.match(html, /data-marker="shell" data-props="\{&quot;isFounder&quot;:true\}"/);

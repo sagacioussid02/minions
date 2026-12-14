@@ -1,0 +1,63 @@
+# War Room mode — design
+
+## D1. The record
+
+One `war_rooms` row per declaration (migration `0038_war_rooms.sql`):
+`id`, `tenant_id` (UUID, RLS like every tenant table), `project`, `outcome`,
+`ends_at`, `status` (`active` | `ended`), `declared_by`, `created_at`,
+`ended_at`, `end_reason`.
+
+- **At most one active war room per tenant** (partial unique index on
+  `tenant_id WHERE status = 'active'`), per the v1 scope.
+- **Live** means `status = 'active' AND ends_at > now()`. An expired time box
+  needs no sweep to stop the war room: every reader checks `ends_at`. A
+  later sweep marks it `ended` with `end_reason = 'time box ran out'` for the
+  record (chunk 3).
+- Python follows the store pattern: `war_room/store.py` (interface + JSON),
+  `store_postgres.py`, `store_factory.py`. The web reads and writes the
+  table directly, tenant-filtered, like every other HQ mutation.
+
+## D2. Priority is its own field
+
+Decisions already carry `priority: p1 | p2 | p3`, derived from the
+requesting role. War-room priority is a different axis (relation to the
+declared outcome), so it gets its own field, `war_room_priority: p0 | p1 |
+p2 | null`, on Decisions, Questions and Tasks. It is stamped at creation
+(like `tenant_id`, PR #176 discipline) and never inferred later: work created
+outside a war room stays `null`. The GitHub label is derived from it.
+
+## D3. Who labels
+
+The planning crew, when a war room is live on its project, gets the outcome
+in its brief and labels each item it proposes: P0 if it delivers the
+outcome, P1 if it unblocks a P0, P2 otherwise. A deterministic check refuses
+a plan whose P0 items don't mention the outcome's subject, so labels can't
+be handed out freely. P2 items are filed but not executed while the war room
+is live.
+
+## D4. Cadence
+
+While live: a planning job is queued on every merge of a P0/P1 PR and on
+every new blocker question (deduplicated per hour), instead of the weekly
+tick; the digest job runs at 08:00 and 16:00 in the owner's timezone. The
+weekly schedule is untouched, so ending the war room restores it with no
+state to unwind.
+
+## D5. Fan-out
+
+`execute_approved` claims up to N (default 3) independent P0/P1 items at once
+for the war-room project, where independent means no shared files in the
+plan. Spend caps apply to the sum.
+
+## D6. UI
+
+- **Banner** (every `/hq` and `/admin` page): outcome, project, time left,
+  P0/P1 counts, and an "End" control for the owner.
+- **Declare**: a form on the Crew page (project, outcome, time box of 24 h,
+  48 h, 72 h or 7 days).
+- **Labels**: P0/P1/P2 chips on Sprint and Decisions cards.
+- **Parking lot**: a list on the Crew page, shown after the war room ends.
+
+Until the crew honours a war room (chunks 2–3), declaring one is behind the
+web flag `MINIONS_WAR_ROOM=1`, so beta users never see a control that does
+nothing.

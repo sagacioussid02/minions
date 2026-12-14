@@ -1,0 +1,172 @@
+/**
+ * War Room mode (#178, openspec/changes/war-room-mode).
+ *
+ * The owner declares one outcome on one project for a time box; the crew
+ * treats it as the top priority until it ends. This file is the web side of
+ * chunk 1: read the live war room, declare one, end it. It mirrors
+ * `minions.war_room` (Python): one active war room per tenant, and a room is
+ * live only while `status = 'active' AND ends_at > now()`, so an expired
+ * time box needs no sweep.
+ *
+ * Declaring and the banner sit behind `MINIONS_WAR_ROOM=1` until the crew
+ * honours a war room (later chunks).
+ */
+
+import type { NeonQueryFunction } from "@neondatabase/serverless";
+
+type Db = NeonQueryFunction<false, false>;
+
+export const TIME_BOXES_HOURS = [24, 48, 72, 168] as const;
+export const DEFAULT_TIME_BOX_HOURS = 48;
+export const OUTCOME_MAX = 200;
+
+export type WarRoom = {
+  id: string;
+  project: string;
+  outcome: string;
+  ends_at: string;
+  created_at: string;
+  declared_by: string;
+};
+
+export type DeclareInput = { project: string; outcome: string; hours: number };
+
+/** The feature flag: on only when `MINIONS_WAR_ROOM=1`. */
+export function warRoomEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.MINIONS_WAR_ROOM === "1";
+}
+
+/** One line, trimmed, at most OUTCOME_MAX characters (same rule as Python). */
+export function normaliseOutcome(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Check a declare request body. `projects` is the tenant's own project list:
+ * a war room can only target one of them.
+ */
+export function validateDeclare(
+  body: unknown,
+  projects: readonly string[],
+): { ok: true; value: DeclareInput } | { ok: false; error: string } {
+  if (!body || typeof body !== "object") return { ok: false, error: "body must be a JSON object" };
+  const b = body as Record<string, unknown>;
+  if (typeof b.project !== "string" || !projects.includes(b.project)) {
+    return { ok: false, error: "project must be one of your projects" };
+  }
+  if (typeof b.outcome !== "string") return { ok: false, error: "outcome is required" };
+  const outcome = normaliseOutcome(b.outcome);
+  if (!outcome) return { ok: false, error: "outcome is required" };
+  if (outcome.length > OUTCOME_MAX) {
+    return { ok: false, error: `outcome must be at most ${OUTCOME_MAX} characters` };
+  }
+  const hours = b.hours === undefined ? DEFAULT_TIME_BOX_HOURS : b.hours;
+  if (typeof hours !== "number" || !(TIME_BOXES_HOURS as readonly number[]).includes(hours)) {
+    return { ok: false, error: `hours must be one of ${TIME_BOXES_HOURS.join(", ")}` };
+  }
+  return { ok: true, value: { project: b.project, outcome, hours } };
+}
+
+/** "36h 12m left", "12m left", "under a minute left", or "time box ran out". */
+export function timeLeft(endsAt: string | Date, now: Date = new Date()): string {
+  const ms = new Date(endsAt).getTime() - now.getTime();
+  if (!(ms > 0)) return "time box ran out";
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 1) return "under a minute left";
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return h > 0 ? `${h}h ${m}m left` : `${m}m left`;
+}
+
+/** The tenant's live war room, or null. */
+export async function getLiveWarRoom(db: Db, tenantId: string): Promise<WarRoom | null> {
+  const rows = (await db`
+    SELECT id::text AS id, project, outcome, ends_at, created_at, declared_by
+    FROM war_rooms
+    WHERE tenant_id = ${tenantId} AND status = 'active' AND ends_at > NOW()
+    ORDER BY created_at DESC
+    LIMIT 1
+  `) as Array<Omit<WarRoom, "ends_at" | "created_at"> & { ends_at: string | Date; created_at: string | Date }>;
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    ...r,
+    ends_at: new Date(r.ends_at).toISOString(),
+    created_at: new Date(r.created_at).toISOString(),
+  };
+}
+
+/** Projects a war room can target: the tenant's onboarded projects (plus, for
+ *  the founder, projects that only exist in YAML but have decisions). */
+export async function warRoomProjects(db: Db, tenantId: string, founder: boolean): Promise<string[]> {
+  const rows = (founder
+    ? await db`
+        SELECT DISTINCT project FROM (
+          SELECT COALESCE(manifest_json->>'name', project) AS project
+          FROM tenant_projects WHERE tenant_id = ${tenantId}
+          UNION ALL
+          SELECT project FROM decisions WHERE tenant_id = ${tenantId}
+        ) p
+        WHERE project IS NOT NULL AND project <> ''
+      `
+    : await db`
+        SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
+        FROM tenant_projects WHERE tenant_id = ${tenantId}
+      `) as Array<{ project: string | null }>;
+  return rows
+    .map((r) => r.project)
+    .filter((p): p is string => Boolean(p))
+    .sort();
+}
+
+export type DeclareResult = { ok: true; room: WarRoom } | { ok: false; conflict: true };
+
+/**
+ * Declare a war room. An expired-but-still-active row is ended first ("time
+ * box ran out"); a live one makes this a conflict (one per tenant, enforced by
+ * the partial unique index too).
+ */
+export async function declareWarRoom(
+  db: Db,
+  tenantId: string,
+  input: DeclareInput,
+  declaredBy: string,
+): Promise<DeclareResult> {
+  await db`
+    UPDATE war_rooms
+    SET status = 'ended', ended_at = NOW(), end_reason = 'time box ran out'
+    WHERE tenant_id = ${tenantId} AND status = 'active' AND ends_at <= NOW()
+  `;
+  const id = crypto.randomUUID();
+  try {
+    const rows = (await db`
+      INSERT INTO war_rooms (id, tenant_id, project, outcome, ends_at, declared_by)
+      VALUES (${id}, ${tenantId}, ${input.project}, ${input.outcome},
+              NOW() + make_interval(hours => ${input.hours}), ${declaredBy})
+      RETURNING id::text AS id, project, outcome, ends_at, created_at, declared_by
+    `) as Array<{ id: string; project: string; outcome: string; ends_at: string | Date; created_at: string | Date; declared_by: string }>;
+    const r = rows[0];
+    return {
+      ok: true,
+      room: { ...r, ends_at: new Date(r.ends_at).toISOString(), created_at: new Date(r.created_at).toISOString() },
+    };
+  } catch (err) {
+    if (isUniqueViolation(err)) return { ok: false, conflict: true };
+    throw err;
+  }
+}
+
+/** End the tenant's active war room. Returns false when none was active. */
+export async function endWarRoom(db: Db, tenantId: string, reason: string): Promise<boolean> {
+  const rows = (await db`
+    UPDATE war_rooms
+    SET status = 'ended', ended_at = NOW(), end_reason = ${reason}
+    WHERE tenant_id = ${tenantId} AND status = 'active'
+    RETURNING id
+  `) as unknown[];
+  return rows.length > 0;
+}
+
+export function isUniqueViolation(err: unknown): boolean {
+  return Boolean(err && typeof err === "object" && (err as { code?: unknown }).code === "23505");
+}

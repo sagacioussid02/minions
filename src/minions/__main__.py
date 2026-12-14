@@ -118,6 +118,11 @@ app.add_typer(questions_app, name="questions")
 app.add_typer(dossier_app, name="dossier")
 app.add_typer(backlog_app, name="backlog")
 app.add_typer(transcripts_app, name="transcripts")
+war_room_app = typer.Typer(
+    no_args_is_help=True,
+    help="War Room mode: a time-boxed push on one outcome (#178).",
+)
+app.add_typer(war_room_app, name="war-room")
 console = Console()
 
 
@@ -4324,3 +4329,78 @@ def db_backfill() -> None:
 
 if __name__ == "__main__":
     app()
+
+
+# ---- War Room mode (openspec war-room-mode, #178) -------------------------------------
+
+
+def _war_room_tenant(tenant: str | None) -> str:
+    """The tenant a war-room command acts for: ``--tenant``, else the founder."""
+    tid = tenant or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
+    if not tid:
+        rprint("[red]no tenant: pass --tenant or set MINIONS_FOUNDER_TENANT_ID[/red]")
+        raise typer.Exit(2)
+    return tid
+
+
+@war_room_app.command("status")
+def war_room_status(
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Show the live war room, if any, and the last few."""
+    from minions.war_room.store_factory import make_war_room_store
+
+    tid = _war_room_tenant(tenant)
+    store = make_war_room_store()
+    live = store.live(tid)
+    if live is None:
+        rprint("No war room is live.")
+    else:
+        rprint(f"[bold red]WAR ROOM[/bold red] on [bold]{live.project}[/bold]: {live.outcome}")
+        rprint(f"  ends {live.ends_at.isoformat()} · declared by {live.declared_by}")
+    for r in store.recent(tid, limit=5):
+        if live is not None and r.id == live.id:
+            continue
+        rprint(
+            f"  [dim]{r.created_at:%Y-%m-%d} {r.project}: {r.outcome} ({r.end_reason or r.status})[/dim]"
+        )
+
+
+@war_room_app.command("declare")
+def war_room_declare(
+    project: str = typer.Argument(..., help="Project the push is on."),
+    outcome: str = typer.Option(..., "--outcome", help="One line: what done looks like."),
+    hours: float = typer.Option(48, "--hours", help="Time box in hours (max 168)."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+    by: str = typer.Option("operator", "--by", help="Who declared it, for the record."),
+) -> None:
+    """Declare a war room on one project. Refused while another is live."""
+    from minions.war_room.models import WarRoom, WarRoomError, time_box_end
+    from minions.war_room.store_factory import make_war_room_store
+
+    tid = _war_room_tenant(tenant)
+    try:
+        room = WarRoom(
+            tenant_id=tid, project=project, outcome=outcome,
+            ends_at=time_box_end(hours), declared_by=by,
+        )  # fmt: skip
+        make_war_room_store().declare(room)
+    except (WarRoomError, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    rprint(f"[bold red]WAR ROOM[/bold red] declared on {project} until {room.ends_at.isoformat()}")
+
+
+@war_room_app.command("end")
+def war_room_end(
+    reason: str = typer.Option("ended by the owner", "--reason"),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """End the live war room; the weekly cadence resumes."""
+    from minions.war_room.store_factory import make_war_room_store
+
+    ended = make_war_room_store().end(_war_room_tenant(tenant), reason)
+    if ended is None:
+        rprint("No war room was active.")
+        return
+    rprint(f"War room on {ended.project} ended: {reason}")

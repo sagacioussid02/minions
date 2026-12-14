@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { ConsoleShell } from "@/components/shell/ConsoleShell";
+import { WarRoomSlot } from "@/components/war-room/WarRoomSlot";
 import { getCurrentTenant } from "@/lib/tenant";
 
 /**
@@ -13,6 +14,7 @@ export default async function AdminLayout({ children }: { children: React.ReactN
   return (
     <>
       <ConsoleShell isFounder />
+      <WarRoomSlot tenantId={tenant.tenant_id} />
       {children}
     </>
   );
