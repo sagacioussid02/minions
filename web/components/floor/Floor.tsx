@@ -20,10 +20,12 @@ import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { Avatar } from "@/components/Avatar";
 import { formatDistanceToNowStrict } from "date-fns";
 import { eventPhrase } from "@/lib/vocabulary";
+import { WorkList } from "@/components/agents/WorkList";
+import type { WorkLine } from "@/lib/agent-work";
 
 type AgentsResponse = { agents: AgentState[] };
 type LearnedFact = { fact: string; kind: string; confidence: "high" | "medium" | "low" };
-type MemoryResponse = { memory: AgentMemory[]; learned?: LearnedFact[] };
+type MemoryResponse = { memory: AgentMemory[]; learned?: LearnedFact[]; work?: WorkLine[] | null };
 
 const TREE_LEVELS = [
   {
@@ -841,6 +843,7 @@ function AgentInspector({
     initialData: { memory: [], learned: [] },
   });
   const learned = memory.data.learned ?? [];
+  const work = memory.data.work;
   const liveNowMs = useCurrentTime(refMs === null);
   const roleTierColor = `var(--color-role-${agent.role_tier})`;
   const displayName = agent.display_name?.trim() || prettyRole(agent.role);
@@ -863,7 +866,7 @@ function AgentInspector({
       onClick={onClose}
     >
       <section
-        className="w-full max-w-2xl rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="flex items-start justify-between gap-4">
@@ -1013,6 +1016,21 @@ function AgentInspector({
           ) : learned.length > 0 ? null : (
             <div className="mt-3 rounded-lg border border-dashed border-[var(--line)] bg-white/60 px-3 py-4 text-sm text-[var(--text-muted)]">
               No durable memory recorded for this agent yet.
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5">
+          <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Work
+          </div>
+          {work ? (
+            <WorkList work={work} />
+          ) : (
+            <div className="text-sm text-[var(--text-muted)]">
+              {work === null || memory.isError
+                ? "Couldn't load this crew member's work."
+                : "Loading…"}
             </div>
           )}
         </div>

@@ -2,6 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   getAgentProfile,
+  listAgentWork,
   listActiveAgents,
   listTasksForProject,
 } from "@/lib/queries";
@@ -32,6 +33,7 @@ export default async function RosterDetailPage({
     : [];
 
   const profile = await getAgentProfile(id);
+  const work = await listAgentWork(id);
 
   return (
     <div className="relative flex min-h-screen flex-col">
@@ -49,7 +51,7 @@ export default async function RosterDetailPage({
         </div>
       </nav>
       <main className="relative flex-1 px-6 py-6">
-        <RosterDetail agent={agent} tasks={tasks} profile={profile} />
+        <RosterDetail agent={agent} tasks={tasks} profile={profile} work={work} />
       </main>
     </div>
   );

@@ -139,6 +139,9 @@ class PostgresEngineerRunStore:
             skipped=result.skipped,
             skip_reason=result.skip_reason,
             dry_run=result.dry_run,
+            # The JSON store's default: without it no run had an owner, so no
+            # crew member's profile showed the work (#335).
+            owner_agent_id=result.owner_agent_id or f"engineer@{project}",
             pr_url_unverified=check_pr_url(result, project=project, repo=repo),
         )
         return self._upsert(record)
