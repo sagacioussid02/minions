@@ -52,6 +52,7 @@ class ScoreInputs:
     has_preflight: bool = True  # the project has install/test/lint commands
     has_charter: bool | None = None  # None: this codebase has no charters
     risky_paths: list[str] = field(default_factory=list)  # from the charter
+    demoted: bool = False  # recent acceptance is low: nothing starts unasked
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,9 @@ def decide(proposal: WorkProposal, manifest: Manifest, inputs: ScoreInputs) -> T
         cap("default_yes", "the project has no checks to run its change against")
     if IRREVERSIBLE.search(f"{proposal.title} {proposal.why_now}"):
         cap("default_yes", "closes or deletes something a PR can't bring back")
+
+    if inputs.demoted:
+        cap("default_yes", "too many recent proposals weren't accepted")
 
     by_score: Tier = (
         "auto" if value >= AUTO_AT else "default_yes" if value >= DEFAULT_YES_AT else "owner"

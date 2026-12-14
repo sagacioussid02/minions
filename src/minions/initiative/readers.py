@@ -64,6 +64,8 @@ def learning_facts_reader(tenant_id: str, project: str) -> Callable[[], list[Lea
                 "SELECT payload->>'fact', kind, role, created_at FROM agent_learning "
                 "WHERE tenant_id = %s AND project = %s AND superseded_by IS NULL "
                 "AND (expires_at IS NULL OR expires_at > NOW()) AND created_at > NOW() - %s "
+                # A declined proposal must not come back as a signal to propose.
+                "AND source_type <> 'initiative' "
                 "ORDER BY created_at DESC LIMIT 500",
                 (tenant_id, project, LEARNING_LOOKBACK),
             )

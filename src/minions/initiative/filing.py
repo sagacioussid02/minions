@@ -161,6 +161,7 @@ def file_proposal(
             has_preflight=score_inputs.has_preflight,
             has_charter=score_inputs.has_charter,
             risky_paths=score_inputs.risky_paths,
+            demoted=score_inputs.demoted,
         ),
     )
     item.score = verdict.score
