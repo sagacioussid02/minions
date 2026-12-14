@@ -4556,3 +4556,74 @@ def initiative_resume(
         rprint(f"Initiative resumed on {project}.")
     else:
         rprint(f"Initiative was not paused on {project}.")
+
+
+@initiative_app.command("signals")
+def initiative_signals(
+    project: str = typer.Argument(..., help="Project to collect signals for."),
+    tree: bool = typer.Option(
+        False, "--tree/--no-tree", help="Clone or use the working tree (enables the TODO scan)."
+    ),
+    checks: bool = typer.Option(
+        False,
+        "--checks/--no-checks",
+        help="Also run the project's install, typecheck and lint (slow; needs --tree).",
+    ),
+) -> None:
+    """Collect initiative signals for one project. Read-only: no LLM calls, no writes."""
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.initiative.collect import CollectContext, collect_signals
+    from minions.initiative.collectors import DEFAULT_COLLECTORS
+    from minions.initiative.readers import (
+        dossier_reader,
+        health_samples_reader,
+        learning_facts_reader,
+    )
+    from minions.war_room.priority import tenant_for
+
+    manifests = [m for m in load_active_manifests(PROJECTS_DIR).values() if m.name == project]
+    if not manifests:
+        rprint(f"[red]no active project named {project}[/red]")
+        raise typer.Exit(1)
+    if len(manifests) > 1:
+        rprint(f"[red]{project} names more than one tenant's project; be specific[/red]")
+        raise typer.Exit(1)
+    m = manifests[0]
+    tid = tenant_for(m.tenant_id)
+    if tid is None:
+        rprint("[red]no tenant: set MINIONS_FOUNDER_TENANT_ID[/red]")
+        raise typer.Exit(2)
+    repo_root = None
+    if tree or checks:
+        from minions.working_tree import resolve_working_tree
+
+        repo_root = resolve_working_tree(m, cache_dir=REPO_ROOT / "data" / "repos")
+    run_checks = None
+    if checks and repo_root is not None:
+        from minions.preflight.runner import run_checks as _run_checks
+
+        root = repo_root
+
+        def run_checks() -> object:
+            return _run_checks(manifest=m, repo_clone=root)
+
+    ctx = CollectContext(
+        manifest=m,
+        tenant_id=tid,
+        gh=_open_github_client(m, required=False),
+        repo_root=repo_root,
+        health_samples=health_samples_reader(tid, m.name),
+        learning_facts=learning_facts_reader(tid, m.name),
+        dossier_markdown=dossier_reader(make_dossier_store(DOSSIER_DRAFTS_PATH), m.name, tid),
+        run_checks=run_checks,  # type: ignore[arg-type]
+    )
+    result = collect_signals(ctx, DEFAULT_COLLECTORS)
+    for s in sorted(result.signals, key=lambda s: (-s.strength, s.source)):
+        rprint(f"[bold]{s.source}[/bold] ({s.strength:.1f}) {s.title}")
+        for e in s.evidence[:3]:
+            quote = f" — {e.quote}" if e.quote else ""
+            rprint(f"    [dim]{e.id} {e.kind} {e.ref}{quote}[/dim]")
+    rprint("")
+    for r in result.reports:
+        state = r.error or (f"skipped: {r.skipped}" if r.skipped else f"{r.signals} signal(s)")
+        rprint(f"[dim]{r.name}: {state} ({r.seconds:g}s)[/dim]")

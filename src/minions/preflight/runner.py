@@ -33,6 +33,7 @@ import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from minions.preflight.autodetect import effective_config
 from minions.preflight.models import (
@@ -140,6 +141,61 @@ def run_preflight(
             finished_at=datetime.now(UTC),
             network_posture=config.network,
             steps=steps,
+            ok=ok,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+CheckStep = Literal["install", "typecheck", "build", "test", "lint"]
+
+
+def run_checks(
+    *,
+    manifest: object,  # models.manifest.Manifest
+    repo_clone: Path,
+    steps: Iterable[CheckStep] = ("install", "typecheck", "lint"),
+) -> PreflightReport:
+    """Run only ``steps`` of the project's own checks on an unpatched copy.
+
+    Same sandbox as ``run_preflight`` (scratch copy, secret-stripped env,
+    network posture). Crew initiative (#337) uses it to read lint and
+    typecheck errors at HEAD. A failed install stops the run; a failed
+    check does not stop the next one, so every error is collected.
+    """
+    config = effective_config(manifest.preflight, repo_clone)  # type: ignore[attr-defined]
+    project_name = manifest.name  # type: ignore[attr-defined]
+    wanted = set(steps)
+    scratch = Path(tempfile.mkdtemp(prefix="minions-checks-"))
+    try:
+        _populate_scratch(repo_clone, scratch)
+        commit_sha = _git_head(scratch) or "unknown"
+        started = datetime.now(UTC)
+        results: list[PreflightStepResult] = []
+        ok = True
+        if config.enabled:
+            for step_name in ALL_STEPS:
+                command = getattr(config, step_name)
+                if step_name not in wanted or not command:
+                    continue
+                result = _run_step(
+                    step=step_name,
+                    command=command,
+                    scratch=scratch,
+                    timeout=config.timeout_seconds,
+                    network=config.network,
+                )
+                results.append(result)
+                ok = ok and result.ok
+                if not result.ok and step_name == "install":
+                    break
+        return PreflightReport(
+            project=project_name,
+            commit_sha=commit_sha,
+            started_at=started,
+            finished_at=datetime.now(UTC),
+            network_posture=config.network,
+            steps=results,
             ok=ok,
         )
     finally:

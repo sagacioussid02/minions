@@ -466,6 +466,7 @@ class GitHubClient:
                         "number": int(pr["number"]),
                         "title": str(pr.get("title") or ""),
                         "merged_at": at,
+                        "head": str((pr.get("head") or {}).get("ref") or ""),
                     }
                 )
         out.sort(key=lambda p: p["merged_at"], reverse=True)
@@ -495,6 +496,94 @@ class GitHubClient:
                 }
             )
         return out
+
+    # ---- Read-only signal reads (crew initiative, #337) ----
+
+    def list_open_pull_requests(self, *, per_page: int = 50) -> list[dict[str, Any]]:
+        """Open PRs, newest first: number, title, author login, head ref and sha."""
+        r = self._request(
+            "GET", f"/repos/{self.repo}/pulls", params={"state": "open", "per_page": per_page}
+        )
+        items = r.json()
+        return [
+            {
+                "number": int(pr["number"]),
+                "title": str(pr.get("title") or ""),
+                "user": str((pr.get("user") or {}).get("login") or ""),
+                "head": str((pr.get("head") or {}).get("ref") or ""),
+                "head_sha": str((pr.get("head") or {}).get("sha") or ""),
+                "html_url": str(pr.get("html_url") or ""),
+                "created_at": str(pr.get("created_at") or ""),
+            }
+            for pr in (items if isinstance(items, list) else [])
+        ]
+
+    def list_commit_check_runs(self, sha: str) -> list[dict[str, Any]]:
+        """Check runs on a commit: name, status, conclusion, url."""
+        r = self._request(
+            "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": 100}
+        )
+        return [
+            {
+                "name": str(run.get("name") or ""),
+                "status": str(run.get("status") or ""),
+                "conclusion": str(run.get("conclusion") or ""),
+                "html_url": str(run.get("html_url") or run.get("details_url") or ""),
+            }
+            for run in (r.json().get("check_runs") or [])
+        ]
+
+    def list_commit_statuses(self, sha: str) -> list[dict[str, Any]]:
+        """Latest commit status per context (Vercel reports here): context, state, url."""
+        r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/status")
+        return [
+            {
+                "context": str(st.get("context") or ""),
+                "state": str(st.get("state") or ""),
+                "target_url": str(st.get("target_url") or ""),
+                "description": str(st.get("description") or ""),
+            }
+            for st in (r.json().get("statuses") or [])
+        ]
+
+    def list_workflow_runs(self, *, branch: str, per_page: int = 50) -> list[dict[str, Any]]:
+        """Recent Actions runs on ``branch``, newest first."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/actions/runs",
+            params={"branch": branch, "per_page": per_page},
+        )
+        return [
+            {
+                "id": int(run["id"]),
+                "name": str(run.get("name") or ""),
+                "event": str(run.get("event") or ""),
+                "status": str(run.get("status") or ""),
+                "conclusion": str(run.get("conclusion") or ""),
+                "html_url": str(run.get("html_url") or ""),
+                "created_at": str(run.get("created_at") or ""),
+            }
+            for run in (r.json().get("workflow_runs") or [])
+        ]
+
+    def list_issues_least_recently_updated(self, *, per_page: int = 100) -> list[dict[str, Any]]:
+        """Open issues (not PRs), least recently updated first."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/issues",
+            params={"state": "open", "sort": "updated", "direction": "asc", "per_page": per_page},
+        )
+        items = r.json()
+        return [
+            {
+                "number": int(i["number"]),
+                "title": str(i.get("title") or ""),
+                "updated_at": str(i.get("updated_at") or ""),
+                "labels": [str(lb.get("name")) for lb in i.get("labels") or [] if lb.get("name")],
+            }
+            for i in (items if isinstance(items, list) else [])
+            if "pull_request" not in i
+        ]
 
     def find_pull_request_for_branch(self, *, branch: str) -> PullRequest | None:
         """Return the most recent PR whose head ref is ``branch``, any state."""
