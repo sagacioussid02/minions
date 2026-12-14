@@ -2887,6 +2887,27 @@ def cron_scrum(
         rprint(line)
 
 
+def _initiative_scorecard_lines() -> list[str]:
+    """One line per project the crew did (or was stopped from) work on (#337)."""
+    from minions.cost import read_log
+    from minions.initiative.outcomes import scorecard
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.war_room.priority import tenant_for
+
+    store = make_initiative_store()
+    costs = read_log()
+    lines: list[str] = []
+    for m in sorted(load_active_manifests(PROJECTS_DIR).values(), key=lambda m: m.name):
+        tid = tenant_for(m.tenant_id)
+        # A tenant's work goes to the tenant, not into the operator's digest.
+        if tid is None or m.tenant_id is not None:
+            continue
+        card = scorecard(m.name, tid, store, costs)
+        if not card.empty:
+            lines.append(card.line())
+    return lines
+
+
 @cron_app.command("friday")
 def cron_friday(
     send: bool = typer.Option(
@@ -2904,6 +2925,7 @@ def cron_friday(
         week_window_days=days,
         open_github_client=_open_github_client,
         send=send,
+        initiative_lines=_initiative_scorecard_lines,
     )
     rprint(
         f"\n[dim]Pending {report.pending} · approved {report.approved} · "
@@ -3017,11 +3039,14 @@ def _initiative_run(
     manifests: list[Manifest], *, ask: bool, dry_run: bool, tree: bool = False
 ) -> InitiativeReport:
     """Build the real dependencies and run crew initiative (#337)."""
+    from datetime import datetime
+
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.dossiers.store_factory import make_dossier_store
     from minions.initiative.capacity import gather
     from minions.initiative.collect import CollectContext
     from minions.initiative.collectors import DEFAULT_COLLECTORS
+    from minions.initiative.outcomes import OutcomeDeps, track_project
     from minions.initiative.readers import (
         dossier_reader,
         health_samples_reader,
@@ -3030,6 +3055,8 @@ def _initiative_run(
     from minions.initiative.run import run_initiative
     from minions.initiative.store_factory import make_initiative_store
     from minions.initiative.triage import model_for_role, role_call
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.models.learning import AgentLearningRecord
     from minions.tasks.store_factory import make_task_store
     from minions.war_room.priority import tenant_for
 
@@ -3056,8 +3083,41 @@ def _initiative_run(
             dossier_markdown=dossier_reader(dossiers, m.name, tid),
         )
 
+    learning = make_agent_learning_store(AGENT_LEARNING_PATH)
+    all_runs: list[object] | None = None
+
+    def learn(tid: str, record: AgentLearningRecord) -> None:
+        from minions.db.connection import tenant_scope
+
+        with tenant_scope(tid):
+            learning.save(record)
+
+    def track(m: Manifest, tid: str, now: datetime) -> list[str]:
+        nonlocal all_runs
+        if all_runs is None:
+            all_runs = list(runs.list_all())
+
+        def alert(subject: str, body: str) -> None:
+            if m.tenant_id is not None:
+                _send_to_tenant(m.tenant_id, subject, body)
+            else:
+                _notifier().notify_text(subject=subject, body=body)
+
+        deps = OutcomeDeps(
+            initiative_store=initiative_store,
+            decision_store=decisions,
+            runs=all_runs,
+            learn=learn,
+            alert=alert,
+            gh=_open_github_client(m, required=False),
+        )
+        changes = track_project(m, tid, deps, now=now, dry_run=dry_run)
+        prefix = "would record " if dry_run else ""
+        return [prefix + c.line() for c in changes]
+
     return run_initiative(
         manifests,
+        track=track,
         tenant_for=lambda m: tenant_for(m.tenant_id),
         capacity_for=lambda m: gather(
             m,

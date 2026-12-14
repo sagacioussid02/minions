@@ -19,6 +19,7 @@ from minions.initiative.collect import CollectContext, Collector, collect_signal
 from minions.initiative.filing import FilingResult, file_proposal
 from minions.initiative.grounding import GroundingInputs
 from minions.initiative.models import InitiativeItem, WorkProposal
+from minions.initiative.outcomes import demoted
 from minions.initiative.score import MIN_OUTCOMES, ScoreInputs
 from minions.initiative.triage import Call, SpendCap, TriageContext, preview, triage
 
@@ -40,10 +41,12 @@ class ProjectRun:
     filed: list[tuple[WorkProposal, FilingResult]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     spent_usd: float = 0.0
+    updates: list[str] = field(default_factory=list)  # outcomes
 
     def lines(self) -> list[str]:
+        updates = [f"  - {u}" for u in self.updates]
         if not self.ran:
-            return [f"- **{self.project}**: skipped ({self.why_not})"]
+            return [f"- **{self.project}**: skipped ({self.why_not})", *updates]
         out = [
             f"- **{self.project}**: {self.signals} signal(s), {len(self.filed)} proposal(s), "
             f"reserved ${self.spent_usd:.3f}"
@@ -53,7 +56,7 @@ class ProjectRun:
             outcome = r.outcome or "not filed"
             out.append(f"  - [{outcome} · {tier}] {p.title} ({p.proposer_role}): {r.reason}")
         out += [f"  - _{n}_" for n in self.notes]
-        return out
+        return out + updates
 
 
 @dataclass
@@ -204,6 +207,7 @@ def run_project(
         acceptance_rate=acceptance_rate(outcomes),
         has_preflight=has_checks(m, ctx.repo_root),
         has_charter=None,  # this codebase has no charters yet
+        demoted=demoted(outcomes, ctx.now),
     )
     # One slot per free in-flight place; at least one, since capacity said yes.
     slots = max(1, capacity.inputs.max_in_flight - capacity.inputs.in_flight)
@@ -242,6 +246,7 @@ def run_initiative(
     initiative_store: InitiativeStoreLike,
     decision_store: DecisionStoreLike,
     notifier: Notifier,
+    track: Callable[[Manifest, str, datetime], list[str]] | None = None,
     dry_run: bool = True,
     now: datetime | None = None,
 ) -> InitiativeReport:
@@ -250,44 +255,75 @@ def run_initiative(
     ``call_for=None`` previews: signals and worst-case cost, no model call.
     """
     report = InitiativeReport(dry_run=dry_run or call_for is None, asked=call_for is not None)
-    if kill_switch_on():
-        report.projects = [
-            ProjectRun(m.name, False, "MINIONS_INITIATIVE is off") for m in manifests
-        ]
-        return report
     now = now or datetime.now(UTC)
     for m in manifests:
-        if not initiative_enabled(m):
-            report.projects.append(ProjectRun(m.name, False, "initiative is off for this project"))
-            continue
+        updates: list[str] = []
         tenant = tenant_for(m)
-        if tenant is None:
-            report.projects.append(ProjectRun(m.name, False, "no tenant to file under"))
-            continue
-        try:
-            capacity = capacity_for(m)
-            if not capacity.has_capacity:
-                report.projects.append(
-                    ProjectRun(m.name, False, "; ".join(capacity.reasons) or "no capacity")
-                )
-                continue
-            ctx = context_for(m, tenant)
-            ctx.now = now
-            call = call_for(m, tenant) if call_for is not None else None
-            report.projects.append(
-                run_project(
-                    ctx,
-                    capacity=capacity,
-                    collectors=collectors,
-                    initiative_store=initiative_store,
-                    decision_store=decision_store,
-                    notifier=notifier,
-                    call=call,
-                    model_for=model_for(m),
-                    dry_run=dry_run or call is None,
-                )
-            )
-        except Exception as e:  # noqa: BLE001
-            logger.exception("initiative: %s failed", m.name)
-            report.projects.append(ProjectRun(m.name, False, f"failed: {type(e).__name__}: {e}"))
+        # What came of earlier work is recorded first: it frees slots, and a
+        # decline or a revert counts even where initiative is now off.
+        if track is not None and tenant is not None:
+            try:
+                updates = track(m, tenant, now)
+            except Exception as e:  # noqa: BLE001
+                logger.exception("initiative: tracking %s failed", m.name)
+                updates = [f"tracking outcomes failed: {type(e).__name__}: {e}"]
+        run = _run_one(
+            m,
+            tenant,
+            capacity_for=capacity_for,
+            context_for=context_for,
+            model_for=model_for,
+            call_for=call_for,
+            collectors=collectors,
+            initiative_store=initiative_store,
+            decision_store=decision_store,
+            notifier=notifier,
+            dry_run=dry_run,
+            now=now,
+        )
+        run.updates = updates
+        report.projects.append(run)
     return report
+
+
+def _run_one(
+    m: Manifest,
+    tenant: str | None,
+    *,
+    capacity_for: Callable[[Manifest], Capacity],
+    context_for: Callable[[Manifest, str], CollectContext],
+    model_for: Callable[[Manifest], Callable[[str], str]],
+    call_for: Callable[[Manifest, str], Call] | None,
+    collectors: list[Collector],
+    initiative_store: InitiativeStoreLike,
+    decision_store: DecisionStoreLike,
+    notifier: Notifier,
+    dry_run: bool,
+    now: datetime,
+) -> ProjectRun:
+    if kill_switch_on():
+        return ProjectRun(m.name, False, "MINIONS_INITIATIVE is off")
+    if not initiative_enabled(m):
+        return ProjectRun(m.name, False, "initiative is off for this project")
+    if tenant is None:
+        return ProjectRun(m.name, False, "no tenant to file under")
+    try:
+        capacity = capacity_for(m)
+        if not capacity.has_capacity:
+            return ProjectRun(m.name, False, "; ".join(capacity.reasons) or "no capacity")
+        ctx = context_for(m, tenant)
+        ctx.now = now
+        return run_project(
+            ctx,
+            capacity=capacity,
+            collectors=collectors,
+            initiative_store=initiative_store,
+            decision_store=decision_store,
+            notifier=notifier,
+            call=call_for(m, tenant) if call_for is not None else None,
+            model_for=model_for(m),
+            dry_run=dry_run or call_for is None,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.exception("initiative: %s failed", m.name)
+        return ProjectRun(m.name, False, f"failed: {type(e).__name__}: {e}")
