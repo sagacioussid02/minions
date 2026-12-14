@@ -55,7 +55,13 @@ function crewPage(tenant, jobsSeen) {
     },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
     "@/components/war-room/DeclareWarRoomForm": { DeclareWarRoomForm: marker("declare-war-room") },
-    "@/lib/war-room": { warRoomEnabled: () => false, getLiveWarRoom: async () => null, warRoomProjects: async () => [] },
+    "@/components/war-room/ParkingLot": { ParkingLot: marker("parking-lot") },
+    "@/lib/war-room": {
+      warRoomEnabled: () => false,
+      getLiveWarRoom: async () => null,
+      warRoomProjects: async () => [],
+      getParkingLot: async () => null,
+    },
   });
 }
 

@@ -146,7 +146,11 @@ def brief_block(room: WarRoom) -> str:
         'field: "p0" if the item delivers that outcome, "p1" if it unblocks a p0 '
         'item, "p2" otherwise. Have at least one p0 item. A p0 item must say, in its '
         "title, rationale or acceptance criteria, what part of the outcome it "
-        "delivers; p0 items that don't are demoted to p2."
+        "delivers; p0 items that don't are demoted to p2. On every p0 and p1 item, "
+        "list the repo paths it will change in a `files` field: items that share no "
+        "files run in parallel. p2 items go to the parking lot and run only after "
+        "the war room ends, so file only what moves the outcome; put drive-by "
+        "findings in p2."
     )
 
 

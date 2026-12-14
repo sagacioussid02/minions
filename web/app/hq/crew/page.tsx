@@ -6,7 +6,8 @@ import { sql } from "@/lib/db";
 import { describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-queries";
 import { getCurrentTenant } from "@/lib/tenant";
 import { DeclareWarRoomForm } from "@/components/war-room/DeclareWarRoomForm";
-import { getLiveWarRoom, warRoomEnabled, warRoomProjects } from "@/lib/war-room";
+import { ParkingLot } from "@/components/war-room/ParkingLot";
+import { getLiveWarRoom, getParkingLot, warRoomEnabled, warRoomProjects, type ParkingLot as ParkingLotData } from "@/lib/war-room";
 
 export const dynamic = "force-dynamic";
 
@@ -40,11 +41,21 @@ export default async function CrewPage() {
     jobs = recent;
   }
   // #178: offer to declare a war room while none is live (flagged).
+  // After one ends, its parking lot lists the P2 work set aside (chunk 4).
   let warRoomTargets: string[] | null = null;
+  let parkingLot: ParkingLotData | null = null;
   if (warRoomEnabled()) {
     try {
       const live = await getLiveWarRoom(db, tenant.tenant_id);
-      if (!live) warRoomTargets = await warRoomProjects(db, tenant.tenant_id, tenant.founder);
+      if (!live) {
+        [warRoomTargets, parkingLot] = await Promise.all([
+          warRoomProjects(db, tenant.tenant_id, tenant.founder),
+          getParkingLot(db, tenant.tenant_id).catch((err) => {
+            console.error("war room: could not load the parking lot", err);
+            return null;
+          }),
+        ]);
+      }
     } catch (err) {
       console.error("war room: could not load the declare form", err);
     }
@@ -54,6 +65,7 @@ export default async function CrewPage() {
       <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
         <div className="flex flex-col gap-6">
           {warRoomTargets && <DeclareWarRoomForm projects={warRoomTargets} />}
+          {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />
           <JobsPanel jobs={jobs} />
         </div>
