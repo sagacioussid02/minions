@@ -37,6 +37,12 @@ export type JobRow = {
   finished_at: string | null;
   /** Dead and not yet superseded by a later success of the same job. */
   pinned: boolean;
+  /**
+   * For a dead job: when the same kind and project first succeeded after
+   * it, or null if nothing has succeeded since (#266). A failure with a
+   * recovery time is history, not a current failure.
+   */
+  recovered_at?: string | null;
 };
 
 const toIso = (v: unknown): string => (v instanceof Date ? v.toISOString() : String(v));
@@ -151,15 +157,28 @@ export function describeRitualStates(states: RitualState[], now: Date = new Date
  */
 export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise<JobRow[]> {
   const recent = (await db`
-    SELECT id::text, kind, project, status, run_at, attempts, max_attempts,
-           outcome, last_error, created_at, finished_at
-    FROM jobs
-    WHERE tenant_id = ${tenantId}::uuid
+    SELECT j.id::text, j.kind, j.project, j.status, j.run_at, j.attempts, j.max_attempts,
+           j.outcome, j.last_error, j.created_at, j.finished_at,
+           -- #266: a dead job that the same kind and project has since
+           -- recovered from carries the time of that first success, so the
+           -- list can show it as history instead of a live failure. Read from
+           -- the table, not the page, so the success counts even when it is
+           -- off the list (e.g. a site check's hidden successes).
+           CASE WHEN j.status = 'dead' THEN (
+             SELECT MIN(s.finished_at) FROM jobs s
+             WHERE s.tenant_id = j.tenant_id
+               AND s.kind = j.kind
+               AND s.project IS NOT DISTINCT FROM j.project
+               AND s.status = 'succeeded'
+               AND s.finished_at > j.finished_at
+           ) END AS recovered_at
+    FROM jobs j
+    WHERE j.tenant_id = ${tenantId}::uuid
       -- A site check succeeds every 10 minutes; listing them would push every
       -- ritual off the panel (#262). Failed and pending ones still show, and
       -- the Sentry page has the samples.
-      AND NOT (kind = 'site_sentry' AND status = 'succeeded')
-    ORDER BY created_at DESC
+      AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
+    ORDER BY j.created_at DESC
     LIMIT ${limit}
   `) as Array<Record<string, unknown>>;
   const dead = (await db`
@@ -195,7 +214,19 @@ function toJobRow(r: Record<string, unknown>): JobRow {
     created_at: toIso(r.created_at),
     finished_at: r.finished_at ? toIso(r.finished_at) : null,
     pinned: false,
+    recovered_at: r.recovered_at ? toIso(r.recovered_at) : null,
   };
+}
+
+/**
+ * The status a job is filtered and counted under: a pending job with an
+ * error is "retrying", and a dead job that has since recovered is
+ * "recovered" (#266) — so the Failed count is only current failures.
+ */
+export function jobStatusKey(j: JobRow): string {
+  if (j.status === "pending" && j.last_error) return "retrying";
+  if (j.status === "dead" && j.recovered_at) return "recovered";
+  return j.status;
 }
 
 /** Pinned dead jobs first, then the rest of the recent list without repeats. */
@@ -241,7 +272,9 @@ export function groupJobs(jobs: JobRow[]): JobGroup[] {
   const map = new Map<string, JobGroup>();
   for (const j of jobs) {
     const signature = jobSignature(j);
-    const key = [j.kind, j.project ?? "", j.status, signature].join("|");
+    // Group on the status key, so recovered failures never share a group
+    // (or a badge) with a failure that is still current (#266).
+    const key = [j.kind, j.project ?? "", jobStatusKey(j), signature].join("|");
     const g = map.get(key);
     if (g) {
       g.count += 1;
@@ -279,7 +312,7 @@ export function nextRun(jobs: JobRow[]): JobRow | null {
 export function jobStatusCounts(jobs: JobRow[]): Record<string, number> {
   const counts: Record<string, number> = { all: jobs.length };
   for (const j of jobs) {
-    const key = j.status === "pending" && j.last_error ? "retrying" : j.status;
+    const key = jobStatusKey(j);
     counts[key] = (counts[key] ?? 0) + 1;
   }
   return counts;
