@@ -204,6 +204,13 @@ class Decision(BaseModel):
     war_room_priority: Literal["p0", "p1", "p2"] | None = None
     war_room_id: str | None = None
 
+    # Crew initiative (#337): work the crew proposed by itself. ``auto``
+    # started without asking; ``default_yes`` goes ahead at ``proceed_after``
+    # unless the owner answers first; ``owner`` waits like any decision.
+    initiative_tier: Literal["auto", "default_yes", "owner"] | None = None
+    initiative_item_id: str | None = None
+    proceed_after: datetime | None = None
+
     @model_validator(mode="after")
     def _apply_role_priority_defaults(self) -> Decision:
         """Auto-stamp priority/expedited from ``requested_by_role`` if untouched.

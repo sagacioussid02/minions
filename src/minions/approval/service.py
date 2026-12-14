@@ -119,14 +119,72 @@ def resolve(
     return decision
 
 
+def default_yes_waiting(
+    decision: Decision, initiative_on: Callable[[Decision], bool] | None = None
+) -> bool:
+    """A crew-initiative ``default_yes`` decision that goes ahead on silence.
+
+    While initiative is on for its project, it is never auto-rejected: it
+    proceeds at ``proceed_after`` instead. ``MINIONS_INITIATIVE=off`` (or the
+    project switching initiative off) makes it an ordinary decision again.
+    """
+    from minions.initiative.capacity import kill_switch_on
+
+    if decision.initiative_tier != "default_yes" or decision.proceed_after is None:
+        return False
+    if kill_switch_on():
+        return False
+    return initiative_on(decision) if initiative_on is not None else True
+
+
+def proceed_default_yes(
+    *,
+    store: DecisionStore,
+    notifier: Notifier,
+    now: datetime | None = None,
+    initiative_on: Callable[[Decision], bool] | None = None,
+    on_proceed: Callable[[Decision], None] | None = None,
+) -> list[Decision]:
+    """Approve the low-risk initiative decisions whose owner didn't answer in time."""
+    from minions.initiative.filing import DEFAULT_YES_REASON
+
+    now = now or datetime.now(tz=UTC)
+    proceeded: list[Decision] = []
+    for d in store.list_by_status(DecisionStatus.PENDING):
+        if not default_yes_waiting(d, initiative_on):
+            continue
+        assert d.proceed_after is not None
+        if now < d.proceed_after:
+            continue
+        hours = (d.proceed_after - d.created_at).total_seconds() / 3600
+        resolved = resolve(
+            d.id,
+            store=store,
+            notifier=notifier,
+            action="approve",
+            reason=DEFAULT_YES_REASON.format(hours=f"{hours:g}"),
+        )
+        if on_proceed is not None:
+            try:
+                on_proceed(resolved)
+            except Exception:  # noqa: BLE001 - bookkeeping must not undo the approval
+                logger.warning("initiative: could not record that %s went ahead", d.id)
+        proceeded.append(resolved)
+    return proceeded
+
+
 def sweep_timeouts(
     *,
     store: DecisionStore,
     notifier: Notifier,
     ttl_hours: float = DEFAULT_TIMEOUT_HOURS,
     now: datetime | None = None,
+    initiative_on: Callable[[Decision], bool] | None = None,
 ) -> list[Decision]:
     """Auto-reject pending decisions older than ``ttl_hours``.
+
+    Crew-initiative ``default_yes`` decisions are skipped while initiative is
+    on for their project: ``proceed_default_yes`` approves them instead.
 
     Default 72h matches the magic-link token TTL — once the link expires,
     the decision is no longer actionable from email anyway, so we close it
@@ -140,6 +198,8 @@ def sweep_timeouts(
     cutoff = now - timedelta(hours=ttl_hours)
     timed_out: list[Decision] = []
     for d in store.list_by_status(DecisionStatus.PENDING):
+        if default_yes_waiting(d, initiative_on):
+            continue
         if d.created_at <= cutoff:
             resolved = resolve(
                 d.id,
