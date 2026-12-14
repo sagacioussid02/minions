@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { approvalHref } from "@/lib/decisions-inbox";
 import { describe } from "@/lib/activity-renderer";
 import { failureHref, questionsLine, type NeedsYou } from "@/lib/needs-you";
 import type { CostSummary } from "@/lib/schemas";
@@ -45,7 +46,7 @@ export function NeedsYouStrip({
   data,
   cost,
   site = null,
-  questionsHref = "/hq/crew#questions",
+  questionsHref = "/hq/decisions#questions",
 }: {
   data: NeedsYou;
   cost: CostSummary;
@@ -93,7 +94,7 @@ export function NeedsYouStrip({
             {data.pending.map((p) => (
               <li key={p.decision_id} className="truncate">
                 <Link
-                  href={`/hq/sprint?project=${encodeURIComponent(p.project)}`}
+                  href={approvalHref(p)}
                   className="hover:text-[var(--accent)]"
                   title={p.summary}
                 >

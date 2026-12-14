@@ -1,5 +1,4 @@
 import { CrewBoard } from "@/components/crew/CrewBoard";
-import { QuestionsInbox } from "@/components/crew/QuestionsInbox";
 import { loadCrewDashboard } from "@/lib/crew-dashboard";
 import { JobsPanel } from "@/components/crew/JobsPanel";
 import { describeScheduleFor, CRON_SCHEDULES } from "@/lib/cron-schedule";
@@ -17,9 +16,8 @@ export default async function CrewPage() {
   // (epic #212). The founder's rituals still run from the org repo's crons,
   // so the founder keeps the drift-tested schedule JSON (#201).
   // #287: one Crew design for everyone — the crew's activity, what's next,
-  // and its job history. The founder's "Questions for you" inbox lives on
-  // the Operator page (/admin); a tenant owner still answers their crew
-  // here until tenants get their own decisions surface.
+  // and its job history. Questions live on Decisions (/hq/decisions) for a
+  // tenant owner, and on the Operator page (/admin) for the founder.
   const db = sql();
   let meetings: { label: string; when: string }[];
   let jobs;
@@ -55,7 +53,6 @@ export default async function CrewPage() {
     <div className="relative flex min-h-screen flex-col">
       <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
         <div className="flex flex-col gap-6">
-          {!tenant.founder && <QuestionsInbox />}
           {warRoomTargets && <DeclareWarRoomForm projects={warRoomTargets} />}
           <CrewBoard data={data} meetings={meetings} />
           <JobsPanel jobs={jobs} />

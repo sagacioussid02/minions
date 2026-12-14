@@ -10,6 +10,8 @@ import { HeartbeatDot } from "@/components/HeartbeatDot";
 // feed lives; there is no separate Activity page.
 export const CONSOLE_NAV: ReadonlyArray<readonly [string, string]> = [
   ["/hq", "Home"],
+  // #287: everything the crew is waiting on you for.
+  ["/hq/decisions", "Decisions"],
   ["/hq/crew", "Crew"],
   ["/hq/sprint", "Sprint"],
   ["/hq/roster", "Roster"],

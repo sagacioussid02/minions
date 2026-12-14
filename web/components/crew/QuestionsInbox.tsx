@@ -56,7 +56,7 @@ export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = 
   );
 }
 
-function AnswerForm({ q }: { q: Question }) {
+export function AnswerForm({ q }: { q: Question }) {
   const qc = useQueryClient();
   const [answer, setAnswer] = useState("");
   const send = useMutation({
