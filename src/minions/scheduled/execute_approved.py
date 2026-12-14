@@ -375,7 +375,10 @@ def run_execute_approved(
                 # the owner re-plans or answers instead.
                 with suppress(Exception):
                     engineer_runs_store.save(
-                        result, project=manifest.name, tenant_id=manifest.tenant_id
+                        result,
+                        project=manifest.name,
+                        tenant_id=manifest.tenant_id,
+                        repo=manifest.source.repo,
                     )
             outcomes.append(
                 ExecuteOutcome(
@@ -395,7 +398,10 @@ def run_execute_approved(
         if not dry_run:
             with suppress(Exception):
                 engineer_runs_store.save(
-                    result, project=manifest.name, tenant_id=manifest.tenant_id
+                    result,
+                    project=manifest.name,
+                    tenant_id=manifest.tenant_id,
+                    repo=manifest.source.repo,
                 )
 
             if task is not None:

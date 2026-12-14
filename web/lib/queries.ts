@@ -11,6 +11,7 @@
  */
 
 import { sql } from "./db";
+import { verifyPrUrl, type PrVerification } from "./pr-verification";
 import { getCurrentTenant, getTenantId } from "./tenant";
 import {
   type ActivityEvent,
@@ -1999,30 +2000,63 @@ export type OpenPr = {
   reviewStatus: string | null;
   ci: string | null;
   blockedReason: string | null;
+  /** #169: why this reference isn't a PR on the project's repo, or null. */
+  unverifiedReason: string | null;
 };
 
-/** The same rows the headline's open_prs counts, newest first. */
+type OpenPrRow = {
+  project: string;
+  pr_url: string;
+  completed_at: Date | null;
+  payload: Record<string, unknown> | null;
+  decision_summary: string | null;
+  project_repo: string | null;
+};
+
+/**
+ * The tenant's open-PR rows with each project's manifest repo (#169), the
+ * one source for both the Open PRs list and the headline counter.
+ */
+async function openPrRows(
+  s: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>,
+  tid: string,
+): Promise<OpenPrRow[]> {
+  return (await s`
+    SELECT er.project, er.pr_url, er.completed_at, er.payload,
+           d.payload->>'summary' AS decision_summary,
+           tp.repo AS project_repo
+    FROM engineer_runs er
+    LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
+    LEFT JOIN LATERAL (
+      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      FROM tenant_projects t
+      WHERE t.tenant_id = ${tid}
+        AND COALESCE(t.manifest_json->>'name', t.project) = er.project
+      LIMIT 1
+    ) tp ON TRUE
+    WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
+    ORDER BY er.completed_at DESC NULLS LAST
+  `) as OpenPrRow[];
+}
+
+function prVerificationOf(r: OpenPrRow): PrVerification {
+  const flag = r.payload?.["pr_url_unverified"];
+  return verifyPrUrl(r.pr_url, r.project_repo, typeof flag === "string" ? flag : null);
+}
+
+/**
+ * The same rows the headline's open_prs counts, newest first. Unverified
+ * references (#169) are listed, marked, and left out of the count.
+ */
 export async function listOpenPrs(): Promise<OpenPr[]> {
   const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
-    SELECT er.project, er.pr_url, er.completed_at, er.payload,
-           d.payload->>'summary' AS decision_summary
-    FROM engineer_runs er
-    LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
-    WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
-    ORDER BY er.completed_at DESC NULLS LAST
-  `) as Array<{
-    project: string;
-    pr_url: string;
-    completed_at: Date | null;
-    payload: Record<string, unknown> | null;
-    decision_summary: string | null;
-  }>;
+  const rows = await openPrRows(s, tid);
   return rows.map((r) => {
     const p = r.payload ?? {};
     const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
     const m = /\/pull\/(\d+)/.exec(r.pr_url);
+    const check = prVerificationOf(r);
     return {
       project: r.project,
       prUrl: r.pr_url,
@@ -2033,6 +2067,7 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
       reviewStatus: str("review_status"),
       ci: str("ci_conclusion"),
       blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason"),
+      unverifiedReason: check.verified ? null : check.reason,
     };
   });
 }
@@ -2042,9 +2077,11 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
 export async function headlineCounters(): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
+  // #169: only PRs that resolve to the project's own repo count as open PRs.
+  const openPrs = (await openPrRows(s, tid)).filter((r) => prVerificationOf(r).verified).length;
   const rows = (await s`
     SELECT
-      (SELECT COUNT(*)::int FROM engineer_runs WHERE tenant_id = ${tid} AND pr_state = 'open') AS open_prs,
+      ${openPrs}::int AS open_prs,
       (SELECT COUNT(*)::int FROM decisions WHERE tenant_id = ${tid} AND status = 'pending'
         AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
       ) AS pending_approvals,

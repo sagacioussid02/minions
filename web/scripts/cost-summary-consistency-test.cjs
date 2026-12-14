@@ -53,6 +53,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     return [row];
   };
   const queries = loadQueries({
+    "./pr-verification": loadModule("lib/pr-verification.ts"),
     "./db": { sql: () => query },
     "./tenant": { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({}) },
     "./schemas": {},

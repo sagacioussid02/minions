@@ -123,6 +123,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   };
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
+    "./pr-verification": load("lib/pr-verification.ts"),
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts"),
     "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
   });
@@ -131,5 +132,6 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     project: "demo-site", prUrl: "https://github.com/acme-labs/demo-site/pull/121", prNumber: 121,
     title: "Add guided onboarding", branch: "minions/eng/x", openedAt: "2026-12-02T12:39:39.000Z",
     reviewStatus: "changes_requested", ci: "failure", blockedReason: "CI failing",
+    unverifiedReason: null,
   });
 });

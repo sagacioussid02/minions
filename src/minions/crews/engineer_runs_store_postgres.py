@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from psycopg.types.json import Jsonb
 
 from minions.crews.engineer import EngineerResult
-from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.crews.engineer_runs_store import EngineerRunRecord, check_pr_url
 from minions.db.connection import active_tenant, connect
 
 
@@ -117,7 +117,12 @@ class PostgresEngineerRunStore:
         return record
 
     def save(
-        self, result: EngineerResult, *, project: str, tenant_id: str | None = None
+        self,
+        result: EngineerResult,
+        *,
+        project: str,
+        tenant_id: str | None = None,
+        repo: str | None = None,
     ) -> EngineerRunRecord:
         record = EngineerRunRecord(
             decision_id=result.decision_id,
@@ -134,6 +139,7 @@ class PostgresEngineerRunStore:
             skipped=result.skipped,
             skip_reason=result.skip_reason,
             dry_run=result.dry_run,
+            pr_url_unverified=check_pr_url(result, project=project, repo=repo),
         )
         return self._upsert(record)
 
