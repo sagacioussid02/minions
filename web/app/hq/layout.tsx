@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { getCurrentTenant } from "@/lib/tenant";
 import { isOnboardingComplete } from "@/lib/onboarding";
 import { ConsoleShell } from "@/components/shell/ConsoleShell";
+import { WarRoomSlot } from "@/components/war-room/WarRoomSlot";
 
 /**
  * Onboarding gate for the whole console (P6). Any /hq/* page is only reachable
@@ -23,6 +24,7 @@ export default async function HqLayout({
   return (
     <>
       <ConsoleShell isFounder={tenant.founder} />
+      <WarRoomSlot tenantId={tenant.tenant_id} />
       {children}
     </>
   );

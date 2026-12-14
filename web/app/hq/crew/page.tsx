@@ -6,6 +6,8 @@ import { describeScheduleFor, CRON_SCHEDULES } from "@/lib/cron-schedule";
 import { sql } from "@/lib/db";
 import { describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-queries";
 import { getCurrentTenant } from "@/lib/tenant";
+import { DeclareWarRoomForm } from "@/components/war-room/DeclareWarRoomForm";
+import { getLiveWarRoom, warRoomEnabled, warRoomProjects } from "@/lib/war-room";
 
 export const dynamic = "force-dynamic";
 
@@ -39,11 +41,22 @@ export default async function CrewPage() {
     ];
     jobs = recent;
   }
+  // #178: offer to declare a war room while none is live (flagged).
+  let warRoomTargets: string[] | null = null;
+  if (warRoomEnabled()) {
+    try {
+      const live = await getLiveWarRoom(db, tenant.tenant_id);
+      if (!live) warRoomTargets = await warRoomProjects(db, tenant.tenant_id, tenant.founder);
+    } catch (err) {
+      console.error("war room: could not load the declare form", err);
+    }
+  }
   return (
     <div className="relative flex min-h-screen flex-col">
       <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
         <div className="flex flex-col gap-6">
           {!tenant.founder && <QuestionsInbox />}
+          {warRoomTargets && <DeclareWarRoomForm projects={warRoomTargets} />}
           <CrewBoard data={data} meetings={meetings} />
           <JobsPanel jobs={jobs} />
         </div>
