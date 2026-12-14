@@ -31,6 +31,7 @@ import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { humanizeEventName } from "./error-presentation";
 import { configuredAgentRoster } from "./roster";
+import { activityLines, type ActivityRow } from "./agent-activity";
 
 // ---------- Agents ----------
 
@@ -353,7 +354,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       (SELECT payload->>'summary' FROM decisions WHERE id::text = ranked.decision_id AND tenant_id = ${tid} LIMIT 1)
         AS decision_summary
     FROM ranked
-    WHERE rn <= 5
+    -- #335: room for a run of check-ins that fold into one line.
+    WHERE rn <= 20
     ORDER BY project NULLS FIRST, role, ts DESC, event_id DESC
   `) as Array<{
     project: string | null;
@@ -366,22 +368,24 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     decision_summary: string | null;
   }>;
 
-  const recentByKey = new Map<string, AgentState["recent_events"]>();
+  // #335: rows become "what · result" lines with a detail, and runs of
+  // check-ins fold into one line (lib/agent-activity.ts).
+  const rowsByKey = new Map<string, ActivityRow[]>();
   for (const event of recentEventRows) {
     const key = `${event.role}@${event.project ?? "shared"}`;
-    const list = recentByKey.get(key) ?? [];
+    const list = rowsByKey.get(key) ?? [];
     list.push({
       ts: event.ts.toISOString(),
       event: event.event,
-      sentence: sentenceForAgentEvent(
-        event.role, event.project, event.event, event.decision_summary, event.error,
-      ),
       decision_id: event.decision_id,
       decision_summary: event.decision_summary,
-      pr_url: typeof event.payload?.["pr_url"] === "string" ? event.payload["pr_url"] : null,
+      error: event.error,
+      payload: event.payload,
     });
-    recentByKey.set(key, list);
+    rowsByKey.set(key, list);
   }
+  const recentByKey = new Map<string, AgentState["recent_events"]>();
+  for (const [key, rows] of rowsByKey) recentByKey.set(key, activityLines(rows, 8));
 
   // ---- Scaffold the full configured roster ----------------------------------
   // The Floor wants to show every agent that *should exist* in the org, not
@@ -514,51 +518,6 @@ function summarizeAgentOutput(output: string | null, fallback: string | null): s
   }
   const clean = text.replace(/\s+/g, " ");
   return clean.length > 96 ? `${clean.slice(0, 95)}…` : clean;
-}
-
-function sentenceForAgentEvent(
-  role: string,
-  project: string | null,
-  event: string,
-  decisionSummary: string | null,
-  error: string | null,
-): string {
-  const who = project ? `${prettyAgentRole(role)} @ ${project}` : prettyAgentRole(role);
-  // Trim long summaries to keep the recent-activity list scannable.
-  const on = decisionSummary
-    ? ` on "${decisionSummary.length > 64 ? `${decisionSummary.slice(0, 63)}…` : decisionSummary}"`
-    : "";
-  switch (event) {
-    case "crew_started":
-      return `${who} started work${on}`;
-    case "crew_finished":
-      return `${who} finished${on}`;
-    case "crew_failed":
-      return `${who} failed${on}${error ? `: ${error}` : ""}`;
-    case "crew_checkin":
-      return `${who} checked in as available`;
-    case "decision_submitted":
-      return `${who} proposed work${on}`;
-    case "decision_resolved":
-      return `${who} resolved${on || " a Decision"}`;
-    case "pr_opened":
-      return `${who} opened a PR${on}`;
-    case "pr_merged":
-      return `${who} merged a PR${on}`;
-    case "audit_finding_created":
-      return `${who} raised an audit finding`;
-    case "question_submitted":
-      return `${who} asked for input`;
-    default:
-      return `${who} · ${event.replaceAll("_", " ")}${on}`;
-  }
-}
-
-function prettyAgentRole(role: string): string {
-  return role
-    .split("_")
-    .map((part) => `${part.slice(0, 1).toUpperCase()}${part.slice(1)}`)
-    .join(" ");
 }
 
 // ---------- Work items (pipeline view) ----------

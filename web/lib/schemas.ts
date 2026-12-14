@@ -37,6 +37,11 @@ export const AgentStateSchema = z.object({
       ts: z.string().datetime(),
       event: z.string(),
       sentence: z.string(),
+      // #335: the finding / next step / error, and how many rows the line
+      // stands for (check-ins fold together). Optional for older snapshots.
+      detail: z.string().nullable().optional(),
+      count: z.number().int().positive().optional(),
+      decision_label: z.string().nullable().optional(),
       decision_id: z.string().nullable(),
       decision_summary: z.string().nullable(),
       pr_url: z.string().nullable(),

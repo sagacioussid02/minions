@@ -60,7 +60,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": { humanizeEventName: (n) => n },
-    "./roster": { configuredAgentRoster: () => [] },
+    "./roster": { configuredAgentRoster: () => [] }, "./agent-activity": loadModule("lib/agent-activity.ts"),
     "./meetings/rituals": {},
     "./sentry": loadModule("lib/sentry.ts"),
   });
