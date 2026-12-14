@@ -45,10 +45,13 @@ export function NeedsYouStrip({
   data,
   cost,
   site = null,
+  questionsHref = "/hq/crew#questions",
 }: {
   data: NeedsYou;
   cost: CostSummary;
   site?: SiteTile | null;
+  /** Where the questions inbox is for this viewer (#287). */
+  questionsHref?: string;
 }) {
   const failure = data.latestFailure;
   const platform = data.platform ?? [];
@@ -114,7 +117,7 @@ export function NeedsYouStrip({
         tone={(data.questions?.highRisk ?? 0) > 0 ? "danger" : (data.questions?.total ?? 0) > 0 ? "attention" : "muted"}
       >
         {data.questions && questionsLine(data.questions) ? (
-          <Link href="/hq/crew#questions" className="block hover:text-[var(--accent)]">
+          <Link href={questionsHref} className="block hover:text-[var(--accent)]">
             {questionsLine(data.questions)}
           </Link>
         ) : (

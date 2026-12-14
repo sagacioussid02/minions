@@ -18,6 +18,9 @@ export const CONSOLE_NAV: ReadonlyArray<readonly [string, string]> = [
   ["/hq/replay", "Replay"],
 ];
 
+/** The founder-only Operator page (#287). */
+export const OPERATOR_NAV = ["/admin", "Operator"] as const;
+
 export function isActive(href: string, pathname: string): boolean {
   return href === "/hq" ? pathname === "/hq" : pathname === href || pathname.startsWith(`${href}/`);
 }
@@ -25,7 +28,9 @@ export function isActive(href: string, pathname: string): boolean {
 /** The one console header: same markup on every /hq page. */
 export function ConsoleShell({ isFounder = false }: { isFounder?: boolean }) {
   const pathname = usePathname() ?? "/hq";
-  const items = isFounder ? [...CONSOLE_NAV, ["/admin/github-app", "GitHub App"] as const] : CONSOLE_NAV;
+  // #287: the platform operator's own workflows (questions, GitHub App,
+  // incidents) live on one founder-only page; /admin/* keeps it active.
+  const items = isFounder ? [...CONSOLE_NAV, OPERATOR_NAV] : CONSOLE_NAV;
   return (
     <header className="sticky top-0 z-30 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[var(--line)] bg-[var(--bg-surface)]/95 px-5 py-2.5 backdrop-blur">
       <Link href="/hq" className="font-mono text-sm tracking-tight text-[var(--accent)]">

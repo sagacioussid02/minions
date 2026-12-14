@@ -11,14 +11,28 @@ async function fetchQuestions(): Promise<{ questions: Question[] }> {
   return r.json();
 }
 
-/** Questions the crew is blocked on, answerable in place. Hidden when there are none. */
-export function QuestionsInbox() {
+/**
+ * Questions the crew is blocked on, answerable in place. Hidden when there
+ * are none, unless `showEmpty` (the Operator page, where it is the point).
+ */
+export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = {}) {
   const q = useQuery({ queryKey: ["questions"], queryFn: fetchQuestions, refetchInterval: 15000 });
   const open = q.data?.questions ?? [];
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
-  if (open.length === 0) return null;
+  if (open.length === 0) {
+    if (!showEmpty || q.isLoading) return null;
+    return (
+      <section
+        id="questions"
+        aria-label="Questions for you"
+        className="rounded-xl border border-[var(--line)] p-4 text-sm text-[var(--text-muted)]"
+      >
+        No questions waiting on you.
+      </section>
+    );
+  }
   return (
     <section
       id="questions"
