@@ -32,6 +32,7 @@ import { describe, deepLinks } from "./activity-renderer";
 import { humanizeEventName } from "./error-presentation";
 import { configuredAgentRoster } from "./roster";
 import { activityLines, type ActivityRow } from "./agent-activity";
+import { workLines, type WorkLine, type WorkRow } from "./agent-work";
 
 // ---------- Agents ----------
 
@@ -1500,6 +1501,65 @@ export async function listTasksForProject(project: string, sprintNumber?: number
     LIMIT 200
   `) as Parameters<typeof rowToTask>[0][];
   return rows.map(rowToTask);
+}
+
+/**
+ * A crew member's own work (#335): engineer runs they own, decisions they
+ * proposed and open tasks assigned to them. Seats ("engineer@app#1") count
+ * as the member. A run with no recorded owner was the project's engineer
+ * (older Postgres saves dropped the owner).
+ */
+export async function listAgentWork(agentId: string): Promise<WorkLine[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const [runs, proposals, tasks] = await Promise.all([
+    s`
+      SELECT 'built' AS kind, r.completed_at AS at, r.project, r.decision_id,
+             d.payload->>'summary' AS summary, t.title AS task_title,
+             COALESCE(t.sprint_number, d.sprint_number) AS sprint_number,
+             t.estimated_effort, d.status, r.pr_url, r.payload AS run,
+             (SELECT SUM(c.cost_usd) FROM cost_log c
+               WHERE c.tenant_id = ${tid} AND c.decision_id = r.decision_id)::float8 AS cost_usd
+      FROM engineer_runs r
+      LEFT JOIN decisions d ON d.tenant_id = ${tid} AND d.id::text = r.decision_id
+      LEFT JOIN tasks t ON t.tenant_id = ${tid} AND t.id::text = r.payload->>'task_id'
+      WHERE r.tenant_id = ${tid}
+        AND COALESCE(r.payload->>'dry_run', 'false') <> 'true'
+        AND regexp_replace(
+              COALESCE(r.payload->>'owner_agent_id', 'engineer@' || r.project), '#[0-9]+$', ''
+            ) = ${agentId}
+      ORDER BY r.completed_at DESC
+      LIMIT 12
+    `,
+    s`
+      SELECT 'proposed' AS kind, d.created_at AS at, d.project, d.id::text AS decision_id,
+             d.payload->>'summary' AS summary, NULL::text AS task_title, d.sprint_number,
+             NULL::text AS estimated_effort, d.status, NULL::text AS pr_url, NULL::jsonb AS run,
+             NULL::float8 AS cost_usd
+      FROM decisions d
+      WHERE d.tenant_id = ${tid}
+        AND regexp_replace(d.payload->>'proposer_agent_id', '#[0-9]+$', '') = ${agentId}
+      ORDER BY d.created_at DESC
+      LIMIT 12
+    `,
+    s`
+      SELECT 'assigned' AS kind, t.updated_at AS at, t.project, t.decision_id::text AS decision_id,
+             NULL::text AS summary, t.title AS task_title, t.sprint_number,
+             t.estimated_effort, t.status, t.pr_url, NULL::jsonb AS run, NULL::float8 AS cost_usd
+      FROM tasks t
+      WHERE t.tenant_id = ${tid}
+        AND regexp_replace(t.owner_agent_id, '#[0-9]+$', '') = ${agentId}
+        AND t.status NOT IN ('done', 'cancelled')
+        AND NOT EXISTS (
+          SELECT 1 FROM engineer_runs r
+          WHERE r.tenant_id = ${tid} AND r.payload->>'task_id' = t.id::text
+        )
+      ORDER BY t.updated_at DESC
+      LIMIT 6
+    `,
+  ]);
+  const rows = [...runs, ...proposals, ...tasks] as Array<Omit<WorkRow, "at"> & { at: Date }>;
+  return workLines(rows.map((r) => ({ ...r, at: r.at.toISOString() })));
 }
 
 export async function listAgentMemory(
