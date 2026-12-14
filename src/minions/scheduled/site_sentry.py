@@ -337,7 +337,13 @@ def run_site_sentry(
 
     started = datetime.now(tz=UTC)
     tenant_id = _tenant_id()
-    manifests = load_active_manifests(projects_dir)
+    # Founder projects only. Tenant projects are probed by the tenant job,
+    # through the safe client and under their own tenant id (#262). Without
+    # this, a tenant URL from a deployment event would be fetched here with
+    # the plain client and filed under the founder.
+    manifests = {
+        n: m for n, m in load_active_manifests(projects_dir).items() if m.tenant_id is None
+    }
     if projects:
         wanted = {p.lower() for p in projects}
         manifests = {n: m for n, m in manifests.items() if n.lower() in wanted}

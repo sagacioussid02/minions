@@ -7,13 +7,25 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
+import {
+  AUDIT_ROLES,
+  DELIVERY_POOL_ROLES,
+  EXECUTIVE_ROLES,
+  SPECIALIST_ROLES,
+  buildRosterCapacity,
+  countSeats,
+} from "@/lib/roster-capacity";
 import { PoolCapacitySummary } from "@/components/floor/PoolCapacitySummary";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { Avatar } from "@/components/Avatar";
 import { formatDistanceToNowStrict } from "date-fns";
+import { eventPhrase } from "@/lib/vocabulary";
+import { WorkList } from "@/components/agents/WorkList";
+import type { WorkLine } from "@/lib/agent-work";
 
 type AgentsResponse = { agents: AgentState[] };
-type MemoryResponse = { memory: AgentMemory[] };
+type LearnedFact = { fact: string; kind: string; confidence: "high" | "medium" | "low" };
+type MemoryResponse = { memory: AgentMemory[]; learned?: LearnedFact[]; work?: WorkLine[] | null };
 
 const TREE_LEVELS = [
   {
@@ -52,33 +64,6 @@ const TREE_LEVELS = [
     ],
   },
 ];
-
-const EXECUTIVE_ROLES = new Set(["ceo", "cto", "managing_director", "org_owner"]);
-const SPECIALIST_ROLES = new Set([
-  "principal_engineer",
-  "team_architect",
-  "cloud_devops",
-  "senior_devops",
-  "devsecops",
-  "security_champion",
-  "qa_engineer",
-]);
-const DELIVERY_POOL_ROLES = new Set([
-  "senior_engineer",
-  "engineer",
-  "intern",
-  "data_engineer",
-  "documentation_engineer",
-]);
-const AUDIT_ROLES = new Set([
-  "chief_auditor",
-  "process_auditor",
-  "code_auditor",
-  "cost_auditor",
-  "devils_advocate",
-  "test_architect",
-  "performance_engineer",
-]);
 
 /** Avatar mood for a live-presence status (running/blocked/reviewing/assigned/available). */
 function moodForStatus(status: AgentState["status"]): "active" | "leisure" | "idle" {
@@ -151,6 +136,7 @@ export function Floor({
     queryKey: ["agents", referenceNow ?? "live"],
     queryFn: fetchAgents,
     initialData: { agents: initial },
+    enabled: !referenceNow,
     refetchInterval: referenceNow ? false : 3_000,
   });
 
@@ -197,7 +183,7 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildCapacity(agents), [agents]);
+  const capacity = useMemo(() => buildRosterCapacity(agents), [agents]);
   const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
   const recommendations = useMemo(
     () => buildAllocationRecommendations(agents, capacity),
@@ -258,7 +244,7 @@ export function Floor({
         )}
       </div>
 
-      <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 shadow-sm">
+      <div id="pods" className="scroll-mt-20 rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 shadow-sm">
         <div className="mb-3 flex flex-col gap-1">
           <h2 className="text-base font-semibold tracking-tight">Project pods</h2>
           <p className="text-sm text-[var(--text-muted)]">
@@ -311,42 +297,6 @@ export function Floor({
       )}
     </>
   );
-}
-
-function buildCapacity(agents: AgentState[]) {
-  const total = {
-    executive: 0,
-    specialist: 0,
-    delivery: 0,
-    audit: 0,
-  };
-  const assigned = {
-    executive: 0,
-    specialist: 0,
-    delivery: 0,
-    audit: 0,
-  };
-  for (const agent of agents) {
-    const bucket = bucketForRole(agent.role);
-    total[bucket] += agent.seats;
-    if (agent.project || agent.in_flight) {
-      assigned[bucket] += Math.max(1, agent.project ? agent.seats : 0);
-    }
-  }
-  return (Object.keys(total) as Array<keyof typeof total>).map((bucket) => ({
-    bucket,
-    total: total[bucket],
-    assigned: Math.min(total[bucket], assigned[bucket]),
-    available: Math.max(0, total[bucket] - assigned[bucket]),
-  }));
-}
-
-function bucketForRole(role: string): "executive" | "specialist" | "delivery" | "audit" {
-  if (EXECUTIVE_ROLES.has(role)) return "executive";
-  if (SPECIALIST_ROLES.has(role)) return "specialist";
-  if (DELIVERY_POOL_ROLES.has(role)) return "delivery";
-  if (AUDIT_ROLES.has(role)) return "audit";
-  return "delivery";
 }
 
 function CapacitySummary({
@@ -507,7 +457,11 @@ function BenchCard({
           </div>
         </div>
       </div>
-      {agent.live_run ? (
+      {agent.last_error ? (
+        <div className="whitespace-pre-wrap break-words rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-900">
+          Failed: {agent.last_error}
+        </div>
+      ) : agent.live_run ? (
         <div
           className="mt-2 truncate rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1 text-xs text-emerald-900"
           title={agent.live_run.decision_summary ?? agent.live_run.crew}
@@ -542,11 +496,15 @@ function ProjectTile({
   onClick: () => void;
 }) {
   const color = colorFor(project === "Shared" ? null : project);
+  const seats = countSeats(members);
   const newest = members
     .map((agent) => (agent.last_event_at ? new Date(agent.last_event_at).getTime() : null))
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
-  const active = members.filter((agent) => agent.in_flight).length;
+  const active = countSeats(members.filter((agent) => agent.in_flight));
+  const failure = members
+    .filter((agent) => agent.last_error)
+    .sort((a, b) => (b.last_event_at ?? "").localeCompare(a.last_event_at ?? ""))[0];
   const label = newest
     ? formatDistanceToNowStrict(new Date(newest), { addSuffix: true })
     : "no activity yet";
@@ -566,9 +524,14 @@ function ProjectTile({
         <span className="truncate text-base font-semibold">{project}</span>
       </div>
       <div className="mt-2 text-sm text-[var(--text-muted)]">
-        {members.length} pod role{members.length === 1 ? "" : "s"} · {active > 0 ? `${active} assigned now` : "ready"}
+        {seats} pod seat{seats === 1 ? "" : "s"} · {active > 0 ? `${active} assigned now` : "ready"}
       </div>
       <div className="mt-1 truncate text-xs text-[var(--text-muted)]">{label}</div>
+      {failure?.last_error && (
+        <div className="mt-2 whitespace-pre-wrap break-words text-xs text-rose-900">
+          Failed: {failure.last_error}
+        </div>
+      )}
     </button>
   );
 }
@@ -608,7 +571,7 @@ function ProjectFloor({
     return levels.filter((level) => level.members.length > 0);
   }, [members]);
 
-  // Project-level summary line: "AaaG · 7 agents · last active 3h ago"
+  // Project-level summary line: "AaaG · 7 seats · last active 3h ago"
   const newest = useMemo(() => {
     const times = members
       .map((m) => (m.last_event_at ? new Date(m.last_event_at).getTime() : null))
@@ -618,6 +581,7 @@ function ProjectFloor({
   const newestLabel = newest
     ? formatDistanceToNowStrict(new Date(newest), { addSuffix: true })
     : "no recorded activity";
+  const seats = countSeats(members);
 
   return (
     <section
@@ -637,7 +601,7 @@ function ProjectFloor({
         />
         <h2 className="text-xl font-semibold tracking-tight">{project}</h2>
         <span className="ml-2 text-sm text-[var(--text-muted)]">
-          {members.length} role{members.length === 1 ? "" : "s"} · last active {newestLabel}
+          {seats} seat{seats === 1 ? "" : "s"} · last active {newestLabel}
         </span>
       </header>
 
@@ -815,11 +779,15 @@ function AgentCard({
         title={agent.last_event ?? undefined}
       >
         {agent.last_event_at
-          ? `${agent.last_event ?? "idle"} · ${ageLabel}`
+          ? `${eventPhrase(agent.last_event)} · ${ageLabel}`
           : "never fired · configured only"}
       </div>
 
-      {agent.live_run ? (
+      {agent.last_error ? (
+        <div className="whitespace-pre-wrap break-words rounded border border-rose-500/50 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-900">
+          Failed: {agent.last_error}
+        </div>
+      ) : agent.live_run ? (
         <div
           className="truncate rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1.5 text-xs text-emerald-900"
           title={agent.live_run.decision_summary ?? agent.live_run.crew}
@@ -838,7 +806,11 @@ function AgentCard({
           className="truncate rounded bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-muted)]"
           title={agent.last_output ?? undefined}
         >
-          {agent.last_output ? `last: ${agent.last_output}` : "last: waiting for first assignment"}
+          {agent.last_output && agent.last_output !== agent.last_event
+            ? `last: ${agent.last_output}`
+            : agent.last_event
+              ? `last: ${eventPhrase(agent.last_event)}`
+              : "last: waiting for first assignment"}
         </div>
       )}
 
@@ -868,8 +840,10 @@ function AgentInspector({
   const memory = useQuery({
     queryKey: ["agent-memory", agent.id, includeCold],
     queryFn: () => fetchMemory(agent.id, includeCold),
-    initialData: { memory: [] },
+    initialData: { memory: [], learned: [] },
   });
+  const learned = memory.data.learned ?? [];
+  const work = memory.data.work;
   const liveNowMs = useCurrentTime(refMs === null);
   const roleTierColor = `var(--color-role-${agent.role_tier})`;
   const displayName = agent.display_name?.trim() || prettyRole(agent.role);
@@ -892,7 +866,7 @@ function AgentInspector({
       onClick={onClose}
     >
       <section
-        className="w-full max-w-2xl rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="flex items-start justify-between gap-4">
@@ -972,6 +946,13 @@ function AgentInspector({
           </div>
         )}
 
+        {agent.last_error && (
+          <div className="mt-5 whitespace-pre-wrap break-words rounded-xl border border-rose-500/50 bg-rose-500/10 p-4 text-sm text-rose-900">
+            <div className="mb-1 text-xs font-semibold uppercase tracking-wider">Run failed</div>
+            {agent.last_error}
+          </div>
+        )}
+
         <div className="mt-5 rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4">
           <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             Last output
@@ -995,11 +976,30 @@ function AgentInspector({
               {includeCold ? "Hot only" : "Load older sprints"}
             </button>
           </div>
+          {learned.length > 0 && (
+            <ul className="mt-3 space-y-2" aria-label="What this agent learned">
+              {learned.map((item, i) => (
+                <li key={`learned-${i}`} className="rounded-lg border-l-2 border-[var(--accent)] bg-white/70 px-3 py-2">
+                  <div className="text-sm leading-5">{item.fact.length > 220 ? `${item.fact.slice(0, 219)}…` : item.fact}</div>
+                  <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
+                    <span>learned</span>
+                    <span>{item.kind}</span>
+                    <span>{item.confidence} confidence</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
           {memory.data.memory.length > 0 ? (
             <ol className="mt-3 space-y-2">
               {memory.data.memory.slice(0, 6).map((record) => (
                 <li key={record.id} className="rounded-lg bg-white/70 px-3 py-2">
                   <div className="text-sm leading-5">{record.summary}</div>
+                  {record.details && (
+                    <div className="mt-0.5 text-xs leading-5 text-[var(--text-muted)]">
+                      {record.details.length > 160 ? `${record.details.slice(0, 159)}…` : record.details}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
                     <span>{record.tier}</span>
                     <span>{record.event}</span>
@@ -1013,9 +1013,24 @@ function AgentInspector({
                 </li>
               ))}
             </ol>
-          ) : (
+          ) : learned.length > 0 ? null : (
             <div className="mt-3 rounded-lg border border-dashed border-[var(--line)] bg-white/60 px-3 py-4 text-sm text-[var(--text-muted)]">
               No durable memory recorded for this agent yet.
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5">
+          <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Work
+          </div>
+          {work ? (
+            <WorkList work={work} />
+          ) : (
+            <div className="text-sm text-[var(--text-muted)]">
+              {work === null || memory.isError
+                ? "Couldn't load this crew member's work."
+                : "Loading…"}
             </div>
           )}
         </div>
@@ -1038,6 +1053,11 @@ function AgentInspector({
                   />
                   <div className="min-w-0">
                     <div className="text-sm">{event.sentence}</div>
+                    {event.detail && (
+                      <div className="mt-0.5 text-xs leading-5 text-[var(--text-secondary,var(--text-muted))]">
+                        {event.detail}
+                      </div>
+                    )}
                     <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
                       <span>{formatDistanceToNowStrict(new Date(event.ts), { addSuffix: true })}</span>
                       {event.pr_url && (
@@ -1050,7 +1070,13 @@ function AgentInspector({
                           PR
                         </a>
                       )}
-                      {event.decision_id && <span>Decision {event.decision_id.slice(0, 8)}</span>}
+                      {/* #335: the decision by what it is, not a bare id;
+                          the id stays in the tooltip for cross-checking. */}
+                      {event.decision_label && (
+                        <span title={`Decision ${event.decision_id ?? ""}`}>
+                          re: {event.decision_label}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </li>

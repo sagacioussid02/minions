@@ -12,6 +12,13 @@ on:
         description: 'minions subcommand, e.g. "cron daily" or "cron weekly --no-dry-run".'
         required: true
         type: string
+      run_when_cron_disabled:
+        description: >-
+          Run scheduled triggers even when the repo sets MINIONS_DISABLE_CRON.
+          Only for jobs with no other home, such as the tenant execute backstop.
+        required: false
+        type: boolean
+        default: false
     secrets:
       ANTHROPIC_API_KEY:
         required: true
@@ -27,7 +34,15 @@ on:
         required: true
       MINIONS_DATABASE_URL:
         required: true
+      MINIONS_OWNER_EMAIL:
+        required: false
       CLERK_SECRET_KEY:
+        required: false
+      # LLM failover keys (#225, config/llm_failover.json). Optional: a step
+      # without its key is skipped.
+      MINIONS_SECRET_OPENROUTER_API_KEY:
+        required: false
+      MINIONS_SECRET_GEMINI_API_KEY:
         required: false
 
 permissions:
@@ -39,10 +54,13 @@ jobs:
     # on the public demo mirror so scheduled runs no-op there (no real API
     # keys configured; would just burn Actions minutes). Manual
     # `workflow_dispatch` still runs (for demo walkthroughs). Forks/clones
-    # don't set the variable, so their crons run normally.
+    # don't set the variable, so their crons run normally. A caller passes
+    # `run_when_cron_disabled: true` only for a job that has no other home
+    # (the tenant execute backstop).
     if: >-
       github.event_name == 'workflow_dispatch'
       || vars.MINIONS_DISABLE_CRON != 'true'
+      || inputs.run_when_cron_disabled
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -69,6 +87,12 @@ jobs:
           LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
           MINIONS_NOTIFIER: gmail
           MINIONS_SECRET_GMAIL_APP_PASSWORD: ${{ secrets.MINIONS_SECRET_GMAIL_APP_PASSWORD }}
+          # Operator emails (incidents, watchdog). The repo's portfolio.yaml
+          # owner is a placeholder, so the real address comes from a secret.
+          MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
+          # The founder's own workspace: its questions go to the operator
+          # address above, every other workspace's to its own owner.
+          MINIONS_FOUNDER_TENANT_ID: ${{ secrets.MINIONS_FOUNDER_TENANT_ID }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}
@@ -77,6 +101,11 @@ jobs:
           # Resolves tenant approval-email recipients (src/minions/notify/clerk_users.py).
           # Optional: unset just means tenant decisions fall back to manifest.owner.
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          # LLM failover (#225): steps 2 and 4 of the provider cascade.
+          MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
+          MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew initiative kill switch (#337): set the repo variable to "off".
+          MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {
