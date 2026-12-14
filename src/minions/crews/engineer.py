@@ -835,8 +835,11 @@ def _run_engineer_live_path(
             pr_url = f"https://github.com/{github.repo}/pull/{existing_pr_number}"
             pr_number = existing_pr_number
         else:
+            from minions.initiative.filing import pr_preamble
+
             body = (
-                output.pr_body
+                pr_preamble(decision)
+                + output.pr_body
                 + "\n\n---\n"
                 + f"**Source Decision:** `{decision.id}`\n"
                 + (f"**Source Task:** `{task.id}` — {task.title}\n" if task else "")

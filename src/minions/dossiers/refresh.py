@@ -20,10 +20,13 @@ through into ``run_engineer_crew``.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from minions.approval.service import submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.crews.engineer import EngineerOutput, FilePatch
 from minions.dossiers.store_factory import DossierStoreLike
+from minions.initiative.capacity import initiative_enabled
 from minions.models.decision import Decision, DecisionType
 from minions.models.dossier import DossierDraft, DossierSection, DossierStatus
 from minions.models.manifest import Manifest
@@ -182,6 +185,13 @@ def file_dossier_refresh_decision(
         proposer_agent_id=f"discoverer@{manifest.name}",
         requested_by_role="discoverer",
     )
+    if initiative_enabled(manifest):
+        # A doc refresh is low risk and easy to undo: go ahead after the
+        # default-yes window unless the owner says no (#337).
+        decision.initiative_tier = "default_yes"
+        decision.proceed_after = decision.created_at + timedelta(
+            hours=manifest.initiative.default_yes_hours
+        )
     # Pydantic ``extra='allow'`` carries these through to the persisted
     # payload. The execute-approved sweep reads them off ``model_extra``.
     decision.__pydantic_extra__ = {
