@@ -12,6 +12,7 @@
 
 import { sql } from "./db";
 import { verifyPrUrl, type PrVerification } from "./pr-verification";
+import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
 import {
   type ActivityEvent,
@@ -961,7 +962,59 @@ export async function getHeroEvent(): Promise<HeroEvent> {
     deep_link_href: links[0]?.href ?? null,
     deep_link_label: links[0]?.label ?? null,
     avatar_seed: `${roleForSeed}@${r.project ?? "shared"}`,
+    incident: await heroIncident(r.event, r.payload),
   };
+}
+
+/** The incident behind a hero event. Founder only; missing data just leaves
+ * the plain sentence. */
+async function heroIncident(
+  event: string,
+  payload: Record<string, unknown> | null,
+): Promise<IncidentBrief | undefined> {
+  const id = payload?.["incident_id"];
+  if (!event.startsWith("incident_") || typeof id !== "string") return undefined;
+  if (!(await getCurrentTenant()).founder) return undefined;
+  const s = sql();
+  // tenant-scoping: allow-global — founder-only, like /admin/incidents: the
+  // affected project names and latest error across tenants, never tenant ids.
+  const rows = (await s`
+    SELECT i.summary, i.severity, i.status, i.resolution, i.regression, i.first_seen,
+           i.last_seen, i.resolved_at, i.occurrences,
+           (SELECT left(x.sample_error, 600) FROM incident_impacts x
+             WHERE x.incident_id = i.id ORDER BY x.last_seen DESC LIMIT 1) AS sample,
+           (SELECT string_agg(DISTINCT NULLIF(x.project, ''), ', ') FROM incident_impacts x
+             WHERE x.incident_id = i.id) AS projects,
+           (SELECT string_agg(DISTINCT x.kind, ',') FROM incident_impacts x
+             WHERE x.incident_id = i.id) AS kinds,
+           d.state AS diagnosis_state, d.result->>'cause' AS cause,
+           f.state AS fix_state, f.pr_number AS fix_pr
+    FROM incidents i
+    LEFT JOIN incident_diagnoses d ON d.incident_id = i.id
+    LEFT JOIN incident_fixes f ON f.incident_id = i.id
+    WHERE i.id::text = ${id}
+  `) as Record<string, unknown>[];
+  const r = rows[0];
+  if (!r) return undefined;
+  const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return incidentBrief({
+    summary: String(r.summary),
+    sample: text(r.sample),
+    severity: String(r.severity),
+    status: String(r.status),
+    resolution: text(r.resolution),
+    regression: Boolean(r.regression),
+    firstSeen: new Date(r.first_seen as string),
+    lastSeen: new Date(r.last_seen as string),
+    resolvedAt: r.resolved_at ? new Date(r.resolved_at as string) : null,
+    occurrences: Number(r.occurrences),
+    projects: text(r.projects),
+    kinds: text(r.kinds),
+    diagnosisState: text(r.diagnosis_state),
+    cause: text(r.cause),
+    fixState: text(r.fix_state),
+    fixPr: r.fix_pr == null ? null : Number(r.fix_pr),
+  });
 }
 
 // ---------- Sprint Board ----------

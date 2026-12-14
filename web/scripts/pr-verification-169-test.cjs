@@ -80,7 +80,7 @@ function queriesWith(rows) {
   const q = load("lib/queries.ts", {
     "./db": { sql: () => db },
     "./tenant": { getTenantId: async () => TID, getCurrentTenant: async () => ({ tenant_id: TID }) },
-    "./pr-verification": pv,
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": pv,
   });
   return { q, seen };
 }

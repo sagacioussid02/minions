@@ -9,7 +9,7 @@
 
 import { type ActivityEvent } from "./schemas";
 import { prettyRole } from "./roles";
-import { presentError } from "./error-presentation";
+import { incidentCause, presentError } from "./error-presentation";
 
 function actor(e: ActivityEvent): string {
   const role = e.role ? prettyRole(e.role) : null;
@@ -18,6 +18,12 @@ function actor(e: ActivityEvent): string {
   if (e.crew && e.project) return `${prettyRole(e.crew)} @ ${e.project}`;
   if (e.crew) return prettyRole(e.crew);
   return "system";
+}
+
+/** The private detail when there is one, else the publishable summary. */
+function incidentTitle(p: Record<string, unknown>): string {
+  const text = [p["detail"], p["summary"]].find((v) => typeof v === "string" && v);
+  return incidentCause(typeof text === "string" ? text : "").title;
 }
 
 // Job kinds from the tenant job queue (epic #212), as the feed names them.
@@ -173,26 +179,14 @@ export function describe(e: ActivityEvent): string {
     case "incident_regressed": {
       const p = e.payload ?? {};
       const sev = typeof p["severity"] === "string" ? p["severity"].toUpperCase() : "";
-      const what =
-        typeof p["detail"] === "string" && p["detail"]
-          ? p["detail"]
-          : typeof p["summary"] === "string"
-            ? p["summary"]
-            : "a repeating failure";
       const tenants = typeof p["tenants"] === "number" && p["tenants"] > 1 ? ` across ${p["tenants"]} tenants` : "";
       const verb = e.event === "incident_regressed" ? "INCIDENT CAME BACK" : "INCIDENT";
-      return `${verb}${sev ? ` (${sev})` : ""}: ${what}${tenants}`;
+      return `${verb}${sev ? ` (${sev})` : ""}: ${incidentTitle(p)}${tenants}`;
     }
     case "incident_resolved": {
       const p = e.payload ?? {};
-      const what =
-        typeof p["detail"] === "string" && p["detail"]
-          ? p["detail"]
-          : typeof p["summary"] === "string"
-            ? p["summary"]
-            : "an incident";
-      const how = p["resolution"] === "fixed" ? "fixed" : "stopped happening, no fix merged";
-      return `Incident resolved (${how}): ${what}`;
+      const how = p["resolution"] === "fixed" ? "Fixed" : "Stopped on its own";
+      return `${how}: ${incidentTitle(p)}`;
     }
     case "job_succeeded": {
       const p = e.payload ?? {};

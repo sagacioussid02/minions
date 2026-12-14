@@ -43,7 +43,7 @@ test("a pointer summary shows the private detail in the operator's feed", () => 
     detail: "all LLM providers exhausted: anthropic: credit balance is too low",
   });
   const s = renderer.describe(e);
-  assert.match(s, /^INCIDENT \(HIGH\): all LLM providers exhausted/);
+  assert.equal(s, "INCIDENT (HIGH): The AI provider ran out of credits");
   assert.doesNotMatch(s, /details in incident/);
 });
 
@@ -123,7 +123,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   };
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
-    "./pr-verification": load("lib/pr-verification.ts"),
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts"), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
     "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
   });
