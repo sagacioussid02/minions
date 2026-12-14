@@ -104,6 +104,8 @@ jobs:
           # LLM failover (#225): steps 2 and 4 of the provider cascade.
           MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
           MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew initiative kill switch (#337): set the repo variable to "off".
+          MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {

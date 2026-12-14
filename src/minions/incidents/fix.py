@@ -102,7 +102,10 @@ def fix_daily_cap_usd() -> float:
 
 
 def is_protected(path: str) -> bool:
-    p = path.lstrip("./")
+    p = path.strip()
+    while p.startswith("./"):  # a prefix only: lstrip("./") ate the dot of .github/
+        p = p[2:]
+    p = p.lstrip("/")
     return any(p == pre or p.startswith(pre) for pre in PROTECTED_PATHS)
 
 
