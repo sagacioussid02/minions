@@ -45,6 +45,16 @@ _HINTS = {
 }
 
 
+def _auth_reply(e: smtplib.SMTPAuthenticationError) -> str:
+    """Gmail's reply code and first line, e.g. ``535 5.7.8 Username and
+    Password not accepted``. It never contains the credentials."""
+    raw = e.smtp_error
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    first = text.splitlines()[0].strip() if text.strip() else ""
+    first = first.removesuffix(". For more information, go to").rstrip(" .,")
+    return f"{e.smtp_code} {first}".strip()
+
+
 class _DroppedConnectionError(Exception):
     """The SMTP connection dropped before the server accepted the message.
 
@@ -130,12 +140,10 @@ class GmailNotifier:
         try:
             self._deliver(msg, implicit_tls=True)
         except _DroppedConnectionError as first:
-            # #312: from the dispatcher (GitHub Actions) every send on port
-            # 465 dropped before the server replied — the connection was
-            # closed mid-session, never an SMTP refusal. The other Gmail
-            # submission port is a different network path, so retry there
-            # once. The drop happened before acceptance, so this cannot
-            # deliver the message twice.
+            # A real drop before acceptance (network, middlebox): the other
+            # Gmail submission port is a different path, so retry there once.
+            # It cannot deliver twice. (The #312 drops "at login" on both
+            # ports were Gmail's 535 masked by smtplib; see ``_login``.)
             try:
                 self._deliver(msg, implicit_tls=False)
             except _DroppedConnectionError as second:
@@ -155,6 +163,7 @@ class GmailNotifier:
         ``RuntimeError`` naming the step, as before.
         """
         stage = "connect"
+        session: smtplib.SMTP  # SMTP_SSL is a subclass
         try:
             if implicit_tls:
                 session = smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT, timeout=30)
@@ -165,13 +174,15 @@ class GmailNotifier:
                     server.starttls()
                     server.ehlo()
                 stage = "login"
-                server.login(self.smtp_user, self.smtp_password)
+                self._login(server)
                 stage = "send"
                 server.send_message(msg)
         except smtplib.SMTPAuthenticationError as e:
             raise RuntimeError(
-                "Gmail SMTP auth failed — check that the App Password is correct and "
-                "2FA is enabled on the account. Generate a new one at "
+                f"Gmail SMTP auth failed: Gmail rejected the sign-in ({_auth_reply(e)}). "
+                "The App Password in MINIONS_SECRET_GMAIL_APP_PASSWORD must belong to the "
+                "sending address (MINIONS_OWNER_EMAIL or the portfolio owner), with "
+                "2-Step Verification on. Generate a new one for that account at "
                 "https://myaccount.google.com/apppasswords."
             ) from e
         except smtplib.SMTPServerDisconnected as e:
@@ -192,6 +203,27 @@ class GmailNotifier:
             raise RuntimeError(
                 f"Gmail SMTP failed at {stage} ({type(e).__name__}: {e}){_HINTS.get(stage, '')}"
             ) from e
+
+    def _login(self, server: smtplib.SMTP) -> None:
+        """Sign in with one auth mechanism, so a refusal is reported as one.
+
+        #312: Gmail answers bad credentials with ``535 5.7.8 Username and
+        Password not accepted`` and then closes the connection. ``smtplib``'s
+        ``login()`` takes a 535 as "try the next mechanism" (PLAIN, then
+        LOGIN), sends it down the closed socket and raises
+        ``SMTPServerDisconnected`` — so a wrong App Password read as a
+        network drop on both ports. Offering only one mechanism lets the 535
+        surface as ``SMTPAuthenticationError``.
+        """
+        server.ehlo_or_helo_if_needed()
+        features = getattr(server, "esmtp_features", None)
+        if isinstance(features, dict):
+            advertised = str(features.get("auth", "")).upper().split()
+            for mechanism in ("PLAIN", "LOGIN"):
+                if mechanism in advertised:
+                    features["auth"] = mechanism
+                    break
+        server.login(self.smtp_user, self.smtp_password)
 
     def _compose_approval(
         self, decision: Decision, approve_token: str, reject_token: str
