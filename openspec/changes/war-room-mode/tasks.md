@@ -60,7 +60,16 @@ Each chunk is one PR, based on main.
 
 ## Chunk 5: Acceptance
 
-- [ ] Declare on a test repo; within one planning cycle every new artifact
-      carries the right label in HQ and GitHub; a planted blocker reaches the
-      owner digest in the same cycle; ending it restores the weekly cadence.
-- [ ] Remove the `MINIONS_WAR_ROOM` flag.
+- [x] Acceptance as an automated end-to-end test
+      (`tests/test_war_room_acceptance.py`), through the real planning,
+      refinement, execution, labelling and sweep code with the LLM and
+      GitHub faked at their edges: declare; one planning cycle labels the
+      proposal, its items, the tasks and the PRs (`minions:war-room-p0/p1`),
+      with P0/P1 fanned out and P2 parked; a planted blocker is escalated,
+      listed in the digest under Blocked and Needs you, and queues a
+      re-plan; ending it brings back unlabelled planning and runs the
+      parked P2 work.
+- [ ] Live drill on the sandbox repo (spends a few dollars; run by hand).
+- [x] Remove the `MINIONS_WAR_ROOM` flag: the banner, the declare form, the
+      parking lot and both API routes are on for everyone (the form shows
+      only when the tenant has a project to pick).

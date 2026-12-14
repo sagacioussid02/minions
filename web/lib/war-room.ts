@@ -7,9 +7,7 @@
  * `minions.war_room` (Python): one active war room per tenant, and a room is
  * live only while `status = 'active' AND ends_at > now()`, so an expired
  * time box needs no sweep.
- *
- * Declaring and the banner sit behind `MINIONS_WAR_ROOM=1` until the crew
- * honours a war room (later chunks).
+
  */
 
 import type { NeonQueryFunction } from "@neondatabase/serverless";
@@ -49,11 +47,6 @@ export function describeCounts(counts: WarRoomCounts | null): string | null {
 }
 
 export type DeclareInput = { project: string; outcome: string; hours: number };
-
-/** The feature flag: on only when `MINIONS_WAR_ROOM=1`. */
-export function warRoomEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env.MINIONS_WAR_ROOM === "1";
-}
 
 /** One line, trimmed, at most OUTCOME_MAX characters (same rule as Python). */
 export function normaliseOutcome(raw: string): string {

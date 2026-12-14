@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #178 chunk 1: War Room mode — validate a declaration, show the live
-// war room on every console page, and keep the whole thing behind
-// MINIONS_WAR_ROOM=1 and tenant-scoped.
+// war room on every console page, tenant-scoped. (Chunk 5 removed the
+// feature flag it started behind.)
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -36,10 +36,16 @@ const banner = load("components/war-room/WarRoomBanner.tsx", {
 
 const PROJECTS = ["demo-site", "docs-site"];
 
-test("the flag is on only for MINIONS_WAR_ROOM=1", () => {
-  assert.equal(wr.warRoomEnabled({ MINIONS_WAR_ROOM: "1" }), true);
-  assert.equal(wr.warRoomEnabled({ MINIONS_WAR_ROOM: "true" }), false);
-  assert.equal(wr.warRoomEnabled({}), false);
+test("War Room mode is no longer behind a flag (chunk 5)", () => {
+  assert.equal(wr.warRoomEnabled, undefined);
+  for (const f of [
+    "components/war-room/WarRoomSlot.tsx",
+    "app/hq/crew/page.tsx",
+    "app/api/war-room/route.ts",
+    "app/api/war-room/end/route.ts",
+  ]) {
+    assert.doesNotMatch(read(f), /warRoomEnabled|MINIONS_WAR_ROOM\b/);
+  }
 });
 
 test("a valid declaration is normalised; hours default to 48", () => {
@@ -102,15 +108,14 @@ test("every war_rooms query is tenant-filtered and the table is a scoped table",
   for (const q of queries) assert.match(q.split("`")[0], /tenant_id/);
 });
 
-test("the banner sits under the header on /hq and /admin; the form is on Crew; routes are flagged", () => {
+test("the banner sits under the header on /hq and /admin; the form is on Crew; routes are tenant-scoped", () => {
   for (const f of ["app/hq/layout.tsx", "app/admin/layout.tsx"]) {
     assert.match(read(f), /<WarRoomSlot tenantId=\{tenant\.tenant_id\} \/>/);
   }
-  assert.match(read("components/war-room/WarRoomSlot.tsx"), /if \(!warRoomEnabled\(\)\) return null/);
+  assert.match(read("components/war-room/WarRoomSlot.tsx"), /if \(!room\) return null/);
   assert.match(read("app/hq/crew/page.tsx"), /<DeclareWarRoomForm projects=/);
   for (const f of ["app/api/war-room/route.ts", "app/api/war-room/end/route.ts"]) {
     const s = read(f);
-    assert.match(s, /warRoomEnabled\(\)/);
     assert.match(s, /getCurrentTenant\(\)/);
   }
 });

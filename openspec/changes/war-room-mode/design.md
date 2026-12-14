@@ -81,6 +81,6 @@ normal cadence once it ends, and listed on the Crew page.
 - **Labels**: P0/P1/P2 chips on Sprint and Decisions cards.
 - **Parking lot**: a list on the Crew page, shown after the war room ends.
 
-Until the crew honours a war room (chunks 2–3), declaring one is behind the
-web flag `MINIONS_WAR_ROOM=1`, so beta users never see a control that does
-nothing.
+Until the crew honoured a war room (chunks 2–4), declaring one sat behind
+the web flag `MINIONS_WAR_ROOM=1`, so beta users never saw a control that
+did nothing. Chunk 5 removed the flag.

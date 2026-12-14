@@ -1,15 +1,14 @@
 import { sql } from "@/lib/db";
-import { getLiveWarRoom, warRoomCounts, warRoomEnabled } from "@/lib/war-room";
+import { getLiveWarRoom, warRoomCounts } from "@/lib/war-room";
 import { WarRoomBanner } from "./WarRoomBanner";
 
 /**
- * Server slot under the console header (#178). Renders nothing unless
- * `MINIONS_WAR_ROOM=1` and a war room is live. A read failure (for example
+ * Server slot under the console header (#178). Renders nothing unless a
+ * war room is live. A read failure (for example
  * migration 0038 not applied yet) hides the banner rather than breaking the
  * page.
  */
 export async function WarRoomSlot({ tenantId }: { tenantId: string }) {
-  if (!warRoomEnabled()) return null;
   try {
     const db = sql();
     const room = await getLiveWarRoom(db, tenantId);
