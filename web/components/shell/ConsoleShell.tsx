@@ -14,6 +14,9 @@ export const CONSOLE_NAV: ReadonlyArray<readonly [string, string]> = [
   ["/hq/decisions", "Decisions"],
   ["/hq/crew", "Crew"],
   ["/hq/sprint", "Sprint"],
+  // #347: the PR list gets a named place; it was reachable only via the
+  // sidebar counters. The mock's "Site" is the Sentry page below.
+  ["/hq/prs", "PRs"],
   ["/hq/roster", "Roster"],
   ["/hq/meetings", "Meetings"],
   ["/hq/sentry", "Sentry"],
