@@ -56,7 +56,7 @@ export function NewSinceVisit({
     queryKey: ["events", "live"],
     queryFn: fetchEvents,
     initialData: { events: initial },
-    refetchInterval: 3_000,
+    refetchInterval: 30_000,
   });
   const events = data?.events ?? initial;
   const newCount =

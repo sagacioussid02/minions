@@ -72,7 +72,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
     queryKey: ["agents", "live"],
     queryFn: fetchAgents,
     initialData: { agents: initialAgents },
-    refetchInterval: 3_000,
+    refetchInterval: 30_000,
   });
   const presence = usePresenceFeed(true);
   const agents = useMemo(() => {

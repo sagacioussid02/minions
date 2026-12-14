@@ -243,7 +243,7 @@ export function SprintBoard({
     queryKey: ["sprint-board", tab, window],
     queryFn: () => fetchBoard(tab, window),
     initialData: tab === initialProject && window === initialWindow ? initial : undefined,
-    refetchInterval: 5_000,
+    refetchInterval: 15_000,
   });
 
   const board = data ?? initial;
