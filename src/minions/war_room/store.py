@@ -11,6 +11,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID
 
 from minions.war_room.models import WarRoom, WarRoomError
 
@@ -29,6 +30,26 @@ class WarRoomStoreLike(Protocol):
         ...
 
     def recent(self, tenant_id: str, limit: int = 10) -> list[WarRoom]: ...
+
+    # ---- the sweep (chunk 3): unscoped, it spans tenants ----
+
+    def active_all(self) -> list[WarRoom]:
+        """Every room still marked active, expired ones included."""
+        ...
+
+    def end_room(self, room_id: UUID, reason: str, ended_at: datetime) -> WarRoom | None:
+        """End one room if it is still active; None when it already ended."""
+        ...
+
+    def mark(
+        self,
+        room_id: UUID,
+        *,
+        last_digest_at: datetime | None = None,
+        last_replan_at: datetime | None = None,
+    ) -> None:
+        """Record that a digest went out / a re-plan was queued."""
+        ...
 
 
 def _end_expired(room: WarRoom, now: datetime) -> WarRoom:
@@ -85,3 +106,29 @@ class WarRoomStore:
     def recent(self, tenant_id: str, limit: int = 10) -> list[WarRoom]:
         rooms = [r for r in self._load() if r.tenant_id == tenant_id]
         return sorted(rooms, key=lambda r: r.created_at, reverse=True)[:limit]
+
+    def active_all(self) -> list[WarRoom]:
+        return [r for r in self._load() if r.status == "active"]
+
+    def end_room(self, room_id: UUID, reason: str, ended_at: datetime) -> WarRoom | None:
+        rooms = self._load()
+        for r in rooms:
+            if r.id == room_id and r.status == "active":
+                r.status, r.ended_at, r.end_reason = "ended", ended_at, reason
+                self._save(rooms)
+                return r
+        return None
+
+    def mark(
+        self,
+        room_id: UUID,
+        *,
+        last_digest_at: datetime | None = None,
+        last_replan_at: datetime | None = None,
+    ) -> None:
+        rooms = self._load()
+        for r in rooms:
+            if r.id == room_id:
+                r.last_digest_at = last_digest_at or r.last_digest_at
+                r.last_replan_at = last_replan_at or r.last_replan_at
+        self._save(rooms)

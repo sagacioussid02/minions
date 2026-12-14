@@ -30,11 +30,20 @@ Each chunk is one PR, based on main.
 
 ## Chunk 3: Cadence and escalation (D4)
 
-- [ ] Re-plan on P0/P1 merge and on a blocker question.
-- [ ] Blocker questions carry `war_room_priority` (P1 when they block a P0).
-- [ ] Twice-daily digest: shipped / blocked / needs you.
-- [ ] Blockers escalate immediately with the owner action.
-- [ ] Expiry sweep records the end; P2 resumes.
+- [x] Migration `0039_war_room_cadence.sql`: `war_rooms.last_digest_at` /
+      `last_replan_at`; `jobs.kind` accepts `war_room_replan`.
+- [x] Re-plan on P0/P1 merge and on a blocker question: a `war_room_replan`
+      job (own kind, so the weekly schedule is untouched), at most hourly.
+      It plans while the sprint is in flight, never over a pending proposal.
+- [x] Blocker questions carry `war_room_priority` (P1 when they block P0/P1
+      work, else P2) and `war_room_id`.
+- [x] Twice-daily digest at 08:00 / 16:00 in the project's timezone
+      (manifest `timezone`, default UTC): shipped / blocked / needs you.
+- [x] Blockers escalate at once with the owner action.
+- [x] Expiry: the sweep records the end at the time box and tells the owner;
+      the weekly cadence and P2 work simply carry on.
+- [x] `minions cron war-room` for the founder's org-repo crons (founder
+      re-plans come from the weekly planning cron, not the job queue).
 
 ## Chunk 4: Fan-out and the parking lot (D5, D6)
 

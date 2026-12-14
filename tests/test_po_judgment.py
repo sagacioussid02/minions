@@ -347,9 +347,11 @@ def test_free_tier_only_for_the_founder_unless_opted_in(monkeypatch: pytest.Monk
 
 
 def test_migration_allows_every_job_kind() -> None:
-    sql = (
-        Path(__file__).resolve().parents[1] / "src/minions/db/migrations/0037_po_judgment_jobs.sql"
-    ).read_text()
+    # The newest migration that redefines jobs.kind's CHECK must allow every kind.
+    migrations = sorted(
+        (Path(__file__).resolve().parents[1] / "src/minions/db/migrations").glob("*.sql")
+    )
+    sql = [m for m in migrations if "jobs_kind_check" in m.read_text()][-1].read_text()
     for kind in JobKind:
         assert f"'{kind.value}'" in sql
 

@@ -42,6 +42,10 @@ class JobKind(StrEnum):
     # Question deadlines (D4): the PO's judged meeting on one question the
     # owner left unanswered past its deadline.
     PO_JUDGMENT = "po_judgment"
+    # War Room mode (#178 chunk 3): planning queued by a P0/P1 merge or a
+    # blocker question while a war room is live. Separate from
+    # weekly_planning so the weekly schedule is untouched.
+    WAR_ROOM_REPLAN = "war_room_replan"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -151,3 +155,8 @@ def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str
 def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:
     """One active meeting per question and authority (question-deadlines D2)."""
     return f"{tenant_id}:{JobKind.PO_JUDGMENT.value}:{question_id}:{authority}"
+
+
+def war_room_replan_key(tenant_id: UUID | str, project: str, now: datetime) -> str:
+    """At most one war-room re-plan per project per hour (war-room-mode D4)."""
+    return f"{tenant_id}:{project}:{JobKind.WAR_ROOM_REPLAN.value}:{now:%Y%m%d%H}"

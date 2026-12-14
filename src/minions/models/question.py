@@ -97,6 +97,12 @@ class QuestionRecord(BaseModel):
     learning_recorded_at: datetime | None = None  # its pattern/correction note was written
     withdrawn_reason: str | None = None
     dropped_reason: str | None = None
+    # War Room mode (#178 chunk 3): stamped by the war room sweep for a
+    # question on a war room's project. P1 when it blocks P0/P1 work (it is
+    # escalated to the owner at once), P2 otherwise.
+    war_room_priority: Literal["p0", "p1", "p2"] | None = None
+    war_room_id: str | None = None
+    war_room_escalated_at: datetime | None = None
 
     @property
     def live(self) -> bool:

@@ -48,6 +48,14 @@ tick; the digest job runs at 08:00 and 16:00 in the owner's timezone. The
 weekly schedule is untouched, so ending the war room restores it with no
 state to unwind.
 
+Implementation (chunk 3): one war room sweep runs after every worker pass,
+under an advisory lock, next to the question sweep. It ends expired rooms,
+labels and escalates blocker questions, queues `war_room_replan` jobs
+(hourly dedupe key plus `last_replan_at`) and sends the digest when the
+latest 08:00/16:00 slot is newer than `last_digest_at`. A blocker is a
+question tied to a P0/P1 task's PR or a P0/P1 sprint. The project's
+timezone comes from its manifest's `timezone`, defaulting to UTC.
+
 ## D5. Fan-out
 
 `execute_approved` claims up to N (default 3) independent P0/P1 items at once
