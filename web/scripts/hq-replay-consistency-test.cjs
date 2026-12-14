@@ -125,7 +125,7 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./tenant": tenant,
     "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0 },
-    "./roster": roster,
+    "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}),
   };
   const queries = load("lib/queries-asof.ts", imports);
   const result = await queries.listRecentEventsAt(asOf);
@@ -205,7 +205,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": load("lib/error-presentation.ts", {}),
-    "./roster": roster,
+    "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}),
     "./schemas": {},
     "./meetings/rituals": {},
     "./sentry": load("lib/sentry.ts", {}),
