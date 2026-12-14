@@ -112,6 +112,19 @@ export async function loadNeedsYou(
     WHERE al.tenant_id = ${tenantId}::uuid
       AND al.event = ANY(${FAILURE_EVENTS as unknown as string[]})
       AND al.ts > NOW() - INTERVAL '48 hours'
+      -- #312: a proposal's failed email stops being news once the owner has
+      -- decided it (they found it in HQ). The email-failing line above the
+      -- tiles still says so while sends keep failing.
+      AND NOT (
+        al.event = 'notification_failed'
+        AND al.decision_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM decisions d
+          WHERE d.tenant_id = ${tenantId}::uuid
+            AND d.id::text = al.decision_id
+            AND d.status <> 'pending'
+        )
+      )
     ORDER BY al.ts DESC
     LIMIT 1
   `) as Array<Omit<ActivityEvent, "id" | "ts"> & { id: number | bigint; ts: Date | string }>;
