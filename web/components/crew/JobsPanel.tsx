@@ -37,6 +37,7 @@ const FILTERS: Array<{ key: string; label: string }> = [
   { key: "retrying", label: "Retrying" },
   { key: "running", label: "Running" },
   { key: "pending", label: "Pending" },
+  { key: "email_failed", label: "Email failed" },
   { key: "succeeded", label: "Succeeded" },
 ];
 
@@ -49,6 +50,7 @@ export function statusKey(j: JobRow): string {
 function statusLabel(j: JobRow): string {
   if (j.status === "pending" && j.last_error) return "Retrying";
   if (j.status === "dead" && j.recovered_at) return "Failed · recovered";
+  if (statusKey(j) === "email_failed") return "Succeeded · email failed";
   return JOB_STATUS_LABEL[j.status];
 }
 
@@ -99,7 +101,7 @@ function StatusBadge({ j }: { j: JobRow }) {
   return (
     <span
       className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
-        statusKey(j) === "retrying"
+        statusKey(j) === "retrying" || statusKey(j) === "email_failed"
           ? "bg-[var(--state-warn)]/15 text-[var(--state-warn)]"
           : statusKey(j) === "recovered"
             ? "bg-[var(--bg-canvas)] text-[var(--text-muted)]"

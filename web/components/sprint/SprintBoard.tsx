@@ -1732,6 +1732,8 @@ function statusMark(status: SprintReviewer["status"]): string {
       return "×";
     case "reviewing":
       return "…";
+    case "not_run":
+      return "–";
     default:
       return "○";
   }

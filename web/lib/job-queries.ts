@@ -219,6 +219,18 @@ function toJobRow(r: Record<string, unknown>): JobRow {
 }
 
 /**
+ * The marker weekly planning writes into a submitted proposal's outcome when
+ * the owner's email failed (src/minions/scheduled/weekly_planning.py). The
+ * job still succeeded — the proposal exists — but nobody was told.
+ */
+export const EMAIL_FAILED_MARKER = "owner notification FAILED";
+
+/** A succeeded job whose owner email failed (the proposal was filed unseen). */
+export function emailFailed(j: Pick<JobRow, "status" | "outcome">): boolean {
+  return j.status === "succeeded" && (j.outcome ?? "").includes(EMAIL_FAILED_MARKER);
+}
+
+/**
  * The status a job is filtered and counted under: a pending job with an
  * error is "retrying", and a dead job that has since recovered is
  * "recovered" (#266) — so the Failed count is only current failures.
@@ -226,6 +238,7 @@ function toJobRow(r: Record<string, unknown>): JobRow {
 export function jobStatusKey(j: JobRow): string {
   if (j.status === "pending" && j.last_error) return "retrying";
   if (j.status === "dead" && j.recovered_at) return "recovered";
+  if (emailFailed(j)) return "email_failed";
   return j.status;
 }
 
@@ -333,6 +346,16 @@ export function jobNote(
       text: presented.headline,
       detail: presented.detail,
       truncated: presented.rewritten,
+      isError: true,
+    };
+  }
+  if (emailFailed(j)) {
+    const outcome = j.outcome ?? "";
+    const filed = outcome.split(";")[0].trim();
+    return {
+      text: `${filed || "Done"}, but the owner email failed: nobody was told. It's waiting in HQ.`,
+      detail: outcome.slice(outcome.indexOf(EMAIL_FAILED_MARKER)),
+      truncated: true,
       isError: true,
     };
   }

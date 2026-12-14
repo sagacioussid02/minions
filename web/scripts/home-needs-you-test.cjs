@@ -154,3 +154,29 @@ test("the strip links waiting questions to the inbox", () => {
   const inbox = fs.readFileSync(path.join(__dirname, "../components/decisions/CrewQuestions.tsx"), "utf8");
   assert.match(inbox, /id="questions"/);
 });
+
+test("Home says when owner emails are failing, until one gets through", () => {
+  const base = {
+    pending: [], pendingTotal: 0, latestFailure: null, nextRun: null,
+    questions: { total: 0, next: null, dropped: 0 },
+  };
+  const failing = { summary: "Sprint 8 proposal for demo-site", at: "2026-12-08T05:00:00Z", detail: null };
+  const tenantHtml = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, { data: { ...base, emailFailing: failing }, cost: { week_to_date_usd: 0, week_cap_usd: 25 } }),
+  );
+  assert.match(tenantHtml, /Emails aren(&#x27;|')t reaching you/);
+  assert.match(tenantHtml, /Sprint 8 proposal for demo-site/);
+  assert.match(tenantHtml, /href="\/hq\/decisions"/);
+  assert.doesNotMatch(tenantHtml, /SMTP/);
+
+  const founderHtml = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...base, emailFailing: { ...failing, detail: "SMTP login dropped on 465 and 587" } },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(founderHtml, /SMTP login dropped on 465 and 587/);
+
+  const clear = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, { data: { ...base, emailFailing: null }, cost: { week_to_date_usd: 0, week_cap_usd: 25 } }));
+  assert.doesNotMatch(clear, /Emails aren/);
+});

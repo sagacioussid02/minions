@@ -27,7 +27,30 @@ export type NeedsYou = {
   platform: PlatformNote[];
   /** Questions waiting on the owner and their deadlines (question-deadlines D7). */
   questions: QuestionsWaiting;
+  /** The latest proposal's owner email failed: nobody was told (#226). */
+  emailFailing?: EmailFailing | null;
 };
+
+export type EmailFailing = {
+  summary: string;
+  /** When that proposal was filed (ISO). */
+  at: string;
+  /** The raw send error — the founder only: it names our own mail settings. */
+  detail: string | null;
+};
+
+/**
+ * Home's line while owner emails are failing. Shown until a proposal's email
+ * gets through, not for 48 hours like "Latest failure": a mail outage that
+ * outlives the failure window must not go quiet.
+ */
+export function emailFailingLine(e: EmailFailing): string {
+  const when = new Date(e.at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return (
+    `Emails aren't reaching you: the email about “${e.summary}” (${when}) failed to send. ` +
+    "Proposals and questions still wait for you here, on Decisions."
+  );
+}
 
 /**
  * Where "Questions for you" lives (#287): the platform operator answers on
@@ -140,6 +163,26 @@ export async function loadNeedsYou(
       }
     : NO_QUESTIONS;
 
+  // The latest proposal says whether owner email is working right now: its
+  // notification_error is set only when its email failed (#226).
+  const latestProposal = (await db`
+    SELECT COALESCE(payload->>'summary', '(no summary)') AS summary, created_at,
+           payload->>'notification_error' AS notification_error
+    FROM decisions
+    WHERE tenant_id = ${tenantId}::uuid AND sprint_number IS NOT NULL
+      AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
+    ORDER BY created_at DESC
+    LIMIT 1
+  `.catch(() => [])) as Array<{ summary: string; created_at: Date | string; notification_error: string | null }>;
+  const lp = latestProposal[0];
+  const emailFailing: EmailFailing | null = lp?.notification_error
+    ? {
+        summary: lp.summary,
+        at: new Date(lp.created_at).toISOString(),
+        detail: isFounder ? lp.notification_error : null,
+      }
+    : null;
+
   const failure = failureRows[0];
   return {
     pending: pendingRows.slice(0, 3),
@@ -154,6 +197,7 @@ export async function loadNeedsYou(
     nextRun,
     platform,
     questions,
+    emailFailing,
   };
 }
 
