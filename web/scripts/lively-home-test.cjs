@@ -163,6 +163,17 @@ test("instructions card only claims projects with guidance actually written", ()
   assert.deepEqual(out.map((p) => p.project), ["a"]);
 });
 
+test("waiting questions: only the waiting statuses count (Phase 2 live digest)", () => {
+  const total = lively.waitingQuestionTotal([
+    { status: "open" },
+    { status: "escalated" },
+    { status: "asked" },
+    { status: "dropped" }, // listed by /api/questions, not waiting
+    { status: "answered" },
+  ]);
+  assert.equal(total, 3);
+});
+
 test("parity guard: the new Home keeps every surface it had (#347 constraint)", () => {
   const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
   for (const marker of [

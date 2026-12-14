@@ -1,10 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
+import { presenceStrip, type PresenceEntry } from "@/lib/lively-home";
+import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { prettyRole } from "@/lib/roles";
-import type { PresenceEntry } from "@/lib/lively-home";
+import type { AgentState } from "@/lib/schemas";
+
+type AgentsResponse = { agents: AgentState[] };
+
+async function fetchAgents(): Promise<AgentsResponse> {
+  const r = await fetch("/api/agents", { cache: "no-store" });
+  if (!r.ok) throw new Error("agents fetch failed");
+  return r.json();
+}
 
 const STATUS_WORD: Record<PresenceEntry["status"], string> = {
   running: "Working now",
@@ -40,17 +51,38 @@ function ago(iso: string | null, nowMs: number): string {
 }
 
 /**
- * Who is doing what, right now (#347 Phase 1): one chip per active agent
- * from the presence answer listActiveAgents already computes. A running
- * agent's elapsed time ticks locally between the page's server renders —
- * the underlying status is the server's, the clock is arithmetic.
+ * Who is doing what, right now (#347 Phase 1; live since Phase 2): one chip
+ * per active agent from the presence answer listActiveAgents computes.
+ *
+ * Live the same way the Floor is: the ["agents", "live"] poll (shared query
+ * key with the Floor, so both read one fetch) plus the presence SSE overlay
+ * patching status/detail between polls. presenceStrip() re-derives the
+ * chips from whatever the latest snapshot says — the strip renders the
+ * presence answer, it does not keep a second copy of it. A running agent's
+ * elapsed time ticks locally; the underlying status is the server's.
  */
-export function PresenceStrip({ entries }: { entries: PresenceEntry[] }) {
+export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
+
+  const { data } = useQuery({
+    queryKey: ["agents", "live"],
+    queryFn: fetchAgents,
+    initialData: { agents: initialAgents },
+    refetchInterval: 3_000,
+  });
+  const presence = usePresenceFeed(true);
+  const agents = useMemo(() => {
+    if (presence.byId.size === 0) return data.agents;
+    return data.agents.map((agent) => {
+      const patch = presence.byId.get(agent.id);
+      return patch ? { ...agent, ...patch } : agent;
+    });
+  }, [data.agents, presence.byId]);
+  const entries = useMemo(() => presenceStrip(agents), [agents]);
 
   if (entries.length === 0) return null;
   return (
