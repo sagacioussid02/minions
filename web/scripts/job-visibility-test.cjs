@@ -229,3 +229,23 @@ test("the tenant-scoping check covers the jobs table", () => {
   const check = fs.readFileSync(path.join(__dirname, "check-tenant-scoping.mjs"), "utf8");
   assert.match(check, /"jobs"/);
 });
+
+// ---- a proposal filed but its owner email failed ------------------------------
+
+test("a succeeded job whose owner email failed is not filed as plain success", () => {
+  const j = job({ outcome: "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed" });
+  assert.equal(q.emailFailed(j), true);
+  assert.equal(q.jobStatusKey(j), "email_failed");
+  const note = q.jobNote(j);
+  assert.equal(note.isError, true);
+  assert.match(note.text, /^submitted proposal d1, but the owner email failed: nobody was told/);
+  assert.equal(note.detail, "owner notification FAILED: Connection unexpectedly closed");
+  assert.equal(q.jobStatusKey(job({ outcome: "submitted proposal d1" })), "succeeded");
+});
+
+test("the jobs panel badges an email failure and offers it as a filter", () => {
+  const j = job({ outcome: "submitted proposal d1; owner notification FAILED: boom" });
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs: [j], now: NOW }));
+  assert.match(html, /Succeeded · email failed/);
+  assert.match(html, /Email failed/);
+});

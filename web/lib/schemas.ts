@@ -236,7 +236,9 @@ export type SprintReviewStatus = z.infer<typeof SprintReviewStatusSchema>;
 export const SprintReviewerSchema = z.object({
   role: z.string(),
   label: z.string(),
-  status: z.enum(["waiting", "reviewing", "approved", "changes_requested", "blocked"]),
+  // "not_run": the PR reached a terminal state before this reviewer acted, so
+  // there is no result to show (never "approved" by default).
+  status: z.enum(["waiting", "reviewing", "approved", "changes_requested", "blocked", "not_run"]),
   detail: z.string(),
 });
 export type SprintReviewer = z.infer<typeof SprintReviewerSchema>;

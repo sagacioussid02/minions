@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { approvalHref } from "@/lib/decisions-inbox";
 import { describe } from "@/lib/activity-renderer";
-import { failureHref, questionsLine, type NeedsYou } from "@/lib/needs-you";
+import { emailFailingLine, failureHref, questionsLine, type NeedsYou } from "@/lib/needs-you";
 import type { CostSummary } from "@/lib/schemas";
 import type { SiteTile } from "@/lib/sentry";
 
@@ -83,6 +83,21 @@ export function NeedsYouStrip({
               {note.text}
             </div>
           ))}
+        </div>
+      )}
+
+      {data.emailFailing && (
+        <div
+          role="alert"
+          data-email-failing
+          className="col-span-full rounded-xl border border-[var(--state-danger)]/45 bg-[var(--state-danger)]/10 p-3 text-sm text-[var(--text-primary)]"
+        >
+          <Link href="/hq/decisions" className="hover:text-[var(--accent)]">
+            ▲ {emailFailingLine(data.emailFailing)}
+          </Link>
+          {data.emailFailing.detail && (
+            <div className="mt-1 break-words text-xs text-[var(--text-muted)]">{data.emailFailing.detail}</div>
+          )}
         </div>
       )}
 

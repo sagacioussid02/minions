@@ -80,3 +80,31 @@ test("a merged PR with no stored review status reads Merged", () => {
   assert.equal(r.status, "merged");
   assert.equal(r.label, "Merged");
 });
+
+// A merge or a close is not a review: reviewer chips show only what each
+// reviewer actually did. A merged PR used to mark every reviewer approved
+// (so QA read "passed" with no QA run) and a closed PR flipped "changes
+// requested" to approved.
+const reviewers = [
+  { role: "creator", label: "Creator", status: "approved", detail: "self-review passed" },
+  { role: "ttl", label: "TTL", status: "changes_requested", detail: "missing tests" },
+  { role: "qa", label: "QA", status: "waiting", detail: "waiting for TTL" },
+];
+const byRole = (r) => Object.fromEntries(r.reviewers.map((x) => [x.role, x.status]));
+
+test("a merged PR does not mark unrun reviewers approved", () => {
+  const r = review({ pr_state: "merged", explicit_reviewers: reviewers });
+  const s = byRole(r);
+  assert.equal(s.qa, "not_run");
+  assert.equal(s.ttl, "changes_requested");
+  assert.equal(s.creator, "approved");
+  assert.match(r.reviewers.find((x) => x.role === "qa").detail, /no review before the PR was merged/);
+});
+
+test("a closed PR keeps changes requested and never reads approved", () => {
+  const r = review({ pr_state: "closed", explicit_reviewers: reviewers });
+  const s = byRole(r);
+  assert.equal(s.ttl, "changes_requested");
+  assert.equal(s.qa, "not_run");
+  assert.match(r.reviewers.find((x) => x.role === "qa").detail, /closed/);
+});

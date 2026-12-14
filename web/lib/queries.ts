@@ -1651,6 +1651,21 @@ function sprintWindowBounds(window: SprintWindow): {
   return { since: null, until: null };
 }
 
+/**
+ * A reviewer's chip once the PR is merged or closed. A merge or a close is
+ * not a review: only what the reviewer actually did is shown. A reviewer who
+ * never acted reads "not run", and one who asked for changes keeps saying so
+ * (a closed PR used to flip that to approved, and a merged one marked every
+ * reviewer approved, so QA read as passed with no QA ever run).
+ */
+export function settledReviewer(r: SprintReviewer, prState: "merged" | "closed"): SprintReviewer {
+  if (r.status === "approved" || r.status === "changes_requested" || r.status === "blocked") {
+    return r;
+  }
+  const verb = prState === "merged" ? "merged" : "closed";
+  return { ...r, status: "not_run", detail: `no review before the PR was ${verb}` };
+}
+
 export function sprintReviewState(input: {
   decision_status?: string | null;
   resolved_reason?: string | null;
@@ -1742,12 +1757,18 @@ export function sprintReviewState(input: {
     },
   ];
 
+  // A merged or closed PR shows the verdicts the crew review actually
+  // stored when there are any, so a TTL's "changes requested" survives the
+  // merge; the derived chips above are the fallback.
+  const stored = storedReviewers(input.explicit_reviewers);
+  const settled = stored.length > 0 ? stored : reviewers;
+
   if (input.pr_state === "merged") {
     return {
       status: "merged",
       label: "Merged",
       lastAction: "The PR has shipped.",
-      reviewers: reviewers.map((r) => ({ ...r, status: "approved" })),
+      reviewers: settled.map((r) => settledReviewer(r, "merged")),
     };
   }
 
@@ -1762,10 +1783,7 @@ export function sprintReviewState(input: {
       lastAction: superseded
         ? `This PR was closed after a replacement path was queued${input.superseded_by_pr_url ? `: ${input.superseded_by_pr_url}` : "."}`
         : "This PR was closed without merging.",
-      reviewers: reviewers.map((r) => ({
-        ...r,
-        status: r.status === "changes_requested" ? "approved" : r.status,
-      })),
+      reviewers: settled.map((r) => settledReviewer(r, "closed")),
     };
   }
 
@@ -1849,6 +1867,25 @@ export function sprintReviewState(input: {
   };
 }
 
+/** The reviewer verdicts the crew review stored on the engineer run. */
+function storedReviewers(rawReviewers: unknown): SprintReviewer[] {
+  if (!Array.isArray(rawReviewers)) return [];
+  return rawReviewers
+    .map((r): SprintReviewer | null => {
+      if (!r || typeof r !== "object") return null;
+      const item = r as Record<string, unknown>;
+      const role = String(item.role ?? "reviewer");
+      const status = String(item.status ?? "assigned");
+      return {
+        role,
+        label: String(item.display_name ?? role),
+        status: mapReviewerStatus(status),
+        detail: String(item.summary ?? mapReviewerDetail(status)),
+      };
+    })
+    .filter((r): r is SprintReviewer => r !== null);
+}
+
 function explicitSprintReviewState(input: {
   rawStatus: string | null;
   rawReviewers: unknown;
@@ -1863,21 +1900,7 @@ function explicitSprintReviewState(input: {
   const { rawStatus, rawReviewers, mergeBlockedReason, humanHandoffPostedAt } = input;
   if (!rawStatus || rawStatus === "not_started") return null;
 
-  const reviewers = Array.isArray(rawReviewers)
-    ? rawReviewers.map((r): SprintReviewer | null => {
-        if (!r || typeof r !== "object") return null;
-        const item = r as Record<string, unknown>;
-        const role = String(item.role ?? "reviewer");
-        const status = String(item.status ?? "assigned");
-        return {
-          role,
-          label: String(item.display_name ?? role),
-          status: mapReviewerStatus(status),
-          detail: String(item.summary ?? mapReviewerDetail(status)),
-        };
-      }).filter((r): r is SprintReviewer => r !== null)
-    : [];
-
+  const reviewers = storedReviewers(rawReviewers);
   const status = mapReviewStatus(rawStatus);
   return {
     status,
