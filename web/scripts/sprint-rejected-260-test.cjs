@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #260: a rejected sprint proposal used to vanish from HQ — the board
 // query gave rejected/timed-out Decisions no column and the card was dropped.
-// It now stays listed under "Show closed" with a Rejected state and the
+// It now stays listed under "Show unshipped" with a Rejected state and the
 // reason recorded at reject time.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -121,10 +121,20 @@ test("a rejection with no recorded reason still reads cleanly", () => {
   assert.equal(line, "Rejected by you");
 });
 
-test("the board hides rejected and expired cards until Show closed is on", () => {
+test("the board hides rejected and expired cards until Show unshipped is on", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "components/sprint/SprintBoard.tsx"), "utf8");
   const closed = src.match(/const CLOSED_REVIEW_STATES = new Set\((\[[^\]]*\])\)/);
   assert.ok(closed, "closed-state set exists");
   const states = JSON.parse(closed[1]);
   for (const s of ["closed", "superseded", "rejected", "timed_out"]) assert.ok(states.includes(s), s);
+});
+
+test("the toggle doesn't call every hidden sprint rejected", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "components/sprint/SprintBoard.tsx"), "utf8");
+  assert.doesNotMatch(src, /closed\/rejected/);
+  assert.match(src, /<span>Show unshipped<\/span>/);
+  assert.match(src, /title=\{SHOW_UNSHIPPED_HINT\}/);
+  const hint = src.match(/SHOW_UNSHIPPED_HINT =\s*"([^"]+)"/);
+  assert.ok(hint, "hint exists");
+  for (const w of ["PR closed without merging", "superseded", "rejected", "expired"]) assert.match(hint[1], new RegExp(w));
 });

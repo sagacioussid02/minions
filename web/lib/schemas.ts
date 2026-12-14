@@ -227,7 +227,7 @@ export const SprintReviewStatusSchema = z.enum([
   "superseded",
   "closed",
   // #260: a proposal the owner rejected, or one that expired unanswered.
-  // Closed states: listed under "Show closed", never on the default board.
+  // Closed states: listed under "Show unshipped", never on the default board.
   "rejected",
   "timed_out",
 ]);

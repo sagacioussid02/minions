@@ -168,6 +168,8 @@ function primaryOwner(card: SprintCard): string | null {
 }
 
 const CLOSED_REVIEW_STATES = new Set(["closed", "superseded", "rejected", "timed_out"]);
+export const SHOW_UNSHIPPED_HINT =
+  "Sprints that shipped nothing: PR closed without merging, superseded, or a proposal you rejected or that expired. Each card says which.";
 
 const WINDOW_VALUES = new Set<SprintWindow>(WINDOW_OPTIONS.map((o) => o.value));
 
@@ -481,13 +483,19 @@ function FilterRow({
           ))}
         </select>
       </label>
-      <label className="flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--text-muted)]">
+      {/* The old "closed or rejected" label read as if every hidden sprint was
+          rejected; most are approved sprints whose PR closed. Each card names
+          its own state. */}
+      <label
+        title={SHOW_UNSHIPPED_HINT}
+        className="flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-[var(--text-muted)]"
+      >
         <input
           type="checkbox"
           checked={showClosed}
           onChange={(e) => onShowClosedChange(e.target.checked)}
         />
-        <span>Show closed/rejected</span>
+        <span>Show unshipped</span>
       </label>
     </div>
   );
