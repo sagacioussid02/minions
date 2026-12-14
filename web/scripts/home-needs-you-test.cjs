@@ -180,3 +180,20 @@ test("Home says when owner emails are failing, until one gets through", () => {
   const clear = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, { data: { ...base, emailFailing: null }, cost: { week_to_date_usd: 0, week_cap_usd: 25 } }));
   assert.doesNotMatch(clear, /Emails aren/);
 });
+
+test("a decided proposal's failed email is no longer the latest failure (#312)", async () => {
+  const seen = [];
+  const db = (strings, ...values) => {
+    seen.push({ text: strings.join("?"), values });
+    const p = Promise.resolve([]);
+    return p;
+  };
+  await needs.loadNeedsYou(db, "tenant-a", false, NOW);
+  const failure = seen.find((q) => /FROM activity_log al/.test(q.text));
+  assert.ok(failure, "the latest-failure query ran");
+  assert.match(failure.text, /al\.event = 'notification_failed'/);
+  assert.match(failure.text, /d\.status <> 'pending'/);
+  // Both the events and the decision lookup stay inside the tenant.
+  assert.equal((failure.text.match(/tenant_id = \?::uuid/g) || []).length, 2);
+  assert.deepEqual(failure.values.filter((v) => v === "tenant-a").length, 2);
+});
