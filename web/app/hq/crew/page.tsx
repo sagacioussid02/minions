@@ -7,7 +7,7 @@ import { describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-
 import { getCurrentTenant } from "@/lib/tenant";
 import { DeclareWarRoomForm } from "@/components/war-room/DeclareWarRoomForm";
 import { ParkingLot } from "@/components/war-room/ParkingLot";
-import { getLiveWarRoom, getParkingLot, warRoomEnabled, warRoomProjects, type ParkingLot as ParkingLotData } from "@/lib/war-room";
+import { getLiveWarRoom, getParkingLot, warRoomProjects, type ParkingLot as ParkingLotData } from "@/lib/war-room";
 
 export const dynamic = "force-dynamic";
 
@@ -40,31 +40,29 @@ export default async function CrewPage() {
     ];
     jobs = recent;
   }
-  // #178: offer to declare a war room while none is live (flagged).
+  // #178: offer to declare a war room while none is live.
   // After one ends, its parking lot lists the P2 work set aside (chunk 4).
   let warRoomTargets: string[] | null = null;
   let parkingLot: ParkingLotData | null = null;
-  if (warRoomEnabled()) {
-    try {
-      const live = await getLiveWarRoom(db, tenant.tenant_id);
-      if (!live) {
-        [warRoomTargets, parkingLot] = await Promise.all([
-          warRoomProjects(db, tenant.tenant_id, tenant.founder),
-          getParkingLot(db, tenant.tenant_id).catch((err) => {
-            console.error("war room: could not load the parking lot", err);
-            return null;
-          }),
-        ]);
-      }
-    } catch (err) {
-      console.error("war room: could not load the declare form", err);
+  try {
+    const live = await getLiveWarRoom(db, tenant.tenant_id);
+    if (!live) {
+      [warRoomTargets, parkingLot] = await Promise.all([
+        warRoomProjects(db, tenant.tenant_id, tenant.founder),
+        getParkingLot(db, tenant.tenant_id).catch((err) => {
+          console.error("war room: could not load the parking lot", err);
+          return null;
+        }),
+      ]);
     }
+  } catch (err) {
+    console.error("war room: could not load the declare form", err);
   }
   return (
     <div className="relative flex min-h-screen flex-col">
       <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
         <div className="flex flex-col gap-6">
-          {warRoomTargets && <DeclareWarRoomForm projects={warRoomTargets} />}
+          {warRoomTargets && warRoomTargets.length > 0 && <DeclareWarRoomForm projects={warRoomTargets} />}
           {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />
           <JobsPanel jobs={jobs} />
