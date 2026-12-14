@@ -210,6 +210,27 @@ class FlowControl(BaseModel):
     max_retries_per_pr: int = 3
 
 
+class InitiativeConfig(BaseModel):
+    """Crew initiative knobs (openspec crew-initiative, design §1 and §8).
+
+    The crew finds low-risk work on its own when it has capacity. These cap
+    how much it takes on. ``MINIONS_INITIATIVE=off`` turns initiative off
+    everywhere, whatever a manifest says.
+    """
+
+    enabled: bool = True
+    # Capacity: in-flight initiative items, and ready work not yet claimed.
+    max_in_flight: int = Field(default=1, ge=0, le=5)
+    ready_floor: int = Field(default=2, ge=0, le=20)
+    # Noise: proposals filed per project per week, and per tenant per day.
+    max_filed_per_week: int = Field(default=3, ge=0, le=20)
+    max_filed_per_tenant_day: int = Field(default=10, ge=0, le=50)
+    # Spend: one project's triage stops here.
+    max_usd_per_run: float = Field(default=0.25, ge=0.0, le=5.0)
+    # Proceed on silence: hours before a default-yes item goes ahead.
+    default_yes_hours: int = Field(default=72, ge=24, le=24 * 14)
+
+
 class Manifest(BaseModel):
     """Per-project manifest, loaded from minions/projects/<name>.yaml."""
 
@@ -280,6 +301,7 @@ class Manifest(BaseModel):
 
     dossier: DossierConfig = Field(default_factory=DossierConfig)
     flow_control: FlowControl = Field(default_factory=FlowControl)
+    initiative: InitiativeConfig = Field(default_factory=InitiativeConfig)
     preflight: PreflightConfig = Field(default_factory=lambda: _default_preflight())
     deploy: DeployConfig = Field(default_factory=DeployConfig)
 

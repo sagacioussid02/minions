@@ -123,6 +123,11 @@ war_room_app = typer.Typer(
     help="War Room mode: a time-boxed push on one outcome (#178).",
 )
 app.add_typer(war_room_app, name="war-room")
+initiative_app = typer.Typer(
+    no_args_is_help=True,
+    help="Crew initiative: low-risk work the crew takes on by itself (#337).",
+)
+app.add_typer(initiative_app, name="initiative")
 console = Console()
 
 
@@ -4487,3 +4492,67 @@ def war_room_end(
         rprint("No war room was active.")
         return
     rprint(f"War room on {ended.project} ended: {reason}")
+
+
+@initiative_app.command("capacity")
+def initiative_capacity(
+    project: str | None = typer.Argument(None, help="One project (default: all)."),
+) -> None:
+    """Which projects have room for the crew to take on work by itself. No LLM calls."""
+    from minions.approval.store_factory import make_decision_store
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.initiative.capacity import gather, kill_switch_on
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.tasks.store_factory import make_task_store
+
+    if kill_switch_on():
+        rprint("[yellow]MINIONS_INITIATIVE is off: initiative is stopped everywhere.[/yellow]")
+    manifests = load_active_manifests(PROJECTS_DIR)
+    if project is not None:
+        manifests = {k: m for k, m in manifests.items() if m.name == project}
+        if not manifests:
+            rprint(f"[red]no active project named {project}[/red]")
+            raise typer.Exit(1)
+    store = make_initiative_store()
+    tasks = make_task_store(TASKS_PATH)
+    decisions = make_decision_store(DECISION_STORE_PATH)
+    runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    for _, m in sorted(manifests.items()):
+        cap = gather(
+            m,
+            initiative_store=store,
+            task_store=tasks,
+            decision_store=decisions,
+            engineer_runs_store=runs,
+        )
+        mark = "[green]✓[/green]" if cap.has_capacity else "[dim]·[/dim]"
+        rprint(f"{mark} [bold]{m.name}[/bold] — {cap.summary()}")
+
+
+@initiative_app.command("pause")
+def initiative_pause(
+    project: str = typer.Argument(..., help="Project to pause initiative on."),
+    reason: str = typer.Option(..., "--reason", help="Why, for the record."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Stop the crew taking on work by itself on one project."""
+    from minions.initiative.models import InitiativePause
+    from minions.initiative.store_factory import make_initiative_store
+
+    tid = _war_room_tenant(tenant)
+    make_initiative_store().pause(InitiativePause(tenant_id=tid, project=project, reason=reason))
+    rprint(f"Initiative paused on {project}: {reason}")
+
+
+@initiative_app.command("resume")
+def initiative_resume(
+    project: str = typer.Argument(..., help="Project to resume initiative on."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Let the crew take on work by itself again on one project."""
+    from minions.initiative.store_factory import make_initiative_store
+
+    if make_initiative_store().resume(_war_room_tenant(tenant), project):
+        rprint(f"Initiative resumed on {project}.")
+    else:
+        rprint(f"Initiative was not paused on {project}.")
