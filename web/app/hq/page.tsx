@@ -6,7 +6,7 @@ import { CompanyBenchMeetings } from "@/components/bench/CompanyBenchMeetings";
 import { AmbientParticles } from "@/components/AmbientParticles";
 import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { sql } from "@/lib/db";
-import { loadNeedsYou } from "@/lib/needs-you";
+import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import { loadSentryTargets, siteTile } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
@@ -73,7 +73,12 @@ export default async function Home({
           )}
           {/* #243: what needs the owner first, then what happened; the crew
               roster and meetings are reference material, so they fold away. */}
-          <NeedsYouStrip data={needsYou} cost={cost} site={site} />
+          <NeedsYouStrip
+            data={needsYou}
+            cost={cost}
+            site={site}
+            questionsHref={questionsInboxHref(tenant.founder)}
+          />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
             <River initial={events} />
           </section>

@@ -14,15 +14,20 @@ export default async function CrewPage() {
   // Tenants read their next rituals and job history from the job queue
   // (epic #212). The founder's rituals still run from the org repo's crons,
   // so the founder keeps the drift-tested schedule JSON (#201).
+  // #287: one Crew design for everyone — the crew's activity, what's next,
+  // and its job history. The founder's "Questions for you" inbox lives on
+  // the Operator page (/admin); a tenant owner still answers their crew
+  // here until tenants get their own decisions surface.
+  const db = sql();
   let meetings: { label: string; when: string }[];
-  let jobs = null;
+  let jobs;
   if (tenant.founder) {
     meetings = [
       { label: "Sprint planning", when: describeScheduleFor(CRON_SCHEDULES.weekly, true) },
       { label: "Scrum", when: describeScheduleFor(CRON_SCHEDULES.scrum, true) },
     ];
+    jobs = await recentJobs(db, tenant.tenant_id);
   } else {
-    const db = sql();
     const [planning, scrum, recent] = await Promise.all([
       tenantRitualStates(db, tenant.tenant_id, "weekly_planning"),
       tenantRitualStates(db, tenant.tenant_id, "scrum"),
@@ -38,9 +43,9 @@ export default async function CrewPage() {
     <div className="relative flex min-h-screen flex-col">
       <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
         <div className="flex flex-col gap-6">
-          <QuestionsInbox />
+          {!tenant.founder && <QuestionsInbox />}
           <CrewBoard data={data} meetings={meetings} />
-          {jobs && <JobsPanel jobs={jobs} />}
+          <JobsPanel jobs={jobs} />
         </div>
       </main>
     </div>

@@ -29,6 +29,15 @@ export type NeedsYou = {
   questions: QuestionsWaiting;
 };
 
+/**
+ * Where "Questions for you" lives (#287): the platform operator answers on
+ * the Operator page; a tenant owner on the Crew page, until tenants get
+ * their own decisions surface.
+ */
+export function questionsInboxHref(isFounder: boolean): string {
+  return isFounder ? "/admin#questions" : "/hq/crew#questions";
+}
+
 export type QuestionsWaiting = {
   total: number;
   /** When the PO decides the next one, unless the owner answers (ISO). */
