@@ -32,6 +32,9 @@ class WarRoom(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     ended_at: datetime | None = None
     end_reason: str | None = None
+    # Sweep bookkeeping (chunk 3, migration 0039): each trigger fires once.
+    last_digest_at: datetime | None = None
+    last_replan_at: datetime | None = None
 
     @field_validator("outcome")
     @classmethod

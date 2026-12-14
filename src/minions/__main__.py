@@ -2105,6 +2105,15 @@ def worker(
                 run=_site_sentry, run_deploy=_site_deploy_check
             ),
             JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
+            # #178 D4: a war room re-plans while its sprint is still in flight
+            # (the planner is told what's in flight), but never over a pending
+            # proposal.
+            JobKind.WAR_ROOM_REPLAN: make_planning_handler(
+                run_planning=_plan,
+                pending_proposal=pending_sprint_proposal,
+                already_planned=planned_by_job,
+                in_flight=None,
+            ),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
@@ -2137,6 +2146,7 @@ def worker(
             _run_incident_fixes(incident_repo)
         if question_sweep:
             _run_question_sweep()
+        _run_war_room_sweep()
         if once:
             return
         _time.sleep(poll_seconds)
@@ -2371,6 +2381,55 @@ def _run_question_sweep() -> None:
         f"[bold]Questions[/bold]: {len(report.withdrawn)} withdrawn, {len(report.asked)} asked, "
         f"{len(report.nudged)} reminded, {len(report.dropped)} dropped, "
         f"{len(report.judgment_due)} due for the PO, {report.emails} email(s)"
+    )
+    for err in report.errors:
+        rprint(f"  [yellow]{err}[/yellow]")
+
+
+def _enqueue_war_room_replan(room: Any, job_project: str, reason: str) -> None:
+    """Queue a war-room re-plan (#178 D4); the hourly dedupe key makes a
+    second trigger in the same hour a no-op."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.jobs.models import Job, JobKind, war_room_replan_key
+    from minions.jobs.store_factory import make_job_store
+
+    now = datetime.now(tz=UTC)
+    make_job_store().enqueue(
+        Job(
+            tenant_id=UUID(str(room.tenant_id)),
+            project=job_project,
+            kind=JobKind.WAR_ROOM_REPLAN,
+            run_at=now,
+            dedupe_key=war_room_replan_key(room.tenant_id, job_project, now),
+            payload={"source": "war_room", "war_room_id": str(room.id), "reason": reason},
+            created_at=now,
+        )
+    )
+
+
+def _run_war_room_sweep() -> None:
+    """War room cadence after each worker pass (#178 D4). Never raises."""
+    from datetime import UTC, datetime
+
+    from minions.war_room.sweep import sweep_war_rooms
+
+    try:
+        report = sweep_war_rooms(
+            datetime.now(tz=UTC),
+            send=_question_send,
+            enqueue_replan=_enqueue_war_room_replan,
+            founder_tenant_id=os.environ.get("MINIONS_FOUNDER_TENANT_ID") or None,
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]War room sweep failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if report is None or not (report.changed or report.errors):
+        return
+    rprint(
+        f"[bold]War rooms[/bold]: {len(report.ended)} ended, {len(report.escalated)} blocker(s) "
+        f"escalated, {len(report.replans)} re-plan(s), {len(report.digests)} digest(s)"
     )
     for err in report.errors:
         rprint(f"  [yellow]{err}[/yellow]")
@@ -2991,6 +3050,18 @@ def cron_site_sentry(
         color = {"amber": "yellow", "red": "red", "overdue": "red"}.get(r.severity, "yellow")
         when = f"{r.days_until}d" if r.days_until >= 0 else f"{-r.days_until}d overdue"
         rprint(f"  [{color}]⧗[/{color}] {r.project} — {r.kind} '{r.name}' due {r.due} ({when})")
+
+
+@cron_app.command("war-room")
+def cron_war_room() -> None:
+    """War room cadence (#178): end expired rooms, escalate blockers, send digests.
+
+    The worker runs this after every pass; this command is for the founder's
+    org-repo crons, which don't run the tenant worker. Founder re-plans come
+    from the weekly planning cron, not the job queue.
+    """
+    _apply_pending_migrations()
+    _run_war_room_sweep()
 
 
 @cron_app.command("pr-owner-sweep")

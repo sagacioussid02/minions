@@ -114,3 +114,7 @@ test("the banner sits under the header on /hq and /admin; the form is on Crew; r
     assert.match(s, /getCurrentTenant\(\)/);
   }
 });
+
+test("chunk 3: the jobs panel names war-room re-plans", () => {
+  assert.match(read("components/crew/JobsPanel.tsx"), /war_room_replan: "War room re-plan"/);
+});

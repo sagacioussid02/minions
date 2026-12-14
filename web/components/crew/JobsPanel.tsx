@@ -19,6 +19,8 @@ const KIND_LABEL: Record<string, string> = {
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
   site_sentry: "Site check",
+  po_judgment: "PO judgment",
+  war_room_replan: "War room re-plan",
 };
 
 const STATUS_STYLE: Record<JobRow["status"], string> = {
