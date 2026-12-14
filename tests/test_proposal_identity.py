@@ -93,6 +93,7 @@ def test_frozen_fields_cover_what_the_owner_reads() -> None:
         "diff_or_plan",
         "structured_plan",
         "sprint_number",
+        "rationale",  # #328: the board shows it as the proposal's note
     }
 
 

@@ -118,13 +118,31 @@ class MaterializeReport(BaseModel):
         return sum(1 for o in self.outcomes if o.action == action)
 
 
+# #328: a pending sprint proposal blocks planning whether or not its
+# sprint_number column is set: the board reads the payload's number first,
+# and an unnumbered proposal is still one the owner hasn't decided. The
+# number reported is 0 when neither the column nor the payload has one.
+PENDING_PROPOSAL_SQL = """
+    status = 'pending'
+    AND (sprint_number IS NOT NULL
+         OR payload->>'sprint_number' IS NOT NULL
+         OR structured_plan IS NOT NULL)
+    AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+"""
+PENDING_SPRINT_NUMBER_SQL = "COALESCE(sprint_number, NULLIF(payload->>'sprint_number', '')::int, 0)"
+
+
+def describe_pending(sprint: int) -> str:
+    return f"Sprint {sprint}" if sprint else "a sprint proposal"
+
+
 # ---- pure scheduling --------------------------------------------------------
 
 
 def planning_blocker(p: ProjectInput) -> str | None:
     """Why the project must not plan now, or None."""
     if p.pending_proposal_sprint is not None:
-        return f"waiting on approval of Sprint {p.pending_proposal_sprint}"
+        return f"waiting on approval of {describe_pending(p.pending_proposal_sprint)}"
     if p.in_flight_sprint is not None:
         return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
     return None
@@ -404,11 +422,10 @@ def load_scheduler_inputs() -> SchedulerInputs:
         )
         project_rows = cur.fetchall()
         cur.execute(
-            """
-            SELECT tenant_id, project, MAX(sprint_number)
+            f"""
+            SELECT tenant_id, project, MAX({PENDING_SPRINT_NUMBER_SQL})
             FROM decisions
-            WHERE status = 'pending' AND sprint_number IS NOT NULL
-              AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+            WHERE {PENDING_PROPOSAL_SQL}
             GROUP BY tenant_id, project
             """
         )

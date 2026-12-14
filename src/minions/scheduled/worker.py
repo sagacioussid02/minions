@@ -300,7 +300,9 @@ def make_planning_handler(
         assert job.project is not None
         sprint = pending_proposal(job.tenant_id, job.project)
         if sprint is not None:
-            return f"skipped: proposal pending (Sprint {sprint})"
+            from minions.scheduled.scheduler import describe_pending
+
+            return f"skipped: proposal pending ({describe_pending(sprint)})"
         busy = in_flight(job.tenant_id, job.project) if in_flight is not None else None
         if busy is not None:
             # #229: planning now would re-propose the work still executing.
@@ -445,14 +447,14 @@ def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
     first.
     """
     from minions.db.connection import connect
+    from minions.scheduled.scheduler import PENDING_PROPOSAL_SQL, PENDING_SPRINT_NUMBER_SQL
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT MAX(d.sprint_number) FROM decisions d
-            WHERE d.tenant_id = %s AND d.status = 'pending'
-              AND d.sprint_number IS NOT NULL
-              AND d.project = COALESCE(
+            f"""
+            SELECT MAX({PENDING_SPRINT_NUMBER_SQL}) FROM decisions
+            WHERE tenant_id = %s AND {PENDING_PROPOSAL_SQL}
+              AND project = COALESCE(
                   (SELECT tp.manifest_json->>'name' FROM tenant_projects tp
                    WHERE tp.tenant_id = %s AND tp.project = %s),
                   %s

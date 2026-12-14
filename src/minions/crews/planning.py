@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import logging
 import textwrap
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Literal
 
@@ -27,10 +29,13 @@ from minions.agents.base import MinionAgent
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.plan_grounding import (
+    PlanFacts,
     RefLookup,
     cap_items,
     drop_ungrounded,
+    drop_ungrounded_premises,
     grounding_violations,
+    premise_violations,
     small_repo_violations,
 )
 from minions.models.decision import Decision, DecisionType
@@ -172,9 +177,10 @@ def run_planning_crew(
     base_sha: str | None = None,
     profile: ProjectProfile | None = None,
     sprint_number: int | None = None,
-    recent_sprints: list[tuple[int, list[str]]] | None = None,
+    recent_sprints: RecentSprints | None = None,
     ref_lookup: RefLookup | None = None,
     war_room: WarRoom | None = None,
+    plan_facts: PlanFacts | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -312,8 +318,12 @@ def run_planning_crew(
             # #299: items that contradict the repo's facts get the same one
             # corrective retry; what still contradicts them is dropped below.
             composition_violations.extend(
-                str(v) for v in grounding_violations(structured_plan, profile, ref_lookup)
+                str(v)
+                for v in grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
             )
+        # #328: the premise prose around the items (goal, risks, discussion)
+        # is checked against the same facts.
+        composition_violations.extend(premise_violations(structured_plan, plan_facts))
         if war_room is not None:
             composition_violations.extend(label_violations(structured_plan, war_room))
     if composition_violations:
@@ -354,7 +364,7 @@ def run_planning_crew(
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
     if profile is not None:
-        violations = grounding_violations(structured_plan, profile, ref_lookup)
+        violations = grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
         if small:
             violations += small_repo_violations(structured_plan)
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
@@ -365,6 +375,18 @@ def run_planning_crew(
             logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
         if structured_plan.total_items() == 0:
             raise PlanningNothingGroundedError(project=project, dropped=dropped)
+        if dropped:
+            # #328: the goal was written for the items before the drop; say
+            # so, rather than promise work the proposal no longer contains.
+            structured_plan = structured_plan.model_copy(
+                update={
+                    "goal": f"{structured_plan.goal} (narrowed: {len(dropped)} planned "
+                    "item(s) dropped as ungrounded, see the note)"
+                }
+            )
+    structured_plan, premise_notes = drop_ungrounded_premises(structured_plan, plan_facts)
+    if premise_notes:
+        logger.warning("ungrounded premises for %s: %s", project, "; ".join(premise_notes))
     war_room_notes: list[str] = []
     if war_room is not None:
         structured_plan, war_room_notes = enforce_labels(structured_plan, war_room)
@@ -390,6 +412,8 @@ def run_planning_crew(
     dossier_note = _grounding_note(profile)
     if dropped:
         dossier_note += f" Dropped {len(dropped)} ungrounded item(s): " + "; ".join(dropped) + "."
+    if premise_notes:
+        dossier_note += " Premises checked: " + "; ".join(premise_notes) + "."
     if war_room_notes:
         dossier_note += " War room: " + "; ".join(war_room_notes) + "."
     decision = Decision(
@@ -442,11 +466,31 @@ def _planning_guidance_block(guidance: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class PriorSprint:
+    """A recent approved sprint and what became of it (#229, #328)."""
+
+    number: int
+    items: list[str]
+    # shipped | in_progress | not_started | not_shipped; None when unknown
+    outcome: str | None = None
+
+
+RecentSprints = Sequence[PriorSprint | tuple[int, list[str]]]
+
+_OUTCOME_LABELS = {
+    "shipped": "shipped: its PR merged",
+    "in_progress": "in progress: its PR is open",
+    "not_started": "approved, not built yet",
+    "not_shipped": "NOT shipped: its PR was closed without merging, nothing from it is on record",
+}
+
+
 def _sprint_context_block(
     sprint_number: int | None,
     *,
     today: date | None = None,
-    recent_sprints: list[tuple[int, list[str]]] | None = None,
+    recent_sprints: RecentSprints | None = None,
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -466,15 +510,22 @@ def _sprint_context_block(
         )
     if recent_sprints:
         # #229: without this the planner re-proposed the sprint still executing.
+        # #328: say what actually became of each one. "Approved (done or in
+        # progress)" for a sprint whose PR was closed unmerged led the planner
+        # to cite it as an approval on record.
         lines.append(
-            "These recent sprints are already approved (done or in progress). Do not "
-            "propose their items again; plan new work that builds on them, or keep "
-            "the sprint small if nothing new is grounded:"
+            "Recent sprints of this project and what became of them. Do not propose "
+            "again work that shipped or is in progress; plan new work that builds on "
+            "what shipped, or keep the sprint small if nothing new is grounded. A "
+            "sprint that shipped nothing is not an approval or a decision on record: "
+            "never cite it as one. If its work still matters, propose it again as new "
+            "work that needs fresh approval."
         )
-        for number, items in recent_sprints:
-            lines.append(
-                f"- Sprint {number}: " + "; ".join(items) if items else f"- Sprint {number}"
-            )
+        for prior in recent_sprints:
+            p = prior if isinstance(prior, PriorSprint) else PriorSprint(prior[0], list(prior[1]))
+            label = _OUTCOME_LABELS.get(p.outcome or "", "")
+            head = f"- Sprint {p.number}" + (f" ({label})" if label else "")
+            lines.append(head + (": " + "; ".join(p.items) if p.items else ""))
     return "\n\n## Sprint context\n" + "\n".join(lines)
 
 
@@ -488,7 +539,7 @@ def _run_debate_planning_pipeline(
     princ_min: MinionAgent,
     mgr_min: MinionAgent,
     sprint_number: int | None = None,
-    recent_sprints: list[tuple[int, list[str]]] | None = None,
+    recent_sprints: RecentSprints | None = None,
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -751,7 +802,7 @@ def _run_legacy_planning_pipeline(
     guidance: str = "",
     tenant_id: str | None = None,
     sprint_number: int | None = None,
-    recent_sprints: list[tuple[int, list[str]]] | None = None,
+    recent_sprints: RecentSprints | None = None,
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -846,7 +897,7 @@ def _retry_manager_synthesis(
     guidance: str = "",
     tenant_id: str | None = None,
     sprint_number: int | None = None,
-    recent_sprints: list[tuple[int, list[str]]] | None = None,
+    recent_sprints: RecentSprints | None = None,
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 

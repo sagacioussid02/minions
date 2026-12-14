@@ -22,15 +22,17 @@ from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
+from minions.crews.plan_grounding import FileLookup, PlanFacts, SprintFact
 from minions.crews.planning import (
     PlanningNothingGroundedError,
     PlanningRefusedStaleError,
+    PriorSprint,
     run_planning_crew,
 )
 from minions.crews.security import attach_review as attach_security_review
 from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
-from minions.models.decision import DecisionStatus
+from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.models.question import QuestionRecord
 from minions.notify.base import Notifier
@@ -44,6 +46,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.agile.store_factory import AgileStoreLike
+    from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
     from minions.crews.plan_grounding import RefLookup
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
@@ -92,32 +95,79 @@ class WeeklyPlanningReport(BaseModel):
         return sum(1 for o in self.outcomes if o.status == "throttled")
 
 
-def recent_approved_sprints(
-    store: DecisionStore, manifest: Manifest, *, limit: int = 3
-) -> list[tuple[int, list[str]]]:
-    """Item titles of the project's latest approved or executed sprints (#229).
+def _run_outcome(runs: EngineerRunStoreLike | None, decision_id: str) -> SprintFact:
+    """What an approved sprint's engineer run came to (#328)."""
+    run = None
+    if runs is not None:
+        with suppress(Exception):
+            run = runs.get(decision_id)
+    if run is None or not run.pr_url:
+        return "not_started"
+    state = (run.pr_state or "").lower()
+    if state == "merged":
+        return "shipped"
+    if state == "closed":
+        return "not_shipped"
+    return "in_progress"
 
-    The planner gets them as "already approved, don't re-propose". Best
-    effort: an unreadable store means planning goes ahead without them.
-    """
+
+def _project_sprints(store: DecisionStore, manifest: Manifest) -> list[Decision]:
     try:
         decisions = store.list_all()
     except Exception:  # noqa: BLE001
         logger.warning("could not read prior sprints for %s", manifest.name, exc_info=True)
         return []
+    return [
+        d
+        for d in decisions
+        if d.project == manifest.name
+        and d.tenant_id == manifest.tenant_id
+        and d.sprint_number is not None
+        and "[DRY RUN]" not in d.summary
+    ]
+
+
+def sprint_facts(
+    store: DecisionStore, manifest: Manifest, runs: EngineerRunStoreLike | None = None
+) -> dict[int, SprintFact]:
+    """What became of every prior sprint of the project, for the grounding
+    check on sprint citations (#328). The newest record per number wins."""
+    facts: dict[int, SprintFact] = {}
+    for d in sorted(_project_sprints(store, manifest), key=lambda d: d.created_at):
+        n = int(d.sprint_number or 0)
+        if d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED):
+            facts[n] = _run_outcome(runs, str(d.id))
+        elif d.status is DecisionStatus.PENDING:
+            facts[n] = "pending"
+        elif d.status in (DecisionStatus.REJECTED, DecisionStatus.TIMED_OUT):
+            facts.setdefault(n, "rejected")
+    return facts
+
+
+def recent_approved_sprints(
+    store: DecisionStore,
+    manifest: Manifest,
+    *,
+    limit: int = 3,
+    runs: EngineerRunStoreLike | None = None,
+) -> list[PriorSprint]:
+    """Item titles of the project's latest approved or executed sprints (#229),
+    with what became of each (#328).
+
+    The planner gets them as "don't re-propose", and is told which shipped
+    and which shipped nothing. Best effort: an unreadable store means
+    planning goes ahead without them.
+    """
     approved = sorted(
         (
             d
-            for d in decisions
-            if d.project == manifest.name
-            and d.tenant_id == manifest.tenant_id
-            and d.sprint_number is not None
-            and d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
+            for d in _project_sprints(store, manifest)
+            if d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
         ),
         key=lambda d: d.sprint_number or 0,
         reverse=True,
     )[:limit]
-    out: list[tuple[int, list[str]]] = []
+    out: list[PriorSprint] = []
     for d in approved:
         plan = d.structured_plan
         titles = (
@@ -129,8 +179,21 @@ def recent_approved_sprints(
             if plan is not None
             else []
         )
-        out.append((int(d.sprint_number or 0), titles))
+        out.append(PriorSprint(int(d.sprint_number or 0), titles, _run_outcome(runs, str(d.id))))
     return out
+
+
+def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
+    """A file's text on the default branch, for file-content claims (#328)."""
+    read = getattr(gh, "get_text_file", None)
+    if read is None:
+        return None
+
+    def lookup(path: str) -> str | None:
+        text = read(path=path, branch=branch)
+        return text if isinstance(text, str) else None
+
+    return lookup
 
 
 def run_weekly_planning(
@@ -153,6 +216,7 @@ def run_weekly_planning(
     dossier_store: DossierStoreLike | None = None,
     source_job_id: str | None = None,
     question_outcomes: Callable[[Manifest], list[QuestionRecord]] | None = None,
+    engineer_runs_store: EngineerRunStoreLike | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -264,8 +328,16 @@ def run_weekly_planning(
                     api_key=api_key,
                     profile=profile,
                     sprint_number=sprint_number,
-                    recent_sprints=recent_approved_sprints(store, manifest),
+                    recent_sprints=recent_approved_sprints(
+                        store, manifest, runs=engineer_runs_store
+                    ),
                     ref_lookup=_ref_lookup(gh),
+                    # #328: premises are checked against what prior sprints
+                    # came to and what the repo's files say.
+                    plan_facts=PlanFacts(
+                        sprints=sprint_facts(store, manifest, engineer_runs_store),
+                        read_file=_file_lookup(gh, manifest.source.default_branch),
+                    ),
                     # #178: a live war room on this project steers the plan.
                     war_room=live_room_for(manifest.name, manifest.tenant_id),
                 )
