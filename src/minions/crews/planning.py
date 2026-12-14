@@ -690,6 +690,7 @@ def _run_debate_planning_pipeline(
                   "acceptance_criteria": "done when ...",
                   "estimated_effort": "m",
                   "suggested_owner_role": "engineer",
+                  "origin": "crew",
                   "subtasks": []
                 }}
               ],
@@ -713,6 +714,13 @@ def _run_debate_planning_pipeline(
               - For items with estimated_effort 'l' or 'xl', break into 2-4
                 subtasks each (each subtask effort 's' or smaller). Cap total
                 subtasks across the whole plan at 8.
+              - Set "origin" on every item: "instruction" only when the item
+                directly carries out something the operator guidance above
+                actually asks for; "crew" when it comes from the pitches, the
+                project profile, or the crew's own findings. The owner reads
+                this stamp to check the plan follows their instructions —
+                never mark an item "instruction" that the guidance does not
+                ask for.
               - estimated_effort must be one of xs, s, m, l, xl.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
@@ -857,7 +865,9 @@ def _run_legacy_planning_pipeline(
             Package next week's sprint for '{project}'. Output STRICT JSON
             conforming to the StructuredSprintPlan schema (no commentary,
             no markdown fences). discussion may be an empty list in this
-            fallback path.
+            fallback path. Set each item's "origin" to "instruction" only
+            when it directly carries out the operator guidance, otherwise
+            "crew".
             {guidance_block}
         """),
         agent=mgr,
@@ -936,7 +946,9 @@ def _retry_manager_synthesis(
 
                 Re-emit STRICT JSON conforming to StructuredSprintPlan that
                 fixes the violations. Empty categories are allowed. No prose,
-                no fences.
+                no fences. Keep each surviving item's "origin" stamp
+                ("instruction" only for items the operator guidance directly
+                asks for, otherwise "crew").
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",

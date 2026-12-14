@@ -4,9 +4,20 @@
  * itself), and the crew's questions. Presentation of rows that already
  * exist — pending decisions and open questions.
  */
-import type { Question } from "./schemas";
+import {
+  StructuredSprintPlanSchema,
+  type Question,
+  type StructuredSprintPlan,
+} from "./schemas";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+
+/** One plan item of a pending proposal, with the planner's provenance stamp. */
+export type ApprovalPlanItem = {
+  title: string;
+  /** "instruction" | "crew" when the planner stamped it (#347 Phase 2); null = unstamped. */
+  origin: "instruction" | "crew" | null;
+};
 
 export type ApprovalItem = {
   decision_id: string;
@@ -15,21 +26,63 @@ export type ApprovalItem = {
   sprint_number: number | null;
   risk: string | null;
   created_at: string;
+  /** Top-level items of the proposal's structured plan, in section order. */
+  plan_items: ApprovalPlanItem[];
 };
+
+const PLAN_SECTIONS = ["features", "bugs", "tech_debt", "ops", "docs"] as const;
+
+/**
+ * Flatten a structured plan to its top-level items with their origin
+ * stamps. Unparseable / absent plans yield no items — the caller renders
+ * the summary alone, exactly as before the stamp existed.
+ */
+export function planItemsOf(raw: unknown): ApprovalPlanItem[] {
+  if (!raw) return [];
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  const parsed = StructuredSprintPlanSchema.safeParse(value);
+  if (!parsed.success) return [];
+  const plan: StructuredSprintPlan = parsed.data;
+  const out: ApprovalPlanItem[] = [];
+  for (const section of PLAN_SECTIONS) {
+    for (const item of plan[section]) {
+      out.push({ title: item.title, origin: item.origin });
+    }
+  }
+  return out;
+}
 
 export async function listPendingApprovals(db: Sql, tenantId: string): Promise<ApprovalItem[]> {
   const rows = (await db`
     SELECT id::text AS decision_id, project,
            COALESCE(payload->>'summary', '(no summary)') AS summary,
-           sprint_number, risk, created_at
+           sprint_number, risk, created_at,
+           COALESCE(structured_plan, payload->'structured_plan') AS structured_plan
     FROM decisions
     WHERE tenant_id = ${tenantId}::uuid AND status = 'pending'
       AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
     ORDER BY created_at DESC
-  `) as Array<Omit<ApprovalItem, "created_at"> & { created_at: Date | string }>;
+  `) as Array<
+    Omit<ApprovalItem, "created_at" | "plan_items"> & {
+      created_at: Date | string;
+      structured_plan: unknown;
+    }
+  >;
   return rows.map((r) => ({
-    ...r,
+    decision_id: r.decision_id,
+    project: r.project,
+    summary: r.summary,
+    sprint_number: r.sprint_number,
+    risk: r.risk,
     created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+    plan_items: planItemsOf(r.structured_plan),
   }));
 }
 

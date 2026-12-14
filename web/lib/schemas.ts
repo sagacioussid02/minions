@@ -260,6 +260,11 @@ export type PlanItem = {
   subtasks: PlanItem[];
   // War Room mode (#178): the item's relation to the declared outcome.
   war_room_priority: "p0" | "p1" | "p2" | null;
+  // Provenance (#347 Phase 2): the planner's stamp — "instruction" when
+  // the item directly carries out the owner's standing guidance, "crew"
+  // when the crew proposed it. null = the plan predates the stamp; the UI
+  // shows no tag rather than guessing.
+  origin: "instruction" | "crew" | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -271,6 +276,12 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
     subtasks: z.array(PlanItemSchema).optional().default([]),
     war_room_priority: z
       .enum(["p0", "p1", "p2"])
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => v ?? null),
+    origin: z
+      .enum(["instruction", "crew"])
       .nullable()
       .optional()
       .catch(null)
