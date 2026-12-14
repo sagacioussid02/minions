@@ -38,6 +38,8 @@ from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
 from minions.onboarding.profile import SMALL_REPO_CAP
+from minions.war_room.models import WarRoom
+from minions.war_room.priority import brief_block, enforce_labels, highest, label_violations
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +174,7 @@ def run_planning_crew(
     sprint_number: int | None = None,
     recent_sprints: list[tuple[int, list[str]]] | None = None,
     ref_lookup: RefLookup | None = None,
+    war_room: WarRoom | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -181,7 +184,21 @@ def run_planning_crew(
     With ``dry_run=True`` (default) no LLM calls are made — useful for
     smoke-testing the wiring without burning tokens. With ``dry_run=False``
     an Anthropic API key is required.
+
+    With a live ``war_room`` on this project (#178) the crew is told the
+    outcome and labels each item P0/P1/P2; the labels are checked and
+    enforced deterministically before the Decision is returned.
     """
+    if war_room is not None and war_room.project != manifest.name:
+        war_room = None
+    if war_room is not None:
+        manifest = manifest.model_copy(
+            update={
+                "planning_guidance": "\n\n".join(
+                    x for x in (brief_block(war_room), manifest.planning_guidance) if x
+                )
+            }
+        )
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -225,13 +242,17 @@ def run_planning_crew(
     mgr_min = build_named_agent(Role.MANAGER, project=project, manifest=manifest, cadence=cadence)
 
     if dry_run:
-        return _dry_run_proposal(
+        dry = _dry_run_proposal(
             manifest,
             manager=mgr_min,
             base_sha=base_sha,
             profile=profile,
             sprint_number=sprint_number,
         )
+        if war_room is not None and dry.structured_plan is not None:
+            dry.structured_plan, _ = enforce_labels(dry.structured_plan, war_room)
+            _stamp_war_room(dry, war_room)
+        return dry
 
     if api_key is None:
         raise ValueError("api_key is required when dry_run=False")
@@ -293,6 +314,8 @@ def run_planning_crew(
             composition_violations.extend(
                 str(v) for v in grounding_violations(structured_plan, profile, ref_lookup)
             )
+        if war_room is not None:
+            composition_violations.extend(label_violations(structured_plan, war_room))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -342,6 +365,11 @@ def run_planning_crew(
             logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
         if structured_plan.total_items() == 0:
             raise PlanningNothingGroundedError(project=project, dropped=dropped)
+    war_room_notes: list[str] = []
+    if war_room is not None:
+        structured_plan, war_room_notes = enforce_labels(structured_plan, war_room)
+        if war_room_notes:
+            logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
     # Fill the legacy diff_or_plan from the structured plan so email + every
     # existing UI surface keeps rendering exactly as before. The planning
     # conversation tail (profile snapshot etc.) is appended for traceability.
@@ -362,7 +390,9 @@ def run_planning_crew(
     dossier_note = _grounding_note(profile)
     if dropped:
         dossier_note += f" Dropped {len(dropped)} ungrounded item(s): " + "; ".join(dropped) + "."
-    return Decision(
+    if war_room_notes:
+        dossier_note += " War room: " + "; ".join(war_room_notes) + "."
+    decision = Decision(
         project=project,
         type=DecisionType.FEATURE,
         summary=summary,
@@ -380,6 +410,16 @@ def run_planning_crew(
         proposer_display_name=mgr_min.display_name,
         base_sha=base_sha,
     )
+    if war_room is not None:
+        _stamp_war_room(decision, war_room)
+    return decision
+
+
+def _stamp_war_room(decision: Decision, room: WarRoom) -> None:
+    """D2: the Decision carries its most urgent label and the room's id."""
+    if decision.structured_plan is not None:
+        decision.war_room_priority = highest(decision.structured_plan)
+    decision.war_room_id = str(room.id)
 
 
 def _plan_actionability_violations(plan: StructuredSprintPlan) -> list[str]:

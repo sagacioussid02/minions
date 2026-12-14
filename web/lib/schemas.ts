@@ -251,6 +251,8 @@ export type PlanItem = {
   estimated_effort: "xs" | "s" | "m" | "l" | "xl";
   suggested_owner_role: string | null;
   subtasks: PlanItem[];
+  // War Room mode (#178): the item's relation to the declared outcome.
+  war_room_priority: "p0" | "p1" | "p2" | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -260,6 +262,12 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
     estimated_effort: z.enum(["xs", "s", "m", "l", "xl"]).optional().default("m"),
     suggested_owner_role: z.string().nullable().optional().transform((v) => v ?? null),
     subtasks: z.array(PlanItemSchema).optional().default([]),
+    war_room_priority: z
+      .enum(["p0", "p1", "p2"])
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => v ?? null),
   }),
 );
 

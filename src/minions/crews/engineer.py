@@ -43,6 +43,7 @@ from minions.github.client import GitHubClient, GitHubError
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.roles import Role
 from minions.observability import add_metadata, observe_crew
+from minions.war_room.priority import GITHUB_LABELS, PRIORITIES, WarRoomPriority
 
 logger = logging.getLogger(__name__)
 
@@ -743,6 +744,31 @@ def run_engineer_crew(
         )
 
 
+def war_room_priority_for(decision: Decision, task: SprintTask | None) -> WarRoomPriority | None:
+    """The war-room label a PR carries (#178 D2): its task's, else its Decision's."""
+    if task is not None:
+        value = task.payload.get("war_room_priority")
+        for p in PRIORITIES:
+            if value == p:
+                return p
+    return decision.war_room_priority
+
+
+def _label_war_room_pr(
+    github: GitHubClient, number: int, *, decision: Decision, task: SprintTask | None
+) -> None:
+    """Best effort: a label failure never fails the run."""
+    priority = war_room_priority_for(decision, task)
+    if priority is None:
+        return
+    name, color, description = GITHUB_LABELS[priority]
+    try:
+        github.ensure_label(name=name, color=color, description=description)
+        github.add_labels(number=number, labels=[name])
+    except Exception:  # noqa: BLE001
+        logger.warning("war room: could not label PR #%s with %s", number, name, exc_info=True)
+
+
 def _run_engineer_live_path(
     *,
     decision: Decision,
@@ -825,6 +851,7 @@ def _run_engineer_live_path(
             )
             pr_url = pr.html_url
             pr_number = pr.number
+            _label_war_room_pr(github, pr_number, decision=decision, task=task)
     except Exception:
         # Rollback policy differs by mode:
         #   * Fresh-PR: delete the branch we just created (stranded branch

@@ -1,5 +1,5 @@
 import { sql } from "@/lib/db";
-import { getLiveWarRoom, warRoomEnabled } from "@/lib/war-room";
+import { getLiveWarRoom, warRoomCounts, warRoomEnabled } from "@/lib/war-room";
 import { WarRoomBanner } from "./WarRoomBanner";
 
 /**
@@ -11,8 +11,12 @@ import { WarRoomBanner } from "./WarRoomBanner";
 export async function WarRoomSlot({ tenantId }: { tenantId: string }) {
   if (!warRoomEnabled()) return null;
   try {
-    const room = await getLiveWarRoom(sql(), tenantId);
-    return <WarRoomBanner room={room} />;
+    const db = sql();
+    const room = await getLiveWarRoom(db, tenantId);
+    if (!room) return null;
+    // #178 chunk 2: open P0/P1 work planned under this war room.
+    const counts = await warRoomCounts(db, tenantId, room.id).catch(() => null);
+    return <WarRoomBanner room={room} counts={counts} />;
   } catch (err) {
     console.error("war room: could not read the live war room", err);
     return null;

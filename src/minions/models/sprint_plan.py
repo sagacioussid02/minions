@@ -13,9 +13,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 EffortLevel = Literal["xs", "s", "m", "l", "xl"]
+WarRoomPriority = Literal["p0", "p1", "p2"]
 
 
 class PlanItem(BaseModel):
@@ -45,6 +46,18 @@ class PlanItem(BaseModel):
     # for normal items; populated for l/xl items the planning crew chose
     # to break down. Each subtask should be ``s`` or smaller in effort.
     subtasks: list[PlanItem] = Field(default_factory=list)
+    # War Room mode (#178, D2): the item's relation to the declared outcome,
+    # set by the planning crew only while a war room is live; None otherwise.
+    war_room_priority: WarRoomPriority | None = None
+
+    @field_validator("war_room_priority", mode="before")
+    @classmethod
+    def _normalise_war_room_priority(cls, v: object) -> object:
+        """Accept "P0" / " p1 "; anything that isn't p0-p2 is dropped, not fatal."""
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        return s if s in ("p0", "p1", "p2") else None
 
 
 class StructuredSprintPlan(BaseModel):
@@ -111,7 +124,8 @@ class StructuredSprintPlan(BaseModel):
             lines.append(f"### {label} ({len(items)})")
             for item in items:
                 owner = f" → {item.suggested_owner_role}" if item.suggested_owner_role else ""
-                lines.append(f"- **{item.title}** [{item.estimated_effort}]{owner}")
+                label = f"{item.war_room_priority.upper()} " if item.war_room_priority else ""
+                lines.append(f"- {label}**{item.title}** [{item.estimated_effort}]{owner}")
                 if item.rationale:
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:

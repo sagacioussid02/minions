@@ -1,12 +1,21 @@
-import { timeLeft, type WarRoom } from "@/lib/war-room";
+import { describeCounts, timeLeft, type WarRoom, type WarRoomCounts } from "@/lib/war-room";
 import { EndWarRoomButton } from "./EndWarRoomButton";
 
 /**
  * The war room banner (#178): on every console page while a war room is
  * live, so the owner always sees what the crew is focused on and can end it.
  */
-export function WarRoomBanner({ room, now = new Date() }: { room: WarRoom | null; now?: Date }) {
+export function WarRoomBanner({
+  room,
+  counts = null,
+  now = new Date(),
+}: {
+  room: WarRoom | null;
+  counts?: WarRoomCounts | null;
+  now?: Date;
+}) {
   if (!room) return null;
+  const work = describeCounts(counts);
   return (
     <div
       role="status"
@@ -19,6 +28,7 @@ export function WarRoomBanner({ room, now = new Date() }: { room: WarRoom | null
       <span className="text-[var(--text-primary)]">{room.outcome}</span>
       <span className="text-xs text-[var(--text-muted)]">
         {room.project} · {timeLeft(room.ends_at, now)}
+        {work && ` · ${work}`}
       </span>
       <span className="flex-1" />
       <EndWarRoomButton />

@@ -654,7 +654,15 @@ def plan(
     from minions.crews.planning import PlanningRefusedStaleError
 
     try:
-        decision = run_planning_crew(manifest, dry_run=dry_run, api_key=api_key, profile=profile)
+        from minions.war_room.priority import live_room_for
+
+        decision = run_planning_crew(
+            manifest,
+            dry_run=dry_run,
+            api_key=api_key,
+            profile=profile,
+            war_room=live_room_for(manifest.name, manifest.tenant_id),
+        )
     except PlanningRefusedStaleError as refused:
         rprint(
             f"\n[yellow]Planning refused — dossier is very_stale.[/yellow]\n"
