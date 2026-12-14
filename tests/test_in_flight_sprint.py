@@ -17,7 +17,7 @@ from uuid import UUID
 
 from minions.approval.store import DecisionStore
 from minions.crews import planning
-from minions.crews.planning import _sprint_context_block, run_planning_crew
+from minions.crews.planning import PriorSprint, _sprint_context_block, run_planning_crew
 from minions.jobs import Job, JobKind
 from minions.jobs.fake import FakeJobStore
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -129,7 +129,7 @@ def test_the_planner_is_told_not_to_repropose_recent_sprints() -> None:
         today=NOW.date(),
         recent_sprints=[(6, ["Add CONTRIBUTING.md", "Enable baseline CI"])],
     )
-    assert "Do not propose their items again" in block
+    assert "Do not propose again work that shipped or is in progress" in block
     assert "- Sprint 6: Add CONTRIBUTING.md; Enable baseline CI" in block
     assert "Sprint 7" in block
 
@@ -206,8 +206,9 @@ def test_recent_approved_sprints_lists_only_this_projects_approved_work(tmp_path
     store.save(_sprint(3, DecisionStatus.EXECUTED, ["Old"]))
     store.save(_sprint(2, DecisionStatus.EXECUTED, ["Older"]))
 
+    # No engineer runs recorded: approved, not built yet (#328).
     assert recent_approved_sprints(store, _manifest()) == [
-        (6, ["Add CONTRIBUTING.md", "Enable CI"]),
-        (5, ["Write README"]),
-        (3, ["Old"]),
+        PriorSprint(6, ["Add CONTRIBUTING.md", "Enable CI"], "not_started"),
+        PriorSprint(5, ["Write README"], "not_started"),
+        PriorSprint(3, ["Old"], "not_started"),
     ]

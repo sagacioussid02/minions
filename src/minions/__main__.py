@@ -1651,6 +1651,7 @@ def cron_weekly(
             raise typer.Exit(1) from e
 
     from minions.config.portfolio import load_portfolio_config
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
 
     report = run_weekly_planning(
         projects_dir=PROJECTS_DIR,
@@ -1668,6 +1669,7 @@ def cron_weekly(
         sprints_path=SPRINTS_PATH,
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
         question_outcomes=_question_outcomes,
     )
     rprint(
@@ -1795,6 +1797,7 @@ def bootstrap_tenant(
             sprints_path=SPRINTS_PATH,
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
         )
         rprint(
@@ -1978,6 +1981,7 @@ def worker(
             sprints_path=SPRINTS_PATH,
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
             source_job_id=source_job_id,
         )
