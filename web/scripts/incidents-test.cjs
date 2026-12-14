@@ -135,6 +135,7 @@ test("Home shows the note above the tiles, and nothing when there is none", () =
     "next/link": { __esModule: true, default: Link },
     "@/lib/activity-renderer": { describe: () => "" },
     "@/lib/needs-you": { failureHref: () => "#" },
+    "@/lib/decisions-inbox": { approvalHref: () => "#" },
   });
   const base = { pending: [], pendingTotal: 0, latestFailure: null, nextRun: null };
   const cost = { week_to_date_usd: 0, week_cap_usd: 25 };

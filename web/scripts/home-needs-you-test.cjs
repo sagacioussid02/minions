@@ -38,6 +38,7 @@ const strip = load("components/home/NeedsYouStrip.tsx", {
   "next/link": { __esModule: true, default: Link },
   "@/lib/activity-renderer": renderer,
   "@/lib/needs-you": needs,
+  "@/lib/decisions-inbox": load("lib/decisions-inbox.ts"),
 });
 const NOW = new Date("2026-12-09T04:00:00Z");
 
@@ -147,8 +148,9 @@ test("the strip links waiting questions to the inbox", () => {
       cost: { week_to_date_usd: 0, week_cap_usd: 25 },
     }),
   );
-  assert.match(html, /href="\/hq\/crew#questions"/);
+  // #287 part D: a tenant owner answers on the Decisions page.
+  assert.match(html, /href="\/hq\/decisions#questions"/);
   assert.match(html, /2 questions/);
-  const inbox = fs.readFileSync(path.join(__dirname, "../components/crew/QuestionsInbox.tsx"), "utf8");
+  const inbox = fs.readFileSync(path.join(__dirname, "../components/decisions/CrewQuestions.tsx"), "utf8");
   assert.match(inbox, /id="questions"/);
 });

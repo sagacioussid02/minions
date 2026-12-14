@@ -68,10 +68,10 @@ test("the founder's Crew page is the tenant layout: no questions inbox, jobs sho
   assert.deepEqual(seen, ["f-1"], "the founder's job history is read too");
 });
 
-test("a tenant's Crew page keeps its questions inbox until tenants get their own surface", async () => {
+test("a tenant's Crew page is the same design; their questions are on Decisions (part D)", async () => {
   const seen = [];
   const html = renderToStaticMarkup(await crewPage(TENANT, seen).default());
-  assert.match(html, /questions-inbox/);
+  assert.doesNotMatch(html, /questions-inbox/);
   assert.match(html, /crew-board/);
   assert.match(html, /jobs-panel/);
   assert.deepEqual(seen, ["t-1"]);
@@ -148,7 +148,7 @@ test("Home's questions tile points each viewer at their inbox", () => {
   // Only the pure helper is exercised; its module's other imports are inert.
   const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {} });
   assert.equal(needs.questionsInboxHref(true), "/admin#questions");
-  assert.equal(needs.questionsInboxHref(false), "/hq/crew#questions");
+  assert.equal(needs.questionsInboxHref(false), "/hq/decisions#questions");
   const home = fs.readFileSync(path.join(__dirname, "..", "app/hq/page.tsx"), "utf8");
   assert.match(home, /questionsHref=\{questionsInboxHref\(tenant\.founder\)\}/);
 });
