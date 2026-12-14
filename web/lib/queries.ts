@@ -1158,7 +1158,7 @@ export async function listSprintBoard(
         WHEN d.status = 'pending' THEN 'awaiting_you'
         -- #260: a rejected or expired proposal is closed, not gone. It sits
         -- in Done with a Rejected/Expired state, which the board lists only
-        -- under "Show closed", so the owner can see what they turned down.
+        -- under "Show unshipped", so the owner can see what they turned down.
         WHEN d.status IN ('rejected', 'timed_out') THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'merged' THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'closed' THEN 'done'
