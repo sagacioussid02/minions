@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { MeetingSummary } from "@/lib/schemas";
 import { humanize } from "@/lib/meetings/format";
+import { formatRanAt } from "@/lib/upcoming-rituals";
 import { RoundTable } from "./RoundTable";
 
 /**
@@ -109,6 +110,13 @@ function MeetingCard({ meeting, live }: { meeting: MeetingSummary; live: boolean
               </span>
             )}
           </div>
+          {/* #287: when the ritual ran (or started, while live). */}
+          <p className="mt-1 text-xs text-[var(--text-primary)]" data-meeting-time>
+            <time dateTime={meeting.started_at}>
+              {live ? "Started " : "Ran "}
+              {formatRanAt(meeting.started_at)}
+            </time>
+          </p>
           <p className="mt-1 text-xs text-[var(--text-muted)]">{meeting.ritual_agenda}</p>
         </div>
         <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
