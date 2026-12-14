@@ -13,7 +13,12 @@ from minions.db.connection import has_database_url
 
 class EngineerRunStoreLike(Protocol):
     def save(
-        self, result: EngineerResult, *, project: str, tenant_id: str | None = None
+        self,
+        result: EngineerResult,
+        *,
+        project: str,
+        tenant_id: str | None = None,
+        repo: str | None = None,
     ) -> EngineerRunRecord: ...
     def get(self, decision_id: str) -> EngineerRunRecord | None: ...
     def list_all(self) -> list[EngineerRunRecord]: ...

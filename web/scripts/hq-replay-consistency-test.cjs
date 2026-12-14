@@ -196,6 +196,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   };
   const roster = load("lib/roster.ts", {});
   const live = load("lib/queries.ts", {
+    "./pr-verification": load("lib/pr-verification.ts", {}),
     "./db": { sql: () => sql },
     "./tenant": {
       getTenantId: async () => "tenant-a",
