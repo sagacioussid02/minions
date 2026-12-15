@@ -44,6 +44,7 @@ const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
+const evidence = load("lib/evidence.ts");
 const timestamp = new Date("2026-12-09T17:00:00Z");
 const event = {
   id: 1,
@@ -84,6 +85,7 @@ test("HQ activity feed renders a missed ritual as a highlighted incident", () =>
     "@/lib/activity-renderer": renderer,
     "@/lib/roles": roles,
     "@/lib/stage-grouping": grouping,
+    "@/lib/evidence": evidence,
   }, "\nexports.testActivityRow = ActivityRow;");
   const html = renderToStaticMarkup(React.createElement(river.testActivityRow, { event }));
   assert.match(html, /MISSED RUN/);

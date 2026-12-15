@@ -8,6 +8,7 @@ import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { AwayDigest } from "@/components/home/AwayDigest";
 import { PresenceStrip } from "@/components/home/PresenceStrip";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
+import { HealthEvidence } from "@/components/home/HealthEvidence";
 import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
@@ -117,6 +118,7 @@ export default async function Home({
             sinceIso={lastVisit}
             firstVisit={lastVisit === null}
           />
+          <HealthEvidence siteHealth={siteHealth} />
           <PresenceStrip initialAgents={agents} />
           {/* #243: what needs the owner first, then what happened; the crew
               roster and meetings are reference material, so they fold away. */}

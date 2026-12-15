@@ -84,6 +84,7 @@ test("Replay activity uses an isolated snapshot query and never fetches live eve
       liveStartedEvents: () => [],
       groupByRun: () => [],
     },
+    "@/lib/evidence": { eventEvidence: () => null },
   }).River;
   const asOf = "2026-12-05T13:00:00.000Z";
   river({ initial: [], referenceNow: asOf });
@@ -196,7 +197,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   };
   const roster = load("lib/roster.ts", {});
   const live = load("lib/queries.ts", {
-    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts", {}),
+    "./pr-verification": load("lib/pr-verification.ts", {}),
     "./db": { sql: () => sql },
     "./tenant": {
       getTenantId: async () => "tenant-a",

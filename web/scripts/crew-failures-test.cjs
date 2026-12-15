@@ -33,6 +33,7 @@ const roster = load("lib/roster.ts");
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
+const evidence = load("lib/evidence.ts");
 const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }) };
 const timestamp = new Date("2026-12-05T14:00:00Z");
 const error = "Connection unexpectedly closed while planning.\nRetry details are available here.";
@@ -64,7 +65,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     return [{ project: row.project }];
   };
   const live = load("lib/queries.ts", {
-    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
+    "./pr-verification": load("lib/pr-verification.ts"),
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
     "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
@@ -129,6 +130,7 @@ test("grouped and single failed activity entries show the error without expansio
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     "@/lib/activity-renderer": renderer, "@/lib/roles": roles,
     "@/lib/stage-grouping": grouping,
+    "@/lib/evidence": evidence,
   });
   const event = {
     id: 2, ts: timestamp.toISOString(), event: "crew_failed", project: row.project,
