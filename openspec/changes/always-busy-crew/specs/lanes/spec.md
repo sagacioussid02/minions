@@ -31,13 +31,18 @@ as working only through this state.
 - **THEN** it names the work and when it started
 
 ### Requirement: An idle lane says why
-An idle lane SHALL carry one reason: `swept_nothing_found`, `at_capacity`,
-`budget_hold`, `waiting_owner`, `paused`, `no_source` or `never_swept`.
+An idle lane SHALL carry one reason: `swept_nothing_found`,
+`swept_signals_waiting`, `sweep_failed`, `at_capacity`, `budget_hold`,
+`waiting_owner`, `paused`, `no_source` or `never_swept`.
 `swept_nothing_found` SHALL show the time of the last sweep.
 
 #### Scenario: Swept and empty
 - **WHEN** the security lane was swept 12 minutes ago and found nothing
 - **THEN** it shows "swept 12 minutes ago, nothing found"
+
+#### Scenario: A failed sweep
+- **WHEN** a lane's collector errored or had no input
+- **THEN** the lane shows `sweep_failed` and never "nothing found"
 
 #### Scenario: Held by a cap
 - **WHEN** work exists but the open-PR cap holds it

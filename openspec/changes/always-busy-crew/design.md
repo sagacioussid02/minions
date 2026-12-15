@@ -39,6 +39,8 @@ the groomer rides there with no migration.
 | Reason | Meaning |
 |---|---|
 | `swept_nothing_found` | swept at `last_sweep_at`, no signals |
+| `swept_signals_waiting` | swept, signals found, not yet triaged into work |
+| `sweep_failed` | a collector errored or had no input, so nothing could be swept |
 | `at_capacity` | work exists but caps (lane, project, open PRs) hold it |
 | `budget_hold` | the budget gate refuses spend |
 | `waiting_owner` | an owner-tier item or approval is the only thing left |
