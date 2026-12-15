@@ -231,6 +231,29 @@ class InitiativeConfig(BaseModel):
     default_yes_hours: int = Field(default=72, ge=24, le=24 * 14)
 
 
+class LaunchBrief(BaseModel):
+    """What a fresh project is for, in the owner's words (always-busy-crew).
+
+    The repo cannot say this for a project with nothing built yet, so it is the
+    grounding source for the launch plan, and plan items cite it by line.
+    """
+
+    goal: str = Field(default="", max_length=600)  # what the project should do
+    poc_means: str = Field(default="", max_length=600)  # what they would show someone
+
+    @property
+    def lines(self) -> list[tuple[str, str]]:
+        return [
+            (k, v.strip()) for k, v in (("goal", self.goal), ("poc", self.poc_means)) if v.strip()
+        ]
+
+
+class StageEvidenceItem(BaseModel):
+    signal: str
+    met: bool
+    detail: str = ""
+
+
 class Manifest(BaseModel):
     """Per-project manifest, loaded from minions/projects/<name>.yaml."""
 
@@ -296,6 +319,16 @@ class Manifest(BaseModel):
     # projects keep their workflow crons. v1 sets them by SQL for test tenants.
     planning_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
     scrum_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+
+    # Stage and launch (always-busy-crew task 4). Written at onboarding and
+    # never recomputed for an existing project. ``launch_eligible`` is set only
+    # by the onboarding path that ships with launch mode, so no existing tenant
+    # is ever put into launch mode.
+    stage: Literal["fresh", "poc_ready", "unknown"] | None = None
+    stage_source: Literal["classified", "owner"] | None = None
+    stage_evidence: list[StageEvidenceItem] = Field(default_factory=list)
+    launch_brief: LaunchBrief | None = None
+    launch_eligible: bool = False
 
     risk_thresholds: dict[str, Any] | None = None
 

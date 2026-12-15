@@ -295,6 +295,39 @@ def run_weekly_planning(
             except Exception:  # noqa: BLE001
                 profile = None
 
+            # Launch projects are classified once, before the first plan
+            # (always-busy-crew task 4). A no-op for everyone else.
+            from minions.launch.onboard import brief_guidance, ensure_stage, needs_brief
+
+            manifest = ensure_stage(manifest, gh=gh)
+            if needs_brief(manifest):
+                # A fresh repo has nothing to ground a plan in but the owner's
+                # words. Ask, rather than invent the goal.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner",),
+                            tenant_id=manifest.tenant_id,
+                            extra={"reason": "needs_launch_brief"},
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="skipped",
+                        error="fresh project needs a launch brief before the crew can plan",
+                        profile_summary=_summarize_profile(profile),
+                    )
+                )
+                continue
+
             # Bump the per-project sprint counter — first call returns 0
             # (Sprint 0), subsequent calls 1, 2, 3, … Failures here are
             # non-fatal; the Decision just lands without a sprint number.
@@ -321,6 +354,12 @@ def run_weekly_planning(
                 if notes:
                     merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
                     planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
+            brief = brief_guidance(manifest)
+            if brief:
+                merged = "\n\n".join(x for x in (planning_manifest.planning_guidance, brief) if x)
+                planning_manifest = planning_manifest.model_copy(
+                    update={"planning_guidance": merged}
+                )
             try:
                 decision = run_planning_crew(
                     planning_manifest,
