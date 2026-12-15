@@ -1,0 +1,124 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useQuery } from "@tanstack/react-query";
+import { Avatar } from "@/components/Avatar";
+import { presenceStrip, type PresenceEntry } from "@/lib/lively-home";
+import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
+import { prettyRole } from "@/lib/roles";
+import type { AgentState } from "@/lib/schemas";
+
+type AgentsResponse = { agents: AgentState[] };
+
+async function fetchAgents(): Promise<AgentsResponse> {
+  const r = await fetch("/api/agents", { cache: "no-store" });
+  if (!r.ok) throw new Error("agents fetch failed");
+  return r.json();
+}
+
+const STATUS_WORD: Record<PresenceEntry["status"], string> = {
+  running: "Working now",
+  blocked: "Blocked",
+  reviewing: "Reviewing",
+  assigned: "Assigned",
+  available: "Available",
+};
+
+const STATUS_DOT: Record<PresenceEntry["status"], string> = {
+  running: "var(--state-success)",
+  blocked: "var(--state-danger)",
+  reviewing: "var(--accent)",
+  assigned: "var(--state-warn)",
+  available: "var(--text-muted)",
+};
+
+function elapsed(startedAt: string, nowMs: number): string {
+  const secs = Math.max(0, Math.floor((nowMs - new Date(startedAt).getTime()) / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function ago(iso: string | null, nowMs: number): string {
+  if (!iso) return "no activity yet";
+  const mins = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 60000));
+  if (mins < 1) return "active just now";
+  if (mins < 60) return `last active ${mins}m ago`;
+  const h = Math.floor(mins / 60);
+  return `last active ${h}h ago`;
+}
+
+/**
+ * Who is doing what, right now (#347 Phase 1; live since Phase 2): one chip
+ * per active agent from the presence answer listActiveAgents computes.
+ *
+ * Live the same way the Floor is: the ["agents", "live"] poll (shared query
+ * key with the Floor, so both read one fetch) plus the presence SSE overlay
+ * patching status/detail between polls. presenceStrip() re-derives the
+ * chips from whatever the latest snapshot says — the strip renders the
+ * presence answer, it does not keep a second copy of it. A running agent's
+ * elapsed time ticks locally; the underlying status is the server's.
+ */
+export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const { data } = useQuery({
+    queryKey: ["agents", "live"],
+    queryFn: fetchAgents,
+    initialData: { agents: initialAgents },
+    refetchInterval: 30_000,
+  });
+  const presence = usePresenceFeed(true);
+  const agents = useMemo(() => {
+    if (presence.byId.size === 0) return data.agents;
+    return data.agents.map((agent) => {
+      const patch = presence.byId.get(agent.id);
+      return patch ? { ...agent, ...patch } : agent;
+    });
+  }, [data.agents, presence.byId]);
+  const entries = useMemo(() => presenceStrip(agents), [agents]);
+
+  if (entries.length === 0) return null;
+  return (
+    <section aria-label="Your crew right now" className="flex flex-wrap gap-2">
+      {entries.map((e) => (
+        <Link
+          key={e.agentId}
+          href="/hq/roster"
+          className="flex min-w-0 items-center gap-2.5 rounded-full border border-[var(--line)] bg-[var(--bg-surface)] py-1.5 pl-1.5 pr-3 transition-colors hover:border-[var(--accent)]/60"
+          title={`${e.name} · ${prettyRole(e.role)}${e.project ? ` · ${e.project}` : ""}`}
+        >
+          <Avatar seed={e.agentId} size={26} />
+          <span className="flex min-w-0 flex-col leading-tight">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+              <span
+                className={`inline-block h-2 w-2 shrink-0 rounded-full ${e.status === "running" ? "animate-pulse" : ""}`}
+                style={{ backgroundColor: e.errored ? "var(--state-danger)" : STATUS_DOT[e.status] }}
+                aria-hidden
+              />
+              {e.name}
+              <span className="font-normal text-[var(--text-muted)]">{prettyRole(e.role)}</span>
+            </span>
+            <span className="max-w-64 truncate text-[11px] text-[var(--text-muted)]">
+              {e.errored
+                ? "Errored — see Crew for the error"
+                : e.doing
+                  ? `${STATUS_WORD[e.status]} · ${e.doing}`
+                  : STATUS_WORD[e.status]}
+              {e.startedAt && e.status === "running" && (
+                <span className="tabular-nums"> · {elapsed(e.startedAt, nowMs)}</span>
+              )}
+              {!e.startedAt && <span> · {ago(e.lastEventAt, nowMs)}</span>}
+            </span>
+          </span>
+        </Link>
+      ))}
+    </section>
+  );
+}

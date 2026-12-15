@@ -17,6 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 EffortLevel = Literal["xs", "s", "m", "l", "xl"]
 WarRoomPriority = Literal["p0", "p1", "p2"]
+# Provenance (#347 Phase 2): where an item came from, stamped by the
+# planning Manager at synthesis time — "instruction" when the item directly
+# carries out the operator's standing guidance, "crew" when the crew
+# proposed it from its own signals. None means the plan predates the stamp
+# (or the planner didn't say): the UI shows no tag rather than guessing.
+PlanOrigin = Literal["instruction", "crew"]
 
 
 class PlanItem(BaseModel):
@@ -49,6 +55,9 @@ class PlanItem(BaseModel):
     # War Room mode (#178, D2): the item's relation to the declared outcome,
     # set by the planning crew only while a war room is live; None otherwise.
     war_room_priority: WarRoomPriority | None = None
+    # Provenance stamp (#347 Phase 2): see PlanOrigin above. Optional and
+    # backward-compatible — plans written before the stamp parse with None.
+    origin: PlanOrigin | None = None
     # The repo paths the item expects to change (#178 D5). Optional; while a
     # war room is live, P0/P1 items whose files don't overlap run in parallel.
     files: list[str] = Field(default_factory=list)
@@ -73,6 +82,19 @@ class PlanItem(BaseModel):
             return None
         s = str(v).strip().lower()
         return s if s in ("p0", "p1", "p2") else None
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _normalise_origin(cls, v: object) -> object:
+        """Accept "Instruction" / " crew "; anything else is dropped, not fatal.
+
+        An unrecognised stamp must never fail the plan — it just leaves the
+        item untagged, which the UI renders as "origin not recorded".
+        """
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        return s if s in ("instruction", "crew") else None
 
 
 class StructuredSprintPlan(BaseModel):

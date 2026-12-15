@@ -137,7 +137,7 @@ export function Floor({
     queryFn: fetchAgents,
     initialData: { agents: initial },
     enabled: !referenceNow,
-    refetchInterval: referenceNow ? false : 3_000,
+    refetchInterval: referenceNow ? false : 30_000,
   });
 
   // Presence deltas patch status/detail/in_flight between the 3s polls above

@@ -36,7 +36,8 @@ function Link(p) {
 }
 const link = { __esModule: true, default: Link };
 
-const inbox = load("lib/decisions-inbox.ts");
+const schemas = load("lib/schemas.ts");
+const inbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
 const TID = "00000000-0000-0000-0000-000000000001";
 
 function question(over) {
@@ -137,4 +138,30 @@ test("with nothing asked, both sections say so", () => {
 test("Decisions is in the console nav for everyone", () => {
   const src = fs.readFileSync(path.join(__dirname, "..", "components/shell/ConsoleShell.tsx"), "utf8");
   assert.match(src, /\["\/hq\/decisions", "Decisions"\]/);
+});
+
+test("plan items carry the planner's origin stamp; unstamped stays unstamped (#347 Phase 2)", () => {
+  const items = inbox.planItemsOf({
+    goal: "g",
+    features: [{ title: "Checkout fix", origin: "instruction" }],
+    bugs: [{ title: "Crash on save", origin: "crew" }],
+    ops: [{ title: "Rotate logs" }],
+    tech_debt: [{ title: "Legacy parser", origin: "bogus" }],
+  });
+  // JSON round-trip: the items are built inside the vm realm.
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(items.map((i) => [i.title, i.origin]))),
+    [
+      ["Checkout fix", "instruction"],
+      ["Crash on save", "crew"],
+      ["Legacy parser", null],
+      ["Rotate logs", null],
+    ],
+  );
+});
+
+test("plan items: absent or unparseable plans yield no items, never a guess", () => {
+  assert.equal(inbox.planItemsOf(null).length, 0);
+  assert.equal(inbox.planItemsOf("not json").length, 0);
+  assert.equal(inbox.planItemsOf({ nope: true }).length, 0);
 });
