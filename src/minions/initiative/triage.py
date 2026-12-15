@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from minions.initiative.models import Signal, WorkProposal
+from minions.initiative.models import Signal, WorkProposal, signature_for
 
 if TYPE_CHECKING:
     from minions.initiative.collect import SweepSignals
@@ -44,10 +44,11 @@ MANAGER = "manager"
 PRINCIPAL = "principal_engineer"
 
 MANAGER_SOURCES = frozenset(
-    {"health", "ci", "workflows", "dependabot", "docs", "hygiene", "learning", "org"}
+    {"health", "ci", "workflows", "dependabot", "docs", "hygiene", "learning", "org", "security"}
 )
 PE_SOURCES = frozenset({"hotspots", "todo", "preflight"})
 MAX_PROPOSALS = {MANAGER: 3, PRINCIPAL: 2}
+MAX_GAP_PROPOSALS = 2
 
 MAX_EXCERPT_FILES = 5
 MAX_EXCERPT_LINES = 200
@@ -103,6 +104,9 @@ class TriageContext:
     open_issues: list[tuple[int, str]] = field(default_factory=list)
     rejections: list[InitiativeItem] = field(default_factory=list)
     read_file: Callable[[str], str | None] | None = None
+    # Lanes the groomer may fill, and titles of recent merged work (context only).
+    gap_lanes: list[str] = field(default_factory=list)
+    recent_merged: list[str] = field(default_factory=list)
 
     def signals_for(self, sources: frozenset[str]) -> list[Signal]:
         picked = [s for s in self.sweep.signals if s.source in sources]
@@ -202,6 +206,44 @@ def manager_messages(ctx: TriageContext) -> list[Message] | None:
     body = [*_common(ctx), "", "Signals:", *_signal_lines(signals)]
     return [
         {"role": "system", "content": _MANAGER_SYSTEM},
+        {"role": "user", "content": "\n".join(body)},
+    ]
+
+
+_GAP_SYSTEM = f"""\
+You are the engineering Manager of a small software crew, acting as the
+groomer. One or more kinds of work have nothing ready. Using the owner's launch
+brief and guidance, the repo's files and what already merged, propose at most
+{MAX_GAP_PROPOSALS} items for those lanes only: `feature` items for the feature lane, `docs` or
+`tech_debt` items for the enhancement lane. Propose nothing you cannot tie to
+the evidence below.
+
+{_RULES}
+- Every proposal MUST cite at least one evidence id below (a launch brief line
+  such as brief:goal, or a repo path id). A proposal that cites nothing is
+  dropped.
+- These items go to the owner for approval, so propose small, concrete steps the
+  brief or the repo clearly calls for. Never invent a goal the brief does not
+  state."""
+
+
+def gap_messages(ctx: TriageContext) -> list[Message] | None:
+    gaps = [s for s in ctx.sweep.signals if s.source == "lane_gap"]
+    if not ctx.gap_lanes or not gaps:
+        return None
+    body = [
+        *_common(ctx),
+        "",
+        "Lanes with nothing ready: " + ", ".join(ctx.gap_lanes),
+    ]
+    guidance = ctx.manifest.planning_guidance.strip()
+    if guidance:
+        body += ["Owner guidance:", guidance[:1500]]
+    if ctx.recent_merged:
+        body += ["Recently merged (don't repeat):", *[f"- {t}" for t in ctx.recent_merged[:10]]]
+    body += ["", "Evidence you may cite:", *_signal_lines(gaps)]
+    return [
+        {"role": "system", "content": _GAP_SYSTEM},
         {"role": "user", "content": "\n".join(body)},
     ]
 
@@ -324,6 +366,12 @@ def preview(ctx: TriageContext, cap: SpendCap) -> list[str]:
             f"{role}: would ask {cap.model_for(role)} "
             f"(worst case ${cap.worst_case(role, messages):.3f})"
         )
+    gap = gap_messages(ctx)
+    if gap is not None:
+        notes.append(
+            f"groomer ({', '.join(ctx.gap_lanes)}): would ask {cap.model_for(MANAGER)} "
+            f"(worst case ${cap.worst_case(MANAGER, gap):.3f})"
+        )
     return notes
 
 
@@ -365,8 +413,45 @@ def triage(ctx: TriageContext, *, call: Call, cap: SpendCap) -> TriageResult:
                     f"{role}: '{p.title}' named {p.delegate_to}, not on the roster; left to grounding"
                 )
             result.proposals.append(p)
+    _groom(ctx, call=call, cap=cap, result=result)
     result.spent_usd = cap.spent_usd
     return result
+
+
+def _groom(ctx: TriageContext, *, call: Call, cap: SpendCap, result: TriageResult) -> None:
+    """One groomer call for the lane gaps, if there are any. Never raises."""
+    messages = gap_messages(ctx)
+    if messages is None:
+        return
+    reserved = cap.reserve(MANAGER, messages)
+    if reserved is None:
+        result.notes.append(
+            f"groomer: skipped, the run's ${cap.limit_usd:.2f} spend cap would be passed"
+        )
+        return
+    try:
+        reply = call(MANAGER, messages)
+    except Exception as e:  # noqa: BLE001
+        cap.release(reserved)
+        logger.warning("initiative groomer call failed for %s: %s", ctx.manifest.name, e)
+        result.notes.append(f"groomer: call failed ({type(e).__name__})")
+        return
+    result.calls += 1
+    proposals, notes = parse_proposals(reply, MANAGER, MAX_GAP_PROPOSALS)
+    result.notes += [n.replace(f"{MANAGER}:", "groomer:", 1) for n in notes]
+    for p in proposals:
+        dup = duplicate_of(p, ctx.open_issues)
+        if dup is not None:
+            result.notes.append(f"groomer: dropped '{p.title}', #{dup} already covers it")
+            continue
+        result.proposals.append(
+            p.model_copy(
+                update={
+                    "source": "lane_gap",
+                    "signature": signature_for("lane_gap", ctx.manifest.name, p.title),
+                }
+            )
+        )
 
 
 def model_for_role(manifest: Manifest) -> Callable[[str], str]:

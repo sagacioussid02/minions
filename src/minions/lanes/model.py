@@ -47,6 +47,7 @@ COLLECTOR_LANE: dict[str, Lane] = {
     "learning": "maintainability",
     "preflight": "bug",
     "docs": "enhancement",
+    "security": "security",
 }
 
 _TASK_CATEGORY_LANE: dict[str, Lane] = {

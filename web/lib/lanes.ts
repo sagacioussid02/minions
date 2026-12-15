@@ -52,6 +52,7 @@ export const COLLECTOR_LANE: Record<string, Lane> = {
   learning: "maintainability",
   preflight: "bug",
   docs: "enhancement",
+  security: "security",
 };
 
 const TASK_CATEGORY_LANE: Record<string, Lane> = {

@@ -89,6 +89,8 @@ export function buildManifest(input: {
     // Only projects onboarded from here on can enter launch mode; existing
     // projects never get this key (openspec always-busy-crew, stage-and-launch).
     launch_eligible: true,
+    // Silence is not approval for a new project: no item goes ahead on a timeout.
+    initiative: { default_yes_enabled: false },
     ...(goal || pocMeans ? { launch_brief: { goal, poc_means: pocMeans } } : {}),
     ...(input.sandboxBudgetUsd !== undefined
       ? { sandbox_budget_usd: input.sandboxBudgetUsd }

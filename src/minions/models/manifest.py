@@ -229,6 +229,13 @@ class InitiativeConfig(BaseModel):
     max_usd_per_run: float = Field(default=0.25, ge=0.0, le=5.0)
     # Proceed on silence: hours before a default-yes item goes ahead.
     default_yes_hours: int = Field(default=72, ge=24, le=24 * 14)
+    # Lanes (always-busy-crew): at most this many items in flight per lane, and
+    # the ready items a lane should hold before the groomer looks at it.
+    max_in_flight_per_lane: int = Field(default=1, ge=1, le=3)
+    lane_floor: int = Field(default=1, ge=0, le=5)
+    # Silence is not approval. False sends every default_yes item to the owner
+    # (set for projects onboarded into launch).
+    default_yes_enabled: bool = True
 
 
 class LaunchBrief(BaseModel):

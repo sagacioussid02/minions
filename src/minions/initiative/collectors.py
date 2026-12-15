@@ -237,6 +237,53 @@ def collect_dependabot(ctx: CollectContext) -> list[Signal]:
     return signals
 
 
+# ---- security: secrets in what merged this week (detective) --------------------------
+
+MAX_SECURITY_PRS = 10
+SECURITY_WINDOW_DAYS = 7
+
+
+def collect_security(ctx: CollectContext) -> list[Signal]:
+    """A secret-shaped string on a line a recent merge added.
+
+    Names the pattern class and the PR, never the matched text: the signal
+    itself must not copy a secret into the crew's records. No LLM. (Missing
+    security headers and unauthenticated routes are not checked here yet.)
+    """
+    from minions.autonomy.risk import scan_secrets
+
+    gh = ctx.github()
+    merged = gh.list_merged_pull_requests(
+        base=ctx.branch,
+        since=ctx.now - timedelta(days=SECURITY_WINDOW_DAYS),
+        until=ctx.now,
+        limit=MAX_SECURITY_PRS,
+    )
+    signals: list[Signal] = []
+    for pr in merged:
+        files = gh.list_pull_request_files(int(pr["number"]), per_page=100)
+        classes, _why = scan_secrets(files)
+        if not classes:
+            continue  # clean, or a diff too large to read: nothing to assert
+        signals.append(
+            ctx.signal(
+                "security",
+                key=("pr", str(pr["number"]), *classes),
+                title=f"Possible {', '.join(classes)} in merged PR #{pr['number']}",
+                evidence=[
+                    Evidence(
+                        id=evidence_id("security", pr["number"]),
+                        kind="pr",
+                        ref=f"#{pr['number']}",
+                    )
+                ],
+                strength=1.0,
+                facts={"classes": ", ".join(classes)},
+            )
+        )
+    return signals
+
+
 # ---- hotspots: the dossier's hot spots, still true at HEAD --------------------------
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -698,4 +745,5 @@ DEFAULT_COLLECTORS: list[Collector] = [
     Collector("docs", collect_docs, needs=("github",)),
     Collector("hygiene", collect_hygiene, needs=("github",)),
     Collector("learning", collect_learning, needs=("learning",)),
+    Collector("security", collect_security, needs=("github",)),
 ]
