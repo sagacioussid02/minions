@@ -127,7 +127,7 @@ test("a lane with a collector that has not run is not swept yet; a lane with non
   const rows = lanes.buildLaneRows(empty);
   assert.equal(row(rows, "incident").idle.reason, "never_swept");
   assert.equal(row(rows, "feature").idle.reason, "no_source");
-  assert.equal(row(rows, "security").idle.reason, "no_source");
+  assert.equal(row(rows, "security").idle.reason, "never_swept"); // the security collector covers it
   assert.equal(row(rows, "review").idle.reason, "no_source");
 });
 

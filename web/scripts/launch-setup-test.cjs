@@ -77,5 +77,6 @@ test("Python and web agree on the signals", () => {
 test("new projects are launch-eligible and carry the brief", () => {
   const src = fs.readFileSync(path.join(__dirname, "../lib/tenant-projects.ts"), "utf8");
   assert.match(src, /launch_eligible: true/);
+  assert.match(src, /default_yes_enabled: false/);
   assert.match(src, /launch_brief: \{ goal, poc_means: pocMeans \}/);
 });

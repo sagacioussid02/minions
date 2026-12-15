@@ -113,10 +113,16 @@ def decide(proposal: WorkProposal, manifest: Manifest, inputs: ScoreInputs) -> T
 
     if inputs.demoted:
         cap("default_yes", "too many recent proposals weren't accepted")
+    if proposal.source == "lane_gap" and proposal.kind in ("feature", "docs", "tech_debt"):
+        cap("owner", "feature and enhancement ideas from a lane gap go to the owner")
 
     by_score: Tier = (
         "auto" if value >= AUTO_AT else "default_yes" if value >= DEFAULT_YES_AT else "owner"
     )
     if TIERS.index(by_score) > TIERS.index(ceiling):
         reasons.append(f"score {value:.2f}")
-    return TierDecision(_lower(ceiling, by_score), value, ceiling, tuple(reasons))
+    tier = _lower(ceiling, by_score)
+    if tier == "default_yes" and not manifest.initiative.default_yes_enabled:
+        tier = "owner"
+        reasons.append("silence is not approval for this project")
+    return TierDecision(tier, value, ceiling, tuple(reasons))
