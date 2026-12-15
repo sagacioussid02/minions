@@ -2187,7 +2187,15 @@ export async function headlineCounters(): Promise<HeadlineCounters> {
         WHERE tenant_id = ${tid}
           AND status = 'approved'
           AND payload->>'proposer_role' = 'pr_followup'
-      ) AS queued_fixes
+      ) AS queued_fixes,
+      -- The PR sync's own record of each merge. No activity event is
+      -- written when a PR merges, so the feed cannot be counted instead.
+      ARRAY(
+        SELECT MIN(payload->>'merged_at') FROM engineer_runs
+        WHERE tenant_id = ${tid} AND pr_state = 'merged' AND pr_url IS NOT NULL
+          AND (payload->>'merged_at')::timestamptz > NOW() - INTERVAL '30 days'
+        GROUP BY pr_url
+      ) AS merged_at
   `) as Array<HeadlineCounters>;
   return (
     rows[0] ?? {
@@ -2195,6 +2203,7 @@ export async function headlineCounters(): Promise<HeadlineCounters> {
       pending_approvals: 0,
       agents_active_5min: 0,
       queued_fixes: 0,
+      merged_at: [],
     }
   );
 }

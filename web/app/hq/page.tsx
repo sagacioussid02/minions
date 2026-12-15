@@ -62,7 +62,7 @@ export default async function Home({
     loadSentryTargets(sql(), tenant.tenant_id),
     listPendingApprovals(sql(), tenant.tenant_id),
   ]);
-  const digest = digestSince(awayEvents, needsYou, cost, siteHealth, lastVisit);
+  const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
   // loadNeedsYou decides which decisions are waiting; the plan items and
   // their origin stamps come from the approvals read, matched by id.
   const pinned = needsYou.pending.flatMap((p) => pendingApprovals.filter((a) => a.decision_id === p.decision_id));
