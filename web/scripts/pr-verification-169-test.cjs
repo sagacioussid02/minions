@@ -73,7 +73,7 @@ function queriesWith(rows) {
     seen.push({ text, values });
     if (/FROM engineer_runs er/.test(text) && /pr_state = 'open'/.test(text)) return rows;
     if (/AS open_prs/.test(text)) {
-      return [{ open_prs: values[0], pending_approvals: 0, agents_active_5min: 0, queued_fixes: 0 }];
+      return [{ open_prs: values[0], pending_approvals: 0, agents_active_5min: 0, queued_fixes: 0, merged_at: [] }];
     }
     return [];
   };

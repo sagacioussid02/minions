@@ -21,9 +21,6 @@ import type { NeedsYou } from "./needs-you";
 /** localStorage key for the per-browser last-visit watermark. */
 export const LAST_VISIT_KEY = "minions-hq-last-visit";
 
-/** Feed events that mean a PR landed while the owner was away. */
-export const PR_MERGED_EVENT = "pr_merged";
-
 /** Feed events that mean the crew found something the owner should know. */
 export const FINDING_EVENTS = [
   "audit_finding_created",
@@ -67,6 +64,8 @@ const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
 export function digestSince(
   events: ActivityEvent[],
   needsYou: Pick<NeedsYou, "pendingTotal" | "questions">,
+  /** headlineCounters().merged_at: merges come from engineer_runs, not the feed. */
+  mergedAt: readonly string[],
   cost: CostSummary,
   siteHealth: SiteHealth,
   sinceIso: string | null,
@@ -78,15 +77,14 @@ export function digestSince(
   // via the card copy (the page knows sinceIso was null).
   const cutoff = Number.isFinite(sinceMs) ? sinceMs : now.getTime() - 24 * 60 * 60 * 1000;
 
-  let prsMerged = 0;
+  const prsMerged = mergedAt.filter((t) => new Date(t).getTime() > cutoff).length;
   let findings = 0;
   let failures = 0;
   let watermarkEventId: number | null = null;
   for (const e of events) {
     const t = new Date(e.ts).getTime();
     if (t > cutoff) {
-      if (e.event === PR_MERGED_EVENT) prsMerged += 1;
-      else if (FINDING_SET.has(e.event)) findings += 1;
+      if (FINDING_SET.has(e.event)) findings += 1;
       else if (FAILURE_SET.has(e.event)) failures += 1;
     } else if (watermarkEventId === null) {
       watermarkEventId = e.id;

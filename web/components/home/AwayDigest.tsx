@@ -134,6 +134,7 @@ export function AwayDigest({
           nextDrop: null,
         },
       },
+      headline.data.merged_at,
       cost.data,
       site.data,
       sinceIso,

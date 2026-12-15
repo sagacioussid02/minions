@@ -81,14 +81,14 @@ const health = {
 test("digest counts only what happened after the watermark", () => {
   const since = new Date(NOW.getTime() - 5 * 3600_000).toISOString();
   const events = [
-    ev(10, "pr_merged", 1),
     ev(9, "audit_finding_created", 2),
     ev(8, "crew_failed", 3),
-    ev(7, "pr_merged", 4),
-    ev(6, "pr_merged", 9), // before the watermark
+    ev(6, "audit_finding_created", 9), // before the watermark
     ev(5, "site_down", 10), // before the watermark
   ];
-  const d = lively.digestSince(events, needsYou, cost, health, since, NOW);
+  // Merges come from engineer_runs timestamps, not from feed events.
+  const hoursAgo = (h) => new Date(NOW.getTime() - h * 3600_000).toISOString();
+  const d = lively.digestSince(events, needsYou, [hoursAgo(1), hoursAgo(4), hoursAgo(9)], cost, health, since, NOW);
   assert.equal(d.prsMerged, 2);
   assert.equal(d.findings, 1);
   assert.equal(d.failures, 1);
@@ -96,20 +96,21 @@ test("digest counts only what happened after the watermark", () => {
 });
 
 test("digest without a watermark falls back to the last 24 hours", () => {
-  const events = [ev(3, "pr_merged", 2), ev(2, "pr_merged", 30), ev(1, "crew_failed", 49)];
-  const d = lively.digestSince(events, needsYou, cost, health, null, NOW);
+  const events = [ev(3, "audit_finding_created", 2), ev(2, "audit_finding_created", 30), ev(1, "crew_failed", 49)];
+  const hoursAgo = (h) => new Date(NOW.getTime() - h * 3600_000).toISOString();
+  const d = lively.digestSince(events, needsYou, [hoursAgo(2), hoursAgo(30)], cost, health, null, NOW);
   assert.equal(d.prsMerged, 1);
   assert.equal(d.failures, 0);
   assert.equal(d.watermarkEventId, 2);
 });
 
 test("needs-you count is approvals + questions from loadNeedsYou, nothing else", () => {
-  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  const d = lively.digestSince([], needsYou, [], cost, health, null, NOW);
   assert.equal(d.needsYou, 5);
 });
 
 test("health headline is the #309 checkCounts summed over projects", () => {
-  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  const d = lively.digestSince([], needsYou, [], cost, health, null, NOW);
   // Field-wise: the digest object is built inside the vm realm.
   assert.equal(d.health.verified, 2);
   assert.equal(d.health.failing, 1);
@@ -118,7 +119,7 @@ test("health headline is the #309 checkCounts summed over projects", () => {
 });
 
 test("spend comes straight from costSummary", () => {
-  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  const d = lively.digestSince([], needsYou, [], cost, health, null, NOW);
   assert.equal(d.spend.weekUsd, 1.5);
   assert.equal(d.spend.capUsd, 25);
   assert.ok(Math.abs(d.spend.fraction - 0.06) < 1e-9);

@@ -612,6 +612,8 @@ export const HeadlineCountersSchema = z.object({
   pending_approvals: z.number(),
   agents_active_5min: z.number(),
   queued_fixes: z.number(),
+  /** When each PR merged in the last 30 days, one entry per PR (ISO). */
+  merged_at: z.array(z.string()),
 });
 export type HeadlineCounters = z.infer<typeof HeadlineCountersSchema>;
 
