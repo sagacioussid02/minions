@@ -83,6 +83,7 @@ test("Replay activity uses an isolated snapshot query and never fetches live eve
     "@/lib/stage-grouping": {
       liveStartedEvents: () => [],
       groupByRun: () => [],
+      rollUpRituals: (groups) => groups,
     },
     "@/lib/evidence": { eventEvidence: () => null },
   }).River;

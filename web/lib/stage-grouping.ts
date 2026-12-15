@@ -72,6 +72,96 @@ export function liveStartedEvents(events: ActivityEvent[], nowMs = Date.now()): 
   );
 }
 
+/**
+ * Routine ritual bookkeeping (#347 Phase 3): the rows a ritual leaves
+ * behind every time it runs, whether or not anything changed. A wall of
+ * identical scrum rows is the feed's biggest noise source, and these are
+ * the ONLY events rollUpRituals may collapse. Anything an owner acts on —
+ * decisions, PRs, failures, questions — has no ritual key and is never
+ * rolled up. A scrum run leaves two rows: the notes it published
+ * (scrum_created) and the job that recorded it (job_succeeded, kind
+ * scrum); both carry the same key so a pair stays together.
+ */
+export function ritualKey(e: ActivityEvent): string | null {
+  if (e.event === "scrum_created") return `scrum|${e.project ?? ""}`;
+  if (e.event === "job_succeeded" && e.payload?.["kind"] === "scrum") {
+    return `scrum|${e.project ?? ""}`;
+  }
+  return null;
+}
+
+const RITUAL_LABEL: Record<string, string> = { scrum: "Scrum" };
+
+export type RitualGroup = {
+  kind: "ritual";
+  key: string;
+  /** Plain name of the ritual ("Scrum"). */
+  label: string;
+  project: string | null;
+  /** Every event in the run, newest first (feed order). */
+  events: ActivityEvent[];
+  /** How many times the ritual itself ran — one published-notes row per run. */
+  runs: number;
+  endTs: string;
+  startTs: string;
+};
+
+export type FeedGroup = EventGroup | RitualGroup;
+
+/** Runs shorter than this stay as individual rows: one scrum is news, a wall of them is a pattern. */
+export const RITUAL_ROLLUP_MIN = 3;
+
+/**
+ * Collapse consecutive same-ritual rows in the grouped feed into one
+ * expandable group. Input and output stay newest-first; run groups and
+ * non-ritual singles pass through untouched and break a ritual run.
+ */
+export function rollUpRituals(groups: EventGroup[]): FeedGroup[] {
+  const out: FeedGroup[] = [];
+  let pending: { key: string; events: ActivityEvent[] } | null = null;
+  const flush = () => {
+    if (!pending) return;
+    if (pending.events.length >= RITUAL_ROLLUP_MIN) {
+      const kind = pending.key.split("|")[0];
+      const anchors = pending.events.filter((e) => e.event === "scrum_created").length;
+      out.push({
+        kind: "ritual",
+        key: pending.key,
+        label: RITUAL_LABEL[kind] ?? kind,
+        project: pending.events[0].project,
+        events: pending.events,
+        runs: anchors > 0 ? anchors : pending.events.length,
+        endTs: pending.events[0].ts,
+        startTs: pending.events[pending.events.length - 1].ts,
+      });
+    } else {
+      for (const e of pending.events) out.push({ kind: "single", event: e });
+    }
+    pending = null;
+  };
+  for (const g of groups) {
+    if (g.kind !== "single") {
+      flush();
+      out.push(g);
+      continue;
+    }
+    const key = ritualKey(g.event);
+    if (key === null) {
+      flush();
+      out.push(g);
+      continue;
+    }
+    if (pending && pending.key === key) {
+      pending.events.push(g.event);
+    } else {
+      flush();
+      pending = { key, events: [g.event] };
+    }
+  }
+  flush();
+  return out;
+}
+
 export function formatDuration(ms: number): string {
   if (ms < 1000) return "instant";
   const seconds = Math.round(ms / 1000);
