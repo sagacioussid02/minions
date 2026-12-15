@@ -1,109 +1,87 @@
-import { createAvatar } from "@dicebear/core";
-import { bottts, lorelei, notionists, personas } from "@dicebear/collection";
+import { avatarFaceMarkup, avatarSpec, initialsFor } from "@/lib/avatar";
 
+export { buildAvatarSvg } from "@/lib/avatar";
+
+/**
+ * One agent, one face — everywhere (#347 Phase 3, item 4). The face is a
+ * deterministic SVG from lib/avatar.ts: the same seed renders the same
+ * character on the presence strip, roster cards, the member view, the
+ * ask bar and in chat, at any size. The motif is composed inside the
+ * circular crop with padding on every side, and the animation lives in
+ * the face itself (blinking eyes, a gentle bob — globals.css) instead of
+ * rocking the whole disc. Mood only changes the motion's tempo, never
+ * the identity. An agent with no seed gets a clean initials disc in the
+ * same style — never a broken image.
+ */
 export function Avatar({
   seed,
   size = 40,
   ring,
   mood = "active",
   className,
+  label,
 }: {
   seed: string;
   size?: number;
   ring?: string; // CSS color for a 1.5px halo, e.g. `var(--color-role-engineering)`
   mood?: "active" | "idle" | "leisure";
   className?: string;
+  /** Display name for the no-seed fallback's initials. */
+  label?: string;
 }) {
-  const palette = colorPalette(seed, mood);
-  const svg = buildAvatarSvg(seed, mood, size);
-  const accessory = mood === "active" ? null : idleAccessory(seed);
+  const shellStyle = {
+    width: size,
+    height: size,
+    boxShadow: ring
+      ? `0 0 0 2px ${ring}, 0 8px 22px color-mix(in srgb, ${ring} 38%, transparent)`
+      : "0 8px 18px rgb(15 23 42 / 0.22)",
+  } as const;
 
+  if (!seed) {
+    const initials = initialsFor(label);
+    return (
+      <span
+        className={`avatar-shell relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full ${className ?? ""}`}
+        style={{
+          ...shellStyle,
+          background: "linear-gradient(135deg, #e2e8f0, #cbd5e1)",
+        }}
+        aria-hidden
+      >
+        {initials ? (
+          <span
+            className="font-semibold text-slate-600"
+            style={{ fontSize: Math.max(9, Math.round(size * 0.38)) }}
+          >
+            {initials}
+          </span>
+        ) : (
+          <span className="block h-[38%] w-[38%] rounded-full bg-slate-400/50" />
+        )}
+      </span>
+    );
+  }
+
+  const spec = avatarSpec(seed);
   return (
     <span
-      className={`avatar-shell relative inline-flex shrink-0 items-center justify-center ${mood === "active" ? "avatar-active" : "avatar-leisure"} ${className ?? ""}`}
-      style={{
-        width: size,
-        height: size,
-        overflow: "visible",
-      }}
+      className={`avatar-shell relative inline-flex shrink-0 ${className ?? ""}`}
+      style={{ width: size, height: size }}
+      aria-hidden
     >
       <span
-        className="absolute inset-0 rounded-full"
+        className="absolute inset-0 overflow-hidden rounded-full"
         style={{
-          borderRadius: "50%",
-          boxShadow: ring
-            ? `0 0 0 2px ${ring}, 0 8px 22px color-mix(in srgb, ${ring} 38%, transparent)`
-            : "0 8px 18px rgb(15 23 42 / 0.22)",
-          overflow: "hidden",
-          background: `linear-gradient(135deg, #${palette[0]}, #${palette[1] ?? palette[0]})`,
+          ...shellStyle,
+          background: `linear-gradient(135deg, #${spec.bg[0]}, #${spec.bg[1]})`,
         }}
-        dangerouslySetInnerHTML={{ __html: svg }}
-      />
-      {accessory && (
-        <span
-          className="avatar-accessory absolute -bottom-1 -right-1 flex items-center justify-center rounded-full border border-white/70 bg-white text-[10px] leading-none shadow-md"
-          style={{ width: Math.max(16, size * 0.38), height: Math.max(16, size * 0.38) }}
-          aria-hidden
-        >
-          {accessory}
-        </span>
-      )}
+      >
+        <svg
+          viewBox="0 0 100 100"
+          className={`avatar-motion-${mood}`}
+          dangerouslySetInnerHTML={{ __html: avatarFaceMarkup(spec) }}
+        />
+      </span>
     </span>
   );
-}
-
-/**
- * Build the raw dicebear SVG string for a seed/mood. Shared by the 2D
- * <Avatar> and the 3D meeting room (which paints it onto a texture), so
- * an agent looks identical in both renderers.
- */
-export function buildAvatarSvg(
-  seed: string,
-  mood: "active" | "idle" | "leisure" = "active",
-  size = 96,
-): string {
-  const palette = colorPalette(seed, mood);
-  const base = { seed, size, radius: 50, backgroundColor: palette };
-  const variant = pickVariant(seed, mood);
-  return variant === "notionists"
-    ? createAvatar(notionists, base).toString()
-    : variant === "personas"
-      ? createAvatar(personas, base).toString()
-      : variant === "lorelei"
-        ? createAvatar(lorelei, base).toString()
-        : createAvatar(bottts, base).toString();
-}
-
-function pickVariant(seed: string, mood: "active" | "idle" | "leisure") {
-  if (mood === "leisure") return "notionists";
-  if (mood === "idle") return "personas";
-  const n = hash(seed) % 3;
-  return n === 0 ? "bottts" : n === 1 ? "lorelei" : "personas";
-}
-
-function idleAccessory(seed: string): string {
-  const choices = ["☕", "☕", "z", "♪"];
-  return choices[hash(seed) % choices.length];
-}
-
-function colorPalette(seed: string, mood: "active" | "idle" | "leisure"): string[] {
-  const palettes = [
-    ["67e8f9", "a78bfa"],
-    ["fde68a", "fb7185"],
-    ["86efac", "38bdf8"],
-    ["f0abfc", "f97316"],
-    ["c4b5fd", "2dd4bf"],
-    ["fca5a5", "93c5fd"],
-  ];
-  const picked = palettes[hash(seed) % palettes.length];
-  if (mood === "leisure") return [...picked].reverse();
-  return picked;
-}
-
-function hash(value: string): number {
-  let h = 0;
-  for (let i = 0; i < value.length; i += 1) {
-    h = (h * 31 + value.charCodeAt(i)) >>> 0;
-  }
-  return h;
 }

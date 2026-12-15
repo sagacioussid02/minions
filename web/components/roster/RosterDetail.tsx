@@ -6,6 +6,7 @@ import { roleShortLabel } from "@/lib/roles";
 import { WorkList } from "@/components/agents/WorkList";
 import type { WorkLine } from "@/lib/agent-work";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
+import { Avatar } from "@/components/Avatar";
 import { presenceLine, presenceStrip } from "@/lib/lively-home";
 
 const TIER_BADGE: Record<string, string> = {
@@ -58,7 +59,9 @@ export function RosterDetail({
       {/* Header card */}
       <section className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
         <div className="flex items-start justify-between gap-4">
-          <div>
+          <div className="flex items-start gap-4">
+            <Avatar seed={agent.id} size={64} label={displayName} />
+            <div>
             <div className="text-2xl font-semibold text-[var(--text-primary)]">
               {agent.display_name?.trim() || roleShortLabel(agent.role)}
             </div>
@@ -88,6 +91,7 @@ export function RosterDetail({
             >
               Talk to {displayName}
             </button>
+            </div>
           </div>
           <div className="flex flex-col items-end gap-2">
             <span

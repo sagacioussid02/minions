@@ -573,14 +573,14 @@ function StreamingSpeechCard({
 }
 
 /**
- * Paint a dicebear SVG (same seed/variant the 2D <Avatar> uses) onto a
+ * Paint the avatar SVG (same seed/spec the 2D <Avatar> uses) onto a
  * Three texture. Avoids suspense so a slow decode never blanks the scene.
  */
 function useAvatarTexture(seed: string): THREE.Texture | null {
   const [tex, setTex] = useState<THREE.Texture | null>(null);
   useEffect(() => {
     let texture: THREE.Texture | null = null;
-    const svg = buildAvatarSvg(seed, "active", 160);
+    const svg = buildAvatarSvg(seed, 160);
     const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     const img = new Image();
     img.onload = () => {
