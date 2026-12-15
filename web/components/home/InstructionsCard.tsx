@@ -4,14 +4,16 @@ import { approvalHref, type ApprovalItem } from "@/lib/decisions-inbox";
 import type { ProjectGuidance } from "@/lib/lively-home";
 
 /**
- * "Your instructions" (#347 Phase 1): the owner's own words, next to what
- * the crew is currently asking to do — so drift is visible before approval.
+ * "Your instructions" (#347 Phase 1; provenance tags Phase 2): the owner's
+ * own words, next to what the crew is currently asking to do — so drift is
+ * visible before approval.
  *
- * Honest scope: plan items carry no provenance in the data (nothing records
- * whether an item came from this guidance or from the crew's own findings),
- * so this card does NOT tag items as instruction-driven or crew-found. It
- * shows the two side by side and says so. Tagging needs a planner-side
- * field; tracked on #347.
+ * Since Phase 2 the planner stamps each plan item's origin
+ * (PlanItem.origin): "instruction" when the item directly carries out this
+ * guidance, "crew" when the crew proposed it from its own findings. The
+ * card renders the stamp as a tag and never infers one: items from plans
+ * written before the stamp (or unstamped by the planner) show no tag, and
+ * the footnote says which world the owner is looking at.
  */
 export function InstructionsCard({
   projects,
@@ -23,6 +25,7 @@ export function InstructionsCard({
   pending: ApprovalItem[];
 }) {
   if (projects.length === 0 && pending.length === 0) return null;
+  const anyTagged = pending.some((a) => a.plan_items.some((i) => i.origin !== null));
   return (
     <section
       aria-label="Your instructions"
@@ -68,6 +71,30 @@ export function InstructionsCard({
                   {clip(a.summary, 140)}
                 </Link>{" "}
                 <span className="text-xs text-[var(--text-muted)]">{a.project}</span>
+                {a.plan_items.length > 0 && (
+                  <ul className="mb-1 mt-1 flex flex-col gap-1">
+                    {a.plan_items.slice(0, 6).map((item, i) => (
+                      <li key={i} className="flex items-baseline gap-2 text-[13px] text-[var(--text-muted)]">
+                        <span className="min-w-0 truncate">{item.title}</span>
+                        {item.origin === "instruction" && (
+                          <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
+                            your instruction
+                          </span>
+                        )}
+                        {item.origin === "crew" && (
+                          <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                            crew found
+                          </span>
+                        )}
+                      </li>
+                    ))}
+                    {a.plan_items.length > 6 && (
+                      <li className="text-xs text-[var(--text-muted)]">
+                        +{a.plan_items.length - 6} more items — full plan on the Sprint board
+                      </li>
+                    )}
+                  </ul>
+                )}
               </li>
             ))}
           </ul>
@@ -78,12 +105,22 @@ export function InstructionsCard({
               </Link>
             </div>
           )}
-          <p className="mt-2 text-xs text-[var(--text-muted)]">
-            Items aren&apos;t tagged by origin yet — nothing records whether a
-            proposal came from your instructions or the crew&apos;s own
-            findings, so this card shows the two side by side instead of
-            guessing.
-          </p>
+          {anyTagged ? (
+            <p className="mt-2 text-xs text-[var(--text-muted)]">
+              Tags are the planner&apos;s own stamp, written when the proposal
+              was made: &ldquo;your instruction&rdquo; means the item directly
+              carries out your guidance above; &ldquo;crew found&rdquo; means
+              the crew proposed it from its own findings. Untagged items come
+              from plans written before the stamp existed.
+            </p>
+          ) : (
+            <p className="mt-2 text-xs text-[var(--text-muted)]">
+              Items aren&apos;t tagged by origin yet — these plans were written
+              before the planner stamped where each item came from, so this
+              card shows guidance and proposals side by side instead of
+              guessing.
+            </p>
+          )}
         </div>
       )}
     </section>

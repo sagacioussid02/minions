@@ -38,7 +38,7 @@ const strip = load("components/home/NeedsYouStrip.tsx", {
   "next/link": { __esModule: true, default: Link },
   "@/lib/activity-renderer": renderer,
   "@/lib/needs-you": needs,
-  "@/lib/decisions-inbox": load("lib/decisions-inbox.ts"),
+  "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", { "./schemas": load("lib/schemas.ts") }),
 });
 const NOW = new Date("2026-12-09T04:00:00Z");
 
