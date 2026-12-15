@@ -25,16 +25,23 @@ async function fetchEvents(): Promise<EventsResponse> {
 export function River({
   initial,
   referenceNow,
+  highlightAfterId,
 }: {
   initial: ActivityEvent[];
   referenceNow?: string;
+  /**
+   * Events with id greater than this get a subtle "new" highlight (#347
+   * Phase 2 — Home passes the last-visit watermark). Unset everywhere
+   * else (Replay passes a reference time instead), so no highlight.
+   */
+  highlightAfterId?: number | null;
 }) {
   const { data } = useQuery({
     queryKey: ["events", referenceNow ?? "live"],
     queryFn: fetchEvents,
     initialData: { events: initial },
     enabled: !referenceNow,
-    refetchInterval: referenceNow ? false : 3_000,
+    refetchInterval: referenceNow ? false : 20_000,
   });
 
   const live = useMemo(() => liveStartedEvents(data.events), [data.events]);
@@ -75,9 +82,13 @@ export function River({
         )}
         {groups.map((g, i) =>
           g.kind === "single" ? (
-            <ActivityRow key={`s-${g.event.id}`} event={g.event} />
+            <ActivityRow
+              key={`s-${g.event.id}`}
+              event={g.event}
+              isNew={highlightAfterId != null && g.event.id > highlightAfterId}
+            />
           ) : (
-            <RunRow key={`r-${g.run_id}-${i}`} group={g} />
+            <RunRow key={`r-${g.run_id}-${i}`} group={g} highlightAfterId={highlightAfterId} />
           ),
         )}
       </ul>
@@ -144,7 +155,7 @@ function LiveRow({ event }: { event: ActivityEvent }) {
   );
 }
 
-function ActivityRow({ event }: { event: ActivityEvent }) {
+function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: boolean }) {
   const tier = event.role ? tierFor(event.role) : "engineering";
   // Incidents get the highlighted row: a missed ritual, or a queued job that
   // failed (epic #212).
@@ -165,11 +176,16 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
     <li
       className={`row-in flex items-center gap-3 px-4 py-2 text-sm ${
         missedRitual ? "border-l-2 border-rose-500 bg-rose-50/70" : ""
-      }`}
+      } ${isNew && !missedRitual ? "bg-[var(--accent)]/5" : ""}`}
     >
       <span className="w-20 shrink-0 font-mono text-xs text-[var(--text-muted)]">
         {ts}
       </span>
+      {isNew && (
+        <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
+          new
+        </span>
+      )}
       <span
         className="size-1.5 shrink-0 rounded-full"
         style={{ backgroundColor: `var(--color-role-${tier})` }}
@@ -203,16 +219,24 @@ function ActivityRow({ event }: { event: ActivityEvent }) {
   );
 }
 
-function RunRow({ group }: { group: Extract<EventGroup, { kind: "run" }> }) {
+function RunRow({
+  group,
+  highlightAfterId,
+}: {
+  group: Extract<EventGroup, { kind: "run" }>;
+  highlightAfterId?: number | null;
+}) {
   const [open, setOpen] = useState(false);
   const tier = group.role ? tierFor(group.role) : "engineering";
   const ts = format(new Date(group.endTs), "HH:mm:ss");
   const crewLabel = group.crew ? prettyRole(group.crew) : "crew";
   const projectLabel = group.project ? ` @ ${group.project}` : "";
   const duration = formatDuration(group.durationMs);
+  const hasNew =
+    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
 
   return (
-    <li className="row-in">
+    <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -230,6 +254,11 @@ function RunRow({ group }: { group: Extract<EventGroup, { kind: "run" }> }) {
           <span className="font-medium">{crewLabel}</span>
           {projectLabel} — {group.failed ? "failed" : `worked for ${duration}`}
         </span>
+        {hasNew && (
+          <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
+            new
+          </span>
+        )}
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)]">
             {group.events.length} events
@@ -252,7 +281,11 @@ function RunRow({ group }: { group: Extract<EventGroup, { kind: "run" }> }) {
       {open && (
         <ul className="border-t border-[var(--line)] bg-[var(--bg-elevated)]/30">
           {group.events.map((e) => (
-            <ActivityRow key={`nest-${e.id}`} event={e} />
+            <ActivityRow
+              key={`nest-${e.id}`}
+              event={e}
+              isNew={highlightAfterId != null && e.id > highlightAfterId}
+            />
           ))}
         </ul>
       )}

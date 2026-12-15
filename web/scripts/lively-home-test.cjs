@@ -1,0 +1,208 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// #347 Phase 1: the lively Home derivations. The digest, presence strip and
+// instructions card are pure functions of the existing queries' output —
+// these tests pin the counting rules (what counts as new, what counts as
+// verified) and the feature-parity guard (the redesign drops nothing).
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+const sentry = load("lib/sentry.ts");
+const lively = load("lib/lively-home.ts", { "./sentry": sentry });
+
+const NOW = new Date("2026-12-14T18:00:00.000Z");
+const ev = (id, event, hoursAgo) => ({
+  id,
+  ts: new Date(NOW.getTime() - hoursAgo * 3600_000).toISOString(),
+  event,
+  project: "hello-minions",
+  role: null,
+  decision_id: null,
+  decision_summary: null,
+  crew: null,
+  run_id: null,
+  error: null,
+  payload: null,
+});
+const needsYou = {
+  pending: [],
+  pendingTotal: 2,
+  latestFailure: null,
+  nextRun: null,
+  platform: [],
+  questions: { total: 3, nextDecide: null, highRisk: 0, nextDrop: null },
+};
+const cost = {
+  today_usd: 0.1,
+  week_to_date_usd: 1.5,
+  lifetime_usd: 2.71,
+  week_cap_usd: 25,
+  fraction_of_week_cap: 0.06,
+  sandbox_limits: [],
+};
+const health = {
+  projects: [
+    {
+      project: "a",
+      ok: false,
+      checks: [
+        { state: "verified", ok: true },
+        { state: "unverified", ok: false },
+      ],
+    },
+    {
+      project: "b",
+      ok: false,
+      checks: [
+        { state: "verified", ok: true },
+        { state: "failing", ok: false },
+      ],
+    },
+  ],
+  renewals: [],
+};
+
+test("digest counts only what happened after the watermark", () => {
+  const since = new Date(NOW.getTime() - 5 * 3600_000).toISOString();
+  const events = [
+    ev(10, "pr_merged", 1),
+    ev(9, "audit_finding_created", 2),
+    ev(8, "crew_failed", 3),
+    ev(7, "pr_merged", 4),
+    ev(6, "pr_merged", 9), // before the watermark
+    ev(5, "site_down", 10), // before the watermark
+  ];
+  const d = lively.digestSince(events, needsYou, cost, health, since, NOW);
+  assert.equal(d.prsMerged, 2);
+  assert.equal(d.findings, 1);
+  assert.equal(d.failures, 1);
+  assert.equal(d.watermarkEventId, 6, "first event not counted as new");
+});
+
+test("digest without a watermark falls back to the last 24 hours", () => {
+  const events = [ev(3, "pr_merged", 2), ev(2, "pr_merged", 30), ev(1, "crew_failed", 49)];
+  const d = lively.digestSince(events, needsYou, cost, health, null, NOW);
+  assert.equal(d.prsMerged, 1);
+  assert.equal(d.failures, 0);
+  assert.equal(d.watermarkEventId, 2);
+});
+
+test("needs-you count is approvals + questions from loadNeedsYou, nothing else", () => {
+  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  assert.equal(d.needsYou, 5);
+});
+
+test("health headline is the #309 checkCounts summed over projects", () => {
+  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  // Field-wise: the digest object is built inside the vm realm.
+  assert.equal(d.health.verified, 2);
+  assert.equal(d.health.failing, 1);
+  assert.equal(d.health.unverified, 1);
+  assert.equal(d.health.total, 4);
+});
+
+test("spend comes straight from costSummary", () => {
+  const d = lively.digestSince([], needsYou, cost, health, null, NOW);
+  assert.equal(d.spend.weekUsd, 1.5);
+  assert.equal(d.spend.capUsd, 25);
+  assert.ok(Math.abs(d.spend.fraction - 0.06) < 1e-9);
+});
+
+const agent = (over) => ({
+  id: "engineer@p#1",
+  display_name: "Ivy",
+  role: "engineer",
+  project: "p",
+  last_event_at: "2026-12-14T17:00:00.000Z",
+  last_event: "crew_checkin",
+  detail: null,
+  live_run: null,
+  errored: false,
+  ...over,
+});
+
+test("presence strip: busiest first, doing falls back detail -> run -> last event", () => {
+  const entries = lively.presenceStrip([
+    agent({ id: "a-idle", display_name: "Idle", status: "available" }),
+    agent({
+      id: "a-run",
+      display_name: "Runner",
+      status: "running",
+      live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" },
+    }),
+    agent({ id: "a-blocked", display_name: "Blocked", status: "blocked", detail: "waiting on a secret" }),
+  ]);
+  assert.deepEqual(entries.map((e) => e.agentId), ["a-run", "a-blocked", "a-idle"]);
+  assert.equal(entries[0].doing, "Fix CI");
+  assert.equal(entries[0].startedAt, "2026-12-14T17:30:00.000Z");
+  assert.equal(entries[1].doing, "waiting on a secret");
+});
+
+test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
+  const eng = agent({ id: "eng@p", role: "engineer", status: "running", live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" } });
+  const po = agent({ id: "po@p", role: "product_owner", status: "available" });
+  const mgr = agent({ id: "mgr@p", role: "manager", status: "available" });
+  assert.equal(lively.crewInterlocutor([eng, po, mgr]).id, "po@p");
+  assert.equal(lively.crewInterlocutor([eng, mgr]).id, "mgr@p");
+  assert.equal(lively.crewInterlocutor([eng]).id, "eng@p");
+  assert.equal(lively.crewInterlocutor([]), null);
+});
+
+test("instructions card only claims projects with guidance actually written", () => {
+  const out = lively.instructedProjects([
+    { project: "a", name: "A", guidance: "Focus on checkout." },
+    { project: "b", name: "B", guidance: "   " },
+    { project: "c", name: "C", guidance: "" },
+  ]);
+  assert.deepEqual(out.map((p) => p.project), ["a"]);
+});
+
+test("waiting questions: only the waiting statuses count (Phase 2 live digest)", () => {
+  const total = lively.waitingQuestionTotal([
+    { status: "open" },
+    { status: "escalated" },
+    { status: "asked" },
+    { status: "dropped" }, // listed by /api/questions, not waiting
+    { status: "answered" },
+  ]);
+  assert.equal(total, 3);
+});
+
+test("parity guard: the new Home keeps every surface it had (#347 constraint)", () => {
+  const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
+  for (const marker of [
+    "<Sidebar",
+    "<NeedsYouStrip",
+    "<Floor",
+    "<HeroEvent",
+    "<CompanyBenchMeetings",
+    'id="activity"',
+    // the redesign's additions
+    "<AwayDigest",
+    "<PresenceStrip",
+    "<InstructionsCard",
+    "<NewSinceVisit",
+  ]) {
+    assert.ok(home.includes(marker), `Home must still render ${marker}`);
+  }
+  const shell = fs.readFileSync(path.join(__dirname, "../components/shell/ConsoleShell.tsx"), "utf8");
+  for (const dest of ["/hq/decisions", "/hq/crew", "/hq/sprint", "/hq/prs", "/hq/roster", "/hq/meetings", "/hq/sentry", "/hq/replay"]) {
+    assert.ok(shell.includes(`"${dest}"`), `nav must keep ${dest}`);
+  }
+});

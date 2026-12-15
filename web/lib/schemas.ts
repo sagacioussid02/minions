@@ -195,6 +195,21 @@ export const HeroEventSchema = z
     deep_link_href: z.string().nullable(),
     deep_link_label: z.string().nullable(),
     avatar_seed: z.string(),
+    // Set for an incident, for the founder only (lib/incident-brief.ts).
+    incident: z
+      .object({
+        title: z.string(),
+        state: z.string(),
+        tone: z.enum(["danger", "warn", "ok"]),
+        needsYou: z.boolean(),
+        when: z.string(),
+        affected: z.string(),
+        owner: z.string(),
+        next: z.string(),
+        action: z.object({ label: z.string(), href: z.string() }).nullable(),
+        raw: z.string(),
+      })
+      .optional(),
   })
   .nullable();
 export type HeroEvent = z.infer<typeof HeroEventSchema>;
@@ -260,6 +275,11 @@ export type PlanItem = {
   subtasks: PlanItem[];
   // War Room mode (#178): the item's relation to the declared outcome.
   war_room_priority: "p0" | "p1" | "p2" | null;
+  // Provenance (#347 Phase 2): the planner's stamp — "instruction" when
+  // the item directly carries out the owner's standing guidance, "crew"
+  // when the crew proposed it. null = the plan predates the stamp; the UI
+  // shows no tag rather than guessing.
+  origin: "instruction" | "crew" | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -271,6 +291,12 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
     subtasks: z.array(PlanItemSchema).optional().default([]),
     war_room_priority: z
       .enum(["p0", "p1", "p2"])
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => v ?? null),
+    origin: z
+      .enum(["instruction", "crew"])
       .nullable()
       .optional()
       .catch(null)

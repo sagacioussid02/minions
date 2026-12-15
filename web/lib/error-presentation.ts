@@ -162,3 +162,37 @@ export function humanizeEventName(name: string): string {
   const words = name.replace(/_/g, " ").trim();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : name;
 }
+
+/** A failure in the owner's words, and what only the owner can do about it. */
+export type IncidentCause = { title: string; ownerFix: string | null; prevent: string | null };
+
+export function incidentCause(raw: string | null | undefined): IncidentCause {
+  const text = (raw ?? "").trim();
+  if (/credit balance|insufficient.*credit|insufficient_quota|payment required/i.test(text)) {
+    return {
+      title: "The AI provider ran out of credits",
+      ownerFix: "Add credits in your AI provider's billing page.",
+      prevent: "Turn on auto-reload in billing so it doesn't run dry again.",
+    };
+  }
+  if (/invalid_api_key|invalid x-api-key|AUTH_REJECTED|bad credentials|\b401\b/i.test(text)) {
+    return {
+      title: "A saved key or token was rejected",
+      ownerFix: "Replace the rejected key or token.",
+      prevent: "Note when it expires and replace it before then.",
+    };
+  }
+  if (/not found in tenant manifests/i.test(text)) {
+    return {
+      title: "A job ran for a project that isn't in the settings",
+      ownerFix: "Add the project again, or remove its scheduled jobs.",
+      prevent: null,
+    };
+  }
+  const headline = presentError(text).headline;
+  return {
+    title: headline ? truncateAtWord(headline, 120) : "Something kept failing",
+    ownerFix: null,
+    prevent: null,
+  };
+}
