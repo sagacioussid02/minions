@@ -230,6 +230,33 @@ test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
   assert.equal(lively.crewInterlocutor([]), null);
 });
 
+test("ask bar targets: grouped by project, in presence order (Phase 3)", () => {
+  const busy = agent({
+    id: "eng@a",
+    project: "a",
+    role: "engineer",
+    status: "running",
+    live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" },
+  });
+  const idleA = agent({ id: "po@a", project: "a", role: "product_owner", status: "available" });
+  const onlyB = agent({ id: "eng@b", project: "b", role: "engineer", status: "available" });
+  const shared = agent({ id: "legal@shared", project: null, role: "legal", status: "available" });
+  const groups = lively.askTargetGroups([idleA, onlyB, shared, busy]);
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  // Every agent appears exactly once.
+  const all = groups.flatMap((g) => g.agents.map((a) => a.id)).sort();
+  assert.deepEqual(plain(all), ["eng@a", "eng@b", "legal@shared", "po@a"]);
+  // Groups keyed by project, shared agents under null.
+  const byProject = new Map(groups.map((g) => [g.project, g.agents.map((a) => a.id)]));
+  assert.deepEqual(plain(byProject.get("b")), ["eng@b"]);
+  assert.deepEqual(plain(byProject.get(null)), ["legal@shared"]);
+  // Inside a group the running member leads (presence order).
+  assert.equal(byProject.get("a")[0], "eng@a");
+  // A single-project tenant gets exactly one group (flat picker).
+  assert.equal(lively.askTargetGroups([idleA, busy]).length, 1);
+  assert.deepEqual(plain(lively.askTargetGroups([])), []);
+});
+
 test("instructions card only claims projects with guidance actually written", () => {
   const out = lively.instructedProjects([
     { project: "a", name: "A", guidance: "Focus on checkout." },
