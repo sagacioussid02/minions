@@ -817,8 +817,12 @@ class GitHubClient:
         commit_title: str | None = None,
         commit_message: str | None = None,
         method: str = "squash",
+        sha: str | None = None,
     ) -> bool:
         """Ask GitHub to merge a PR.
+
+        ``sha`` pins the head commit the caller reviewed: GitHub refuses (409)
+        if the branch has moved since, so an approval never covers new code.
 
         This does not bypass branch protection. GitHub returns 405/409/422 when
         required reviews, checks, or repo rules block the merge; callers should
@@ -829,6 +833,8 @@ class GitHubClient:
             body["commit_title"] = commit_title
         if commit_message:
             body["commit_message"] = commit_message
+        if sha:
+            body["sha"] = sha
         r = self._request("PUT", f"/repos/{self.repo}/pulls/{number}/merge", json=body)
         return bool(r.json().get("merged", False))
 

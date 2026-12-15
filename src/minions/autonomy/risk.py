@@ -113,3 +113,47 @@ def scan_secrets(files: Files) -> tuple[list[str] | None, str | None]:
                 if rx.search(line) and name not in classes:
                     classes.append(name)
     return classes, None
+
+
+_TEST_OR_DOC = re.compile(
+    r"(^|/)(tests?|__tests__|docs?)/|(^|/)[^/]*(\.test\.|\.spec\.|_test\.)[^/]*$|\.md$"
+)
+
+
+def _norm(path: str) -> str:
+    p = path.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.strip("/")
+
+
+def scope_mismatch(planned: Sequence[str] | None, files: Files | None) -> bool | None:
+    """Did the PR change files its plan item never named?
+
+    None when it cannot be told (no planned files recorded, or the PR's files
+    are unreadable), which counts as unread, not as a match. A changed file is
+    in scope when it is a planned path or sits under a planned directory. Tests
+    and docs are allowed alongside planned code, but a PR that changes only
+    tests and docs outside the plan is a mismatch.
+    """
+    if files is None:
+        return None
+    paths = [_norm(str(f)) for f in (planned or []) if _norm(str(f))]
+    if not paths:
+        return None
+    changed = [_norm(str(f.get("filename", ""))) for f in files]
+    changed = [c for c in changed if c]
+    if not changed:
+        return None
+
+    def planned_hit(c: str) -> bool:
+        return any(c == p or c.startswith(p + "/") or p.startswith(c + "/") for p in paths)
+
+    code_in_plan = [c for c in changed if planned_hit(c)]
+    for c in changed:
+        if planned_hit(c):
+            continue
+        if _TEST_OR_DOC.search(c) and code_in_plan:
+            continue
+        return True
+    return False

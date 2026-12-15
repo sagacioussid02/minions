@@ -41,6 +41,9 @@ class GateInputs:
     budget_ok: bool | None = None  # None: unreadable, which fails the gate
     notifier_verified: bool | None = None  # None: not read (deferred)
     consent: str | None = None  # "none" | "active" | "expired" | "paused"; None: not read
+    merges_today: int | None = None  # autonomous merges this UTC day; None: not read
+    daily_cap: int = 10
+    notify_failed: bool | None = None  # an autonomous step's notification failed
     extra_globs: Sequence[str] = ()
 
 
@@ -138,23 +141,24 @@ def evaluate(i: GateInputs) -> Verdict:
     else:
         gates.append(Gate("freeze", not i.freeze_active, "frozen" if i.freeze_active else "none"))
 
-    # 8. autonomy is on for the project: the kill switch is not off and the owner's
-    # consent is active. Shadow records "would merge" whatever the consent, so the
-    # gate there is informational (deferred); a real merge needs it to pass.
+    # 8. autonomy is on for the project: the kill switch is not off, the owner's
+    # consent is active, and the project is under its daily merge cap. Shadow
+    # records "would merge" whatever the consent, so there the gate is
+    # informational (deferred); a real merge needs it to pass.
     if i.mode == "off":
         gates.append(Gate("autonomy", False, "kill switch is off"))
     elif i.consent is None:
         gates.append(Gate("autonomy", False, f"mode {i.mode}, consent unread", deferred=True))
     else:
-        ok = i.consent == "active"
-        gates.append(
-            Gate(
-                "autonomy",
-                ok,
-                f"mode {i.mode}, consent {i.consent}",
-                deferred=i.mode == "shadow" and not ok,
-            )
-        )
+        capped = i.merges_today is not None and i.merges_today >= i.daily_cap
+        unread = i.merges_today is None and i.mode == "on"
+        ok = i.consent == "active" and not capped and not unread
+        detail = f"mode {i.mode}, consent {i.consent}"
+        if capped:
+            detail += f", daily cap of {i.daily_cap} merges reached"
+        elif unread:
+            detail += ", merges today unreadable"
+        gates.append(Gate("autonomy", ok, detail, deferred=i.mode == "shadow" and not ok))
 
     # 9. budget ok and the operator cohort cap not reached
     if i.budget_ok is None:
@@ -176,18 +180,20 @@ def evaluate(i: GateInputs) -> Verdict:
         else:
             gates.append(Gate("secret_scan", not classes, ", ".join(classes) or "clean"))
 
-    # 11. the owner's notifier is proven (informational in shadow, required to merge)
-    if i.notifier_verified is None:
+    # 11. the owner's notifier is proven and the last step's notification landed
+    # (informational in shadow, required to merge)
+    if i.notifier_verified is None or i.notify_failed is None and i.mode == "on":
         gates.append(Gate("notifier", False, "not read", deferred=True))
     else:
-        gates.append(
-            Gate(
-                "notifier",
-                i.notifier_verified,
-                "proven" if i.notifier_verified else "no test notification delivered yet",
-                deferred=i.mode == "shadow" and not i.notifier_verified,
-            )
+        ok = bool(i.notifier_verified) and not i.notify_failed
+        detail = (
+            "proven"
+            if ok
+            else "the last notification failed; merges wait for one to be delivered"
+            if i.notifier_verified
+            else "no test notification delivered yet"
         )
+        gates.append(Gate("notifier", ok, detail, deferred=i.mode == "shadow" and not ok))
 
     verdict = Verdict("left_for_owner", risk, gates)
     blocked = bool(verdict.failed) or (i.mode == "on" and any(g.deferred for g in gates))

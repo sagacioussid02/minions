@@ -2161,34 +2161,40 @@ def worker(
         return evaluate_budget(manifest).state == "ok" and pause_reason() is None
 
     def _pr_review(tenant_id: UUID) -> str:
+        from datetime import UTC, datetime
+
+        from minions import activity
         from minions.activity import append as append_activity
+        from minions.autonomy.act import merge_and_tell
         from minions.autonomy.consent import consent_state, notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
-        from minions.autonomy.notifier_check import run_test
+        from minions.autonomy.notifier_check import run_test, save_keys
         from minions.autonomy.review import shadow_pass
         from minions.scheduled import run_pr_review_loop
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
-        manifests = {
-            key: m
-            for key, m in load_active_manifests(PROJECTS_DIR).items()
-            if m.tenant_id == str(tenant_id)
-        }
+        tenant = str(tenant_id)
+
+        def _mine() -> dict[str, Manifest]:
+            # By project name: a tenant's manifests are keyed "<tenant>:<name>"
+            # and its engineer runs carry the plain name.
+            return {
+                m.name: m
+                for m in load_active_manifests(PROJECTS_DIR).values()
+                if m.tenant_id == tenant
+            }
+
         # The owner's test notification, if they asked for one (autonomy needs it).
-        for manifest in manifests.values():
+        for manifest in _mine().values():
             if test_pending(manifest):
                 run_test(
                     manifest,
                     send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
                 )
-        manifests = {
-            key: m
-            for key, m in load_active_manifests(PROJECTS_DIR).items()
-            if m.tenant_id == str(tenant_id)
-        }
-        # Review only: allow_merge=False. The gates below record what the
-        # crew would do; nothing on this path merges.
+        by_name = _mine()
+        # Review only: allow_merge=False. Merging happens in the autonomy pass
+        # below, behind its gates, never in the review loop.
         loop = run_pr_review_loop(
             projects_dir=PROJECTS_DIR,
             store=_store(),  # type: ignore[arg-type]
@@ -2197,23 +2203,76 @@ def worker(
             api_key=api_key,
             questions_store=make_question_store(QUESTIONS_PATH),
             allow_merge=False,
+            tenant_id=tenant,
         )
 
         def _risk(decision_id: str) -> str:
             d = _store().get(decision_id)
             return str(d.risk) if d is not None else "high"
 
+        def _planned(rec: Any) -> list[str] | None:
+            if not rec.task_id:
+                return None
+            from minions.tasks.store_factory import make_task_store
+
+            t = make_task_store(TASKS_PATH).get(rec.task_id)
+            files = (t.payload.get("files") if t is not None else None) or None
+            return [str(f) for f in files] if isinstance(files, list) else None
+
+        def _merges_today(project: str) -> int:
+            start = datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            return sum(
+                1
+                for e in activity.read_events(
+                    ["autonomous_action"], project=project, tenant_id=tenant
+                )
+                if e.timestamp >= start
+                and (e.extra or {}).get("outcome") == "merge"
+                and not (e.extra or {}).get("shadow")
+            )
+
+        def _act(rec: Any, pr: Any, verdict: Any, _files: Any) -> str:
+            m = by_name[rec.project]
+            gh = _open_github_client(m, required=False)
+            if gh is None:
+                raise RuntimeError("no GitHub client")
+            with gh:
+                return merge_and_tell(
+                    tenant_id=tenant,
+                    rec=rec,
+                    pr=pr,
+                    verdict=verdict,
+                    github=gh,
+                    record_activity=append_activity,
+                    notify=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                    set_notify_failed=lambda failed: save_keys(
+                        tenant,
+                        m.name,
+                        {
+                            "autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat()
+                            if failed
+                            else None
+                        },
+                    ),
+                )
+
         shadow = shadow_pass(
-            tenant_id=str(tenant_id),
-            records=[r for r in runs.list_all() if r.project in manifests],
-            open_github=lambda p: _open_github_client(manifests[p], required=False),
+            tenant_id=tenant,
+            records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
+            open_github=lambda p: _open_github_client(by_name[p], required=False),
             planner_risk=_risk,
             save=runs.update,
             record_activity=append_activity,
             mode=autonomy_mode(),
-            budget_ok=lambda p: _budget_ok(manifests[p]),
-            consent=lambda p: consent_state(manifests[p]),
-            notifier_verified=lambda p: notifier_proven(manifests[p]),
+            budget_ok=lambda p: _budget_ok(by_name[p]),
+            consent=lambda p: consent_state(by_name[p]),
+            notifier_verified=lambda p: notifier_proven(by_name[p]),
+            frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+            notify_failed=lambda p: by_name[p].autonomy_notify_failed_at is not None,
+            merges_today=_merges_today,
+            daily_cap=lambda p: by_name[p].autonomy_daily_cap,
+            planned_files=_planned,
+            act=_act,
         )
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
