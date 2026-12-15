@@ -169,6 +169,29 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
     );
 }
 
+/**
+ * Roles that answer for the whole crew, in preference order. The Home
+ * "Ask your crew" bar talks to one agent — the product owner speaks for
+ * the plan, then the manager, then the CEO seat.
+ */
+export const CREW_INTERLOCUTOR_ROLES = ["product_owner", "manager", "ceo"] as const;
+
+/**
+ * Who answers the Home ask-bar: the highest-preference crew-spokesperson
+ * role on the roster, else the busiest active agent (presence order).
+ * Null when the roster is empty — the bar hides rather than guessing.
+ */
+export function crewInterlocutor(agents: AgentState[]): AgentState | null {
+  if (agents.length === 0) return null;
+  const ordered = presenceStrip(agents);
+  for (const role of CREW_INTERLOCUTOR_ROLES) {
+    const hit = ordered.find((e) => e.role === role);
+    if (hit) return agents.find((a) => a.id === hit.agentId) ?? null;
+  }
+  const first = ordered[0];
+  return (first && agents.find((a) => a.id === first.agentId)) || agents[0];
+}
+
 /** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
 export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
   "open",

@@ -8,6 +8,7 @@ import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { AwayDigest } from "@/components/home/AwayDigest";
 import { PresenceStrip } from "@/components/home/PresenceStrip";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
+import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
@@ -126,6 +127,7 @@ export default async function Home({
             questionsHref={questionsInboxHref(tenant.founder)}
           />
           <InstructionsCard projects={instructed} pending={pendingApprovals} />
+          <AskCrew agents={agents} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
             <NewSinceVisit initial={events} watermarkEventId={digest.watermarkEventId} />
           </section>
