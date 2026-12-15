@@ -2,16 +2,18 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { describe, deepLinks } from "@/lib/activity-renderer";
+import { describe, deepLinks, eventClass, eventSummary } from "@/lib/activity-renderer";
 import { eventEvidence, type EventEvidence } from "@/lib/evidence";
 import { type ActivityEvent } from "@/lib/schemas";
 import { prettyRole, tierFor } from "@/lib/roles";
 import {
   type EventGroup,
+  type RitualGroup,
   agentsForEvent,
   formatDuration,
   groupByRun,
   liveStartedEvents,
+  rollUpRituals,
 } from "@/lib/stage-grouping";
 import { format } from "date-fns";
 
@@ -47,6 +49,9 @@ export function River({
 
   const live = useMemo(() => liveStartedEvents(data.events), [data.events]);
   const groups = useMemo(() => groupByRun(data.events), [data.events]);
+  // Routine ritual rows (the hourly scrum pairs) collapse into one
+  // expandable group; decisions, PRs, failures and questions never do.
+  const feed = useMemo(() => rollUpRituals(groups), [groups]);
 
   return (
     <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
@@ -54,7 +59,7 @@ export function River({
         <h2 className="text-base font-medium tracking-tight">Activity</h2>
         <span className="text-sm text-[var(--text-muted)]">
           {data.events.length} event{data.events.length === 1 ? "" : "s"} ·{" "}
-          {groups.length} item{groups.length === 1 ? "" : "s"}
+          {feed.length} item{feed.length === 1 ? "" : "s"}
         </span>
       </div>
 
@@ -81,15 +86,17 @@ export function River({
             Nothing has happened in this window.
           </li>
         )}
-        {groups.map((g, i) =>
+        {feed.map((g, i) =>
           g.kind === "single" ? (
             <ActivityRow
               key={`s-${g.event.id}`}
               event={g.event}
               isNew={highlightAfterId != null && g.event.id > highlightAfterId}
             />
-          ) : (
+          ) : g.kind === "run" ? (
             <RunRow key={`r-${g.run_id}-${i}`} group={g} highlightAfterId={highlightAfterId} />
+          ) : (
+            <RitualRow key={`t-${g.key}-${i}`} group={g} highlightAfterId={highlightAfterId} />
           ),
         )}
       </ul>
@@ -174,6 +181,9 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
   const links = deepLinks(event);
   const ts = format(new Date(event.ts), "HH:mm:ss");
   const evidence = eventEvidence(event);
+  const text = describe(event);
+  const cls = eventClass(event);
+  const summary = eventSummary(event);
   return (
     <li
       className={`row-in px-4 py-2 text-sm ${
@@ -189,12 +199,19 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
           new
         </span>
       )}
+      {cls && (
+        <span
+          className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${CLASS_CHIP[cls]}`}
+        >
+          {CLASS_LABEL[cls]}
+        </span>
+      )}
       <span
         className="size-1.5 shrink-0 rounded-full"
         style={{ backgroundColor: `var(--color-role-${tier})` }}
         aria-hidden
       />
-      <span className={descriptionClassName}>{describe(event)}</span>
+      <span className={descriptionClassName}>{text}</span>
       <span className="ml-auto flex shrink-0 items-center gap-1.5">
         {links.map((l, i) =>
           l.href.startsWith("http") ? (
@@ -219,10 +236,32 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
         )}
       </span>
       </div>
+      {summary && summary !== text && (
+        <p
+          className="ml-24 mt-0.5 truncate text-xs text-[var(--text-muted)]"
+          title={summary}
+        >
+          {summary}
+        </p>
+      )}
       {evidence && <EvidencePanel evidence={evidence} />}
     </li>
   );
 }
+
+const CLASS_LABEL: Record<string, string> = {
+  decision: "Decision",
+  question: "Question",
+  pr: "Pull request",
+  failure: "Failed",
+};
+
+const CLASS_CHIP: Record<string, string> = {
+  decision: "border-[var(--accent)]/40 text-[var(--accent)]",
+  question: "border-amber-400/50 text-amber-700",
+  pr: "border-emerald-500/40 text-emerald-700",
+  failure: "border-rose-400/50 text-rose-700",
+};
 
 /**
  * "Show me why" (#347 Phase 2): the evidence behind a feed claim, derived
@@ -332,6 +371,89 @@ function RunRow({
             {event.error}
           </div>
         ))}
+      {open && (
+        <ul className="border-t border-[var(--line)] bg-[var(--bg-elevated)]/30">
+          {group.events.map((e) => (
+            <ActivityRow
+              key={`nest-${e.id}`}
+              event={e}
+              isNew={highlightAfterId != null && e.id > highlightAfterId}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+/**
+ * A run of routine ritual rows (#347 Phase 3): the hourly scrum pairs
+ * collapse into one line that says how often the ritual ran and what the
+ * latest one reported, expanding to the individual rows. Only
+ * rollUpRituals' ritual-keyed events ever land here — decisions, PRs,
+ * failures and questions keep their own rows.
+ */
+function RitualRow({
+  group,
+  highlightAfterId,
+}: {
+  group: RitualGroup;
+  highlightAfterId?: number | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const first = group.events[0];
+  const tier = first.role ? tierFor(first.role) : "engineering";
+  const ts = format(new Date(group.endTs), "HH:mm:ss");
+  const from = format(new Date(group.startTs), "HH:mm");
+  const hasNew =
+    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
+  // The newest row of a pair is the job's "done" row, which carries no
+  // summary — the latest summary is the first one any row in the group has.
+  const latestSummary = group.events.map((e) => eventSummary(e)).find(Boolean) ?? null;
+
+  return (
+    <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm hover:bg-[var(--bg-elevated)]/40"
+      >
+        <span className="w-20 shrink-0 font-mono text-xs text-[var(--text-muted)]">
+          {ts}
+        </span>
+        <span
+          className="size-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: `var(--color-role-${tier})` }}
+          aria-hidden
+        />
+        <span className="truncate text-[var(--text-muted)]">
+          <span className="font-medium text-[var(--text-primary)]">
+            {group.label}
+            {group.project ? ` @ ${group.project}` : ""} ran {group.runs}{" "}
+            time{group.runs === 1 ? "" : "s"}
+          </span>{" "}
+          · since {from}
+          {latestSummary && (
+            <span title={latestSummary}> · latest: {latestSummary}</span>
+          )}
+        </span>
+        {hasNew && (
+          <span className="shrink-0 rounded bg-[var(--accent)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
+            new
+          </span>
+        )}
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          <span className="rounded bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)]">
+            {group.events.length} events
+          </span>
+          <span
+            className="font-mono text-xs text-[var(--text-muted)] transition-transform"
+            style={{ transform: open ? "rotate(90deg)" : "none" }}
+          >
+            ▸
+          </span>
+        </span>
+      </button>
       {open && (
         <ul className="border-t border-[var(--line)] bg-[var(--bg-elevated)]/30">
           {group.events.map((e) => (

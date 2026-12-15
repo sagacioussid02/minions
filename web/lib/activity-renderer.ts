@@ -224,10 +224,73 @@ export function describe(e: ActivityEvent): string {
   }
 }
 
+/**
+ * The one-line summary an event actually carries (#347 Phase 3), or null
+ * when it carries none — the row then stays one line; the feed never
+ * invents a summary. Scrum notes arrive with the ritual's own summary
+ * sentence in the payload (written by the scrum job, capped at 280
+ * chars); decision rows carry their summary on the event itself. Other
+ * payload classes (job outcomes, PR rows) record no summary text today —
+ * that absence is the recorded gap, not something to paper over.
+ */
+export function eventSummary(e: ActivityEvent): string | null {
+  if (e.event === "scrum_created") {
+    const s = e.payload?.["summary"];
+    return typeof s === "string" && s.trim() ? s.trim() : null;
+  }
+  if (e.event === "decision_submitted" || e.event === "decision_resolved") {
+    return e.decision_summary && e.decision_summary.trim() ? e.decision_summary : null;
+  }
+  return null;
+}
+
+export type EventClass = "decision" | "question" | "pr" | "failure";
+
+/**
+ * The event classes that must read stronger than routine narration in
+ * the feed (#347 Phase 3): things the owner decides, is asked, merges,
+ * or must fix. Everything else returns null and renders as a plain row.
+ */
+export function eventClass(e: ActivityEvent): EventClass | null {
+  switch (e.event) {
+    case "decision_submitted":
+    case "decision_resolved":
+      return "decision";
+    case "question_submitted":
+    case "question_asked":
+    case "question_escalated":
+    case "question_nudged":
+    case "question_withdrawn":
+    case "question_dropped":
+    case "question_judgment_queued":
+      return "question";
+    case "pr_opened":
+    case "pr_merged":
+      return "pr";
+    case "crew_failed":
+    case "job_dead":
+    case "job_retrying":
+    case "ritual_missed":
+    case "notification_failed":
+    case "llm_fallback":
+    case "llm_fallback_unconfigured":
+    case "site_down":
+    case "deploy_check_failed":
+      return "failure";
+    default:
+      return null;
+  }
+}
+
 export function deepLinks(e: ActivityEvent): Array<{ label: string; href: string }> {
   const out: Array<{ label: string; href: string }> = [];
   if (e.decision_id) {
-    out.push({ label: e.decision_id.slice(0, 8), href: `/decision/${e.decision_id}` });
+    // A bare hash tells the owner nothing; name what the link opens. A
+    // scrum row's decision id is the ritual record — its scrum notes.
+    out.push({
+      label: e.event === "scrum_created" ? "Scrum notes" : "Decision",
+      href: `/decision/${e.decision_id}`,
+    });
   }
   const prUrl = (e.payload?.["pr_url"] as string | undefined) ?? null;
   if (prUrl) {
