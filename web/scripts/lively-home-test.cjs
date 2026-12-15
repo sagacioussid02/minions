@@ -137,7 +137,7 @@ const agent = (over) => ({
   ...over,
 });
 
-test("presence strip: busiest first, doing falls back detail -> run -> last event", () => {
+test("presence strip: busiest first", () => {
   const entries = lively.presenceStrip([
     agent({ id: "a-idle", display_name: "Idle", status: "available" }),
     agent({
@@ -149,9 +149,38 @@ test("presence strip: busiest first, doing falls back detail -> run -> last even
     agent({ id: "a-blocked", display_name: "Blocked", status: "blocked", detail: "waiting on a secret" }),
   ]);
   assert.deepEqual(entries.map((e) => e.agentId), ["a-run", "a-blocked", "a-idle"]);
-  assert.equal(entries[0].doing, "Fix CI");
-  assert.equal(entries[0].startedAt, "2026-12-14T17:30:00.000Z");
-  assert.equal(entries[1].doing, "waiting on a secret");
+  assert.equal(entries[0].run.startedAt, "2026-12-14T17:30:00.000Z");
+});
+
+const lineFor = (over) =>
+  lively.presenceLine(lively.presenceStrip([agent({ status: "available", ...over })])[0], NOW.getTime());
+
+test("presence chips say what an agent is doing in plain words", () => {
+  const run = { started_at: "2026-12-14T17:30:00.000Z", crew: "weekly_planning", decision_summary: "Write the CI workflow" };
+  assert.equal(lineFor({ status: "running", live_run: run }), "Working on: Write the CI workflow");
+  assert.equal(lineFor({ status: "running", live_run: { ...run, decision_summary: null } }), "In a weekly planning session");
+  assert.equal(lineFor({ status: "blocked", detail: "waiting on product_owner" }), "Waiting on the product owner");
+  assert.equal(lineFor({ status: "reviewing", detail: "PR #12" }), "Reviewing PR #12");
+  assert.equal(lineFor({ last_event: "scrum_created", last_event_at: "2026-12-14T17:31:00.000Z" }), "Posted the scrum notes 29m ago");
+  assert.equal(lineFor({ last_event: "some_new_event" }), "Last active 1h ago");
+  assert.equal(lineFor({ last_event: null, last_event_at: null }), "No activity yet");
+});
+
+test("only a live run record makes an agent look busy", () => {
+  assert.doesNotMatch(lineFor({ last_event: "crew_started", in_flight: true }), /Working/);
+});
+
+test("the strip starts with this workspace's crew; idle shared agents wait behind the toggle", () => {
+  const { crew, others } = lively.splitPresence(
+    lively.presenceStrip([
+      agent({ id: "mine", status: "available" }),
+      agent({ id: "shared-idle", project: null, status: "available" }),
+      agent({ id: "shared-busy", project: null, status: "running" }),
+      agent({ id: "never", status: "available", last_event_at: null, last_event: null }),
+    ]),
+  );
+  assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine"]);
+  assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
 });
 
 test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
