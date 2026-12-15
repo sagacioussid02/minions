@@ -42,6 +42,7 @@ class PullRequest(BaseModel):
     merged_at: str | None = None  # ISO 8601 string from GitHub
     closed_at: str | None = None
     mergeable_state: str | None = None
+    labels: list[str] = []
 
 
 class BranchRef(BaseModel):

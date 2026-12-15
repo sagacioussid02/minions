@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -131,9 +131,18 @@ class HealthCheck(BaseModel):
     """One probe against the deployed site after a merge."""
 
     path: str  # "/" or "/api/health"
-    expect_status: int = 200
+    # Display label for HQ ("Guest auth"); falls back to the path.
+    name: str | None = None
+    # One acceptable status, or the set of them — an auth endpoint that
+    # must reject anonymous calls is expect_status=[401, 403], not 200.
+    expect_status: int | list[int] = 200
     expect_body_contains: str | None = None
     timeout_seconds: float = 10.0
+
+    def expected_statuses(self) -> list[int]:
+        if isinstance(self.expect_status, int):
+            return [self.expect_status]
+        return list(self.expect_status)
 
 
 class DeployConfig(BaseModel):
@@ -157,6 +166,27 @@ class DeployConfig(BaseModel):
     check_image_assets: bool = True
     max_image_assets: int = 5
     max_wait_minutes: int = 15
+    # Tenant Site Sentry (openspec tenant-site-sentry D2). "deployment" means
+    # the URL came from a successful production deployment_status of the
+    # project's own repo; only those URLs are probed for tenants. "manual"
+    # (or None) is the founder's YAML. ``production_url_seen_at`` is the time
+    # of the deployment status that set it, so a late, older event can't
+    # overwrite a newer URL.
+    production_url_source: Literal["manual", "deployment"] | None = None
+    production_url_seen_at: datetime | None = None
+
+    @field_validator("production_url_seen_at", mode="before")
+    @classmethod
+    def _postgres_timestamp_text(cls, v: object) -> object:
+        # Rows written before #269 hold Postgres's text form of a timestamptz
+        # ("2026-12-09 21:17:23+00"), which pydantic rejects; that one field
+        # made the whole tenant manifest unloadable. fromisoformat reads both.
+        if isinstance(v, str):
+            try:
+                return datetime.fromisoformat(v)
+            except ValueError:
+                return v
+        return v
 
 
 class FlowControl(BaseModel):
@@ -180,6 +210,57 @@ class FlowControl(BaseModel):
     max_retries_per_pr: int = 3
 
 
+class InitiativeConfig(BaseModel):
+    """Crew initiative knobs (openspec crew-initiative, design §1 and §8).
+
+    The crew finds low-risk work on its own when it has capacity. These cap
+    how much it takes on. ``MINIONS_INITIATIVE=off`` turns initiative off
+    everywhere, whatever a manifest says.
+    """
+
+    enabled: bool = True
+    # Capacity: in-flight initiative items, and ready work not yet claimed.
+    max_in_flight: int = Field(default=1, ge=0, le=5)
+    ready_floor: int = Field(default=2, ge=0, le=20)
+    # Noise: proposals filed per project per week, and per tenant per day.
+    max_filed_per_week: int = Field(default=3, ge=0, le=20)
+    max_filed_per_tenant_day: int = Field(default=10, ge=0, le=50)
+    # Spend: one project's triage stops here.
+    max_usd_per_run: float = Field(default=0.25, ge=0.0, le=5.0)
+    # Proceed on silence: hours before a default-yes item goes ahead.
+    default_yes_hours: int = Field(default=72, ge=24, le=24 * 14)
+    # Lanes (always-busy-crew): at most this many items in flight per lane, and
+    # the ready items a lane should hold before the groomer looks at it.
+    max_in_flight_per_lane: int = Field(default=1, ge=1, le=3)
+    lane_floor: int = Field(default=1, ge=0, le=5)
+    # Silence is not approval. False sends every default_yes item to the owner
+    # (set for projects onboarded into launch).
+    default_yes_enabled: bool = True
+
+
+class LaunchBrief(BaseModel):
+    """What a fresh project is for, in the owner's words (always-busy-crew).
+
+    The repo cannot say this for a project with nothing built yet, so it is the
+    grounding source for the launch plan, and plan items cite it by line.
+    """
+
+    goal: str = Field(default="", max_length=600)  # what the project should do
+    poc_means: str = Field(default="", max_length=600)  # what they would show someone
+
+    @property
+    def lines(self) -> list[tuple[str, str]]:
+        return [
+            (k, v.strip()) for k, v in (("goal", self.goal), ("poc", self.poc_means)) if v.strip()
+        ]
+
+
+class StageEvidenceItem(BaseModel):
+    signal: str
+    met: bool
+    detail: str = ""
+
+
 class Manifest(BaseModel):
     """Per-project manifest, loaded from minions/projects/<name>.yaml."""
 
@@ -189,6 +270,7 @@ class Manifest(BaseModel):
 
     weekly_budget_usd: float
     monthly_budget_usd: float
+    planning_guidance: str = Field(default="", max_length=4000)
 
     cadence_profile: Literal["v0_frugal", "v1_balanced", "v2_full"] = "v0_frugal"
 
@@ -238,10 +320,35 @@ class Manifest(BaseModel):
     # existing monthly_budget_usd cap still applies). See budget.evaluate().
     sandbox_budget_usd: float | None = None
 
+    # Per-project ritual cadence for tenants (control plane, epic #212, C3).
+    # Interval-based: the next run is the previous one plus this many hours.
+    # Only the job scheduler (scheduled/scheduler.py) reads them; founder
+    # projects keep their workflow crons. v1 sets them by SQL for test tenants.
+    planning_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+    scrum_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+
+    # Stage and launch (always-busy-crew task 4). Written at onboarding and
+    # never recomputed for an existing project. ``launch_eligible`` is set only
+    # by the onboarding path that ships with launch mode, so no existing tenant
+    # is ever put into launch mode.
+    stage: Literal["fresh", "poc_ready", "unknown"] | None = None
+    stage_source: Literal["classified", "owner"] | None = None
+    stage_evidence: list[StageEvidenceItem] = Field(default_factory=list)
+    launch_brief: LaunchBrief | None = None
+    launch_eligible: bool = False
+    # The owner can switch launch mode off early, or extend it by one sprint.
+    launch_mode: Literal["auto", "off"] = "auto"
+    launch_extended: bool = False
+    # Launch spend limit in USD (always-busy-crew task 7), separate from the
+    # monthly and sandbox caps. None means the launch default. Only the owner
+    # raises it, and each change is recorded.
+    launch_budget_usd: float | None = Field(default=None, gt=0)
+
     risk_thresholds: dict[str, Any] | None = None
 
     dossier: DossierConfig = Field(default_factory=DossierConfig)
     flow_control: FlowControl = Field(default_factory=FlowControl)
+    initiative: InitiativeConfig = Field(default_factory=InitiativeConfig)
     preflight: PreflightConfig = Field(default_factory=lambda: _default_preflight())
     deploy: DeployConfig = Field(default_factory=DeployConfig)
 
@@ -306,6 +413,6 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     try:
         manifests.update(load_tenant_manifests())
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
-        logger.debug("load_tenant_manifests failed, continuing without it: %s", e)
+        logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
     return manifests

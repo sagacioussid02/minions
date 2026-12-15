@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -23,6 +24,23 @@ class QuestionStatus(StrEnum):
     ANSWERED = "answered"
     ESCALATED = "escalated"  # bumped up to the operator
     CANCELLED = "cancelled"
+    # Closed without an answer because it became moot: its PR or Decision
+    # settled, or an older question asks the same thing (question-deadlines D2).
+    WITHDRAWN = "withdrawn"
+    # question-deadlines D1: the owner was emailed and the clock is running.
+    ASKED = "asked"
+    # The crew decided after the owner stayed silent (D4).
+    DECIDED = "decided"
+    # High risk, owner silent past the deadline: closed, owner told (D5).
+    DROPPED = "dropped"
+
+
+# Statuses still waiting on someone. Scrum blockers, HQ and the question
+# sweep read these; everything else is closed.
+LIVE_STATUSES = frozenset({QuestionStatus.OPEN, QuestionStatus.ESCALATED, QuestionStatus.ASKED})
+
+Risk = Literal["low", "medium", "high"]
+Authority = Literal["po", "cto", "owner"]
 
 
 class QuestionRecord(BaseModel):
@@ -51,3 +69,41 @@ class QuestionRecord(BaseModel):
     escalation_reason: str | None = None
 
     created_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
+
+    # --- question-deadlines D1. All optional so older rows still parse. ---
+    asked_at: datetime | None = None  # when the owner was first emailed
+    nudges_sent: int = 0  # reminders after the ask; each step is sent once
+    last_nudged_at: datetime | None = None
+    decide_at: datetime | None = None  # when the crew judges (or drops) it
+    risk: Risk | None = None
+    risk_reason: str | None = None
+    authority: Authority | None = None  # who holds it now
+    judgment_queued_at: datetime | None = None  # the meeting was requested
+    meeting_run_id: str | None = None
+    decision: str | None = None
+    decision_rationale: str | None = None
+    devils_advocate: str | None = None
+    judge_verdict: str | None = None
+    follow_ups: list[str] = Field(default_factory=list)
+    meeting_at: datetime | None = None  # when the judged meeting ran
+    meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
+    # --- D5, D5b ---
+    decided_by: str | None = None  # "product_owner" or "cto"
+    recommendation: str | None = None  # the CTO's note to the owner when it won't decide
+    digested_at: datetime | None = None  # a low-risk decision went out in the daily digest
+    overridden_decision: str | None = None  # the crew's decision the owner replaced
+    overridden_at: datetime | None = None
+    reopened_at: datetime | None = None  # answered after it was dropped
+    learning_recorded_at: datetime | None = None  # its pattern/correction note was written
+    withdrawn_reason: str | None = None
+    dropped_reason: str | None = None
+    # War Room mode (#178 chunk 3): stamped by the war room sweep for a
+    # question on a war room's project. P1 when it blocks P0/P1 work (it is
+    # escalated to the owner at once), P2 otherwise.
+    war_room_priority: Literal["p0", "p1", "p2"] | None = None
+    war_room_id: str | None = None
+    war_room_escalated_at: datetime | None = None
+
+    @property
+    def live(self) -> bool:
+        return self.status in LIVE_STATUSES

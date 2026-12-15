@@ -27,9 +27,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from minions.cost import cost_by_project, month_to_date_cost
+from minions.cost import cost_by_project, month_to_date_cost, untagged_cost
 
 if TYPE_CHECKING:
+    from minions.launch.budget import LaunchBudget
     from minions.models.manifest import Manifest
     from minions.notify.base import Notifier
 
@@ -49,6 +50,8 @@ class BudgetState:
     month_to_date_usd: float
     fraction: float
     state: State
+    # Set while the project is in launch mode (always-busy-crew task 7).
+    launch: LaunchBudget | None = None
 
     @property
     def is_throttled(self) -> bool:
@@ -60,12 +63,22 @@ class BudgetState:
         """Refuse all LLM spend?"""
         return self.state == "breach"
 
+    def describe(self) -> str:
+        """Why, in words. A launch limit names itself instead of the monthly cap."""
+        if self.launch is not None and (self.launch.held or self.launch.warn):
+            return self.launch.describe()
+        return (
+            f"{self.fraction * 100:.0f}% of ${self.monthly_cap_usd:.2f}/mo "
+            f"(${self.month_to_date_usd:.4f})"
+        )
+
 
 def evaluate(
     manifest: Manifest,
     *,
     cost_log_path: Path | None = None,
     now: datetime | None = None,
+    decisions: object | None = None,
 ) -> BudgetState:
     """Compute the current budget state for a project.
 
@@ -75,13 +88,31 @@ def evaluate(
     be re-farmed by simply waiting for the monthly cap to reset.
     """
     cap = manifest.monthly_budget_usd
-    mtd = month_to_date_cost(manifest.name, now=now, path=cost_log_path)
+    mtd = month_to_date_cost(
+        manifest.name, now=now, path=cost_log_path, tenant_id=manifest.tenant_id
+    )
     fraction = (mtd / cap) if cap > 0 else 0.0
 
     if manifest.sandbox_budget_usd is not None and manifest.sandbox_budget_usd > 0:
-        lifetime = cost_by_project(path=cost_log_path).get(manifest.name, 0.0)
+        lifetime = cost_by_project(path=cost_log_path, tenant_id=manifest.tenant_id).get(
+            manifest.name, 0.0
+        )
+        if manifest.tenant_id is not None:
+            # Spend logged without a project is still this tenant's, and HQ
+            # shows it against the same limit (#166). Count it rather than let
+            # it slip past the sandbox cap.
+            lifetime += untagged_cost(path=cost_log_path, tenant_id=manifest.tenant_id)
         lifetime_fraction = lifetime / manifest.sandbox_budget_usd
         fraction = max(fraction, lifetime_fraction)
+
+    # Launch budget: while the project is in launch, the strictest of launch,
+    # monthly and sandbox wins. A sprint at its share counts as a breach, which
+    # is what stops engineer runs and groomer calls.
+    from minions.launch.budget import launch_budget_for
+
+    launch = launch_budget_for(manifest, cost_log_path=cost_log_path, decisions=decisions, now=now)
+    if launch is not None:
+        fraction = max(fraction, launch.fraction, 1.0 if launch.held else 0.0)
 
     if fraction >= BREACH_THRESHOLD:
         state: State = "breach"
@@ -95,6 +126,7 @@ def evaluate(
         month_to_date_usd=mtd,
         fraction=fraction,
         state=state,
+        launch=launch,
     )
 
 
@@ -184,10 +216,17 @@ class BudgetBreachError(RuntimeError):
     """Raised when the engineer crew is asked to run for a breached project."""
 
     def __init__(self, state: BudgetState) -> None:
-        super().__init__(
-            f"{state.project} has breached its ${state.monthly_cap_usd:.2f}/mo cap "
-            f"(${state.month_to_date_usd:.4f} = {state.fraction * 100:.1f}%)."
-        )
+        if state.launch is not None and state.launch.held:
+            msg = (
+                f"{state.project}: {state.launch.describe()}. Launch spend holds until "
+                "the owner raises the launch budget."
+            )
+        else:
+            msg = (
+                f"{state.project} has breached its ${state.monthly_cap_usd:.2f}/mo cap "
+                f"(${state.month_to_date_usd:.4f} = {state.fraction * 100:.1f}%)."
+            )
+        super().__init__(msg)
         self.state = state
 
 

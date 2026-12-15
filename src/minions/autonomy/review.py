@@ -1,0 +1,111 @@
+"""Shadow pass: run the gates over crew-approved PRs and write the ledger.
+
+Never merges: there is no merge call in this module (a test asserts it).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from minions.activity import ActivityEntry
+from minions.autonomy.gates import GateInputs, Mode, evaluate
+from minions.autonomy.ledger import ledger_entry
+from minions.crews.engineer_runs_store import EngineerRunRecord
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ShadowReport:
+    checked: int = 0
+    would_merge: int = 0
+    left_for_owner: int = 0
+    skipped: int = 0
+    errors: int = 0
+
+    def line(self) -> str:
+        return (
+            f"{self.checked} PR(s) checked: {self.would_merge} would merge, "
+            f"{self.left_for_owner} left for the owner, {self.errors} unreadable"
+        )
+
+
+def shadow_pass(
+    *,
+    tenant_id: str,
+    records: list[EngineerRunRecord],
+    open_github: Callable[[str], Any],
+    planner_risk: Callable[[str], str],
+    save: Callable[[EngineerRunRecord], Any],
+    record_activity: Callable[[ActivityEntry], None],
+    mode: Mode,
+    extra_globs: Callable[[str], list[str]] = lambda _p: [],
+) -> ShadowReport:
+    report = ShadowReport()
+    for rec in records:
+        if rec.pr_state not in (None, "open") or rec.pr_number is None or rec.dry_run:
+            continue
+        if rec.review_status != "crew_approved":
+            report.skipped += 1
+            continue
+        try:
+            gh = open_github(rec.project)
+            if gh is None:
+                raise RuntimeError("no GitHub client")
+            with gh:
+                number = rec.pr_number
+                pr = gh.get_pull_request(number)
+                files = _safe(gh.list_pull_request_files, number, per_page=100)
+                ci, _ = _safe(gh.get_pr_check_status, number) or (None, None)
+            verdict = evaluate(
+                GateInputs(
+                    mode=mode,
+                    planner_risk=planner_risk(rec.decision_id),
+                    files=files,
+                    head_sha=pr.head_sha,
+                    reviewed_head_sha=rec.reviewed_head_sha,
+                    reviewers_approved=bool(rec.reviewers)
+                    and all(r.status == "approved" for r in rec.reviewers),
+                    ci_conclusion=ci,
+                    labels=list(pr.labels),
+                    owner_must_merge=rec.owner_must_merge,
+                    extra_globs=extra_globs(rec.project),
+                )
+            )
+        except Exception:  # noqa: BLE001 — an unreadable PR is skipped, never merged
+            logger.warning("autonomy shadow check failed for %s", rec.decision_id, exc_info=True)
+            report.errors += 1
+            continue
+        report.checked += 1
+        if verdict.outcome == "would_merge":
+            report.would_merge += 1
+        else:
+            report.left_for_owner += 1
+        key = f"{pr.head_sha}:{verdict.outcome}:{','.join(g.name for g in verdict.failed)}"
+        if rec.autonomy_checked_key == key:
+            continue  # nothing changed since the last ledger entry
+        record_activity(
+            ledger_entry(
+                tenant_id=tenant_id,
+                project=rec.project,
+                decision_id=rec.decision_id,
+                pr_number=rec.pr_number,
+                pr_url=rec.pr_url,
+                head_sha=pr.head_sha,
+                verdict=verdict,
+                shadow=mode != "on",
+            )
+        )
+        rec.autonomy_checked_key = key
+        save(rec)
+    return report
+
+
+def _safe(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        return fn(*args, **kwargs)
+    except Exception:  # noqa: BLE001 — unreadable counts as a failed gate
+        return None

@@ -2,6 +2,8 @@
 
 import { type AgentProfile, type AgentState, type Task } from "@/lib/schemas";
 import { roleShortLabel } from "@/lib/roles";
+import { WorkList } from "@/components/agents/WorkList";
+import type { WorkLine } from "@/lib/agent-work";
 
 const TIER_BADGE: Record<string, string> = {
   executive: "border-amber-400/40 text-amber-200",
@@ -23,10 +25,12 @@ export function RosterDetail({
   agent,
   tasks,
   profile,
+  work,
 }: {
   agent: AgentState;
   tasks: Task[];
   profile?: AgentProfile | null;
+  work: WorkLine[];
 }) {
   const inFlightTasks = tasks.filter(
     (t) => t.status === "in_progress" || t.status === "review"
@@ -58,9 +62,11 @@ export function RosterDetail({
             >
               {agent.role_tier}
             </span>
-            <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-              {agent.tier}
-            </span>
+            {agent.tier !== "unknown" && (
+              <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                {agent.tier}
+              </span>
+            )}
             {agent.in_flight ? (
               <span className="flex items-center gap-1 text-xs text-emerald-300">
                 <span className="relative inline-flex size-2">
@@ -189,6 +195,13 @@ export function RosterDetail({
             )}
           </div>
         )}
+      </section>
+
+      <section className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
+        <h2 className="mb-3 font-mono text-sm uppercase tracking-wider text-[var(--text-muted)]">
+          work
+        </h2>
+        <WorkList work={work} />
       </section>
 
       {/* Recent activity */}

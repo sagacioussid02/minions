@@ -79,6 +79,7 @@ def run_qa_review(
         project=decision.project,
         decision_id=str(decision.id),
         role="qa_engineer",
+        tenant_id=decision.tenant_id,
     )
     try:
         with crew_run(
@@ -86,6 +87,7 @@ def run_qa_review(
             project=decision.project,
             agents=["qa_engineer"],
             decision_id=str(decision.id),
+            tenant_id=decision.tenant_id,
         ):
             return _llm_review(decision, files_changed, api_key)
     finally:
