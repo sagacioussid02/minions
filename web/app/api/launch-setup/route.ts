@@ -23,7 +23,7 @@ export async function POST(req: NextRequest) {
     const tenant = await getCurrentTenant();
     const input = parseSetupInput(await req.json().catch(() => null));
     if (!input) return NextResponse.json({ error: "invalid" }, { status: 400 });
-    const ok = await saveLaunchSetup(sql(), tenant.tenant_id, input);
+    const ok = await saveLaunchSetup(sql(), tenant.tenant_id, input, tenant.clerk_user_id);
     if (!ok) return NextResponse.json({ error: "not found" }, { status: 404 });
     return NextResponse.json({ ok: true });
   } catch (err) {

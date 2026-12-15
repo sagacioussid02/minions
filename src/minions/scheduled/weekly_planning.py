@@ -276,11 +276,7 @@ def run_weekly_planning(
                         PlanningOutcome(
                             project=name,
                             status="throttled",
-                            error=(
-                                f"budget {bstate.state} "
-                                f"({bstate.fraction * 100:.0f}% of "
-                                f"${bstate.monthly_cap_usd:.2f}/mo)"
-                            ),
+                            error=f"budget {bstate.state} ({bstate.describe()})",
                             budget_fraction=bstate.fraction,
                         )
                     )

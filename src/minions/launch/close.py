@@ -142,12 +142,18 @@ def close_if_done(
     *,
     extended: bool = False,
     write: Callable[[ActivityEntry], None] = activity.append,
-    read: Callable[[], list[ActivityEntry]] = activity.read_log,
+    read: Callable[[], list[ActivityEntry]] | None = None,
 ) -> dict[str, Any] | None:
     """Write the summary once the sprint has ended; None when not ready or already written."""
     if not is_closable(tasks, merged):
         return None
-    log = read()
+    log = (
+        read()
+        if read is not None
+        else activity.read_events(
+            ["autonomous_action", EVENT], project=decision.project, tenant_id=decision.tenant_id
+        )
+    )
     if already_closed(decision.id, log):
         return None
     payload = build_summary(decision, tasks, merged, log, extended=extended)

@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -527,6 +527,9 @@ def run_execute_approved(
             )
             successful += 1
 
+    if not dry_run:
+        _watch_launch_budgets(store, manifests_by_key)
+
     if not dry_run and task_store is not None:
         with suppress(Exception):
             _close_launch_sprints(
@@ -594,6 +597,40 @@ def _wave_gate(
     return gate
 
 
+def _watch_launch_budgets(
+    store: DecisionStore, manifests_by_key: dict[tuple[str | None, str], Manifest]
+) -> None:
+    """Write the launch budget events that are due. Never raises."""
+    from minions.launch.budget_watch import watch
+    from minions.launch.mode import eligible, launch_flag_on
+
+    if not launch_flag_on():
+        return
+    launch = [m for m in manifests_by_key.values() if eligible(m)]
+    if not launch:
+        return
+    try:
+        decisions = store.list_all()
+    except Exception:  # noqa: BLE001
+        return
+    for m in launch:
+        with suppress(Exception):
+            watch(m, decisions=decisions)
+
+
+def _ledger_reader(d: Decision) -> Callable[[], list[Any]]:
+    def read() -> list[Any]:
+        from minions import activity
+
+        return activity.read_events(
+            ["autonomous_action", "launch_sprint_closed"],
+            project=d.project,
+            tenant_id=d.tenant_id,
+        )
+
+    return read
+
+
 def _close_launch_sprints(
     *,
     store: DecisionStore,
@@ -607,20 +644,12 @@ def _close_launch_sprints(
     while the launch flag is on. Never raises: a failed summary must not fail
     the sweep.
     """
-    from minions import activity
     from minions.launch.close import close_if_done
     from minions.launch.mode import LAUNCH_SPRINTS, launch_flag_on
 
     if not launch_flag_on():
         return 0
     written = 0
-    log: list[activity.ActivityEntry] | None = None
-
-    def read_once() -> list[activity.ActivityEntry]:
-        nonlocal log
-        if log is None:
-            log = activity.read_log()
-        return log
 
     try:
         candidates = store.list_by_status(DecisionStatus.EXECUTED)
@@ -643,7 +672,7 @@ def _close_launch_sprints(
                 tasks,
                 merged,
                 extended=manifest.launch_extended,
-                read=read_once,
+                read=_ledger_reader(d),
             )
             for t in tasks:
                 if payload is not None and t.status == "review" and merged(t) is True:
@@ -654,7 +683,6 @@ def _close_launch_sprints(
             close()
         if payload is not None:
             written += 1
-            log = None  # the next decision re-reads, so its own entry is seen
     return written
 
 

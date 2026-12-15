@@ -44,6 +44,12 @@ export const SIGNAL_LABEL: Record<string, string> = {
 
 export const MAX_BRIEF = 600;
 
+/** The launch budget when the owner has not set one. Keep in step with
+ * DEFAULT_LAUNCH_BUDGET_USD in src/minions/launch/budget.py. */
+export const DEFAULT_LAUNCH_BUDGET_USD = 15;
+/** A sanity bound on what the API accepts, not a product limit. */
+export const MAX_LAUNCH_BUDGET_USD = 1000;
+
 export type SetupInput = {
   project: string;
   stage?: Stage;
@@ -53,6 +59,8 @@ export type SetupInput = {
   launch_mode?: "auto" | "off";
   /** Run one more launch sprint after sprint 3. */
   extend?: true;
+  /** Change the launch budget in USD. Only the owner can; the change is recorded. */
+  launch_budget_usd?: number;
 };
 
 /** Validate an owner's answer. Returns null when it is not a usable one. */
@@ -79,12 +87,18 @@ export function parseSetupInput(raw: unknown): SetupInput | null {
     if (r.extend !== true) return null;
     out.extend = true;
   }
+  if (r.launch_budget_usd !== undefined) {
+    const n = r.launch_budget_usd;
+    if (typeof n !== "number" || !Number.isFinite(n) || n <= 0 || n > MAX_LAUNCH_BUDGET_USD) return null;
+    out.launch_budget_usd = Math.round(n * 100) / 100;
+  }
   if (
     out.stage === undefined &&
     out.goal === undefined &&
     out.poc_means === undefined &&
     out.launch_mode === undefined &&
-    out.extend === undefined
+    out.extend === undefined &&
+    out.launch_budget_usd === undefined
   ) {
     return null;
   }
@@ -152,8 +166,24 @@ export async function loadLaunchSetup(db: Sql, tenantId: string): Promise<SetupR
 }
 
 /** Save the owner's answers. Returns whether a row of this tenant changed. */
-export async function saveLaunchSetup(db: Sql, tenantId: string, input: SetupInput): Promise<boolean> {
+export async function saveLaunchSetup(
+  db: Sql,
+  tenantId: string,
+  input: SetupInput,
+  by: string | null = null,
+): Promise<boolean> {
   const patch: Record<string, unknown> = {};
+  let oldBudget: number | null = null;
+  if (input.launch_budget_usd !== undefined) {
+    patch.launch_budget_usd = input.launch_budget_usd;
+    const prior = (await db`
+      SELECT manifest_json->>'launch_budget_usd' AS v FROM tenant_projects
+      WHERE tenant_id = ${tenantId} AND project = ${input.project}
+        AND manifest_json->>'launch_eligible' = 'true'
+    `) as { v: string | null }[];
+    const n = prior[0]?.v == null ? NaN : Number(prior[0].v);
+    oldBudget = Number.isFinite(n) ? n : DEFAULT_LAUNCH_BUDGET_USD;
+  }
   if (input.stage) {
     patch.stage = input.stage;
     patch.stage_source = "owner";
@@ -174,7 +204,27 @@ export async function saveLaunchSetup(db: Sql, tenantId: string, input: SetupInp
          ELSE '{}'::jsonb END
     WHERE tenant_id = ${tenantId} AND project = ${input.project}
       AND manifest_json->>'launch_eligible' = 'true'
-    RETURNING project
-  `) as { project: string }[];
-  return rows.length > 0;
+    RETURNING project, manifest_json->>'name' AS name
+  `) as { project: string; name: string | null }[];
+  if (rows.length === 0) return false;
+  if (input.launch_budget_usd !== undefined) {
+    // The record of the change: who, when (the row's timestamp), old and new.
+    const name = rows[0].name ?? rows[0].project;
+    const before = oldBudget ?? DEFAULT_LAUNCH_BUDGET_USD;
+    const payload = {
+      old_usd: oldBudget,
+      new_usd: input.launch_budget_usd,
+      by,
+      summary: "Launch budget changed from $" + before.toFixed(2) + " to $" + input.launch_budget_usd.toFixed(2) + ".",
+    };
+    await db`
+      INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload, tenant_id)
+      VALUES (
+        NOW(), 'launch_budget_raised', ${name}, '', 'launch',
+        ${"launch-budget-raised-" + tenantId + "-" + name + "-" + Date.now()}, NULL,
+        ${JSON.stringify(payload)}::jsonb, ${tenantId}
+      )
+    `;
+  }
+  return true;
 }
