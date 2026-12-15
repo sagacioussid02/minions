@@ -154,6 +154,16 @@ test("presence strip: busiest first, doing falls back detail -> run -> last even
   assert.equal(entries[1].doing, "waiting on a secret");
 });
 
+test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
+  const eng = agent({ id: "eng@p", role: "engineer", status: "running", live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" } });
+  const po = agent({ id: "po@p", role: "product_owner", status: "available" });
+  const mgr = agent({ id: "mgr@p", role: "manager", status: "available" });
+  assert.equal(lively.crewInterlocutor([eng, po, mgr]).id, "po@p");
+  assert.equal(lively.crewInterlocutor([eng, mgr]).id, "mgr@p");
+  assert.equal(lively.crewInterlocutor([eng]).id, "eng@p");
+  assert.equal(lively.crewInterlocutor([]), null);
+});
+
 test("instructions card only claims projects with guidance actually written", () => {
   const out = lively.instructedProjects([
     { project: "a", name: "A", guidance: "Focus on checkout." },
@@ -161,6 +171,17 @@ test("instructions card only claims projects with guidance actually written", ()
     { project: "c", name: "C", guidance: "" },
   ]);
   assert.deepEqual(out.map((p) => p.project), ["a"]);
+});
+
+test("waiting questions: only the waiting statuses count (Phase 2 live digest)", () => {
+  const total = lively.waitingQuestionTotal([
+    { status: "open" },
+    { status: "escalated" },
+    { status: "asked" },
+    { status: "dropped" }, // listed by /api/questions, not waiting
+    { status: "answered" },
+  ]);
+  assert.equal(total, 3);
 });
 
 test("parity guard: the new Home keeps every surface it had (#347 constraint)", () => {

@@ -66,7 +66,7 @@ const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
  */
 export function digestSince(
   events: ActivityEvent[],
-  needsYou: NeedsYou,
+  needsYou: Pick<NeedsYou, "pendingTotal" | "questions">,
   cost: CostSummary,
   siteHealth: SiteHealth,
   sinceIso: string | null,
@@ -167,6 +167,46 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
         STATUS_RANK[x.status] - STATUS_RANK[y.status] ||
         (y.lastEventAt ?? "").localeCompare(x.lastEventAt ?? ""),
     );
+}
+
+/**
+ * Roles that answer for the whole crew, in preference order. The Home
+ * "Ask your crew" bar talks to one agent — the product owner speaks for
+ * the plan, then the manager, then the CEO seat.
+ */
+export const CREW_INTERLOCUTOR_ROLES = ["product_owner", "manager", "ceo"] as const;
+
+/**
+ * Who answers the Home ask-bar: the highest-preference crew-spokesperson
+ * role on the roster, else the busiest active agent (presence order).
+ * Null when the roster is empty — the bar hides rather than guessing.
+ */
+export function crewInterlocutor(agents: AgentState[]): AgentState | null {
+  if (agents.length === 0) return null;
+  const ordered = presenceStrip(agents);
+  for (const role of CREW_INTERLOCUTOR_ROLES) {
+    const hit = ordered.find((e) => e.role === role);
+    if (hit) return agents.find((a) => a.id === hit.agentId) ?? null;
+  }
+  const first = ordered[0];
+  return (first && agents.find((a) => a.id === first.agentId)) || agents[0];
+}
+
+/** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
+export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
+  "open",
+  "escalated",
+  "asked",
+]);
+
+/**
+ * How many questions are waiting on the owner, from the /api/questions
+ * list. That list also carries recently-dropped questions (answering one
+ * reopens it), so the count filters by status — the same set loadNeedsYou
+ * counts server-side, never a second definition.
+ */
+export function waitingQuestionTotal(questions: Array<{ status: string }>): number {
+  return questions.filter((q) => WAITING_QUESTION_STATUSES.has(q.status)).length;
 }
 
 /** One project's owner guidance, as read from tenant_projects. */

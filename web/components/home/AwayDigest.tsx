@@ -1,22 +1,153 @@
+"use client";
+
+import { useMemo } from "react";
 import Link from "next/link";
-import type { AwayDigest as Digest } from "@/lib/lively-home";
+import { useQuery } from "@tanstack/react-query";
+import {
+  digestSince,
+  waitingQuestionTotal,
+  type AwayDigest as Digest,
+} from "@/lib/lively-home";
+import type { SiteView } from "@/lib/sentry";
+import type {
+  ActivityEvent,
+  CostSummary,
+  HeadlineCounters,
+  Question,
+} from "@/lib/schemas";
+
+type EventsResp = { events: ActivityEvent[] };
+type QuestionsResp = { questions: Question[] };
+
+async function fetchAwayEvents(): Promise<EventsResp> {
+  const r = await fetch("/api/events?limit=500&window_minutes=1440", {
+    cache: "no-store",
+  });
+  if (!r.ok) throw new Error("events fetch failed");
+  return r.json();
+}
+
+async function fetchCost(): Promise<CostSummary> {
+  const r = await fetch("/api/cost", { cache: "no-store" });
+  if (!r.ok) throw new Error("cost fetch failed");
+  return r.json();
+}
+
+async function fetchHeadline(): Promise<HeadlineCounters> {
+  const r = await fetch("/api/headline", { cache: "no-store" });
+  if (!r.ok) throw new Error("headline fetch failed");
+  return r.json();
+}
+
+async function fetchQuestions(): Promise<QuestionsResp> {
+  const r = await fetch("/api/questions", { cache: "no-store" });
+  if (!r.ok) throw new Error("questions fetch failed");
+  return r.json();
+}
+
+async function fetchSiteView(): Promise<SiteView> {
+  const r = await fetch("/api/site-health", { cache: "no-store" });
+  if (!r.ok) throw new Error("site-health fetch failed");
+  return r.json();
+}
 
 /**
- * "While you were away" (#347 Phase 1): what changed since the owner's last
- * visit, in one glance — PRs merged, things found, failures, what needs the
- * owner, site health, spend. Every number comes from digestSince() over the
- * same queries the detail pages use; each tile links to that page.
+ * "While you were away" (#347 Phase 1; live since Phase 2): what changed
+ * since the owner's last visit, in one glance — PRs merged, things found,
+ * failures, what needs the owner, site health, spend.
+ *
+ * Live, but not a second source of truth: the component re-runs the same
+ * digestSince() over the same endpoints the Sidebar and the detail pages
+ * poll (["cost"], ["headline"], ["questions"], ["site-view"] are shared
+ * query keys), plus the 24h events window the server render used. The
+ * needs-you count is rebuilt from headlineCounters' pending approvals and
+ * the waiting-status questions — the same two sets loadNeedsYou counts.
  *
  * The watermark is client-side (localStorage, per browser — there is no
  * server-side visit record), so the heading says exactly that. With no
  * watermark yet, the digest covers the last 24 hours and says so.
  */
 export function AwayDigest({
+  initialDigest,
+  initialEvents,
+  initialCost,
+  initialHeadline,
+  initialQuestions,
+  initialSite,
+  sinceIso,
+  firstVisit,
+}: {
+  /** Server-rendered digest for the first paint. */
+  initialDigest: Digest;
+  initialEvents: ActivityEvent[];
+  initialCost: CostSummary;
+  initialHeadline: HeadlineCounters;
+  initialQuestions: Question[];
+  initialSite: SiteView;
+  /** The last-visit watermark the server read from the cookie, if any. */
+  sinceIso: string | null;
+  /** True when this browser had no stored watermark (24h fallback used). */
+  firstVisit: boolean;
+}) {
+  const events = useQuery({
+    queryKey: ["home-away-events"],
+    queryFn: fetchAwayEvents,
+    initialData: { events: initialEvents },
+  });
+  const cost = useQuery({
+    queryKey: ["cost"],
+    queryFn: fetchCost,
+    initialData: initialCost,
+  });
+  const headline = useQuery({
+    queryKey: ["headline"],
+    queryFn: fetchHeadline,
+    initialData: initialHeadline,
+  });
+  const questions = useQuery({
+    queryKey: ["questions"],
+    queryFn: fetchQuestions,
+    initialData: { questions: initialQuestions },
+  });
+  const site = useQuery({
+    queryKey: ["site-view"],
+    queryFn: fetchSiteView,
+    initialData: initialSite,
+    refetchInterval: 30_000,
+  });
+
+  const digest = useMemo<Digest>(() => {
+    if (!events.data || !cost.data || !headline.data || !questions.data || !site.data) {
+      return initialDigest;
+    }
+    return digestSince(
+      events.data.events,
+      {
+        // headlineCounters counts the same pending set loadNeedsYou lists
+        // (status = 'pending', dry runs excluded) — one definition, two
+        // readers. Questions are status-filtered to the waiting set.
+        pendingTotal: headline.data.pending_approvals,
+        questions: {
+          total: waitingQuestionTotal(questions.data.questions),
+          nextDecide: null,
+          highRisk: 0,
+          nextDrop: null,
+        },
+      },
+      cost.data,
+      site.data,
+      sinceIso,
+    );
+  }, [events.data, cost.data, headline.data, questions.data, site.data, initialDigest, sinceIso]);
+
+  return <DigestView digest={digest} firstVisit={firstVisit} />;
+}
+
+function DigestView({
   digest,
   firstVisit,
 }: {
   digest: Digest;
-  /** True when this browser had no stored watermark (24h fallback used). */
   firstVisit: boolean;
 }) {
   const { health, spend } = digest;

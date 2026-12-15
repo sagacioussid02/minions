@@ -8,13 +8,13 @@ import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { AwayDigest } from "@/components/home/AwayDigest";
 import { PresenceStrip } from "@/components/home/PresenceStrip";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
+import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import {
   digestSince,
   instructedProjects,
-  presenceStrip,
   LAST_VISIT_KEY,
   type ProjectGuidance,
 } from "@/lib/lively-home";
@@ -77,7 +77,6 @@ export default async function Home({
   ]);
   const site = siteTile(siteHealth, sentryTargets);
   const digest = digestSince(awayEvents, needsYou, cost, siteHealth, lastVisit);
-  const presence = presenceStrip(agents);
   const instructed = instructedProjects(guidanceRows);
 
   return (
@@ -108,8 +107,17 @@ export default async function Home({
           {/* #347 Phase 1: the lively Home. The digest answers "what
               changed", the presence strip "who is doing what", then the
               needs-you strip (#243) and the feed, exactly as before. */}
-          <AwayDigest digest={digest} firstVisit={lastVisit === null} />
-          <PresenceStrip entries={presence} />
+          <AwayDigest
+            initialDigest={digest}
+            initialEvents={awayEvents}
+            initialCost={cost}
+            initialHeadline={headline}
+            initialQuestions={questions}
+            initialSite={{ ...siteHealth, targets: sentryTargets }}
+            sinceIso={lastVisit}
+            firstVisit={lastVisit === null}
+          />
+          <PresenceStrip initialAgents={agents} />
           {/* #243: what needs the owner first, then what happened; the crew
               roster and meetings are reference material, so they fold away. */}
           <NeedsYouStrip
@@ -119,6 +127,7 @@ export default async function Home({
             questionsHref={questionsInboxHref(tenant.founder)}
           />
           <InstructionsCard projects={instructed} pending={pendingApprovals} />
+          <AskCrew agents={agents} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
             <NewSinceVisit initial={events} watermarkEventId={digest.watermarkEventId} />
           </section>
