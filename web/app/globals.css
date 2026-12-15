@@ -248,32 +248,42 @@ input[type="range"].slider::-moz-range-thumb {
   transform: translateY(6px);
 }
 
-@keyframes minions-avatar-active {
-  0%, 100% { transform: translateY(0) rotate(-1deg); }
-  50% { transform: translateY(-2px) rotate(1deg); }
+/* Agent faces (#347 Phase 3 item 4): the animation lives in the face —
+   eyes blink, the head bobs a breath — while the disc, its ring and its
+   shadow stay perfectly still. Each eye's animation-delay comes from the
+   agent's seed (lib/avatar.ts), so the crew never blinks in unison. */
+@keyframes minions-avatar-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  95% { transform: scaleY(0.08); }
 }
 
-@keyframes minions-avatar-leisure {
+@keyframes minions-avatar-bob {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(1px); }
+  50% { transform: translateY(-1.6px); }
 }
 
-.avatar-active {
-  animation: minions-avatar-active 2.8s ease-in-out infinite;
+.avatar-face {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: minions-avatar-bob 3.8s ease-in-out infinite;
 }
 
-.avatar-leisure {
-  animation: minions-avatar-leisure 4.6s ease-in-out infinite;
+.avatar-eye {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: minions-avatar-blink 4.8s ease-in-out infinite;
 }
+
+/* Mood is tempo, never identity: idle and leisure faces move slower. */
+.avatar-motion-idle .avatar-face { animation-duration: 7s; }
+.avatar-motion-idle .avatar-eye { animation-duration: 6.8s; }
+.avatar-motion-leisure .avatar-face { animation-duration: 8.5s; }
+.avatar-motion-leisure .avatar-eye { animation-duration: 7.6s; }
 
 .avatar-shell svg {
   display: block;
   width: 100%;
   height: 100%;
-}
-
-.avatar-accessory {
-  color: #334155;
 }
 
 .org-tree {
@@ -326,8 +336,8 @@ input[type="range"].slider::-moz-range-thumb {
   .heartbeat-dot,
   .ambient-dot,
   .row-in,
-  .avatar-active,
-  .avatar-leisure,
+  .avatar-face,
+  .avatar-eye,
   .agent-spotlight {
     animation: none !important;
   }
