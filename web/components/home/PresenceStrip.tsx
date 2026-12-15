@@ -4,7 +4,12 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
-import { presenceStrip, type PresenceEntry } from "@/lib/lively-home";
+import {
+  presenceLine,
+  presenceStrip,
+  splitPresence,
+  type PresenceEntry,
+} from "@/lib/lively-home";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { prettyRole } from "@/lib/roles";
 import type { AgentState } from "@/lib/schemas";
@@ -16,14 +21,6 @@ async function fetchAgents(): Promise<AgentsResponse> {
   if (!r.ok) throw new Error("agents fetch failed");
   return r.json();
 }
-
-const STATUS_WORD: Record<PresenceEntry["status"], string> = {
-  running: "Working now",
-  blocked: "Blocked",
-  reviewing: "Reviewing",
-  assigned: "Assigned",
-  available: "Available",
-};
 
 const STATUS_DOT: Record<PresenceEntry["status"], string> = {
   running: "var(--state-success)",
@@ -41,15 +38,6 @@ function elapsed(startedAt: string, nowMs: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function ago(iso: string | null, nowMs: number): string {
-  if (!iso) return "no activity yet";
-  const mins = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 60000));
-  if (mins < 1) return "active just now";
-  if (mins < 60) return `last active ${mins}m ago`;
-  const h = Math.floor(mins / 60);
-  return `last active ${h}h ago`;
-}
-
 /**
  * Who is doing what, right now (#347 Phase 1; live since Phase 2): one chip
  * per active agent from the presence answer listActiveAgents computes.
@@ -60,6 +48,9 @@ function ago(iso: string | null, nowMs: number): string {
  * chips from whatever the latest snapshot says — the strip renders the
  * presence answer, it does not keep a second copy of it. A running agent's
  * elapsed time ticks locally; the underlying status is the server's.
+ *
+ * Idle shared and never-active agents are behind "show everyone", so a new
+ * owner sees their own crew.
  */
 export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -84,10 +75,19 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   }, [data.agents, presence.byId]);
   const entries = useMemo(() => presenceStrip(agents), [agents]);
 
+  const [everyone, setEveryone] = useState(false);
+  const { crew, others } = splitPresence(entries);
+  const shown = everyone ? entries : crew;
+
   if (entries.length === 0) return null;
   return (
     <section aria-label="Your crew right now" className="flex flex-wrap gap-2">
-      {entries.map((e) => (
+      {crew.length === 0 && !everyone && (
+        <p className="self-center text-xs text-[var(--text-muted)]">
+          Your project crew hasn&apos;t done anything yet.
+        </p>
+      )}
+      {shown.map((e) => (
         <Link
           key={e.agentId}
           href="/hq/roster"
@@ -105,20 +105,28 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
               {e.name}
               <span className="font-normal text-[var(--text-muted)]">{prettyRole(e.role)}</span>
             </span>
-            <span className="max-w-64 truncate text-[11px] text-[var(--text-muted)]">
-              {e.errored
-                ? "Errored — see Crew for the error"
-                : e.doing
-                  ? `${STATUS_WORD[e.status]} · ${e.doing}`
-                  : STATUS_WORD[e.status]}
-              {e.startedAt && e.status === "running" && (
-                <span className="tabular-nums"> · {elapsed(e.startedAt, nowMs)}</span>
+            <span
+              className="max-w-72 truncate text-[11px] text-[var(--text-muted)]"
+              title={presenceLine(e, nowMs)}
+            >
+              {presenceLine(e, nowMs)}
+              {e.run && e.status === "running" && !e.errored && (
+                <span className="tabular-nums"> · {elapsed(e.run.startedAt, nowMs)}</span>
               )}
-              {!e.startedAt && <span> · {ago(e.lastEventAt, nowMs)}</span>}
             </span>
           </span>
         </Link>
       ))}
+      {others.length > 0 && (
+        <button
+          type="button"
+          onClick={() => setEveryone((v) => !v)}
+          aria-expanded={everyone}
+          className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
+        >
+          {everyone ? "Show just my crew" : `Show everyone (+${others.length})`}
+        </button>
+      )}
     </section>
   );
 }
