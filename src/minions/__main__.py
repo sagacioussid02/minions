@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import typer
 from rich import print as rprint
@@ -128,6 +128,32 @@ initiative_app = typer.Typer(
     help="Crew initiative: low-risk work the crew takes on by itself (#337).",
 )
 app.add_typer(initiative_app, name="initiative")
+launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
+app.add_typer(launch_app, name="launch")
+
+
+@launch_app.command("report")
+def launch_report(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    tenant: Annotated[
+        list[str] | None, typer.Option("--tenant", help="Tenant id; repeat for a cohort.")
+    ] = None,
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Spend, PRs, cost per PR and retries per project. Read-only."""
+    import dataclasses
+    import json
+
+    from minions.launch.load import load_report_inputs
+    from minions.launch.report import build_report, render_text
+
+    reports = build_report(**load_report_inputs(tenant or None, project))
+    if as_json:
+        typer.echo(json.dumps([dataclasses.asdict(r) for r in reports], indent=2, default=str))
+    else:
+        typer.echo(render_text(reports))
+
+
 console = Console()
 
 
