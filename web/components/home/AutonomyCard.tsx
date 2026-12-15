@@ -50,9 +50,22 @@ function Project({ row, nowMs }: { row: AutonomyRow; nowMs: number }) {
           {state === "active" ? `Consent until ${day(row.expires_at)}` : ""}
         </div>
       </div>
-      <p className="mt-1 text-sm text-[var(--text-primary)]">{CONSENT_LINE[state]}</p>
+      {row.frozen_at ? (
+        <p className="mt-1 text-sm text-[var(--state-danger)]">
+          Frozen{row.frozen_reason ? `: ${row.frozen_reason}` : ""}. The crew still reviews and reports, and
+          will not merge or resolve conflicts until you lift this. A draft revert is open on GitHub when it could
+          be made.
+        </p>
+      ) : (
+        <p className="mt-1 text-sm text-[var(--text-primary)]">{CONSENT_LINE[state]}</p>
+      )}
 
       <div className="mt-2 flex flex-wrap items-center gap-2">
+        {row.frozen_at && (
+          <button type="button" disabled={busy} className={btn} onClick={() => run("lift_freeze")}>
+            Lift the freeze
+          </button>
+        )}
         {(state === "none" || state === "expired") && (
           <button type="button" disabled={busy} className={btn} onClick={() => run("grant")}>
             {state === "expired" ? "Renew" : "Let the crew merge"} ({CONSENT_SCOPE}, {CONSENT_DAYS} days)

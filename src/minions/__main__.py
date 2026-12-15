@@ -2166,15 +2166,24 @@ def worker(
         from minions import activity
         from minions.activity import append as append_activity
         from minions.autonomy.act import merge_and_tell
+        from minions.autonomy.conflicts import handle_conflicts
         from minions.autonomy.consent import consent_state, notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
         from minions.autonomy.notifier_check import run_test, save_keys
+        from minions.autonomy.postmerge import watch_merges
         from minions.autonomy.review import shadow_pass
+        from minions.crews.engineer import branch_has_operator_commits
         from minions.scheduled import run_pr_review_loop
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
+
+        def _operator_commits(gh: Any, branch: str) -> bool | None:
+            try:
+                return bool(branch_has_operator_commits(gh, branch))
+            except Exception:  # noqa: BLE001 - unreadable counts as the owner's
+                return None
 
         def _mine() -> dict[str, Manifest]:
             # By project name: a tenant's manifests are keyed "<tenant>:<name>"
@@ -2274,9 +2283,102 @@ def worker(
             planned_files=_planned,
             act=_act,
         )
+        notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
+
+        def _set_failed(project: str) -> Any:
+            return lambda failed: save_keys(
+                tenant,
+                project,
+                {"autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat() if failed else None},
+            )
+
+        def _freeze(project: str, reason: str) -> None:
+            save_keys(
+                tenant,
+                project,
+                {
+                    "autonomy_frozen_at": datetime.now(tz=UTC).isoformat(),
+                    "autonomy_frozen_reason": reason,
+                },
+            )
+
+        def _queue_resolution(rec: Any, risk: str) -> None:
+            from minions.models.decision import Decision, DecisionStatus, DecisionType
+
+            _store().save(
+                Decision(
+                    project=rec.project,
+                    tenant_id=tenant,
+                    type=DecisionType.BUG,
+                    summary=f"Resolve the merge conflict on PR #{rec.pr_number}",
+                    rationale=(
+                        f"{rec.pr_url} conflicts with its base. Low risk, so the crew "
+                        "resolves it in place on the PR's own branch."
+                    ),
+                    diff_or_plan=(
+                        "Merge the base branch into the PR branch, resolve the conflict "
+                        "markers and keep the PR's intent. Push to the same branch."
+                    ),
+                    risk="low",
+                    proposer_role="conflict_resolution",
+                    proposer_agent_id=f"conflict_resolution@{rec.project}",
+                    proposer_display_name="Conflict resolver",
+                    status=DecisionStatus.APPROVED,
+                    priority="p2",
+                    expedited=True,
+                    requested_by_role="autonomy",
+                    resolved_reason="autonomous: low-risk conflict, owner consented",
+                    resolved_at=datetime.now(tz=UTC),
+                    **{
+                        "existing_pr_number": rec.pr_number,
+                        "existing_pr_branch": rec.branch_name,
+                        "conflict_resolution": True,
+                    },
+                )
+            )
+
+        open_prs = [
+            r
+            for r in runs.list_all()
+            if r.tenant_id == tenant and r.project in by_name and r.pr_state in (None, "open")
+        ]
+        conflicts = {"resolve": 0, "would_resolve": 0, "left_for_owner": 0, "errors": 0}
+        for name in sorted({r.project for r in open_prs}):
+            got_c = handle_conflicts(
+                tenant_id=tenant,
+                records=[r for r in open_prs if r.project == name],
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                mode=autonomy_mode(),
+                planner_risk=_risk,
+                consent=lambda p: consent_state(by_name[p]),
+                frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+                planned_files=_planned,
+                operator_commits=lambda gh, branch: _operator_commits(gh, branch),
+                queue_resolution=_queue_resolution,
+                save=runs.update,
+                record_activity=append_activity,
+                notify=notify,
+                set_notify_failed=_set_failed(name),
+            )
+            for k, v in got_c.items():
+                conflicts[k] += v
+
+        watched = {"green": 0, "red": 0, "waiting": 0, "unknown": 0}
+        for name, m in by_name.items():
+            got = watch_merges(
+                events=activity.read_events(["autonomous_action"], project=name, tenant_id=tenant),
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                record_activity=append_activity,
+                freeze=_freeze,
+                notify=notify,
+                set_notify_failed=_set_failed(m.name),
+            )
+            for k, v in got.items():
+                watched[k] += v
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
-            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}"
+            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"conflicts {conflicts}; post-merge {watched}"
         )
 
     deps = WorkerDeps(

@@ -24,9 +24,10 @@ def ledger_entry(
     run_suffix: str = "",
     error: str | None = None,
     outcome: str | None = None,
+    action: str = "merge",
 ) -> ActivityEntry:
     extra: dict[str, Any] = {
-        "action": "merge",
+        "action": action,
         "outcome": outcome or verdict.outcome,
         "shadow": shadow,
         "pr_number": pr_number,

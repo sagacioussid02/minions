@@ -25,6 +25,9 @@ export type AutonomyRow = {
   notifier_verified_at: string | null;
   test_requested_at: string | null;
   test_attempted_at: string | null;
+  /** Set when CI went red after a crew merge; only the owner lifts it. */
+  frozen_at?: string | null;
+  frozen_reason?: string | null;
 };
 
 /** Same rule as consent_state() in Python. */
@@ -50,8 +53,21 @@ export function testPending(row: AutonomyRow): boolean {
   return Date.parse(row.test_attempted_at) < Date.parse(row.test_requested_at);
 }
 
-export type AutonomyAction = "grant" | "withdraw" | "pause" | "resume" | "test_notifier";
-const ACTIONS: readonly AutonomyAction[] = ["grant", "withdraw", "pause", "resume", "test_notifier"];
+export type AutonomyAction =
+  | "grant"
+  | "withdraw"
+  | "pause"
+  | "resume"
+  | "test_notifier"
+  | "lift_freeze";
+const ACTIONS: readonly AutonomyAction[] = [
+  "grant",
+  "withdraw",
+  "pause",
+  "resume",
+  "test_notifier",
+  "lift_freeze",
+];
 
 export type AutonomyInput = { project: string; action: AutonomyAction };
 
@@ -75,7 +91,9 @@ export async function loadAutonomy(db: Sql, tenantId: string): Promise<AutonomyR
              manifest_json->>'autonomy_paused' AS paused,
              manifest_json->>'notifier_verified_at' AS verified,
              manifest_json->>'notifier_test_requested_at' AS requested,
-             manifest_json->>'notifier_test_attempted_at' AS attempted
+             manifest_json->>'notifier_test_attempted_at' AS attempted,
+             manifest_json->>'autonomy_frozen_at' AS frozen_at,
+             manifest_json->>'autonomy_frozen_reason' AS frozen_reason
       FROM tenant_projects
       WHERE tenant_id = ${tenantId}
       ORDER BY created_at
@@ -88,6 +106,8 @@ export async function loadAutonomy(db: Sql, tenantId: string): Promise<AutonomyR
       verified: string | null;
       requested: string | null;
       attempted: string | null;
+      frozen_at: string | null;
+      frozen_reason: string | null;
     }[];
     return rows.map((r) => ({
       project: r.project,
@@ -98,6 +118,8 @@ export async function loadAutonomy(db: Sql, tenantId: string): Promise<AutonomyR
       notifier_verified_at: r.verified,
       test_requested_at: r.requested,
       test_attempted_at: r.attempted,
+      frozen_at: r.frozen_at,
+      frozen_reason: r.frozen_reason,
     }));
   } catch (err) {
     console.error("[autonomy]", err);
@@ -110,6 +132,7 @@ const SUMMARY: Record<Exclude<AutonomyAction, "test_notifier">, string> = {
   withdraw: "Autonomy consent withdrawn.",
   pause: "Autonomy paused.",
   resume: "Autonomy resumed.",
+  lift_freeze: "Autonomy freeze lifted by the owner.",
 };
 
 /**
@@ -153,6 +176,14 @@ export async function saveAutonomy(
     rows = (await db`
       UPDATE tenant_projects SET manifest_json = manifest_json || '{"autonomy_paused": false}'::jsonb
       WHERE tenant_id = ${key.tenant} AND project = ${key.project}
+      RETURNING manifest_json->>'name' AS name
+    `) as { name: string | null }[];
+  } else if (input.action === "lift_freeze") {
+    rows = (await db`
+      UPDATE tenant_projects SET manifest_json = manifest_json || jsonb_build_object(
+        'autonomy_frozen_at', NULL::text, 'autonomy_frozen_reason', NULL::text)
+      WHERE tenant_id = ${key.tenant} AND project = ${key.project}
+        AND manifest_json->>'autonomy_frozen_at' IS NOT NULL
       RETURNING manifest_json->>'name' AS name
     `) as { name: string | null }[];
   } else {
