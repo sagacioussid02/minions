@@ -195,6 +195,21 @@ export const HeroEventSchema = z
     deep_link_href: z.string().nullable(),
     deep_link_label: z.string().nullable(),
     avatar_seed: z.string(),
+    // Set for an incident, for the founder only (lib/incident-brief.ts).
+    incident: z
+      .object({
+        title: z.string(),
+        state: z.string(),
+        tone: z.enum(["danger", "warn", "ok"]),
+        needsYou: z.boolean(),
+        when: z.string(),
+        affected: z.string(),
+        owner: z.string(),
+        next: z.string(),
+        action: z.object({ label: z.string(), href: z.string() }).nullable(),
+        raw: z.string(),
+      })
+      .optional(),
   })
   .nullable();
 export type HeroEvent = z.infer<typeof HeroEventSchema>;

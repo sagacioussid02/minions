@@ -219,7 +219,7 @@ test("incidents render for the operator in plain words (#274)", () => {
   );
   assert.equal(
     renderer.describe({ ...base, event: "incident_resolved", payload: { summary, resolution: "stopped_occurring" } }),
-    `Incident resolved (stopped happening, no fix merged): ${summary}`,
+    `Stopped on its own: ${summary}`,
   );
 });
 
