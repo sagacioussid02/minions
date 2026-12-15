@@ -143,7 +143,7 @@ def test_the_time_budget_stops_claiming() -> None:
     store = FakeJobStore()
     for name in ("a", "b"):
         store.enqueue(_job(project=name))
-    ticks = iter([0.0, 0.0, 99.0, 99.0])
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 99.0, 99.0])
     report = run_worker_once(
         _deps(store, {JobKind.SCRUM: lambda j: None}, monotonic=lambda: next(ticks)),
         worker_id="w",
@@ -585,3 +585,17 @@ def test_site_check_success_is_quiet_but_its_failure_is_not() -> None:
     store2.enqueue(_job(JobKind.SITE_SENTRY, max_attempts=1))
     run_worker_once(_deps(store2, {JobKind.SITE_SENTRY: boom}, activity=activity), worker_id="w")
     assert [e.event for e in activity] == ["job_dead"]
+
+
+def test_job_events_carry_duration_and_actions_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_RUN_ID", "4242")
+    store = FakeJobStore()
+    store.enqueue(_job())
+    activity: list[ActivityEntry] = []
+    run_worker_once(
+        _deps(store, {JobKind.SCRUM: lambda _j: "ok"}, activity=activity), worker_id="w"
+    )
+    ev = next(a for a in activity if a.event == "job_succeeded")
+    assert ev.extra is not None
+    assert ev.extra["actions_run_id"] == "4242"
+    assert isinstance(ev.extra["duration_seconds"], float)
