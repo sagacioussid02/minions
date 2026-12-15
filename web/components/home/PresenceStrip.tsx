@@ -90,7 +90,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
       {shown.map((e) => (
         <Link
           key={e.agentId}
-          href="/hq/roster"
+          href={`/hq/roster/${encodeURIComponent(e.agentId)}`}
           className="flex min-w-0 items-center gap-2.5 rounded-full border border-[var(--line)] bg-[var(--bg-surface)] py-1.5 pl-1.5 pr-3 transition-colors hover:border-[var(--accent)]/60"
           title={`${e.name} · ${prettyRole(e.role)}${e.project ? ` · ${e.project}` : ""}`}
         >

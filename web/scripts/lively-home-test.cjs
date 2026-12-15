@@ -184,6 +184,42 @@ test("the strip starts with this workspace's crew; idle shared agents wait behin
   assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
 });
 
+test("roster split: never-active seats are dormant, anyone with a record is active (Phase 3)", () => {
+  const ghost = agent({
+    id: "legal@shared",
+    role: "legal",
+    project: null,
+    status: "available",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+  });
+  const worker = agent({ id: "eng@p", status: "available", recent_events: [], in_flight: false });
+  const assigned = agent({
+    id: "qa@p",
+    status: "assigned",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+  });
+  const broke = agent({
+    id: "ops@p",
+    status: "available",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+    errored: true,
+  });
+  const { active, dormant } = lively.splitRoster([ghost, worker, assigned, broke]);
+  assert.deepEqual(active.map((a) => a.id), ["eng@p", "qa@p", "ops@p"]);
+  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared"]);
+  assert.equal(lively.agentHasActivity(ghost), false);
+  assert.equal(lively.agentHasActivity(worker), true);
+});
+
 test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
   const eng = agent({ id: "eng@p", role: "engineer", status: "running", live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" } });
   const po = agent({ id: "po@p", role: "product_owner", status: "available" });

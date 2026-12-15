@@ -1,11 +1,25 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { type AgentState } from "@/lib/schemas";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { AgentLabel } from "@/components/AgentLabel";
+import {
+  presenceLine,
+  presenceStrip,
+  splitRoster,
+  type PresenceEntry,
+} from "@/lib/lively-home";
+
+const STATUS_DOT: Record<PresenceEntry["status"], string> = {
+  running: "var(--state-success)",
+  blocked: "var(--state-danger)",
+  reviewing: "var(--accent)",
+  assigned: "var(--state-warn)",
+  available: "var(--text-muted)",
+};
 
 async function fetchAgents(): Promise<AgentState[]> {
   const r = await fetch("/api/agents", { cache: "no-store" });
@@ -32,6 +46,22 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   const [tierFilter, setTierFilter] = useState<string>("all");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [chatTarget, setChatTarget] = useState<AgentState | null>(null);
+  const [showEveryone, setShowEveryone] = useState(false);
+
+  // Presence lines are time-relative ("posted the scrum notes 40m ago");
+  // a slow local tick keeps them honest between the 15s refetches.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  // The same presence derivation the Home strip renders — one answer to
+  // "what is this agent doing", computed from the same rows.
+  const entriesById = useMemo(
+    () => new Map(presenceStrip(data).map((e) => [e.agentId, e])),
+    [data]
+  );
 
   const projects = useMemo(
     () =>
@@ -72,6 +102,15 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
       });
   }, [data, search, tierFilter, projectFilter]);
 
+  // Default view (#347 Phase 3): the crew that has actually worked.
+  // Never-active seats wait behind "Show everyone" — unless the owner is
+  // explicitly looking (a search or a filter is set), when hiding a match
+  // would read as a bug.
+  const { active, dormant } = useMemo(() => splitRoster(filtered), [filtered]);
+  const looking =
+    search.trim().length > 0 || tierFilter !== "all" || projectFilter !== "all";
+  const shown = looking || showEveryone ? [...active, ...dormant] : active;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -109,10 +148,22 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
         <span className="text-[var(--text-muted)]">
           {filtered.length} of {data.length}
         </span>
+        {dormant.length > 0 && !looking && (
+          <button
+            type="button"
+            onClick={() => setShowEveryone((v) => !v)}
+            aria-expanded={showEveryone}
+            className="rounded-full border border-dashed border-[var(--line)] px-3 py-1 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
+          >
+            {showEveryone
+              ? "Show active crew only"
+              : `Show everyone (+${dormant.length} who haven't acted yet)`}
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {filtered.map((a) => (
+        {shown.map((a) => (
           <Link
             key={a.id}
             href={`/hq/roster/${encodeURIComponent(a.id)}`}
@@ -142,28 +193,29 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
               )}
             </div>
             <div className="flex items-center justify-between gap-2 text-[10px]">
-              <div className="flex items-center gap-2">
-                {a.in_flight ? (
-                  <span className="flex items-center gap-1 text-emerald-300">
-                    <span className="relative inline-flex size-2">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400/50" />
-                      <span className="relative inline-flex size-2 rounded-full bg-emerald-400" />
-                    </span>
-                    in-flight
-                  </span>
-                ) : a.errored ? (
-                  <span className="text-rose-300">errored</span>
-                ) : (
-                  <span className="text-[var(--text-muted)]">idle</span>
-                )}
-                {a.live_run && (
-                  <span className="truncate text-[var(--text-muted)]">
-                    · {a.live_run.crew}
-                    {a.live_run.decision_summary
-                      ? `: "${a.live_run.decision_summary.slice(0, 40)}"`
-                      : ""}
-                  </span>
-                )}
+              <div className="flex min-w-0 items-center gap-1.5">
+                {(() => {
+                  const entry = entriesById.get(a.id);
+                  return (
+                    <>
+                      <span
+                        className={`inline-block size-2 shrink-0 rounded-full ${entry?.status === "running" ? "animate-pulse" : ""}`}
+                        style={{
+                          backgroundColor: a.errored
+                            ? "var(--state-danger)"
+                            : STATUS_DOT[entry?.status ?? "available"],
+                        }}
+                        aria-hidden
+                      />
+                      <span
+                        className="truncate text-[var(--text-muted)]"
+                        title={entry ? presenceLine(entry, nowMs) : undefined}
+                      >
+                        {entry ? presenceLine(entry, nowMs) : "No activity yet"}
+                      </span>
+                    </>
+                  );
+                })()}
               </div>
               <button
                 type="button"
