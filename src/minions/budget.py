@@ -52,6 +52,8 @@ class BudgetState:
     state: State
     # Set while the project is in launch mode (always-busy-crew task 7).
     launch: LaunchBudget | None = None
+    # Why launch work is paused by the operator's daily cap (task 7b), if it is.
+    operator_hold: str | None = None
 
     @property
     def is_throttled(self) -> bool:
@@ -65,6 +67,8 @@ class BudgetState:
 
     def describe(self) -> str:
         """Why, in words. A launch limit names itself instead of the monthly cap."""
+        if self.operator_hold:
+            return self.operator_hold
         if self.launch is not None and (self.launch.held or self.launch.warn):
             return self.launch.describe()
         return (
@@ -111,8 +115,16 @@ def evaluate(
     from minions.launch.budget import launch_budget_for
 
     launch = launch_budget_for(manifest, cost_log_path=cost_log_path, decisions=decisions, now=now)
+    operator_hold: str | None = None
     if launch is not None:
         fraction = max(fraction, launch.fraction, 1.0 if launch.held else 0.0)
+        # The operator's cohort-wide daily cap pauses launch work only; a
+        # project that is not in launch never reaches this line.
+        from minions.launch.operator_cap import pause_reason
+
+        operator_hold = pause_reason(now)
+        if operator_hold:
+            fraction = max(fraction, 1.0)
 
     if fraction >= BREACH_THRESHOLD:
         state: State = "breach"
@@ -127,6 +139,7 @@ def evaluate(
         fraction=fraction,
         state=state,
         launch=launch,
+        operator_hold=operator_hold,
     )
 
 
@@ -216,7 +229,12 @@ class BudgetBreachError(RuntimeError):
     """Raised when the engineer crew is asked to run for a breached project."""
 
     def __init__(self, state: BudgetState) -> None:
-        if state.launch is not None and state.launch.held:
+        if state.operator_hold:
+            msg = (
+                f"{state.project}: launch work is paused because {state.operator_hold}. "
+                "It resumes at the next UTC day or when the operator raises the cap."
+            )
+        elif state.launch is not None and state.launch.held:
             msg = (
                 f"{state.project}: {state.launch.describe()}. Launch spend holds until "
                 "the owner raises the launch budget."

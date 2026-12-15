@@ -119,6 +119,9 @@ Event = Literal[
     "launch_budget_warning",
     "launch_budget_hold",
     "launch_budget_raised",
+    # The operator's cohort-wide daily cap was reached: launch work is paused
+    # everywhere until the next UTC day (operator's feed only).
+    "operator_cap_reached",
 ]
 
 

@@ -204,7 +204,8 @@ export function describe(e: ActivityEvent): string {
       return `${who} weighed in on a leadership question`;
     case "launch_budget_warning":
     case "launch_budget_hold":
-    case "launch_budget_raised": {
+    case "launch_budget_raised":
+    case "operator_cap_reached": {
       // Written by the crew or the owner's own change, with its line already built.
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} updated the launch budget`;
