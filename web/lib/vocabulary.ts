@@ -28,6 +28,8 @@ const EVENT_PHRASES: Record<string, string> = {
   launch_budget_hold: "changed the launch spend hold",
   launch_budget_raised: "changed the launch budget",
   operator_cap_reached: "reached the operator daily cap",
+  autonomy_consent_changed: "changed the autonomy setting",
+  notifier_test: "sent a test notification",
 };
 
 /** A short human phrase for an activity event name. */

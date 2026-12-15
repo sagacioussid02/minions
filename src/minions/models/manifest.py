@@ -344,6 +344,17 @@ class Manifest(BaseModel):
     # raises it, and each change is recorded.
     launch_budget_usd: float | None = Field(default=None, gt=0)
 
+    # Autonomy consent (always-busy-crew task 8). Its own opt-in, separate from
+    # approving a sprint: off until the owner grants it, 30 days, then asks
+    # again. ``autonomy_paused`` is the owner's one-click pause. The notifier
+    # fields record the owner's test notification (autonomy needs one delivered).
+    autonomy_consented_at: datetime | None = None
+    autonomy_expires_at: datetime | None = None
+    autonomy_paused: bool = False
+    notifier_test_requested_at: datetime | None = None
+    notifier_test_attempted_at: datetime | None = None
+    notifier_verified_at: datetime | None = None
+
     risk_thresholds: dict[str, Any] | None = None
 
     dossier: DossierConfig = Field(default_factory=DossierConfig)
