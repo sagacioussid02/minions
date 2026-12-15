@@ -37,6 +37,7 @@ def _inputs(**kw: Any) -> GateInputs:
         "ci_conclusion": "success",
         "labels": [],
         "owner_must_merge": False,
+        "budget_ok": True,
     }
     base.update(kw)
     return GateInputs(**base)
@@ -61,7 +62,7 @@ def test_mode_env() -> None:
 
 def test_off_and_on_never_report_would_merge() -> None:
     assert evaluate(_inputs(mode="off")).outcome == "left_for_owner"
-    # `on` is not buildable yet: deferred gates (consent, budget, notifier) block it.
+    # `on` is not buildable yet: deferred gates (consent, notifier) block it.
     assert evaluate(_inputs(mode="on")).outcome == "left_for_owner"
 
 
@@ -178,6 +179,7 @@ def test_shadow_pass_records_would_merge_once_and_never_merges() -> None:
         "save": saved.append,
         "record_activity": events.append,
         "mode": "shadow",
+        "budget_ok": lambda _p: True,
     }
     r1 = shadow_pass(**kw)
     r2 = shadow_pass(**kw)  # unchanged PR: no second ledger entry

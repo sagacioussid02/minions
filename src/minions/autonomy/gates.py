@@ -38,7 +38,7 @@ class GateInputs:
     owner_must_merge: bool
     freeze_active: bool | None = False
     scope_mismatch: bool | None = None  # None: no planned scope recorded yet
-    budget_ok: bool | None = None  # None: not built until task 7
+    budget_ok: bool | None = None  # None: unreadable, which fails the gate
     notifier_verified: bool | None = None  # None: not built until task 8
     extra_globs: Sequence[str] = ()
 
@@ -146,9 +146,13 @@ def evaluate(i: GateInputs) -> Verdict:
 
     # 9. budget ok and the operator cohort cap not reached
     if i.budget_ok is None:
-        gates.append(Gate("budget", True, "not enforced until task 7", deferred=True))
+        gates.append(Gate("budget", False, "budget state could not be read"))
     else:
-        gates.append(Gate("budget", i.budget_ok, "ok" if i.budget_ok else "over"))
+        gates.append(
+            Gate(
+                "budget", i.budget_ok, "ok" if i.budget_ok else "over a budget or the operator cap"
+            )
+        )
 
     # 10. no secret pattern in the diff
     if files is None:

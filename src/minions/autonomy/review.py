@@ -43,6 +43,7 @@ def shadow_pass(
     record_activity: Callable[[ActivityEntry], None],
     mode: Mode,
     extra_globs: Callable[[str], list[str]] = lambda _p: [],
+    budget_ok: Callable[[str], bool | None] = lambda _p: None,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -72,6 +73,7 @@ def shadow_pass(
                     ci_conclusion=ci,
                     labels=list(pr.labels),
                     owner_must_merge=rec.owner_must_merge,
+                    budget_ok=_safe(budget_ok, rec.project),
                     extra_globs=extra_globs(rec.project),
                 )
             )

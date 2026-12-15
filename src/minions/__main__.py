@@ -154,6 +154,17 @@ def launch_report(
         typer.echo(render_text(reports))
 
 
+@launch_app.command("cap")
+def launch_cap() -> None:
+    """The operator's daily cap and today's cohort total. Read-only."""
+    from minions.launch.operator_cap import status
+
+    s = status(use_cache=False)
+    typer.echo(s.line())
+    if s.error:
+        typer.echo(f"could not read the day's total ({s.error})")
+
+
 console = Console()
 
 
@@ -2142,6 +2153,13 @@ def worker(
             decision_store=_store(),  # type: ignore[arg-type]
         )
 
+    def _budget_ok(manifest: Any) -> bool:
+        # Gate 9: the project's budget is ok and the operator's cap is not reached.
+        from minions.budget import evaluate as evaluate_budget
+        from minions.launch.operator_cap import pause_reason
+
+        return evaluate_budget(manifest).state == "ok" and pause_reason() is None
+
     def _pr_review(tenant_id: UUID) -> str:
         from minions.activity import append as append_activity
         from minions.autonomy.gates import autonomy_mode
@@ -2178,6 +2196,7 @@ def worker(
             save=runs.update,
             record_activity=append_activity,
             mode=autonomy_mode(),
+            budget_ok=lambda p: _budget_ok(manifests[p]),
         )
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "

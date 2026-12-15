@@ -27,6 +27,7 @@ const EVENT_PHRASES: Record<string, string> = {
   launch_budget_warning: "reached 70% of the launch budget",
   launch_budget_hold: "changed the launch spend hold",
   launch_budget_raised: "changed the launch budget",
+  operator_cap_reached: "reached the operator daily cap",
 };
 
 /** A short human phrase for an activity event name. */

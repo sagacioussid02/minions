@@ -616,6 +616,10 @@ def _watch_launch_budgets(
     for m in launch:
         with suppress(Exception):
             watch(m, decisions=decisions)
+    with suppress(Exception):
+        from minions.launch.operator_cap import announce, status
+
+        announce(status())
 
 
 def _ledger_reader(d: Decision) -> Callable[[], list[Any]]:
