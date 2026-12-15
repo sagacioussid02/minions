@@ -44,6 +44,8 @@ def shadow_pass(
     mode: Mode,
     extra_globs: Callable[[str], list[str]] = lambda _p: [],
     budget_ok: Callable[[str], bool | None] = lambda _p: None,
+    consent: Callable[[str], str | None] = lambda _p: None,
+    notifier_verified: Callable[[str], bool | None] = lambda _p: None,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -74,6 +76,8 @@ def shadow_pass(
                     labels=list(pr.labels),
                     owner_must_merge=rec.owner_must_merge,
                     budget_ok=_safe(budget_ok, rec.project),
+                    consent=_safe(consent, rec.project),
+                    notifier_verified=_safe(notifier_verified, rec.project),
                     extra_globs=extra_globs(rec.project),
                 )
             )

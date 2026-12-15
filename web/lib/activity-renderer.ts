@@ -205,7 +205,9 @@ export function describe(e: ActivityEvent): string {
     case "launch_budget_warning":
     case "launch_budget_hold":
     case "launch_budget_raised":
-    case "operator_cap_reached": {
+    case "operator_cap_reached":
+    case "autonomy_consent_changed":
+    case "notifier_test": {
       // Written by the crew or the owner's own change, with its line already built.
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} updated the launch budget`;

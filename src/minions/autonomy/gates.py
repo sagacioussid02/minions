@@ -39,7 +39,8 @@ class GateInputs:
     freeze_active: bool | None = False
     scope_mismatch: bool | None = None  # None: no planned scope recorded yet
     budget_ok: bool | None = None  # None: unreadable, which fails the gate
-    notifier_verified: bool | None = None  # None: not built until task 8
+    notifier_verified: bool | None = None  # None: not read (deferred)
+    consent: str | None = None  # "none" | "active" | "expired" | "paused"; None: not read
     extra_globs: Sequence[str] = ()
 
 
@@ -137,12 +138,23 @@ def evaluate(i: GateInputs) -> Verdict:
     else:
         gates.append(Gate("freeze", not i.freeze_active, "frozen" if i.freeze_active else "none"))
 
-    # 8. autonomy is on (shadow records "would merge" and counts as passing)
-    gates.append(
-        Gate("autonomy", i.mode != "off", f"mode {i.mode}", deferred=i.mode == "shadow")
-        if i.mode != "on"
-        else Gate("autonomy", False, "consent control not built until task 8", deferred=True)
-    )
+    # 8. autonomy is on for the project: the kill switch is not off and the owner's
+    # consent is active. Shadow records "would merge" whatever the consent, so the
+    # gate there is informational (deferred); a real merge needs it to pass.
+    if i.mode == "off":
+        gates.append(Gate("autonomy", False, "kill switch is off"))
+    elif i.consent is None:
+        gates.append(Gate("autonomy", False, f"mode {i.mode}, consent unread", deferred=True))
+    else:
+        ok = i.consent == "active"
+        gates.append(
+            Gate(
+                "autonomy",
+                ok,
+                f"mode {i.mode}, consent {i.consent}",
+                deferred=i.mode == "shadow" and not ok,
+            )
+        )
 
     # 9. budget ok and the operator cohort cap not reached
     if i.budget_ok is None:
@@ -164,12 +176,17 @@ def evaluate(i: GateInputs) -> Verdict:
         else:
             gates.append(Gate("secret_scan", not classes, ", ".join(classes) or "clean"))
 
-    # 11. the owner's notifier is proven
+    # 11. the owner's notifier is proven (informational in shadow, required to merge)
     if i.notifier_verified is None:
-        gates.append(Gate("notifier", True, "not verified until task 8", deferred=True))
+        gates.append(Gate("notifier", False, "not read", deferred=True))
     else:
         gates.append(
-            Gate("notifier", i.notifier_verified, "proven" if i.notifier_verified else "unproven")
+            Gate(
+                "notifier",
+                i.notifier_verified,
+                "proven" if i.notifier_verified else "no test notification delivered yet",
+                deferred=i.mode == "shadow" and not i.notifier_verified,
+            )
         )
 
     verdict = Verdict("left_for_owner", risk, gates)

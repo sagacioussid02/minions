@@ -122,6 +122,10 @@ Event = Literal[
     # The operator's cohort-wide daily cap was reached: launch work is paused
     # everywhere until the next UTC day (operator's feed only).
     "operator_cap_reached",
+    # Autonomy consent (task 8): the owner's own change (written by the web app)
+    # and the result of the owner's test notification.
+    "autonomy_consent_changed",
+    "notifier_test",
 ]
 
 
