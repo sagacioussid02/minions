@@ -133,4 +133,15 @@ def planning_directive(s: LaunchSettings, *, stage: str | None) -> str:
             "The repo already runs: spread the items across hardening, security, tests and "
             "enhancements rather than building new foundations."
         )
+    elif stage == "fresh":
+        lines.append(
+            'Order the work in waves and set an integer "wave" on every item: wave 1 is the '
+            "foundation (scaffold, run instructions, CI, tests, deploy), wave 2 is the core "
+            "flow the owner's brief describes, wave 3 and later is secondary features, docs "
+            "and hardening. Cite the brief in the rationale of every item it motivates."
+        )
+    lines.append(
+        'Set "files" on every item to the repo paths it will change: items in the same wave '
+        "run in parallel only when their files do not overlap, so name them honestly."
+    )
     return " ".join(lines)
