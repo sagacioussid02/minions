@@ -918,6 +918,7 @@ def run_pr_review_loop(
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
+                    and not record.owner_must_merge
                     and ci_conclusion == "success"
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)

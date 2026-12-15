@@ -105,6 +105,11 @@ class EngineerRunRecord(BaseModel):
     merge_blocked_reason: str | None = None
     human_handoff_posted_at: datetime | None = None
     conflict_resolution_queued_at: datetime | None = None
+    # "<head>:<base>" of the last merge the crew could not do, so it is not
+    # retried (or paid for) until one side moves.
+    conflict_blocked_key: str | None = None
+    # Set once the model has resolved a conflict here: a person merges it.
+    owner_must_merge: bool = False
     superseded_by_pr_url: str | None = None
     superseded_at: datetime | None = None
 
