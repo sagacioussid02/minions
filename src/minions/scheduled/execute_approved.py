@@ -279,6 +279,10 @@ def run_execute_approved(
                     tenant_id=decision.tenant_id,
                 )
                 cap = manifests_by_key.get((decision.tenant_id, decision.project))
+                if cap is not None:
+                    from minions.launch.mode import effective_manifest
+
+                    cap = effective_manifest(cap, store)
                 cap_value = cap.flow_control.max_open_prs if cap is not None else 5
                 if open_prs >= cap_value:
                     outcomes.append(

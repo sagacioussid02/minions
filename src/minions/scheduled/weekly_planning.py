@@ -355,6 +355,15 @@ def run_weekly_planning(
                     merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
                     planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
             brief = brief_guidance(manifest)
+            launch = None
+            if manifest.launch_eligible:
+                from minions.launch.mode import planning_directive, settings_for_manifest
+
+                with suppress(Exception):
+                    launch = settings_for_manifest(manifest, store.list_all())
+                if launch is not None:
+                    directive = planning_directive(launch, stage=manifest.stage)
+                    brief = "\n\n".join(x for x in (directive, brief) if x)
             if brief:
                 merged = "\n\n".join(x for x in (planning_manifest.planning_guidance, brief) if x)
                 planning_manifest = planning_manifest.model_copy(
@@ -371,6 +380,8 @@ def run_weekly_planning(
                         store, manifest, runs=engineer_runs_store
                     ),
                     ref_lookup=_ref_lookup(gh),
+                    max_items=launch.max_plan_items if launch is not None else None,
+                    exempt_small=launch is not None and manifest.stage == "fresh",
                     # #328: premises are checked against what prior sprints
                     # came to and what the repo's files say.
                     plan_facts=PlanFacts(

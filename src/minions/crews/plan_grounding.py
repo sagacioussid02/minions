@@ -436,7 +436,9 @@ def small_repo_violations(plan: StructuredSprintPlan) -> list[Violation]:
     return out
 
 
-def cap_items(plan: StructuredSprintPlan, cap: int) -> tuple[StructuredSprintPlan, list[str]]:
+def cap_items(
+    plan: StructuredSprintPlan, cap: int, *, why: str = "a small repo"
+) -> tuple[StructuredSprintPlan, list[str]]:
     """Keep the first ``cap`` items in section order; name the rest."""
     kept = 0
     update: dict[str, list[PlanItem]] = {}
@@ -448,6 +450,6 @@ def cap_items(plan: StructuredSprintPlan, cap: int) -> tuple[StructuredSprintPla
                 keep.append(item)
                 kept += 1
             else:
-                dropped.append(f'"{item.title}" (over the {cap}-item cap for a small repo)')
+                dropped.append(f'"{item.title}" (over the {cap}-item cap for {why})')
         update[section] = keep
     return (plan.model_copy(update=update), dropped) if dropped else (plan, [])

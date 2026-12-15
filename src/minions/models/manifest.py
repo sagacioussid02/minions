@@ -336,6 +336,9 @@ class Manifest(BaseModel):
     stage_evidence: list[StageEvidenceItem] = Field(default_factory=list)
     launch_brief: LaunchBrief | None = None
     launch_eligible: bool = False
+    # The owner can switch launch mode off early, or extend it by one sprint.
+    launch_mode: Literal["auto", "off"] = "auto"
+    launch_extended: bool = False
 
     risk_thresholds: dict[str, Any] | None = None
 

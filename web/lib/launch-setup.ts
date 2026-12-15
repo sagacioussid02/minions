@@ -44,7 +44,16 @@ export const SIGNAL_LABEL: Record<string, string> = {
 
 export const MAX_BRIEF = 600;
 
-export type SetupInput = { project: string; stage?: Stage; goal?: string; poc_means?: string };
+export type SetupInput = {
+  project: string;
+  stage?: Stage;
+  goal?: string;
+  poc_means?: string;
+  /** Turn launch mode off early ("off") or back to its own course ("auto"). */
+  launch_mode?: "auto" | "off";
+  /** Run one more launch sprint after sprint 3. */
+  extend?: true;
+};
 
 /** Validate an owner's answer. Returns null when it is not a usable one. */
 export function parseSetupInput(raw: unknown): SetupInput | null {
@@ -62,7 +71,23 @@ export function parseSetupInput(raw: unknown): SetupInput | null {
       out[k] = (r[k] as string).trim().slice(0, MAX_BRIEF);
     }
   }
-  if (out.stage === undefined && out.goal === undefined && out.poc_means === undefined) return null;
+  if (r.launch_mode !== undefined) {
+    if (r.launch_mode !== "auto" && r.launch_mode !== "off") return null;
+    out.launch_mode = r.launch_mode;
+  }
+  if (r.extend !== undefined) {
+    if (r.extend !== true) return null;
+    out.extend = true;
+  }
+  if (
+    out.stage === undefined &&
+    out.goal === undefined &&
+    out.poc_means === undefined &&
+    out.launch_mode === undefined &&
+    out.extend === undefined
+  ) {
+    return null;
+  }
   return out;
 }
 
@@ -133,6 +158,8 @@ export async function saveLaunchSetup(db: Sql, tenantId: string, input: SetupInp
     patch.stage = input.stage;
     patch.stage_source = "owner";
   }
+  if (input.launch_mode) patch.launch_mode = input.launch_mode;
+  if (input.extend) patch.launch_extended = true;
   const briefTouched = input.goal !== undefined || input.poc_means !== undefined;
   const rows = (await db`
     UPDATE tenant_projects
