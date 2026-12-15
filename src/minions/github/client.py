@@ -849,12 +849,17 @@ class GitHubClient:
         pr = self.get_pull_request(number)
         if not pr.head_sha:
             return None, None
+        return self.get_commit_check_status(pr.head_sha)
+
+    def get_commit_check_status(self, sha: str) -> tuple[str | None, str | None]:
+        """``(conclusion, details_url)`` for the CI on one commit, aggregated as
+        in ``get_pr_check_status`` (used for a merge commit on the default branch)."""
         # Best-effort read. The head SHA can disappear from the repo (force-push,
         # rebase, branch deleted before sweep) and the check-runs endpoint also
         # 403s on some private-repo + token combinations. Either way, "unknown"
         # is the right answer — the sweep should not error on a stale PR.
         try:
-            r = self._request("GET", f"/repos/{self.repo}/commits/{pr.head_sha}/check-runs")
+            r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/check-runs")
         except GitHubError as e:
             if e.status_code in {403, 404, 422}:
                 return None, None
@@ -946,6 +951,8 @@ def _normalize_pull_request(item: dict[str, Any]) -> PullRequest:
         merged_at=item.get("merged_at"),
         closed_at=item.get("closed_at"),
         mergeable_state=item.get("mergeable_state"),
+        merge_commit_sha=item.get("merge_commit_sha"),
+        node_id=item.get("node_id"),
         labels=[
             str(lbl.get("name"))
             for lbl in (item.get("labels") or [])

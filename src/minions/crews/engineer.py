@@ -181,6 +181,10 @@ def _branch_has_operator_commits(github: GitHubClient, branch: str) -> bool:
     return False
 
 
+# The autonomy conflict step asks the same question before queueing a resolution.
+branch_has_operator_commits = _branch_has_operator_commits
+
+
 def is_forbidden_path(path: str) -> bool:
     # Normalize without stripping the leading dot of dotfiles like '.env'.
     p = path.lower()

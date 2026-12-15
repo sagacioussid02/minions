@@ -110,3 +110,18 @@ test("a test request is not a consent change and a missing project records nothi
   assert.equal(await au.saveAutonomy(none.db, "t1", { project: "x", action: "grant" }, "u"), false);
   assert.ok(!none.calls.some((c) => c.text.includes("INSERT INTO activity_log")));
 });
+
+test("lifting a freeze clears it, only where it is set, and is recorded as a consent change", async () => {
+  const parsed = au.parseAutonomyInput({ project: "p", action: "lift_freeze" });
+  assert.equal(parsed.action, "lift_freeze");
+  assert.equal(parsed.project, "p");
+  const l = fakeDb(true);
+  assert.equal(await au.saveAutonomy(l.db, "t1", { project: "p", action: "lift_freeze" }, "u"), true);
+  const upd = l.calls.find((c) => c.text.includes("UPDATE")).text;
+  assert.match(upd, /autonomy_frozen_at/);
+  assert.match(upd, /autonomy_frozen_at' IS NOT NULL/);
+  assert.match(upd, /tenant_id = /);
+  assert.ok(l.calls.some((c) => c.text.includes("INSERT INTO activity_log")));
+  const none = fakeDb(false);
+  assert.equal(await au.saveAutonomy(none.db, "t1", { project: "p", action: "lift_freeze" }, "u"), false);
+});

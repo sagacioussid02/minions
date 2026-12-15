@@ -107,6 +107,8 @@ class TenantInput:
     tenant_id: UUID
     approved_unexecuted: int = 0
     unmerged_runs: int = 0
+    # Crew merges from the last day whose post-merge CI check has not been recorded.
+    postmerge_pending: int = 0
 
 
 @dataclass
@@ -382,20 +384,22 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
                 now=now,
             )
-        if t.unmerged_runs > 0:
+        if t.unmerged_runs > 0 or t.postmerge_pending > 0:
             last = store.last_finished(t.tenant_id, JobKind.PR_SYNC)
-            _ensure(
-                store,
-                report,
-                tenant_id=t.tenant_id,
-                project=None,
-                kind=JobKind.PR_SYNC,
-                dedupe_key=pr_sync_key(t.tenant_id),
-                due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
-                now=now,
-            )
-            # The crew reviews open PRs and the autonomy gates run in shadow
-            # mode. It never merges (always-busy-crew task 3).
+            if t.unmerged_runs > 0:
+                _ensure(
+                    store,
+                    report,
+                    tenant_id=t.tenant_id,
+                    project=None,
+                    kind=JobKind.PR_SYNC,
+                    dedupe_key=pr_sync_key(t.tenant_id),
+                    due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                    now=now,
+                )
+            # The crew reviews open PRs and the autonomy gates run (shadow
+            # unless the operator switched autonomy on). The same job checks CI
+            # on the merge commit of a crew merge, so it also runs while one waits.
             last_review = store.last_finished(t.tenant_id, JobKind.PR_REVIEW)
             _ensure(
                 store,
@@ -572,6 +576,25 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         unmerged = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT a.tenant_id, COUNT(*)
+            FROM activity_log a
+            WHERE a.event = 'autonomous_action'
+              AND a.payload->>'action' = 'merge'
+              AND a.payload->>'outcome' = 'merge'
+              AND a.payload->>'shadow' = 'false'
+              AND a.ts > NOW() - INTERVAL '24 hours'
+              AND NOT EXISTS (
+                  SELECT 1 FROM activity_log b
+                  WHERE b.tenant_id = a.tenant_id AND b.event = 'autonomous_action'
+                    AND b.payload->>'action' = 'post_merge_check'
+                    AND b.decision_id = a.decision_id
+              )
+            GROUP BY a.tenant_id
+            """
+        )
+        postmerge = {r[0]: int(r[1]) for r in cur.fetchall()}
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -606,6 +629,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
             tenant_id=tid,
             approved_unexecuted=approved.get(tid, 0),
             unmerged_runs=unmerged.get(tid, 0),
+            postmerge_pending=postmerge.get(tid, 0),
         )
         for tid in tenant_ids
     ]

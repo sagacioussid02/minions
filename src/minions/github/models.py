@@ -42,6 +42,10 @@ class PullRequest(BaseModel):
     merged_at: str | None = None  # ISO 8601 string from GitHub
     closed_at: str | None = None
     mergeable_state: str | None = None
+    # The merge commit on the base branch once merged, and GitHub's node id
+    # (needed to open a revert PR).
+    merge_commit_sha: str | None = None
+    node_id: str | None = None
     labels: list[str] = []
 
 
