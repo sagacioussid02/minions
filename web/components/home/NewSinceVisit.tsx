@@ -1,9 +1,18 @@
 "use client";
 
 import { useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { River } from "@/components/river/River";
 import { LAST_VISIT_KEY } from "@/lib/lively-home";
 import type { ActivityEvent } from "@/lib/schemas";
+
+type EventsResponse = { events: ActivityEvent[] };
+
+async function fetchEvents(): Promise<EventsResponse> {
+  const r = await fetch("/api/events?limit=200", { cache: "no-store" });
+  if (!r.ok) throw new Error("events fetch failed");
+  return r.json();
+}
 
 /**
  * Records this visit as the watermark for the next one: localStorage is
@@ -26,14 +35,14 @@ export function VisitMarker() {
 
 /**
  * The activity feed, with a "new since your last visit" banner (#347
- * Phase 1). The watermark lives in localStorage — there is no server-side
- * visit record — so it is per-browser, and the digest heading says so.
+ * Phase 1; live count since Phase 2). The watermark lives in localStorage
+ * — there is no server-side visit record — so it is per-browser, and the
+ * digest heading says so.
  *
- * The River itself is untouched and renders exactly as before. The banner
- * count comes from digestSince()'s watermark over the same server-rendered
- * event list the River starts from, so the banner and the digest always
- * agree. (River groups events internally and exposes no per-row anchors,
- * so the marker is a banner above the feed, not a divider inside it.)
+ * The banner count and the River read the same ["events", "live"] query
+ * (one fetch, shared with the River's own poll), so the count updates as
+ * new events land and always agrees with what the feed shows. Events
+ * newer than the watermark are also highlighted inside the feed itself.
  */
 export function NewSinceVisit({
   initial,
@@ -43,10 +52,17 @@ export function NewSinceVisit({
   /** From digestSince(): the newest event NOT counted as new, if any. */
   watermarkEventId: number | null;
 }) {
+  const { data } = useQuery({
+    queryKey: ["events", "live"],
+    queryFn: fetchEvents,
+    initialData: { events: initial },
+    refetchInterval: 30_000,
+  });
+  const events = data?.events ?? initial;
   const newCount =
     watermarkEventId === null
       ? 0
-      : initial.filter((e) => e.id > watermarkEventId).length;
+      : events.filter((e) => e.id > watermarkEventId).length;
 
   return (
     <>
@@ -59,7 +75,7 @@ export function NewSinceVisit({
           newest are at the top of the feed below.
         </div>
       )}
-      <River initial={initial} />
+      <River initial={initial} highlightAfterId={watermarkEventId} />
     </>
   );
 }

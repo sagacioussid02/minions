@@ -15,7 +15,6 @@ import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import {
   digestSince,
   instructedProjects,
-  presenceStrip,
   LAST_VISIT_KEY,
   type ProjectGuidance,
 } from "@/lib/lively-home";
@@ -78,7 +77,6 @@ export default async function Home({
   ]);
   const site = siteTile(siteHealth, sentryTargets);
   const digest = digestSince(awayEvents, needsYou, cost, siteHealth, lastVisit);
-  const presence = presenceStrip(agents);
   const instructed = instructedProjects(guidanceRows);
 
   return (
@@ -109,8 +107,17 @@ export default async function Home({
           {/* #347 Phase 1: the lively Home. The digest answers "what
               changed", the presence strip "who is doing what", then the
               needs-you strip (#243) and the feed, exactly as before. */}
-          <AwayDigest digest={digest} firstVisit={lastVisit === null} />
-          <PresenceStrip entries={presence} />
+          <AwayDigest
+            initialDigest={digest}
+            initialEvents={awayEvents}
+            initialCost={cost}
+            initialHeadline={headline}
+            initialQuestions={questions}
+            initialSite={{ ...siteHealth, targets: sentryTargets }}
+            sinceIso={lastVisit}
+            firstVisit={lastVisit === null}
+          />
+          <PresenceStrip initialAgents={agents} />
           {/* #243: what needs the owner first, then what happened; the crew
               roster and meetings are reference material, so they fold away. */}
           <NeedsYouStrip
