@@ -151,6 +151,21 @@ test("a paused project shows paused on its idle lanes, but working work still sh
   assert.equal(row(rows, "devops").idle.reason, "paused");
 });
 
+test("a launch budget hold shows on idle lanes, never over work that is going on", () => {
+  const rows = lanes.buildLaneRows({
+    ...empty,
+    budgetHeld: true,
+    tasks: [{ project: "p", category: "bug", owner_role: "engineer", title: "Fix x", status: "in_progress", updated_at: ago(1) }],
+  });
+  assert.equal(row(rows, "bug").state, "working");
+  const idle = row(rows, "devops");
+  assert.equal(idle.idle.reason, "budget_hold");
+  assert.equal(lanes.laneLine(idle, NOW.getTime()), "Waiting: launch spend is on hold");
+  assert.equal(row(lanes.buildLaneRows({ ...empty, budgetHeld: false }), "devops").idle.reason, "never_swept");
+  // paused outranks the hold: the owner's own pause is the stronger statement
+  assert.equal(row(lanes.buildLaneRows({ ...empty, paused: true, budgetHeld: true }), "devops").idle.reason, "paused");
+});
+
 test("the TypeScript mapping matches the Python one", () => {
   const py = fs.readFileSync(path.join(__dirname, "../../src/minions/lanes/model.py"), "utf8");
   const block = py.slice(py.indexOf("COLLECTOR_LANE"), py.indexOf("}", py.indexOf("COLLECTOR_LANE")));
@@ -182,7 +197,7 @@ test("every read is scoped to the tenant", async () => {
     return [];
   };
   assert.deepEqual(JSON.parse(JSON.stringify(await lanes.loadLaneBoard(db, "tenant-a"))), []);
-  assert.equal(seen.length, 6);
+  assert.equal(seen.length, 7);
   for (const s of seen) {
     assert.match(s.q, /tenant_id = \?/);
     assert.ok(s.values.includes("tenant-a"));
