@@ -156,6 +156,10 @@ def gather(
     """Read the stores and assess one project. Never raises."""
     from minions.war_room.priority import live_room_for, tenant_for
 
+    if decision_store is not None:
+        from minions.launch.mode import effective_manifest
+
+        manifest = effective_manifest(manifest, decision_store)
     cfg = manifest.initiative
     tenant = tenant_for(manifest.tenant_id)
     if tenant is None:

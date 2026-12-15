@@ -39,6 +39,15 @@ test("an empty or project-less answer is rejected", () => {
   assert.equal(ls.parseSetupInput({ project: "p", goal: 5 }), null);
 });
 
+test("the owner can turn launch off or extend it, and nothing else is accepted", () => {
+  assert.deepEqual({ ...ls.parseSetupInput({ project: "p", launch_mode: "off" }) }, { project: "p", launch_mode: "off" });
+  assert.deepEqual({ ...ls.parseSetupInput({ project: "p", extend: true }) }, { project: "p", extend: true });
+  assert.equal(ls.parseSetupInput({ project: "p", launch_mode: "maybe" }), null);
+  assert.equal(ls.parseSetupInput({ project: "p", extend: false }), null);
+  const src = fs.readFileSync(path.join(__dirname, "../lib/launch-setup.ts"), "utf8");
+  assert.match(src, /patch\.launch_extended = true/);
+});
+
 test("the brief is trimmed and capped", () => {
   const out = ls.parseSetupInput({ project: "p", goal: "  hi  ", poc_means: "x".repeat(900) });
   assert.equal(out.goal, "hi");

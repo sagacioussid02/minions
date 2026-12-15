@@ -181,6 +181,8 @@ def run_planning_crew(
     ref_lookup: RefLookup | None = None,
     war_room: WarRoom | None = None,
     plan_facts: PlanFacts | None = None,
+    max_items: int | None = None,
+    exempt_small: bool = False,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -302,7 +304,9 @@ def run_planning_crew(
     except ValueError as exc:
         logger.warning("invalid sprint plan for %s: %s", project, exc)
         structured_plan = None
-    small = profile is not None and profile.is_small
+    # A fresh launch project has little documented because it has little code:
+    # the owner's brief is the work, so the small-repo cap does not apply.
+    small = profile is not None and profile.is_small and not exempt_small
     composition_violations = []
     if structured_plan is None:
         composition_violations.append("the sprint is not valid structured JSON")
@@ -370,6 +374,11 @@ def run_planning_crew(
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
         if small:
             structured_plan, over = cap_items(structured_plan, SMALL_REPO_CAP)
+            dropped += over
+        if max_items is not None:
+            structured_plan, over = cap_items(
+                structured_plan, max_items, why="the launch sprint cap"
+            )
             dropped += over
         if dropped:
             logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
