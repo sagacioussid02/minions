@@ -1971,6 +1971,7 @@ def worker(
         make_initiative_handler,
         make_planning_handler,
         make_po_judgment_handler,
+        make_pr_review_handler,
         make_pr_sync_handler,
         make_scrum_handler,
         make_site_sentry_handler,
@@ -2141,9 +2142,52 @@ def worker(
             decision_store=_store(),  # type: ignore[arg-type]
         )
 
+    def _pr_review(tenant_id: UUID) -> str:
+        from minions.activity import append as append_activity
+        from minions.autonomy.gates import autonomy_mode
+        from minions.autonomy.review import shadow_pass
+        from minions.scheduled import run_pr_review_loop
+
+        runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        manifests = {
+            key: m
+            for key, m in load_active_manifests(PROJECTS_DIR).items()
+            if m.tenant_id == str(tenant_id)
+        }
+        # Review only: allow_merge=False. The gates below record what the
+        # crew would do; nothing on this path merges.
+        loop = run_pr_review_loop(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=runs,  # type: ignore[arg-type]
+            open_github_client=_open_github_client,
+            api_key=api_key,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            allow_merge=False,
+        )
+
+        def _risk(decision_id: str) -> str:
+            d = _store().get(decision_id)
+            return str(d.risk) if d is not None else "high"
+
+        shadow = shadow_pass(
+            tenant_id=str(tenant_id),
+            records=[r for r in runs.list_all() if r.project in manifests],
+            open_github=lambda p: _open_github_client(manifests[p], required=False),
+            planner_risk=_risk,
+            save=runs.update,
+            record_activity=append_activity,
+            mode=autonomy_mode(),
+        )
+        return (
+            f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
+            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}"
+        )
+
     deps = WorkerDeps(
         store=store,
         handlers={
+            JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
             JobKind.WEEKLY_PLANNING: make_planning_handler(
                 run_planning=_plan,
                 pending_proposal=pending_sprint_proposal,

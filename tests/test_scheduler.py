@@ -350,3 +350,12 @@ def test_the_founder_is_never_scheduled() -> None:
     store = FakeJobStore()
     materialize_jobs(store, SchedulerInputs(), NOW)
     assert store.all() == []
+
+
+def test_pr_review_is_materialized_with_pr_sync_and_never_without_open_prs() -> None:
+    store = FakeJobStore()
+    materialize_jobs(store, _inputs(tenants=[TenantInput(tenant_id=A, unmerged_runs=1)]), NOW)
+    assert len(_active(store, JobKind.PR_REVIEW, None)) == 1
+    store2 = FakeJobStore()
+    materialize_jobs(store2, _inputs(tenants=[TenantInput(tenant_id=B)]), NOW)
+    assert _active(store2, JobKind.PR_REVIEW, None) == []

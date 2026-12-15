@@ -108,6 +108,9 @@ Event = Literal[
     "question_withdrawn",
     "question_judgment_queued",
     "question_dropped",
+    # The crew merged (or, in shadow mode, would have merged) a PR on its own,
+    # with every gate and its result (always-busy-crew autonomy).
+    "autonomous_action",
 ]
 
 

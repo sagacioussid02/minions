@@ -414,6 +414,19 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
     return handle
 
 
+def make_pr_review_handler(*, review: Callable[[UUID], str]) -> Handler:
+    """Review the tenant's open PRs and run the gates in shadow mode.
+
+    This handler has no merge path: ``review`` reviews and records ledger
+    entries, and merging is a later task that needs a consenting tenant.
+    """
+
+    def handle(job: Job) -> str | None:
+        return review(job.tenant_id)
+
+    return handle
+
+
 def make_site_sentry_handler(
     *,
     run: Callable[[UUID, str], str],

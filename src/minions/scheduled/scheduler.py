@@ -47,6 +47,7 @@ from minions.jobs.models import (
     JobStatus,
     execute_sweep_key,
     initiative_key,
+    pr_review_key,
     pr_sync_key,
     ritual_key,
     site_sentry_key,
@@ -356,6 +357,19 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 kind=JobKind.PR_SYNC,
                 dedupe_key=pr_sync_key(t.tenant_id),
                 due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                now=now,
+            )
+            # The crew reviews open PRs and the autonomy gates run in shadow
+            # mode. It never merges (always-busy-crew task 3).
+            last_review = store.last_finished(t.tenant_id, JobKind.PR_REVIEW)
+            _ensure(
+                store,
+                report,
+                tenant_id=t.tenant_id,
+                project=None,
+                kind=JobKind.PR_REVIEW,
+                dedupe_key=pr_review_key(t.tenant_id),
+                due=(last_review.run_at + SAFETY_NET_INTERVAL) if last_review else now,
                 now=now,
             )
 

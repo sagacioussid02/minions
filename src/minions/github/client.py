@@ -940,4 +940,9 @@ def _normalize_pull_request(item: dict[str, Any]) -> PullRequest:
         merged_at=item.get("merged_at"),
         closed_at=item.get("closed_at"),
         mergeable_state=item.get("mergeable_state"),
+        labels=[
+            str(lbl.get("name"))
+            for lbl in (item.get("labels") or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        ],
     )
