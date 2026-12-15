@@ -12,6 +12,8 @@ type Form = {
   description: string;
   weeklyBudgetUsd: number;
   monthlyBudgetUsd: number;
+  goal: string;
+  pocMeans: string;
 };
 
 const input =
@@ -28,6 +30,8 @@ export function StepManifest({ repos }: { repos: PickedRepo[] }) {
       description: "",
       weeklyBudgetUsd: 25,
       monthlyBudgetUsd: 100,
+      goal: "",
+      pocMeans: "",
     })),
   );
   const [busy, setBusy] = useState(false);
@@ -102,6 +106,27 @@ export function StepManifest({ repos }: { repos: PickedRepo[] }) {
                     onChange={(e) => update(i, { monthlyBudgetUsd: Number(e.target.value) })}
                   />
                 </div>
+              </div>
+              <div>
+                <label className={labelCls}>What should it do? (optional)</label>
+                <textarea
+                  className={input}
+                  rows={2}
+                  maxLength={600}
+                  value={f.goal}
+                  placeholder="One to three lines. A new, mostly empty repo needs this most."
+                  onChange={(e) => update(i, { goal: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>What would you show someone to call it a POC? (optional)</label>
+                <textarea
+                  className={input}
+                  rows={2}
+                  maxLength={600}
+                  value={f.pocMeans}
+                  onChange={(e) => update(i, { pocMeans: e.target.value })}
+                />
               </div>
               <div className="text-[11px] text-[var(--text-muted)]">
                 default branch: <code>{f.defaultBranch}</code>

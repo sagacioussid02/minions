@@ -11,6 +11,7 @@ import { InstructionsCard } from "@/components/home/InstructionsCard";
 import { HealthEvidence } from "@/components/home/HealthEvidence";
 import { PendingDecisions } from "@/components/home/PendingDecisions";
 import { LaneBoard } from "@/components/home/LaneBoard";
+import { LaunchSetupCard } from "@/components/home/LaunchSetupCard";
 import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
@@ -18,6 +19,7 @@ import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import { digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import { listPendingApprovals } from "@/lib/decisions-inbox";
 import { loadLaneBoard } from "@/lib/lanes";
+import { loadLaunchSetup } from "@/lib/launch-setup";
 import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
@@ -58,12 +60,13 @@ export default async function Home({
   // One 24h window for both the digest and the feed below it, so the two
   // can't disagree about what happened.
   const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
-  const [needsYou, siteHealth, sentryTargets, pendingApprovals, lanes] = await Promise.all([
+  const [needsYou, siteHealth, sentryTargets, pendingApprovals, lanes, launchSetup] = await Promise.all([
     loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
     listSiteHealth(),
     loadSentryTargets(sql(), tenant.tenant_id),
     listPendingApprovals(sql(), tenant.tenant_id),
     loadLaneBoard(sql(), tenant.tenant_id),
+    loadLaunchSetup(sql(), tenant.tenant_id),
   ]);
   const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
   // loadNeedsYou decides which decisions are waiting; the plan items and
@@ -114,6 +117,7 @@ export default async function Home({
             firstVisit={lastVisit === null}
           />
           {alerting && needsStrip}
+          {launchSetup !== null && launchSetup.length > 0 && <LaunchSetupCard rows={launchSetup} />}
           <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
             <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} />

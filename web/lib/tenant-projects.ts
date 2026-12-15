@@ -70,7 +70,11 @@ export function buildManifest(input: {
   /** Lifetime (never-resetting) spend cap — set only for free-tier sandbox
    * tenants. See budget.evaluate() on the Python side. */
   sandboxBudgetUsd?: number;
+  /** The owner's own words about a fresh project (optional). */
+  brief?: { goal?: string; poc_means?: string };
 }): Record<string, unknown> {
+  const goal = input.brief?.goal?.trim().slice(0, 600) ?? "";
+  const pocMeans = input.brief?.poc_means?.trim().slice(0, 600) ?? "";
   return {
     name: input.name,
     description: input.description,
@@ -82,6 +86,10 @@ export function buildManifest(input: {
     weekly_budget_usd: input.weeklyBudgetUsd,
     monthly_budget_usd: input.monthlyBudgetUsd,
     owner: input.owner,
+    // Only projects onboarded from here on can enter launch mode; existing
+    // projects never get this key (openspec always-busy-crew, stage-and-launch).
+    launch_eligible: true,
+    ...(goal || pocMeans ? { launch_brief: { goal, poc_means: pocMeans } } : {}),
     ...(input.sandboxBudgetUsd !== undefined
       ? { sandbox_budget_usd: input.sandboxBudgetUsd }
       : {}),
