@@ -16,15 +16,17 @@ export function GuidancePanel() {
   if (query.isError) {
     return <p role="alert" className="text-xs text-[var(--state-danger)]">{query.error.message}</p>;
   }
-  if (!query.data?.projects.length) return null;
+  if (!query.data) return <p className="mt-2 text-xs text-[var(--text-muted)]">Loading your guidance…</p>;
+  if (!query.data.projects.length) {
+    return <p className="mt-2 text-sm text-[var(--text-muted)]">Add a project to give your crew instructions.</p>;
+  }
   return (
-    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
-      <h2 className="text-sm uppercase tracking-wider text-[var(--text-muted)]">Direct your crew</h2>
+    <div>
       <p className="mt-1 text-xs text-[var(--text-muted)]">
         Guidance applies to future plans until changed. Proposed work still requires approval.
       </p>
       {query.data.projects.map((project) => <GuidanceEditor key={project.project} project={project} />)}
-    </section>
+    </div>
   );
 }
 

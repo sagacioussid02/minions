@@ -14,7 +14,7 @@ const STATE_CLASS = {
 } as const;
 
 /**
- * The evidence drawer for the digest's health headline (#347 Phase 2):
+ * The evidence drawer for the sidebar's site-health count (#347 Phase 2):
  * every declared check with the probe result behind its state — the HTTP
  * status and latency a verified check actually recorded, the error a
  * failing one recorded, and for an unverified check the honest absence
@@ -29,7 +29,7 @@ export function HealthEvidence({ siteHealth }: { siteHealth: SiteHealth }) {
       <summary className="cursor-pointer text-sm font-medium text-[var(--text-primary)]">
         Site health — show me why
         <span className="ml-2 text-xs font-normal text-[var(--text-muted)]">
-          the probe result behind every check in the headline above
+          the probe result behind every check in the Site health count
         </span>
       </summary>
       <ul className="mt-3 flex flex-col gap-2">

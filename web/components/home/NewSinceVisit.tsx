@@ -9,7 +9,7 @@ import type { ActivityEvent } from "@/lib/schemas";
 type EventsResponse = { events: ActivityEvent[] };
 
 async function fetchEvents(): Promise<EventsResponse> {
-  const r = await fetch("/api/events?limit=200", { cache: "no-store" });
+  const r = await fetch("/api/events?limit=200&window_minutes=1440", { cache: "no-store" });
   if (!r.ok) throw new Error("events fetch failed");
   return r.json();
 }
