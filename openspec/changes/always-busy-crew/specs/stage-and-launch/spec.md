@@ -101,6 +101,14 @@ crew did without the owner. It SHALL appear in the feed.
 - **WHEN** nothing merged in the sprint
 - **THEN** the summary says so and gives the reason recorded for each item
 
+### Requirement: Existing tenants are left alone
+Stage classification SHALL run at onboarding only, and a project with three
+or more approved or executed sprints SHALL never be in launch mode.
+
+#### Scenario: A tenant with 22 sprints
+- **WHEN** a project already has 22 sprints
+- **THEN** it is not in launch mode and is not reclassified
+
 ### Requirement: Launch ends by itself
 After sprint 3 the project SHALL return to its normal cadence and caps. The
 owner SHALL be able to turn launch mode off early or extend it by one sprint.

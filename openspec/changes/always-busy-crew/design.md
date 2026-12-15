@@ -64,7 +64,7 @@ nothing found" is a record, not a guess.
 |---|---|---|
 | incident, devops, infrastructure, maintainability, bug | initiative collectors (`health`, `ci`, `workflows`, `dependabot`, `hotspots`, `todo`, `preflight`, `docs`, `hygiene`, `learning`) | none |
 | review | the PR review loop | make it a tenant job (section 8) |
-| security | `crews/security.py` exists | `collect_security`: dependency advisories already surfaced by dependabot, secret-pattern scan of the diff of recent merges, missing security headers or auth on declared routes. No LLM. |
+| security | `crews/security.py` exists | `collect_security`: dependency advisories already surfaced by dependabot, a secret-pattern scan of recent merges (detective), missing security headers or auth on declared routes. No LLM. The same secret scan also runs **before** merge as gate 10 (section 8). |
 | feature, enhancement | none | the **lane-gap input** to triage (below) |
 
 ### Lane-gap input to triage (the groomer)
@@ -83,8 +83,10 @@ grounding check and filing path as every initiative proposal.
 - Every proposal must cite evidence: a signal id, a repo path, or the launch
   brief by line. A proposal that cites nothing is dropped, not filed.
 - Autonomy tier: bug and chore items `auto`; feature and enhancement items
-  `default_yes` (go ahead after 72h of silence) unless they fall under
-  `never_auto_approve`. Items inside an approved sprint need nothing more.
+  are `owner` tier. `default_yes` (go ahead after 72h of silence) stays **off**
+  (`default_yes_enabled: false`) for the beta: silence is not approval. It is
+  revisited with data, never turned on by default. Items inside an approved
+  sprint need nothing more.
 - If the repo is mature and clean, lanes stay idle with `swept_nothing_found`.
   That is the honest outcome, and it is shown.
 
@@ -202,6 +204,13 @@ do, and what the crew did without the owner. It runs when the next planning
 gap opens, is saved as a decision-adjacent record, and appears in the feed.
 It is the artifact a first-time user shows someone.
 
+### Existing tenants
+
+Stage classification runs at onboarding only, and `launch_sprint` is derived
+from sprint decisions already approved. A tenant that already has three or
+more sprints is never in launch mode, and no existing tenant is reclassified.
+This is intended: launch is for first-time users.
+
 ## 6. Launch exit
 
 After sprint 3 the project returns to its normal cadence and caps by itself.
@@ -228,6 +237,17 @@ separate from `sandbox_budget_usd` and from `monthly_budget_usd`:
   wait?"), and shows `budget_hold` on the lanes.
 - Warning to the owner at 70% of the launch budget (once).
 - Raising the budget is the owner's act; it is recorded.
+
+### Operator cap
+
+Per-project caps do not bound the operator's own cost across a cohort: launch
+cadence multiplies Actions minutes and LLM calls by the number of projects.
+One operator-level daily threshold (`MINIONS_OPERATOR_DAILY_CAP_USD` for
+LLM spend, and a daily Actions-minutes ceiling) covers all tenants in launch.
+When reached, launch spend and autonomy pause cohort-wide until the next UTC
+day or until the operator raises it, and the operator is notified once. It
+never pauses a tenant's own non-launch work, and it is shown on the operator
+page with the day's running total.
 
 ### Launch report
 
@@ -264,7 +284,7 @@ All must hold, evaluated on the PR's **current head SHA** and recorded:
 
 | # | Gate | Source |
 |---|---|---|
-| 1 | Decision risk is `low` or `medium` | `Decision.risk` |
+| 1 | **Effective risk** is `low` or `medium` (the risk floor below) | `max(Decision.risk, floor)` |
 | 2 | No changed file matches a protected path (auth, secrets, migrations, workflows, dependency manifests, per the path policy) | `classify_paths` over the PR's actual changed files from GitHub, not predicted paths |
 | 3 | No scope mismatch (changed files within the plan item's files) | existing `scope_mismatch_files` |
 | 4 | CI succeeded on the head SHA | `get_pr_check_status` |
@@ -272,18 +292,41 @@ All must hold, evaluated on the PR's **current head SHA** and recorded:
 | 6 | No `minions:needs-approval` label and `owner_must_merge` is false | label constant ported |
 | 7 | No merge freeze on the tenant | port the freeze module (store, status, freeze, lift) |
 | 8 | Autonomy is on for the project and under its daily cap (default 10 merges per project per day) | project setting |
-| 9 | Budget state is `ok` | `budget.evaluate` |
+| 9 | Budget state is `ok`, and the operator's cohort cap is not reached | `budget.evaluate`; operator cap (section 7) |
+| 10 | No secret pattern in the PR diff | the security collector's scan, run pre-merge |
+| 11 | The owner's notifier is proven (a test notification was delivered) and the last step-notification landed | notifier verification (below) |
 
 Any gate that cannot be read counts as failed. The gate list with each result
 is stored on the ledger event, so the owner can see why a merge did or did not
 happen.
 
+### Risk floor
+
+The planner assigns `Decision.risk`, and a label can be wrong, so it is never
+the only input. `floor(pr)` is computed from the PR itself, deterministically:
+
+| Evidence | Floor |
+|---|---|
+| a changed file matches a protected path (auth, secrets, migrations, workflows, dependency manifests) | `high` |
+| scope mismatch (files outside the plan item), or more than 25 files, or more than 800 changed lines | `high` |
+| source files outside tests and docs, in more than one top-level directory | `medium` |
+| only tests, docs, or one directory of source | `low` |
+
+`effective_risk = max(Decision.risk, floor)`. Deterministic checks may raise a
+PR's risk and never lower it: an LLM label of `low` on a PR whose floor is
+`high` is `high`, and an LLM label of `high` stays `high`. The thresholds are
+initial values the shadow report can tune. This is the definition of
+"medium" the owner signed off, plus the floor.
+
 ### Conflicts
 
-The conflict resolver (#346) runs on low and medium risk PRs without owner
-approval. A resolution changes the head SHA, so CI and crew review run again
-before any merge (gate 4 and 5 see the new SHA). The resolver's own "operator
-commits present" guard still hands the PR to the owner.
+The conflict resolver (#346) runs without owner approval on **low-risk** PRs
+only until a shadow cohort shows its record (how often a resolution passed
+CI and review, and how often a human later changed it). A resolution changes
+the head SHA, so CI and crew review run again before any merge (gates 4 and 5
+see the new SHA). Medium-risk conflicts go to the owner. The resolver's own
+"operator commits present" guard still hands any PR with owner commits to the
+owner.
 
 ### After the merge
 
@@ -293,11 +336,20 @@ auto-merged), and notify the owner. The freeze is lifted by the owner.
 
 ### Consent, ledger, pause
 
-- **Consent.** The sprint approval card says, in plain words: "Approving this
-  sprint lets the crew merge low and medium risk changes without asking
-  again. You will be told about each one." Approval records that consent on
-  the project (`autonomy: on`, `autonomy_consented_at`). Rejecting or later
-  pausing turns it off.
+- **Consent is its own opt-in.** The sprint approval card has a separate
+  control, default off, beside Approve: "Let the crew merge low and medium
+  risk changes in this project without asking each time. You will be told
+  about each one. Lasts 30 days, then asks again." Approving a sprint without
+  ticking it grants nothing, and declining consent does not require rejecting
+  the sprint. Granting records `autonomy_consented_at` and `autonomy_expires_at`
+  on the project; expiry returns the project to review-only until the owner
+  renews. The scope and the duration are on the card, next to the control.
+- **A working notifier is required.** Autonomy stays in shadow for a project
+  until a test notification to its owner was delivered
+  (`notifier_verified_at`). Each autonomous step writes its ledger event
+  first, then merges, then notifies; if the notification fails, further
+  merges for the project pause until one is delivered, and Home shows why.
+  A silent merge is not allowed.
 - **Ledger.** Every autonomous step writes an `autonomous_action` activity
   event: `action` (`merge`, `conflict_resolved`, `rebase`, `close_superseded`,
   `retry`), `pr_url`, `decision_id`, `risk`, `head_sha`, `gates` (name,
@@ -336,6 +388,14 @@ scoping check must stay at zero unfiltered references.
 ## 10. Rollout
 
 Order matters. Each step ships dark and is turned on per project.
+
+**The first beta cohort (the week of Dec 21, 2026) runs shadow-only.** Tasks 1
+to 3 ship alongside it because they change no behaviour. Launch mode (task 6)
+and autonomy on (task 8) change the exact behaviours the cohort is there to
+validate, so their enablement waits for a review of the shadow report: every
+"would merge", the risk floor's disagreements with the planner's label, the
+notifier's record, and the launch report. Nothing in this change is turned on
+for a tenant before that review.
 
 1. Lanes read model and Home view (no behaviour change).
 2. Launch report instrumentation (so beta produces data from day one).
@@ -378,9 +438,9 @@ Order matters. Each step ships dark and is turned on per project.
 
 ## 13. Open questions
 
-1. The exact definition of **medium** risk for autonomy. This design uses
-   `Decision.risk` plus the protected-path policy. The owner signs this off
-   before autonomy goes beyond shadow mode.
+1. ~~The definition of medium risk~~ Settled Dec 15, 2026: `Decision.risk`
+   plus the protected-path policy, with the deterministic risk floor added
+   after review.
 2. Default `launch_budget_usd`: set from the first beta cohort's report.
 3. Whether a POC-ready project should also get the full launch cadence, or
    only the lane breadth. This design gives it both; beta data may argue for

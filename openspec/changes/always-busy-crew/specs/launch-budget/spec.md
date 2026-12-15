@@ -19,6 +19,15 @@ its share SHALL stop starting engineer runs and groomer calls.
 - **WHEN** sprint 2 has used its share
 - **THEN** no new engineer run starts, the lanes show `budget_hold`, and the owner is asked whether to raise it
 
+### Requirement: The operator has a cohort-wide daily cap
+One operator-level daily threshold on LLM spend and on GitHub Actions minutes
+SHALL pause launch spend and autonomy for all tenants when reached, and SHALL
+NOT pause a tenant's non-launch work.
+
+#### Scenario: Day total
+- **WHEN** the cohort's launch spend for the UTC day reaches the cap
+- **THEN** launch work pauses everywhere, the operator is told once, and the page shows the day's total
+
 ### Requirement: The owner is warned once at 70%
 When launch spend reaches 70% of the launch budget the owner SHALL be told,
 once.
