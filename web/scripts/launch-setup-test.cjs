@@ -89,3 +89,44 @@ test("new projects are launch-eligible and carry the brief", () => {
   assert.match(src, /default_yes_enabled: false/);
   assert.match(src, /launch_brief: \{ goal, poc_means: pocMeans \}/);
 });
+
+test("the launch budget must be a sane positive number", () => {
+  assert.deepEqual(
+    { ...ls.parseSetupInput({ project: "p", launch_budget_usd: 20 }) },
+    { project: "p", launch_budget_usd: 20 },
+  );
+  assert.equal(ls.parseSetupInput({ project: "p", launch_budget_usd: 12.345 }).launch_budget_usd, 12.35);
+  for (const bad of [0, -5, "20", NaN, Infinity, 100000, null]) {
+    assert.equal(ls.parseSetupInput({ project: "p", launch_budget_usd: bad }), null, String(bad));
+  }
+  assert.equal(ls.DEFAULT_LAUNCH_BUDGET_USD, 15);
+});
+
+test("a budget change is saved with who and the old and new values", async () => {
+  const calls = [];
+  const db = (strings, ...values) => {
+    const text = strings.join("?");
+    calls.push({ text, values });
+    if (text.includes("SELECT manifest_json->>'launch_budget_usd'")) return Promise.resolve([{ v: null }]);
+    if (text.includes("UPDATE tenant_projects")) return Promise.resolve([{ project: "p", name: "Demo" }]);
+    return Promise.resolve([]);
+  };
+  const ok = await ls.saveLaunchSetup(db, "t1", { project: "p", launch_budget_usd: 20 }, "user_1");
+  assert.equal(ok, true);
+  const insert = calls.find((c) => c.text.includes("INSERT INTO activity_log"));
+  assert.ok(insert, "the change is recorded");
+  const payload = JSON.parse(insert.values.find((v) => typeof v === "string" && v.startsWith("{")));
+  assert.deepEqual(
+    { old: payload.old_usd, now: payload.new_usd, by: payload.by },
+    { old: 15, now: 20, by: "user_1" },
+  );
+  assert.match(payload.summary, /\$15\.00 to \$20\.00/);
+  // Nothing is recorded when the project is not the tenant's.
+  const calls2 = [];
+  const none = await ls.saveLaunchSetup(
+    (s) => { calls2.push(s.join("?")); return Promise.resolve([]); },
+    "t1", { project: "x", launch_budget_usd: 20 }, "user_1",
+  );
+  assert.equal(none, false);
+  assert.ok(!calls2.some((t) => t.includes("INSERT INTO activity_log")));
+});

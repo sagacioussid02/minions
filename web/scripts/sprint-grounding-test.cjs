@@ -36,3 +36,16 @@ test("a skipped sprint names the sprint, the project and why", () => {
   );
   assert.equal(vocab.eventPhrase("sprint_skipped"), "skipped a sprint: nothing grounded");
 });
+
+test("a closed launch sprint shows the crew's own summary line", () => {
+  const line = renderer.describe({
+    event: "launch_sprint_closed", project: "demo-site", role: null, crew: "launch",
+    payload: { summary: "Sprint 1 closed: 4 merged, 1 slipped. Launch sprint 2 of 3 is planned within 24h of this sprint's approval." },
+  });
+  assert.match(line, /^Sprint 1 closed: 4 merged, 1 slipped\./);
+  assert.equal(vocab.eventPhrase("launch_sprint_closed"), "closed a launch sprint");
+  assert.doesNotMatch(
+    renderer.describe({ event: "launch_sprint_closed", project: "p", role: null, crew: "launch", payload: {} }),
+    /_/,
+  );
+});

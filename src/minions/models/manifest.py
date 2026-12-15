@@ -339,6 +339,10 @@ class Manifest(BaseModel):
     # The owner can switch launch mode off early, or extend it by one sprint.
     launch_mode: Literal["auto", "off"] = "auto"
     launch_extended: bool = False
+    # Launch spend limit in USD (always-busy-crew task 7), separate from the
+    # monthly and sandbox caps. None means the launch default. Only the owner
+    # raises it, and each change is recorded.
+    launch_budget_usd: float | None = Field(default=None, gt=0)
 
     risk_thresholds: dict[str, Any] | None = None
 

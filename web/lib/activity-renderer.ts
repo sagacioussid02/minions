@@ -202,6 +202,18 @@ export function describe(e: ActivityEvent): string {
       return `${who} answered in the Leadership Room`;
     case "consultation_answered":
       return `${who} weighed in on a leadership question`;
+    case "launch_budget_warning":
+    case "launch_budget_hold":
+    case "launch_budget_raised": {
+      // Written by the crew or the owner's own change, with its line already built.
+      const line = e.payload?.["summary"];
+      return typeof line === "string" && line ? line : `${who} updated the launch budget`;
+    }
+    case "launch_sprint_closed": {
+      // The crew's own summary line (built from task and PR facts, never a model).
+      const line = e.payload?.["summary"];
+      return typeof line === "string" && line ? line : `${who} closed a launch sprint`;
+    }
     default:
       // Friendly fall-through: "engineer @ AaaG · pr pushed 4 files" —
       // never the raw enum name (#244).

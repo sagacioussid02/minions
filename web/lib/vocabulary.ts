@@ -23,6 +23,10 @@ const EVENT_PHRASES: Record<string, string> = {
   llm_fallback: "running on a fallback model",
   llm_fallback_unconfigured: "has no fallback AI provider",
   notification_failed: "owner notification failed",
+  launch_sprint_closed: "closed a launch sprint",
+  launch_budget_warning: "reached 70% of the launch budget",
+  launch_budget_hold: "changed the launch spend hold",
+  launch_budget_raised: "changed the launch budget",
 };
 
 /** A short human phrase for an activity event name. */
