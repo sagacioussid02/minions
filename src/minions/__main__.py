@@ -2162,11 +2162,26 @@ def worker(
 
     def _pr_review(tenant_id: UUID) -> str:
         from minions.activity import append as append_activity
+        from minions.autonomy.consent import consent_state, notifier_proven
         from minions.autonomy.gates import autonomy_mode
+        from minions.autonomy.notifier_check import pending as test_pending
+        from minions.autonomy.notifier_check import run_test
         from minions.autonomy.review import shadow_pass
         from minions.scheduled import run_pr_review_loop
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        manifests = {
+            key: m
+            for key, m in load_active_manifests(PROJECTS_DIR).items()
+            if m.tenant_id == str(tenant_id)
+        }
+        # The owner's test notification, if they asked for one (autonomy needs it).
+        for manifest in manifests.values():
+            if test_pending(manifest):
+                run_test(
+                    manifest,
+                    send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                )
         manifests = {
             key: m
             for key, m in load_active_manifests(PROJECTS_DIR).items()
@@ -2197,6 +2212,8 @@ def worker(
             record_activity=append_activity,
             mode=autonomy_mode(),
             budget_ok=lambda p: _budget_ok(manifests[p]),
+            consent=lambda p: consent_state(manifests[p]),
+            notifier_verified=lambda p: notifier_proven(manifests[p]),
         )
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
