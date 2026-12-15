@@ -229,6 +229,7 @@ test("parity guard: the new Home keeps every surface it had (#347 constraint)", 
     "<InstructionsCard",
     "<NewSinceVisit",
     "<PendingDecisions",
+    "<LaneBoard",
   ]) {
     assert.ok(home.includes(marker), `Home must still render ${marker}`);
   }

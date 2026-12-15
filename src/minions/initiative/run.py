@@ -15,17 +15,19 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from minions.initiative.capacity import Capacity, initiative_enabled, kill_switch_on
-from minions.initiative.collect import CollectContext, Collector, collect_signals
+from minions.initiative.collect import CollectContext, Collector, SweepSignals, collect_signals
 from minions.initiative.filing import FilingResult, file_proposal
 from minions.initiative.grounding import GroundingInputs
 from minions.initiative.models import InitiativeItem, WorkProposal
 from minions.initiative.outcomes import demoted
 from minions.initiative.score import MIN_OUTCOMES, ScoreInputs
 from minions.initiative.triage import Call, SpendCap, TriageContext, preview, triage
+from minions.lanes.model import sweeps_from_reports
 
 if TYPE_CHECKING:
     from minions.approval.store_factory import DecisionStoreLike
     from minions.initiative.store import InitiativeStoreLike
+    from minions.lanes.store import LaneSweepStoreLike
     from minions.models.manifest import Manifest
     from minions.notify.base import Notifier
 
@@ -141,6 +143,21 @@ def _open_issues(gh: Any) -> list[tuple[int, str]]:
         return []
 
 
+def _record_lane_sweeps(
+    lane_store: LaneSweepStoreLike | None, ctx: CollectContext, sweep: SweepSignals
+) -> None:
+    """Record what each lane's collectors found. Never fails the sweep."""
+    if lane_store is None:
+        return
+    try:
+        reports = [(r.name, r.signals, r.skipped, r.error) for r in sweep.reports]
+        lane_store.record(sweeps_from_reports(ctx.tenant_id, ctx.project, reports, ctx.now))
+    except Exception:  # noqa: BLE001 - a record we couldn't write is not a failed sweep
+        logger.warning(
+            "initiative: could not record lane sweeps for %s", ctx.project, exc_info=True
+        )
+
+
 def run_project(
     ctx: CollectContext,
     *,
@@ -153,6 +170,7 @@ def run_project(
     model_for: Callable[[str], str],
     charter: str | None = None,
     dry_run: bool = True,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> ProjectRun:
     """``call=None`` previews: no model call, nothing filed."""
     m = ctx.manifest
@@ -160,6 +178,7 @@ def run_project(
         return ProjectRun(m.name, False, "; ".join(capacity.reasons) or "no capacity")
 
     sweep = collect_signals(ctx, collectors)
+    _record_lane_sweeps(lane_store, ctx, sweep)
     run = ProjectRun(m.name, True, signals=len(sweep.signals))
     if not sweep.signals:
         run.notes.append("nothing to triage")
@@ -249,6 +268,7 @@ def run_initiative(
     track: Callable[[Manifest, str, datetime], list[str]] | None = None,
     dry_run: bool = True,
     now: datetime | None = None,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> InitiativeReport:
     """Every project, one at a time. One project failing never stops the rest.
 
@@ -280,6 +300,7 @@ def run_initiative(
             notifier=notifier,
             dry_run=dry_run,
             now=now,
+            lane_store=lane_store,
         )
         run.updates = updates
         report.projects.append(run)
@@ -300,6 +321,7 @@ def _run_one(
     notifier: Notifier,
     dry_run: bool,
     now: datetime,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> ProjectRun:
     if kill_switch_on():
         return ProjectRun(m.name, False, "MINIONS_INITIATIVE is off")
@@ -323,6 +345,7 @@ def _run_one(
             call=call_for(m, tenant) if call_for is not None else None,
             model_for=model_for(m),
             dry_run=dry_run or call_for is None,
+            lane_store=lane_store,
         )
     except Exception as e:  # noqa: BLE001
         logger.exception("initiative: %s failed", m.name)

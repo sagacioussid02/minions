@@ -3055,6 +3055,7 @@ def _initiative_run(
     from minions.initiative.run import run_initiative
     from minions.initiative.store_factory import make_initiative_store
     from minions.initiative.triage import model_for_role, role_call
+    from minions.lanes.store_factory import make_lane_sweep_store
     from minions.learning.store_factory import make_agent_learning_store
     from minions.models.learning import AgentLearningRecord
     from minions.tasks.store_factory import make_task_store
@@ -3134,6 +3135,9 @@ def _initiative_run(
         decision_store=decisions,
         notifier=_notifier(),
         dry_run=dry_run,
+        # Looking at a lane is not spending or filing: the sweep record is
+        # kept even on a dry run, so HQ can say what was swept and found.
+        lane_store=make_lane_sweep_store(),
     )
 
 
