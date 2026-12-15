@@ -84,6 +84,7 @@ test("Replay activity uses an isolated snapshot query and never fetches live eve
       liveStartedEvents: () => [],
       groupByRun: () => [],
     },
+    "@/lib/evidence": { eventEvidence: () => null },
   }).River;
   const asOf = "2026-12-05T13:00:00.000Z";
   river({ initial: [], referenceNow: asOf });
