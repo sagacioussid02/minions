@@ -1,6 +1,9 @@
-"""Shadow pass: run the gates over crew-approved PRs and write the ledger.
+"""Autonomy pass: run the gates over crew-approved PRs and write the ledger.
 
-Never merges: there is no merge call in this module (a test asserts it).
+Never merges itself: there is no merge call in this module (a test asserts it).
+When the gates say ``merge`` it hands the PR to the ``act`` callback
+(``autonomy/act.py``), which writes the ledger first, merges, then tells the
+owner. With no ``act``, a ``merge`` verdict is downgraded to left for the owner.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from typing import Any
 from minions.activity import ActivityEntry
 from minions.autonomy.gates import GateInputs, Mode, evaluate
 from minions.autonomy.ledger import ledger_entry
+from minions.autonomy.risk import scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
 
 logger = logging.getLogger(__name__)
@@ -23,12 +27,13 @@ class ShadowReport:
     checked: int = 0
     would_merge: int = 0
     left_for_owner: int = 0
+    merged: int = 0
     skipped: int = 0
     errors: int = 0
 
     def line(self) -> str:
         return (
-            f"{self.checked} PR(s) checked: {self.would_merge} would merge, "
+            f"{self.checked} PR(s) checked: {self.merged} merged, {self.would_merge} would merge, "
             f"{self.left_for_owner} left for the owner, {self.errors} unreadable"
         )
 
@@ -46,6 +51,12 @@ def shadow_pass(
     budget_ok: Callable[[str], bool | None] = lambda _p: None,
     consent: Callable[[str], str | None] = lambda _p: None,
     notifier_verified: Callable[[str], bool | None] = lambda _p: None,
+    frozen: Callable[[str], bool | None] = lambda _p: False,
+    notify_failed: Callable[[str], bool | None] = lambda _p: None,
+    merges_today: Callable[[str], int | None] = lambda _p: None,
+    daily_cap: Callable[[str], int] = lambda _p: 10,
+    planned_files: Callable[[EngineerRunRecord], list[str] | None] = lambda _r: None,
+    act: Callable[[EngineerRunRecord, Any, Any, Any], str] | None = None,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -78,6 +89,11 @@ def shadow_pass(
                     budget_ok=_safe(budget_ok, rec.project),
                     consent=_safe(consent, rec.project),
                     notifier_verified=_safe(notifier_verified, rec.project),
+                    freeze_active=_safe(frozen, rec.project),
+                    notify_failed=_safe(notify_failed, rec.project),
+                    merges_today=_safe(merges_today, rec.project) if mode == "on" else None,
+                    daily_cap=_safe(daily_cap, rec.project) or 10,
+                    scope_mismatch=scope_mismatch(_safe(planned_files, rec), files),
                     extra_globs=extra_globs(rec.project),
                 )
             )
@@ -86,6 +102,22 @@ def shadow_pass(
             report.errors += 1
             continue
         report.checked += 1
+        if verdict.outcome == "merge":
+            if act is None:
+                verdict.outcome = "left_for_owner"  # never record a merge nothing performed
+            else:
+                try:
+                    result = act(rec, pr, verdict, files)
+                except Exception:  # noqa: BLE001 - the PR stays open; the owner can merge it
+                    logger.warning("autonomous merge failed for %s", rec.decision_id, exc_info=True)
+                    report.errors += 1
+                    continue
+                if result == "merged":
+                    report.merged += 1
+                else:
+                    report.left_for_owner += 1
+                save(rec)
+                continue
         if verdict.outcome == "would_merge":
             report.would_merge += 1
         else:

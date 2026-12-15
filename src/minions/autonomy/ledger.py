@@ -20,10 +20,14 @@ def ledger_entry(
     verdict: Verdict,
     shadow: bool,
     now: datetime | None = None,
+    undo: str | None = None,
+    run_suffix: str = "",
+    error: str | None = None,
+    outcome: str | None = None,
 ) -> ActivityEntry:
     extra: dict[str, Any] = {
         "action": "merge",
-        "outcome": verdict.outcome,
+        "outcome": outcome or verdict.outcome,
         "shadow": shadow,
         "pr_number": pr_number,
         "pr_url": pr_url,
@@ -31,14 +35,17 @@ def ledger_entry(
         "risk": verdict.effective_risk,
         "gates": [g.to_dict() for g in verdict.gates],
     }
+    if undo:
+        extra["undo"] = undo
     return ActivityEntry(
         timestamp=now or datetime.now(tz=UTC),
         event="autonomous_action",
-        run_id=f"autonomy-{decision_id}-{(head_sha or 'nosha')[:12]}",
+        run_id=f"autonomy-{decision_id}-{(head_sha or 'nosha')[:12]}{run_suffix}",
         crew="autonomy",
         project=project,
         decision_id=decision_id,
         agents=(),
+        error=error,
         tenant_id=tenant_id,
         extra=extra,
     )

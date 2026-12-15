@@ -354,6 +354,14 @@ class Manifest(BaseModel):
     notifier_test_requested_at: datetime | None = None
     notifier_test_attempted_at: datetime | None = None
     notifier_verified_at: datetime | None = None
+    # Merges per project per UTC day (always-busy-crew gate 8).
+    autonomy_daily_cap: int = Field(default=10, ge=1, le=50)
+    # Set when a bad merge froze autonomy; only the owner lifts it (task 8c).
+    autonomy_frozen_at: datetime | None = None
+    autonomy_frozen_reason: str | None = None
+    # Set when the notification for an autonomous step failed; merges for the
+    # project pause until a notification is delivered.
+    autonomy_notify_failed_at: datetime | None = None
 
     risk_thresholds: dict[str, Any] | None = None
 
