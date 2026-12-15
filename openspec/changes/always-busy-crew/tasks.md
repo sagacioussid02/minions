@@ -1,26 +1,58 @@
 # Tasks
 
-Each task is one draft PR from `main`, never stacked.
+Each task is one draft PR from `main`, never stacked. Order follows the
+rollout in design.md section 10. A task is done when its spec scenarios have
+tests, the Python and web suites and the tenant scoping check pass, and
+anything that spends money is dry-run by default.
 
-- [ ] **0. Measure.** Run one launch rehearsal on a throwaway repo owned by
-  the operator; record spend per sprint, including Actions minutes; set the
-  `launch_budget_usd` default from it.
-- [ ] **1. Lanes.** `lane` on work items, `lane_sweeps` store, `lane_state`
-  read model, Home lane display (working, queued, idle with reason). No
-  behaviour change.
-- [ ] **2. Per-lane capacity.** Per-lane in-flight caps, backlog groomer,
-  security collector.
-- [ ] **3. Stage.** `classify_stage`, onboarding evidence and owner override.
-- [ ] **4. Launch mode.** Plan sizes, ordered waves, cadence 24h/48h/48h,
-  open-PR and in-flight caps, replacement of the #229 gate during launch.
-- [ ] **5. Launch budget.** `launch_budget_usd`, per-sprint caps, 70%
-  warning, owner prompt to raise. Check which rituals exist and add the
-  sprint-close summary if retro and demo do not.
-- [ ] **6. Autonomy.** Crew review quorum on the head SHA, auto-merge for low
-  and medium risk, conflict resolution, `autonomous_action` ledger, owner
-  notification per step, pause control, `MINIONS_AUTONOMY` kill switch.
-- [ ] **7. Launch progress UI.** "Launch sprint N of 3", review queue order,
-  "Done without you".
+- [ ] **1. Lanes read model and Home view** (`lanes`)
+  `lane_of`, `lane_state`, the `lane_sweeps` store (JSON, Postgres, factory,
+  migration), sweep recording from the initiative run, and the lane view on
+  Home that the presence strip also reads. No behaviour change.
 
-Acceptance for every task: tests, tenant scoping check, the web gates for
-UI changes, dry run by default for anything that spends money.
+- [ ] **2. Launch report instrumentation** (`launch-budget`)
+  Spend attribution by sprint, lane and role; Actions minutes on the execute
+  job payload; `minions launch report` and the operator page. Ships before
+  anything that changes behaviour, so beta users produce the numbers.
+
+- [ ] **3. Merge gates and the tenant review job, shadow mode** (`autonomy`)
+  Port head-SHA pinning, the merge freeze module and the `needs-approval`
+  label. Add `JobKind.PR_REVIEW` and its scheduler materialization. Implement
+  the nine gates, the `autonomous_action` ledger event and the notifier.
+  `MINIONS_AUTONOMY` unset = shadow. Depends on nothing; needs owner sign-off
+  on the definition of medium risk (design 13.1) before anything leaves shadow.
+
+- [ ] **4. Stage classifier and launch brief** (`stage-and-launch`)
+  `classify_stage` over `ProjectProfile`, the onboarding step showing the
+  evidence and the override, `launch_brief` capture, manifest fields.
+
+- [ ] **5. Per-lane capacity, security collector and lane-gap input** (`lanes`)
+  Per-lane in-flight caps in `assess`, `collect_security`, the lane-gap input
+  to triage with evidence-required proposals, launch interval for initiative.
+
+- [ ] **6. Launch mode** (`stage-and-launch`)
+  `launch_sprint`, `effective_cadence`, the relaxed planning gate, plan sizes,
+  `PlanItem.wave`, wave execution with file-overlap serialization, raised
+  caps, daily scrum, the sprint-close summary. Behind `MINIONS_LAUNCH`.
+  Depends on 4 and 5.
+
+- [ ] **7. Launch budget** (`launch-budget`)
+  `launch_budget_usd`, per-sprint shares, the stricter-wins budget state,
+  `budget_hold`, the 70% warning, owner-only raise with a record. Depends on 6.
+
+- [ ] **8. Autonomy on** (`autonomy`)
+  Consent line on the sprint approval, `autonomy_consented_at`, conflict
+  resolution without owner approval, post-merge CI watch with freeze and draft
+  revert, the daily cap, the pause control, `MINIONS_AUTONOMY=on` for consenting
+  beta tenants. Depends on 3 and one clean shadow cohort.
+
+- [ ] **9. Launch progress and "Done without you" on Home** (`stage-and-launch`, `autonomy`)
+  "Launch sprint N of 3", the review queue order (wave, risk, age), the ledger
+  list with gate results and undo links. Depends on 6 and 8.
+
+## Beta cohort checkpoints
+
+- After 2 and 3: first beta users run with instrumentation and shadow
+  autonomy. Review the launch report and every "would merge" before 8.
+- After 7: fix the default `launch_budget_usd` from the report.
+- After 8: first cohort with autonomy on, watched through the ledger.
