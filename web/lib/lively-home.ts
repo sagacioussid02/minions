@@ -241,6 +241,38 @@ export function splitPresence(entries: PresenceEntry[]): {
 }
 
 /**
+ * Whether an agent has ever done anything HQ can point at: a run in
+ * flight, a live assignment, an error, or any recorded event. Derived
+ * only from fields listActiveAgents already returns — no new query.
+ */
+export function agentHasActivity(a: AgentState): boolean {
+  return (
+    a.in_flight ||
+    a.live_run != null ||
+    a.errored ||
+    a.status !== "available" ||
+    a.last_event_at !== null ||
+    (a.recent_events ?? []).length > 0
+  );
+}
+
+/**
+ * The roster split (#347 Phase 3): agents with a track record are the
+ * crew a first-time owner meets; configured seats that never acted (the
+ * legal / marketing / HR placeholders) wait behind "show everyone",
+ * exactly like the presence strip's idle shared agents.
+ */
+export function splitRoster(agents: AgentState[]): {
+  active: AgentState[];
+  dormant: AgentState[];
+} {
+  return {
+    active: agents.filter(agentHasActivity),
+    dormant: agents.filter((a) => !agentHasActivity(a)),
+  };
+}
+
+/**
  * Roles that answer for the whole crew, in preference order. The Home
  * "Ask your crew" bar talks to one agent — the product owner speaks for
  * the plan, then the manager, then the CEO seat.
