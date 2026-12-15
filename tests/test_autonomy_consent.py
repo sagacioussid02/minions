@@ -71,6 +71,8 @@ def _inputs(**kw: Any) -> GateInputs:
         "owner_must_merge": False,
         "budget_ok": True,
         "scope_mismatch": False,
+        "merges_today": 0,
+        "notify_failed": False,
     }
     base.update(kw)
     return GateInputs(**base)

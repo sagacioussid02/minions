@@ -78,6 +78,8 @@ def run_test(
     patch: dict[str, Any] = {"notifier_test_attempted_at": now.isoformat()}
     if ok:
         patch["notifier_verified_at"] = now.isoformat()
+        # A delivered notification is what un-pauses merges after a failed one.
+        patch["autonomy_notify_failed_at"] = None
     try:
         save(tenant, m.name, patch)
     except Exception:  # noqa: BLE001 - recorded below; the attempt is not hidden
