@@ -9,6 +9,7 @@
 
 import { type ActivityEvent } from "./schemas";
 import { prettyRole } from "./roles";
+import { incidentCause, presentError } from "./error-presentation";
 
 function actor(e: ActivityEvent): string {
   const role = e.role ? prettyRole(e.role) : null;
@@ -18,6 +19,21 @@ function actor(e: ActivityEvent): string {
   if (e.crew) return prettyRole(e.crew);
   return "system";
 }
+
+/** The private detail when there is one, else the publishable summary. */
+function incidentTitle(p: Record<string, unknown>): string {
+  const text = [p["detail"], p["summary"]].find((v) => typeof v === "string" && v);
+  return incidentCause(typeof text === "string" ? text : "").title;
+}
+
+// Job kinds from the tenant job queue (epic #212), as the feed names them.
+const JOB_LABEL: Record<string, string> = {
+  weekly_planning: "Sprint planning",
+  scrum: "Scrum",
+  execute_approved: "Engineer run",
+  pr_sync: "PR sync",
+  site_sentry: "Site check",
+};
 
 export function describe(e: ActivityEvent): string {
   const who = actor(e);
@@ -31,6 +47,8 @@ export function describe(e: ActivityEvent): string {
       return e.role
         ? `${who} wrapped a ${prettyRole(e.crew ?? "")} working session`
         : `${who} working session wrapped`;
+    case "crew_failed":
+      return e.error ? `${who} hit a blocker: ${presentError(e.error).headline}` : `${who} hit a blocker`;
     case "crew_checkin":
       return `${who} checked in and is available`;
     case "decision_submitted":
@@ -55,6 +73,127 @@ export function describe(e: ActivityEvent): string {
       return `${who} published scrum notes`;
     case "sprint_planned":
       return `${who} prepared the sprint plan`;
+    case "sprint_skipped": {
+      // #299: every proposed item contradicted the repo's facts.
+      const p = e.payload ?? {};
+      const n = typeof p["sprint_number"] === "number" ? ` ${p["sprint_number"]}` : "";
+      const dropped = Array.isArray(p["dropped"]) ? p["dropped"].length : 0;
+      const where = e.project ? ` for ${e.project}` : "";
+      return `No sprint${n}${where}: all ${dropped || ""} proposed item${dropped === 1 ? "" : "s"} contradicted the repo (closed issues, another stack's tools, or CI that doesn't exist)`.replace("all  ", "all ");
+    }
+    case "ritual_missed": {
+      const label =
+        typeof e.payload?.["label"] === "string" ? e.payload["label"] : "Scheduled ritual";
+      const expectedAt =
+        typeof e.payload?.["expected_at"] === "string" ? e.payload["expected_at"] : null;
+      return `${label} MISSED RUN${expectedAt ? ` — expected at ${expectedAt}` : ""}`;
+    }
+    case "job_retrying":
+    case "job_dead": {
+      const p = e.payload ?? {};
+      const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
+      const where = e.project ? ` for ${e.project}` : "";
+      const attempt =
+        typeof p["attempt"] === "number" && typeof p["max_attempts"] === "number"
+          ? ` (try ${p["attempt"]} of ${p["max_attempts"]})`
+          : "";
+      const verdict = e.event === "job_dead" ? "FAILED, out of retries" : "failed, will retry";
+      return `${label}${where} ${verdict}${attempt}${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+    }
+    case "llm_fallback": {
+      // #225: a fallback provider served this tenant's LLM calls. Degraded,
+      // never silent.
+      const p = e.payload ?? {};
+      const step = typeof p["step"] === "string" ? p["step"] : "a fallback";
+      const model = typeof p["model"] === "string" ? ` (${p["model"]})` : "";
+      const where = e.project ? ` for ${e.project}` : "";
+      return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
+    }
+    case "llm_fallback_unconfigured": {
+      // #284: a config warning before any outage — the cascade has no step
+      // billed to another account, so an Anthropic credit or key outage
+      // would stop this tenant's crews.
+      const p = e.payload ?? {};
+      const steps = Array.isArray(p["steps"]) ? (p["steps"] as unknown[]).map(String) : [];
+      const which = steps.length ? ` (${steps.join(", ")} have no key)` : "";
+      return `No fallback AI provider is configured${which}: an Anthropic outage will stop this workspace's crews`;
+    }
+    case "notification_failed": {
+      const p = e.payload ?? {};
+      const why = e.error ? `: ${presentError(e.error).headline}` : "";
+      if (typeof p["alert"] === "string") {
+        // #262: the site alert happened, but its email didn't go out.
+        const what = p["alert"] === "recovered" ? "back-up" : "site-down";
+        return `The ${what} email${e.project ? ` for ${e.project}` : ""} FAILED to send${why}`;
+      }
+      // #226: a proposal is waiting, but its owner was never told.
+      const sprint = typeof p["sprint_number"] === "number" ? `Sprint ${p["sprint_number"]} ` : "";
+      const where = e.project ? ` for ${e.project}` : "";
+      return `${sprint}proposal${where} is waiting, but the owner NOTIFICATION FAILED${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+    }
+    // Tenant Site Sentry (#262, D5), in the owner's terms.
+    case "site_down": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      const told = p["emailed"] === true ? " Owner emailed." : "";
+      return `SITE DOWN: ${site} failed two checks in a row${e.error ? ` (${e.error})` : ""}.${told}`;
+    }
+    case "site_recovered": {
+      const p = e.payload ?? {};
+      const site = typeof p["url"] === "string" ? p["url"] : (e.project ?? "The site");
+      return `${site} is back up: two checks in a row passed`;
+    }
+    case "deploy_check_failed": {
+      const p = e.payload ?? {};
+      const sha = typeof p["sha"] === "string" ? ` ${p["sha"].slice(0, 7)}` : "";
+      const where = e.project ? ` of ${e.project}` : "";
+      return `DEPLOY BROKE THE SITE: the deploy${sha}${where} failed all 3 checks${e.error ? ` (${e.error})` : ""}`;
+    }
+    // Self-healing ops (#274): the operator's feed only. ``detail`` is the
+    // readable private text when the public summary is only a pointer.
+    // Question deadlines (question-deadlines D2): the sweep's moves.
+    case "question_asked":
+    case "question_nudged":
+    case "question_withdrawn":
+    case "question_judgment_queued":
+    case "question_dropped": {
+      const p = e.payload ?? {};
+      const q = typeof p["question"] === "string" ? `"${p["question"]}"` : "a question";
+      const reason = typeof p["reason"] === "string" && p["reason"] ? ` (${p["reason"]})` : "";
+      switch (e.event) {
+        case "question_asked":
+          return p["authority"] === "owner"
+            ? `High-risk question for the owner: ${q}`
+            : `The PO asked the owner: ${q}`;
+        case "question_nudged":
+          return `The PO reminded the owner: ${q}`;
+        case "question_withdrawn":
+          return `Question closed as moot${reason}: ${q}`;
+        case "question_judgment_queued":
+          return `No answer in time: the PO will decide ${q}`;
+        default:
+          return `Dropped with no answer${reason}: ${q}`;
+      }
+    }
+    case "incident_opened":
+    case "incident_regressed": {
+      const p = e.payload ?? {};
+      const sev = typeof p["severity"] === "string" ? p["severity"].toUpperCase() : "";
+      const tenants = typeof p["tenants"] === "number" && p["tenants"] > 1 ? ` across ${p["tenants"]} tenants` : "";
+      const verb = e.event === "incident_regressed" ? "INCIDENT CAME BACK" : "INCIDENT";
+      return `${verb}${sev ? ` (${sev})` : ""}: ${incidentTitle(p)}${tenants}`;
+    }
+    case "incident_resolved": {
+      const p = e.payload ?? {};
+      const how = p["resolution"] === "fixed" ? "Fixed" : "Stopped on its own";
+      return `${how}: ${incidentTitle(p)}`;
+    }
+    case "job_succeeded": {
+      const p = e.payload ?? {};
+      const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
+      const outcome = typeof p["outcome"] === "string" ? `: ${p["outcome"]}` : "";
+      return `${label}${e.project ? ` for ${e.project}` : ""} done${outcome}`;
+    }
     case "monthly_demo_ready":
       return `${who} prepared demo material`;
     case "pm_answered":
@@ -64,8 +203,9 @@ export function describe(e: ActivityEvent): string {
     case "consultation_answered":
       return `${who} weighed in on a leadership question`;
     default:
-      // Friendly fall-through: "engineer @ AaaG · pr_pushed_4_files"
-      return `${who} · ${e.event}`;
+      // Friendly fall-through: "engineer @ AaaG · pr pushed 4 files" —
+      // never the raw enum name (#244).
+      return `${who} · ${e.event.replace(/_/g, " ")}`;
   }
 }
 
@@ -78,6 +218,10 @@ export function deepLinks(e: ActivityEvent): Array<{ label: string; href: string
   if (prUrl) {
     const m = /\/pull\/(\d+)/.exec(prUrl);
     out.push({ label: m ? `#${m[1]}` : "PR", href: prUrl });
+  }
+  const incidentId = e.payload?.["incident_id"];
+  if (e.event.startsWith("incident_") && typeof incidentId === "string") {
+    out.push({ label: "incident", href: `/admin/incidents#incident-${incidentId}` });
   }
   // crew-transcripts: agent_spoke rows link to the full per-run conversation,
   // anchored to this message's position in the thread.

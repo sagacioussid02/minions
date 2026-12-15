@@ -11,6 +11,8 @@ type ProjectForm = {
   defaultBranch: string;
   weeklyBudgetUsd: number;
   monthlyBudgetUsd: number;
+  goal?: string;
+  pocMeans?: string;
 };
 
 const slug = (s: string) =>
@@ -53,9 +55,7 @@ export async function POST(req: NextRequest) {
     user?.emailAddresses[0]?.emailAddress ??
     `${tenant.clerk_user_id}@no-email.invalid`;
 
-  // Free tier = capped sandbox: a small lifetime spend cap (never resets —
-  // see budget.evaluate() Python-side) is the real limiter, so the
-  // per-project monthly/weekly figures just need to be sane, not trusted.
+  // Free-tier lifetime limits remain separate from the budgets the owner set.
   const isSandbox = tenant.plan === "free";
   const SANDBOX_LIFETIME_BUDGET_USD = 2.0;
 
@@ -69,14 +69,11 @@ export async function POST(req: NextRequest) {
         description: p.description ?? "",
         repoFullName: p.repoFullName,
         defaultBranch: p.defaultBranch || "main",
-        weeklyBudgetUsd: isSandbox
-          ? SANDBOX_LIFETIME_BUDGET_USD
-          : Number(p.weeklyBudgetUsd) || 25,
-        monthlyBudgetUsd: isSandbox
-          ? SANDBOX_LIFETIME_BUDGET_USD
-          : Number(p.monthlyBudgetUsd) || 100,
+        weeklyBudgetUsd: Number(p.weeklyBudgetUsd) || 25,
+        monthlyBudgetUsd: Number(p.monthlyBudgetUsd) || 100,
         owner,
         sandboxBudgetUsd: isSandbox ? SANDBOX_LIFETIME_BUDGET_USD : undefined,
+        brief: { goal: p.goal, poc_means: p.pocMeans },
       }),
     );
   }

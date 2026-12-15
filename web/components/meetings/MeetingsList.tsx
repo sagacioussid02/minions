@@ -1,5 +1,7 @@
 import Link from "next/link";
 import type { MeetingSummary } from "@/lib/schemas";
+import { humanize } from "@/lib/meetings/format";
+import { formatRanAt } from "@/lib/upcoming-rituals";
 import { RoundTable } from "./RoundTable";
 
 /**
@@ -10,15 +12,19 @@ import { RoundTable } from "./RoundTable";
  * lands in PR 2; this page proves the data flows and gives the operator
  * a usable surface in the meantime.
  */
-export function MeetingsList({ meetings }: { meetings: MeetingSummary[] }) {
+export function MeetingsList({ meetings: raw }: { meetings: MeetingSummary[] }) {
+  // The feed can return the same run twice (#246) — one card per run id.
+  const seen = new Set<string>();
+  const meetings = raw.filter((m) => {
+    if (seen.has(m.run_id)) return false;
+    seen.add(m.run_id);
+    return true;
+  });
   if (meetings.length === 0) {
     return (
       <div className="rounded-lg border border-[var(--line)] p-8 text-center text-sm text-[var(--text-muted)]">
-        No meetings in the last 7 days. Run{" "}
-        <code className="rounded bg-[var(--bg-canvas)] px-1 py-0.5">
-          minions plan &lt;project&gt; --no-dry-run
-        </code>{" "}
-        to kick off a planning crew.
+        No meetings in the last 7 days. Planning and scrum sessions will appear here after the
+        crew&apos;s next scheduled run.
       </div>
     );
   }
@@ -104,6 +110,13 @@ function MeetingCard({ meeting, live }: { meeting: MeetingSummary; live: boolean
               </span>
             )}
           </div>
+          {/* #287: when the ritual ran (or started, while live). */}
+          <p className="mt-1 text-xs text-[var(--text-primary)]" data-meeting-time>
+            <time dateTime={meeting.started_at}>
+              {live ? "Started " : "Ran "}
+              {formatRanAt(meeting.started_at)}
+            </time>
+          </p>
           <p className="mt-1 text-xs text-[var(--text-muted)]">{meeting.ritual_agenda}</p>
         </div>
         <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
@@ -142,7 +155,7 @@ function MeetingCard({ meeting, live }: { meeting: MeetingSummary; live: boolean
                 · {meeting.latest_turn.role_in_conversation}
               </div>
               <p className="mt-1 text-xs leading-snug text-[var(--text-primary)]">
-                {meeting.latest_turn.content_preview}
+                {humanize(meeting.latest_turn.content_preview).preview}
               </p>
             </div>
           )}

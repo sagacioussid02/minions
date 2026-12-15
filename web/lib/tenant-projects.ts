@@ -43,7 +43,15 @@ export async function createProject(
   await db`
     INSERT INTO tenant_projects (tenant_id, project, manifest_json)
     VALUES (${tenantId}, ${project}, ${JSON.stringify(manifest)}::jsonb)
-    ON CONFLICT (tenant_id, project) DO UPDATE SET manifest_json = EXCLUDED.manifest_json
+    ON CONFLICT (tenant_id, project) DO UPDATE SET manifest_json =
+      CASE WHEN tenant_projects.manifest_json ? 'planning_guidance'
+        THEN jsonb_set(
+          EXCLUDED.manifest_json,
+          '{planning_guidance}',
+          tenant_projects.manifest_json->'planning_guidance'
+        )
+        ELSE EXCLUDED.manifest_json
+      END
   `;
 }
 
@@ -62,7 +70,11 @@ export function buildManifest(input: {
   /** Lifetime (never-resetting) spend cap — set only for free-tier sandbox
    * tenants. See budget.evaluate() on the Python side. */
   sandboxBudgetUsd?: number;
+  /** The owner's own words about a fresh project (optional). */
+  brief?: { goal?: string; poc_means?: string };
 }): Record<string, unknown> {
+  const goal = input.brief?.goal?.trim().slice(0, 600) ?? "";
+  const pocMeans = input.brief?.poc_means?.trim().slice(0, 600) ?? "";
   return {
     name: input.name,
     description: input.description,
@@ -74,6 +86,12 @@ export function buildManifest(input: {
     weekly_budget_usd: input.weeklyBudgetUsd,
     monthly_budget_usd: input.monthlyBudgetUsd,
     owner: input.owner,
+    // Only projects onboarded from here on can enter launch mode; existing
+    // projects never get this key (openspec always-busy-crew, stage-and-launch).
+    launch_eligible: true,
+    // Silence is not approval for a new project: no item goes ahead on a timeout.
+    initiative: { default_yes_enabled: false },
+    ...(goal || pocMeans ? { launch_brief: { goal, poc_means: pocMeans } } : {}),
     ...(input.sandboxBudgetUsd !== undefined
       ? { sandbox_budget_usd: input.sandboxBudgetUsd }
       : {}),

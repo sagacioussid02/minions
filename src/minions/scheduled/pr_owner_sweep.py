@@ -29,7 +29,9 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 
 from minions.approval.store import DecisionStore
-from minions.budget import BudgetBreachError
+from minions.budget import BudgetBreachError, assert_can_run_engineer
+from minions.budget import evaluate as evaluate_budget
+from minions.crews.branch_update import BranchUpdate, llm_resolver, update_branch_with_base
 from minions.crews.engineer import EngineerResult, run_engineer_crew
 from minions.crews.engineer_runs_store import EngineerRunRecord, EngineerRunStore
 from minions.models.manifest import Manifest, load_active_manifests
@@ -52,6 +54,7 @@ FailureKind = Literal["ci_failure", "merge_conflict", "review_changes_requested"
 MAX_REVIEW_ROUNDS_PER_PR = 2
 OutcomeStatus = Literal["retried", "healthy", "escalated", "skipped", "throttled", "error"]
 EngineerRunner = Callable[..., EngineerResult]
+BranchUpdater = Callable[..., BranchUpdate]
 
 
 class OwnerSweepOutcome(BaseModel):
@@ -147,6 +150,7 @@ def run_pr_owner_sweep(
     cost_log_path: Path | None = None,
     max_dispatches_per_sweep: int = 5,
     runner: EngineerRunner | None = None,
+    branch_updater: BranchUpdater | None = None,
 ) -> OwnerSweepReport:
     """Re-dispatch the original owner against any actionable open PR.
 
@@ -155,6 +159,7 @@ def run_pr_owner_sweep(
     """
     started = datetime.now(tz=UTC).isoformat()
     runner = runner or run_engineer_crew
+    branch_updater = branch_updater or update_branch_with_base
 
     manifests = load_active_manifests(projects_dir)
     outcomes: list[OwnerSweepOutcome] = []
@@ -188,20 +193,6 @@ def run_pr_owner_sweep(
             )
             continue
 
-        # Already escalated to the operator — stay quiet until they answer.
-        if record.escalated_question_id is not None:
-            outcomes.append(
-                OwnerSweepOutcome(
-                    decision_id=record.decision_id,
-                    project=record.project,
-                    pr_url=record.pr_url,
-                    status="skipped",
-                    question_id=record.escalated_question_id,
-                    reason="awaiting operator answer on escalation",
-                )
-            )
-            continue
-
         outcome = _process_one(
             record=record,
             manifest=manifest,
@@ -214,6 +205,7 @@ def run_pr_owner_sweep(
             dry_run=dry_run,
             cost_log_path=cost_log_path,
             runner=runner,
+            branch_updater=branch_updater,
         )
         outcomes.append(outcome)
         if outcome.status == "retried":
@@ -239,6 +231,7 @@ def _process_one(
     dry_run: bool,
     cost_log_path: Path | None,
     runner: EngineerRunner,
+    branch_updater: BranchUpdater,
 ) -> OwnerSweepOutcome:
     github = open_github_client(manifest)
     if github is None:
@@ -259,6 +252,33 @@ def _process_one(
             # Always persist the fresh CI snapshot so the dashboard sees it.
             record.ci_conclusion = ci_conclusion
             record.ci_last_checked_at = datetime.now(tz=UTC)
+
+            # A conflict is handled even after an escalation: keeping the
+            # branch mergeable is useful whatever the owner decides.
+            if failure == "merge_conflict":
+                record.last_failure_kind = failure
+                return _resolve_conflict(
+                    record=record,
+                    manifest=manifest,
+                    github=github,
+                    engineer_runs_store=engineer_runs_store,
+                    notifier=notifier,
+                    api_key=api_key,
+                    dry_run=dry_run,
+                    cost_log_path=cost_log_path,
+                    branch_updater=branch_updater,
+                )
+
+            # Already escalated to the operator — stay quiet until they answer.
+            if record.escalated_question_id is not None:
+                return OwnerSweepOutcome(
+                    decision_id=record.decision_id,
+                    project=record.project,
+                    pr_url=record.pr_url,
+                    status="skipped",
+                    question_id=record.escalated_question_id,
+                    reason="awaiting operator answer on escalation",
+                )
 
             if failure is None:
                 with suppress(Exception):
@@ -335,7 +355,6 @@ def _process_one(
                     target_branch=record.branch_name,
                     existing_pr_number=record.pr_number,
                     retry_attempt=record.followup_attempts + 1,
-                    is_conflict_resolution=(failure == "merge_conflict"),
                     is_review_response=(failure == "review_changes_requested"),
                 )
             except BudgetBreachError as e:
@@ -383,6 +402,93 @@ def _process_one(
             status="error",
             reason=f"{type(e).__name__}: {e}",
         )
+
+
+def _resolve_conflict(
+    *,
+    record: EngineerRunRecord,
+    manifest: Manifest,
+    github: GitHubClient,
+    engineer_runs_store: EngineerRunStore,
+    notifier: Notifier,
+    api_key: str | None,
+    dry_run: bool,
+    cost_log_path: Path | None,
+    branch_updater: BranchUpdater,
+) -> OwnerSweepOutcome:
+    """Merge the default branch into the PR, or tell the owner why not."""
+
+    def outcome(status: OutcomeStatus, reason: str | None) -> OwnerSweepOutcome:
+        return OwnerSweepOutcome(
+            decision_id=record.decision_id,
+            project=record.project,
+            pr_url=record.pr_url,
+            owner_agent_id=_resolve_owner(record, manifest),
+            status=status,
+            failure_kind="merge_conflict",
+            reason=reason,
+        )
+
+    branch = record.branch_name or ""
+    preview = branch_updater(github, branch=branch, decision_id=record.decision_id, dry_run=True)
+    if dry_run:
+        return outcome("retried", f"dry-run — would merge {preview.base} into the branch")
+    if preview.key == record.conflict_blocked_key:
+        return outcome("skipped", "could not merge before and nothing has changed since")
+
+    resolver = None
+    if api_key and preview.resolved_files:
+        try:
+            assert_can_run_engineer(evaluate_budget(manifest, cost_log_path=cost_log_path))
+        except BudgetBreachError as e:
+            return outcome("throttled", str(e))
+        resolver = llm_resolver(record=record, api_key=api_key)
+
+    update = branch_updater(
+        github, branch=branch, decision_id=record.decision_id, resolver=resolver
+    )
+    if update.status == "up_to_date":
+        return outcome("healthy", "already up to date; GitHub has not recomputed yet")
+
+    if update.status == "needs_owner":
+        record.conflict_blocked_key = update.key
+        body = (
+            f"🚨 **The crew could not merge `{update.base}` into this PR**\n\n"
+            f"{update.reason}.\n\n"
+            "Nothing was pushed. Your choices: fix the conflict yourself, or "
+            "close this PR and the work goes back into planning."
+        )
+        with suppress(Exception):
+            github.comment_on_pull_request(number=record.pr_number or 0, body=body)
+        with suppress(Exception):
+            notifier.notify_text(
+                subject=f"[minions] {record.project}: a PR needs you",
+                body=f"{record.pr_url}\n\n{body}",
+            )
+        engineer_runs_store.update(record)
+        return outcome("escalated", update.reason)
+
+    # New commit: earlier reviews were of different code.
+    record.conflict_blocked_key = None
+    record.conflict_resolution_queued_at = None
+    record.reviewers = []
+    record.review_status = "not_started"
+    record.crew_approved_at = None
+    record.merge_attempted_at = None
+    record.last_followup_at = datetime.now(tz=UTC)
+    engineer_runs_store.update(record)
+
+    body = f"🤖 **Merged `{update.base}` into this PR.** The conflict is gone."
+    if update.resolved_files:
+        record.owner_must_merge = True
+        engineer_runs_store.update(record)
+        files = "\n".join(f"- `{f}`" for f in update.resolved_files)
+        body += f"\n\nBoth sides had changed these, so please look them over and merge it yourself:\n{files}"
+        with suppress(Exception):
+            github.add_labels(number=record.pr_number or 0, labels=["minions:needs-approval"])
+    with suppress(Exception):
+        github.comment_on_pull_request(number=record.pr_number or 0, body=body)
+    return outcome("retried", f"merged {update.base} into the branch")
 
 
 # ---------------------------------------------------------------------------

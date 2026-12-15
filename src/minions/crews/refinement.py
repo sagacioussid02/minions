@@ -169,6 +169,7 @@ def refine_decision(
         project=decision.project,
         agents=["manager"],
         decision_id=str(decision.id),
+        tenant_id=decision.tenant_id,
     ):
         for category, items in _iter_plan_sections(plan):
             for item in items:
@@ -177,6 +178,7 @@ def refine_decision(
                         created.append(
                             _create_task_for_item(
                                 parent_title=item.title,
+                                parent_priority=item.war_room_priority,
                                 item=sub,
                                 category=category,
                                 decision=decision,
@@ -204,6 +206,7 @@ def _create_task_for_item(
     parent_title: str | None,
     item: PlanItem,
     category: TaskCategory,
+    parent_priority: str | None = None,
     decision: Decision,
     open_load: dict[str, int],
     task_store: TaskStoreLike,
@@ -218,6 +221,16 @@ def _create_task_for_item(
     payload: dict[str, object] = {}
     if parent_title:
         payload["parent_plan_item"] = parent_title
+    # #178 D2: the war-room label is stamped on the task at creation, from
+    # the plan item (a subtask inherits its parent's when it has none).
+    war_room_priority = item.war_room_priority or parent_priority
+    if war_room_priority:
+        payload["war_room_priority"] = war_room_priority
+        if decision.war_room_id:
+            payload["war_room_id"] = decision.war_room_id
+    # #178 D5: the planned files decide which P0/P1 tasks may run in parallel.
+    if item.files:
+        payload["files"] = list(item.files)
     task = Task(
         decision_id=decision.id,
         project=decision.project,

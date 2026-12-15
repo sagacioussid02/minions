@@ -13,9 +13,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 EffortLevel = Literal["xs", "s", "m", "l", "xl"]
+WarRoomPriority = Literal["p0", "p1", "p2"]
+# Provenance (#347 Phase 2): where an item came from, stamped by the
+# planning Manager at synthesis time — "instruction" when the item directly
+# carries out the operator's standing guidance, "crew" when the crew
+# proposed it from its own signals. None means the plan predates the stamp
+# (or the planner didn't say): the UI shows no tag rather than guessing.
+PlanOrigin = Literal["instruction", "crew"]
 
 
 class PlanItem(BaseModel):
@@ -45,6 +52,49 @@ class PlanItem(BaseModel):
     # for normal items; populated for l/xl items the planning crew chose
     # to break down. Each subtask should be ``s`` or smaller in effort.
     subtasks: list[PlanItem] = Field(default_factory=list)
+    # War Room mode (#178, D2): the item's relation to the declared outcome,
+    # set by the planning crew only while a war room is live; None otherwise.
+    war_room_priority: WarRoomPriority | None = None
+    # Provenance stamp (#347 Phase 2): see PlanOrigin above. Optional and
+    # backward-compatible — plans written before the stamp parse with None.
+    origin: PlanOrigin | None = None
+    # The repo paths the item expects to change (#178 D5). Optional; while a
+    # war room is live, P0/P1 items whose files don't overlap run in parallel.
+    files: list[str] = Field(default_factory=list)
+
+    @field_validator("files", mode="before")
+    @classmethod
+    def _files_list(cls, v: object) -> object:
+        """A bad files value is dropped, not fatal (it only enables fan-out)."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            return [str(f).strip() for f in v if str(f).strip()]
+        return []
+
+    @field_validator("war_room_priority", mode="before")
+    @classmethod
+    def _normalise_war_room_priority(cls, v: object) -> object:
+        """Accept "P0" / " p1 "; anything that isn't p0-p2 is dropped, not fatal."""
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        return s if s in ("p0", "p1", "p2") else None
+
+    @field_validator("origin", mode="before")
+    @classmethod
+    def _normalise_origin(cls, v: object) -> object:
+        """Accept "Instruction" / " crew "; anything else is dropped, not fatal.
+
+        An unrecognised stamp must never fail the plan — it just leaves the
+        item untagged, which the UI renders as "origin not recorded".
+        """
+        if v is None:
+            return None
+        s = str(v).strip().lower()
+        return s if s in ("instruction", "crew") else None
 
 
 class StructuredSprintPlan(BaseModel):
@@ -111,7 +161,8 @@ class StructuredSprintPlan(BaseModel):
             lines.append(f"### {label} ({len(items)})")
             for item in items:
                 owner = f" → {item.suggested_owner_role}" if item.suggested_owner_role else ""
-                lines.append(f"- **{item.title}** [{item.estimated_effort}]{owner}")
+                label = f"{item.war_room_priority.upper()} " if item.war_room_priority else ""
+                lines.append(f"- {label}**{item.title}** [{item.estimated_effort}]{owner}")
                 if item.rationale:
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:
