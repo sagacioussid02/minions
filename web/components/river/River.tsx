@@ -18,7 +18,7 @@ import { format } from "date-fns";
 type EventsResponse = { events: ActivityEvent[] };
 
 async function fetchEvents(): Promise<EventsResponse> {
-  const r = await fetch("/api/events?limit=200", { cache: "no-store" });
+  const r = await fetch("/api/events?limit=200&window_minutes=1440", { cache: "no-store" });
   if (!r.ok) throw new Error("events fetch failed");
   return r.json();
 }
@@ -75,10 +75,10 @@ export function River({
         </div>
       )}
 
-      <ul className="max-h-[42vh] divide-y divide-[var(--line)] overflow-y-auto">
+      <ul className="max-h-[60vh] divide-y divide-[var(--line)] overflow-y-auto">
         {groups.length === 0 && (
           <li className="px-4 py-6 text-center text-sm text-[var(--text-muted)]">
-            Quiet floor.
+            Nothing has happened in this window.
           </li>
         )}
         {groups.map((g, i) =>

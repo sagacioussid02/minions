@@ -36,7 +36,7 @@ const STATUS_LABEL: Record<WorkRequest["status"], string> = {
  * Past one-off requests for one project, shown in that project's row on the
  * Crew dashboard. The request form is gone: its worker isn't part of this
  * deployment (#183), and a box nobody can type in read as broken. It returns
- * when requests run on the job queue. Use "Direct your crew" for guidance.
+ * when requests run on the job queue. Use "Your instructions" on Home for guidance.
  * Renders nothing for a project with no past requests.
  */
 export function RequestBox({ project }: { project: string }) {

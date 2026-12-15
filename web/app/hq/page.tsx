@@ -9,18 +9,14 @@ import { AwayDigest } from "@/components/home/AwayDigest";
 import { PresenceStrip } from "@/components/home/PresenceStrip";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
 import { HealthEvidence } from "@/components/home/HealthEvidence";
+import { PendingDecisions } from "@/components/home/PendingDecisions";
 import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
-import {
-  digestSince,
-  instructedProjects,
-  LAST_VISIT_KEY,
-  type ProjectGuidance,
-} from "@/lib/lively-home";
+import { digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import { listPendingApprovals } from "@/lib/decisions-inbox";
-import { loadSentryTargets, siteTile } from "@/lib/sentry";
+import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
   costSummary,
@@ -48,44 +44,40 @@ export default async function Home({
   const lastVisit = (await cookies()).get(LAST_VISIT_KEY)?.value ?? null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
-  const [tenant, agents, events, cost, headline, questions, hero, meetings] = await Promise.all([
+  const [tenant, agents, cost, headline, questions, hero, meetings] = await Promise.all([
     getCurrentTenant(),
     listActiveAgents(),
-    listRecentEvents({ limit: 200 }),
     costSummary(),
     headlineCounters(),
     listOpenQuestions(),
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
-  // The digest window is 24h (or since the watermark, whichever reaches
-  // further back is still bounded by this list) — a wider pull than the
-  // feed's default hour, from the same query.
+  // One 24h window for both the digest and the feed below it, so the two
+  // can't disagree about what happened.
   const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
-  const [needsYou, siteHealth, sentryTargets, pendingApprovals, guidanceRows] = await Promise.all([
+  const [needsYou, siteHealth, sentryTargets, pendingApprovals] = await Promise.all([
     loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
     listSiteHealth(),
     loadSentryTargets(sql(), tenant.tenant_id),
     listPendingApprovals(sql(), tenant.tenant_id),
-    // The same read /api/guidance performs — the guidance editor in the
-    // sidebar and this card can never disagree.
-    (async () =>
-      (await sql()`
-        SELECT project, COALESCE(manifest_json->>'name', project) AS name,
-               COALESCE(manifest_json->>'planning_guidance', '') AS guidance
-        FROM tenant_projects WHERE tenant_id = ${tenant.tenant_id} ORDER BY project
-      `) as ProjectGuidance[])(),
   ]);
-  const site = siteTile(siteHealth, sentryTargets);
   const digest = digestSince(awayEvents, needsYou, cost, siteHealth, lastVisit);
-  const instructed = instructedProjects(guidanceRows);
+  // loadNeedsYou decides which decisions are waiting; the plan items and
+  // their origin stamps come from the approvals read, matched by id.
+  const pinned = needsYou.pending.flatMap((p) => pendingApprovals.filter((a) => a.decision_id === p.decision_id));
+  // Platform and email alerts stay above the feed; otherwise the strip
+  // follows it, since the decision is already pinned.
+  const alerting = Boolean(needsYou.emailFailing) || (needsYou.platform?.length ?? 0) > 0;
+  const needsStrip = (
+    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} />
+  );
 
   return (
     <div className="relative flex min-h-screen">
       <Sidebar
         initialCost={cost}
         initialHeadline={headline}
-        initialQuestions={questions}
         initialSite={{ ...siteHealth, targets: sentryTargets }}
       />
       <main className="relative flex-1 overflow-y-auto">
@@ -105,9 +97,9 @@ export default async function Home({
               )}
             </div>
           )}
-          {/* #347 Phase 1: the lively Home. The digest answers "what
-              changed", the presence strip "who is doing what", then the
-              needs-you strip (#243) and the feed, exactly as before. */}
+          {/* #347: the crew now, then one feed: what changed, the decision
+              waiting on you, and events newest first. */}
+          <PresenceStrip initialAgents={agents} />
           <AwayDigest
             initialDigest={digest}
             initialEvents={awayEvents}
@@ -118,21 +110,15 @@ export default async function Home({
             sinceIso={lastVisit}
             firstVisit={lastVisit === null}
           />
-          <HealthEvidence siteHealth={siteHealth} />
-          <PresenceStrip initialAgents={agents} />
-          {/* #243: what needs the owner first, then what happened; the crew
-              roster and meetings are reference material, so they fold away. */}
-          <NeedsYouStrip
-            data={needsYou}
-            cost={cost}
-            site={site}
-            questionsHref={questionsInboxHref(tenant.founder)}
-          />
-          <InstructionsCard projects={instructed} pending={pendingApprovals} />
-          <AskCrew agents={agents} />
+          {alerting && needsStrip}
+          <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
-            <NewSinceVisit initial={events} watermarkEventId={digest.watermarkEventId} />
+            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} />
           </section>
+          {!alerting && needsStrip}
+          <InstructionsCard pendingCount={needsYou.pendingTotal} />
+          <AskCrew agents={agents} />
+          <HealthEvidence siteHealth={siteHealth} />
           <details className="group rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-3">
             <summary className="cursor-pointer text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]">
               Crew &amp; meetings

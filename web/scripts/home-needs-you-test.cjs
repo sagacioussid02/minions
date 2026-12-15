@@ -83,14 +83,14 @@ test("the strip shows approvals, the latest failure, the next run and spend", ()
         },
         nextRun: { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
       },
-      cost: { week_to_date_usd: 1.25, week_cap_usd: 25 },
     }),
   );
-  assert.match(html, /Sprint 7 proposal for demo-site/);
+  // The summary lives on the pinned card; the strip only points at it.
+  assert.doesNotMatch(html, /Sprint 7 proposal for demo-site/);
+  assert.match(html, /href="#pending-decision"/);
   assert.match(html, /Scrum for demo-site FAILED, out of retries/);
   assert.match(html, /href="\/hq\/crew#jobs"/);
   assert.match(html, /Thu 07:10 UTC/);
-  assert.match(html, /\$1\.25/);
 });
 
 test("an all-clear strip says so instead of rendering blanks", () => {
@@ -105,11 +105,19 @@ test("an all-clear strip says so instead of rendering blanks", () => {
   assert.match(html, /Nothing scheduled right now/);
 });
 
-test("Home leads with the strip, then activity; the crew roster folds away", () => {
+test("Home reads as one feed: digest, pinned decision, events, then the rest", () => {
   const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
-  const order = ["<NeedsYouStrip", 'id="activity"', "<details", "<Floor"].map((s) => home.indexOf(s));
+  const order = ["<AwayDigest", "<PendingDecisions", 'id="activity"', "{!alerting && needsStrip}", "<details", "<Floor"]
+    .map((s) => home.indexOf(s));
   assert.ok(order.every((i) => i > 0), "all sections present");
-  assert.deepEqual([...order].sort((a, b) => a - b), order, "strip, activity, then the folded roster");
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+});
+
+test("nothing in the feed is repeated in the sidebar", () => {
+  const sidebar = fs.readFileSync(path.join(__dirname, "../components/sidebar/Sidebar.tsx"), "utf8");
+  assert.doesNotMatch(sidebar, /GuidancePanel|QuestionsInbox/);
+  const card = fs.readFileSync(path.join(__dirname, "../components/home/InstructionsCard.tsx"), "utf8");
+  assert.doesNotMatch(card, /summary|plan_items/);
 });
 
 test("the guidance box grows with the instruction", () => {
@@ -196,4 +204,31 @@ test("a decided proposal's failed email is no longer the latest failure (#312)",
   // Both the events and the decision lookup stay inside the tenant.
   assert.equal((failure.text.match(/tenant_id = \?::uuid/g) || []).length, 2);
   assert.deepEqual(failure.values.filter((v) => v === "tenant-a").length, 2);
+});
+
+test("the pinned card shows the plan, its origin tags and both actions", () => {
+  const card = load("components/home/PendingDecisions.tsx", {
+    "next/link": { __esModule: true, default: Link },
+    "next/navigation": { useRouter: () => ({ refresh() {} }) },
+    "@tanstack/react-query": {
+      useQuery: ({ initialData }) => ({ data: initialData }),
+      useMutation: () => ({ isPending: false, isSuccess: false, isError: false, mutate() {} }),
+    },
+    "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", { "./schemas": load("lib/schemas.ts") }),
+  });
+  const item = {
+    decision_id: "d7", project: "demo-site", summary: "Sprint 7 proposal for demo-site",
+    sprint_number: 7, risk: "low", created_at: NOW.toISOString(),
+    plan_items: [{ title: "Add CI", origin: "instruction" }, { title: "Fix typo", origin: "crew" }],
+  };
+  const render = (items, total) =>
+    renderToStaticMarkup(
+      React.createElement(card.PendingDecisions, { items, total, initialHeadline: { pending_approvals: total } }),
+    );
+  const html = render([item], 2);
+  for (const text of ["Sprint 7 proposal", "your instruction", "crew found", "Approve", "Reject", "more waiting"]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.match(html, /id="pending-decision"/);
+  assert.equal(render([], 0), "");
 });
