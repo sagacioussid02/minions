@@ -4,7 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
-import { crewInterlocutor } from "@/lib/lively-home";
+import { askTargetGroups, crewInterlocutor } from "@/lib/lively-home";
 import { prettyRole, roleShortLabel } from "@/lib/roles";
 import type { AgentState } from "@/lib/schemas";
 
@@ -12,10 +12,13 @@ import type { AgentState } from "@/lib/schemas";
  * "Ask your crew" (#347 Phase 2): a question bar on Home. It is a thin
  * front door on the EXISTING per-agent chat — same POST
  * /api/agents/[id]/chat route, same threads table, same tenant scoping —
- * addressed to the crew's spokesperson (crewInterlocutor(): product
- * owner, then manager, then CEO, then the busiest agent). No new chat
- * backend, no new store: the thread this bar opens is the same thread
- * the full chat panel shows for that agent.
+ * addressed by default to the crew's spokesperson (crewInterlocutor():
+ * product owner, then manager, then CEO, then the busiest agent).
+ * Phase 3 adds the "Talking to" picker: any member, grouped by project,
+ * can be addressed directly; each member keeps their own thread and
+ * exchange list here, so switching members never mixes conversations.
+ * No new chat backend, no new store: the thread this bar opens is the
+ * same thread the full chat panel shows for that agent.
  *
  * Answers render as cards under the bar, in the feed area. The first
  * message of a thread carries a context_note saying the question came
@@ -36,6 +39,13 @@ const HOME_CONTEXT_NOTE =
   "working, pending approvals, and the activity feed. Answer for the whole " +
   "crew when the question is general, not only for your own project.";
 
+/** A member the owner picked directly (#347 Phase 3) is not speaking for
+ *  the crew — their first-turn note says so. */
+const DIRECT_CONTEXT_NOTE =
+  "This question was asked from the HQ Home page and addressed to you " +
+  "directly by the owner — answer for yourself and your own work, not " +
+  "for the whole crew.";
+
 type Exchange = {
   id: number;
   question: string;
@@ -43,6 +53,14 @@ type Exchange = {
   error: string | null;
   pending: boolean;
 };
+
+/** One member's Home conversation (#347 Phase 3). The chat route is
+ *  per-agent (/api/agents/[id]/chat), so each member's thread id and
+ *  exchanges are kept apart — a thread minted with one member is never
+ *  sent to another member's route. */
+type Convo = { threadId: string | null; exchanges: Exchange[] };
+
+const EMPTY_CONVO: Convo = { threadId: null, exchanges: [] };
 
 type ChatPostResponse = {
   thread_id: string;
@@ -77,54 +95,81 @@ async function postChat(args: {
 
 export function AskCrew({ agents }: { agents: AgentState[] }) {
   const interlocutor = useMemo(() => crewInterlocutor(agents), [agents]);
+  const groups = useMemo(() => askTargetGroups(agents), [agents]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
-  const [threadId, setThreadId] = useState<string | null>(null);
-  const [exchanges, setExchanges] = useState<Exchange[]>([]);
+  const [convos, setConvos] = useState<Record<string, Convo>>({});
   const [showFullChat, setShowFullChat] = useState(false);
   const nextId = useRef(1);
+
+  const patchConvo = (agentId: string, fn: (c: Convo) => Convo) =>
+    setConvos((prev) => ({
+      ...prev,
+      [agentId]: fn(prev[agentId] ?? EMPTY_CONVO),
+    }));
 
   const sendMutation = useMutation({
     mutationFn: postChat,
     onSuccess: (resp, vars) => {
-      setThreadId(resp.thread_id);
-      setExchanges((prev) =>
-        prev.map((x) =>
+      patchConvo(vars.agentId, (c) => ({
+        threadId: resp.thread_id,
+        exchanges: c.exchanges.map((x) =>
           x.question === vars.message && x.pending
             ? { ...x, answer: resp.reply, pending: false }
             : x,
         ),
-      );
+      }));
     },
     onError: (e: Error, vars) => {
-      setExchanges((prev) =>
-        prev.map((x) =>
+      patchConvo(vars.agentId, (c) => ({
+        ...c,
+        exchanges: c.exchanges.map((x) =>
           x.question === vars.message && x.pending
             ? { ...x, error: e.message, pending: false }
             : x,
         ),
-      );
+      }));
     },
   });
 
   if (!interlocutor) return null;
-  const agent = interlocutor;
+  // The picker defaults to the spokesperson; a picked member stays picked
+  // until they leave the roster, then the spokesperson takes over again.
+  const agent =
+    (selectedId ? agents.find((a) => a.id === selectedId) : undefined) ??
+    interlocutor;
+  const convo = convos[agent.id] ?? EMPTY_CONVO;
+  const threadId = convo.threadId;
+  const exchanges = convo.exchanges;
+  const isSpokesperson = agent.id === interlocutor.id;
   const displayName = agent.display_name?.trim() || roleShortLabel(agent.role);
+  const optionLabel = (a: AgentState) =>
+    `${a.display_name?.trim() || roleShortLabel(a.role)} · ${prettyRole(a.role)}`;
 
   function send(raw: string) {
     const message = raw.trim();
     if (!message || sendMutation.isPending) return;
     const id = nextId.current++;
-    setExchanges((prev) => [
-      ...prev,
-      { id, question: message, answer: null, error: null, pending: true },
-    ]);
+    patchConvo(agent.id, (c) => ({
+      ...c,
+      exchanges: [
+        ...c.exchanges,
+        { id, question: message, answer: null, error: null, pending: true },
+      ],
+    }));
     sendMutation.mutate({
       agentId: agent.id,
       threadId,
       message,
       // The Home context belongs to the thread's first turn only — the
-      // thread's own history carries it from there.
-      contextNote: threadId === null ? HOME_CONTEXT_NOTE : undefined,
+      // thread's own history carries it from there. A directly picked
+      // member gets the direct-address note instead of the spokesperson's.
+      contextNote:
+        threadId === null
+          ? isSpokesperson
+            ? HOME_CONTEXT_NOTE
+            : DIRECT_CONTEXT_NOTE
+          : undefined,
     });
     setDraft("");
   }
@@ -140,17 +185,51 @@ export function AskCrew({ agents }: { agents: AgentState[] }) {
         </h2>
         <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
           <Avatar seed={agent.id} size={18} />
-          {displayName} · {prettyRole(agent.role)} answers for the crew
+          {isSpokesperson
+            ? `${displayName} · ${prettyRole(agent.role)} answers for the crew`
+            : `${displayName} · ${prettyRole(agent.role)} — answering directly`}
         </span>
-        {threadId && (
-          <button
-            type="button"
-            onClick={() => setShowFullChat(true)}
-            className="ml-auto text-xs text-[var(--accent)] hover:underline"
-          >
-            Continue in full chat →
-          </button>
-        )}
+        <span className="ml-auto flex items-center gap-2">
+          <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            Talking to
+            <select
+              aria-label="Choose who to talk to"
+              value={agent.id}
+              onChange={(e) => setSelectedId(e.target.value)}
+              className="rounded-md border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-xs text-[var(--text-primary)]"
+            >
+              {groups.length > 1
+                ? groups.map((g) => (
+                    <optgroup
+                      key={g.project ?? "__shared"}
+                      label={g.project ?? "Shared crew"}
+                    >
+                      {g.agents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {optionLabel(a)}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))
+                : groups.flatMap((g) =>
+                    g.agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {optionLabel(a)}
+                      </option>
+                    )),
+                  )}
+            </select>
+          </label>
+          {threadId && (
+            <button
+              type="button"
+              onClick={() => setShowFullChat(true)}
+              className="text-xs text-[var(--accent)] hover:underline"
+            >
+              Continue in full chat →
+            </button>
+          )}
+        </span>
       </div>
 
       <div className="mt-3 flex flex-wrap gap-2">

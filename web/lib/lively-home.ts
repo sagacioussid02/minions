@@ -277,6 +277,36 @@ export function splitRoster(agents: AgentState[]): {
  * "Ask your crew" bar talks to one agent — the product owner speaks for
  * the plan, then the manager, then the CEO seat.
  */
+/** One project slice of the ask bar's address book (#347 Phase 3). */
+export type AskTargetGroup = {
+  /** The agents' project, or null for shared/portfolio agents. */
+  project: string | null;
+  agents: AgentState[];
+};
+
+/**
+ * Who the ask bar can address (#347 Phase 3): every agent, in presence
+ * order (busiest first — the same order the strip shows), grouped by
+ * project. The component renders optgroups only when more than one
+ * group exists; a single-project tenant sees a flat picker.
+ */
+export function askTargetGroups(agents: AgentState[]): AskTargetGroup[] {
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const groups = new Map<string, AskTargetGroup>();
+  for (const entry of presenceStrip(agents)) {
+    const agent = byId.get(entry.agentId);
+    if (!agent) continue;
+    const key = agent.project ?? "";
+    let group = groups.get(key);
+    if (!group) {
+      group = { project: agent.project, agents: [] };
+      groups.set(key, group);
+    }
+    group.agents.push(agent);
+  }
+  return [...groups.values()];
+}
+
 export const CREW_INTERLOCUTOR_ROLES = ["product_owner", "manager", "ceo"] as const;
 
 /**
