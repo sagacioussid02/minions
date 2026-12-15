@@ -6,6 +6,8 @@ import { useQuery } from "@tanstack/react-query";
 import { type AgentState } from "@/lib/schemas";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { AgentLabel } from "@/components/AgentLabel";
+import { Avatar } from "@/components/Avatar";
+import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import {
   presenceLine,
   presenceStrip,
@@ -57,10 +59,22 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   }, []);
 
   // The same presence derivation the Home strip renders — one answer to
-  // "what is this agent doing", computed from the same rows.
+  // "what is this agent doing", computed from the same rows, with the
+  // same live overlay: the strip merges the presence SSE patches into
+  // the polled snapshot, so the roster does too. Without the overlay the
+  // card dots lag the strip and sit on "available" gray while the strip
+  // already shows the agent running.
+  const presence = usePresenceFeed(true);
+  const liveData = useMemo(() => {
+    if (presence.byId.size === 0) return data;
+    return data.map((agent) => {
+      const patch = presence.byId.get(agent.id);
+      return patch ? { ...agent, ...patch } : agent;
+    });
+  }, [data, presence.byId]);
   const entriesById = useMemo(
-    () => new Map(presenceStrip(data).map((e) => [e.agentId, e])),
-    [data]
+    () => new Map(presenceStrip(liveData).map((e) => [e.agentId, e])),
+    [liveData]
   );
 
   const projects = useMemo(
@@ -146,7 +160,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           ))}
         </select>
         <span className="text-[var(--text-muted)]">
-          {filtered.length} of {data.length}
+          {shown.length} of {data.length}
         </span>
         {dormant.length > 0 && !looking && (
           <button
@@ -169,8 +183,11 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
             href={`/hq/roster/${encodeURIComponent(a.id)}`}
             className="group rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-3 transition hover:border-[var(--accent)]/40 hover:bg-[var(--surface-2)]"
           >
-            <div className="mb-2 flex items-start justify-between gap-2">
-              <AgentLabel displayName={a.display_name} role={a.role} />
+            <div className="mb-2 flex items-start gap-2.5">
+              <Avatar seed={a.id} size={40} label={a.display_name ?? a.role} />
+              <div className="min-w-0 flex-1">
+                <AgentLabel displayName={a.display_name} role={a.role} />
+              </div>
               <span
                 className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] uppercase tracking-wider ${TIER_BADGE[a.role_tier] ?? "border-[var(--line)] text-[var(--text-muted)]"}`}
               >
@@ -201,7 +218,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
                       <span
                         className={`inline-block size-2 shrink-0 rounded-full ${entry?.status === "running" ? "animate-pulse" : ""}`}
                         style={{
-                          backgroundColor: a.errored
+                          backgroundColor: entry?.errored
                             ? "var(--state-danger)"
                             : STATUS_DOT[entry?.status ?? "available"],
                         }}
