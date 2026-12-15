@@ -273,6 +273,24 @@ export function splitRoster(agents: AgentState[]): {
 }
 
 /**
+ * Role id (and full agent id) → display name, for surfaces that only
+ * hold role ids — the Activity feed's run rows name their agents from
+ * their payloads (#347 Phase 3). Built from the roster the Home page
+ * already loads; agents without a display name are simply absent, and
+ * callers fall back to the prettied role. First seat wins when several
+ * agents share a role.
+ */
+export function agentNameMap(agents: AgentState[]): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const a of agents) {
+    if (!a.display_name) continue;
+    if (!(a.role in map)) map[a.role] = a.display_name;
+    map[a.id] = a.display_name;
+  }
+  return map;
+}
+
+/**
  * Roles that answer for the whole crew, in preference order. The Home
  * "Ask your crew" bar talks to one agent — the product owner speaks for
  * the plan, then the manager, then the CEO seat.

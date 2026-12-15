@@ -16,7 +16,7 @@ import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
-import { digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
+import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import { listPendingApprovals } from "@/lib/decisions-inbox";
 import { loadLaneBoard } from "@/lib/lanes";
 import { loadLaunchSetup } from "@/lib/launch-setup";
@@ -132,7 +132,7 @@ export default async function Home({
           {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
           <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
-            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} />
+            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
           </section>
           {lanes !== null && <LaneBoard initial={lanes} renderedAt={new Date().toISOString()} />}
           {!alerting && needsStrip}
