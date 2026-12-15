@@ -127,11 +127,12 @@ export type PresenceEntry = {
   role: string;
   project: string | null;
   status: AgentState["status"];
-  /** Plain-words "doing now": presence detail, else the live run's summary. */
-  doing: string | null;
-  /** When the current run started (live runs only) — the client ticks it. */
-  startedAt: string | null;
+  /** Presence detail (what it waits on, the PR under review, why assigned). */
+  detail: string | null;
+  /** The live run, when a run record says one is going. */
+  run: { crew: string; summary: string | null; startedAt: string } | null;
   lastEventAt: string | null;
+  lastEvent: string | null;
   errored: boolean;
 };
 
@@ -157,9 +158,16 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
       role: a.role,
       project: a.project,
       status: a.status,
-      doing: a.detail ?? a.live_run?.decision_summary ?? a.last_event,
-      startedAt: a.live_run?.started_at ?? null,
+      detail: a.detail,
+      run: a.live_run
+        ? {
+            crew: a.live_run.crew,
+            summary: a.live_run.decision_summary,
+            startedAt: a.live_run.started_at,
+          }
+        : null,
       lastEventAt: a.last_event_at,
+      lastEvent: a.last_event,
       errored: a.errored,
     }))
     .sort(
@@ -167,6 +175,71 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
         STATUS_RANK[x.status] - STATUS_RANK[y.status] ||
         (y.lastEventAt ?? "").localeCompare(x.lastEventAt ?? ""),
     );
+}
+
+/** What an idle agent last did. Anything unlisted is only "Last active". */
+const DID: Record<string, string> = {
+  scrum_created: "Posted the scrum notes",
+  crew_finished: "Finished a work session",
+  crew_started: "Started a work session",
+  crew_checkin: "Checked in",
+  decision_submitted: "Proposed work",
+  decision_resolved: "Closed out a decision",
+  pr_opened: "Opened a pull request",
+  pr_merged: "Merged a pull request",
+  audit_finding_created: "Reported a finding",
+  question_submitted: "Asked a question",
+  question_answered: "Got a question answered",
+};
+
+export function timeAgo(iso: string, nowMs: number): string {
+  const mins = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 60000));
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60 * 24) return `${Math.floor(mins / 60)}h ago`;
+  return `${Math.floor(mins / (60 * 24))}d ago`;
+}
+
+/** One plain sentence for a chip. Never an event type or a crew id. */
+export function presenceLine(e: PresenceEntry, nowMs: number): string {
+  if (e.errored) return "Hit an error. Open Crew to see it";
+  if (e.status === "running") {
+    if (e.run?.summary) return `Working on: ${e.run.summary}`;
+    return e.run ? `In a ${words(e.run.crew)} session` : "Working";
+  }
+  if (e.status === "blocked") {
+    if (!e.detail) return "Blocked";
+    return e.detail.startsWith("waiting on ")
+      ? `Waiting on the ${words(e.detail.slice("waiting on ".length))}`
+      : e.detail;
+  }
+  if (e.status === "reviewing") {
+    return e.detail?.startsWith("PR #") ? `Reviewing ${e.detail}` : "Reviewing a pull request";
+  }
+  if (e.status === "assigned") return e.detail ? `Assigned: ${e.detail}` : "Has an assignment";
+  if (!e.lastEventAt) return "No activity yet";
+  const did = (e.lastEvent && DID[e.lastEvent]) || "Last active";
+  return `${did} ${timeAgo(e.lastEventAt, nowMs)}`;
+}
+
+function words(id: string): string {
+  return id.replace(/_/g, " ");
+}
+
+/**
+ * What the strip shows first: this workspace's project crew, plus anyone who
+ * is busy. Idle shared agents and agents that never did anything wait behind
+ * "show everyone".
+ */
+export function splitPresence(entries: PresenceEntry[]): {
+  crew: PresenceEntry[];
+  others: PresenceEntry[];
+} {
+  const isCrew = (e: PresenceEntry) =>
+    e.status !== "available" ||
+    e.errored ||
+    (e.project !== null && e.project !== "shared" && e.lastEventAt !== null);
+  return { crew: entries.filter(isCrew), others: entries.filter((e) => !isCrew(e)) };
 }
 
 /**
