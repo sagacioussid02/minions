@@ -111,6 +111,9 @@ Event = Literal[
     # The crew merged (or, in shadow mode, would have merged) a PR on its own,
     # with every gate and its result (always-busy-crew autonomy).
     "autonomous_action",
+    # A launch sprint ended: what merged, what slipped, what comes next
+    # (always-busy-crew launch mode).
+    "launch_sprint_closed",
 ]
 
 
