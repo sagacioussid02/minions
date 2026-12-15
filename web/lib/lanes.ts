@@ -123,6 +123,7 @@ export type IdleReason =
   | "sweep_failed"
   | "waiting_owner"
   | "paused"
+  | "budget_hold"
   | "no_source"
   | "never_swept";
 
@@ -142,6 +143,8 @@ export type LaneInputs = {
   reviews: LaneReview[];
   sweeps: LaneSweepRow[];
   paused: boolean;
+  /** The launch budget has put this project's spend on hold (its newest hold event). */
+  budgetHeld?: boolean;
 };
 
 const WORKING_REVIEWS = new Set(["reviewing", "changes_requested"]);
@@ -195,6 +198,7 @@ function idleOf(
   const sweep = sweepOf.get(lane);
   const at = sweep?.swept_at ?? null;
   if (input.paused) return { reason: "paused", sweptAt: at, detail: null };
+  if (input.budgetHeld) return { reason: "budget_hold", sweptAt: at, detail: null };
   if (ownerWaiting.has(lane)) return { reason: "waiting_owner", sweptAt: at, detail: null };
   if (!SWEPT_LANES.has(lane)) return { reason: "no_source", sweptAt: null, detail: null };
   if (!sweep) return { reason: "never_swept", sweptAt: null, detail: null };
@@ -232,6 +236,8 @@ export function laneLine(row: LaneRow, nowMs: number): string {
       return "Waiting on you";
     case "paused":
       return "Paused";
+    case "budget_hold":
+      return "Waiting: launch spend is on hold";
     case "no_source":
       return "Nothing looks at this lane yet";
     case "never_swept":
@@ -252,7 +258,7 @@ const iso = (v: unknown): string => (v instanceof Date ? v.toISOString() : Strin
  */
 export async function loadLaneBoard(db: Sql, tenantId: string): Promise<ProjectLanes[] | null> {
   try {
-    const [projects, tasks, items, reviews, sweeps, pauses] = await Promise.all([
+    const [projects, tasks, items, reviews, sweeps, pauses, holds] = await Promise.all([
       db`
         SELECT COALESCE(manifest_json->>'name', project) AS name
         FROM tenant_projects WHERE tenant_id = ${tenantId} ORDER BY 1
@@ -284,8 +290,15 @@ export async function loadLaneBoard(db: Sql, tenantId: string): Promise<ProjectL
       db`
         SELECT project FROM initiative_pauses WHERE tenant_id = ${tenantId}
       ` as Promise<Array<{ project: string }>>,
+      db`
+        SELECT DISTINCT ON (project) project, payload->>'held' AS held
+        FROM activity_log
+        WHERE tenant_id = ${tenantId} AND event = 'launch_budget_hold'
+        ORDER BY project, ts DESC
+      ` as Promise<Array<{ project: string; held: string | null }>>,
     ]);
     const paused = new Set(pauses.map((p) => p.project));
+    const budgetHeld = new Set(holds.filter((h) => h.held === "true").map((h) => h.project));
     return projects.map(({ name }) => ({
       project: name,
       rows: buildLaneRows({
@@ -298,6 +311,7 @@ export async function loadLaneBoard(db: Sql, tenantId: string): Promise<ProjectL
           .filter((s) => s.project === name)
           .map((s) => ({ ...s, swept_at: iso(s.swept_at) })),
         paused: paused.has(name),
+        budgetHeld: budgetHeld.has(name),
       }),
     }));
   } catch (err) {
