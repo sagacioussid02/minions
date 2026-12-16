@@ -392,7 +392,7 @@ function RunRow({
         </button>
         {headline.decisionId && (
           <a
-            href={`/decision/${headline.decisionId}`}
+            href={`/hq/decisions/${headline.decisionId}`}
             className="mr-4 shrink-0 rounded border border-[var(--line)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
           >
             Decision

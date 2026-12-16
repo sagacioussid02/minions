@@ -123,7 +123,11 @@ export function NeedsYouStrip({
             {clip(describe(failure), 140)}
           </Link>
         ) : (
-          <span className="text-[var(--text-muted)]">No failures in the last 48 hours.</span>
+          <span className="text-[var(--text-muted)]">
+            {data.settledFailures
+              ? `No open failures. ${data.settledFailures} owner-email failure${data.settledFailures === 1 ? " was" : "s were"} logged in the last 48 hours and settled when you decided the proposal.`
+              : "No failures in the last 48 hours."}
+          </span>
         )}
       </Tile>
 

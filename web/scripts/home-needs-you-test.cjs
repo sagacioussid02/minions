@@ -232,3 +232,23 @@ test("the pinned card shows the plan, its origin tags and both actions", () => {
   assert.match(html, /id="pending-decision"/);
   assert.equal(render([], 0), "");
 });
+
+test("a failure settled by the owner's decision is mentioned, not hidden as 'no failures' (#410)", () => {
+  const data = { pending: [], pendingTotal: 0, latestFailure: null, nextRun: null };
+  const html = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...data, settledFailures: 2 },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(html, /No open failures/);
+  assert.match(html, /2 owner-email failures were logged/);
+  assert.doesNotMatch(html, /No failures in the last 48 hours/);
+  const one = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...data, settledFailures: 1 },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(one, /1 owner-email failure was logged/);
+});
