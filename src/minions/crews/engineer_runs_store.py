@@ -11,6 +11,7 @@ Phase 6 swap: replace JSON with the Neon Postgres engineer_runs table.
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from minions.crews.engineer import EngineerResult
+
+logger = logging.getLogger(__name__)
 
 ReviewStatus = Literal[
     "not_started",
@@ -76,6 +79,10 @@ class EngineerRunRecord(BaseModel):
     pr_state: str | None = None
     merged_at: datetime | None = None
     last_synced_at: datetime | None = None
+    # Why the last PR-state sync couldn't refresh this run, or None when it
+    # did (#233). HQ shows it on the card so a stale PR state never looks
+    # current.
+    sync_error: str | None = None
 
     # Populated by the PR follow-up sweep.
     ci_conclusion: str | None = None  # "success" / "failure" / "pending" / None
@@ -94,12 +101,27 @@ class EngineerRunRecord(BaseModel):
     review_started_at: datetime | None = None
     creator_response_posted_at: datetime | None = None
     crew_approved_at: datetime | None = None
+    # The PR head SHA every reviewer approved. If the branch moves, the crew
+    # reviews again (autonomy gate 5), so an approval never covers new code.
+    reviewed_head_sha: str | None = None
+    # "<head_sha>:<outcome>" of the last autonomy ledger entry, so an
+    # unchanged PR is not written to the ledger on every sweep.
+    autonomy_checked_key: str | None = None
     merge_attempted_at: datetime | None = None
     merge_blocked_reason: str | None = None
     human_handoff_posted_at: datetime | None = None
     conflict_resolution_queued_at: datetime | None = None
+    # "<head>:<base>" of the last merge the crew could not do, so it is not
+    # retried (or paid for) until one side moves.
+    conflict_blocked_key: str | None = None
+    # Set once the model has resolved a conflict here: a person merges it.
+    owner_must_merge: bool = False
     superseded_by_pr_url: str | None = None
     superseded_at: datetime | None = None
+
+    # #169: why ``pr_url`` is not a PR on the project's manifest repo, when it
+    # isn't. Set at save time; HQ neither counts nor trusts a flagged URL.
+    pr_url_unverified: str | None = None
 
     # PR ownership — set at PR-open time, sticky for the PR's life. The
     # owner sweep dispatches THIS exact agent on every retry, so a single
@@ -117,6 +139,21 @@ class EngineerRunRecord(BaseModel):
     # Cached classification of the last failure observed by the owner
     # sweep, used to phrase the next prompt + the operator handoff.
     last_failure_kind: str | None = None  # "ci_failure" | "merge_conflict" | None
+
+
+def check_pr_url(result: EngineerResult, *, project: str, repo: str | None) -> str | None:
+    """Flag a saved run whose PR URL isn't on the project's repo (#169).
+
+    A dry run's ``pr_url`` is a summary, not a URL, so it isn't checked.
+    """
+    if result.dry_run:
+        return None
+    from minions.pr_url_check import pr_url_mismatch
+
+    reason = pr_url_mismatch(result.pr_url, repo)
+    if reason:
+        logger.warning("engineer run for %s: %s", project, reason)
+    return reason
 
 
 class EngineerRunStore:
@@ -139,7 +176,12 @@ class EngineerRunStore:
         self.path.write_text(json.dumps(data, indent=2, default=str))
 
     def save(
-        self, result: EngineerResult, *, project: str, tenant_id: str | None = None
+        self,
+        result: EngineerResult,
+        *,
+        project: str,
+        tenant_id: str | None = None,
+        repo: str | None = None,
     ) -> EngineerRunRecord:
         # Sticky-owner default: prefer the agent the engineer crew reported;
         # fall back to the canonical engineer seat so legacy callsites
@@ -161,6 +203,7 @@ class EngineerRunStore:
             skip_reason=result.skip_reason,
             dry_run=result.dry_run,
             owner_agent_id=owner,
+            pr_url_unverified=check_pr_url(result, project=project, repo=repo),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

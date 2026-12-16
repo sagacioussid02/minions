@@ -6,7 +6,7 @@ Captures one JSONL line per LLM call into ``data/local/cost_log.jsonl``:
    "role": "manager", "model": "claude-sonnet-4-6",
    "input_tokens": 1234, "output_tokens": 567, "cost_usd": 0.012}
 
-Hooked into LiteLLM's ``success_callback`` (same path as Langfuse). Crews
+Hooked into CrewAI's LLM completion events. Crews
 call ``set_attribution(...)`` before kicking off so the callback knows
 which project / role / decision the cost belongs to.
 
@@ -33,7 +33,7 @@ DEFAULT_LOG_PATH = Path("data/local/cost_log.jsonl")
 PRICING: dict[str, dict[str, float]] = {
     "haiku-4.5": {"input": 1.00, "output": 5.00},
     "sonnet-4.6": {"input": 3.00, "output": 15.00},
-    "opus-4.7": {"input": 15.00, "output": 75.00},
+    "opus-4.7": {"input": 5.00, "output": 25.00},
     # legacy / earlier tier ids — best-effort match
     "haiku": {"input": 1.00, "output": 5.00},
     "sonnet": {"input": 3.00, "output": 15.00},
@@ -81,13 +81,18 @@ def _use_postgres() -> bool:
 
 
 def set_attribution(
-    *, project: str, decision_id: str | None = None, role: str | None = None
+    *,
+    project: str,
+    decision_id: str | None = None,
+    role: str | None = None,
+    tenant_id: str | None = None,
 ) -> None:
     _attribution.set(
         {
             "project": project,
             "decision_id": str(decision_id or ""),
             "role": role or "",
+            "tenant_id": tenant_id or "",
         }
     )
 
@@ -97,7 +102,7 @@ def clear_attribution() -> None:
 
 
 def get_attribution() -> dict[str, str]:
-    return _attribution.get() or {"project": "", "decision_id": "", "role": ""}
+    return _attribution.get() or {"project": "", "decision_id": "", "role": "", "tenant_id": ""}
 
 
 def set_log_path(path: Path) -> None:
@@ -112,6 +117,22 @@ def get_log_path() -> Path:
 # ---------------------------------------------------------------------------
 # Pricing.
 # ---------------------------------------------------------------------------
+
+
+# Exact per-model prices (USD per million tokens) registered at runtime, e.g.
+# by the LLM failover config (#225) for non-Anthropic fallback models. They
+# win over the tier table, so a fallback step is never logged as free when it
+# isn't, or as Anthropic-priced when it's free.
+_MODEL_PRICING: dict[str, dict[str, float]] = {}
+
+
+def register_model_pricing(model: str, *, input_per_m: float, output_per_m: float) -> None:
+    _MODEL_PRICING[_bare_model(model)] = {"input": input_per_m, "output": output_per_m}
+
+
+def _bare_model(model: str) -> str:
+    """'openai/gemini-3.5-flash-lite' and 'gemini-3.5-flash-lite' price the same."""
+    return model.lower().rsplit("/", 1)[-1]
 
 
 def resolve_tier(model: str) -> str | None:
@@ -129,12 +150,27 @@ def resolve_tier(model: str) -> str | None:
     return None
 
 
-def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
-    tier = resolve_tier(model)
-    if tier is None:
-        return 0.0
-    p = PRICING[tier]
-    return (input_tokens * p["input"] + output_tokens * p["output"]) / 1_000_000
+def estimate_cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    cache_read_tokens: int = 0,
+    cache_creation_tokens: int = 0,
+) -> float:
+    p = _MODEL_PRICING.get(_bare_model(model))
+    if p is None:
+        tier = resolve_tier(model)
+        if tier is None:
+            logger.warning("Cannot estimate cost for unknown model %r", model)
+            return 0.0
+        normalized = model.lower().replace("_", "-").replace(".", "-")
+        pricing_key = "opus-4.7" if "opus-4-7" in normalized else tier
+        p = PRICING[pricing_key]
+    return (
+        (input_tokens + cache_read_tokens * 0.1 + cache_creation_tokens * 1.25) * p["input"]
+        + output_tokens * p["output"]
+    ) / 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +188,9 @@ class CostEntry:
     input_tokens: int
     output_tokens: int
     cost_usd: float
+    tenant_id: str | None = None
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,29 +202,30 @@ class CostEntry:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cost_usd": round(self.cost_usd, 6),
+            **({"tenant_id": self.tenant_id} if self.tenant_id else {}),
+            **({"cache_read_tokens": self.cache_read_tokens} if self.cache_read_tokens else {}),
+            **(
+                {"cache_creation_tokens": self.cache_creation_tokens}
+                if self.cache_creation_tokens
+                else {}
+            ),
         }
 
 
 def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
-        try:
-            _pg_append(entry)
-            return
-        except Exception as e:  # noqa: BLE001 — observability never crashes work
-            logger.debug("cost.append_entry pg failed, falling back to JSONL: %s", e)
+        _pg_append(entry)
+        return
     p = path or get_log_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a") as f:
         f.write(json.dumps(entry.to_dict()) + "\n")
 
 
-def read_log(path: Path | None = None) -> list[CostEntry]:
+def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[CostEntry]:
     if path is None and _use_postgres():
-        try:
-            return _pg_read_log()
-        except Exception as e:  # noqa: BLE001
-            logger.debug("cost.read_log pg failed, falling back to JSONL: %s", e)
+        return _pg_read_log(tenant_id=tenant_id)
     p = path or get_log_path()
     if not p.exists():
         return []
@@ -196,18 +236,22 @@ def read_log(path: Path | None = None) -> list[CostEntry]:
             continue
         try:
             d = json.loads(line)
-            out.append(
-                CostEntry(
-                    timestamp=datetime.fromisoformat(d["timestamp"]),
-                    project=d.get("project", ""),
-                    decision_id=d.get("decision_id", ""),
-                    role=d.get("role", ""),
-                    model=d.get("model", ""),
-                    input_tokens=int(d.get("input_tokens", 0)),
-                    output_tokens=int(d.get("output_tokens", 0)),
-                    cost_usd=float(d.get("cost_usd", 0.0)),
-                )
+            entry = CostEntry(
+                timestamp=datetime.fromisoformat(d["timestamp"]),
+                project=d.get("project", ""),
+                decision_id=d.get("decision_id", ""),
+                role=d.get("role", ""),
+                model=d.get("model", ""),
+                input_tokens=int(d.get("input_tokens", 0)),
+                output_tokens=int(d.get("output_tokens", 0)),
+                cost_usd=float(d.get("cost_usd", 0.0)),
+                tenant_id=d.get("tenant_id") or None,
+                cache_read_tokens=int(d.get("cache_read_tokens", 0)),
+                cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
             )
+            if tenant_id is not None and entry.tenant_id != tenant_id:
+                continue
+            out.append(entry)
         except (ValueError, KeyError):
             continue  # skip malformed lines, never crash the cron
     return out
@@ -217,6 +261,28 @@ def _pg_append(entry: CostEntry) -> None:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
+        if entry.tenant_id is not None:
+            cur.execute(
+                """
+                INSERT INTO cost_log (
+                    ts, project, role, decision_id, model,
+                    in_tokens, out_tokens, cost_usd, payload, tenant_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                """,
+                (
+                    entry.timestamp,
+                    entry.project or None,
+                    entry.role or None,
+                    entry.decision_id or None,
+                    entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    round(entry.cost_usd, 6),
+                    json.dumps(entry.to_dict()),
+                    entry.tenant_id,
+                ),
+            )
+            return
         cur.execute(
             """
             INSERT INTO cost_log (
@@ -238,14 +304,19 @@ def _pg_append(entry: CostEntry) -> None:
         )
 
 
-def _pg_read_log() -> list[CostEntry]:
+def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
-        cur.execute(
+        query = (
             "SELECT ts, project, role, decision_id, model, "
-            "in_tokens, out_tokens, cost_usd FROM cost_log ORDER BY ts ASC"
+            "in_tokens, out_tokens, cost_usd, tenant_id, payload FROM cost_log"
         )
+        params: tuple[str, ...] = ()
+        if tenant_id is not None:
+            query += " WHERE tenant_id = %s"
+            params = (tenant_id,)
+        cur.execute(query + " ORDER BY ts ASC", params)
         rows = cur.fetchall()
     return [
         CostEntry(
@@ -257,6 +328,9 @@ def _pg_read_log() -> list[CostEntry]:
             input_tokens=int(row[5] or 0),
             output_tokens=int(row[6] or 0),
             cost_usd=float(row[7] or 0.0),
+            tenant_id=row[8],
+            cache_read_tokens=int((row[9] or {}).get("cache_read_tokens", 0)),
+            cache_creation_tokens=int((row[9] or {}).get("cache_creation_tokens", 0)),
         )
         for row in rows
     ]
@@ -267,10 +341,15 @@ def _pg_read_log() -> list[CostEntry]:
 # ---------------------------------------------------------------------------
 
 
-def cost_by_project(*, since: datetime | None = None, path: Path | None = None) -> dict[str, float]:
+def cost_by_project(
+    *,
+    since: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
+) -> dict[str, float]:
     """Sum costs per project, optionally filtered to entries on/after ``since``."""
     out: dict[str, float] = {}
-    for e in read_log(path):
+    for e in read_log(path, tenant_id=tenant_id):
         if since is not None and e.timestamp < since:
             continue
         if not e.project:
@@ -279,16 +358,33 @@ def cost_by_project(*, since: datetime | None = None, path: Path | None = None) 
     return out
 
 
+def untagged_cost(*, path: Path | None = None, tenant_id: str | None = None) -> float:
+    """Spend logged with no project, e.g. a crew that ran without attribution.
+
+    Sandbox limits count it against the tenant's projects so it can't slip
+    past the cap (#166).
+    """
+    return sum(e.cost_usd for e in read_log(path, tenant_id=tenant_id) if not e.project)
+
+
 def month_to_date_cost(
-    project: str, *, now: datetime | None = None, path: Path | None = None
+    project: str,
+    *,
+    now: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
 ) -> float:
     now = now or datetime.now(tz=UTC)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return cost_by_project(since=month_start, path=path).get(project, 0.0)
+    return cost_by_project(since=month_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
 def week_to_date_cost(
-    project: str, *, now: datetime | None = None, path: Path | None = None
+    project: str,
+    *,
+    now: datetime | None = None,
+    path: Path | None = None,
+    tenant_id: str | None = None,
 ) -> float:
     """Cost since the most recent Monday 00:00 UTC."""
     from datetime import timedelta
@@ -297,7 +393,7 @@ def week_to_date_cost(
     week_start = (now - timedelta(days=now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    return cost_by_project(since=week_start, path=path).get(project, 0.0)
+    return cost_by_project(since=week_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -330,29 +426,78 @@ def _litellm_cost_callback(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
+            tenant_id=attr.get("tenant_id") or None,
         )
         append_entry(entry)
     except Exception as e:  # noqa: BLE001 — observability must never crash work
         logger.debug("cost callback failed: %s", e)
 
 
-def init_cost_tracking(*, log_path: Path | None = None, verbose: bool = False) -> bool:
-    """Register the LiteLLM cost callback. Idempotent.
+def _crewai_cost_callback(_source: Any, event: Any) -> None:
+    """Record a native CrewAI completion, including its tenant attribution."""
+    from crewai.events.event_bus import is_replaying
 
-    Returns True if registered, False if litellm is missing.
+    if is_replaying():
+        return
+    usage = event.usage
+    if not usage:
+        logger.warning("CrewAI completion for model %r has no usage data", event.model)
+        return
+    if not ({"input_tokens", "prompt_tokens"} & usage.keys()) or not (
+        {"output_tokens", "completion_tokens"} & usage.keys()
+    ):
+        logger.warning("CrewAI completion for model %r has incomplete usage data", event.model)
+        return
+    model = event.model or ""
+    input_tokens = int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0)
+    output_tokens = int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0)
+    cache_read_tokens = int(usage.get("cached_prompt_tokens", 0) or 0)
+    cache_creation_tokens = int(usage.get("cache_creation_tokens", 0) or 0)
+    uncached_input_tokens = input_tokens - cache_read_tokens - cache_creation_tokens
+    if uncached_input_tokens < 0:
+        raise ValueError(f"CrewAI completion for model {model!r} has invalid cache token counts")
+    if cache_creation_tokens:
+        logger.warning(
+            "Cache creation costs assume the 5-minute rate; CrewAI does not provide cache TTL"
+        )
+    attr = get_attribution()
+    append_entry(
+        CostEntry(
+            timestamp=datetime.now(tz=UTC),
+            project=attr["project"],
+            decision_id=attr["decision_id"],
+            role=attr["role"],
+            tenant_id=attr.get("tenant_id") or None,
+            model=model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cost_usd=estimate_cost_usd(
+                model,
+                uncached_input_tokens,
+                output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+            ),
+        )
+    )
+
+
+def init_cost_tracking(*, log_path: Path | None = None, verbose: bool = False) -> bool:
+    """Register the CrewAI cost callback. Idempotent.
+
+    Returns True if registered, False if CrewAI's event API is unavailable.
     """
     if log_path is not None:
         set_log_path(log_path)
     try:
-        import litellm  # type: ignore[import-not-found]
+        from crewai.events.event_bus import crewai_event_bus
+        from crewai.events.types.llm_events import LLMCallCompletedEvent
     except ImportError:
-        if verbose:
-            logger.warning("litellm not installed; cost tracking disabled")
+        logger.warning("CrewAI completion events unavailable; cost tracking disabled")
         return False
-    callbacks = list(litellm.success_callback or [])
-    if _litellm_cost_callback not in callbacks:
-        callbacks.append(_litellm_cost_callback)
-        litellm.success_callback = callbacks
+    crewai_event_bus.on(LLMCallCompletedEvent)(_crewai_cost_callback)
     if verbose:
         logger.info("cost tracking enabled (log: %s)", get_log_path())
     return True

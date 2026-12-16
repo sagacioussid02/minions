@@ -7,13 +7,19 @@
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
 
+/**
+ * Approve a pending decision owned by the caller's tenant. Returns false
+ * when no row changed: the id is unknown, belongs to another tenant, or the
+ * decision is no longer pending (a rejected or executed decision must not
+ * be re-opened from the console).
+ */
 export async function approveDecision(
   decisionId: string,
   reason?: string,
-): Promise<void> {
+): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
-  await s`
+  const rows = (await s`
     UPDATE decisions
     SET
       status = 'approved',
@@ -25,16 +31,25 @@ export async function approveDecision(
       )
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
-  `;
+      AND status = 'pending'
+    RETURNING id
+  `) as Array<{ id: string }>;
+  return rows.length > 0;
 }
 
+/**
+ * Reject a pending decision owned by the caller's tenant. Returns false
+ * when no row changed: the id is unknown, belongs to another tenant, or the
+ * decision is no longer pending (a rejected or executed decision must not
+ * be re-opened from the console).
+ */
 export async function rejectDecision(
   decisionId: string,
   reason?: string,
-): Promise<void> {
+): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
-  await s`
+  const rows = (await s`
     UPDATE decisions
     SET
       status = 'rejected',
@@ -44,6 +59,38 @@ export async function rejectDecision(
         '{resolved_reason}',
         to_jsonb(${reason ?? "rejected via operator console"}::text)
       )
+    WHERE id = ${decisionId}::uuid
+      AND tenant_id = ${tid}
+      AND status = 'pending'
+    RETURNING id
+  `) as Array<{ id: string }>;
+  return rows.length > 0;
+}
+
+/**
+ * Record whether the engineer run for a just-approved tenant decision was
+ * dispatched (issue #197). A failed dispatch used to show a warning once
+ * and then nothing. The card now reads this state until the run happens,
+ * and the hourly tenant sweep picks the decision up either way. The
+ * Python Decision model keeps unknown payload keys, so later re-saves
+ * preserve it.
+ */
+export async function recordEngineerDispatch(
+  decisionId: string,
+  dispatched: boolean,
+): Promise<void> {
+  const s = sql();
+  const tid = await getTenantId();
+  await s`
+    UPDATE decisions
+    SET payload = jsonb_set(
+      payload,
+      '{engineer_dispatch}',
+      jsonb_build_object(
+        'status', ${dispatched ? "dispatched" : "failed"}::text,
+        'at', to_jsonb(NOW())
+      )
+    )
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
   `;

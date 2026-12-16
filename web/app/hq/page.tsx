@@ -1,11 +1,32 @@
+import Link from "next/link";
+import { cookies } from "next/headers";
 import { Floor } from "@/components/floor/Floor";
-import { River } from "@/components/river/River";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { HeroEvent } from "@/components/hero/HeroEvent";
 import { CompanyBenchMeetings } from "@/components/bench/CompanyBenchMeetings";
 import { AmbientParticles } from "@/components/AmbientParticles";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
-import { UserButton } from "@clerk/nextjs";
+import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
+import { AwayDigest } from "@/components/home/AwayDigest";
+import { PresenceStrip } from "@/components/home/PresenceStrip";
+import { InstructionsCard } from "@/components/home/InstructionsCard";
+import { HealthEvidence } from "@/components/home/HealthEvidence";
+import { PendingDecisions } from "@/components/home/PendingDecisions";
+import { LaneBoard } from "@/components/home/LaneBoard";
+import { LaunchSetupCard } from "@/components/home/LaunchSetupCard";
+import { AskCrew } from "@/components/home/AskCrew";
+import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
+import { sql } from "@/lib/db";
+import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
+import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
+import { listPendingApprovals } from "@/lib/decisions-inbox";
+import { loadLaneBoard } from "@/lib/lanes";
+import { loadLaunchSetup } from "@/lib/launch-setup";
+import { loadAutonomy } from "@/lib/autonomy";
+import { AutonomyCard } from "@/components/home/AutonomyCard";
+import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
+import { loadUpcomingRituals } from "@/lib/upcoming-rituals";
+import { loadLaunchProgress, loadLedger, loadReviewQueue } from "@/lib/launch-home";
+import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
   costSummary,
@@ -15,6 +36,7 @@ import {
   listMeetings,
   listOpenQuestions,
   listRecentEvents,
+  listSiteHealth,
 } from "@/lib/queries";
 
 export const dynamic = "force-dynamic"; // always SSR fresh
@@ -25,53 +47,62 @@ export default async function Home({
   searchParams: Promise<{ welcome?: string }>;
 }) {
   const sp = await searchParams;
+  // The last-visit watermark is a per-browser value (localStorage); the
+  // client mirrors it into a cookie so this server render can compute the
+  // digest from it. Absent (first visit / new browser), digestSince falls
+  // back to the last 24 hours and the card says so.
+  const lastVisit = (await cookies()).get(LAST_VISIT_KEY)?.value ?? null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
-  const [tenant, agents, events, cost, headline, questions, hero, meetings] = await Promise.all([
+  const [tenant, agents, cost, headline, questions, hero, meetings] = await Promise.all([
     getCurrentTenant(),
     listActiveAgents(),
-    listRecentEvents({ limit: 200 }),
     costSummary(),
     headlineCounters(),
     listOpenQuestions(),
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
+  // One 24h window for both the digest and the feed below it, so the two
+  // can't disagree about what happened.
+  const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
+  const [needsYou, siteHealth, sentryTargets, pendingApprovals, lanes, launchSetup, autonomy, launchProgress, reviewQueue, ledger] = await Promise.all([
+    loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
+    listSiteHealth(),
+    loadSentryTargets(sql(), tenant.tenant_id),
+    listPendingApprovals(sql(), tenant.tenant_id),
+    loadLaneBoard(sql(), tenant.tenant_id),
+    loadLaunchSetup(sql(), tenant.tenant_id),
+    loadAutonomy(sql(), tenant.tenant_id),
+    loadLaunchProgress(sql(), tenant.tenant_id),
+    loadReviewQueue(sql(), tenant.tenant_id),
+    loadLedger(sql(), tenant.tenant_id),
+  ]);
+  // The next scheduled rituals (planning, standup), so an old last meeting reads as a cadence.
+  const nextRituals = (await loadUpcomingRituals(sql(), tenant).catch(() => []))
+    .slice(0, 2)
+    .map((r) => ({ label: r.label, when: r.when }));
+  const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
+  // loadNeedsYou decides which decisions are waiting; the plan items and
+  // their origin stamps come from the approvals read, matched by id.
+  const pinned = needsYou.pending.flatMap((p) => pendingApprovals.filter((a) => a.decision_id === p.decision_id));
+  // Platform and email alerts stay above the feed; otherwise the strip
+  // follows it, since the decision is already pinned.
+  const alerting = Boolean(needsYou.emailFailing) || (needsYou.platform?.length ?? 0) > 0;
+  const needsStrip = (
+    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} />
+  );
 
   return (
     <div className="relative flex min-h-screen">
       <Sidebar
         initialCost={cost}
         initialHeadline={headline}
-        initialQuestions={questions}
-        isFounder={tenant.founder}
+        initialSite={{ ...siteHealth, targets: sentryTargets }}
       />
       <main className="relative flex-1 overflow-y-auto">
         <AmbientParticles />
-        <header className="relative flex items-center justify-between border-b border-[var(--line)] px-5 py-3">
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-base tracking-tight text-[var(--accent)]">
-              ⌬ minions
-            </span>
-            <span className="text-sm text-[var(--text-muted)]">HQ</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <a
-              href="/hq/sprint"
-              className="rounded-md border border-[var(--line)] px-3 py-1 text-xs uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              sprint
-            </a>
-            <a
-              href="/hq/replay"
-              className="rounded-md border border-[var(--line)] px-3 py-1 text-xs uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              replay
-            </a>
-            <HeartbeatDot />
-            <UserButton />
-          </div>
-        </header>
+        <VisitMarker />
         <div className="relative mx-auto flex w-full max-w-[1500px] flex-col gap-4 p-4 xl:p-5">
           {sp.welcome === "1" && (
             <div className="rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-4 py-3 text-sm text-[var(--text-primary)]">
@@ -86,10 +117,52 @@ export default async function Home({
               )}
             </div>
           )}
-          <HeroEvent event={hero} />
-          <CompanyBenchMeetings agents={agents} meetings={meetings} />
-          <Floor initial={agents} />
-          <River initial={events} />
+          {/* #347: the crew now, then one feed: what changed, the decision
+              waiting on you, and events newest first. */}
+          <PresenceStrip initialAgents={agents} />
+          <div className="flex justify-end">
+            <Link
+              href="/hq/projects/add"
+              className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+            >
+              Working on another repo? Add a project →
+            </Link>
+          </div>
+          <AwayDigest
+            initialDigest={digest}
+            initialEvents={awayEvents}
+            initialCost={cost}
+            initialHeadline={headline}
+            initialQuestions={questions}
+            initialSite={{ ...siteHealth, targets: sentryTargets }}
+            sinceIso={lastVisit}
+            firstVisit={lastVisit === null}
+          />
+          {alerting && needsStrip}
+          {launchSetup !== null && launchSetup.length > 0 && <LaunchSetupCard rows={launchSetup} />}
+          {launchProgress !== null && <LaunchProgressCard rows={launchProgress} />}
+          {autonomy !== null && <AutonomyCard rows={autonomy} nowMs={Date.now()} />}
+          {ledger !== null && <DoneWithoutYouCard rows={ledger} nowMs={Date.now()} />}
+          {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
+          <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
+          <section id="activity" aria-label="Activity" className="scroll-mt-16">
+            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
+          </section>
+          {lanes !== null && <LaneBoard initial={lanes} renderedAt={new Date().toISOString()} />}
+          {!alerting && needsStrip}
+          <InstructionsCard pendingCount={needsYou.pendingTotal} />
+          <AskCrew agents={agents} />
+          <HealthEvidence siteHealth={siteHealth} />
+          <details className="group rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-3">
+            <summary className="cursor-pointer text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]">
+              Crew &amp; meetings
+            </summary>
+            <div className="mt-3 flex flex-col gap-4">
+              <HeroEvent event={hero} />
+              <CompanyBenchMeetings agents={agents} meetings={meetings} next={nextRituals} />
+              <Floor initial={agents} />
+            </div>
+          </details>
         </div>
       </main>
     </div>

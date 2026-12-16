@@ -248,33 +248,29 @@ input[type="range"].slider::-moz-range-thumb {
   transform: translateY(6px);
 }
 
-@keyframes minions-avatar-active {
-  0%, 100% { transform: translateY(0) rotate(-1deg); }
-  50% { transform: translateY(-2px) rotate(1deg); }
+/* Agent portraits (#347 Phase 3 item 4, revised): the crew are people,
+   not drawn faces — a photorealistic headshot in a circular crop. The
+   only motion is a near-imperceptible breathing scale on the photo
+   itself; the disc, its ring and its shadow stay perfectly still. Each
+   portrait's animation-delay comes from the agent's seed (Avatar.tsx),
+   so the crew never breathes in unison. */
+@keyframes minions-avatar-breathe {
+  from { transform: scale(1) translateY(0); }
+  to { transform: scale(1.045) translateY(-0.6px); }
 }
 
-@keyframes minions-avatar-leisure {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(1px); }
-}
-
-.avatar-active {
-  animation: minions-avatar-active 2.8s ease-in-out infinite;
-}
-
-.avatar-leisure {
-  animation: minions-avatar-leisure 4.6s ease-in-out infinite;
-}
-
-.avatar-shell svg {
+.avatar-portrait {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
+  animation: minions-avatar-breathe 7s ease-in-out infinite alternate;
+  will-change: transform;
 }
 
-.avatar-accessory {
-  color: #334155;
-}
+/* Mood is tempo, never identity: idle and leisure portraits move slower. */
+.avatar-portrait.avatar-motion-idle { animation-duration: 10.5s; }
+.avatar-portrait.avatar-motion-leisure { animation-duration: 14s; }
 
 .org-tree {
   display: grid;
@@ -326,8 +322,7 @@ input[type="range"].slider::-moz-range-thumb {
   .heartbeat-dot,
   .ambient-dot,
   .row-in,
-  .avatar-active,
-  .avatar-leisure,
+  .avatar-portrait,
   .agent-spotlight {
     animation: none !important;
   }
