@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { cookies } from "next/headers";
 import { Floor } from "@/components/floor/Floor";
 import { Sidebar } from "@/components/sidebar/Sidebar";
@@ -114,6 +115,14 @@ export default async function Home({
           {/* #347: the crew now, then one feed: what changed, the decision
               waiting on you, and events newest first. */}
           <PresenceStrip initialAgents={agents} />
+          <div className="flex justify-end">
+            <Link
+              href="/hq/projects/add"
+              className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+            >
+              Working on another repo? Add a project →
+            </Link>
+          </div>
           <AwayDigest
             initialDigest={digest}
             initialEvents={awayEvents}
