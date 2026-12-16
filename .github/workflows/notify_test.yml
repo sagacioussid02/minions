@@ -1,39 +1,24 @@
 name: Notify test
 
-# Manual only. Sends one test email to a workspace owner from the same
-# environment the job worker runs in, so a green run proves the whole path:
-# the Clerk lookup of the owner's address, the Gmail app password, and
-# delivery from a GitHub runner. The address is never printed (this repo's
-# Actions logs are public).
+# Manual only. Sends one test email to the founder workspace's owner from the
+# same environment the job worker runs in, so a green run proves the whole
+# path: the Clerk lookup of the owner's address, the Gmail app password, and
+# delivery from a GitHub runner.
+#
+# It takes no input on purpose. The workspace id comes from the
+# MINIONS_FOUNDER_TENANT_ID secret and the owner's address is never printed,
+# because this repo's Actions logs and run pages are public.
 
 on:
   workflow_dispatch:
-    inputs:
-      tenant_id:
-        description: "Workspace id of the owner to email (a UUID)"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 jobs:
-  check-input:
-    runs-on: ubuntu-latest
-    steps:
-      - name: The workspace id is a UUID
-        env:
-          TENANT_ID: ${{ inputs.tenant_id }}
-        run: |
-          if ! printf '%s' "$TENANT_ID" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
-            echo "tenant_id must be a UUID"
-            exit 1
-          fi
-
   send:
-    needs: check-input
     uses: ./.github/workflows/_cron-shared.yml
     with:
-      command: notify-test --tenant ${{ inputs.tenant_id }}
+      command: notify-test --founder
       run_when_cron_disabled: true
     secrets: inherit
