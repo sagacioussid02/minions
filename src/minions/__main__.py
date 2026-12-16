@@ -1517,6 +1517,14 @@ def notify_test(
             "up in Clerk and email it, as every owner notice does.",
         ),
     ] = None,
+    founder: Annotated[
+        bool,
+        typer.Option(
+            "--founder",
+            help="Like --tenant, for the founder workspace named by MINIONS_FOUNDER_TENANT_ID, "
+            "so no workspace id has to be typed or logged.",
+        ),
+    ] = False,
 ) -> None:
     """Send a test approval notification — verifies notifier setup end-to-end.
 
@@ -1525,6 +1533,14 @@ def notify_test(
     it goes to that workspace's owner instead, which is the path Site Sentry,
     autonomy notices and the notifier proof use.
     """
+    if founder:
+        if tenant is not None:
+            rprint("[red]Use --tenant or --founder, not both.[/red]")
+            raise typer.Exit(2)
+        tenant = os.environ.get("MINIONS_FOUNDER_TENANT_ID", "").strip()
+        if not tenant:
+            rprint("[red]MINIONS_FOUNDER_TENANT_ID is not set.[/red]")
+            raise typer.Exit(1)
     if tenant is not None:
         _notify_test_tenant(tenant)
         return

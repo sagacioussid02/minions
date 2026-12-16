@@ -68,3 +68,28 @@ def test_a_failed_send_exits_nonzero_and_names_the_error(monkeypatch: pytest.Mon
     r = _run("--tenant", TENANT)
     assert r.exit_code == 1 and "Connection unexpectedly closed" in r.output
     assert "owner@example.test" not in r.output
+
+
+def test_founder_uses_the_secret_workspace_and_prints_no_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLERK_SECRET_KEY", "sk_test_x")
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", TENANT)
+    monkeypatch.setattr(
+        "minions.notify.clerk_users.get_tenant_email", lambda t: "owner@example.test"
+    )
+    sent: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(cli, "_send_to_tenant", lambda *a: sent.append(a))
+    r = _run("--founder")
+    assert r.exit_code == 0 and sent[0][0] == TENANT
+    assert TENANT not in r.output and "owner@example.test" not in r.output
+
+
+def test_founder_without_its_secret_or_with_tenant_too_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MINIONS_FOUNDER_TENANT_ID", raising=False)
+    r = _run("--founder")
+    assert r.exit_code == 1 and "MINIONS_FOUNDER_TENANT_ID" in r.output
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", TENANT)
+    assert _run("--founder", "--tenant", TENANT).exit_code == 2
