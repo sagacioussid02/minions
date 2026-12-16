@@ -396,6 +396,8 @@ export const SprintCardSchema = z.object({
   pr_url: z.string().nullable(),
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
+  // When the PR sweep last looked at CI for this PR. Old means the status above is old.
+  ci_checked_at: z.string().nullable().default(null),
   age_minutes: z.number(),
   // Set when the owner could not be notified of this pending proposal (#226):
   // the card says so, because the owner may only find it by looking.

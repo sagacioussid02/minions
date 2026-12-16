@@ -28,16 +28,19 @@ import { Meeting3DClient } from "@/components/meetings/Meeting3DClient";
 export function CompanyBenchMeetings({
   agents,
   meetings,
+  next = [],
 }: {
   agents: AgentState[];
   meetings: MeetingSummary[];
+  /** What is scheduled next, so an old last meeting reads as a cadence, not an outage. */
+  next?: Array<{ label: string; when: string }>;
 }) {
   const [chatTarget, setChatTarget] = useState<AgentState | null>(null);
 
   return (
     <section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(260px,340px)_1fr]">
       <RosterPanel agents={agents} onChat={setChatTarget} />
-      <MeetingsPanel meetings={meetings} />
+      <MeetingsPanel meetings={meetings} next={next} />
       {chatTarget && (
         <AgentChatPanel agent={chatTarget} onClose={() => setChatTarget(null)} />
       )}
@@ -198,7 +201,13 @@ function RosterRow({
 
 /* --------------------------------------------------------------- meetings */
 
-function MeetingsPanel({ meetings }: { meetings: MeetingSummary[] }) {
+function MeetingsPanel({
+  meetings,
+  next,
+}: {
+  meetings: MeetingSummary[];
+  next: Array<{ label: string; when: string }>;
+}) {
   const [selected, setSelected] = useState<string | null>(null);
 
   if (selected) {
@@ -219,6 +228,11 @@ function MeetingsPanel({ meetings }: { meetings: MeetingSummary[] }) {
           last 7 days · {meetings.length}
         </span>
       </header>
+      {next.length > 0 && (
+        <p data-next-meetings className="border-b border-[var(--line)] px-4 py-2 text-xs text-[var(--text-muted)]">
+          Next: {next.map((n) => `${n.label} ${n.when}`).join(" · ")}
+        </p>
+      )}
       {ordered.length === 0 ? (
         <p className="p-6 text-center text-xs text-[var(--text-muted)]">
           No meetings in the last 7 days.

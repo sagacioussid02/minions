@@ -24,6 +24,7 @@ import { loadLaunchSetup } from "@/lib/launch-setup";
 import { loadAutonomy } from "@/lib/autonomy";
 import { AutonomyCard } from "@/components/home/AutonomyCard";
 import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
+import { loadUpcomingRituals } from "@/lib/upcoming-rituals";
 import { loadLaunchProgress, loadLedger, loadReviewQueue } from "@/lib/launch-home";
 import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -77,6 +78,10 @@ export default async function Home({
     loadReviewQueue(sql(), tenant.tenant_id),
     loadLedger(sql(), tenant.tenant_id),
   ]);
+  // The next scheduled rituals (planning, standup), so an old last meeting reads as a cadence.
+  const nextRituals = (await loadUpcomingRituals(sql(), tenant).catch(() => []))
+    .slice(0, 2)
+    .map((r) => ({ label: r.label, when: r.when }));
   const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
   // loadNeedsYou decides which decisions are waiting; the plan items and
   // their origin stamps come from the approvals read, matched by id.
@@ -154,7 +159,7 @@ export default async function Home({
             </summary>
             <div className="mt-3 flex flex-col gap-4">
               <HeroEvent event={hero} />
-              <CompanyBenchMeetings agents={agents} meetings={meetings} />
+              <CompanyBenchMeetings agents={agents} meetings={meetings} next={nextRituals} />
               <Floor initial={agents} />
             </div>
           </details>
