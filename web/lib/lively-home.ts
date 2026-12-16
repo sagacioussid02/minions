@@ -241,10 +241,90 @@ export function splitPresence(entries: PresenceEntry[]): {
 }
 
 /**
+ * Whether an agent has ever done anything HQ can point at: a run in
+ * flight, a live assignment, an error, or any recorded event. Derived
+ * only from fields listActiveAgents already returns — no new query.
+ */
+export function agentHasActivity(a: AgentState): boolean {
+  return (
+    a.in_flight ||
+    a.live_run != null ||
+    a.errored ||
+    a.status !== "available" ||
+    a.last_event_at !== null ||
+    (a.recent_events ?? []).length > 0
+  );
+}
+
+/**
+ * The roster split (#347 Phase 3): agents with a track record are the
+ * crew a first-time owner meets; configured seats that never acted (the
+ * legal / marketing / HR placeholders) wait behind "show everyone",
+ * exactly like the presence strip's idle shared agents.
+ */
+export function splitRoster(agents: AgentState[]): {
+  active: AgentState[];
+  dormant: AgentState[];
+} {
+  return {
+    active: agents.filter(agentHasActivity),
+    dormant: agents.filter((a) => !agentHasActivity(a)),
+  };
+}
+
+/**
+ * Role id (and full agent id) → display name, for surfaces that only
+ * hold role ids — the Activity feed's run rows name their agents from
+ * their payloads (#347 Phase 3). Built from the roster the Home page
+ * already loads; agents without a display name are simply absent, and
+ * callers fall back to the prettied role. First seat wins when several
+ * agents share a role.
+ */
+export function agentNameMap(agents: AgentState[]): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const a of agents) {
+    if (!a.display_name) continue;
+    if (!(a.role in map)) map[a.role] = a.display_name;
+    map[a.id] = a.display_name;
+  }
+  return map;
+}
+
+/**
  * Roles that answer for the whole crew, in preference order. The Home
  * "Ask your crew" bar talks to one agent — the product owner speaks for
  * the plan, then the manager, then the CEO seat.
  */
+/** One project slice of the ask bar's address book (#347 Phase 3). */
+export type AskTargetGroup = {
+  /** The agents' project, or null for shared/portfolio agents. */
+  project: string | null;
+  agents: AgentState[];
+};
+
+/**
+ * Who the ask bar can address (#347 Phase 3): every agent, in presence
+ * order (busiest first — the same order the strip shows), grouped by
+ * project. The component renders optgroups only when more than one
+ * group exists; a single-project tenant sees a flat picker.
+ */
+export function askTargetGroups(agents: AgentState[]): AskTargetGroup[] {
+  const byId = new Map(agents.map((a) => [a.id, a]));
+  const groups = new Map<string, AskTargetGroup>();
+  for (const entry of presenceStrip(agents)) {
+    const agent = byId.get(entry.agentId);
+    if (!agent) continue;
+    const key = agent.project ?? "";
+    let group = groups.get(key);
+    if (!group) {
+      group = { project: agent.project, agents: [] };
+      groups.set(key, group);
+    }
+    group.agents.push(agent);
+  }
+  return [...groups.values()];
+}
+
 export const CREW_INTERLOCUTOR_ROLES = ["product_owner", "manager", "ceo"] as const;
 
 /**

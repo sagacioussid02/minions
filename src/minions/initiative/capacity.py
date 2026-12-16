@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+from minions.lanes.model import LANES
 
 if TYPE_CHECKING:
     from minions.approval.store_factory import DecisionStoreLike
@@ -52,6 +54,11 @@ class CapacityInputs:
     ready_floor: int = 2
     open_prs: int = 0
     max_open_prs: int = 5
+    # Lanes (always-busy-crew): one item per lane at a time, inside the project cap.
+    in_flight_by_lane: Mapping[str, int] = field(default_factory=dict)
+    max_in_flight_per_lane: int = 1
+    ready_by_lane: Mapping[str, int] = field(default_factory=dict)
+    lane_floor: int = 1
     # A store that couldn't be read: capacity is refused rather than guessed.
     unreadable: tuple[str, ...] = ()
 
@@ -62,6 +69,22 @@ class Capacity:
     has_capacity: bool
     reasons: tuple[str, ...]
     inputs: CapacityInputs = field(default_factory=CapacityInputs)
+    # Per lane: why that lane cannot start another item (project reasons plus
+    # the lane's own cap). Empty means the lane has room.
+    lane_reasons: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def lane_has_room(self, lane: str) -> bool:
+        return self.has_capacity and not self.lane_reasons.get(lane, ())
+
+    def gap_lanes(self, groomable: tuple[str, ...]) -> list[str]:
+        """Lanes the groomer may fill: room to start, and fewer ready items
+        than the floor. Reading this makes no LLM call."""
+        i = self.inputs
+        return [
+            lane
+            for lane in groomable
+            if self.lane_has_room(lane) and i.ready_by_lane.get(lane, 0) < i.lane_floor
+        ]
 
     def summary(self) -> str:
         if self.has_capacity:
@@ -93,8 +116,21 @@ def assess(project: str, inputs: CapacityInputs) -> Capacity:
     if inputs.open_prs >= inputs.max_open_prs:
         reasons.append(f"{inputs.open_prs} open PRs (cap {inputs.max_open_prs})")
     reasons.extend(f"could not read {what}" for what in inputs.unreadable)
+    lane_reasons: dict[str, tuple[str, ...]] = {}
+    for lane in LANES:
+        n = inputs.in_flight_by_lane.get(lane, 0)
+        own = (
+            (f"{n} in flight in {lane} (cap {inputs.max_in_flight_per_lane})",)
+            if inputs.max_in_flight_per_lane <= 0 or n >= inputs.max_in_flight_per_lane
+            else ()
+        )
+        lane_reasons[lane] = own
     return Capacity(
-        project=project, has_capacity=not reasons, reasons=tuple(reasons), inputs=inputs
+        project=project,
+        has_capacity=not reasons,
+        reasons=tuple(reasons),
+        inputs=inputs,
+        lane_reasons=lane_reasons,
     )
 
 
@@ -120,6 +156,10 @@ def gather(
     """Read the stores and assess one project. Never raises."""
     from minions.war_room.priority import live_room_for, tenant_for
 
+    if decision_store is not None:
+        from minions.launch.mode import effective_manifest
+
+        manifest = effective_manifest(manifest, decision_store)
     cfg = manifest.initiative
     tenant = tenant_for(manifest.tenant_id)
     if tenant is None:
@@ -158,6 +198,28 @@ def gather(
         0,
     )
 
+    from minions.initiative.models import IN_FLIGHT_STATES
+    from minions.lanes.model import lane_of_item, lane_of_task
+
+    in_flight_by_lane: dict[str, int] = {}
+    ready_by_lane: dict[str, int] = {}
+
+    def bump(d: dict[str, int], lane: str) -> None:
+        d[lane] = d.get(lane, 0) + 1
+
+    items = _try(
+        "initiative items",
+        unreadable,
+        lambda: initiative_store.list_for_project(tenant, manifest.name, limit=200),
+        [],
+    )
+    for it in items:
+        lane = lane_of_item(it.kind, it.source)
+        if it.state in IN_FLIGHT_STATES:
+            bump(in_flight_by_lane, lane)
+        elif it.state == "proposed" and it.tier != "owner":
+            bump(ready_by_lane, lane)
+
     in_progress = queued = 0
     if task_store is not None:
         mine = _try(
@@ -168,6 +230,15 @@ def gather(
         )
         in_progress = sum(1 for t in mine if t.status == "in_progress")
         queued = sum(1 for t in mine if t.status == "queued")
+        for t in mine:
+            lane = lane_of_task(
+                str(getattr(t.category, "value", t.category)) if hasattr(t, "category") else "",
+                getattr(t, "owner_role", None),
+            )
+            if t.status == "in_progress":
+                bump(in_flight_by_lane, lane)
+            elif t.status == "queued":
+                bump(ready_by_lane, lane)
 
     open_prs = 0
     if engineer_runs_store is not None:
@@ -197,6 +268,10 @@ def gather(
             ready_floor=cfg.ready_floor,
             open_prs=open_prs,
             max_open_prs=manifest.flow_control.max_open_prs,
+            in_flight_by_lane=in_flight_by_lane,
+            max_in_flight_per_lane=cfg.max_in_flight_per_lane,
+            ready_by_lane=ready_by_lane,
+            lane_floor=cfg.lane_floor,
             unreadable=tuple(unreadable),
         ),
     )

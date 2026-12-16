@@ -229,6 +229,36 @@ class InitiativeConfig(BaseModel):
     max_usd_per_run: float = Field(default=0.25, ge=0.0, le=5.0)
     # Proceed on silence: hours before a default-yes item goes ahead.
     default_yes_hours: int = Field(default=72, ge=24, le=24 * 14)
+    # Lanes (always-busy-crew): at most this many items in flight per lane, and
+    # the ready items a lane should hold before the groomer looks at it.
+    max_in_flight_per_lane: int = Field(default=1, ge=1, le=3)
+    lane_floor: int = Field(default=1, ge=0, le=5)
+    # Silence is not approval. False sends every default_yes item to the owner
+    # (set for projects onboarded into launch).
+    default_yes_enabled: bool = True
+
+
+class LaunchBrief(BaseModel):
+    """What a fresh project is for, in the owner's words (always-busy-crew).
+
+    The repo cannot say this for a project with nothing built yet, so it is the
+    grounding source for the launch plan, and plan items cite it by line.
+    """
+
+    goal: str = Field(default="", max_length=600)  # what the project should do
+    poc_means: str = Field(default="", max_length=600)  # what they would show someone
+
+    @property
+    def lines(self) -> list[tuple[str, str]]:
+        return [
+            (k, v.strip()) for k, v in (("goal", self.goal), ("poc", self.poc_means)) if v.strip()
+        ]
+
+
+class StageEvidenceItem(BaseModel):
+    signal: str
+    met: bool
+    detail: str = ""
 
 
 class Manifest(BaseModel):
@@ -296,6 +326,42 @@ class Manifest(BaseModel):
     # projects keep their workflow crons. v1 sets them by SQL for test tenants.
     planning_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
     scrum_cadence_hours: int = Field(default=168, ge=1, le=24 * 30)
+
+    # Stage and launch (always-busy-crew task 4). Written at onboarding and
+    # never recomputed for an existing project. ``launch_eligible`` is set only
+    # by the onboarding path that ships with launch mode, so no existing tenant
+    # is ever put into launch mode.
+    stage: Literal["fresh", "poc_ready", "unknown"] | None = None
+    stage_source: Literal["classified", "owner"] | None = None
+    stage_evidence: list[StageEvidenceItem] = Field(default_factory=list)
+    launch_brief: LaunchBrief | None = None
+    launch_eligible: bool = False
+    # The owner can switch launch mode off early, or extend it by one sprint.
+    launch_mode: Literal["auto", "off"] = "auto"
+    launch_extended: bool = False
+    # Launch spend limit in USD (always-busy-crew task 7), separate from the
+    # monthly and sandbox caps. None means the launch default. Only the owner
+    # raises it, and each change is recorded.
+    launch_budget_usd: float | None = Field(default=None, gt=0)
+
+    # Autonomy consent (always-busy-crew task 8). Its own opt-in, separate from
+    # approving a sprint: off until the owner grants it, 30 days, then asks
+    # again. ``autonomy_paused`` is the owner's one-click pause. The notifier
+    # fields record the owner's test notification (autonomy needs one delivered).
+    autonomy_consented_at: datetime | None = None
+    autonomy_expires_at: datetime | None = None
+    autonomy_paused: bool = False
+    notifier_test_requested_at: datetime | None = None
+    notifier_test_attempted_at: datetime | None = None
+    notifier_verified_at: datetime | None = None
+    # Merges per project per UTC day (always-busy-crew gate 8).
+    autonomy_daily_cap: int = Field(default=10, ge=1, le=50)
+    # Set when a bad merge froze autonomy; only the owner lifts it (task 8c).
+    autonomy_frozen_at: datetime | None = None
+    autonomy_frozen_reason: str | None = None
+    # Set when the notification for an autonomous step failed; merges for the
+    # project pause until a notification is delivered.
+    autonomy_notify_failed_at: datetime | None = None
 
     risk_thresholds: dict[str, Any] | None = None
 

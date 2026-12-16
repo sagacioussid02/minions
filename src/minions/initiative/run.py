@@ -15,17 +15,20 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from minions.initiative.capacity import Capacity, initiative_enabled, kill_switch_on
-from minions.initiative.collect import CollectContext, Collector, collect_signals
+from minions.initiative.collect import CollectContext, Collector, SweepSignals, collect_signals
 from minions.initiative.filing import FilingResult, file_proposal
 from minions.initiative.grounding import GroundingInputs
+from minions.initiative.lane_gap import GROOMABLE, gap_signal
 from minions.initiative.models import InitiativeItem, WorkProposal
 from minions.initiative.outcomes import demoted
 from minions.initiative.score import MIN_OUTCOMES, ScoreInputs
 from minions.initiative.triage import Call, SpendCap, TriageContext, preview, triage
+from minions.lanes.model import LaneSweep, lane_of_item, sweeps_from_reports
 
 if TYPE_CHECKING:
     from minions.approval.store_factory import DecisionStoreLike
     from minions.initiative.store import InitiativeStoreLike
+    from minions.lanes.store import LaneSweepStoreLike
     from minions.models.manifest import Manifest
     from minions.notify.base import Notifier
 
@@ -141,6 +144,83 @@ def _open_issues(gh: Any) -> list[tuple[int, str]]:
         return []
 
 
+def _record_lane_sweeps(
+    lane_store: LaneSweepStoreLike | None, ctx: CollectContext, sweep: SweepSignals
+) -> set[str]:
+    """Record what each lane's collectors found. Never fails the sweep.
+    Returns the lanes a collector covered."""
+    if lane_store is None:
+        return set()
+    try:
+        reports = [(r.name, r.signals, r.skipped, r.error) for r in sweep.reports]
+        sweeps = sweeps_from_reports(ctx.tenant_id, ctx.project, reports, ctx.now)
+        lane_store.record(sweeps)
+        return {s.lane for s in sweeps}
+    except Exception:  # noqa: BLE001 - a record we couldn't write is not a failed sweep
+        logger.warning(
+            "initiative: could not record lane sweeps for %s", ctx.project, exc_info=True
+        )
+        return set()
+
+
+def _record_groomer_sweeps(
+    lane_store: LaneSweepStoreLike | None,
+    ctx: CollectContext,
+    gaps: list[str],
+    covered: set[str],
+    filed_by_lane: dict[str, int],
+    *,
+    grounded: bool,
+) -> None:
+    """The groomer's look at its lanes. A lane a collector also covers is only
+    rewritten when the groomer found something, so a quiet groomer never
+    overwrites a collector's finding."""
+    if lane_store is None or not gaps:
+        return
+    try:
+        out: list[LaneSweep] = []
+        for lane in gaps:
+            n = filed_by_lane.get(lane, 0)
+            if lane in covered and not n:
+                continue
+            detail: str | None = None
+            if not grounded:
+                outcome = "skipped"
+                detail = "nothing to ground a proposal in: no launch brief or repo files"
+            else:
+                outcome = "found" if n else "nothing_found"
+            out.append(
+                LaneSweep(
+                    tenant_id=ctx.tenant_id,
+                    project=ctx.project,
+                    lane=lane,  # type: ignore[arg-type]
+                    swept_at=ctx.now,
+                    signals_found=n,
+                    outcome=outcome,  # type: ignore[arg-type]
+                    detail=detail,
+                )
+            )
+        lane_store.record(out)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "initiative: could not record groomer sweeps for %s", ctx.project, exc_info=True
+        )
+
+
+def _recent_merged_titles(gh: Any, ctx: CollectContext) -> list[str]:
+    if gh is None or not hasattr(gh, "list_merged_pull_requests"):
+        return []
+    try:
+        from datetime import timedelta
+
+        prs = gh.list_merged_pull_requests(
+            base=ctx.branch, since=ctx.now - timedelta(days=30), until=ctx.now, limit=10
+        )
+        return [str(p["title"]) for p in prs]
+    except Exception:  # noqa: BLE001 - context only
+        return []
+
+
 def run_project(
     ctx: CollectContext,
     *,
@@ -153,6 +233,7 @@ def run_project(
     model_for: Callable[[str], str],
     charter: str | None = None,
     dry_run: bool = True,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> ProjectRun:
     """``call=None`` previews: no model call, nothing filed."""
     m = ctx.manifest
@@ -160,8 +241,18 @@ def run_project(
         return ProjectRun(m.name, False, "; ".join(capacity.reasons) or "no capacity")
 
     sweep = collect_signals(ctx, collectors)
+    covered = _record_lane_sweeps(lane_store, ctx, sweep)
     run = ProjectRun(m.name, True, signals=len(sweep.signals))
+    # Lanes with room and nothing ready: the groomer may propose for them. This
+    # reads counts only; a project with every lane full never reaches a model.
+    # Only for projects onboarded into launch: existing projects keep today's behaviour.
+    gaps = capacity.gap_lanes(GROOMABLE) if m.launch_eligible else []
+    gap = gap_signal(ctx, gaps) if gaps else None
+    if gap is not None:
+        sweep.signals.append(gap)
     if not sweep.signals:
+        if gaps:
+            _record_groomer_sweeps(lane_store, ctx, gaps, covered, {}, grounded=False)
         run.notes.append("nothing to triage")
         return run
 
@@ -179,6 +270,8 @@ def run_project(
         open_issues=open_issues,
         rejections=[i for i in outcomes if i.state in ("closed_by_owner", "reverted")],
         read_file=read_file,
+        gap_lanes=gaps if gap is not None else [],
+        recent_merged=_recent_merged_titles(gh, ctx) if gap is not None else [],
     )
     if call is None:
         run.notes += preview(tctx, cap)
@@ -212,9 +305,19 @@ def run_project(
     # One slot per free in-flight place; at least one, since capacity said yes.
     slots = max(1, capacity.inputs.max_in_flight - capacity.inputs.in_flight)
     filed = 0
+    lanes_started: set[str] = set()
+    filed_by_lane: dict[str, int] = {}
     for p in sorted(result.proposals, key=lambda p: -p.confidence):
         if filed >= slots:
             run.notes.append(f"'{p.title}' left for the next run: no free slot")
+            continue
+        source = p.source or next(
+            (s.source for s in sweep.signals if any(e.id in p.evidence_ids for e in s.evidence)),
+            "",
+        )
+        lane = lane_of_item(p.kind, source or None)
+        if not capacity.lane_has_room(lane) or lane in lanes_started:
+            run.notes.append(f"'{p.title}' waits: the {lane} lane already has an item in flight")
             continue
         r = file_proposal(
             p,
@@ -231,6 +334,12 @@ def run_project(
         run.filed.append((p, r))
         if r.outcome in ("started", "proposed"):
             filed += 1
+            lanes_started.add(lane)
+            filed_by_lane[lane] = filed_by_lane.get(lane, 0) + 1
+    if gaps:
+        _record_groomer_sweeps(
+            lane_store, ctx, gaps, covered, filed_by_lane, grounded=gap is not None
+        )
     return run
 
 
@@ -249,6 +358,7 @@ def run_initiative(
     track: Callable[[Manifest, str, datetime], list[str]] | None = None,
     dry_run: bool = True,
     now: datetime | None = None,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> InitiativeReport:
     """Every project, one at a time. One project failing never stops the rest.
 
@@ -280,6 +390,7 @@ def run_initiative(
             notifier=notifier,
             dry_run=dry_run,
             now=now,
+            lane_store=lane_store,
         )
         run.updates = updates
         report.projects.append(run)
@@ -300,6 +411,7 @@ def _run_one(
     notifier: Notifier,
     dry_run: bool,
     now: datetime,
+    lane_store: LaneSweepStoreLike | None = None,
 ) -> ProjectRun:
     if kill_switch_on():
         return ProjectRun(m.name, False, "MINIONS_INITIATIVE is off")
@@ -323,6 +435,7 @@ def _run_one(
             call=call_for(m, tenant) if call_for is not None else None,
             model_for=model_for(m),
             dry_run=dry_run or call_for is None,
+            lane_store=lane_store,
         )
     except Exception as e:  # noqa: BLE001
         logger.exception("initiative: %s failed", m.name)

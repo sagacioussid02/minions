@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,8 @@ from minions.dossiers.refresh import (
 )
 from minions.dossiers.store_factory import DossierStoreLike
 from minions.incidents.diagnosis import PLATFORM_PROJECT
+from minions.launch.waves import WaveGate, has_waves
+from minions.launch.waves import gate as wave_gate_for
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.war_room.fanout import is_labelled, pick_tasks
@@ -207,7 +209,31 @@ def run_execute_approved(
             tasks = task_store.list_by_decision(decision.id)
             has_tasks = len(tasks) > 0
             queued = [t for t in tasks if t.status == "queued"]
-            if queued:
+            wave_gate = (
+                _wave_gate(
+                    tasks,
+                    manifest=manifests_by_key.get((decision.tenant_id, decision.project)),
+                    open_github_client=open_github_client,
+                    task_store=task_store,
+                    dry_run=dry_run,
+                )
+                if queued and has_waves(tasks)
+                else None
+            )
+            if wave_gate is not None:
+                # Launch sprint: one wave at a time, parallel only on disjoint files.
+                if not wave_gate.claims:
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="skipped",
+                            reason=wave_gate.reason or "waiting on the current wave",
+                        )
+                    )
+                    continue
+                picks = list(wave_gate.claims)
+            elif queued:
                 # #178 D5: a live war room fans out P0/P1 work and parks P2.
                 # Only labelled work looks the war room up.
                 room = (
@@ -279,6 +305,10 @@ def run_execute_approved(
                     tenant_id=decision.tenant_id,
                 )
                 cap = manifests_by_key.get((decision.tenant_id, decision.project))
+                if cap is not None:
+                    from minions.launch.mode import effective_manifest
+
+                    cap = effective_manifest(cap, store)
                 cap_value = cap.flow_control.max_open_prs if cap is not None else 5
                 if open_prs >= cap_value:
                     outcomes.append(
@@ -398,7 +428,13 @@ def run_execute_approved(
             if result.skipped:
                 if task is not None and not dry_run:
                     with suppress(Exception):
-                        task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                        blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                        # The sprint-close summary quotes this, so a slipped item
+                        # says why instead of going quiet.
+                        blocked.payload["blocked_reason"] = (
+                            result.skip_reason or "engineer crew skipped"
+                        )
+                        task_store.save(blocked)  # type: ignore[union-attr]
                 if result.claim_violations and not dry_run:
                     # #290: false claims twice. Keep the run, with its reason, so
                     # the next sweep doesn't pay for the same false claims again;
@@ -491,12 +527,167 @@ def run_execute_approved(
             )
             successful += 1
 
+    if not dry_run:
+        _watch_launch_budgets(store, manifests_by_key)
+
+    if not dry_run and task_store is not None:
+        with suppress(Exception):
+            _close_launch_sprints(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                open_github_client=open_github_client,
+            )
+
     return ExecuteApprovedReport(
         started_at=started,
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
         capped=capped,
     )
+
+
+def _merged_lookup(
+    manifest: Manifest | None,
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> tuple[Callable[[Task], bool | None], Callable[[], None]]:
+    """``(merged, close)``: asks GitHub whether a task's PR merged, opening the
+    client only on first use. A failed lookup is None ("unknown"), so nothing
+    starts or closes on a guess."""
+    client: list[GitHubClient | None] = []
+
+    def merged(task: Task) -> bool | None:
+        if manifest is None or task.pr_number is None:
+            return None
+        try:
+            if not client:
+                client.append(open_github_client(manifest))
+            gh = client[0]
+            return None if gh is None else bool(gh.get_pull_request(task.pr_number).merged)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def close() -> None:
+        if client and client[0] is not None:
+            with suppress(Exception):
+                client[0].close()
+
+    return merged, close
+
+
+def _wave_gate(
+    tasks: list[Task],
+    *,
+    manifest: Manifest | None,
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+    task_store: TaskStoreLike,
+    dry_run: bool,
+) -> WaveGate | None:
+    """The wave gate for one sprint. Tasks whose PR merged are recorded as done,
+    which is what releases the next wave on later sweeps too."""
+    merged, close = _merged_lookup(manifest, open_github_client)
+    try:
+        gate = wave_gate_for(tasks, merged=merged)
+    finally:
+        close()
+    if gate is not None and not dry_run:
+        for t in gate.merged_now:
+            with suppress(Exception):
+                task_store.update_status(t.id, "done")
+    return gate
+
+
+def _watch_launch_budgets(
+    store: DecisionStore, manifests_by_key: dict[tuple[str | None, str], Manifest]
+) -> None:
+    """Write the launch budget events that are due. Never raises."""
+    from minions.launch.budget_watch import watch
+    from minions.launch.mode import eligible, launch_flag_on
+
+    if not launch_flag_on():
+        return
+    launch = [m for m in manifests_by_key.values() if eligible(m)]
+    if not launch:
+        return
+    try:
+        decisions = store.list_all()
+    except Exception:  # noqa: BLE001
+        return
+    for m in launch:
+        with suppress(Exception):
+            watch(m, decisions=decisions)
+    with suppress(Exception):
+        from minions.launch.operator_cap import announce, status
+
+        announce(status())
+
+
+def _ledger_reader(d: Decision) -> Callable[[], list[Any]]:
+    def read() -> list[Any]:
+        from minions import activity
+
+        return activity.read_events(
+            ["autonomous_action", "launch_sprint_closed"],
+            project=d.project,
+            tenant_id=d.tenant_id,
+        )
+
+    return read
+
+
+def _close_launch_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> int:
+    """Write the sprint-close summary for launch sprints that have ended.
+
+    Only launch-eligible projects, only their launch-window sprints, and only
+    while the launch flag is on. Never raises: a failed summary must not fail
+    the sweep.
+    """
+    from minions.launch.close import close_if_done
+    from minions.launch.mode import LAUNCH_SPRINTS, launch_flag_on
+
+    if not launch_flag_on():
+        return 0
+    written = 0
+
+    try:
+        candidates = store.list_by_status(DecisionStatus.EXECUTED)
+    except Exception:  # noqa: BLE001
+        return 0
+    for d in candidates:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if (
+            manifest is None
+            or manifest.launch_eligible is not True
+            or not isinstance(d.sprint_number, int)
+            or d.sprint_number > LAUNCH_SPRINTS + 1
+        ):
+            continue
+        merged, close = _merged_lookup(manifest, open_github_client)
+        try:
+            tasks = task_store.list_by_decision(d.id)
+            payload = close_if_done(
+                d,
+                tasks,
+                merged,
+                extended=manifest.launch_extended,
+                read=_ledger_reader(d),
+            )
+            for t in tasks:
+                if payload is not None and t.status == "review" and merged(t) is True:
+                    task_store.update_status(t.id, "done")
+        except Exception:  # noqa: BLE001
+            continue
+        finally:
+            close()
+        if payload is not None:
+            written += 1
+    return written
 
 
 def _approved_sort_key(decision: Decision) -> tuple[int, int, object]:

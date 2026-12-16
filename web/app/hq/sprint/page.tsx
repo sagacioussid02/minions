@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { Suspense } from "react";
 import { SprintBoard } from "@/components/sprint/SprintBoard";
 import { AmbientParticles } from "@/components/AmbientParticles";
@@ -36,6 +37,14 @@ export default async function SprintPage({
       <main className="relative flex-1 overflow-hidden">
         <AmbientParticles />
         <div className="relative flex flex-col gap-4 p-6">
+          <div className="flex justify-end">
+            <Link
+              href="/hq/projects/add"
+              className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+            >
+              Add a project →
+            </Link>
+          </div>
           <Suspense fallback={null}>
             <SprintBoard
               initial={board}

@@ -36,6 +36,8 @@ class JobKind(StrEnum):
     SCRUM = "scrum"
     EXECUTE_APPROVED = "execute_approved"
     PR_SYNC = "pr_sync"
+    # Crew review of a tenant's open PRs, plus the autonomy gates in shadow mode.
+    PR_REVIEW = "pr_review"
     # Tenant Site Sentry (#262): probe the project's deployed app, or find its
     # URL first. A down site is a sample, not a job failure.
     SITE_SENTRY = "site_sentry"
@@ -142,6 +144,10 @@ def execute_sweep_key(tenant_id: UUID | str) -> str:
 
 def pr_sync_key(tenant_id: UUID | str) -> str:
     return f"{tenant_id}:{JobKind.PR_SYNC.value}"
+
+
+def pr_review_key(tenant_id: UUID | str) -> str:
+    return f"{tenant_id}:{JobKind.PR_REVIEW.value}"
 
 
 def site_sentry_key(tenant_id: UUID | str, project: str) -> str:

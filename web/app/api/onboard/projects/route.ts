@@ -11,6 +11,8 @@ type ProjectForm = {
   defaultBranch: string;
   weeklyBudgetUsd: number;
   monthlyBudgetUsd: number;
+  goal?: string;
+  pocMeans?: string;
 };
 
 const slug = (s: string) =>
@@ -71,6 +73,7 @@ export async function POST(req: NextRequest) {
         monthlyBudgetUsd: Number(p.monthlyBudgetUsd) || 100,
         owner,
         sandboxBudgetUsd: isSandbox ? SANDBOX_LIFETIME_BUDGET_USD : undefined,
+        brief: { goal: p.goal, poc_means: p.pocMeans },
       }),
     );
   }

@@ -14,7 +14,7 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
-import { teamMemberLine, type ChatContext } from "./context";
+import { operatorQuestionsSection, teamMemberLine, type ChatContext } from "./context";
 import type { MessageRow } from "./repo";
 
 export const DEFAULT_MODEL = "claude-haiku-4-5-20251001";
@@ -62,6 +62,14 @@ export function renderSystemPrompt(ctx: ChatContext): string {
       ...ctx.teammates.map(teamMemberLine),
     ];
     parts.push(lines.join("\n"));
+  }
+
+  // Live store data (#393) goes before the notes and transcripts: those
+  // carry scrum-summary prose whose crew-wide question totals the persona
+  // must not mistake for the operator's inbox.
+  const questionsSection = operatorQuestionsSection(ctx.operatorQuestions);
+  if (questionsSection) {
+    parts.push(questionsSection);
   }
 
   if (ctx.learning.length > 0) {

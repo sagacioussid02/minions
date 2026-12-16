@@ -276,11 +276,7 @@ def run_weekly_planning(
                         PlanningOutcome(
                             project=name,
                             status="throttled",
-                            error=(
-                                f"budget {bstate.state} "
-                                f"({bstate.fraction * 100:.0f}% of "
-                                f"${bstate.monthly_cap_usd:.2f}/mo)"
-                            ),
+                            error=f"budget {bstate.state} ({bstate.describe()})",
                             budget_fraction=bstate.fraction,
                         )
                     )
@@ -294,6 +290,39 @@ def run_weekly_planning(
                 profile = build_profile(manifest, github_client=gh, dossier_store=dossier_store)
             except Exception:  # noqa: BLE001
                 profile = None
+
+            # Launch projects are classified once, before the first plan
+            # (always-busy-crew task 4). A no-op for everyone else.
+            from minions.launch.onboard import brief_guidance, ensure_stage, needs_brief
+
+            manifest = ensure_stage(manifest, gh=gh)
+            if needs_brief(manifest):
+                # A fresh repo has nothing to ground a plan in but the owner's
+                # words. Ask, rather than invent the goal.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner",),
+                            tenant_id=manifest.tenant_id,
+                            extra={"reason": "needs_launch_brief"},
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="skipped",
+                        error="fresh project needs a launch brief before the crew can plan",
+                        profile_summary=_summarize_profile(profile),
+                    )
+                )
+                continue
 
             # Bump the per-project sprint counter — first call returns 0
             # (Sprint 0), subsequent calls 1, 2, 3, … Failures here are
@@ -321,6 +350,21 @@ def run_weekly_planning(
                 if notes:
                     merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
                     planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
+            brief = brief_guidance(manifest)
+            launch = None
+            if manifest.launch_eligible:
+                from minions.launch.mode import planning_directive, settings_for_manifest
+
+                with suppress(Exception):
+                    launch = settings_for_manifest(manifest, store.list_all())
+                if launch is not None:
+                    directive = planning_directive(launch, stage=manifest.stage)
+                    brief = "\n\n".join(x for x in (directive, brief) if x)
+            if brief:
+                merged = "\n\n".join(x for x in (planning_manifest.planning_guidance, brief) if x)
+                planning_manifest = planning_manifest.model_copy(
+                    update={"planning_guidance": merged}
+                )
             try:
                 decision = run_planning_crew(
                     planning_manifest,
@@ -332,6 +376,8 @@ def run_weekly_planning(
                         store, manifest, runs=engineer_runs_store
                     ),
                     ref_lookup=_ref_lookup(gh),
+                    max_items=launch.max_plan_items if launch is not None else None,
+                    exempt_small=launch is not None and manifest.stage == "fresh",
                     # #328: premises are checked against what prior sprints
                     # came to and what the repo's files say.
                     plan_facts=PlanFacts(

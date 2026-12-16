@@ -709,6 +709,8 @@ def run_pr_review_loop(
     review_builder: ReviewBuilder | None = None,
     api_key: str | None = None,
     questions_store: QuestionStoreLike | None = None,
+    allow_merge: bool = True,
+    tenant_id: str | None = None,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -716,15 +718,26 @@ def run_pr_review_loop(
     supplied, reviewers run LLM-driven via ``crews.pr_reviewer.run_pr_review``
     — they actually read the diff + prior comments. Without ``api_key``,
     the legacy deterministic stub is used (kept for tests + dry-runs).
+
+    ``allow_merge=False`` reviews and never merges (the tenant review job: the
+    autonomy gates decide, in shadow mode first).
+
+    ``tenant_id`` scopes the sweep: only PRs of that tenant's projects are
+    looked at, and a project is found by ``(tenant_id, name)``, never by name
+    alone (tenant manifests are keyed ``"<tenant_id>:<project>"``, and two
+    tenants can pick the same project name). The default, None, is the
+    founder's own portfolio, so the founder cron never touches a tenant's PRs.
     """
 
     started = datetime.now(tz=UTC).isoformat()
-    manifests = load_active_manifests(projects_dir)
+    manifests = {(m.tenant_id, m.name): m for m in load_active_manifests(projects_dir).values()}
     outcomes: list[PRReviewLoopOutcome] = []
     build_review = review_builder or _make_llm_review_builder(api_key)
 
     for record in engineer_runs_store.list_all():
         if not _is_open(record) or record.dry_run or record.skipped:
+            continue
+        if record.tenant_id != tenant_id:
             continue
 
         decision = store.get(record.decision_id)
@@ -740,7 +753,7 @@ def run_pr_review_loop(
             )
             continue
 
-        manifest = manifests.get(record.project)
+        manifest = manifests.get((tenant_id, record.project))
         if manifest is None or manifest.source.kind != "github" or not manifest.source.repo:
             continue
 
@@ -816,6 +829,23 @@ def run_pr_review_loop(
                     )
                     continue
 
+                head_sha: str | None = None
+                with suppress(Exception):
+                    head_sha = github.get_pull_request(record.pr_number or 0).head_sha
+                if (
+                    head_sha
+                    and record.reviewed_head_sha
+                    and record.reviewed_head_sha != head_sha
+                    and not dry_run
+                ):
+                    # The branch moved after approval: that approval covered
+                    # other code. Review again from the start.
+                    record.reviewers = []
+                    record.review_status = "not_started"
+                    record.crew_approved_at = None
+                    record.reviewed_head_sha = None
+                    record.merge_attempted_at = None
+
                 ci_conclusion, details_url = github.get_pr_check_status(record.pr_number or 0)
                 record.ci_conclusion = ci_conclusion
                 record.ci_last_checked_at = datetime.now(tz=UTC)
@@ -875,6 +905,8 @@ def run_pr_review_loop(
                     comments_posted += 1
 
                 _advance_review_status(record)
+                if record.review_status == "crew_approved" and record.reviewed_head_sha is None:
+                    record.reviewed_head_sha = head_sha
 
                 fix_decision_id: str | None = None  # legacy field; always None post-PR-2
                 outcome_status: OutcomeStatus = "assigned" if assigned_now else "reviewed"
@@ -920,6 +952,7 @@ def run_pr_review_loop(
                     and record.merge_attempted_at is None
                     and not record.owner_must_merge
                     and ci_conclusion == "success"
+                    and allow_merge
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)
                     if not dry_run:

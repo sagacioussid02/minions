@@ -32,6 +32,7 @@ module only imports the database for the small helpers at the bottom.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -146,6 +147,7 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
     def result(status: str, detail: str | None = None) -> JobResult:
         return JobResult(job.id, job.kind, job.tenant_id, job.project, status, detail)
 
+    job_started = deps.monotonic()
     stop = threading.Event()
     beat = threading.Thread(
         target=_heartbeat_loop,
@@ -169,13 +171,25 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
             error = str(e) if isinstance(e, JobFailedError) else f"{type(e).__name__}: {e}"
             failed = deps.store.fail(job.id, error, now=deps.clock(), worker_id=worker_id)
             dead = failed.status == JobStatus.DEAD
-            _record(deps, failed, "job_dead" if dead else "job_retrying", error=failed.last_error)
+            _record(
+                deps,
+                failed,
+                "job_dead" if dead else "job_retrying",
+                error=failed.last_error,
+                seconds=deps.monotonic() - job_started,
+            )
             if dead:
                 _notify_dead(deps, failed)
             return result("dead" if dead else "retrying", failed.last_error)
         deps.store.complete(job.id, outcome, worker_id=worker_id, now=deps.clock())
         if job.kind not in QUIET_SUCCESS_KINDS:
-            _record(deps, job, "job_succeeded", outcome=outcome)
+            _record(
+                deps,
+                job,
+                "job_succeeded",
+                outcome=outcome,
+                seconds=deps.monotonic() - job_started,
+            )
         return result("succeeded", outcome)
     except JobLostError as lost:
         # Reaped while running (heartbeat missed); another worker may own it now.
@@ -216,6 +230,7 @@ def _record(
     *,
     outcome: str | None = None,
     error: str | None = None,
+    seconds: float | None = None,
 ) -> None:
     if deps.record_activity is None:
         return
@@ -227,6 +242,15 @@ def _record(
     }
     if outcome:
         extra["outcome"] = outcome
+    # Launch report (always-busy-crew task 2): how long the handler ran and
+    # which Actions run hosted it. `jobs.claimed_at` is cleared on completion,
+    # so this event is the only durable record of either.
+    if seconds is not None:
+        extra["duration_seconds"] = round(max(seconds, 0.0), 3)
+    actions_run = os.environ.get("GITHUB_RUN_ID")
+    if actions_run:
+        extra["actions_run_id"] = actions_run
+        extra["actions_run_attempt"] = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     if event == "job_retrying":
         extra["next_run_at"] = job.run_at.isoformat()
     try:
@@ -386,6 +410,19 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
             )
         changed = sum(1 for o in outcomes if getattr(o, "changed", False))
         return f"synced {len(outcomes)} PRs: {changed} changed"
+
+    return handle
+
+
+def make_pr_review_handler(*, review: Callable[[UUID], str]) -> Handler:
+    """Review the tenant's open PRs and run the gates in shadow mode.
+
+    This handler has no merge path: ``review`` reviews and records ledger
+    entries, and merging is a later task that needs a consenting tenant.
+    """
+
+    def handle(job: Job) -> str | None:
+        return review(job.tenant_id)
 
     return handle
 

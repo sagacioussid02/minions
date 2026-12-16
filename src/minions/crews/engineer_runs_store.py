@@ -101,6 +101,12 @@ class EngineerRunRecord(BaseModel):
     review_started_at: datetime | None = None
     creator_response_posted_at: datetime | None = None
     crew_approved_at: datetime | None = None
+    # The PR head SHA every reviewer approved. If the branch moves, the crew
+    # reviews again (autonomy gate 5), so an approval never covers new code.
+    reviewed_head_sha: str | None = None
+    # "<head_sha>:<outcome>" of the last autonomy ledger entry, so an
+    # unchanged PR is not written to the ledger on every sweep.
+    autonomy_checked_key: str | None = None
     merge_attempted_at: datetime | None = None
     merge_blocked_reason: str | None = None
     human_handoff_posted_at: datetime | None = None

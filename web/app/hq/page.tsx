@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { cookies } from "next/headers";
 import { Floor } from "@/components/floor/Floor";
 import { Sidebar } from "@/components/sidebar/Sidebar";
@@ -10,12 +11,21 @@ import { PresenceStrip } from "@/components/home/PresenceStrip";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
 import { HealthEvidence } from "@/components/home/HealthEvidence";
 import { PendingDecisions } from "@/components/home/PendingDecisions";
+import { LaneBoard } from "@/components/home/LaneBoard";
+import { LaunchSetupCard } from "@/components/home/LaunchSetupCard";
 import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
-import { digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
+import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import { listPendingApprovals } from "@/lib/decisions-inbox";
+import { loadLaneBoard } from "@/lib/lanes";
+import { loadLaunchSetup } from "@/lib/launch-setup";
+import { loadAutonomy } from "@/lib/autonomy";
+import { AutonomyCard } from "@/components/home/AutonomyCard";
+import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
+import { loadUpcomingRituals } from "@/lib/upcoming-rituals";
+import { loadLaunchProgress, loadLedger, loadReviewQueue } from "@/lib/launch-home";
 import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
@@ -56,12 +66,22 @@ export default async function Home({
   // One 24h window for both the digest and the feed below it, so the two
   // can't disagree about what happened.
   const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
-  const [needsYou, siteHealth, sentryTargets, pendingApprovals] = await Promise.all([
+  const [needsYou, siteHealth, sentryTargets, pendingApprovals, lanes, launchSetup, autonomy, launchProgress, reviewQueue, ledger] = await Promise.all([
     loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
     listSiteHealth(),
     loadSentryTargets(sql(), tenant.tenant_id),
     listPendingApprovals(sql(), tenant.tenant_id),
+    loadLaneBoard(sql(), tenant.tenant_id),
+    loadLaunchSetup(sql(), tenant.tenant_id),
+    loadAutonomy(sql(), tenant.tenant_id),
+    loadLaunchProgress(sql(), tenant.tenant_id),
+    loadReviewQueue(sql(), tenant.tenant_id),
+    loadLedger(sql(), tenant.tenant_id),
   ]);
+  // The next scheduled rituals (planning, standup), so an old last meeting reads as a cadence.
+  const nextRituals = (await loadUpcomingRituals(sql(), tenant).catch(() => []))
+    .slice(0, 2)
+    .map((r) => ({ label: r.label, when: r.when }));
   const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
   // loadNeedsYou decides which decisions are waiting; the plan items and
   // their origin stamps come from the approvals read, matched by id.
@@ -100,6 +120,14 @@ export default async function Home({
           {/* #347: the crew now, then one feed: what changed, the decision
               waiting on you, and events newest first. */}
           <PresenceStrip initialAgents={agents} />
+          <div className="flex justify-end">
+            <Link
+              href="/hq/projects/add"
+              className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+            >
+              Working on another repo? Add a project →
+            </Link>
+          </div>
           <AwayDigest
             initialDigest={digest}
             initialEvents={awayEvents}
@@ -111,10 +139,16 @@ export default async function Home({
             firstVisit={lastVisit === null}
           />
           {alerting && needsStrip}
+          {launchSetup !== null && launchSetup.length > 0 && <LaunchSetupCard rows={launchSetup} />}
+          {launchProgress !== null && <LaunchProgressCard rows={launchProgress} />}
+          {autonomy !== null && <AutonomyCard rows={autonomy} nowMs={Date.now()} />}
+          {ledger !== null && <DoneWithoutYouCard rows={ledger} nowMs={Date.now()} />}
+          {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
           <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
           <section id="activity" aria-label="Activity" className="scroll-mt-16">
-            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} />
+            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
           </section>
+          {lanes !== null && <LaneBoard initial={lanes} renderedAt={new Date().toISOString()} />}
           {!alerting && needsStrip}
           <InstructionsCard pendingCount={needsYou.pendingTotal} />
           <AskCrew agents={agents} />
@@ -125,7 +159,7 @@ export default async function Home({
             </summary>
             <div className="mt-3 flex flex-col gap-4">
               <HeroEvent event={hero} />
-              <CompanyBenchMeetings agents={agents} meetings={meetings} />
+              <CompanyBenchMeetings agents={agents} meetings={meetings} next={nextRituals} />
               <Floor initial={agents} />
             </div>
           </details>

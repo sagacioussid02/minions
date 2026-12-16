@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import typer
 from rich import print as rprint
@@ -128,6 +128,43 @@ initiative_app = typer.Typer(
     help="Crew initiative: low-risk work the crew takes on by itself (#337).",
 )
 app.add_typer(initiative_app, name="initiative")
+launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
+app.add_typer(launch_app, name="launch")
+
+
+@launch_app.command("report")
+def launch_report(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    tenant: Annotated[
+        list[str] | None, typer.Option("--tenant", help="Tenant id; repeat for a cohort.")
+    ] = None,
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Spend, PRs, cost per PR and retries per project. Read-only."""
+    import dataclasses
+    import json
+
+    from minions.launch.load import load_report_inputs
+    from minions.launch.report import build_report, render_text
+
+    reports = build_report(**load_report_inputs(tenant or None, project))
+    if as_json:
+        typer.echo(json.dumps([dataclasses.asdict(r) for r in reports], indent=2, default=str))
+    else:
+        typer.echo(render_text(reports))
+
+
+@launch_app.command("cap")
+def launch_cap() -> None:
+    """The operator's daily cap and today's cohort total. Read-only."""
+    from minions.launch.operator_cap import status
+
+    s = status(use_cache=False)
+    typer.echo(s.line())
+    if s.error:
+        typer.echo(f"could not read the day's total ({s.error})")
+
+
 console = Console()
 
 
@@ -1436,13 +1473,61 @@ def langfuse_check() -> None:
         raise typer.Exit(1)
 
 
+def _notify_test_tenant(tenant: str) -> None:
+    """The tenant-owner path, with the address kept out of the output (Actions
+    logs of a public repo are public)."""
+    from uuid import UUID
+
+    from minions.notify.clerk_users import get_tenant_email
+
+    try:
+        tenant_id = str(UUID(tenant))
+    except ValueError:
+        rprint("[red]--tenant must be a workspace id (a UUID).[/red]")
+        raise typer.Exit(2) from None
+    if not os.environ.get("CLERK_SECRET_KEY"):
+        rprint(
+            "[red]CLERK_SECRET_KEY is not set, so the owner's address cannot be looked up.[/red]"
+        )
+        raise typer.Exit(1)
+    if not get_tenant_email(tenant_id):
+        rprint("[red]No email address could be resolved for that workspace's owner.[/red]")
+        raise typer.Exit(1)
+    rprint("[bold]Owner address:[/bold] resolved")
+    try:
+        _send_to_tenant(
+            tenant_id,
+            "[minions] Test notification: please ignore",
+            "This checks that the crew can reach you. If you can read it, notices about "
+            "your project will arrive.",
+        )
+    except Exception as e:
+        rprint(f"[red]Send failed:[/red] {type(e).__name__}: {e}")
+        raise typer.Exit(1) from e
+    rprint("[green]✓ Test notification sent to the workspace owner.[/green]")
+
+
 @app.command("notify-test")
-def notify_test() -> None:
+def notify_test(
+    tenant: Annotated[
+        str | None,
+        typer.Option(
+            "--tenant",
+            help="Send through the tenant path instead: look the workspace owner's address "
+            "up in Clerk and email it, as every owner notice does.",
+        ),
+    ] = None,
+) -> None:
     """Send a test approval notification — verifies notifier setup end-to-end.
 
     Picks the notifier per ``MINIONS_NOTIFIER``. With Gmail, you should see a
-    real email arrive at the operator address within seconds.
+    real email arrive at the operator address within seconds. With ``--tenant``
+    it goes to that workspace's owner instead, which is the path Site Sentry,
+    autonomy notices and the notifier proof use.
     """
+    if tenant is not None:
+        _notify_test_tenant(tenant)
+        return
     notifier = _notifier()
     test_decision = Decision(
         project="test",
@@ -1945,6 +2030,7 @@ def worker(
         make_initiative_handler,
         make_planning_handler,
         make_po_judgment_handler,
+        make_pr_review_handler,
         make_pr_sync_handler,
         make_scrum_handler,
         make_site_sentry_handler,
@@ -2115,9 +2201,238 @@ def worker(
             decision_store=_store(),  # type: ignore[arg-type]
         )
 
+    def _budget_ok(manifest: Any) -> bool:
+        # Gate 9: the project's budget is ok and the operator's cap is not reached.
+        from minions.budget import evaluate as evaluate_budget
+        from minions.launch.operator_cap import pause_reason
+
+        return evaluate_budget(manifest).state == "ok" and pause_reason() is None
+
+    def _pr_review(tenant_id: UUID) -> str:
+        from datetime import UTC, datetime
+
+        from minions import activity
+        from minions.activity import append as append_activity
+        from minions.autonomy.act import merge_and_tell
+        from minions.autonomy.conflicts import handle_conflicts
+        from minions.autonomy.consent import consent_state, notifier_proven
+        from minions.autonomy.gates import autonomy_mode
+        from minions.autonomy.notifier_check import pending as test_pending
+        from minions.autonomy.notifier_check import run_test, save_keys
+        from minions.autonomy.postmerge import watch_merges
+        from minions.autonomy.review import shadow_pass
+        from minions.crews.engineer import branch_has_operator_commits
+        from minions.scheduled import run_pr_review_loop
+
+        runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        tenant = str(tenant_id)
+
+        def _operator_commits(gh: Any, branch: str) -> bool | None:
+            try:
+                return bool(branch_has_operator_commits(gh, branch))
+            except Exception:  # noqa: BLE001 - unreadable counts as the owner's
+                return None
+
+        def _mine() -> dict[str, Manifest]:
+            # By project name: a tenant's manifests are keyed "<tenant>:<name>"
+            # and its engineer runs carry the plain name.
+            return {
+                m.name: m
+                for m in load_active_manifests(PROJECTS_DIR).values()
+                if m.tenant_id == tenant
+            }
+
+        # The owner's test notification, if they asked for one (autonomy needs it).
+        for manifest in _mine().values():
+            if test_pending(manifest):
+                run_test(
+                    manifest,
+                    send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                )
+        by_name = _mine()
+        # Review only: allow_merge=False. Merging happens in the autonomy pass
+        # below, behind its gates, never in the review loop.
+        loop = run_pr_review_loop(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=runs,  # type: ignore[arg-type]
+            open_github_client=_open_github_client,
+            api_key=api_key,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            allow_merge=False,
+            tenant_id=tenant,
+        )
+
+        def _risk(decision_id: str) -> str:
+            d = _store().get(decision_id)
+            return str(d.risk) if d is not None else "high"
+
+        def _planned(rec: Any) -> list[str] | None:
+            if not rec.task_id:
+                return None
+            from minions.tasks.store_factory import make_task_store
+
+            t = make_task_store(TASKS_PATH).get(rec.task_id)
+            files = (t.payload.get("files") if t is not None else None) or None
+            return [str(f) for f in files] if isinstance(files, list) else None
+
+        def _merges_today(project: str) -> int:
+            start = datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            return sum(
+                1
+                for e in activity.read_events(
+                    ["autonomous_action"], project=project, tenant_id=tenant
+                )
+                if e.timestamp >= start
+                and (e.extra or {}).get("outcome") == "merge"
+                and not (e.extra or {}).get("shadow")
+            )
+
+        def _act(rec: Any, pr: Any, verdict: Any, _files: Any) -> str:
+            m = by_name[rec.project]
+            gh = _open_github_client(m, required=False)
+            if gh is None:
+                raise RuntimeError("no GitHub client")
+            with gh:
+                return merge_and_tell(
+                    tenant_id=tenant,
+                    rec=rec,
+                    pr=pr,
+                    verdict=verdict,
+                    github=gh,
+                    record_activity=append_activity,
+                    notify=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                    set_notify_failed=lambda failed: save_keys(
+                        tenant,
+                        m.name,
+                        {
+                            "autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat()
+                            if failed
+                            else None
+                        },
+                    ),
+                )
+
+        shadow = shadow_pass(
+            tenant_id=tenant,
+            records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
+            open_github=lambda p: _open_github_client(by_name[p], required=False),
+            planner_risk=_risk,
+            save=runs.update,
+            record_activity=append_activity,
+            mode=autonomy_mode(),
+            budget_ok=lambda p: _budget_ok(by_name[p]),
+            consent=lambda p: consent_state(by_name[p]),
+            notifier_verified=lambda p: notifier_proven(by_name[p]),
+            frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+            notify_failed=lambda p: by_name[p].autonomy_notify_failed_at is not None,
+            merges_today=_merges_today,
+            daily_cap=lambda p: by_name[p].autonomy_daily_cap,
+            planned_files=_planned,
+            act=_act,
+        )
+        notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
+
+        def _set_failed(project: str) -> Any:
+            return lambda failed: save_keys(
+                tenant,
+                project,
+                {"autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat() if failed else None},
+            )
+
+        def _freeze(project: str, reason: str) -> None:
+            save_keys(
+                tenant,
+                project,
+                {
+                    "autonomy_frozen_at": datetime.now(tz=UTC).isoformat(),
+                    "autonomy_frozen_reason": reason,
+                },
+            )
+
+        def _queue_resolution(rec: Any, risk: str) -> None:
+            from minions.models.decision import Decision, DecisionStatus, DecisionType
+
+            _store().save(
+                Decision(
+                    project=rec.project,
+                    tenant_id=tenant,
+                    type=DecisionType.BUG,
+                    summary=f"Resolve the merge conflict on PR #{rec.pr_number}",
+                    rationale=(
+                        f"{rec.pr_url} conflicts with its base. Low risk, so the crew "
+                        "resolves it in place on the PR's own branch."
+                    ),
+                    diff_or_plan=(
+                        "Merge the base branch into the PR branch, resolve the conflict "
+                        "markers and keep the PR's intent. Push to the same branch."
+                    ),
+                    risk="low",
+                    proposer_role="conflict_resolution",
+                    proposer_agent_id=f"conflict_resolution@{rec.project}",
+                    proposer_display_name="Conflict resolver",
+                    status=DecisionStatus.APPROVED,
+                    priority="p2",
+                    expedited=True,
+                    requested_by_role="autonomy",
+                    resolved_reason="autonomous: low-risk conflict, owner consented",
+                    resolved_at=datetime.now(tz=UTC),
+                    **{
+                        "existing_pr_number": rec.pr_number,
+                        "existing_pr_branch": rec.branch_name,
+                        "conflict_resolution": True,
+                    },
+                )
+            )
+
+        open_prs = [
+            r
+            for r in runs.list_all()
+            if r.tenant_id == tenant and r.project in by_name and r.pr_state in (None, "open")
+        ]
+        conflicts = {"resolve": 0, "would_resolve": 0, "left_for_owner": 0, "errors": 0}
+        for name in sorted({r.project for r in open_prs}):
+            got_c = handle_conflicts(
+                tenant_id=tenant,
+                records=[r for r in open_prs if r.project == name],
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                mode=autonomy_mode(),
+                planner_risk=_risk,
+                consent=lambda p: consent_state(by_name[p]),
+                frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+                planned_files=_planned,
+                operator_commits=lambda gh, branch: _operator_commits(gh, branch),
+                queue_resolution=_queue_resolution,
+                save=runs.update,
+                record_activity=append_activity,
+                notify=notify,
+                set_notify_failed=_set_failed(name),
+            )
+            for k, v in got_c.items():
+                conflicts[k] += v
+
+        watched = {"green": 0, "red": 0, "waiting": 0, "unknown": 0}
+        for name, m in by_name.items():
+            got = watch_merges(
+                events=activity.read_events(["autonomous_action"], project=name, tenant_id=tenant),
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                record_activity=append_activity,
+                freeze=_freeze,
+                notify=notify,
+                set_notify_failed=_set_failed(m.name),
+            )
+            for k, v in got.items():
+                watched[k] += v
+        return (
+            f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
+            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"conflicts {conflicts}; post-merge {watched}"
+        )
+
     deps = WorkerDeps(
         store=store,
         handlers={
+            JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
             JobKind.WEEKLY_PLANNING: make_planning_handler(
                 run_planning=_plan,
                 pending_proposal=pending_sprint_proposal,
@@ -3055,6 +3370,7 @@ def _initiative_run(
     from minions.initiative.run import run_initiative
     from minions.initiative.store_factory import make_initiative_store
     from minions.initiative.triage import model_for_role, role_call
+    from minions.lanes.store_factory import make_lane_sweep_store
     from minions.learning.store_factory import make_agent_learning_store
     from minions.models.learning import AgentLearningRecord
     from minions.tasks.store_factory import make_task_store
@@ -3134,6 +3450,9 @@ def _initiative_run(
         decision_store=decisions,
         notifier=_notifier(),
         dry_run=dry_run,
+        # Looking at a lane is not spending or filing: the sweep record is
+        # kept even on a dry run, so HQ can say what was swept and found.
+        lane_store=make_lane_sweep_store(),
     )
 
 

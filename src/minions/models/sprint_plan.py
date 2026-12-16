@@ -61,6 +61,22 @@ class PlanItem(BaseModel):
     # The repo paths the item expects to change (#178 D5). Optional; while a
     # war room is live, P0/P1 items whose files don't overlap run in parallel.
     files: list[str] = Field(default_factory=list)
+    # Launch sprints (always-busy-crew task 6): the build order. Wave 1 lands
+    # first; wave N+1 starts when wave N's PRs are merged. None means the
+    # planner gave no order, and the item is not held back by one.
+    wave: int | None = None
+
+    @field_validator("wave", mode="before")
+    @classmethod
+    def _wave_positive(cls, v: object) -> object:
+        """A bad wave is dropped (the item just runs unordered), not fatal."""
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            n = int(str(v).strip())
+        except ValueError:
+            return None
+        return n if n >= 1 else None
 
     @field_validator("files", mode="before")
     @classmethod

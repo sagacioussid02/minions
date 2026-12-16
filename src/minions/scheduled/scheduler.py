@@ -47,11 +47,13 @@ from minions.jobs.models import (
     JobStatus,
     execute_sweep_key,
     initiative_key,
+    pr_review_key,
     pr_sync_key,
     ritual_key,
     site_sentry_key,
 )
 from minions.jobs.store import JobStore
+from minions.launch.mode import LaunchSettings, settings_for
 from minions.models.manifest import Manifest
 
 logger = logging.getLogger(__name__)
@@ -90,6 +92,14 @@ class ProjectInput:
     # ``initiative: {enabled: true}`` in so many words: the manifest default
     # is on, but turning it on for a workspace is the owner's call.
     initiative_opt_in: bool = False
+    # Launch mode (always-busy-crew task 6). ``launch_counted`` is the number
+    # of approved or executed sprints when this project could be in launch
+    # (eligible, owner has not turned it off, MINIONS_LAUNCH=on); None when it
+    # cannot. ``launch_unexecuted_sprint`` is the highest sprint approved but
+    # not yet executed.
+    launch_counted: int | None = None
+    launch_extended: bool = False
+    launch_unexecuted_sprint: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +107,8 @@ class TenantInput:
     tenant_id: UUID
     approved_unexecuted: int = 0
     unmerged_runs: int = 0
+    # Crew merges from the last day whose post-merge CI check has not been recorded.
+    postmerge_pending: int = 0
 
 
 @dataclass
@@ -145,10 +157,36 @@ def describe_pending(sprint: int) -> str:
 # ---- pure scheduling --------------------------------------------------------
 
 
+def launch_settings(p: ProjectInput) -> LaunchSettings | None:
+    """The project's launch settings, or None when it is not in launch."""
+    if p.launch_counted is None:
+        return None
+    return settings_for(p.launch_counted, extended=p.launch_extended)
+
+
+def _initiative_interval(p: ProjectInput) -> timedelta:
+    s = launch_settings(p)
+    return timedelta(hours=s.initiative_hours) if s is not None else INITIATIVE_INTERVAL
+
+
+def effective_cadence(p: ProjectInput) -> tuple[int, int]:
+    """(planning, scrum) cadence in hours. Computed, never written back."""
+    s = launch_settings(p)
+    if s is None:
+        return p.planning_cadence_hours, p.scrum_cadence_hours
+    return s.planning_gap_hours, s.scrum_hours
+
+
 def planning_blocker(p: ProjectInput) -> str | None:
     """Why the project must not plan now, or None."""
     if p.pending_proposal_sprint is not None:
         return f"waiting on approval of {describe_pending(p.pending_proposal_sprint)}"
+    if launch_settings(p) is not None:
+        # In launch, planning does not wait for every PR to merge: only for an
+        # approved sprint the engineer has not picked up yet.
+        if p.launch_unexecuted_sprint is not None:
+            return f"waiting on Sprint {p.launch_unexecuted_sprint} to start (approved, not run)"
+        return None
     if p.in_flight_sprint is not None:
         return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
     return None
@@ -267,7 +305,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 )
             )
         else:
-            cadence = timedelta(hours=p.planning_cadence_hours)
+            cadence = timedelta(hours=effective_cadence(p)[0])
             _ensure(
                 store,
                 report,
@@ -279,7 +317,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 now=now,
             )
 
-        cadence = timedelta(hours=p.scrum_cadence_hours)
+        cadence = timedelta(hours=effective_cadence(p)[1])
         _ensure(
             store,
             report,
@@ -327,7 +365,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             project=p.project,
             kind=JobKind.INITIATIVE,
             dedupe_key=initiative_key(p.tenant_id, p.project),
-            due=(last.run_at + INITIATIVE_INTERVAL) if last else now,
+            due=(last.run_at + _initiative_interval(p)) if last else now,
             now=now,
             # A provider outage retries once; the next day's run is the rest.
             max_attempts=2,
@@ -346,16 +384,31 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
                 now=now,
             )
-        if t.unmerged_runs > 0:
+        if t.unmerged_runs > 0 or t.postmerge_pending > 0:
             last = store.last_finished(t.tenant_id, JobKind.PR_SYNC)
+            if t.unmerged_runs > 0:
+                _ensure(
+                    store,
+                    report,
+                    tenant_id=t.tenant_id,
+                    project=None,
+                    kind=JobKind.PR_SYNC,
+                    dedupe_key=pr_sync_key(t.tenant_id),
+                    due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                    now=now,
+                )
+            # The crew reviews open PRs and the autonomy gates run (shadow
+            # unless the operator switched autonomy on). The same job checks CI
+            # on the merge commit of a crew merge, so it also runs while one waits.
+            last_review = store.last_finished(t.tenant_id, JobKind.PR_REVIEW)
             _ensure(
                 store,
                 report,
                 tenant_id=t.tenant_id,
                 project=None,
-                kind=JobKind.PR_SYNC,
-                dedupe_key=pr_sync_key(t.tenant_id),
-                due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
+                kind=JobKind.PR_REVIEW,
+                dedupe_key=pr_review_key(t.tenant_id),
+                due=(last_review.run_at + SAFETY_NET_INTERVAL) if last_review else now,
                 now=now,
             )
 
@@ -437,6 +490,19 @@ def initiative_opt_in(raw: dict[str, object]) -> bool:
     return isinstance(cfg, dict) and cfg.get("enabled") is True
 
 
+def launch_counted(raw: dict[str, Any], row: tuple[int, int | None] | None) -> int | None:
+    """Approved sprints so far, if this project could be in launch mode; else
+    None. Only projects onboarded into launch qualify, and only while the
+    owner has not turned it off and ``MINIONS_LAUNCH=on``."""
+    from minions.launch.mode import launch_flag_on
+
+    if not launch_flag_on():
+        return None
+    if raw.get("launch_eligible") is not True or raw.get("launch_mode") == "off":
+        return None
+    return row[0] if row else 0
+
+
 def load_scheduler_inputs() -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants); the founder is excluded."""
@@ -475,6 +541,21 @@ def load_scheduler_inputs() -> SchedulerInputs:
         in_flight = {(r[0], r[1]): int(r[2]) for r in cur.fetchall()}
         cur.execute(
             """
+            SELECT tenant_id, project,
+                   COUNT(*) FILTER (WHERE status IN ('approved', 'executed')),
+                   MAX(sprint_number) FILTER (WHERE status = 'approved')
+            FROM decisions
+            WHERE sprint_number IS NOT NULL
+              AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+            GROUP BY tenant_id, project
+            """
+        )
+        launch_rows = {
+            (r[0], r[1]): (int(r[2]), int(r[3]) if r[3] is not None else None)
+            for r in cur.fetchall()
+        }
+        cur.execute(
+            """
             SELECT d.tenant_id, COUNT(*)
             FROM decisions d
             WHERE d.status = 'approved'
@@ -495,6 +576,25 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         unmerged = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT a.tenant_id, COUNT(*)
+            FROM activity_log a
+            WHERE a.event = 'autonomous_action'
+              AND a.payload->>'action' = 'merge'
+              AND a.payload->>'outcome' = 'merge'
+              AND a.payload->>'shadow' = 'false'
+              AND a.ts > NOW() - INTERVAL '24 hours'
+              AND NOT EXISTS (
+                  SELECT 1 FROM activity_log b
+                  WHERE b.tenant_id = a.tenant_id AND b.event = 'autonomous_action'
+                    AND b.payload->>'action' = 'post_merge_check'
+                    AND b.decision_id = a.decision_id
+              )
+            GROUP BY a.tenant_id
+            """
+        )
+        postmerge = {r[0]: int(r[1]) for r in cur.fetchall()}
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -516,6 +616,9 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 sentry_repo=sentry_repo(raw),
                 sentry_url=sentry_url(raw),
                 initiative_opt_in=initiative_opt_in(raw),
+                launch_counted=launch_counted(raw, launch_rows.get((tenant_id, name))),
+                launch_extended=raw.get("launch_extended") is True,
+                launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
             )
         )
         if tenant_id not in tenant_ids:
@@ -526,6 +629,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
             tenant_id=tid,
             approved_unexecuted=approved.get(tid, 0),
             unmerged_runs=unmerged.get(tid, 0),
+            postmerge_pending=postmerge.get(tid, 0),
         )
         for tid in tenant_ids
     ]

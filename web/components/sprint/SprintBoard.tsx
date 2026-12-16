@@ -28,6 +28,7 @@ import {
   type PlanItem,
 } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
+import { breakdownLine, cardPlan, openPrBreakdown } from "@/lib/card-plan";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { pickupNotice } from "@/lib/pickup-notice";
 import { withApproved } from "@/lib/sprint-approval";
@@ -394,6 +395,12 @@ export function SprintBoard({
         ) : view === "swimlane" ? (
           <SwimlaneBoard cards={filteredCards} onTaskSelect={openTask} />
         ) : (
+          <>
+          {breakdownLine(openPrBreakdown(filteredCards)) && (
+            <p data-open-pr-breakdown className="text-xs text-[var(--text-muted)]">
+              {breakdownLine(openPrBreakdown(filteredCards))} Counted from the cards shown here, so a project tab or filter changes it.
+            </p>
+          )}
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-3 xl:grid-cols-5">
             {COLUMN_ORDER.map((col) => (
               <Column
@@ -404,6 +411,7 @@ export function SprintBoard({
               />
             ))}
           </div>
+          </>
         )}
         <JargonLegend />
         {selectedTask && (
@@ -1421,6 +1429,7 @@ function SubtaskProgress({ tasks }: { tasks: Task[] }) {
 
 function ReviewTrail({ card }: { card: SprintCard }) {
   const reviewers = card.reviewers ?? [];
+  const plan = cardPlan(card, Date.now());
   return (
     <div className="mt-2 rounded-md border border-[var(--line)] bg-[var(--bg-surface)]/65 p-2">
       <div className="flex items-start justify-between gap-2">
@@ -1446,6 +1455,22 @@ function ReviewTrail({ card }: { card: SprintCard }) {
           </span>
         )}
       </div>
+      {plan && (
+        <div
+          data-card-plan={plan.who}
+          className={`mt-2 rounded border px-2 py-1.5 text-[10px] leading-snug ${
+            plan.who === "owner"
+              ? "border-[var(--state-danger)]/50 bg-[var(--state-danger)]/10 text-[var(--text-primary)]"
+              : "border-[var(--line)] text-[var(--text-primary)]"
+          }`}
+        >
+          <span className="font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            {plan.who === "owner" ? "Your move" : plan.who === "crew" ? "Crew's plan" : "Status"}
+          </span>
+          <div className="mt-0.5">{plan.line}</div>
+          {plan.staleNote && <div className="mt-1 text-[var(--state-warn)]">{plan.staleNote}</div>}
+        </div>
+      )}
       <div className="mt-2 grid grid-cols-3 gap-1.5">
         {reviewers.map((reviewer) => (
           <ReviewerChip key={`${card.decision_id}-${reviewer.role}`} reviewer={reviewer} />

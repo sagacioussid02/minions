@@ -94,6 +94,14 @@ def run_scrum(
                 else []
             )
             open_questions = [q for q in questions if q.live]
+            # #393: two labelled slices, never one bare number. "Live" spans
+            # the whole question lifecycle — questions for other roles, and
+            # ones the operator already answered that await crew judgment.
+            # The operator's slice is only the unanswered ones addressed to
+            # them; no surface may present the live total as waiting on them.
+            waiting_on_operator = [
+                q for q in open_questions if q.target_role == "operator" and q.answer is None
+            ]
             prior = _prior_blockers(agile_store, project)
             items = _blocker_items(
                 decisions, runs, open_questions, now=now,
@@ -106,7 +114,10 @@ def run_scrum(
                 _judge_now(items, prior, questions_store, now)
             blockers = [b.text for b in items]
             next_actions = _next_actions(decisions, items)
-            summary = _summary(lookup_name, decisions, runs, open_questions, blockers, next_actions)
+            summary = _summary(
+                lookup_name, decisions, runs, open_questions, blockers, next_actions,
+                waiting_on_operator=len(waiting_on_operator),
+            )  # fmt: skip
             record = AgileRitualRecord(
                 project=project,
                 ritual="scrum",
@@ -130,6 +141,10 @@ def run_scrum(
                     "next_actions_preview": [a[:180] for a in next_actions[:3]],
                     "decisions_count": len(decisions),
                     "open_pr_count": sum(1 for r in runs if (r.pr_state or "open") == "open"),
+                    # #393: structured question counts, so no surface has to
+                    # parse a number back out of the summary prose.
+                    "questions_waiting_count": len(waiting_on_operator),
+                    "questions_live_count": len(open_questions),
                 }
                 append(
                     ActivityEntry(
@@ -330,11 +345,16 @@ def _next_actions(decisions: list[Any], items: list[_Blocker]) -> list[str]:
     return actions
 
 
-def _summary(project, decisions, runs, open_questions, blockers, next_actions) -> str:
+def _summary(
+    project, decisions, runs, open_questions, blockers, next_actions, *, waiting_on_operator: int
+) -> str:
     # Name the PRs (#258): a bare "1 merged PR(s)" next to a held PR read as
     # that PR having merged (#255).
+    # Label the question slices (#393): the PO persona once cited the bare
+    # live total ("18 open questions") to an operator whose inbox was empty.
     return (
         f"{project} scrum: {len(decisions)} recent Decision(s), {pr_state_line(runs)}, "
-        f"{len(open_questions)} open question(s). "
+        f"{waiting_on_operator} question(s) waiting on the operator; "
+        f"{len(open_questions)} live across the crew. "
         f"Blockers: {len(blockers)}. Next: {next_actions[0]}"
     )

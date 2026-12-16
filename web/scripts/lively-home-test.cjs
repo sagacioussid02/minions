@@ -184,6 +184,42 @@ test("the strip starts with this workspace's crew; idle shared agents wait behin
   assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
 });
 
+test("roster split: never-active seats are dormant, anyone with a record is active (Phase 3)", () => {
+  const ghost = agent({
+    id: "legal@shared",
+    role: "legal",
+    project: null,
+    status: "available",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+  });
+  const worker = agent({ id: "eng@p", status: "available", recent_events: [], in_flight: false });
+  const assigned = agent({
+    id: "qa@p",
+    status: "assigned",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+  });
+  const broke = agent({
+    id: "ops@p",
+    status: "available",
+    last_event_at: null,
+    last_event: null,
+    recent_events: [],
+    in_flight: false,
+    errored: true,
+  });
+  const { active, dormant } = lively.splitRoster([ghost, worker, assigned, broke]);
+  assert.deepEqual(active.map((a) => a.id), ["eng@p", "qa@p", "ops@p"]);
+  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared"]);
+  assert.equal(lively.agentHasActivity(ghost), false);
+  assert.equal(lively.agentHasActivity(worker), true);
+});
+
 test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
   const eng = agent({ id: "eng@p", role: "engineer", status: "running", live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" } });
   const po = agent({ id: "po@p", role: "product_owner", status: "available" });
@@ -192,6 +228,33 @@ test("ask bar: the spokesperson role answers, busiest agent otherwise", () => {
   assert.equal(lively.crewInterlocutor([eng, mgr]).id, "mgr@p");
   assert.equal(lively.crewInterlocutor([eng]).id, "eng@p");
   assert.equal(lively.crewInterlocutor([]), null);
+});
+
+test("ask bar targets: grouped by project, in presence order (Phase 3)", () => {
+  const busy = agent({
+    id: "eng@a",
+    project: "a",
+    role: "engineer",
+    status: "running",
+    live_run: { started_at: "2026-12-14T17:30:00.000Z", decision_summary: "Fix CI" },
+  });
+  const idleA = agent({ id: "po@a", project: "a", role: "product_owner", status: "available" });
+  const onlyB = agent({ id: "eng@b", project: "b", role: "engineer", status: "available" });
+  const shared = agent({ id: "legal@shared", project: null, role: "legal", status: "available" });
+  const groups = lively.askTargetGroups([idleA, onlyB, shared, busy]);
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  // Every agent appears exactly once.
+  const all = groups.flatMap((g) => g.agents.map((a) => a.id)).sort();
+  assert.deepEqual(plain(all), ["eng@a", "eng@b", "legal@shared", "po@a"]);
+  // Groups keyed by project, shared agents under null.
+  const byProject = new Map(groups.map((g) => [g.project, g.agents.map((a) => a.id)]));
+  assert.deepEqual(plain(byProject.get("b")), ["eng@b"]);
+  assert.deepEqual(plain(byProject.get(null)), ["legal@shared"]);
+  // Inside a group the running member leads (presence order).
+  assert.equal(byProject.get("a")[0], "eng@a");
+  // A single-project tenant gets exactly one group (flat picker).
+  assert.equal(lively.askTargetGroups([idleA, busy]).length, 1);
+  assert.deepEqual(plain(lively.askTargetGroups([])), []);
 });
 
 test("instructions card only claims projects with guidance actually written", () => {
@@ -229,6 +292,8 @@ test("parity guard: the new Home keeps every surface it had (#347 constraint)", 
     "<InstructionsCard",
     "<NewSinceVisit",
     "<PendingDecisions",
+    "<LaneBoard",
+    "<LaunchSetupCard",
   ]) {
     assert.ok(home.includes(marker), `Home must still render ${marker}`);
   }

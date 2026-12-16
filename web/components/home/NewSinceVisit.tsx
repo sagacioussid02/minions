@@ -47,10 +47,13 @@ export function VisitMarker() {
 export function NewSinceVisit({
   initial,
   watermarkEventId,
+  agentNames,
 }: {
   initial: ActivityEvent[];
   /** From digestSince(): the newest event NOT counted as new, if any. */
   watermarkEventId: number | null;
+  /** Role/agent id → display name, forwarded to the feed's run rows. */
+  agentNames?: Record<string, string>;
 }) {
   const { data } = useQuery({
     queryKey: ["events", "live"],
@@ -75,7 +78,7 @@ export function NewSinceVisit({
           newest are at the top of the feed below.
         </div>
       )}
-      <River initial={initial} highlightAfterId={watermarkEventId} />
+      <River initial={initial} highlightAfterId={watermarkEventId} agentNames={agentNames} />
     </>
   );
 }

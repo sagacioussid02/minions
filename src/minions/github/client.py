@@ -817,8 +817,12 @@ class GitHubClient:
         commit_title: str | None = None,
         commit_message: str | None = None,
         method: str = "squash",
+        sha: str | None = None,
     ) -> bool:
         """Ask GitHub to merge a PR.
+
+        ``sha`` pins the head commit the caller reviewed: GitHub refuses (409)
+        if the branch has moved since, so an approval never covers new code.
 
         This does not bypass branch protection. GitHub returns 405/409/422 when
         required reviews, checks, or repo rules block the merge; callers should
@@ -829,6 +833,8 @@ class GitHubClient:
             body["commit_title"] = commit_title
         if commit_message:
             body["commit_message"] = commit_message
+        if sha:
+            body["sha"] = sha
         r = self._request("PUT", f"/repos/{self.repo}/pulls/{number}/merge", json=body)
         return bool(r.json().get("merged", False))
 
@@ -843,12 +849,17 @@ class GitHubClient:
         pr = self.get_pull_request(number)
         if not pr.head_sha:
             return None, None
+        return self.get_commit_check_status(pr.head_sha)
+
+    def get_commit_check_status(self, sha: str) -> tuple[str | None, str | None]:
+        """``(conclusion, details_url)`` for the CI on one commit, aggregated as
+        in ``get_pr_check_status`` (used for a merge commit on the default branch)."""
         # Best-effort read. The head SHA can disappear from the repo (force-push,
         # rebase, branch deleted before sweep) and the check-runs endpoint also
         # 403s on some private-repo + token combinations. Either way, "unknown"
         # is the right answer — the sweep should not error on a stale PR.
         try:
-            r = self._request("GET", f"/repos/{self.repo}/commits/{pr.head_sha}/check-runs")
+            r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/check-runs")
         except GitHubError as e:
             if e.status_code in {403, 404, 422}:
                 return None, None
@@ -940,4 +951,11 @@ def _normalize_pull_request(item: dict[str, Any]) -> PullRequest:
         merged_at=item.get("merged_at"),
         closed_at=item.get("closed_at"),
         mergeable_state=item.get("mergeable_state"),
+        merge_commit_sha=item.get("merge_commit_sha"),
+        node_id=item.get("node_id"),
+        labels=[
+            str(lbl.get("name"))
+            for lbl in (item.get("labels") or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        ],
     )

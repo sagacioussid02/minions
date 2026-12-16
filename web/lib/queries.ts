@@ -1187,6 +1187,7 @@ export async function listSprintBoard(
       er.pr_state,
       (er.payload->>'pr_number')::int AS pr_number,
       er.payload->>'ci_conclusion' AS ci_conclusion,
+      er.payload->>'ci_last_checked_at' AS ci_checked_at,
       er.payload->>'sync_error' AS sync_error,
       er.payload->>'review_status' AS explicit_review_status,
       er.payload->'reviewers' AS explicit_reviewers,
@@ -1294,6 +1295,7 @@ export async function listSprintBoard(
     pr_state: string | null;
     pr_number: number | null;
     ci_conclusion: string | null;
+    ci_checked_at: string | null;
     sync_error: string | null;
     explicit_review_status: string | null;
     explicit_reviewers: unknown;
@@ -1418,6 +1420,7 @@ export async function listSprintBoard(
         pr_url: r.pr_url,
         pr_number: r.pr_number,
         ci_conclusion: r.ci_conclusion,
+        ci_checked_at: r.ci_checked_at,
         sync_error: r.sync_error,
         age_minutes: Math.round(ageMin),
         notification_error: r.column === "awaiting_you" ? r.notification_error : null,
