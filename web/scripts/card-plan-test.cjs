@@ -92,3 +92,14 @@ test("the breakdown accounts for every open PR and ignores closed ones", () => {
   assert.match(cp.breakdownLine(b), /^4 open PRs: 1 ready to merge \(Review\), 2 being fixed/);
   assert.equal(cp.breakdownLine(cp.openPrBreakdown([])), "");
 });
+
+test("a no-CI PR is counted as 'no CI configured', not 'waiting on CI' (#318)", () => {
+  const cards = [card({ ci_conclusion: "none" }), card({ ci_conclusion: "pending" })];
+  const b = cp.openPrBreakdown(cards);
+  assert.equal(b.total, 2);
+  assert.equal(b.other, 2);
+  assert.equal(b.noCi, 1);
+  const line = cp.breakdownLine(b);
+  assert.match(line, /1 in review or waiting on CI/);
+  assert.match(line, /1 with no CI configured/);
+});
