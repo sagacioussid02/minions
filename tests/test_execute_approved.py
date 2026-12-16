@@ -638,3 +638,95 @@ def test_a_claim_check_stop_is_kept_so_the_next_sweep_does_not_pay_again(
     second = run_execute_approved(**kwargs)
     assert "already" in (second.outcomes[0].reason or "")
     assert len(calls) == 1
+
+
+# ---- #410: an approved plan becomes tasks before the engineer runs -------------
+
+
+def _planned(project: str = "Demo") -> Decision:
+    from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+
+    d = _decision(project, summary="Sprint 24 proposal")
+    d.structured_plan = StructuredSprintPlan(
+        goal="g",
+        features=[PlanItem(title="Add pricing page"), PlanItem(title="Add signup flow")],
+    )
+    return d
+
+
+def test_an_approved_plan_with_no_tasks_is_refined_before_it_runs(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    seen: list[str | None] = []
+
+    def runner(decision: Decision, *_a: Any, task: Task | None = None, **_k: Any) -> EngineerResult:
+        seen.append(task.title if task else None)
+        return EngineerResult(
+            decision_id=str(decision.id),
+            task_id=str(task.id) if task else None,
+            pr_url="https://example/pr/3",
+            pr_number=3,
+            branch_name="minions/eng/t",
+            files_changed=["README.md"],
+            dry_run=False,
+        )
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+    )
+
+    assert {t.title for t in tasks.list_by_decision(decision.id)} == {
+        "Add pricing page",
+        "Add signup flow",
+    }
+    assert len(seen) == 1 and seen[0] in {"Add pricing page", "Add signup flow"}
+
+
+def test_a_dry_run_creates_no_tasks(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=True,
+        runner=_success_runner(),
+        task_store=tasks,
+    )
+    assert tasks.list_by_decision(decision.id) == []
+
+
+def test_a_failed_refinement_is_reported_and_the_decision_does_not_run(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    decision = _planned()
+    store.save(decision)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr("minions.crews.refinement.refine_decision", boom)
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")),
+        task_store=TaskStore(tmp_path / "tasks.json"),
+    )
+    assert [o.status for o in report.outcomes] == ["error"]
+    assert "store down" in (report.outcomes[0].reason or "")

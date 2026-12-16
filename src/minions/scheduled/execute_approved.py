@@ -97,6 +97,44 @@ def _is_dossier_refresh_decision_safe(d: Decision) -> bool:
         return False
 
 
+def _refine_into_tasks(
+    approved: list[Decision],
+    task_store: TaskStoreLike | None,
+    dry_run: bool,
+    outcomes: list[ExecuteOutcome],
+) -> list[Decision]:
+    """Turn approved plans into tasks before they run (#410).
+
+    ``refine_decision`` was reachable only from a cron the product repo has
+    switched off, so a tenant's approved sprint kept its plan and got no
+    tasks: the engineer then ran on the whole proposal instead of its items.
+    Idempotent (a decision that has tasks is left alone). A decision whose
+    refinement fails is reported and not run, rather than run without tasks.
+    """
+    if task_store is None or dry_run:
+        return approved
+    from minions.crews.refinement import refine_decision
+    from minions.models.decision import DecisionType
+
+    ready: list[Decision] = []
+    for decision in approved:
+        if decision.type == DecisionType.FEATURE and decision.structured_plan is not None:
+            try:
+                refine_decision(decision, task_store=task_store)
+            except Exception as e:  # noqa: BLE001 — one bad plan must not stop the sweep
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="error",
+                        reason=f"could not turn the plan into tasks: {type(e).__name__}: {e}",
+                    )
+                )
+                continue
+        ready.append(decision)
+    return ready
+
+
 def run_execute_approved(
     *,
     projects_dir: Path,
@@ -171,6 +209,7 @@ def run_execute_approved(
     approved.sort(key=_approved_sort_key)
 
     outcomes: list[ExecuteOutcome] = []
+    approved = _refine_into_tasks(approved, task_store, dry_run, outcomes)
     successful = 0
     capped = False
 
