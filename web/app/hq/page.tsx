@@ -8,6 +8,7 @@ import { AmbientParticles } from "@/components/AmbientParticles";
 import { NeedsYouStrip } from "@/components/home/NeedsYouStrip";
 import { AwayDigest } from "@/components/home/AwayDigest";
 import { PresenceStrip } from "@/components/home/PresenceStrip";
+import { MeetTheCrew } from "@/components/home/MeetTheCrew";
 import { InstructionsCard } from "@/components/home/InstructionsCard";
 import { HealthEvidence } from "@/components/home/HealthEvidence";
 import { PendingDecisions } from "@/components/home/PendingDecisions";
@@ -18,6 +19,7 @@ import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
+import { crewIntros } from "@/lib/meet-the-crew";
 import { listPendingApprovals } from "@/lib/decisions-inbox";
 import { loadLaneBoard } from "@/lib/lanes";
 import { loadLaunchSetup } from "@/lib/launch-setup";
@@ -33,6 +35,7 @@ import {
   getHeroEvent,
   headlineCounters,
   listActiveAgents,
+  listAgentProfiles,
   listMeetings,
   listOpenQuestions,
   listRecentEvents,
@@ -54,15 +57,19 @@ export default async function Home({
   const lastVisit = (await cookies()).get(LAST_VISIT_KEY)?.value ?? null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
-  const [tenant, agents, cost, headline, questions, hero, meetings] = await Promise.all([
+  const [tenant, agents, profiles, cost, headline, questions, hero, meetings] = await Promise.all([
     getCurrentTenant(),
     listActiveAgents(),
+    listAgentProfiles().catch(() => []),
     costSummary(),
     headlineCounters(),
     listOpenQuestions(),
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
+  // The "Meet your crew" overlay's member list: the same roster the
+  // presence strip derives, with intros composed from stored profiles.
+  const crewMembers = crewIntros(agents, profiles);
   // One 24h window for both the digest and the feed below it, so the two
   // can't disagree about what happened.
   const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
@@ -120,6 +127,7 @@ export default async function Home({
           {/* #347: the crew now, then one feed: what changed, the decision
               waiting on you, and events newest first. */}
           <PresenceStrip initialAgents={agents} />
+          <MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} />
           <div className="flex justify-end">
             <Link
               href="/hq/projects/add"
