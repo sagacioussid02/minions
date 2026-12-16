@@ -25,7 +25,10 @@ export default async function OnboardPage({
   const sp = await searchParams;
 
   // Return from the GitHub App install (Setup URL). Record the installation,
-  // stash its id on the wizard payload, then bounce to a clean URL.
+  // stash its id on the wizard payload, then bounce to a clean URL. The
+  // Setup URL also fires on installation *updates* (adding a repo), so an
+  // already-onboarded tenant lands here too (#392): record the installation
+  // and send them back to HQ — never reset their wizard step.
   if (sp.installation_id) {
     const installationId = Number(sp.installation_id);
     if (Number.isFinite(installationId)) {
@@ -33,7 +36,8 @@ export default async function OnboardPage({
       await saveInstallation(tenant.tenant_id, installationId, login);
       await saveOnboardingStep(tenant.tenant_id, "repos", { installation_id: installationId });
     }
-    redirect("/onboard");
+    const { step } = await getOnboarding(tenant.tenant_id);
+    redirect(step === "complete" ? "/hq" : "/onboard");
   }
 
   const { step, payload } = await getOnboarding(tenant.tenant_id);
