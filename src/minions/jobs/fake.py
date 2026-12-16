@@ -130,13 +130,21 @@ class FakeJobStore:
             job.finished_at = now or datetime.now(tz=UTC)
             self._release(job)
 
-    def fail(self, job_id: UUID, error: str, *, now: datetime, worker_id: str | None = None) -> Job:
+    def fail(
+        self,
+        job_id: UUID,
+        error: str,
+        *,
+        now: datetime,
+        worker_id: str | None = None,
+        final: bool = False,
+    ) -> Job:
         with self._lock:
             job = self._held(job_id, worker_id)
             job.last_error = redact(error)
             job.outcome = None  # a note from an earlier attempt (e.g. a defer) no longer applies
             self._release(job)
-            if is_out_of_attempts(job):
+            if final or is_out_of_attempts(job):
                 job.status = JobStatus.DEAD
                 job.finished_at = now
             else:

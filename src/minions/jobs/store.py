@@ -60,8 +60,19 @@ class JobStore(Protocol):
         """running → succeeded, with an optional short ``outcome`` note (A2)."""
         ...
 
-    def fail(self, job_id: UUID, error: str, *, now: datetime, worker_id: str | None = None) -> Job:
+    def fail(
+        self,
+        job_id: UUID,
+        error: str,
+        *,
+        now: datetime,
+        worker_id: str | None = None,
+        final: bool = False,
+    ) -> Job:
         """Record a failed attempt. Retries after the backoff, or ends ``dead``.
+
+        ``final`` ends the job ``dead`` now: for a failure a retry cannot change
+        (a guardrail block), where retrying only hides it behind a later skip.
 
         ``error`` is redacted and truncated before it is stored (A9).
         """
