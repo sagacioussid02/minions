@@ -58,6 +58,10 @@ class ExecuteOutcome(BaseModel):
     status: Literal["executed", "skipped", "throttled", "error"]
     pr_url: str | None = None
     reason: str | None = None
+    # #410: the engineer crew ran and stopped on a guardrail (claim check,
+    # preflight, ...): the task is blocked and no PR was opened. Different
+    # from a benign skip ("already has a run"), which is not a failure.
+    blocked: bool = False
 
 
 class ExecuteApprovedReport(BaseModel):
@@ -506,6 +510,7 @@ def run_execute_approved(
                         project=decision.project,
                         status="skipped",
                         reason=result.skip_reason or "engineer crew skipped",
+                        blocked=True,
                     )
                 )
                 continue
