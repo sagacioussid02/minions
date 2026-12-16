@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import {
+  crewStripWindow,
   presenceLine,
   presenceStrip,
   splitPresence,
@@ -51,6 +52,14 @@ function elapsed(startedAt: string, nowMs: number): string {
  *
  * Idle shared and never-active agents are behind "show everyone", so a new
  * owner sees their own crew.
+ *
+ * The strip itself is capped at two rows of chips (owner direction,
+ * Dec 16): how many chips a row holds depends on the viewport, so the
+ * strip measures its own first row after render (and on resize) and
+ * crewStripWindow turns that count into the collapsed window. Overflow
+ * chips stay mounted with display:none — that keeps the measurement
+ * honest in both states and makes expand/collapse instant. The toggle
+ * exists only when the list genuinely overflows two rows.
  */
 export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -79,17 +88,52 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   const { crew, others } = splitPresence(entries);
   const shown = everyone ? entries : crew;
 
+  // Two-row window: collapsed on every fresh load. perRow is measured
+  // from the rendered chips (the ones not display:none share a first-row
+  // offsetTop), so the count is right at any viewport width; a
+  // ResizeObserver re-measures when the strip's own box changes size.
+  const [expanded, setExpanded] = useState(false);
+  const [perRow, setPerRow] = useState<number | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const root = sectionRef.current;
+    if (!root) return;
+    const measure = () => {
+      const chips = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-presence-chip]"),
+      ).filter((el) => el.getClientRects().length > 0);
+      if (chips.length === 0) return;
+      const firstTop = chips[0].offsetTop;
+      const count = chips.reduce(
+        (n, el) => (el.offsetTop === firstTop ? n + 1 : n),
+        0,
+      );
+      setPerRow((prev) => (prev === count ? prev : count));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(root);
+    return () => ro.disconnect();
+  });
+  const win = crewStripWindow(shown.length, perRow, expanded);
+
   if (entries.length === 0) return null;
   return (
-    <section aria-label="Your crew right now" className="flex flex-wrap gap-2">
+    <section
+      ref={sectionRef}
+      aria-label="Your crew right now"
+      className="flex flex-wrap gap-2"
+    >
       {crew.length === 0 && !everyone && (
         <p className="self-center text-xs text-[var(--text-muted)]">
           Your project crew hasn&apos;t done anything yet.
         </p>
       )}
-      {shown.map((e) => (
+      {shown.map((e, i) => (
         <Link
           key={e.agentId}
+          data-presence-chip
+          style={i >= win.visible ? { display: "none" } : undefined}
           href={`/hq/roster/${encodeURIComponent(e.agentId)}`}
           className="flex min-w-0 items-center gap-2.5 rounded-full border border-[var(--line)] bg-[var(--bg-surface)] py-1.5 pl-1.5 pr-3 transition-colors hover:border-[var(--accent)]/60"
           title={`${e.name} · ${prettyRole(e.role)}${e.project ? ` · ${e.project}` : ""}`}
@@ -117,6 +161,16 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
           </span>
         </Link>
       ))}
+      {win.overflows && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
+        >
+          {expanded ? "Show less" : `Show all ${shown.length} crew`}
+        </button>
+      )}
       {others.length > 0 && (
         <button
           type="button"
