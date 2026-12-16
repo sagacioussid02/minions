@@ -2121,6 +2121,7 @@ def worker(
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
+            questions_store=make_question_store(QUESTIONS_PATH),
         )
 
     def _tenant_projects(tenant_id: object) -> list[str]:
@@ -2990,6 +2991,7 @@ def execute_approved_tenant(
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.dossiers.store_factory import make_dossier_store
     from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_execute_approved
     from minions.scheduled.tenant_execute import list_tenant_projects, run_tenant_execute_sweep
     from minions.sync import sync_pr_status
@@ -3031,6 +3033,7 @@ def execute_approved_tenant(
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
+            questions_store=make_question_store(QUESTIONS_PATH),
         )
 
     def _sync_prs(tid: str) -> None:
