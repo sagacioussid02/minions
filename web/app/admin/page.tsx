@@ -51,6 +51,12 @@ export default async function OperatorPage() {
             line="The App customers install from onboarding: configure or rotate it."
             tone="muted"
           />
+          <OperatorCard
+            href="/admin/tenants"
+            title="Tenant preview"
+            line="See HQ exactly as a tenant sees it — read-only, one click in and out."
+            tone="muted"
+          />
         </section>
       </div>
     </main>
