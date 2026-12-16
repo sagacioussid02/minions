@@ -638,3 +638,62 @@ def test_a_claim_check_stop_is_kept_so_the_next_sweep_does_not_pay_again(
     second = run_execute_approved(**kwargs)
     assert "already" in (second.outcomes[0].reason or "")
     assert len(calls) == 1
+
+
+# ---- #410: a guardrail stop reaches the owner --------------------------------
+
+
+def _blocked_runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+    return EngineerResult(
+        decision_id=str(decision.id),
+        skipped=True,
+        skip_reason="claim check failed twice; no PR opened: README describes CI",
+        claim_violations=["`README.md` describes CI as running, but …"],
+        dry_run=False,
+    )
+
+
+def _run_blocked(tmp_path: Path, *, dry_run: bool = False) -> tuple[Any, Decision]:
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision("Demo")
+    store.save(d)
+    questions = QuestionStore(tmp_path / "questions.json")
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": EngineerRunStore(tmp_path / "engineer_runs.json"),
+        "open_github_client": _fake_github_client,
+        "dry_run": dry_run,
+        "runner": _blocked_runner,
+        "questions_store": questions,
+    }
+    run_execute_approved(**kwargs)
+    return questions, d
+
+
+def test_a_blocked_sprint_files_one_question_for_the_owner(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    (q,) = questions.list_by_status(QuestionStatus.ESCALATED)
+    assert q.related_decision_id == d.id
+    assert q.authority == "owner" and q.target_role == "operator"
+    assert "README describes CI" in (q.context or "")
+    assert "opened no PR" in q.question
+
+
+def test_a_dry_run_files_no_question(tmp_path: Path) -> None:
+    questions, _ = _run_blocked(tmp_path, dry_run=True)
+    assert questions.list_all() == []
+
+
+def test_the_same_blocked_decision_is_not_escalated_twice(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    from minions.scheduled.execute_approved import _escalate_blocked_run
+
+    _escalate_blocked_run(questions, d, None, "again")
+    assert len(questions.list_by_status(QuestionStatus.ESCALATED)) == 1

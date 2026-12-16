@@ -1247,6 +1247,7 @@ export async function listSprintBoard(
       COALESCE((er.payload->>'operator_comment_posted')::boolean, false) AS operator_comment_posted,
       er.payload->>'merge_blocked_reason' AS merge_blocked_reason,
       er.payload->>'superseded_by_pr_url' AS superseded_by_pr_url,
+      er.payload->>'skip_reason' AS skip_reason,
       NULLIF(er.payload->>'superseded_at', '')::timestamptz AS superseded_at,
       NULLIF(er.payload->>'human_handoff_posted_at', '')::timestamptz AS human_handoff_posted_at,
       ej.status AS exec_job_status,
@@ -1352,6 +1353,7 @@ export async function listSprintBoard(
     operator_comment_posted: boolean;
     merge_blocked_reason: string | null;
     superseded_by_pr_url: string | null;
+    skip_reason: string | null;
     superseded_at: Date | null;
     human_handoff_posted_at: Date | null;
     exec_job_status: string | null;
@@ -1434,6 +1436,9 @@ export async function listSprintBoard(
         explicit_reviewers: r.explicit_reviewers,
         merge_blocked_reason: r.merge_blocked_reason,
         superseded_by_pr_url: r.superseded_by_pr_url,
+        pr_url: r.pr_url,
+        pr_number: r.pr_number,
+        skip_reason: r.skip_reason,
         superseded_at: r.superseded_at,
         human_handoff_posted_at: r.human_handoff_posted_at,
         iteration_count: r.iteration_count,
@@ -1798,6 +1803,11 @@ export function sprintReviewState(input: {
   explicit_reviewers: unknown;
   merge_blocked_reason: string | null;
   superseded_by_pr_url: string | null;
+  // #410: the run's own record of whether a PR exists. Undefined = the caller
+  // did not say, so the old behaviour holds.
+  pr_url?: string | null;
+  pr_number?: number | null;
+  skip_reason?: string | null;
   superseded_at: Date | null;
   human_handoff_posted_at: Date | null;
   iteration_count: number;
@@ -1843,16 +1853,33 @@ export function sprintReviewState(input: {
         });
   if (explicit) return explicit;
 
+  // #410: "PR opened" must be backed by a PR. A run that exists with no PR url
+  // or number and no CI result is a run that opened nothing (a guardrail
+  // blocked it, or preflight failed), and the card says so.
+  const noPr =
+    input.pr_url === null &&
+    input.pr_number === null &&
+    input.ci_conclusion === null &&
+    input.pr_state === null &&
+    (input.column === "in_progress" || input.column === "review");
+  const noPrReason = input.skip_reason?.trim() || null;
   const creatorStatus =
     input.column === "approved" || input.column === "backlog" || input.column === "awaiting_you"
       ? "waiting"
-      : "approved";
+      : noPr
+        ? "blocked"
+        : "approved";
   const reviewers: SprintReviewer[] = [
     {
       role: "engineer",
       label: "Creator",
       status: creatorStatus,
-      detail: creatorStatus === "approved" ? "PR opened" : "waiting for pickup",
+      detail:
+        creatorStatus === "approved"
+          ? "PR opened"
+          : creatorStatus === "blocked"
+            ? "no PR was opened"
+            : "waiting for pickup",
     },
     {
       role: "ttl",
@@ -1919,6 +1946,17 @@ export function sprintReviewState(input: {
         ? `This PR was closed after a replacement path was queued${input.superseded_by_pr_url ? `: ${input.superseded_by_pr_url}` : "."}`
         : "This PR was closed without merging.",
       reviewers: settled.map((r) => settledReviewer(r, "closed")),
+    };
+  }
+
+  if (noPr) {
+    return {
+      status: "needs_operator",
+      label: "No PR opened",
+      lastAction: noPrReason
+        ? `The engineer run stopped and opened no PR: ${noPrReason}. Fix the named claim or re-plan the task.`
+        : "The engineer run finished without opening a PR. Check Crew Jobs for the reason, then re-plan.",
+      reviewers,
     };
   }
 

@@ -656,3 +656,77 @@ def test_job_events_carry_duration_and_actions_run(monkeypatch: pytest.MonkeyPat
     assert ev.extra is not None
     assert ev.extra["actions_run_id"] == "4242"
     assert isinstance(ev.extra["duration_seconds"], float)
+
+
+# ---- #410: a guardrail-blocked engineer run is not a success ---------------------
+
+
+def _blocked_report(*statuses: str) -> Any:
+    """Like ``_execute_report``; a ``blocked`` entry is a crew skip that opened no PR."""
+    outcomes = [
+        SimpleNamespace(
+            status="skipped" if s == "blocked" else s,
+            project="p",
+            reason="claim check failed twice; no PR opened: CI file missing"
+            if s == "blocked"
+            else f"{s} reason",
+            blocked=s == "blocked",
+        )
+        for s in statuses
+    ]
+    return SimpleNamespace(
+        outcomes=outcomes,
+        executed=statuses.count("executed"),
+        skipped=statuses.count("blocked") + statuses.count("skipped"),
+        throttled=statuses.count("throttled"),
+    )
+
+
+def test_an_all_blocked_engineer_run_is_not_a_success() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("blocked"),
+        lock=lambda t: _lock(True),
+    )
+    with pytest.raises(JobFailedError, match="no PR opened: p: claim check failed twice.*unblock"):
+        handler(_job(JobKind.EXECUTE_APPROVED, project=None))
+
+
+def test_a_blocked_engineer_run_goes_dead_on_the_first_try() -> None:
+    store = FakeJobStore()
+    activity: list[ActivityEntry] = []
+    store.enqueue(_job(JobKind.EXECUTE_APPROVED, project=None))
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("blocked"),
+        lock=lambda t: _lock(True),
+    )
+    deps = _deps(store, {JobKind.EXECUTE_APPROVED: handler}, activity=activity)
+    run_worker_once(deps, worker_id="w")
+    job = _only(store)
+    assert job.status is JobStatus.DEAD
+    assert job.attempts == 1
+    assert "claim check failed twice" in (job.last_error or "")
+    assert [e.event for e in activity] == ["job_dead"]
+
+
+def test_a_benign_skip_alone_still_succeeds() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("skipped"),
+        lock=lambda t: _lock(True),
+    )
+    assert handler(_job(JobKind.EXECUTE_APPROVED, project=None)) == (
+        "executed 0, skipped 1, throttled 0"
+    )
+
+
+def test_a_blocked_task_next_to_a_shipped_one_is_reported_in_the_outcome() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("executed", "blocked"),
+        lock=lambda t: _lock(True),
+    )
+    out = handler(_job(JobKind.EXECUTE_APPROVED, project=None))
+    assert out is not None
+    assert out.startswith("executed 1, skipped 1, throttled 0, blocked 1")
