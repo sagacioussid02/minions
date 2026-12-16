@@ -51,8 +51,51 @@ const SPOKE = row("agent_spoke", {
 
 test("a scrum says its counts and the next step", () => {
   const { sentence, detail } = act.describeAgentEvent(SCRUM);
-  assert.equal(sentence, "Ran the scrum · 1 open PR, 15 open questions, 3 blockers");
+  // #393: the fixture's summary is the legacy format ("15 open question(s)")
+  // — a crew-wide live total with no slice label. It is never shown to the
+  // operator as questions waiting on them, so no question count appears.
+  assert.equal(sentence, "Ran the scrum · 1 open PR, 3 blockers");
   assert.equal(detail, "Product Owner or PM should answer open questions before planning more work");
+});
+
+test("a scrum's structured payload counts say what is waiting on you (#393)", () => {
+  const { sentence } = act.describeAgentEvent(
+    row("scrum_created", {
+      crew: "scrum",
+      summary:
+        "demo-app scrum: 0 recent Decision(s), 1 open PR(s), 0 merged PR(s), 2 question(s) waiting on the operator; 18 live across the crew. Blockers: 3. Next: plan",
+      blocker_count: 3,
+      open_pr_count: 1,
+      decisions_count: 0,
+      questions_waiting_count: 2,
+      questions_live_count: 18,
+    }),
+  );
+  assert.equal(sentence, "Ran the scrum · 1 open PR, 2 questions waiting on you, 3 blockers");
+});
+
+test("the labelled prose alone carries the waiting count (#393)", () => {
+  const { sentence } = act.describeAgentEvent(
+    row("scrum_created", {
+      crew: "scrum",
+      summary:
+        "demo-app scrum: 0 recent Decision(s), 0 open PR(s), 0 merged PR(s), 1 question(s) waiting on the operator; 18 live across the crew. Blockers: 0. Next: plan",
+    }),
+  );
+  assert.equal(sentence, "Ran the scrum · 1 question waiting on you");
+});
+
+test("zero waiting shows no question count, however many are live (#393)", () => {
+  const { sentence } = act.describeAgentEvent(
+    row("scrum_created", {
+      crew: "scrum",
+      summary:
+        "demo-app scrum: 0 recent Decision(s), 0 open PR(s), 0 merged PR(s), 0 question(s) waiting on the operator; 18 live across the crew. Blockers: 0. Next: plan",
+      questions_waiting_count: 0,
+      questions_live_count: 18,
+    }),
+  );
+  assert.equal(sentence, "Ran the scrum · nothing in flight");
 });
 
 test("an empty scrum says nothing is in flight", () => {

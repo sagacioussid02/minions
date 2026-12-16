@@ -1473,13 +1473,61 @@ def langfuse_check() -> None:
         raise typer.Exit(1)
 
 
+def _notify_test_tenant(tenant: str) -> None:
+    """The tenant-owner path, with the address kept out of the output (Actions
+    logs of a public repo are public)."""
+    from uuid import UUID
+
+    from minions.notify.clerk_users import get_tenant_email
+
+    try:
+        tenant_id = str(UUID(tenant))
+    except ValueError:
+        rprint("[red]--tenant must be a workspace id (a UUID).[/red]")
+        raise typer.Exit(2) from None
+    if not os.environ.get("CLERK_SECRET_KEY"):
+        rprint(
+            "[red]CLERK_SECRET_KEY is not set, so the owner's address cannot be looked up.[/red]"
+        )
+        raise typer.Exit(1)
+    if not get_tenant_email(tenant_id):
+        rprint("[red]No email address could be resolved for that workspace's owner.[/red]")
+        raise typer.Exit(1)
+    rprint("[bold]Owner address:[/bold] resolved")
+    try:
+        _send_to_tenant(
+            tenant_id,
+            "[minions] Test notification: please ignore",
+            "This checks that the crew can reach you. If you can read it, notices about "
+            "your project will arrive.",
+        )
+    except Exception as e:
+        rprint(f"[red]Send failed:[/red] {type(e).__name__}: {e}")
+        raise typer.Exit(1) from e
+    rprint("[green]✓ Test notification sent to the workspace owner.[/green]")
+
+
 @app.command("notify-test")
-def notify_test() -> None:
+def notify_test(
+    tenant: Annotated[
+        str | None,
+        typer.Option(
+            "--tenant",
+            help="Send through the tenant path instead: look the workspace owner's address "
+            "up in Clerk and email it, as every owner notice does.",
+        ),
+    ] = None,
+) -> None:
     """Send a test approval notification — verifies notifier setup end-to-end.
 
     Picks the notifier per ``MINIONS_NOTIFIER``. With Gmail, you should see a
-    real email arrive at the operator address within seconds.
+    real email arrive at the operator address within seconds. With ``--tenant``
+    it goes to that workspace's owner instead, which is the path Site Sentry,
+    autonomy notices and the notifier proof use.
     """
+    if tenant is not None:
+        _notify_test_tenant(tenant)
+        return
     notifier = _notifier()
     test_decision = Decision(
         project="test",

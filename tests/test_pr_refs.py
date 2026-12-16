@@ -25,7 +25,7 @@ def _run(n: int | None, state: str | None, *, url: bool = True) -> EngineerRunRe
 def test_scrum_summary_names_the_open_and_the_merged_pr() -> None:
     # The #255 situation: #2 merged, #3 deliberately held open.
     runs = [_run(3, "open"), _run(2, "merged")]
-    summary = _summary("demo-site", [], runs, [], [], ["next"])
+    summary = _summary("demo-site", [], runs, [], [], ["next"], waiting_on_operator=0)
     assert "PRs open: #3; merged: #2" in summary
     assert "PR(s)" not in summary
 

@@ -127,7 +127,22 @@ export function gist(markdown: string): { topic: string | null; point: string | 
   return { topic: null, point: lines[0] };
 }
 
-/** "1 open PR, 15 open questions, 3 blockers" from a scrum row. */
+/**
+ * The waiting-on-the-operator question count from a scrum row (#393).
+ * Structured payload first (scrum writes questions_waiting_count), then the
+ * labelled prose of newer summaries. Legacy summaries ("N open question(s)")
+ * carry no slice label — that number is the crew-wide live total, and it is
+ * never presented to the operator as questions waiting on them, so nothing
+ * is extracted from them.
+ */
+function waitingQuestions(payload: Record<string, unknown>, summary: string): number | null {
+  const fromPayload = num(payload.questions_waiting_count);
+  if (fromPayload !== null) return fromPayload;
+  const m = /(\d+) question\(s\) waiting on the operator/.exec(summary);
+  return m ? Number(m[1]) : null;
+}
+
+/** "1 open PR, 2 questions waiting on you, 3 blockers" from a scrum row. */
 function scrumCounts(payload: Record<string, unknown>): string {
   const summary = str(payload.summary) ?? "";
   const parts: string[] = [];
@@ -137,8 +152,8 @@ function scrumCounts(payload: Record<string, unknown>): string {
   if (prs) parts.push(plural(prs, "open PR"));
   const merged = num(payload.merged_pr_count) ?? Number(/(\d+) merged PR/.exec(summary)?.[1] ?? 0);
   if (merged) parts.push(`${merged} merged`);
-  const questions = Number(/(\d+) open question/.exec(summary)?.[1] ?? 0);
-  if (questions) parts.push(plural(questions, "open question"));
+  const waiting = waitingQuestions(payload, summary);
+  if (waiting) parts.push(`${plural(waiting, "question")} waiting on you`);
   const blockers = num(payload.blocker_count);
   if (blockers) parts.push(plural(blockers, "blocker"));
   return parts.length ? parts.join(", ") : "nothing in flight";
