@@ -316,10 +316,28 @@ def make_planning_handler(
     pending_proposal: Callable[[UUID, str], int | None],
     already_planned: Callable[[UUID], bool],
     in_flight: Callable[[UUID, str], int | None] | None = None,
+    lock: Callable[[UUID], AbstractContextManager[bool]] | None = None,
 ) -> Handler:
-    """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport."""
+    """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport.
+
+    The pending-proposal guard is check-then-act across a planning run
+    that takes minutes, and the dispatcher runs parallel workers by
+    design — two planning passes for one tenant could both pass the
+    guard and mint two proposals (#399). When ``lock`` is given, the
+    whole check-and-plan runs under the tenant's planning lock, the
+    same pattern the execute pass uses (A15); a pass that cannot get
+    the lock defers instead of planning in parallel.
+    """
 
     def handle(job: Job) -> str | None:
+        if lock is None:
+            return _plan(job)
+        with lock(job.tenant_id) as acquired:
+            if not acquired:
+                raise JobDeferredError("another planning pass holds this tenant's lock")
+            return _plan(job)
+
+    def _plan(job: Job) -> str | None:
         key = _manifest_key(job)
         assert job.project is not None
         sprint = pending_proposal(job.tenant_id, job.project)
@@ -557,8 +575,8 @@ def planned_by_job(job_id: UUID) -> bool:
 
 
 @contextmanager
-def tenant_execute_lock(tenant_id: UUID) -> Iterator[bool]:
-    """Hold the tenant's execute lock for the duration of the block (A15).
+def _tenant_advisory_lock(tenant_id: UUID, kind: str) -> Iterator[bool]:
+    """Hold one of the tenant's advisory locks for the duration of the block.
 
     A *transaction*-scoped advisory lock, held by keeping one transaction open
     for the whole pass. Session-scoped locks are unreliable behind Neon's
@@ -571,9 +589,29 @@ def tenant_execute_lock(tenant_id: UUID) -> Iterator[bool]:
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"{tenant_id}:execute_approved",),
+            (f"{tenant_id}:{kind}",),
         )
         row = cur.fetchone()
         acquired = bool(row and row[0])
         yield acquired
         # Leaving the block ends the transaction, which releases the lock.
+
+
+@contextmanager
+def tenant_execute_lock(tenant_id: UUID) -> Iterator[bool]:
+    """Hold the tenant's execute lock for the duration of the block (A15)."""
+    with _tenant_advisory_lock(tenant_id, "execute_approved") as acquired:
+        yield acquired
+
+
+@contextmanager
+def tenant_planning_lock(tenant_id: UUID) -> Iterator[bool]:
+    """Hold the tenant's planning lock for the duration of the block (#399).
+
+    Planning gets its own key, not the execute lock: a planning pass runs
+    for minutes and must not block engineer runs, it must only stop a
+    second planning pass from passing the pending-proposal guard at the
+    same time and minting a duplicate proposal.
+    """
+    with _tenant_advisory_lock(tenant_id, "weekly_planning") as acquired:
+        yield acquired

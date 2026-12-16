@@ -39,6 +39,7 @@ import {
   type SprintCrewMember,
 } from "@/lib/sprint-crew";
 import { decisionStatusLine, stripApprovalSection } from "@/lib/sprint-status";
+import { proposalBodyFor } from "@/lib/proposal-body";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
 async function fetchAgents(): Promise<AgentState[]> {
@@ -1153,7 +1154,11 @@ function Card({
   const owner = primaryOwner(card);
   // #293: once the Decision is resolved, its stored proposal body still
   // pleads for approval — render it without that stale section.
-  const proposalBody = stripApprovalSection(card.diff_or_plan, card.decision_status);
+  // #399: the body is rendered from the frozen structured plan (the same
+  // artefact the condensed cards list and execution consumes), never from
+  // the independently stored markdown, so the two can no longer disagree.
+  const proposal = proposalBodyFor(card);
+  const proposalBody = stripApprovalSection(proposal.body, card.decision_status);
 
   return (
     <li
@@ -1222,6 +1227,9 @@ function Card({
               <p className="mt-2 text-[10px] text-[var(--text-muted)]">
                 {proposalIdentity(card)}
               </p>
+              {proposal.conversation && (
+                <div className="mt-2 whitespace-pre-wrap break-words">{proposal.conversation}</div>
+              )}
               {proposalBody && (
                 <div className="mt-2 whitespace-pre-wrap break-words">{proposalBody}</div>
               )}

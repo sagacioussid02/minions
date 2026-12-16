@@ -350,6 +350,63 @@ def test_a_retry_does_not_plan_twice() -> None:
     assert calls == []
 
 
+# ---- planning lock (#399: the pending guard is check-then-act) ----------------
+
+
+def _lock_stub(events: list[str], *, acquired: bool) -> Any:
+    @contextmanager
+    def lock(tenant_id: UUID) -> Iterator[bool]:
+        events.append(f"lock:{tenant_id}")
+        try:
+            yield acquired
+        finally:
+            events.append("unlock")
+
+    return lock
+
+
+def test_planning_defers_when_another_planning_pass_holds_the_lock() -> None:
+    # Parallel workers are by design (dispatcher.yml); without the lock two
+    # planning passes both pass the pending guard and mint two proposals.
+    events: list[str] = []
+    calls: list[tuple[list[str], str]] = []
+
+    def run(projects: list[str], source_job_id: str) -> Any:
+        calls.append((projects, source_job_id))
+        return SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")])
+
+    handler = make_planning_handler(
+        run_planning=run,
+        pending_proposal=lambda t, p: events.append("pending") or None,  # type: ignore[func-returns-value]
+        already_planned=lambda job_id: False,
+        lock=_lock_stub(events, acquired=False),
+    )
+    with pytest.raises(JobDeferredError, match="planning pass"):
+        handler(_job(JobKind.WEEKLY_PLANNING, project="demo-site"))
+    assert calls == []
+    # The guard is not even consulted outside the lock.
+    assert events == [f"lock:{A}", "unlock"]
+
+
+def test_planning_checks_pending_inside_the_lock() -> None:
+    events: list[str] = []
+
+    def pending(t: UUID, p: str) -> int | None:
+        events.append("pending")
+        return None
+
+    handler = make_planning_handler(
+        run_planning=lambda projects, job_id: SimpleNamespace(
+            outcomes=[_outcome("submitted", decision_id="d1")]
+        ),
+        pending_proposal=pending,
+        already_planned=lambda job_id: False,
+        lock=_lock_stub(events, acquired=True),
+    )
+    assert handler(_job(JobKind.WEEKLY_PLANNING, project="demo-site")) == "submitted proposal d1"
+    assert events == [f"lock:{A}", "pending", "unlock"]
+
+
 def test_planning_for_a_missing_project_fails() -> None:
     handler, _ = _planning(SimpleNamespace(outcomes=[]))
     with pytest.raises(JobFailedError, match="not found"):
