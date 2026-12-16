@@ -4,7 +4,9 @@ One PR per task, each based on `main`.
 
 - [ ] **1. Loader** (`web/lib/upcoming.ts`)
   The `UpcomingItem` shape, every source in design section 2, the enforcer
-  rule, overdue detection, recurring collapse, ordering and the horizon count.
+  rule, overdue detection (jobs, missed founder rituals, stalled PR sweeps),
+  recurring collapse, ordering, the horizon count, and the drift test against
+  the Python numbers.
   Pure derivations tested in `scripts/upcoming-test.cjs`; the reads are
   tenant-scoped and return null on failure.
 

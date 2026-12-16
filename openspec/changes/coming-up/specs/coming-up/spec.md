@@ -31,7 +31,23 @@ overdue, with how late it is.
 
 #### Scenario: Stuck scrum
 - **WHEN** a scrum job was due 3 hours ago and is still pending
-- **THEN** Coming up says "Scrum was due 3h ago and hasn't run"
+- **THEN** Coming up says "Standup was due 3h ago and hasn't run"
+
+#### Scenario: Late recurring check
+- **WHEN** a site check was due 2 hours ago and is still pending, with a later one queued
+- **THEN** the late one is shown as overdue and the later one stays in the collapsed row
+
+#### Scenario: A founder ritual that never ran
+- **WHEN** the crew heartbeat recorded a missed standup and no later standup has run
+- **THEN** Coming up shows it as overdue, sourced to the missed-ritual record
+
+#### Scenario: A PR sweep that stopped
+- **WHEN** the CI status on an open PR the crew is working on is older than its sweep's cadence allows
+- **THEN** Coming up says the PR status has not been refreshed for that long
+
+#### Scenario: A PR the crew has stopped on
+- **WHEN** an old PR was handed to the owner or hit its review-round cap
+- **THEN** its old check date does not make the sweep look late
 
 ### Requirement: Recurring checks collapse
 Site checks, PR review passes and initiative runs SHALL appear as one row per
@@ -56,6 +72,14 @@ from the same loader, scoped to the tenant.
 #### Scenario: Same answer everywhere
 - **WHEN** the next scrum is Wed 14:07 UTC
 - **THEN** all three places say so
+
+### Requirement: Mirrored numbers are tested against their enforcer
+Any interval or timeout the web repeats from Python (reminder hours, the
+proposal timeout) SHALL be checked by a test that reads the Python source.
+
+#### Scenario: Drift
+- **WHEN** the Python default for the question reminders changes
+- **THEN** the web test fails until the loader matches
 
 ### Requirement: Calendar subscription is announced, not faked
 The UI SHALL show a disabled "Add to your calendar" control labelled "Coming

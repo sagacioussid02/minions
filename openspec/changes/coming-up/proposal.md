@@ -21,16 +21,20 @@ against `main` on Dec 16, 2026:
 | A default-yes initiative item going ahead | `decisions.proceed_after`, enforced by the founder's daily cron only | No |
 | A pending proposal timing out (72 h) | `sweep_timeouts`, the founder's daily cron only | No |
 | Autonomy consent running out | `autonomy_expires_at` on the manifest | Only on the autonomy card |
-| A job that should have run and has not | pending `jobs` row with `run_at` in the past | No |
+| A tenant job that should have run and has not | pending `jobs` row with `run_at` in the past | No |
+| A founder ritual that should have run and has not | `ritual_missed` events the crew heartbeat writes (planning and standup) | No |
+| A founder PR sweep that has stopped | no run record, but each sweep refreshes `ci_last_checked_at` on the open PRs it covers | No |
 
-The last row matters most. The founder's PR sweeps failed for six days in
-December with nothing on Home saying so.
+The last three rows matter most. The founder's PR sweeps failed for six days in
+December with nothing on Home saying so. The sweeps leave no run record, so Home
+reads the one trace they do leave: how old the CI status on open PRs has got.
 
 ## What changes
 
 - A **Coming up** card on Home, beside the Activity feed (side by side on wide
-  screens, so it costs no scrolling). Next 7 days. Things that need the owner
-  come first, then the crew's schedule, then anything overdue.
+  screens, so it costs no scrolling). Next 7 days. Order: things that need the
+  owner, then anything overdue, then the crew's schedule, then what waits on the
+  owner with no time.
 - A **Schedule** page with the same items over 14 days, grouped by day, with a
   week grid toggle. It ships behind the owner's review: if it does not earn its
   place, the card alone stays.
@@ -45,6 +49,9 @@ December with nothing on Home saying so.
 
 - The calendar (`.ics`) feed itself. Its own change: it needs a revocable
   per-workspace token because the link leaves the product.
+- Run records for the founder's cron workflows. Home reads what exists
+  (`ritual_missed`, stale PR checks); adding a record per workflow run is its
+  own change.
 - Enforcing proposal timeouts and default-yes for tenants. Found while writing
   this; tracked separately. Until then those deadlines are not shown to tenants.
 - Python or schema changes. Everything here is read from existing records.
