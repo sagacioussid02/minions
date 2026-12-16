@@ -26,10 +26,12 @@ import { loadLaunchSetup } from "@/lib/launch-setup";
 import { loadAutonomy } from "@/lib/autonomy";
 import { AutonomyCard } from "@/components/home/AutonomyCard";
 import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
-import { loadUpcomingRituals } from "@/lib/upcoming-rituals";
+import { ComingUp } from "@/components/home/ComingUp";
+import { loadUpcoming } from "@/lib/upcoming";
 import { loadLaunchProgress, loadLedger, loadReviewQueue } from "@/lib/launch-home";
 import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
+import { describeTime } from "@/lib/cron-schedule";
 import {
   costSummary,
   getHeroEvent,
@@ -85,10 +87,14 @@ export default async function Home({
     loadReviewQueue(sql(), tenant.tenant_id),
     loadLedger(sql(), tenant.tenant_id),
   ]);
-  // The next scheduled rituals (planning, standup), so an old last meeting reads as a cadence.
-  const nextRituals = (await loadUpcomingRituals(sql(), tenant).catch(() => []))
+  // One loader feeds the Coming up card and the meetings panel's "Next" line, so
+  // they cannot disagree about when the next standup is.
+  const nowDate = new Date();
+  const upcoming = await loadUpcoming(sql(), tenant, nowDate, 7);
+  const nextRituals = (upcoming?.items ?? [])
+    .filter((i) => i.kind === "ritual" && i.at !== null)
     .slice(0, 2)
-    .map((r) => ({ label: r.label, when: r.when }));
+    .map((i) => ({ label: i.project ? `${i.title} (${i.project})` : i.title, when: describeTime(new Date(i.at as string), nowDate) }));
   const digest = digestSince(awayEvents, needsYou, headline.merged_at, cost, siteHealth, lastVisit);
   // loadNeedsYou decides which decisions are waiting; the plan items and
   // their origin stamps come from the approvals read, matched by id.
@@ -153,9 +159,17 @@ export default async function Home({
           {ledger !== null && <DoneWithoutYouCard rows={ledger} nowMs={Date.now()} />}
           {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
           <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
-          <section id="activity" aria-label="Activity" className="scroll-mt-16">
-            <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
-          </section>
+          {/* Activity is the past, Coming up is the future: side by side on wide
+              screens so neither costs a scroll; stacked with Coming up first
+              (it is the shorter) on small ones. */}
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start">
+            <section id="activity" aria-label="Activity" className="scroll-mt-16 min-w-0 xl:order-first">
+              <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
+            </section>
+            <div className="order-first scroll-mt-16 xl:sticky xl:top-4 xl:order-last">
+              <ComingUp result={upcoming} now={nowDate} />
+            </div>
+          </div>
           {lanes !== null && <LaneBoard initial={lanes} renderedAt={new Date().toISOString()} />}
           {!alerting && needsStrip}
           <InstructionsCard pendingCount={needsYou.pendingTotal} />

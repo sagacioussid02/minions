@@ -191,10 +191,10 @@ function fakeDb(results) {
 }
 
 test("every read is scoped to the tenant", async () => {
-  const { db, calls } = fakeDb([[], [], [], []]);
+  const { db, calls } = fakeDb([[], [], [], [], [], []]);
   const r = await up.loadUpcoming(db, { tenant_id: "t1", founder: false }, NOW);
   assert.equal(r.items.length, 0);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
   for (const c of calls) {
     assert.match(c.text, /tenant_id = \?/);
     assert.ok(c.values.includes("t1"));
@@ -207,6 +207,8 @@ test("rows are read into the shape the builder expects", async () => {
     [{ id: "q1", project: "demo", status: "asked", payload: { question: "Which?", risk: "low", asked_at: at(-1), decide_at: at(40), nudges_sent: 2 } }],
     [{ id: "d1", project: "demo", created_at: new Date(at(-5)), sprint_number: 2, payload: { summary: "x" } }],
     [{ name: "demo", consented: at(-24), expires: at(24 * 5), paused: null }],
+    [],
+    [{ open: 2, never_checked: 0, oldest: new Date(at(-1)) }],
   ]);
   const r = await up.loadUpcoming(db, { tenant_id: "t1", founder: false }, NOW);
   assert.deepEqual(kinds(r), ["deadline", "deadline", "ritual", "waiting"]);
@@ -220,4 +222,55 @@ test("a failed read is null, never an empty schedule", async () => {
   } finally {
     console.error = log;
   }
+});
+
+test("a late recurring check is overdue, not hidden inside its next run", () => {
+  const r = build({
+    jobs: [
+      { kind: "site_sentry", project: "demo", run_at: at(-2), status: "pending" },
+      { kind: "site_sentry", project: "demo", run_at: at(0.2), status: "pending" },
+    ],
+  });
+  const overdue = r.items.filter((i) => i.kind === "overdue");
+  assert.equal(overdue.length, 1);
+  assert.equal(overdue[0].title, "Site checks was due 2h ago and hasn't run");
+  assert.equal(r.items.filter((i) => i.kind === "check").length, 1);
+});
+
+test("a ritual the heartbeat saw missed is overdue for the founder, with its own source", () => {
+  const r = build({ founder: true, missed: [{ project: "demo", label: "Scrum", expected_at: at(-30) }] });
+  const m = r.items.find((i) => i.id.startsWith("missed:"));
+  assert.equal(m.kind, "overdue");
+  assert.equal(m.title, "Scrum was due 30h ago and hasn't run");
+  assert.match(m.source, /missed-ritual record/);
+});
+
+test("open PRs whose CI status is older than the sweep allows make the sweep overdue", () => {
+  const stale = { open: 5, never_checked: 0, oldest_checked_at: at(-24 * 9) };
+  const f = build({ founder: true, prSync: stale });
+  const item = f.items.find((i) => i.id === "overdue:pr-sync");
+  assert.equal(item.title, "PR status has not been refreshed for 9d");
+  assert.match(item.source, /last CI check recorded on an open PR/);
+  // twice-weekly founder sweeps: 3 days is normal; hourly tenant syncs: 7 hours is not
+  const late = (r) => r.items.filter((i) => i.kind === "overdue").length;
+  assert.equal(late(build({ founder: true, prSync: { open: 5, never_checked: 0, oldest_checked_at: at(-24 * 3) } })), 0);
+  assert.equal(build({ prSync: { open: 2, never_checked: 0, oldest_checked_at: at(-3) } }).items.length, 0);
+  assert.equal(build({ prSync: { open: 2, never_checked: 0, oldest_checked_at: at(-7) } }).items.length, 1);
+});
+
+test("no open PRs, or none checked yet, never invents a late sweep from nothing", () => {
+  assert.equal(build({ founder: true, prSync: { open: 0, never_checked: 0, oldest_checked_at: null } }).items.filter((i) => i.kind === "overdue").length, 0);
+  assert.equal(build({ prSync: null }).items.length, 0);
+  const never = build({ prSync: { open: 2, never_checked: 2, oldest_checked_at: null } });
+  assert.match(never.items[0].title, /2 open PRs have never had their CI status checked/);
+});
+
+test("the reminder and timeout numbers match the Python that enforces them", () => {
+  const sweep = fs.readFileSync(path.join(__dirname, "../../src/minions/questions/sweep.py"), "utf8");
+  const m = /nudges: tuple\[timedelta, \.\.\.\] = \(([^)]*)\)\s*,?\s*\n/.exec(sweep) || /nudges: tuple\[timedelta, \.\.\.\] = \((.*)\)/.exec(sweep);
+  assert.ok(m, "the nudges default in sweep.py was not found");
+  const hours = Array.from(m[1].matchAll(/hours=(\d+)/g), (x) => Number(x[1]));
+  assert.deepEqual(Array.from(up.QUESTION_NUDGES_HOURS), hours);
+  const service = fs.readFileSync(path.join(__dirname, "../../src/minions/approval/service.py"), "utf8");
+  assert.equal(Number(/DEFAULT_TIMEOUT_HOURS\s*(?::\s*\w+)?\s*=\s*(\d+)/.exec(service)[1]), up.PROPOSAL_TIMEOUT_HOURS);
 });
