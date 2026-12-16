@@ -248,43 +248,29 @@ input[type="range"].slider::-moz-range-thumb {
   transform: translateY(6px);
 }
 
-/* Agent faces (#347 Phase 3 item 4): the animation lives in the face —
-   eyes blink, the head bobs a breath — while the disc, its ring and its
-   shadow stay perfectly still. Each eye's animation-delay comes from the
-   agent's seed (lib/avatar.ts), so the crew never blinks in unison. */
-@keyframes minions-avatar-blink {
-  0%, 92%, 100% { transform: scaleY(1); }
-  95% { transform: scaleY(0.08); }
+/* Agent portraits (#347 Phase 3 item 4, revised): the crew are people,
+   not drawn faces — a photorealistic headshot in a circular crop. The
+   only motion is a near-imperceptible breathing scale on the photo
+   itself; the disc, its ring and its shadow stay perfectly still. Each
+   portrait's animation-delay comes from the agent's seed (Avatar.tsx),
+   so the crew never breathes in unison. */
+@keyframes minions-avatar-breathe {
+  from { transform: scale(1) translateY(0); }
+  to { transform: scale(1.045) translateY(-0.6px); }
 }
 
-@keyframes minions-avatar-bob {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-1.6px); }
-}
-
-.avatar-face {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: minions-avatar-bob 3.8s ease-in-out infinite;
-}
-
-.avatar-eye {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: minions-avatar-blink 4.8s ease-in-out infinite;
-}
-
-/* Mood is tempo, never identity: idle and leisure faces move slower. */
-.avatar-motion-idle .avatar-face { animation-duration: 7s; }
-.avatar-motion-idle .avatar-eye { animation-duration: 6.8s; }
-.avatar-motion-leisure .avatar-face { animation-duration: 8.5s; }
-.avatar-motion-leisure .avatar-eye { animation-duration: 7.6s; }
-
-.avatar-shell svg {
+.avatar-portrait {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: cover;
+  animation: minions-avatar-breathe 7s ease-in-out infinite alternate;
+  will-change: transform;
 }
+
+/* Mood is tempo, never identity: idle and leisure portraits move slower. */
+.avatar-portrait.avatar-motion-idle { animation-duration: 10.5s; }
+.avatar-portrait.avatar-motion-leisure { animation-duration: 14s; }
 
 .org-tree {
   display: grid;
@@ -336,8 +322,7 @@ input[type="range"].slider::-moz-range-thumb {
   .heartbeat-dot,
   .ambient-dot,
   .row-in,
-  .avatar-face,
-  .avatar-eye,
+  .avatar-portrait,
   .agent-spotlight {
     animation: none !important;
   }

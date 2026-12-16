@@ -1,17 +1,17 @@
-import { avatarFaceMarkup, avatarSpec, initialsFor } from "@/lib/avatar";
-
-export { buildAvatarSvg } from "@/lib/avatar";
+import { hashSeed, initialsFor, portraitForSeed } from "@/lib/avatar";
 
 /**
- * One agent, one face — everywhere (#347 Phase 3, item 4). The face is a
- * deterministic SVG from lib/avatar.ts: the same seed renders the same
- * character on the presence strip, roster cards, the member view, the
- * ask bar and in chat, at any size. The motif is composed inside the
- * circular crop with padding on every side, and the animation lives in
- * the face itself (blinking eyes, a gentle bob — globals.css) instead of
- * rocking the whole disc. Mood only changes the motion's tempo, never
- * the identity. An agent with no seed gets a clean initials disc in the
- * same style — never a broken image.
+ * One agent, one person — everywhere (#347 Phase 3, item 4, revised).
+ * The portrait is a locally stored photorealistic headshot chosen by
+ * lib/avatar.ts: the same seed shows the same person on the presence
+ * strip, roster cards, the member view, the ask bar and in chat. The
+ * headshots were composed for this circular crop — face centered with
+ * margin on all sides — so the photo reads cleanly from 18px to 64px.
+ * The only motion is a near-imperceptible breathing scale on the photo
+ * itself (globals.css); the disc, its ring and its shadow stay still,
+ * and prefers-reduced-motion turns the motion off. Mood changes the
+ * tempo, never the person. An agent with no seed gets a clean initials
+ * disc in the same shell — never a broken image.
  */
 export function Avatar({
   seed,
@@ -37,7 +37,9 @@ export function Avatar({
       : "0 8px 18px rgb(15 23 42 / 0.22)",
   } as const;
 
-  if (!seed) {
+  const portrait = portraitForSeed(seed);
+
+  if (!portrait) {
     const initials = initialsFor(label);
     return (
       <span
@@ -62,26 +64,23 @@ export function Avatar({
     );
   }
 
-  const spec = avatarSpec(seed);
   return (
     <span
-      className={`avatar-shell relative inline-flex shrink-0 ${className ?? ""}`}
-      style={{ width: size, height: size }}
+      className={`avatar-shell relative inline-flex shrink-0 overflow-hidden rounded-full ${className ?? ""}`}
+      style={shellStyle}
       aria-hidden
     >
-      <span
-        className="absolute inset-0 overflow-hidden rounded-full"
-        style={{
-          ...shellStyle,
-          background: `linear-gradient(135deg, #${spec.bg[0]}, #${spec.bg[1]})`,
-        }}
-      >
-        <svg
-          viewBox="0 0 100 100"
-          className={`avatar-motion-${mood}`}
-          dangerouslySetInnerHTML={{ __html: avatarFaceMarkup(spec) }}
-        />
-      </span>
+      {/* Plain <img>, not next/image: the portrait assets are SVG-wrapped
+          photos (see lib/avatar.ts), which next/image only serves with
+          extra config, and they are already exact-size local files. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={portrait}
+        alt=""
+        draggable={false}
+        className={`avatar-portrait avatar-motion-${mood}`}
+        style={{ animationDelay: `${-(hashSeed(seed) % 5200)}ms` }}
+      />
     </span>
   );
 }

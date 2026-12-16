@@ -9,7 +9,7 @@ import { useMeetingFeed, type ReplayControls } from "@/lib/meetings/use-meeting-
 import { seatCoords } from "@/lib/meetings/rituals";
 import { humanize, cleanInlineText } from "@/lib/meetings/format";
 import { agentLabel } from "@/lib/roles";
-import { buildAvatarSvg } from "@/components/Avatar";
+import { neutralAvatarSvg, portraitForSeed } from "@/lib/avatar";
 
 // Typewriter reveal speed for the active speaker's bubble (chars/sec) and
 // how long to hold the finished bubble before it collapses.
@@ -573,15 +573,20 @@ function StreamingSpeechCard({
 }
 
 /**
- * Paint the avatar SVG (same seed/spec the 2D <Avatar> uses) onto a
- * Three texture. Avoids suspense so a slow decode never blanks the scene.
+ * Paint the seat's portrait (the same photo the 2D <Avatar> shows for
+ * this seed) onto a Three texture. A seat with no portrait — in
+ * practice only a missing seed — falls back to a neutral gradient disc,
+ * never a drawn face. Avoids suspense so a slow decode never blanks
+ * the scene.
  */
 function useAvatarTexture(seed: string): THREE.Texture | null {
   const [tex, setTex] = useState<THREE.Texture | null>(null);
   useEffect(() => {
     let texture: THREE.Texture | null = null;
-    const svg = buildAvatarSvg(seed, 160);
-    const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    const portrait = portraitForSeed(seed);
+    const uri =
+      portrait ??
+      "data:image/svg+xml;charset=utf-8," + encodeURIComponent(neutralAvatarSvg(seed, 160));
     const img = new Image();
     img.onload = () => {
       texture = new THREE.Texture(img);
