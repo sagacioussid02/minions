@@ -240,6 +240,35 @@ export function splitPresence(entries: PresenceEntry[]): {
   return { crew: entries.filter(isCrew), others: entries.filter((e) => !isCrew(e)) };
 }
 
+/** Rows of crew chips the Home strip shows before it offers to expand. */
+export const CREW_STRIP_COLLAPSED_ROWS = 2;
+
+/**
+ * The two-row window over the presence strip (owner direction, Dec 16):
+ * Home leads with the crew, but a big crew pushed everything else far
+ * down the page, so the strip shows two rows of chips and offers "Show
+ * all N crew" for the rest. perRow is the number of chips the rendered
+ * first row actually holds at the current viewport width — the strip
+ * measures it, this function is the pure math over that measurement.
+ * Until a measurement exists (perRow null, e.g. the server render) the
+ * window is the whole list; the strip measures before first paint and
+ * collapses then. overflows is what decides whether the expand control
+ * exists at all: a crew that fits two rows never shows one.
+ */
+export function crewStripWindow(
+  total: number,
+  perRow: number | null,
+  expanded: boolean,
+): { visible: number; hidden: number; overflows: boolean } {
+  if (perRow === null || perRow <= 0 || total <= 0) {
+    return { visible: Math.max(0, total), hidden: 0, overflows: false };
+  }
+  const limit = perRow * CREW_STRIP_COLLAPSED_ROWS;
+  const overflows = total > limit;
+  const visible = expanded || !overflows ? total : limit;
+  return { visible, hidden: total - visible, overflows };
+}
+
 /**
  * Whether an agent has ever done anything HQ can point at: a run in
  * flight, a live assignment, an error, or any recorded event. Derived
