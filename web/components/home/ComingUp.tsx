@@ -13,7 +13,7 @@ export function whenLine(item: UpcomingItem, now: Date): string {
   return describeTime(at, now);
 }
 
-function Row({ item, now }: { item: UpcomingItem; now: Date }) {
+export function Row({ item, now }: { item: UpcomingItem; now: Date }) {
   const when = whenLine(item, now);
   const tone =
     item.kind === "overdue"
@@ -109,25 +109,35 @@ export function ComingUp({
         </p>
       )}
 
-      <div className="mt-3 border-t border-[var(--line)] pt-3">
-        <button
-          type="button"
-          disabled
-          aria-disabled="true"
-          className="cursor-not-allowed rounded-md border border-[var(--line)] px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] opacity-70"
-        >
-          Add to your calendar
-        </button>
-        <span
-          data-calendar-soon
-          className="ml-2 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]"
-        >
-          Coming soon
-        </span>
-        <p className="mt-1 text-xs text-[var(--text-muted)]">
-          Your crew&apos;s schedule and your deadlines in Google or Apple Calendar.
-        </p>
-      </div>
+      <CalendarComingSoon />
     </section>
+  );
+}
+
+/**
+ * The calendar subscription, announced and not faked: disabled, labelled, and
+ * with no link, feed or token behind it.
+ */
+export function CalendarComingSoon() {
+  return (
+    <div className="mt-3 border-t border-[var(--line)] pt-3">
+      <button
+        type="button"
+        disabled
+        aria-disabled="true"
+        className="cursor-not-allowed rounded-md border border-[var(--line)] px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] opacity-70"
+      >
+        Add to your calendar
+      </button>
+      <span
+        data-calendar-soon
+        className="ml-2 rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]"
+      >
+        Coming soon
+      </span>
+      <p className="mt-1 text-xs text-[var(--text-muted)]">
+        Your crew&apos;s schedule and your deadlines in Google or Apple Calendar.
+      </p>
+    </div>
   );
 }
