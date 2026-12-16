@@ -1,52 +1,60 @@
 /**
- * Agent avatars (#347 Phase 3, item 4): one deterministic face per agent,
- * drawn as plain SVG shapes — no generated portrait packs, no network
- * assets. The same seed always yields the same spec, so an agent looks
- * identical on the presence strip, roster cards, the member view, the ask
- * bar and in chat. Mood never changes the face; it only changes how
- * lively the motion is (see components/Avatar.tsx).
+ * Agent avatars (#347 Phase 3, item 4, revised per owner feedback):
+ * photorealistic portraits, not drawn faces. Every agent is a fictional
+ * company person — a generated corporate headshot stored locally under
+ * public/avatars/ — and the same agent shows the same portrait on the
+ * presence strip, roster cards, the member view, the ask bar and in
+ * chat. The portraits were composed for the circular crop every surface
+ * uses: face centered with margin on all sides, so nothing clips at
+ * 18px or at 64px. Each asset is a JPEG photo carried in a thin SVG
+ * wrapper (an <image> with a data URI): the agent tooling that pushes
+ * to this repo accepts text files only, and browsers render the wrapper
+ * identically to the bare photo. Swapping in raw .jpg files later is a
+ * rename plus a path change here.
  *
- * Composition is designed for the circular crop every surface uses: the
- * face sits in the middle ~55% of the disc and every shape stays inside
- * the safe zone (x 20–80, y 13–80 of the 100×100 viewBox), so nothing
- * touches or crosses the circle's edge at any rendered size — the motif
- * reads as a silhouette at 18px and as a face at 64px.
+ * The mapping is a pure function of the seed (an agent id like
+ * "principal_engineer@hello-minions", a bare role like "devops", or a
+ * display name like "Kira"):
+ *  - named regulars resolve through AVATAR_CAST, keyed by role, so Kira
+ *    is Kira on every project and every surface;
+ *  - any other seed hashes deterministically into AVATAR_POOL, a set of
+ *    additional distinct portraits, so dormant seats still look like
+ *    people — never a bot face, never a broken image;
+ *  - an empty seed returns null and the caller renders the initials
+ *    disc fallback instead.
+ *
+ * Mood never changes the portrait; it only changes the motion's tempo
+ * (see components/Avatar.tsx).
  */
 
-export type AvatarFaceStyle = "bot" | "round" | "visor";
-export type AvatarEyeStyle = "dots" | "happy";
-export type AvatarMotif = "antenna" | "ears" | "tuft" | "none";
-
-export type AvatarSpec = {
-  /** Background gradient stops, hex without '#'. */
-  bg: [string, string];
-  /** Face fill. */
-  face: string;
-  /** Feature ink: eyes, mouth, motif. Always dark — faces are near-white. */
-  feature: string;
-  faceStyle: AvatarFaceStyle;
-  eyeStyle: AvatarEyeStyle;
-  motif: AvatarMotif;
-  /** Negative animation delay (ms) so the crew doesn't blink in unison. */
-  blinkDelayMs: number;
+const CAST: Record<string, string> = {
+  product_owner: "/avatars/cast-product-owner.svg",
+  vera: "/avatars/cast-product-owner.svg",
+  principal_engineer: "/avatars/cast-principal-engineer.svg",
+  kira: "/avatars/cast-principal-engineer.svg",
+  devops: "/avatars/cast-devops.svg",
+  cloud_devops: "/avatars/cast-devops.svg",
+  milo: "/avatars/cast-devops.svg",
+  manager: "/avatars/cast-manager.svg",
+  engineer: "/avatars/cast-engineer.svg",
+  tech_team_lead: "/avatars/cast-tech-lead.svg",
+  tech_lead: "/avatars/cast-tech-lead.svg",
+  planning: "/avatars/cast-planning.svg",
+  ceo: "/avatars/cast-ceo.svg",
 };
 
-const BG_PALETTES: Array<[string, string]> = [
-  ["67e8f9", "a78bfa"],
-  ["fde68a", "fb7185"],
-  ["86efac", "38bdf8"],
-  ["f0abfc", "f97316"],
-  ["c4b5fd", "2dd4bf"],
-  ["fca5a5", "93c5fd"],
-  ["a5b4fc", "f0abfc"],
-  ["fcd34d", "4ade80"],
-];
+export const AVATAR_CAST: Readonly<Record<string, string>> = CAST;
 
-const FACE_FILLS = ["fff7ed", "ecfdf5", "eff6ff", "fdf4ff", "fefce8", "fff1f2"];
-const FEATURE_INKS = ["1e293b", "3730a3", "9a3412", "115e59", "6b21a8", "881337"];
-const FACE_STYLES: AvatarFaceStyle[] = ["bot", "round", "visor"];
-const EYE_STYLES: AvatarEyeStyle[] = ["dots", "happy"];
-const MOTIFS: AvatarMotif[] = ["antenna", "ears", "tuft", "none"];
+export const AVATAR_POOL: readonly string[] = [
+  "/avatars/pool-1.svg",
+  "/avatars/pool-2.svg",
+  "/avatars/pool-3.svg",
+  "/avatars/pool-4.svg",
+  "/avatars/pool-5.svg",
+  "/avatars/pool-6.svg",
+  "/avatars/pool-7.svg",
+  "/avatars/pool-8.svg",
+];
 
 export function hashSeed(value: string): number {
   let h = 0;
@@ -57,94 +65,48 @@ export function hashSeed(value: string): number {
 }
 
 /**
- * The face for a seed. Each visual dimension hashes the seed with its own
- * suffix, so palette, shape, eyes and motif vary independently — two
- * agents rarely collide on all of them at once.
+ * The identity key of a seed: the role part of "role@project", lowercased
+ * with whitespace folded to underscores. Bare roles and display names
+ * pass through the same normalisation, so "Kira", "kira" and
+ * "principal_engineer@hello-minions" key consistently.
  */
-export function avatarSpec(seed: string): AvatarSpec {
-  return {
-    bg: BG_PALETTES[hashSeed(seed) % BG_PALETTES.length],
-    face: `#${FACE_FILLS[hashSeed(`${seed}:face`) % FACE_FILLS.length]}`,
-    feature: `#${FEATURE_INKS[hashSeed(`${seed}:ink`) % FEATURE_INKS.length]}`,
-    faceStyle: FACE_STYLES[hashSeed(`${seed}:shape`) % FACE_STYLES.length],
-    eyeStyle: EYE_STYLES[hashSeed(`${seed}:eyes`) % EYE_STYLES.length],
-    motif: MOTIFS[hashSeed(`${seed}:motif`) % MOTIFS.length],
-    blinkDelayMs: -(hashSeed(`${seed}:blink`) % 4600),
-  };
+export function seedKey(seed: string): string {
+  return seed.split("@")[0].trim().toLowerCase().replace(/\s+/g, "_");
 }
 
 /**
- * The face shapes as SVG markup (no <svg> wrapper), in a 100×100 viewBox.
- * Eyes carry class "avatar-eye" and the whole head "avatar-face" — the
- * blink/bob keyframes live in globals.css. Shared by the 2D <Avatar>
- * (which injects this into an <svg>) and buildAvatarSvg below.
+ * The portrait for a seed, or null when there is no seed at all (the
+ * caller then renders the initials-disc fallback). Cast members always
+ * get their own portrait; everyone else gets a stable pool portrait.
  */
-export function avatarFaceMarkup(spec: AvatarSpec): string {
-  const { face, feature } = spec;
-  const delay = `style="animation-delay:${spec.blinkDelayMs}ms"`;
-
-  const ears =
-    spec.motif === "ears"
-      ? `<rect x="20.5" y="46" width="6" height="18" rx="3" fill="${feature}"/>` +
-        `<rect x="73.5" y="46" width="6" height="18" rx="3" fill="${feature}"/>`
-      : "";
-  const antenna =
-    spec.motif === "antenna"
-      ? `<line x1="50" y1="32" x2="50" y2="21" stroke="${feature}" stroke-width="3.4" stroke-linecap="round"/>` +
-        `<circle cx="50" cy="17.5" r="3.8" fill="${feature}"/>`
-      : "";
-  const tuft =
-    spec.motif === "tuft"
-      ? `<ellipse cx="42" cy="28" rx="4.2" ry="6.4" fill="${feature}" transform="rotate(-18 42 28)"/>` +
-        `<ellipse cx="50" cy="25.5" rx="4.4" ry="7" fill="${feature}"/>` +
-        `<ellipse cx="58" cy="28" rx="4.2" ry="6.4" fill="${feature}" transform="rotate(18 58 28)"/>`
-      : "";
-
-  const head =
-    spec.faceStyle === "bot"
-      ? `<rect x="26" y="31" width="48" height="48" rx="15" fill="${face}"/>`
-      : `<circle cx="50" cy="55" r="25" fill="${face}"/>`;
-
-  let eyes: string;
-  if (spec.faceStyle === "visor") {
-    eyes =
-      `<rect x="30" y="43" width="40" height="14" rx="7" fill="${feature}"/>` +
-      `<ellipse class="avatar-eye" ${delay} cx="42" cy="50" rx="3" ry="3.6" fill="#f8fafc"/>` +
-      `<ellipse class="avatar-eye" ${delay} cx="58" cy="50" rx="3" ry="3.6" fill="#f8fafc"/>`;
-  } else if (spec.eyeStyle === "happy") {
-    eyes =
-      `<path class="avatar-eye" ${delay} d="M36.5 53 Q41 46.5 45.5 53" fill="none" stroke="${feature}" stroke-width="3.4" stroke-linecap="round"/>` +
-      `<path class="avatar-eye" ${delay} d="M54.5 53 Q59 46.5 63.5 53" fill="none" stroke="${feature}" stroke-width="3.4" stroke-linecap="round"/>`;
-  } else {
-    eyes =
-      `<ellipse class="avatar-eye" ${delay} cx="41" cy="52" rx="3.6" ry="5" fill="${feature}"/>` +
-      `<ellipse class="avatar-eye" ${delay} cx="59" cy="52" rx="3.6" ry="5" fill="${feature}"/>`;
-  }
-
-  const cheeks =
-    `<circle cx="34.5" cy="61.5" r="3.6" fill="#f472b6" opacity="0.45"/>` +
-    `<circle cx="65.5" cy="61.5" r="3.6" fill="#f472b6" opacity="0.45"/>`;
-  const mouth =
-    `<path d="M43 64.5 Q50 70 57 64.5" fill="none" stroke="${feature}" stroke-width="3.2" stroke-linecap="round"/>`;
-
-  return `<g class="avatar-face">${ears}${head}${antenna}${tuft}${cheeks}${eyes}${mouth}</g>`;
+export function portraitForSeed(seed: string | null | undefined): string | null {
+  if (!seed || !seed.trim()) return null;
+  const key = seedKey(seed);
+  const cast = CAST[key];
+  if (cast) return cast;
+  return AVATAR_POOL[hashSeed(key) % AVATAR_POOL.length];
 }
 
 /**
- * A complete standalone SVG string for a seed — the 3D meeting room
- * paints this onto a texture, so it carries its own background disc and
- * no CSS animation. Same spec, same face as the 2D <Avatar>.
+ * A neutral, face-free disc as an SVG string — the 3D meeting room
+ * paints this as the texture fallback for a seat with no portrait
+ * (in practice only a missing seed; every real seed maps to a
+ * portrait). Soft gradient + the seat's initials, nothing drawn that
+ * pretends to be a face.
  */
-export function buildAvatarSvg(seed: string, size = 96): string {
-  const spec = avatarSpec(seed);
-  const [from, to] = spec.bg;
+export function neutralAvatarSvg(seed: string, size = 96): string {
+  const key = seedKey(seed || "");
+  const initials = initialsFor(key.replace(/_/g, " "));
+  const hue = hashSeed(key || "minions") % 360;
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="${size}" height="${size}">` +
     `<defs><linearGradient id="avatar-bg" x1="0" y1="0" x2="1" y2="1">` +
-    `<stop offset="0" stop-color="#${from}"/><stop offset="1" stop-color="#${to}"/>` +
+    `<stop offset="0" stop-color="hsl(${hue} 32% 78%)"/><stop offset="1" stop-color="hsl(${(hue + 40) % 360} 30% 62%)"/>` +
     `</linearGradient></defs>` +
     `<circle cx="50" cy="50" r="50" fill="url(#avatar-bg)"/>` +
-    avatarFaceMarkup(spec) +
+    (initials
+      ? `<text x="50" y="60" font-family="system-ui, sans-serif" font-size="30" font-weight="600" fill="#334155" text-anchor="middle">${initials}</text>`
+      : "") +
     `</svg>`
   );
 }
