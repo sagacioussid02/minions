@@ -85,7 +85,9 @@ class EngineerRunRecord(BaseModel):
     sync_error: str | None = None
 
     # Populated by the PR follow-up sweep.
-    ci_conclusion: str | None = None  # "success" / "failure" / "pending" / None
+    ci_conclusion: str | None = (
+        None  # "success" / "failure" / "pending" / "none" (no CI configured, #318) / None
+    )
     ci_last_checked_at: datetime | None = None
     followup_attempts: int = 0
     last_followup_at: datetime | None = None

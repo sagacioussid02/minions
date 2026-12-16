@@ -55,7 +55,7 @@ export function cardPlan(card: PlanCard, nowMs: number): CardPlan | null {
     if (Number.isFinite(hours) && hours > STALE_AFTER_HOURS) {
       staleNote = `CI was last checked ${ago(card.ci_checked_at, nowMs)}. What you see may be out of date, and the crew's PR checks may not be running.`;
     }
-  } else if (card.ci_conclusion) {
+  } else if (card.ci_conclusion && card.ci_conclusion !== "none") {
     staleNote = "When CI was last checked is not recorded, so this status may be out of date.";
   }
 
@@ -118,7 +118,8 @@ export type OpenPrBreakdown = {
   total: number;
   readyToMerge: number; // Review column: CI green, waiting on a merge
   beingFixed: number; // CI failing or changes requested
-  other: number; // running CI, in review, not yet checked
+  other: number; // running CI, in review, not yet checked, or no CI configured
+  noCi: number; // subset of `other`: the repo has no CI workflows (#318)
 };
 
 /** How the open PRs split across the board's columns, so the count matches the sidebar's. */
@@ -130,7 +131,14 @@ export function openPrBreakdown(
   const beingFixed = open.filter(
     (c) => c.column !== "review" && (c.ci_conclusion === "failure" || c.review_status === "changes_requested"),
   ).length;
-  return { total: open.length, readyToMerge, beingFixed, other: open.length - readyToMerge - beingFixed };
+  const other = open.length - readyToMerge - beingFixed;
+  const noCi = open.filter(
+    (c) =>
+      c.column !== "review" &&
+      c.ci_conclusion === "none" &&
+      c.review_status !== "changes_requested",
+  ).length;
+  return { total: open.length, readyToMerge, beingFixed, other, noCi: Math.min(noCi, other) };
 }
 
 export function breakdownLine(b: OpenPrBreakdown): string {
@@ -138,6 +146,8 @@ export function breakdownLine(b: OpenPrBreakdown): string {
   const parts: string[] = [];
   if (b.readyToMerge) parts.push(`${b.readyToMerge} ready to merge (Review)`);
   if (b.beingFixed) parts.push(`${b.beingFixed} being fixed (In Progress: CI failing or changes requested)`);
-  if (b.other) parts.push(`${b.other} in review or waiting on CI`);
+  const noCi = b.noCi ?? 0;
+  if (b.other - noCi > 0) parts.push(`${b.other - noCi} in review or waiting on CI`);
+  if (noCi) parts.push(`${noCi} with no CI configured`);
   return `${b.total} open ${b.total === 1 ? "PR" : "PRs"}: ${parts.join(", ")}.`;
 }
