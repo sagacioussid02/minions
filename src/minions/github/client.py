@@ -66,6 +66,10 @@ class GitHubClient:
             timeout=timeout,
             transport=transport,
         )
+        # #318: cached per instance by repo_has_ci_workflows(); a sweep opens
+        # one client per repo, so this costs at most one extra API call.
+        self._has_ci_workflows: bool | None = None
+        self._has_ci_workflows_checked = False
 
     # ---- Lifecycle ----
 
@@ -838,18 +842,54 @@ class GitHubClient:
         r = self._request("PUT", f"/repos/{self.repo}/pulls/{number}/merge", json=body)
         return bool(r.json().get("merged", False))
 
+    def repo_has_ci_workflows(self) -> bool | None:
+        """Whether the repo has any CI workflow files, or None when unreadable.
+
+        Reads the ``.github/workflows`` directory on the default branch via
+        the Contents API: 404 or an empty listing means no CI; a listing with
+        at least one ``.yml``/``.yaml`` file means CI exists. Any other error
+        returns None (unknown) so callers keep their previous behaviour —
+        this is a best-effort read, like ``branch_protected`` (#318).
+        """
+        if self._has_ci_workflows_checked:
+            return self._has_ci_workflows
+        self._has_ci_workflows_checked = True
+        try:
+            r = self._request("GET", f"/repos/{self.repo}/contents/.github/workflows")
+        except GitHubError as e:
+            if e.status_code == 404:
+                self._has_ci_workflows = False
+                return False
+            return None
+        body = r.json()
+        if not isinstance(body, list):
+            return None
+        self._has_ci_workflows = any(
+            isinstance(item, dict)
+            and item.get("type") == "file"
+            and str(item.get("name") or "").lower().endswith((".yml", ".yaml"))
+            for item in body
+        )
+        return self._has_ci_workflows
+
     def get_pr_check_status(self, number: int) -> tuple[str | None, str | None]:
         """Return ``(conclusion, details_url)`` for the latest CI on a PR.
 
         ``conclusion`` is one of ``"success"`` / ``"failure"`` / ``"pending"`` /
-        ``None`` (no checks configured yet). Aggregates across all check-runs on
-        the PR's head SHA: any failure wins; otherwise any in-flight check makes
-        it ``"pending"``; otherwise ``"success"`` when ≥1 check completed.
+        ``"none"`` (the repo has no CI workflows, so no check can ever run —
+        #318) / ``None`` (no checks visible: a CI-configured repo whose PR
+        has reported no checks yet, or the status could not be read).
+        Aggregates across all check-runs on the PR's head SHA: any failure
+        wins; otherwise any in-flight check makes it ``"pending"``; otherwise
+        ``"success"`` when ≥1 check completed.
         """
         pr = self.get_pull_request(number)
         if not pr.head_sha:
             return None, None
-        return self.get_commit_check_status(pr.head_sha)
+        conclusion, details_url = self.get_commit_check_status(pr.head_sha)
+        if conclusion is None and self.repo_has_ci_workflows() is False:
+            return "none", None
+        return conclusion, details_url
 
     def get_commit_check_status(self, sha: str) -> tuple[str | None, str | None]:
         """``(conclusion, details_url)`` for the CI on one commit, aggregated as

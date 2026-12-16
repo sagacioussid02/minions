@@ -1429,6 +1429,7 @@ export async function listSprintBoard(
         resolved_reason: r.resolved_reason,
         column: r.column,
         ci_conclusion: r.ci_conclusion,
+        ci_checked_at: r.ci_checked_at,
         explicit_review_status: r.explicit_review_status,
         explicit_reviewers: r.explicit_reviewers,
         merge_blocked_reason: r.merge_blocked_reason,
@@ -1792,6 +1793,7 @@ export function sprintReviewState(input: {
   resolved_reason?: string | null;
   column: SprintColumn | null;
   ci_conclusion: string | null;
+  ci_checked_at?: string | null;
   explicit_review_status: string | null;
   explicit_reviewers: unknown;
   merge_blocked_reason: string | null;
@@ -1861,20 +1863,32 @@ export function sprintReviewState(input: {
     {
       role: "qa_engineer",
       label: "QA",
+      // #318: "none" means the repo has no CI workflows — there is no CI
+      // signal to wait for, so QA is not_run rather than waiting forever.
+      // A null conclusion on an open PR whose CI was already checked is
+      // its own explicit state ("no checks reported yet"): the repo has
+      // workflows, but this PR has produced no checks. Only an unchecked
+      // or actually-pending PR reads "waiting on CI".
       status: input.qa_review_posted_at
         ? "approved"
         : input.ci_conclusion === "failure"
           ? "changes_requested"
           : input.ci_conclusion === "success"
             ? "reviewing"
-            : "waiting",
+            : input.ci_conclusion === "none"
+              ? "not_run"
+              : "waiting",
       detail: input.qa_review_posted_at
         ? "QA comment posted"
         : input.ci_conclusion === "failure"
           ? "CI needs a fix"
           : input.ci_conclusion === "success"
             ? "reviewing green PR"
-            : "waiting on CI",
+            : input.ci_conclusion === "none"
+              ? "no CI configured"
+              : input.pr_state === "open" && input.ci_checked_at
+                ? "no checks reported yet"
+                : "waiting on CI",
     },
   ];
 
