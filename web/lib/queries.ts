@@ -1264,7 +1264,12 @@ export async function listSprintBoard(
         ${until}::timestamptz IS NULL
         OR GREATEST(d.created_at, d.resolved_at, er.completed_at) < ${until}
       )
-    ORDER BY GREATEST(d.created_at, d.resolved_at, er.completed_at) DESC NULLS LAST
+    -- #399: a total order. stage_since ties (two rows created in the same
+    -- second) otherwise come back in whatever order Postgres pleases, so
+    -- the board could present the same sprint's cards in a different
+    -- order — and a different one expanded — on consecutive reads.
+    ORDER BY GREATEST(d.created_at, d.resolved_at, er.completed_at) DESC NULLS LAST,
+      d.created_at DESC, d.id DESC
     LIMIT 200
   `) as Array<{
     decision_id: string;

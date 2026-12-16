@@ -2054,6 +2054,7 @@ def worker(
         planned_by_job,
         run_worker_once,
         tenant_execute_lock,
+        tenant_planning_lock,
     )
     from minions.sync import sync_pr_status
     from minions.tasks.store_factory import make_task_store
@@ -2454,6 +2455,7 @@ def worker(
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
                 in_flight=in_flight_sprint,
+                lock=tenant_planning_lock,
             ),
             JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
             JobKind.EXECUTE_APPROVED: make_execute_handler(
@@ -2473,6 +2475,7 @@ def worker(
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
                 in_flight=None,
+                lock=tenant_planning_lock,
             ),
         },
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
