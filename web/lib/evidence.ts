@@ -56,7 +56,7 @@ function baseItems(e: ActivityEvent): EvidenceItem[] {
     items.push({
       label: "Decision",
       value: e.decision_summary ?? e.decision_id.slice(0, 8),
-      href: `/decision/${e.decision_id}`,
+      href: `/hq/decisions/${e.decision_id}`,
     });
   }
   return items;

@@ -307,7 +307,7 @@ test("rendered feed: a decision-linked run names its agents and links its Decisi
   );
   assert.match(html, /Kira/);
   assert.match(html, /for Sprint 23 proposal for hello-minions/);
-  assert.match(html, /href="\/decision\/7ca0dac6"/);
+  assert.match(html, /href="\/hq\/decisions\/7ca0dac6"/);
   assert.match(html, />Decision</);
 });
 

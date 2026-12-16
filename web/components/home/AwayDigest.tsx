@@ -183,7 +183,7 @@ function DigestView({
           href="/hq/crew#jobs"
           label="Failures"
           value={digest.failures}
-          empty="No failures"
+          empty="No new failures"
           danger={digest.failures > 0}
         />
         <DigestTile

@@ -154,11 +154,11 @@ test("eventSummary returns only what the payload carries", () => {
 test("deepLinks name what they open: scrum notes, not a bare hash", () => {
   const [, notesRow] = scrumPair(0, 0, "s");
   assert.deepEqual(JSON.parse(JSON.stringify(renderer.deepLinks(notesRow))), [
-    { label: "Scrum notes", href: "/decision/rec-0" },
+    { label: "Scrum notes", href: "/hq/decisions/rec-0" },
   ]);
   const decision = ev(3, "decision_submitted", 0, { decision_id: "abcd1234ef" });
   assert.deepEqual(JSON.parse(JSON.stringify(renderer.deepLinks(decision))), [
-    { label: "Decision", href: "/decision/abcd1234ef" },
+    { label: "Decision", href: "/hq/decisions/abcd1234ef" },
   ]);
 });
 

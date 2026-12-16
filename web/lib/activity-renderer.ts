@@ -289,7 +289,7 @@ export function deepLinks(e: ActivityEvent): Array<{ label: string; href: string
     // scrum row's decision id is the ritual record — its scrum notes.
     out.push({
       label: e.event === "scrum_created" ? "Scrum notes" : "Decision",
-      href: `/decision/${e.decision_id}`,
+      href: `/hq/decisions/${e.decision_id}`,
     });
   }
   const prUrl = (e.payload?.["pr_url"] as string | undefined) ?? null;

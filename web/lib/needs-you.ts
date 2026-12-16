@@ -22,6 +22,12 @@ export type NeedsYou = {
   pending: PendingApproval[];
   pendingTotal: number;
   latestFailure: ActivityEvent | null;
+  /**
+   * #410: failed-owner-email events in the window that the latest-failure rule
+   * leaves out because the proposal has since been decided. Counted so the
+   * tile can say they happened instead of reading "No failures".
+   */
+  settledFailures?: number;
   nextRun: NextRun;
   /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
   platform: PlatformNote[];
@@ -129,6 +135,22 @@ export async function loadNeedsYou(
     LIMIT 1
   `) as Array<Omit<ActivityEvent, "id" | "ts"> & { id: number | bigint; ts: Date | string }>;
 
+  const settledRows = (await db`
+    SELECT count(*)::int AS n
+    FROM activity_log al
+    WHERE al.tenant_id = ${tenantId}::uuid
+      AND al.event = 'notification_failed'
+      AND al.ts > NOW() - INTERVAL '48 hours'
+      AND al.decision_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM decisions d
+        WHERE d.tenant_id = ${tenantId}::uuid
+          AND d.id::text = al.decision_id
+          AND d.status <> 'pending'
+      )
+  `.catch(() => [])) as Array<{ n: number }>;
+  const settledFailures = Number(settledRows[0]?.n ?? 0);
+
   let nextRun: NextRun = null;
   if (isFounder) {
     // The founder's rituals run from the org repo's crons (out of queue scope).
@@ -207,6 +229,7 @@ export async function loadNeedsYou(
           ts: failure.ts instanceof Date ? failure.ts.toISOString() : String(failure.ts),
         }
       : null,
+    settledFailures,
     nextRun,
     platform,
     questions,
