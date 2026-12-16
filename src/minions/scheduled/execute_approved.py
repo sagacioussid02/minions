@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.github.client import GitHubClient
     from minions.models.task import Task
+    from minions.questions.store_factory import QuestionStoreLike
     from minions.tasks.store_factory import TaskStoreLike
     from minions.war_room.store import WarRoomStoreLike
 
@@ -97,6 +98,51 @@ def _is_dossier_refresh_decision_safe(d: Decision) -> bool:
         return False
 
 
+def _escalate_blocked_run(
+    questions_store: QuestionStoreLike | None,
+    decision: Decision,
+    task: Task | None,
+    reason: str,
+) -> None:
+    """File one owner question when a guardrail stops a sprint's work (#410).
+
+    A sprint whose task is blocked would otherwise sit at "waiting for review"
+    for good. One question per decision, so a second blocked task or the next
+    sweep does not pile up copies. Never raises: the run's own record stands.
+    """
+    if questions_store is None:
+        return
+    from datetime import UTC, datetime
+
+    from minions.models.question import QuestionRecord, QuestionStatus
+
+    try:
+        for q in questions_store.list_by_status(QuestionStatus.ESCALATED):
+            if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail":
+                return
+        title = f" ({task.title})" if task is not None else ""
+        questions_store.save(
+            QuestionRecord(
+                project=decision.project,
+                asker_role="engineer_guardrail",
+                asker_agent_id=f"engineer@{decision.project}",
+                target_role="operator",
+                question=(
+                    f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
+                    "Edit the plan so the claim holds, or tell the crew to drop it."
+                ),
+                context=f"Why it stopped: {reason}",
+                related_decision_id=decision.id,
+                status=QuestionStatus.ESCALATED,
+                escalated_at=datetime.now(tz=UTC),
+                escalation_reason="a guardrail blocked the sprint's work",
+                authority="owner",
+            )
+        )
+    except Exception:  # noqa: BLE001 — the block is already recorded on the run
+        return
+
+
 def run_execute_approved(
     *,
     projects_dir: Path,
@@ -114,6 +160,7 @@ def run_execute_approved(
     dossier_store: DossierStoreLike | None = None,
     projects: list[str] | None = None,
     war_room_store: WarRoomStoreLike | None = None,
+    questions_store: QuestionStoreLike | None = None,
 ) -> ExecuteApprovedReport:
     """Iterate approved Decisions and run the engineer crew on each.
 
@@ -446,6 +493,13 @@ def run_execute_approved(
                             tenant_id=manifest.tenant_id,
                             repo=manifest.source.repo,
                         )
+                if not dry_run:
+                    _escalate_blocked_run(
+                        questions_store,
+                        decision,
+                        task,
+                        result.skip_reason or "engineer crew skipped",
+                    )
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
