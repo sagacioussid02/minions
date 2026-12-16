@@ -186,20 +186,28 @@ class PostgresJobStore:
             if cur.rowcount == 0:
                 raise JobLostError(f"job {job_id} is no longer held")
 
-    def fail(self, job_id: UUID, error: str, *, now: datetime, worker_id: str | None = None) -> Job:
+    def fail(
+        self,
+        job_id: UUID,
+        error: str,
+        *,
+        now: datetime,
+        worker_id: str | None = None,
+        final: bool = False,
+    ) -> Job:
         held, params = _held_clause(worker_id)
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"""
                 UPDATE jobs SET
-                    status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+                    status = CASE WHEN (attempts >= max_attempts OR %s::bool) THEN 'dead' ELSE 'pending' END,
                     run_at = CASE
-                        WHEN attempts >= max_attempts THEN run_at
+                        WHEN (attempts >= max_attempts OR %s::bool) THEN run_at
                         ELSE %s + make_interval(secs => (%s::int[])[
                             LEAST(GREATEST(attempts, 1), %s)
                         ])
                     END,
-                    finished_at = CASE WHEN attempts >= max_attempts THEN %s ELSE NULL END,
+                    finished_at = CASE WHEN (attempts >= max_attempts OR %s::bool) THEN %s ELSE NULL END,
                     last_error = %s,
                     outcome = NULL,
                     claimed_by = NULL, claimed_at = NULL, heartbeat_at = NULL
@@ -207,9 +215,12 @@ class PostgresJobStore:
                 RETURNING {_COLUMNS}
                 """,
                 (
+                    final,
+                    final,
                     now,
                     _BACKOFF_SECONDS,
                     len(_BACKOFF_SECONDS),
+                    final,
                     now,
                     redact(error),
                     str(job_id),

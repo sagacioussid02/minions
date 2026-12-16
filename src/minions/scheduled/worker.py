@@ -58,6 +58,14 @@ class JobFailedError(Exception):
     """A handler's work failed in a way the job should retry."""
 
 
+class JobBlockedError(JobFailedError):
+    """The work was stopped by a guardrail; retrying cannot change that (#410).
+
+    The job ends ``dead`` at once, with the guardrail's reason, instead of
+    retrying into a later "already has a run" skip that would read as success.
+    """
+
+
 class JobDeferredError(Exception):
     """A handler cannot run yet for reasons that aren't the job's fault."""
 
@@ -169,7 +177,13 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
             return result("deferred", deferred.reason)
         except Exception as e:  # noqa: BLE001 — every failure is recorded on the job
             error = str(e) if isinstance(e, JobFailedError) else f"{type(e).__name__}: {e}"
-            failed = deps.store.fail(job.id, error, now=deps.clock(), worker_id=worker_id)
+            failed = deps.store.fail(
+                job.id,
+                error,
+                now=deps.clock(),
+                worker_id=worker_id,
+                final=isinstance(e, JobBlockedError),
+            )
             dead = failed.status == JobStatus.DEAD
             _record(
                 deps,
@@ -403,7 +417,21 @@ def make_execute_handler(
             raise JobFailedError(
                 "; ".join(f"{o.project}: {o.reason or 'engineer run failed'}" for o in errored)
             )
-        return f"executed {report.executed}, skipped {report.skipped}, throttled {report.throttled}"
+        blocked = [o for o in report.outcomes if getattr(o, "blocked", False)]
+        if blocked and report.executed == 0:
+            # #410: every task that ran was stopped by a guardrail. That is not
+            # a success, and "executed 0, skipped 1" hid it as one.
+            raise JobBlockedError(
+                "engineer run blocked, no PR opened: "
+                + "; ".join(f"{o.project}: {o.reason or 'guardrail blocked'}" for o in blocked)
+                + ". To unblock: fix the named claim in the task or re-plan it."
+            )
+        summary = (
+            f"executed {report.executed}, skipped {report.skipped}, throttled {report.throttled}"
+        )
+        if blocked:
+            summary += f", blocked {len(blocked)} ({'; '.join(o.reason or '' for o in blocked)})"
+        return summary
 
     return handle
 
