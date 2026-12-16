@@ -9,6 +9,11 @@
  * - A deadline is shown only when something enforces it for this workspace.
  *   Proposal timeouts and default-yes go-aheads are enforced by the founder's
  *   daily cron only, so a tenant sees "Waiting on you since …" instead.
+ * - Late work is shown from records too: a pending job past its time, a
+ *   `ritual_missed` event the crew heartbeat wrote for the founder's planning
+ *   and standup, and open PRs whose CI status has not been refreshed for
+ *   longer than their sweep's cadence allows. A cron workflow with no run
+ *   record (the PR sweeps themselves) is seen only through that last signal.
  *
  * `buildUpcoming` is pure and tested in scripts/upcoming-test.cjs;
  * `loadUpcoming` is the one read.
@@ -58,6 +63,13 @@ export type DecisionInput = {
   sprint_number: number | null;
 };
 export type ConsentInput = { project: string; expires_at: string | null; active: boolean };
+/** A `ritual_missed` event the crew heartbeat wrote and no later run has answered. */
+export type MissedRitualInput = { project: string | null; label: string; expected_at: string };
+/**
+ * The open PRs the crew is still working on. `oldest_checked_at` is the stalest
+ * `ci_last_checked_at` among them; `never_checked` counts those with none.
+ */
+export type PrSyncInput = { open: number; never_checked: number; oldest_checked_at: string | null };
 
 export type UpcomingInput = {
   founder: boolean;
@@ -65,6 +77,8 @@ export type UpcomingInput = {
   questions: QuestionInput[];
   decisions: DecisionInput[];
   consents: ConsentInput[];
+  missed?: MissedRitualInput[];
+  prSync?: PrSyncInput | null;
 };
 
 // ---------- fixed vocabulary
@@ -75,8 +89,18 @@ const MINUTE = 60_000;
 export const OVERDUE_AFTER_MS = 15 * MINUTE;
 /** Pending proposals time out after this (approval/service.py DEFAULT_TIMEOUT_HOURS). */
 export const PROPOSAL_TIMEOUT_HOURS = 72;
-/** Question reminders after the ask (questions/sweep.py `nudges`). */
+/**
+ * Question reminders after the ask. These are the defaults of `nudges` in
+ * questions/sweep.py, which MINIONS_QUESTION_NUDGE_HOURS can override; a test
+ * (scripts/upcoming-test.cjs) fails if the Python defaults and these differ.
+ */
 export const QUESTION_NUDGES_HOURS = [24, 72];
+/**
+ * How stale an open PR's CI check may get before the sweep is called late: the
+ * founder's PR sweeps run twice a week (a 4-day gap at most, plus slack); a
+ * workspace's PR sync runs about hourly.
+ */
+export const PR_SYNC_STALE_MS = { founder: 4.5 * 24 * HOUR, tenant: 6 * HOUR };
 
 /** One-off crew runs: what they are and what follows. */
 const RITUAL: Record<string, { title: string; next: string | null; href: string | null }> = {
@@ -320,6 +344,60 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
     });
   }
 
+  // A ritual the crew heartbeat saw was due and never ran, and nothing has run since.
+  for (const m of input.missed ?? []) {
+    const exp = ms(m.expected_at);
+    if (!Number.isFinite(exp)) continue;
+    all.push({
+      id: `missed:${m.label}:${m.project ?? ""}:${m.expected_at}`,
+      kind: "overdue",
+      title: `${m.label} was due ${ago(t - exp)} ago and hasn't run`,
+      project: m.project,
+      at: m.expected_at,
+      who: "crew",
+      next: null,
+      source: "the crew heartbeat's missed-ritual record",
+      href: "/hq/jobs",
+    });
+  }
+
+  // The PR sweeps leave no run record of their own, but each one refreshes the
+  // CI status of the open PRs it covers. A status older than the sweep's
+  // cadence allows means the sweep has not been running.
+  const sync = input.prSync;
+  if (sync && sync.open > 0) {
+    const limit = input.founder ? PR_SYNC_STALE_MS.founder : PR_SYNC_STALE_MS.tenant;
+    const oldest = ms(sync.oldest_checked_at);
+    if (Number.isFinite(oldest) && t - oldest > limit) {
+      all.push({
+        id: "overdue:pr-sync",
+        kind: "overdue",
+        title: `PR status has not been refreshed for ${ago(t - oldest)}`,
+        project: null,
+        at: new Date(oldest + limit).toISOString(),
+        who: "crew",
+        next: null,
+        source: "the last CI check recorded on an open PR",
+        href: "/hq/sprint",
+      });
+    } else if (sync.never_checked > 0 && !Number.isFinite(oldest)) {
+      all.push({
+        id: "overdue:pr-sync-never",
+        kind: "overdue",
+        title:
+          sync.never_checked === 1
+            ? "1 open PR has never had its CI status checked"
+            : `${sync.never_checked} open PRs have never had their CI status checked`,
+        project: null,
+        at: now.toISOString(),
+        who: "crew",
+        next: null,
+        source: "the open PRs' CI check record",
+        href: "/hq/sprint",
+      });
+    }
+  }
+
   for (const c of input.consents) {
     const exp = ms(c.expires_at);
     if (!c.active || !Number.isFinite(exp) || exp <= t) continue;
@@ -377,7 +455,7 @@ export async function loadUpcoming(
 ): Promise<UpcomingResult | null> {
   const tid = tenant.tenant_id;
   try {
-    const [jobs, questions, decisions, projects] = await Promise.all([
+    const [jobs, questions, decisions, projects, missed, sync] = await Promise.all([
       db`
         SELECT kind, project, run_at, status FROM jobs
         WHERE tenant_id = ${tid}::uuid AND status IN ('pending', 'running')
@@ -400,6 +478,26 @@ export async function loadUpcoming(
                manifest_json->>'autonomy_paused' AS paused
         FROM tenant_projects WHERE tenant_id = ${tid}
       ` as Promise<Array<{ name: string; consented: string | null; expires: string | null; paused: string | null }>>,
+      db`
+        SELECT m.project, m.payload->>'label' AS label, m.payload->>'expected_at' AS expected_at
+        FROM activity_log m
+        WHERE m.tenant_id = ${tid} AND m.event = 'ritual_missed' AND m.ts > NOW() - INTERVAL '14 days'
+          AND NOT EXISTS (
+            SELECT 1 FROM activity_log r
+            WHERE r.tenant_id = ${tid} AND r.project = m.project
+              AND r.event = CASE m.payload->>'ritual' WHEN 'scrum' THEN 'scrum_created' ELSE 'sprint_planned' END
+              AND r.ts > (m.payload->>'expected_at')::timestamptz)
+        ORDER BY m.ts DESC LIMIT 10
+      ` as Promise<Array<{ project: string | null; label: string | null; expected_at: string | null }>>,
+      db`
+        SELECT COUNT(*)::int AS open,
+               COUNT(*) FILTER (WHERE payload->>'ci_last_checked_at' IS NULL)::int AS never_checked,
+               MIN((payload->>'ci_last_checked_at')::timestamptz) AS oldest
+        FROM engineer_runs
+        WHERE tenant_id = ${tid} AND pr_state = 'open' AND pr_url IS NOT NULL
+          AND payload->>'merge_blocked_reason' IS NULL
+          AND payload->>'human_handoff_posted_at' IS NULL
+      ` as Promise<Array<{ open: number; never_checked: number; oldest: unknown }>>,
     ]);
     const str = (p: Record<string, unknown> | null, k: string) =>
       p && typeof p[k] === "string" && p[k] ? (p[k] as string) : null;
@@ -430,6 +528,12 @@ export async function loadUpcoming(
           expires_at: p.expires,
           active: p.consented !== null && p.paused !== "true",
         })),
+        missed: missed
+          .filter((m) => m.expected_at)
+          .map((m) => ({ project: m.project, label: m.label ?? "A scheduled run", expected_at: m.expected_at as string })),
+        prSync: sync[0]
+          ? { open: Number(sync[0].open), never_checked: Number(sync[0].never_checked), oldest_checked_at: iso(sync[0].oldest) }
+          : null,
       },
       now,
       horizonDays,
