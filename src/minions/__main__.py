@@ -36,6 +36,7 @@ from minions.baseline.store_factory import make_baseline_store
 from minions.config.portfolio import load_portfolio_config
 from minions.crews.engineer import run_engineer_crew
 from minions.crews.planning import run_planning_crew
+from minions.direction.store_factory import make_direction_store
 from minions.github.auth import get_github_token
 from minions.github.client import GitHubClient, GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -753,6 +754,7 @@ def plan(
     from minions.crews.planning import PlanningRefusedStaleError
 
     try:
+        from minions.scheduled.weekly_planning import direction_in_use
         from minions.war_room.priority import live_room_for
 
         decision = run_planning_crew(
@@ -761,6 +763,7 @@ def plan(
             api_key=api_key,
             profile=profile,
             war_room=live_room_for(manifest.name, manifest.tenant_id),
+            direction=direction_in_use(make_direction_store(), manifest),
         )
     except PlanningRefusedStaleError as refused:
         rprint(
@@ -1823,6 +1826,7 @@ def cron_weekly(
         api_key=api_key,
         dry_run=dry_run,
         baseline_store=make_baseline_store(),
+        direction_store=make_direction_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -1953,6 +1957,7 @@ def bootstrap_tenant(
             api_key=api_key,
             dry_run=False,
             baseline_store=make_baseline_store(),
+            direction_store=make_direction_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2144,6 +2149,7 @@ def worker(
             api_key=api_key,
             dry_run=False,
             baseline_store=make_baseline_store(),
+            direction_store=make_direction_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,

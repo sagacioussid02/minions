@@ -285,6 +285,9 @@ export type PlanItem = {
   // when the crew proposed it. null = the plan predates the stamp; the UI
   // shows no tag rather than guessing.
   origin: "instruction" | "crew" | null;
+  // Project direction (project-direction B5): the milestone the item serves;
+  // null = off-roadmap, or a plan made before any direction existed.
+  milestone: string | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -306,6 +309,12 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
       .optional()
       .catch(null)
       .transform((v) => v ?? null),
+    milestone: z
+      .string()
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => (v && v.trim() ? v.trim() : null)),
   }),
 );
 
@@ -320,6 +329,9 @@ export const StructuredSprintPlanSchema = z.object({
   // Meeting minutes from the multi-voice debate (Phase A). Empty list
   // for legacy / fallback paths.
   discussion: z.array(z.string()).optional().default([]),
+  // The direction version the plan was made against; null = none existed,
+  // so "off-roadmap" means nothing for this plan.
+  direction_version: z.number().nullable().optional().catch(null).transform((v) => v ?? null),
 });
 export type StructuredSprintPlan = z.infer<typeof StructuredSprintPlanSchema>;
 
