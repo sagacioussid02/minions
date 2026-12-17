@@ -140,6 +140,34 @@ def test_genuine_gate_failure_still_blocks(tmp_path: Path) -> None:
     assert report.failed_step.step == "build"
 
 
+def test_unusable_unshare_falls_back_instead_of_blocking_every_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Restricted containers and many CI runners ship an `unshare` binary
+    # that cannot create a namespace ("Operation not permitted"). A step
+    # wrapped in it never runs — the wrapper exits 1 with its own error,
+    # indistinguishable from a genuine gate failure. The sandbox must
+    # detect that and fall back, in any environment: this stub makes the
+    # condition deterministic everywhere.
+    repo = _init_repo(tmp_path)
+    bindir = _stub_tool(
+        tmp_path,
+        "unshare",
+        "echo 'unshare: unshare failed: Operation not permitted' >&2\nexit 1",
+    )
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    manifest = _manifest({"test": "true"})
+    report = run_preflight(patches=[], manifest=manifest, repo_clone=repo)
+    assert report.ok is True
+    assert [s.step for s in report.steps] == ["test"]
+    # The fallback must not mask real failures either.
+    manifest = _manifest({"build": "false", "test": "true"})
+    report = run_preflight(patches=[], manifest=manifest, repo_clone=repo)
+    assert report.ok is False
+    assert report.failed_step is not None
+    assert report.failed_step.step == "build"
+
+
 # ---------------------------------------------------------------------------
 # Gate-level: correction loop, loud failure, persistence.
 # ---------------------------------------------------------------------------

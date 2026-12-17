@@ -22,6 +22,7 @@ tool lookup.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
@@ -429,10 +430,10 @@ def _tail(text: str, max_lines: int = MAX_TAIL_LINES) -> str:
 def _apply_network_sandbox(command: str, *, posture: NetworkPosture, step: str) -> str:
     """Wrap ``command`` per the network posture.
 
-    ``deny``: try ``unshare -n`` on Linux; on macOS fall back to setting
-    proxy env vars to a black-hole port. The fallback is best-effort —
-    determined attackers can bypass it; the operator sees a WARN log so
-    they know the posture.
+    ``deny``: try ``unshare -n`` on Linux when it can actually create a
+    namespace here; otherwise fall back to setting proxy env vars to a
+    black-hole port. The fallback is best-effort — determined attackers
+    can bypass it; the operator sees a WARN log so they know the posture.
 
     ``allow_install_only``: deny applies to every step EXCEPT ``install``.
 
@@ -443,12 +444,44 @@ def _apply_network_sandbox(command: str, *, posture: NetworkPosture, step: str) 
     if posture == NetworkPosture.ALLOW_INSTALL_ONLY and step == "install":
         return command
     if shutil.which("unshare"):
-        # `unshare -n` drops network namespace. Available on Linux only.
-        return f"unshare -n bash -lc {shlex.quote(command)}"
-    logger.warning(
-        "preflight: network sandbox falling back to proxy-blackhole (no `unshare` available)"
-    )
+        if _unshare_usable(os.environ.get("PATH", "")):
+            # `unshare -n` drops network namespace. Available on Linux only.
+            return f"unshare -n bash -lc {shlex.quote(command)}"
+        logger.warning(
+            "preflight: network sandbox falling back to proxy-blackhole "
+            "(`unshare` present but cannot create a namespace in this environment)"
+        )
+    else:
+        logger.warning(
+            "preflight: network sandbox falling back to proxy-blackhole (no `unshare` available)"
+        )
     return f"HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 NO_PROXY= {command}"
+
+
+@functools.lru_cache(maxsize=8)
+def _unshare_usable(path_env: str) -> bool:
+    """Whether ``unshare -n`` can actually create a namespace here.
+
+    The binary existing is not enough: restricted containers and many CI
+    runners deny namespace creation ("Operation not permitted"), and a
+    step wrapped in a failing ``unshare`` never runs at all — the wrapper
+    exits 1 with its own error, which is indistinguishable from a genuine
+    gate failure downstream. Probe once per PATH (tests that stub PATH
+    re-probe) so the sandbox falls back instead of blocking every step.
+    """
+    exe = shutil.which("unshare", path=path_env)
+    if exe is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [exe, "-n", "true"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 # ---------------------------------------------------------------------------
