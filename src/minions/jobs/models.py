@@ -51,6 +51,9 @@ class JobKind(StrEnum):
     # Crew initiative (#337): the Manager and PE triage the project's signals
     # and file what the crew can take on by itself. Daily, opt-in per project.
     INITIATIVE = "initiative"
+    # Proposal lifecycle (#389): re-check a tenant's pending sprint proposals,
+    # withdraw one the repo no longer supports, nudge the owner when one ages.
+    PROPOSAL_CHECK = "proposal_check"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -144,6 +147,10 @@ def execute_sweep_key(tenant_id: UUID | str) -> str:
 
 def pr_sync_key(tenant_id: UUID | str) -> str:
     return f"{tenant_id}:{JobKind.PR_SYNC.value}"
+
+
+def proposal_check_key(tenant_id: UUID | str) -> str:
+    return f"{tenant_id}:{JobKind.PROPOSAL_CHECK.value}"
 
 
 def pr_review_key(tenant_id: UUID | str) -> str:

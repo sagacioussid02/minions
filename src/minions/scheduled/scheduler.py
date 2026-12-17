@@ -49,6 +49,7 @@ from minions.jobs.models import (
     initiative_key,
     pr_review_key,
     pr_sync_key,
+    proposal_check_key,
     ritual_key,
     site_sentry_key,
 )
@@ -64,6 +65,8 @@ SAFETY_NET_INTERVAL = timedelta(hours=1)
 SENTRY_PROBE_INTERVAL = timedelta(minutes=10)
 SENTRY_DISCOVER_INTERVAL = timedelta(hours=6)
 INITIATIVE_INTERVAL = timedelta(hours=24)
+# #389: how often a tenant's pending sprint proposals are re-checked.
+PROPOSAL_CHECK_INTERVAL = timedelta(hours=6)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 
@@ -409,6 +412,23 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 kind=JobKind.PR_REVIEW,
                 dedupe_key=pr_review_key(t.tenant_id),
                 due=(last_review.run_at + SAFETY_NET_INTERVAL) if last_review else now,
+                now=now,
+            )
+        # #389: a pending proposal parks planning for its project, so it gets a
+        # periodic re-check while it waits (and not once it is decided).
+        if any(
+            p.tenant_id == t.tenant_id and p.pending_proposal_sprint is not None
+            for p in inputs.projects
+        ):
+            last_check = store.last_finished(t.tenant_id, JobKind.PROPOSAL_CHECK)
+            _ensure(
+                store,
+                report,
+                tenant_id=t.tenant_id,
+                project=None,
+                kind=JobKind.PROPOSAL_CHECK,
+                dedupe_key=proposal_check_key(t.tenant_id),
+                due=(last_check.run_at + PROPOSAL_CHECK_INTERVAL) if last_check else now,
                 now=now,
             )
 

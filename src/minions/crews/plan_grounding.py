@@ -283,6 +283,11 @@ def negative_claim_reasons(sentence: str, profile: ProjectProfile | None) -> lis
     return out
 
 
+# Bump when the deterministic grounding rules change materially (#389). It is
+# stamped on every proposal, so a pending one minted by an older build says so.
+PLANNER_VERSION = "grounding-3"
+
+
 @dataclass
 class PlanFacts:
     """Facts beyond the profile that premises are checked against (#328).

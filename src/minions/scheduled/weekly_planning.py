@@ -22,7 +22,7 @@ from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
-from minions.crews.plan_grounding import FileLookup, PlanFacts, SprintFact
+from minions.crews.plan_grounding import PLANNER_VERSION, FileLookup, PlanFacts, SprintFact
 from minions.crews.planning import (
     PlanningNothingGroundedError,
     PlanningRefusedStaleError,
@@ -421,6 +421,10 @@ def run_weekly_planning(
                 )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
+                decision.__pydantic_extra__ = {
+                    **(decision.__pydantic_extra__ or {}),
+                    "planner_version": PLANNER_VERSION,
+                }
             except PlanningNothingGroundedError as nothing:
                 # #299 D3: say why there's no sprint, rather than propose
                 # work the engineer can't build.
