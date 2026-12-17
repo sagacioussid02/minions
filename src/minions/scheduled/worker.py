@@ -416,23 +416,40 @@ def make_execute_handler(
             report = execute([f"{job.tenant_id}:{p}" for p in projects])
         errored = [o for o in report.outcomes if o.status == "error"]
         if errored:
+            # #423: failures are reported per project — one segment per
+            # project, with the run's counts — never one concatenated
+            # line attributed to every project in the run.
             raise JobFailedError(
-                "; ".join(f"{o.project}: {o.reason or 'engineer run failed'}" for o in errored)
+                f"execute_approved failed for {len(errored)} project(s) "
+                f"(executed {report.executed}, skipped {report.skipped}, "
+                f"throttled {report.throttled}): "
+                + " | ".join(f"{o.project}: {o.reason or 'engineer run failed'}" for o in errored)
             )
         blocked = [o for o in report.outcomes if getattr(o, "blocked", False)]
         if blocked and report.executed == 0:
             # #410: every task that ran was stopped by a guardrail. That is not
             # a success, and "executed 0, skipped 1" hid it as one.
+            # #423: each project's segment carries its own diagnostic
+            # (claim, paths, step output); there is no "named claim" the
+            # message refers to without naming it.
             raise JobBlockedError(
                 "engineer run blocked, no PR opened: "
-                + "; ".join(f"{o.project}: {o.reason or 'guardrail blocked'}" for o in blocked)
-                + ". To unblock: fix the named claim in the task or re-plan it."
+                + " | ".join(
+                    f"{o.project}: {getattr(o, 'diagnostic', None) or o.reason or 'guardrail blocked'}"
+                    for o in blocked
+                )
+                + ". To unblock: fix the claim, path, or step named in each "
+                "project's diagnostic above, or re-plan that project."
             )
         summary = (
             f"executed {report.executed}, skipped {report.skipped}, throttled {report.throttled}"
         )
         if blocked:
-            summary += f", blocked {len(blocked)} ({'; '.join(o.reason or '' for o in blocked)})"
+            summary += (
+                f", blocked {len(blocked)} ("
+                + " | ".join(f"{o.project}: {o.reason or ''}" for o in blocked)
+                + ")"
+            )
         return summary
 
     return handle

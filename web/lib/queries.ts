@@ -1972,7 +1972,7 @@ export function sprintReviewState(input: {
       status: "needs_operator",
       label: "No PR opened",
       lastAction: noPrReason
-        ? `The engineer run stopped and opened no PR: ${noPrReason}. Fix the named claim or re-plan the task.`
+        ? `The engineer run stopped and opened no PR: ${noPrReason}. Use the diagnostic in the run's skip reason above \u2014 it names the claim, path, or step to fix \u2014 or re-plan the task.`
         : "The engineer run finished without opening a PR. Check Crew Jobs for the reason, then re-plan.",
       reviewers,
     };
