@@ -502,6 +502,18 @@ class GitHubClient:
         items = r.json()
         return items if isinstance(items, list) else []
 
+    def commit_before(self, *, branch: str, until: datetime) -> str | None:
+        """SHA of the newest commit on ``branch`` at or before ``until``. Read-only."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/commits",
+            params={"sha": branch, "until": until.isoformat(), "per_page": "1"},
+        )
+        items = r.json()
+        if not isinstance(items, list) or not items:
+            return None
+        return str(items[0]["sha"])
+
     def list_merged_pull_requests(
         self, *, base: str, since: datetime, until: datetime, limit: int = 20
     ) -> list[dict[str, Any]]:

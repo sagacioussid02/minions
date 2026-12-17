@@ -49,6 +49,7 @@ from minions.jobs.models import (
     initiative_key,
     pr_review_key,
     pr_sync_key,
+    progress_summary_key,
     proposal_check_key,
     ritual_key,
     site_sentry_key,
@@ -67,6 +68,7 @@ SENTRY_DISCOVER_INTERVAL = timedelta(hours=6)
 INITIATIVE_INTERVAL = timedelta(hours=24)
 # #389: how often a tenant's pending sprint proposals are re-checked.
 PROPOSAL_CHECK_INTERVAL = timedelta(hours=6)
+PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 
@@ -103,6 +105,10 @@ class ProjectInput:
     launch_counted: int | None = None
     launch_extended: bool = False
     launch_unexecuted_sprint: int | None = None
+    # project-direction A2: the newest crew merge, and the newest merge the
+    # project's "what changed" summary already covers.
+    newest_merge_at: datetime | None = None
+    summary_through_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -374,6 +380,26 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             max_attempts=2,
         )
 
+    for p in inputs.projects:
+        # A merge newer than the summary covers: rewrite it, at most every
+        # PROGRESS_SUMMARY_INTERVAL, so a burst of merges makes one call.
+        if p.newest_merge_at is None or (
+            p.summary_through_at is not None and p.summary_through_at >= p.newest_merge_at
+        ):
+            continue
+        last = store.last_finished(p.tenant_id, JobKind.PROGRESS_SUMMARY, p.project)
+        _ensure(
+            store,
+            report,
+            tenant_id=p.tenant_id,
+            project=p.project,
+            kind=JobKind.PROGRESS_SUMMARY,
+            dedupe_key=progress_summary_key(p.tenant_id, p.project),
+            due=(last.run_at + PROGRESS_SUMMARY_INTERVAL) if last else now,
+            now=now,
+            max_attempts=2,
+        )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -615,6 +641,17 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         postmerge = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT tenant_id, project, MAX((payload->>'merged_at')::timestamptz)
+            FROM engineer_runs
+            WHERE pr_state = 'merged' AND payload->>'merged_at' IS NOT NULL
+            GROUP BY tenant_id, project
+            """
+        )
+        newest_merge = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+        cur.execute("SELECT tenant_id, project, through_merged_at FROM project_summaries")
+        summary_through = {(r[0], r[1]): r[2] for r in cur.fetchall()}
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -638,6 +675,8 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 initiative_opt_in=initiative_opt_in(raw),
                 launch_counted=launch_counted(raw, launch_rows.get((tenant_id, name))),
                 launch_extended=raw.get("launch_extended") is True,
+                newest_merge_at=newest_merge.get((tenant_id, name)),
+                summary_through_at=summary_through.get((tenant_id, name)),
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
             )
         )

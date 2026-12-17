@@ -32,6 +32,7 @@ from minions.agents.roster import (
 )
 from minions.approval.service import resolve, submit_for_approval
 from minions.approval.store import DecisionStore
+from minions.baseline.store_factory import make_baseline_store
 from minions.config.portfolio import load_portfolio_config
 from minions.crews.engineer import run_engineer_crew
 from minions.crews.planning import run_planning_crew
@@ -130,6 +131,61 @@ initiative_app = typer.Typer(
 app.add_typer(initiative_app, name="initiative")
 launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
 app.add_typer(launch_app, name="launch")
+direction_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project direction: baselines, what changed, and the crew's direction.",
+)
+app.add_typer(direction_app, name="direction")
+
+
+@direction_app.command("backfill-baselines")
+def direction_backfill_baselines(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Rebuild a baseline for projects that predate baselines, from the repo
+    as it stood before their first sprint proposal. Read-only on GitHub."""
+    from datetime import datetime
+
+    from minions.baseline.backfill import backfill_baselines
+    from minions.db.connection import has_database_url, tenant_scope
+
+    manifests: dict[str, Manifest] = dict(load_active_manifests(PROJECTS_DIR))
+    if has_database_url():
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        manifests.update(load_tenant_manifests())
+    if project:
+        manifests = {k: m for k, m in manifests.items() if m.name == project}
+
+    def _first_proposal_at(m: Manifest) -> datetime | None:
+        def _read() -> datetime | None:
+            times = [
+                d.created_at
+                for d in _store().list_all()
+                if d.project == m.name and d.sprint_number is not None
+            ]
+            return min(times) if times else None
+
+        if m.tenant_id:
+            with tenant_scope(m.tenant_id):
+                return _read()
+        return _read()
+
+    def _open(m: Manifest) -> GitHubClient | None:
+        return _open_github_client(m, required=False)
+
+    results = backfill_baselines(
+        manifests,
+        make_baseline_store(),
+        open_github=_open,
+        first_proposal_at=_first_proposal_at,
+        dry_run=dry_run,
+    )
+    for key, what in results:
+        typer.echo(f"{key}: {what}")
+    if dry_run:
+        typer.echo("Dry run: nothing written. Re-run with --no-dry-run to write.")
 
 
 @launch_app.command("report")
@@ -1766,6 +1822,7 @@ def cron_weekly(
         notifier=_notifier(),
         api_key=api_key,
         dry_run=dry_run,
+        baseline_store=make_baseline_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -1895,6 +1952,7 @@ def bootstrap_tenant(
             notifier=_notifier(),
             api_key=api_key,
             dry_run=False,
+            baseline_store=make_baseline_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2048,6 +2106,7 @@ def worker(
         make_po_judgment_handler,
         make_pr_review_handler,
         make_pr_sync_handler,
+        make_progress_summary_handler,
         make_proposal_check_handler,
         make_scrum_handler,
         make_site_sentry_handler,
@@ -2084,6 +2143,7 @@ def worker(
             notifier=_notifier(),
             api_key=api_key,
             dry_run=False,
+            baseline_store=make_baseline_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2218,6 +2278,37 @@ def worker(
             open_github_client=lambda m: _open_github_client(m, required=False),
             manifests=manifests,
             decision_store=_store(),  # type: ignore[arg-type]
+        )
+
+    def _progress_summary(tenant_id: UUID, project: str) -> str:
+        """project-direction A2: rewrite the project's "what changed" points."""
+        from datetime import UTC, datetime
+
+        from minions.budget import evaluate as evaluate_budget
+        from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+        from minions.progress.llm import summary_call
+        from minions.progress.run import run_progress_summary
+        from minions.progress.store_factory import make_summary_store
+        from minions.sentry.tenant import load_tenant_manifest
+
+        m = load_tenant_manifest(tenant_id, project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {project}")
+        call = None
+        if not evaluate_budget(m).is_throttled:
+            try:
+                call = summary_call(tenant_id=str(tenant_id), project=m.name)
+            except Exception:  # noqa: BLE001 - no model: the fallback writes it
+                call = None
+        return run_progress_summary(
+            tenant_id=str(tenant_id),
+            project=m.name,
+            runs=make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(m.name),
+            store=make_summary_store(),
+            gh=_open_github_client(m, required=False),
+            call=call,
+            now=datetime.now(tz=UTC),
+            dry_run=False,
         )
 
     def _proposal_check(tenant_id: UUID) -> str:
@@ -2537,6 +2628,7 @@ def worker(
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
             JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+            JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
             JobKind.SITE_SENTRY: make_site_sentry_handler(
                 run=_site_sentry, run_deploy=_site_deploy_check
             ),
@@ -3550,6 +3642,45 @@ def _initiative_run(
         # kept even on a dry run, so HQ can say what was swept and found.
         lane_store=make_lane_sweep_store(),
     )
+
+
+@cron_app.command("progress-summary")
+def cron_progress_summary(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Rewrite each founder project's "what changed" points after new merges.
+    Tenant projects get this from the job worker. Dry run: no model call, no write."""
+    from datetime import UTC, datetime
+
+    from minions.budget import evaluate as evaluate_budget
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.progress.llm import summary_call
+    from minions.progress.run import run_progress_summary
+    from minions.progress.store_factory import make_summary_store
+
+    tenant = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tenant:
+        typer.echo("MINIONS_FOUNDER_TENANT_ID is not set; nothing to do.")
+        return
+    runs_store = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    for m in load_active_manifests(PROJECTS_DIR).values():
+        if project and m.name != project:
+            continue
+        call = None
+        if not dry_run and not evaluate_budget(m).is_throttled:
+            call = summary_call(tenant_id=tenant, project=m.name)
+        out = run_progress_summary(
+            tenant_id=tenant,
+            project=m.name,
+            runs=runs_store.list_by_project(m.name),
+            store=make_summary_store(),
+            gh=_open_github_client(m, required=False),
+            call=call,
+            now=datetime.now(tz=UTC),
+            dry_run=dry_run,
+        )
+        typer.echo(f"{m.name}: {out}")
 
 
 @cron_app.command("initiative")

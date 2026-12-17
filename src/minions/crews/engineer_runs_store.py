@@ -92,6 +92,11 @@ class EngineerRunRecord(BaseModel):
     followup_attempts: int = 0
     last_followup_at: datetime | None = None
 
+    # #428: preflight profile adjustments in play for this run (steps
+    # dropped as inapplicable to the project), rendered one per line.
+    # Empty for runs that predate the field.
+    preflight_adjustments: list[str] = Field(default_factory=list)
+
     # Set once the QA crew has posted a review comment on the PR.
     qa_review_posted_at: datetime | None = None
 
@@ -206,6 +211,7 @@ class EngineerRunStore:
             dry_run=result.dry_run,
             owner_agent_id=owner,
             pr_url_unverified=check_pr_url(result, project=project, repo=repo),
+            preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

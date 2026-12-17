@@ -28,10 +28,12 @@ project_baselines(
   profile, if no baseline exists. The profile already carries `has_tests`,
   `has_readme`, `has_ci` (#419), languages and package files; the stage comes
   from `ensure_stage`.
-- **Existing projects**: backfilled from the profile stored on the project's
-  earliest sprint proposal, `source = 'reconstructed'`. The card says
-  "Reconstructed from the first sprint proposal" so the owner knows it is not
-  a snapshot taken at onboarding. A field the old payload lacks is stored as
+- **Existing projects**: proposals do not store a profile, so the backfill
+  reads the repo itself: GitHub's file tree at the last commit on the default
+  branch before the project's first sprint proposal (read-only API calls),
+  through the same path rules the profile uses. `source = 'reconstructed'`.
+  The card says "Reconstructed from the repo before the first sprint
+  proposal". What a tree cannot show (the open-issue count then) is stored as
   unknown and not shown.
 - The baseline points ("TypeScript library; tests and a README; no CI") are
   rendered from `facts` by a pure function, not by a model.

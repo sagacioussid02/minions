@@ -3,20 +3,20 @@
 One PR per task, each based on `main`. The migration (task 0) is applied by
 the owner before any PR that needs it merges.
 
-- [ ] **0. Migration** (`0045_project_direction.sql`)
+- [x] **0. Migration** (`0045_project_direction.sql`)
   `project_baselines`, `project_summaries`, `project_directions` (tenant_id
   default, RLS like the other tenant tables); `jobs_kind_check` gains
   `progress_summary` and `direction_session`.
 
 ## A. What changed
 
-- [ ] **1. Baseline store and capture**
+- [x] **1. Baseline store and capture**
   3-file store; `weekly_planning` writes it from the first profile; a
   one-off backfill (`minions direction backfill-baselines`, dry run by
-  default) rebuilds it from each project's earliest proposal with source
-  `reconstructed`. Pure `baselinePoints(facts)` on the web. Depends on 0.
+  default) rebuilds it from the repo's GitHub tree at the last commit before
+  each project's first proposal, with source `reconstructed`. Pure `baselinePoints(facts)` on the web. Depends on 0.
 
-- [ ] **2. Progress summary job**
+- [x] **2. Progress summary job**
   3-file store; `progress_summary` job kind and handler (quiet success);
   scheduler queues it after a newer merge, at most once per 6 h;
   `classify_change_paths`; model writer fed titles and changed paths only
@@ -34,7 +34,7 @@ the owner before any PR that needs it merges.
 
 ## C. Who is asking
 
-- [ ] **4. Question attribution**
+- [x] **4. Question attribution**
   `team_of(role)` in `models/roles.py` and a generated web copy with a drift
   test; crew vs system rule (`asker_role` in `RoleName`); system process
   labels; optional `why` and `default_answer` on `QuestionRecord`; the
