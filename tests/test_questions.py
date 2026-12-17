@@ -82,7 +82,7 @@ def test_escalate_fires_notifier_and_marks_record(tmp_path: Path) -> None:
     assert len(notifier.text_calls) == 1
     subject, body = notifier.text_calls[0]
     assert "Demo" in subject
-    assert "engineer" in subject and "operator" in subject
+    assert "Engineer, Project team asks" in subject
     assert "manager unavailable" in body
     assert "Engineer crew failed twice on JSON truncation." in body
 

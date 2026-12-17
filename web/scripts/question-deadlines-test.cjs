@@ -25,6 +25,9 @@ function load(file, imports = {}) {
 
 const stub = new Proxy({}, { get: () => () => ({}) });
 const inbox = load("components/crew/QuestionsInbox.tsx", {
+    "@/lib/question-asker": load("lib/question-asker.ts", {
+      "./generated/role-teams.json": { default: require("../lib/generated/role-teams.json") },
+    }),
   react: { useState: () => ["", () => {}] },
   "next/link": { __esModule: true, default: () => null },
   "@tanstack/react-query": stub,
