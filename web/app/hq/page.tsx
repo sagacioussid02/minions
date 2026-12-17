@@ -28,6 +28,7 @@ import { AutonomyCard } from "@/components/home/AutonomyCard";
 import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
 import { ComingUp } from "@/components/home/ComingUp";
 import { loadUpcoming } from "@/lib/upcoming";
+import { projectRefs } from "@/lib/project-page";
 import { loadLaunchProgress, loadLedger, loadReviewQueue } from "@/lib/launch-home";
 import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -91,6 +92,8 @@ export default async function Home({
   // they cannot disagree about when the next standup is.
   const nowDate = new Date();
   const upcoming = await loadUpcoming(sql(), tenant, nowDate, 7);
+  // project-direction A3: each project's page (what changed). Best-effort.
+  const projects = await projectRefs(tenant.tenant_id).catch(() => []);
   const nextRituals = (upcoming?.items ?? [])
     .filter((i) => i.kind === "ritual" && i.at !== null)
     .slice(0, 2)
@@ -134,7 +137,21 @@ export default async function Home({
               waiting on you, and events newest first. */}
           <PresenceStrip initialAgents={agents} />
           <MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} />
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+            {projects.length > 0 && (
+              <nav aria-label="Your projects" className="flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-muted)]">
+                <span>What changed:</span>
+                {projects.map((p) => (
+                  <Link
+                    key={p.slug}
+                    href={`/hq/projects/${encodeURIComponent(p.slug)}`}
+                    className="font-medium text-[var(--text-primary)] hover:text-[var(--accent)] hover:underline"
+                  >
+                    {p.name}
+                  </Link>
+                ))}
+              </nav>
+            )}
             <Link
               href="/hq/projects/add"
               className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"

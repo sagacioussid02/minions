@@ -26,7 +26,7 @@ the owner before any PR that needs it merges.
   dropped, "all tests pass" is dropped, fallback labels from paths, burst of
   merges makes one job, dry run makes no call. Depends on 0.
 
-- [ ] **3. What changed card**
+- [x] **3. What changed card**
   On `/hq/projects/[slug]`: baseline, functional, non-functional, in
   progress, by the numbers; PR disclosure per point; empty and "Updating"
   states; Home project rows link to it. Read-time loaders tenant-scoped,
