@@ -359,3 +359,35 @@ def test_pr_review_is_materialized_with_pr_sync_and_never_without_open_prs() -> 
     store2 = FakeJobStore()
     materialize_jobs(store2, _inputs(tenants=[TenantInput(tenant_id=B)]), NOW)
     assert _active(store2, JobKind.PR_REVIEW, None) == []
+
+
+# ---- #389: a pending proposal gets a periodic re-check ---------------------------
+
+
+def test_a_pending_proposal_schedules_a_proposal_check() -> None:
+    from minions.jobs.fake import FakeJobStore
+    from minions.scheduled.scheduler import (
+        ProjectInput,
+        SchedulerInputs,
+        TenantInput,
+        materialize_jobs,
+    )
+
+    tid = UUID(int=7)
+    now = datetime(2026, 12, 17, tzinfo=UTC)
+
+    def kinds(pending: int | None) -> list[str]:
+        store = FakeJobStore()
+        inputs = SchedulerInputs(
+            projects=[
+                ProjectInput(
+                    tenant_id=tid, project="p", created_at=now, pending_proposal_sprint=pending
+                )
+            ],
+            tenants=[TenantInput(tenant_id=tid)],
+        )
+        materialize_jobs(store, inputs, now)
+        return sorted(j.kind.value for j in store.all())
+
+    assert "proposal_check" in kinds(3)
+    assert "proposal_check" not in kinds(None)

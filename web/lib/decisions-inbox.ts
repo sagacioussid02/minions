@@ -59,6 +59,17 @@ export function planItemsOf(raw: unknown): ApprovalPlanItem[] {
   return out;
 }
 
+/**
+ * How long an undecided proposal has waited, for its card (#389): nothing
+ * under an hour, hours up to two days, then days. A parked loop should be loud.
+ */
+export function waitingLabel(createdIso: string, nowMs: number): string | null {
+  const ms = nowMs - new Date(createdIso).getTime();
+  if (!Number.isFinite(ms) || ms < 60 * 60 * 1000) return null;
+  const hours = Math.floor(ms / (60 * 60 * 1000));
+  return hours < 48 ? `waiting ${hours}h` : `waiting ${Math.floor(hours / 24)}d`;
+}
+
 export async function listPendingApprovals(db: Sql, tenantId: string): Promise<ApprovalItem[]> {
   const rows = (await db`
     SELECT id::text AS decision_id, project,
