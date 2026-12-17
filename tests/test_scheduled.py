@@ -524,3 +524,50 @@ def test_a_failed_owner_notification_leaves_the_proposal_submitted_and_loud(
         assert decision.notification_error == "ConnectionError: Connection unexpectedly closed"
     events = [json.loads(line)["event"] for line in log.read_text().splitlines()]
     assert events.count("notification_failed") == 2
+
+
+# ---- #415: no repo profile, no plan ------------------------------------------
+
+
+def test_a_real_planning_run_fails_loudly_when_the_repo_cannot_be_read(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed: repository not found")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=store,
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+    )
+    assert report.submitted == 0
+    assert report.errored == 2
+    assert "could not read the repo" in (report.outcomes[0].error or "")
+    assert "clone failed" in (report.outcomes[0].error or "")
+    assert store.list_all() == []
+
+
+def test_a_dry_run_still_plans_without_a_profile(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+    )
+    assert report.submitted == 2

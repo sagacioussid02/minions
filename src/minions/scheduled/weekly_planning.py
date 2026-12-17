@@ -286,10 +286,42 @@ def run_weekly_planning(
             if open_github_client is not None and manifest.source.kind == "github":
                 gh = open_github_client(manifest)
             profile = None
+            profile_error: str | None = None
             try:
                 profile = build_profile(manifest, github_client=gh, dossier_store=dossier_store)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 profile = None
+                profile_error = f"{type(e).__name__}: {e}"[:300]
+            if profile is None and not dry_run:
+                # #415: a plan written without the repo's facts is a guess, and the
+                # owner cannot tell. Say the repo could not be read and plan nothing.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner",),
+                            tenant_id=manifest.tenant_id,
+                            extra={"reason": "repo_unreadable", "detail": profile_error},
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="error",
+                        error=(
+                            "could not read the repo, so no sprint was planned "
+                            f"(planning without its files and issues would be a guess): "
+                            f"{profile_error or 'no profile'}"
+                        ),
+                    )
+                )
+                continue
 
             # Launch projects are classified once, before the first plan
             # (always-busy-crew task 4). A no-op for everyone else.
