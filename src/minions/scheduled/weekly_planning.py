@@ -7,32 +7,48 @@ standard pipeline (Decision Store + notifier).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
-from minions.approval.service import submit_for_approval
+from minions.approval.service import NotificationError, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
-from minions.crews.planning import PlanningRefusedStaleError, run_planning_crew
+from minions.crews.plan_grounding import PLANNER_VERSION, FileLookup, PlanFacts, SprintFact
+from minions.crews.planning import (
+    PlanningNothingGroundedError,
+    PlanningRefusedStaleError,
+    PriorSprint,
+    run_planning_crew,
+)
 from minions.crews.security import attach_review as attach_security_review
 from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
+from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.models.question import QuestionRecord
 from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
+from minions.questions.outcomes import planning_notes
+from minions.war_room.priority import live_room_for
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.agile.store_factory import AgileStoreLike
+    from minions.baseline.store import BaselineStoreLike
+    from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
+    from minions.crews.plan_grounding import RefLookup
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
 
@@ -80,6 +96,107 @@ class WeeklyPlanningReport(BaseModel):
         return sum(1 for o in self.outcomes if o.status == "throttled")
 
 
+def _run_outcome(runs: EngineerRunStoreLike | None, decision_id: str) -> SprintFact:
+    """What an approved sprint's engineer run came to (#328)."""
+    run = None
+    if runs is not None:
+        with suppress(Exception):
+            run = runs.get(decision_id)
+    if run is None or not run.pr_url:
+        return "not_started"
+    state = (run.pr_state or "").lower()
+    if state == "merged":
+        return "shipped"
+    if state == "closed":
+        return "not_shipped"
+    return "in_progress"
+
+
+def _project_sprints(store: DecisionStore, manifest: Manifest) -> list[Decision]:
+    try:
+        decisions = store.list_all()
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read prior sprints for %s", manifest.name, exc_info=True)
+        return []
+    return [
+        d
+        for d in decisions
+        if d.project == manifest.name
+        and d.tenant_id == manifest.tenant_id
+        and d.sprint_number is not None
+        and "[DRY RUN]" not in d.summary
+    ]
+
+
+def sprint_facts(
+    store: DecisionStore, manifest: Manifest, runs: EngineerRunStoreLike | None = None
+) -> dict[int, SprintFact]:
+    """What became of every prior sprint of the project, for the grounding
+    check on sprint citations (#328). The newest record per number wins."""
+    facts: dict[int, SprintFact] = {}
+    for d in sorted(_project_sprints(store, manifest), key=lambda d: d.created_at):
+        n = int(d.sprint_number or 0)
+        if d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED):
+            facts[n] = _run_outcome(runs, str(d.id))
+        elif d.status is DecisionStatus.PENDING:
+            facts[n] = "pending"
+        elif d.status in (DecisionStatus.REJECTED, DecisionStatus.TIMED_OUT):
+            facts.setdefault(n, "rejected")
+    return facts
+
+
+def recent_approved_sprints(
+    store: DecisionStore,
+    manifest: Manifest,
+    *,
+    limit: int = 3,
+    runs: EngineerRunStoreLike | None = None,
+) -> list[PriorSprint]:
+    """Item titles of the project's latest approved or executed sprints (#229),
+    with what became of each (#328).
+
+    The planner gets them as "don't re-propose", and is told which shipped
+    and which shipped nothing. Best effort: an unreadable store means
+    planning goes ahead without them.
+    """
+    approved = sorted(
+        (
+            d
+            for d in _project_sprints(store, manifest)
+            if d.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
+        ),
+        key=lambda d: d.sprint_number or 0,
+        reverse=True,
+    )[:limit]
+    out: list[PriorSprint] = []
+    for d in approved:
+        plan = d.structured_plan
+        titles = (
+            [
+                item.title
+                for section in (plan.features, plan.bugs, plan.tech_debt, plan.ops, plan.docs)
+                for item in section
+            ]
+            if plan is not None
+            else []
+        )
+        out.append(PriorSprint(int(d.sprint_number or 0), titles, _run_outcome(runs, str(d.id))))
+    return out
+
+
+def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
+    """A file's text on the default branch, for file-content claims (#328)."""
+    read = getattr(gh, "get_text_file", None)
+    if read is None:
+        return None
+
+    def lookup(path: str) -> str | None:
+        text = read(path=path, branch=branch)
+        return text if isinstance(text, str) else None
+
+    return lookup
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -98,6 +215,10 @@ def run_weekly_planning(
     sprints_path: Path | None = None,
     memory_store: AgentMemoryStoreLike | None = None,
     dossier_store: DossierStoreLike | None = None,
+    source_job_id: str | None = None,
+    question_outcomes: Callable[[Manifest], list[QuestionRecord]] | None = None,
+    engineer_runs_store: EngineerRunStoreLike | None = None,
+    baseline_store: BaselineStoreLike | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -157,11 +278,7 @@ def run_weekly_planning(
                         PlanningOutcome(
                             project=name,
                             status="throttled",
-                            error=(
-                                f"budget {bstate.state} "
-                                f"({bstate.fraction * 100:.0f}% of "
-                                f"${bstate.monthly_cap_usd:.2f}/mo)"
-                            ),
+                            error=f"budget {bstate.state} ({bstate.describe()})",
                             budget_fraction=bstate.fraction,
                         )
                     )
@@ -171,10 +288,81 @@ def run_weekly_planning(
             if open_github_client is not None and manifest.source.kind == "github":
                 gh = open_github_client(manifest)
             profile = None
+            profile_error: str | None = None
             try:
                 profile = build_profile(manifest, github_client=gh, dossier_store=dossier_store)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 profile = None
+                profile_error = f"{type(e).__name__}: {e}"[:300]
+            if profile is None and not dry_run:
+                # #415: a plan written without the repo's facts is a guess, and the
+                # owner cannot tell. Say the repo could not be read and plan nothing.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner",),
+                            tenant_id=manifest.tenant_id,
+                            extra={"reason": "repo_unreadable", "detail": profile_error},
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="error",
+                        error=(
+                            "could not read the repo, so no sprint was planned "
+                            f"(planning without its files and issues would be a guess): "
+                            f"{profile_error or 'no profile'}"
+                        ),
+                    )
+                )
+                continue
+
+            # Launch projects are classified once, before the first plan
+            # (always-busy-crew task 4). A no-op for everyone else.
+            from minions.launch.onboard import brief_guidance, ensure_stage, needs_brief
+
+            manifest = ensure_stage(manifest, gh=gh)
+            if baseline_store is not None and profile is not None and not dry_run:
+                # project-direction A1: the first profile is the project's
+                # starting point. Written once; a no-op on every later run.
+                from minions.baseline.capture import capture_from_profile
+
+                capture_from_profile(baseline_store, manifest, profile)
+            if needs_brief(manifest):
+                # A fresh repo has nothing to ground a plan in but the owner's
+                # words. Ask, rather than invent the goal.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner",),
+                            tenant_id=manifest.tenant_id,
+                            extra={"reason": "needs_launch_brief"},
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="skipped",
+                        error="fresh project needs a launch brief before the crew can plan",
+                        profile_summary=_summarize_profile(profile),
+                    )
+                )
+                continue
 
             # Bump the per-project sprint counter — first call returns 0
             # (Sprint 0), subsequent calls 1, 2, 3, … Failures here are
@@ -189,18 +377,96 @@ def run_weekly_planning(
                 except Exception:  # noqa: BLE001
                     sprint_number = None
 
+            planning_manifest = manifest
+            if question_outcomes is not None:
+                # question-deadlines D5b: answers, crew decisions and drops
+                # reach the plan as guidance, behind the normal approval gate.
+                try:
+                    notes = planning_notes(
+                        question_outcomes(manifest), manifest.name, datetime.now(UTC)
+                    )
+                except Exception:  # noqa: BLE001 - planning goes ahead without them
+                    notes = ""
+                if notes:
+                    merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
+                    planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
+            brief = brief_guidance(manifest)
+            launch = None
+            if manifest.launch_eligible:
+                from minions.launch.mode import planning_directive, settings_for_manifest
+
+                with suppress(Exception):
+                    launch = settings_for_manifest(manifest, store.list_all())
+                if launch is not None:
+                    directive = planning_directive(launch, stage=manifest.stage)
+                    brief = "\n\n".join(x for x in (directive, brief) if x)
+            if brief:
+                merged = "\n\n".join(x for x in (planning_manifest.planning_guidance, brief) if x)
+                planning_manifest = planning_manifest.model_copy(
+                    update={"planning_guidance": merged}
+                )
             try:
                 decision = run_planning_crew(
-                    manifest,
+                    planning_manifest,
                     dry_run=dry_run,
                     api_key=api_key,
                     profile=profile,
                     sprint_number=sprint_number,
+                    recent_sprints=recent_approved_sprints(
+                        store, manifest, runs=engineer_runs_store
+                    ),
+                    ref_lookup=_ref_lookup(gh),
+                    max_items=launch.max_plan_items if launch is not None else None,
+                    exempt_small=launch is not None and manifest.stage == "fresh",
+                    # #328: premises are checked against what prior sprints
+                    # came to and what the repo's files say.
+                    plan_facts=PlanFacts(
+                        sprints=sprint_facts(store, manifest, engineer_runs_store),
+                        read_file=_file_lookup(gh, manifest.source.default_branch),
+                    ),
+                    # #178: a live war room on this project steers the plan.
+                    war_room=live_room_for(manifest.name, manifest.tenant_id),
                 )
                 decision.tenant_id = manifest.tenant_id
+                decision.source_job_id = source_job_id
+                decision.__pydantic_extra__ = {
+                    **(decision.__pydantic_extra__ or {}),
+                    "planner_version": PLANNER_VERSION,
+                }
+            except PlanningNothingGroundedError as nothing:
+                # #299 D3: say why there's no sprint, rather than propose
+                # work the engineer can't build.
+                with suppress(Exception):
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_skipped",
+                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id="",
+                            agents=("product_owner", "principal_engineer", "manager"),
+                            tenant_id=manifest.tenant_id,
+                            extra={
+                                "sprint_number": sprint_number,
+                                "dropped": [d[:200] for d in nothing.dropped[:8]],
+                            },
+                        ),
+                        path=activity_log_path,
+                    )
+                outcomes.append(
+                    PlanningOutcome(
+                        project=name,
+                        status="skipped",
+                        error="nothing grounded to plan: " + "; ".join(nothing.dropped)[:500],
+                        profile_summary=_summarize_profile(profile),
+                    )
+                )
+                continue
             except PlanningRefusedStaleError as refused:
                 # Plant the queued-discovery decision so the next cron-discovery
                 # sweep picks it up; record an outcome and move on.
+                refused.queued.tenant_id = manifest.tenant_id
                 with suppress(Exception):
                     store.save(refused.queued)
                 outcomes.append(
@@ -227,7 +493,29 @@ def run_weekly_planning(
             if should_security_review(decision) and api_key is not None:
                 with suppress(Exception):
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
-            submit_for_approval(decision, store=store, notifier=notifier)
+            notify_error: str | None = None
+            try:
+                submit_for_approval(decision, store=store, notifier=notifier)
+            except NotificationError as e:
+                # #226: the proposal is saved and waiting; only the owner's
+                # notification failed (after retries). Finish as submitted,
+                # and make the failure loud instead of failing the run.
+                notify_error = f"owner notification FAILED: {e.cause}"
+                append(
+                    ActivityEntry(
+                        timestamp=datetime.now(tz=UTC),
+                        event="notification_failed",
+                        run_id=f"notify-{decision.id}",
+                        crew="weekly_planning",
+                        project=manifest.name,
+                        decision_id=str(decision.id),
+                        agents=("manager",),
+                        error=str(e.cause)[:500],
+                        tenant_id=manifest.tenant_id,
+                        extra={"sprint_number": decision.sprint_number},
+                    ),
+                    path=activity_log_path,
+                )
             if memory_store is not None:
                 with suppress(Exception):
                     for role in ("product_owner", "principal_engineer", "manager"):
@@ -278,6 +566,7 @@ def run_weekly_planning(
                     project=name,
                     status="submitted",
                     decision_id=str(decision.id),
+                    error=notify_error,
                     profile_summary=_summarize_profile(profile),
                 )
             )
@@ -286,6 +575,14 @@ def run_weekly_planning(
 
     finished = datetime.now(tz=UTC).isoformat()
     return WeeklyPlanningReport(started_at=started, finished_at=finished, outcomes=outcomes)
+
+
+def _ref_lookup(gh: object | None) -> RefLookup | None:
+    """``#N`` -> its state on GitHub, for the plan's grounding check (#299)."""
+    state = getattr(gh, "ref_state", None)
+    if state is None:
+        return None
+    return cast("RefLookup", state)
 
 
 def _summarize_profile(profile: ProjectProfile | None) -> str | None:

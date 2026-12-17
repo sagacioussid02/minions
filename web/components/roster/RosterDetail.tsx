@@ -1,7 +1,13 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { type AgentProfile, type AgentState, type Task } from "@/lib/schemas";
 import { roleShortLabel } from "@/lib/roles";
+import { WorkList } from "@/components/agents/WorkList";
+import type { WorkLine } from "@/lib/agent-work";
+import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
+import { Avatar } from "@/components/Avatar";
+import { presenceLine, presenceStrip } from "@/lib/lively-home";
 
 const TIER_BADGE: Record<string, string> = {
   executive: "border-amber-400/40 text-amber-200",
@@ -23,11 +29,24 @@ export function RosterDetail({
   agent,
   tasks,
   profile,
+  work,
 }: {
   agent: AgentState;
   tasks: Task[];
   profile?: AgentProfile | null;
+  work: WorkLine[];
 }) {
+  const [chatOpen, setChatOpen] = useState(false);
+  // The same presence sentence the Home strip and roster cards show —
+  // what this member is doing right now, in plain words (#347 Phase 3).
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+  const presence = presenceStrip([agent])[0];
+  const displayName = agent.display_name?.trim() || roleShortLabel(agent.role);
+
   const inFlightTasks = tasks.filter(
     (t) => t.status === "in_progress" || t.status === "review"
   );
@@ -40,7 +59,9 @@ export function RosterDetail({
       {/* Header card */}
       <section className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
         <div className="flex items-start justify-between gap-4">
-          <div>
+          <div className="flex items-start gap-4">
+            <Avatar seed={agent.id} size={64} label={displayName} />
+            <div>
             <div className="text-2xl font-semibold text-[var(--text-primary)]">
               {agent.display_name?.trim() || roleShortLabel(agent.role)}
             </div>
@@ -48,8 +69,28 @@ export function RosterDetail({
               {roleShortLabel(agent.role)} ·{" "}
               {agent.project ?? "portfolio"}
             </div>
+            {presence && (
+              <p className="mt-2 text-sm text-[var(--text-primary)]">
+                {presenceLine(presence, nowMs)}
+                {presence.run && presence.status === "running" && !presence.errored && (
+                  <span className="text-[var(--text-muted)]">
+                    {" "}
+                    · since {new Date(presence.run.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                  </span>
+                )}
+              </p>
+            )}
             <div className="mt-2 font-mono text-[10px] text-[var(--text-muted)]">
               {agent.id}
+            </div>
+            <button
+              type="button"
+              onClick={() => setChatOpen(true)}
+              className="mt-3 rounded border border-[var(--accent)]/40 bg-[var(--surface-2)] px-3 py-1 text-xs text-[var(--accent)] transition hover:bg-[var(--accent)]/10"
+              aria-label={`Talk to ${displayName}`}
+            >
+              Talk to {displayName}
+            </button>
             </div>
           </div>
           <div className="flex flex-col items-end gap-2">
@@ -58,9 +99,11 @@ export function RosterDetail({
             >
               {agent.role_tier}
             </span>
-            <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
-              {agent.tier}
-            </span>
+            {agent.tier !== "unknown" && (
+              <span className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--text-muted)]">
+                {agent.tier}
+              </span>
+            )}
             {agent.in_flight ? (
               <span className="flex items-center gap-1 text-xs text-emerald-300">
                 <span className="relative inline-flex size-2">
@@ -191,6 +234,13 @@ export function RosterDetail({
         )}
       </section>
 
+      <section className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
+        <h2 className="mb-3 font-mono text-sm uppercase tracking-wider text-[var(--text-muted)]">
+          work
+        </h2>
+        <WorkList work={work} />
+      </section>
+
       {/* Recent activity */}
       <section className="rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
         <h2 className="mb-3 font-mono text-sm uppercase tracking-wider text-[var(--text-muted)]">
@@ -231,6 +281,10 @@ export function RosterDetail({
           </ul>
         )}
       </section>
+
+      {chatOpen && (
+        <AgentChatPanel agent={agent} onClose={() => setChatOpen(false)} />
+      )}
     </div>
   );
 }

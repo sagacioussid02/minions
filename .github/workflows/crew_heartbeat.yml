@@ -5,7 +5,8 @@ name: Crew heartbeat
 
 on:
   schedule:
-    - cron: '30 13 * * 1'   # budget: weekly (Mon)
+    - cron: '30 13 * * 1'   # Existing availability heartbeat, Monday
+    - cron: '0 17 * * 3'    # Check Scrum after its 2-hour grace window
   workflow_dispatch: {}
 
 concurrency:

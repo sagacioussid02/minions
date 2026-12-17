@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Literal
 
@@ -107,3 +109,151 @@ def resolve_tier(
     if cadence == "v0_frugal":
         return V0_FRUGAL_OVERRIDE[role]
     return TARGET_TIER[role]
+
+
+# --- Model registry: ROLE -> provider + model ID, env-overridable -----------
+
+#: Prefix for the per-role environment override, e.g. ``MODEL_ENGINEER``.
+MODEL_ENV_PREFIX = "MODEL_"
+
+_TIER_BY_NAME: dict[str, ModelTier] = {
+    "haiku": ModelTier.HAIKU,
+    "sonnet": ModelTier.SONNET,
+    "opus": ModelTier.OPUS,
+}
+
+
+def tier_from_name(name: str) -> ModelTier | None:
+    """Map a tier nickname (``haiku``/``sonnet``/``opus``) to its tier, or None."""
+    return _TIER_BY_NAME.get(name.strip().lower())
+
+
+def model_env_var(role: Role) -> str:
+    """Environment variable that overrides one role's model, e.g. ``MODEL_ENGINEER``."""
+    return f"{MODEL_ENV_PREFIX}{role.value.upper()}"
+
+
+def resolve_model_id(
+    role: Role,
+    cadence: CadenceProfile = "v0_frugal",
+    overrides: dict[Role, ModelTier] | None = None,
+    tier: ModelTier | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Anthropic model ID a role actually runs on.
+
+    Precedence: ``MODEL_<ROLE>`` env var > explicit ``tier`` (e.g. the
+    manifest-resolved tier already on a ``MinionAgent``) > per-role
+    ``overrides`` > cadence profile > target spec.
+
+    The env value is either a tier nickname (``haiku``/``sonnet``/``opus``)
+    or a full model ID (e.g. ``claude-sonnet-4-6``), passed through verbatim.
+    A blank env value is ignored.
+
+    Defaults preserve current behavior exactly — this is a refactor, not a
+    model swap.
+    """
+    source = os.environ if env is None else env
+    raw = (source.get(model_env_var(role)) or "").strip()
+    if raw:
+        named = tier_from_name(raw)
+        return named.value if named is not None else raw
+    if tier is not None:
+        return tier.value
+    return resolve_tier(role, cadence=cadence, overrides=overrides).value
+
+
+# --- Teams and titles: who a crew member is, for the owner (project-direction C2)
+
+
+class Team(StrEnum):
+    """The layer a role sits in, as the owner sees it."""
+
+    LEADERSHIP = "leadership"
+    PLATFORM = "platform"
+    PROJECT = "project"
+    AUDIT = "audit"
+    SPECIALISTS = "specialists"
+
+
+TEAM_LABELS: dict[Team, str] = {
+    Team.LEADERSHIP: "Leadership",
+    Team.PLATFORM: "Platform team",
+    Team.PROJECT: "Project team",
+    Team.AUDIT: "Audit team",
+    Team.SPECIALISTS: "Specialists",
+}
+
+TEAM_OF: dict[Role, Team] = {
+    Role.CEO: Team.LEADERSHIP,
+    Role.CTO: Team.LEADERSHIP,
+    Role.MD: Team.LEADERSHIP,
+    Role.ORG_OWNER: Team.LEADERSHIP,
+    Role.CLOUD_DEVOPS: Team.PLATFORM,
+    Role.DEVSECOPS: Team.PLATFORM,
+    Role.TEAM_ARCHITECT: Team.PLATFORM,
+    Role.PRODUCT_OWNER: Team.PROJECT,
+    Role.MANAGER: Team.PROJECT,
+    Role.PRINCIPAL: Team.PROJECT,
+    Role.TTL: Team.PROJECT,
+    Role.SR_ENGINEER: Team.PROJECT,
+    Role.ENGINEER: Team.PROJECT,
+    Role.INTERN: Team.PROJECT,
+    Role.SR_DEVOPS: Team.PROJECT,
+    Role.SECURITY_CHAMPION: Team.PROJECT,
+    Role.CHIEF_AUDITOR: Team.AUDIT,
+    Role.PROCESS_AUDITOR: Team.AUDIT,
+    Role.CODE_AUDITOR: Team.AUDIT,
+    Role.COST_AUDITOR: Team.AUDIT,
+    Role.DEVILS_ADVOCATE: Team.AUDIT,
+    Role.QA_ENGINEER: Team.SPECIALISTS,
+    Role.TEST_ARCHITECT: Team.SPECIALISTS,
+    Role.PERFORMANCE_ENGINEER: Team.SPECIALISTS,
+    Role.DATA_ENGINEER: Team.SPECIALISTS,
+    Role.DOCUMENTATION_ENGINEER: Team.SPECIALISTS,
+}
+
+ROLE_TITLES: dict[Role, str] = {
+    Role.CEO: "CEO",
+    Role.CTO: "CTO",
+    Role.MD: "Managing Director",
+    Role.ORG_OWNER: "Org Owner",
+    Role.CLOUD_DEVOPS: "Cloud DevOps",
+    Role.DEVSECOPS: "DevSecOps",
+    Role.TEAM_ARCHITECT: "Team Architect",
+    Role.PRODUCT_OWNER: "Product Owner",
+    Role.MANAGER: "Engineering Manager",
+    Role.PRINCIPAL: "Principal Engineer",
+    Role.TTL: "Tech Team Lead",
+    Role.SR_ENGINEER: "Senior Engineer",
+    Role.ENGINEER: "Engineer",
+    Role.INTERN: "Intern",
+    Role.SR_DEVOPS: "Senior DevOps",
+    Role.SECURITY_CHAMPION: "Security Champion",
+    Role.CHIEF_AUDITOR: "Chief Auditor",
+    Role.PROCESS_AUDITOR: "Process Auditor",
+    Role.CODE_AUDITOR: "Code Auditor",
+    Role.COST_AUDITOR: "Cost Auditor",
+    Role.DEVILS_ADVOCATE: "Devil's Advocate",
+    Role.QA_ENGINEER: "QA Engineer",
+    Role.TEST_ARCHITECT: "Test Architect",
+    Role.PERFORMANCE_ENGINEER: "Performance Engineer",
+    Role.DATA_ENGINEER: "Data Engineer",
+    Role.DOCUMENTATION_ENGINEER: "Documentation Engineer",
+}
+
+
+def crew_role(value: str) -> Role | None:
+    """The crew role a raw role string names, or None (a system process)."""
+    try:
+        return Role(value)
+    except ValueError:
+        return None
+
+
+def role_teams_document() -> dict[str, dict[str, str]]:
+    """The copy the web reads (``web/lib/generated/role-teams.json``)."""
+    return {
+        role.value: {"title": ROLE_TITLES[role], "team": TEAM_LABELS[TEAM_OF[role]]}
+        for role in Role
+    }

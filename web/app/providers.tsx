@@ -4,8 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 
 /**
- * Client-side root. Wraps every page in a TanStack Query client with a
- * 3-second poll on stale data — Sprint 6 will replace polling with SSE.
+ * Client-side root. Wraps every page in a TanStack Query client that polls
+ * twice a minute by default. Every poll reads from the database, which bills
+ * by the bytes it sends, so a query that needs to be fresher has to say so.
  */
 export function Providers({ children }: { children: React.ReactNode }) {
   const [client] = useState(
@@ -14,8 +15,8 @@ export function Providers({ children }: { children: React.ReactNode }) {
         defaultOptions: {
           queries: {
             // Initial load is RSC; this only takes over after hydration.
-            staleTime: 2_500,
-            refetchInterval: 3_000,
+            staleTime: 10_000,
+            refetchInterval: 30_000,
             refetchOnWindowFocus: false,
           },
         },
