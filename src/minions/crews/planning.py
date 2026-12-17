@@ -327,7 +327,7 @@ def run_planning_crew(
             )
         # #328: the premise prose around the items (goal, risks, discussion)
         # is checked against the same facts.
-        composition_violations.extend(premise_violations(structured_plan, plan_facts))
+        composition_violations.extend(premise_violations(structured_plan, plan_facts, profile))
         if war_room is not None:
             composition_violations.extend(label_violations(structured_plan, war_room))
     if composition_violations:
@@ -393,7 +393,7 @@ def run_planning_crew(
                     "item(s) dropped as ungrounded, see the note)"
                 }
             )
-    structured_plan, premise_notes = drop_ungrounded_premises(structured_plan, plan_facts)
+    structured_plan, premise_notes = drop_ungrounded_premises(structured_plan, plan_facts, profile)
     if premise_notes:
         logger.warning("ungrounded premises for %s: %s", project, "; ".join(premise_notes))
     war_room_notes: list[str] = []
