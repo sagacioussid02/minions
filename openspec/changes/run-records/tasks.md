@@ -5,7 +5,7 @@ One PR per task, based on `main`.
 - [x] **0. Migration** `runs`, `run_events`, `cost_log.run_id`, `jobs.run_id`. Includes
   CHECK constraints for the state rules, RLS, grants and indexes (tenant + project + state;
   `parent_id`; `cost_log.run_id`). Add both tables to SCOPED_TABLES.
-- [ ] **1. Store and API** `src/minions/runs/` (model, JSON store, Postgres store, factory,
+- [x] **1. Store and API** `src/minions/runs/` (model, JSON store, Postgres store, factory,
   `api.py` with `run_scope`, `current_run`, `step`, `wait`, `resume`, `adjust`, `fail`).
   A store error never breaks the work. Unit tests for the state rules.
 - [ ] **2. Worker and cost** Every claimed job opens a `job` run, and retries are events on
