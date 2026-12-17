@@ -18,9 +18,12 @@ the owner before any PR that needs it merges.
 
 - [ ] **2. Progress summary job**
   3-file store; `progress_summary` job kind and handler (quiet success);
-  scheduler queues it after a newer merge, at most once per 6 h; model
-  writer with the citation check and the 5-point cap; the deterministic
-  fallback. Tests: dropped uncited points, fallback grouping, burst of
+  scheduler queues it after a newer merge, at most once per 6 h;
+  `classify_change_paths`; model writer fed titles and changed paths only
+  (no PR bodies); checks for citations, area backed by path classes, banned
+  status words and named paths; 5-point cap; the path-labelled fallback.
+  Tests: a "CI green" body never reaches the writer, an unbacked CI point is
+  dropped, "all tests pass" is dropped, fallback labels from paths, burst of
   merges makes one job, dry run makes no call. Depends on 0.
 
 - [ ] **3. What changed card**

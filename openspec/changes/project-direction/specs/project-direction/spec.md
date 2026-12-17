@@ -39,6 +39,26 @@ that does not SHALL be dropped.
 - **WHEN** a project has no merged crew PR
 - **THEN** the card says nothing has merged yet and what is waiting
 
+### Requirement: Points rest on the diff, not on what a PR says about itself
+The summary writer SHALL NOT read PR bodies. Each point SHALL carry an area
+(behaviour, tests, CI, docs, dependencies, security, config) that the cited
+PRs' changed paths back; a point whose area no cited PR's paths back SHALL be
+dropped. A point SHALL NOT claim a status or outcome (passing, green,
+faster, coverage figures). A file path a point names SHALL be among the
+cited PRs' changed paths.
+
+#### Scenario: Body claims CI is green
+- **WHEN** a merged PR's body says "CI green" and it changed no workflow file
+- **THEN** the writer never sees the body, and a point saying CI was added or fixed, citing only that PR, is dropped
+
+#### Scenario: Status word
+- **WHEN** the model writes "All tests now pass (#12)"
+- **THEN** the point is dropped
+
+#### Scenario: Fallback labels from paths
+- **WHEN** the fallback writes a point for a PR that changed only test files
+- **THEN** the point is labelled as a tests change, whatever its title says
+
 ### Requirement: The summary is brief
 The card SHALL show at most 3 baseline points, 5 functional points, 5
 non-functional points, 2 in-progress points and one numbers line. Each
@@ -51,8 +71,8 @@ change point SHALL expand to the PRs behind it.
 ### Requirement: The summary is written after merges, not on view
 A summary SHALL be regenerated only after a merge newer than the one it
 covers, at most once per project every 6 hours. When the model cannot run,
-a deterministic fallback SHALL write the points from PR titles grouped by
-item kind. A summary older than the newest merge SHALL be shown as updating.
+a deterministic fallback SHALL write the points, labelled by each PR's
+changed-path classes and quoting its title. A summary older than the newest merge SHALL be shown as updating.
 
 #### Scenario: Burst of merges
 - **WHEN** five PRs merge within an hour

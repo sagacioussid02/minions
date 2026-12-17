@@ -49,23 +49,45 @@ project_summaries(
 )
 ```
 
-**Source of truth: merged PRs only.** Input is the project's engineer runs
-with `pr_state = 'merged'`: PR number, title, the first 1,500 characters of
-the body, changed file paths with line counts, and the plan item's kind
-(feature, bug, tech debt, docs, security) when the run has one. Plans,
-proposals and transcripts are never input; they have been wrong about repos
-(#415, #419).
+**Source of truth: merged PRs, read from the diff, not the description.**
+Input per merged crew PR (engineer runs with `pr_state = 'merged'`): PR
+number, title, the changed file paths with added and removed line counts
+(read from GitHub at summary time), and the plan item's kind when the run has
+one. **PR bodies are never input**: a body is written by the same crew whose
+work is being summarized, and one has already claimed "CI green" when it was
+not. Plans, proposals and transcripts are never input either (#415, #419).
+Titles are input but untrusted: they are hints for wording, and every check
+below rests on the paths.
+
+**Path classes.** A pure function, `classify_change_paths`, puts each changed
+path in one class: `code`, `tests` (`is_test_path`, #419), `ci` (workflow and
+pipeline files), `docs` (Markdown, `docs/`), `deps` (manifests and lock
+files) or `config`. A PR's classes are the set over its paths.
 
 **Writer.** A Haiku-tier call with a JSON schema: two lists of points, each
-point at most 140 characters, plain language about behaviour, citing the PRs
-it rests on. Then a deterministic check:
-- A point that cites no PR, or a PR not in the input, is dropped.
-- Lists are cut to 5. Points are kept in the model's order.
-- If the call fails, the budget is out, or the run is a dry run, the
-  **fallback** writes the points: merged PR titles grouped by item kind
-  (feature and bug are functional; everything else is non-functional),
-  newest first. The card says nothing different: the fallback is a correct,
-  if plainer, summary.
+`{text, prs, area}`, at most 140 characters, describing what was changed,
+not claimed outcomes. `area` is one of `behaviour`, `tests`, `ci`, `docs`,
+`deps`, `security`, `config`. Then a deterministic check; a point that fails
+any rule is dropped:
+- It cites at least one PR, and only PRs in the input.
+- Its `area` is backed by a cited PR's path classes: `tests` needs `tests`,
+  `ci` needs `ci`, `docs` needs `docs`, `deps` needs `deps`, `behaviour`
+  needs `code`, `config` needs `config`, `security` needs `code`, `deps` or
+  `config`. "CI now runs the tests" with no workflow file in the cited PRs
+  is dropped.
+- It makes no status or outcome claim: no "green", "passing", "all tests
+  pass", "fixed all", "no more", "faster", coverage or other percentages.
+  Nothing in the input can back those, so the writer may not say them.
+- Any file path it names is among the cited PRs' changed paths.
+- Lists are cut to 5, in the model's order. Functional = `behaviour`;
+  non-functional = everything else.
+
+**Fallback.** If the call fails, the budget is out, the run is a dry run, or
+the check leaves a list empty while there are PRs for it, the fallback writes
+that list: one point per PR, newest first, labelled by its path classes, not
+its title ("Tests and code changed: Add currency formatting (#12)"). The
+area label is a fact from the diff; the title is quoted as the PR's own name,
+not asserted as an outcome.
 
 **When it runs.** New job kind `progress_summary`, quiet on success.
 `pr_sync` already records merges; after a sync that records a merge newer than
@@ -268,8 +290,9 @@ Applied by the owner before the PRs that need it merge.
 
 ## Risks
 
-- **A summary that overstates.** Mitigated by merged-PR-only input, per-point
-  PR citations checked in code, and the expandable evidence.
+- **A summary that overstates.** PR bodies are never read; every point's area
+  must be backed by the cited PRs' changed paths; status and outcome words
+  are rejected; evidence expands under each point.
 - **Question fatigue.** At most 5 questions per session, each with a default,
   so ignoring them all is safe.
 - **A roadmap that drifts from the repo.** Same grounding checks as planning,
