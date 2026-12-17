@@ -1,7 +1,68 @@
-import { redirect } from "next/navigation";
+import Link from "next/link";
+import { WhatChanged } from "@/components/project/WhatChanged";
+import { loadProjectPage, resolveProject } from "@/lib/project-page";
+import { getCurrentTenant } from "@/lib/tenant";
 
-// There is no per-project page yet (#235); a project's work lives on the
-// Sprint board, which filters by project. /hq/projects/<slug> used to 404.
-export default function ProjectPage() {
-  redirect("/hq/sprint");
+export const dynamic = "force-dynamic";
+export const metadata = { title: "Project" };
+
+/**
+ * One project (project-direction A3): what changed since minions started.
+ * Its sprints and PRs stay on the Sprint board.
+ */
+export default async function ProjectPage({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const tenant = await getCurrentTenant();
+  const project = await resolveProject(tenant.tenant_id, decodeURIComponent(slug));
+
+  if (!project) {
+    return (
+      <main className="mx-auto w-full max-w-3xl px-6 py-6">
+        <h1 className="text-lg font-semibold text-[var(--text-primary)]">No project found</h1>
+        <p className="mt-2 text-sm text-[var(--text-muted)]">
+          This workspace has no project by that name. See the{" "}
+          <Link href="/hq/sprint" className="text-[var(--accent)] hover:underline">
+            Sprint board
+          </Link>{" "}
+          or{" "}
+          <Link href="/hq/projects/add" className="text-[var(--accent)] hover:underline">
+            add a project
+          </Link>
+          .
+        </p>
+      </main>
+    );
+  }
+
+  const data = await loadProjectPage(tenant.tenant_id, project);
+  return (
+    <main className="mx-auto w-full max-w-3xl px-6 py-6">
+      <div className="flex flex-col gap-5">
+        <div>
+          <p className="text-xs text-[var(--text-muted)]">
+            <Link href="/hq" className="hover:text-[var(--accent)]">
+              Home
+            </Link>{" "}
+            / Projects
+          </p>
+          <h1 className="mt-1 text-lg font-semibold text-[var(--text-primary)]">{project.name}</h1>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            Sprints and pull requests are on the{" "}
+            <Link href="/hq/sprint" className="text-[var(--accent)] hover:underline">
+              Sprint board
+            </Link>
+            .
+          </p>
+        </div>
+        <WhatChanged
+          baseline={data.baseline}
+          summary={data.summary}
+          merged={data.merged}
+          newestMergeAt={data.newestMergeAt}
+          inProgress={data.inProgress}
+          numbers={data.numbers}
+        />
+      </div>
+    </main>
+  );
 }

@@ -94,6 +94,25 @@ def daily_meetings() -> int:
 # ---- what each seat returns ------------------------------------------------------
 
 
+def _as_text(value: Any) -> str:
+    """One readable string from the shapes the models actually return.
+
+    A seat asked for a plain string may answer with a structured object
+    instead — an objection as ``{"id": 1, "text": "..."}``, costs keyed by
+    option letter. Those replies are semantically fine; read them instead
+    of failing validation on shape alone (#424)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, str) and text.strip():
+            return text
+        return "; ".join(f"{k}: {_as_text(v)}" for k, v in value.items())
+    if isinstance(value, list):
+        return "; ".join(_as_text(v) for v in value)
+    return "" if value is None else str(value)
+
+
 class Proposal(BaseModel):
     decision: str = Field(min_length=1, max_length=2_000)
     rationale: str = Field(default="", max_length=3_000)
@@ -114,6 +133,19 @@ class Challenge(BaseModel):
     objections: list[str] = Field(default_factory=list)
     verdict: Literal["support", "revise", "oppose"]
     strongest_objection: str = ""
+
+    @field_validator("objections", mode="before")
+    @classmethod
+    def _objections(cls, v: Any) -> Any:
+        # The DA may answer with {"id", "text"} objects instead of plain
+        # strings (#424): keep the text, drop the wrapper.
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, dict):
+            return [_as_text(v)]
+        if isinstance(v, list):
+            return [_as_text(item) for item in v]
+        return v
 
     @field_validator("verdict", mode="before")
     @classmethod
@@ -144,9 +176,25 @@ class CtoReply(BaseModel):
     pick: str = ""
     costs: str = ""
 
+    @field_validator("costs", mode="before")
+    @classmethod
+    def _costs(cls, v: Any) -> Any:
+        # The CTO may key costs by option ({"A": "...", "B": "..."})
+        # instead of writing one string (#424): flatten to a readable line.
+        if v is None or isinstance(v, str):
+            return v
+        return _as_text(v)
+
 
 class MeetingError(RuntimeError):
-    """A seat's reply could not be read; the meeting can't decide."""
+    """A seat's reply could not be read; the meeting can't decide.
+
+    Carries the raw reply so a parse failure can be recorded with the
+    evidence attached, not just the validation error."""
+
+    def __init__(self, message: str, *, raw_reply: str = "") -> None:
+        super().__init__(message)
+        self.raw_reply = raw_reply
 
 
 class OverBudgetError(RuntimeError):
@@ -175,6 +223,12 @@ class MeetingResult:
     cost_usd: float = 0.0
     decided_by: str = PO
     recommendation: str | None = None
+    # A meeting that died on unreadable replies never got to decide: that
+    # is machinery failing, not the crew declining (#424). ``failure_kind``
+    # marks it; ``machinery_error`` carries the validation error and the
+    # raw reply for diagnosis.
+    failure_kind: Literal["machinery"] | None = None
+    machinery_error: str | None = None
 
 
 def max_risk(*risks: str | None) -> Risk:
@@ -198,7 +252,46 @@ def _parse(model: type[BaseModel], text: str, seat: str) -> Any:
     try:
         return model.model_validate(_json(text))
     except (ValueError, ValidationError, json.JSONDecodeError) as e:
-        raise MeetingError(f"the {SEAT_NAMES[seat]}'s reply was unreadable: {e}") from e
+        raise MeetingError(
+            f"the {SEAT_NAMES[seat]}'s reply was unreadable: {e}", raw_reply=text
+        ) from e
+
+
+def _machinery_detail(e: MeetingError) -> str:
+    """The failure record: the validation error plus the raw reply."""
+    if e.raw_reply:
+        return f"{e} | raw reply: {e.raw_reply[:500]}"
+    return str(e)
+
+
+def _ask_parsed(
+    model: type[BaseModel],
+    seat: str,
+    messages: list[dict[str, str]],
+    ask: Callable[[str, list[dict[str, str]]], str],
+) -> Any:
+    """Ask a seat and read its reply; on a validation failure, re-ask once
+    with the schema error fed back before declaring the reply unreadable
+    (#424). The retry goes through ``ask``, so the meeting cap still
+    accounts for it."""
+    text = ask(seat, messages)
+    try:
+        return _parse(model, text, seat)
+    except MeetingError as e:
+        retry = [
+            *messages,
+            {"role": "assistant", "content": text},
+            {
+                "role": "user",
+                "content": (
+                    f"Your reply could not be read: {e}\n"
+                    "Reply again with ONE JSON object matching the requested "
+                    "fields exactly — plain strings and lists of strings "
+                    "where strings are asked for, no extra structure."
+                ),
+            },
+        ]
+        return _parse(model, ask(seat, retry), seat)
 
 
 # ---- prompts ---------------------------------------------------------------------
@@ -436,34 +529,38 @@ def hold_meeting(
     proposal: Proposal | None = None
     challenge: Challenge | None = None
     try:
-        proposal = _parse(Proposal, ask(PO, _po_messages(q, state, corrections)), PO)
+        proposal = _ask_parsed(Proposal, PO, _po_messages(q, state, corrections), ask)
         turns.append(Turn(PO, _say_proposal(proposal)))
-        challenge = _parse(Challenge, ask(DA, _da_messages(q, state, proposal)), DA)
+        challenge = _ask_parsed(Challenge, DA, _da_messages(q, state, proposal), ask)
         turns.append(Turn(DA, _say_challenge(challenge)))
         if challenge.verdict != "support":
-            proposal = _parse(
+            proposal = _ask_parsed(
                 Proposal,
-                ask(PO, _revise_messages(q, state, proposal, challenge, corrections)),
                 PO,
+                _revise_messages(q, state, proposal, challenge, corrections),
+                ask,
             )
             turns.append(Turn(PO, _say_proposal(proposal)))
-            challenge = _parse(Challenge, ask(DA, _da_messages(q, state, proposal)), DA)
+            challenge = _ask_parsed(Challenge, DA, _da_messages(q, state, proposal), ask)
             turns.append(Turn(DA, _say_challenge(challenge)))
         if challenge.verdict == "oppose":
             return stop(
                 "the Devil's Advocate still opposes after the revision round",
                 proposal.risk, proposal=proposal, challenge=challenge,
             )  # fmt: skip
-        ruling = _parse(
-            Ruling, ask(JUDGE, _judge_messages(q, proposal, challenge, floor, corrections)), JUDGE
+        ruling = _ask_parsed(
+            Ruling, JUDGE, _judge_messages(q, proposal, challenge, floor, corrections), ask
         )
         turns.append(Turn(JUDGE, _say_ruling(ruling)))
     except OverBudgetError as e:
         return stop(str(e), proposal.risk if proposal else None,
                     proposal=proposal, challenge=challenge)  # fmt: skip
     except MeetingError as e:
+        # Unreadable even after the retry: the crew never got to decide.
+        # Recorded as a machinery failure, not a crew refusal (#424).
         return stop(str(e), proposal.risk if proposal else None,
-                    proposal=proposal, challenge=challenge)  # fmt: skip
+                    proposal=proposal, challenge=challenge,
+                    failure_kind="machinery", machinery_error=_machinery_detail(e))  # fmt: skip
 
     risk = max_risk(floor, proposal.risk, ruling.risk)  # the judge can only raise it
     reason_bits = [r for r in (ruling.risk_reason, proposal.risk_reason) if r]
@@ -511,18 +608,30 @@ def hold_cto(
         spent += cost
         return call(seat, messages)
 
-    def to_owner(reason: str, risk: str | None, note: str | None) -> MeetingResult:
+    def to_owner(
+        reason: str, risk: str | None, note: str | None,
+        machinery_error: str | None = None,
+    ) -> MeetingResult:  # fmt: skip
         return MeetingResult(
             "escalated", reason, max_risk(floor, meeting.risk, risk),
             meeting.risk_reason, proposal=meeting.proposal, challenge=meeting.challenge,
             ruling=meeting.ruling, turns=turns, cost_usd=meeting.cost_usd + spent,
             recommendation=note,
+            machinery_error=machinery_error or meeting.machinery_error,
         )  # fmt: skip
 
     try:
-        reply = _parse(CtoReply, ask(CTO, _cto_messages(q, state, meeting)), CTO)
-    except (OverBudgetError, MeetingError) as e:
+        reply = _ask_parsed(CtoReply, CTO, _cto_messages(q, state, meeting), ask)
+    except OverBudgetError as e:
         return to_owner(f"{meeting.reason}; the CTO step failed: {e}", None, None)
+    except MeetingError as e:
+        # The meeting itself escalated on its merits, so the owner still
+        # gets the question — but the CTO's unreadable reply is recorded
+        # as machinery detail, not blended into the crew's reasoning (#424).
+        return to_owner(
+            f"{meeting.reason}; the CTO step failed: {e}", None, None,
+            machinery_error=_machinery_detail(e),
+        )  # fmt: skip
     note_lines = [f"Options: {'; '.join(reply.options)}" if reply.options else ""]
     if reply.pick:
         note_lines.append(f"The crew's pick: {reply.pick}")
@@ -547,9 +656,14 @@ def hold_cto(
     )  # fmt: skip
     challenge = meeting.challenge or Challenge(verdict="support")
     try:
-        ruling = _parse(Ruling, ask(JUDGE, _judge_messages(q, proposal, challenge, floor)), JUDGE)
-    except (OverBudgetError, MeetingError) as e:
+        ruling = _ask_parsed(Ruling, JUDGE, _judge_messages(q, proposal, challenge, floor), ask)
+    except OverBudgetError as e:
         return to_owner(f"{meeting.reason}; the CTO's step could not be judged: {e}", None, note)
+    except MeetingError as e:
+        return to_owner(
+            f"{meeting.reason}; the CTO's step could not be judged: {e}", None, note,
+            machinery_error=_machinery_detail(e),
+        )  # fmt: skip
     turns.append(Turn(JUDGE, _say_ruling(ruling)))
     risk = max_risk(floor, ruling.risk)
     if risk == "high" or ruling.verdict != "decide" or not ruling.objections_answered:
@@ -581,6 +695,14 @@ def apply_result(
     if result.proposal is not None:
         q.decision_rationale = result.proposal.rationale or None
         q.follow_ups = list(result.proposal.follow_ups)
+    if result.machinery_error is not None:
+        q.meeting_failure = result.machinery_error
+    if result.failure_kind == "machinery":
+        # The crew never got to decide — machinery failed, not judgment.
+        # The question stays with the PO: no owner clock, no escalation
+        # reason, no "would not decide" framing. The sweep requeues the
+        # meeting once the queued stamp ages out (#424).
+        return
     if result.outcome == "decided" and result.proposal is not None:
         q.status = QuestionStatus.DECIDED
         q.decision = result.proposal.decision
@@ -702,7 +824,9 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
             q, state=state, call=deps.call, worst_case_usd=deps.worst_case_usd,
             floor=floor, corrections=corrections,
         )  # fmt: skip
-        if result.outcome == "escalated":
+        if result.outcome == "escalated" and result.failure_kind != "machinery":
+            # No CTO step after a machinery failure: there is no meeting
+            # outcome for it to soften (#424).
             result = hold_cto(
                 q, result, state=state, call=deps.call,
                 worst_case_usd=deps.worst_case_usd, floor=floor,
@@ -714,13 +838,17 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
             deps.record_turns(run_id, q, result.turns)
         except Exception as e:  # noqa: BLE001 - the question holds the record
             logger.warning("meeting transcript for %s failed: %s", q.id, e)
-    if result.outcome == "decided" and result.risk == "low":
+    if result.failure_kind == "machinery":
+        pass  # no owner email: the crew never decided anything
+    elif result.outcome == "decided" and result.risk == "low":
         pass  # goes out in the daily digest (the sweep), not on its own
     else:
         try:
             deps.send(*compose_email(q, result))
         except Exception as e:  # noqa: BLE001 - the outcome is saved; HQ shows it
             logger.warning("meeting email for %s failed: %s", q.id, e)
+    if result.failure_kind == "machinery":
+        return f"machinery failure (${result.cost_usd:.2f} reserved): {result.reason}"
     return (
         f"{result.outcome} ({result.risk} risk, ${result.cost_usd:.2f} reserved): {result.reason}"
     )

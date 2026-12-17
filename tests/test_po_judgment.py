@@ -195,10 +195,61 @@ def test_meeting_stops_at_its_cap() -> None:
     assert r.cost_usd == pytest.approx(0.6)
 
 
-def test_unreadable_reply_is_escalated() -> None:
-    seats = Seats(**{PO: ["I think we should ship it."]})
+def test_reply_schemas_accept_the_shapes_models_actually_send() -> None:
+    # The exact payloads from the field (#424): DA objections as
+    # {"id", "text"} objects, CTO costs keyed by option letter.
+    c = jm.Challenge.model_validate(
+        {
+            "objections": [{"id": 1, "text": "one"}, {"id": 2, "text": "two"}],
+            "verdict": "revise",
+        }
+    )
+    assert c.objections == ["one", "two"]
+    reply = jm.CtoReply.model_validate({"costs": {"A": "cheap", "B": "dear"}})
+    assert reply.costs == "A: cheap; B: dear"
+
+
+def test_da_objections_as_id_text_objects_are_coerced() -> None:
+    raw = json.dumps(
+        {
+            "objections": [
+                {"id": 1, "text": "The typecheck step verifies nothing."},
+                {"id": 2, "text": "Costs are understated."},
+            ],
+            "verdict": "support",
+            "strongest_objection": "The typecheck step verifies nothing.",
+        }
+    )
+    seats = Seats(**{PO: [proposal()], DA: [raw], JUDGE: [ruling()]})
     r = meet(seats)
-    assert r.outcome == "escalated" and "unreadable" in r.reason
+    assert r.outcome == "decided" and r.challenge is not None
+    assert r.challenge.objections == [
+        "The typecheck step verifies nothing.",
+        "Costs are understated.",
+    ]
+    assert seats.calls == [PO, DA, JUDGE]  # coercion needed no retry
+
+
+def test_unreadable_reply_is_retried_once_with_the_error_fed_back() -> None:
+    seats = Seats(**{
+        PO: ["I think we should ship it.", proposal()],
+        DA: [challenge()],
+        JUDGE: [ruling()],
+    })  # fmt: skip
+    r = meet(seats)
+    assert r.outcome == "decided"
+    assert seats.calls == [PO, PO, DA, JUDGE]  # exactly one retry
+    retry_prompt = seats.prompts[1]
+    assert retry_prompt[-2]["content"] == "I think we should ship it."
+    assert "could not be read" in retry_prompt[-1]["content"]
+
+
+def test_still_unreadable_after_the_retry_is_a_machinery_failure() -> None:
+    seats = Seats(**{PO: ["ship it, trust me", "still not json"]})
+    r = meet(seats)
+    assert seats.calls == [PO, PO]  # one retry, then it stops
+    assert r.failure_kind == "machinery"
+    assert r.machinery_error is not None and "still not json" in r.machinery_error
 
 
 def test_max_risk() -> None:
@@ -273,6 +324,46 @@ def test_escalated_question_goes_back_to_the_owner_with_a_fresh_clock() -> None:
             queue_judgment=lambda _t, r: queued.append(str(r.id)),
         )  # fmt: skip
     assert rows[q.id].status is QuestionStatus.DROPPED and queued == []
+
+
+def test_cto_costs_as_an_option_keyed_dict_are_coerced() -> None:
+    # The exact shape from the field (#424): costs keyed by option letter.
+    cto = json.dumps(
+        {
+            "step": "",
+            "options": ["A", "B"],
+            "pick": "A",
+            "costs": {"A": "~15 minutes to add the helper", "B": "a day of rework"},
+        }
+    )
+    seats = Seats(**{
+        PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")],
+        CTO: [cto],
+    })  # fmt: skip
+    w = Workspace(_q(), seats)
+    w.run()
+    q = w.saved[-1]
+    assert q.authority == "owner"  # the meeting really escalated; the owner decides
+    assert q.recommendation is not None
+    assert "A: ~15 minutes to add the helper" in q.recommendation
+    assert "B: a day of rework" in q.recommendation
+    assert q.meeting_failure is None
+
+
+def test_machinery_failure_never_reaches_the_owner() -> None:
+    seats = Seats(**{PO: ["ship it, trust me", "still not json"]})
+    w = Workspace(_q(), seats)
+    out = w.run()
+    q = w.saved[-1]
+    assert out.startswith("machinery failure")
+    assert CTO not in seats.calls  # no CTO step on a meeting that never happened
+    assert w.emails == []  # no "the crew would not decide" email
+    # The question stays with the PO for a later meeting; nothing about it
+    # claims the crew considered the question and refused it.
+    assert q.status is QuestionStatus.ASKED and q.authority == "po"
+    assert q.escalation_reason is None and q.decide_at == NOW  # owner clock untouched
+    assert q.meeting_failure is not None and "still not json" in q.meeting_failure
+    assert q.meeting_run_id and q.meeting_at == NOW
 
 
 def test_owner_only_question_is_escalated_before_any_model() -> None:

@@ -95,6 +95,7 @@ class QuestionRecord(BaseModel):
     follow_ups: list[str] = Field(default_factory=list)
     meeting_at: datetime | None = None  # when the judged meeting ran
     meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
+    meeting_failure: str | None = None  # machinery failure detail (#424); the crew never decided
     # --- D5, D5b ---
     decided_by: str | None = None  # "product_owner" or "cto"
     recommendation: str | None = None  # the CTO's note to the owner when it won't decide
