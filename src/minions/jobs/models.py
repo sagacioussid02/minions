@@ -177,6 +177,11 @@ def initiative_key(tenant_id: UUID | str, project: str) -> str:
     return f"{tenant_id}:{project}:{JobKind.INITIATIVE.value}"
 
 
+def progress_summary_key(tenant_id: UUID | str, project: str) -> str:
+    """One active "what changed" rewrite per tenant project (project-direction A2)."""
+    return f"{tenant_id}:{project}:{JobKind.PROGRESS_SUMMARY.value}"
+
+
 def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:
     """One active meeting per question and authority (question-deadlines D2)."""
     return f"{tenant_id}:{JobKind.PO_JUDGMENT.value}:{question_id}:{authority}"

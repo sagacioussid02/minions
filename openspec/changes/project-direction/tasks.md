@@ -16,7 +16,7 @@ the owner before any PR that needs it merges.
   default) rebuilds it from the repo's GitHub tree at the last commit before
   each project's first proposal, with source `reconstructed`. Pure `baselinePoints(facts)` on the web. Depends on 0.
 
-- [ ] **2. Progress summary job**
+- [x] **2. Progress summary job**
   3-file store; `progress_summary` job kind and handler (quiet success);
   scheduler queues it after a newer merge, at most once per 6 h;
   `classify_change_paths`; model writer fed titles and changed paths only

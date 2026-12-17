@@ -109,6 +109,7 @@ const RITUAL: Record<string, { title: string; next: string | null; href: string 
   execute_approved: { title: "Engineer starts approved work", next: "A pull request", href: "/hq/sprint" },
   war_room_replan: { title: "War room replanning", next: "A revised plan", href: "/hq/sprint" },
   po_judgment: { title: "The crew decides an unanswered question", next: "A decision you can override", href: null },
+  progress_summary: { title: "The crew updates what changed", next: "New points on the project page", href: null },
 };
 
 /** Recurring checks, collapsed to one row per kind and project. */
