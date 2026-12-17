@@ -1,7 +1,7 @@
 # Minions redesign: the plan
 
 Owner decision (Dec 17, 2026). This file indexes the redesign brief's requirements (R1 to
-R19 plus the cross-cutting rules) as 13 OpenSpec changes in 6 phases. Each change has its
+R19 plus the cross-cutting rules) as 14 OpenSpec changes in 6 phases. Each change has its
 own proposal, design, spec and tasks. Each task ships as one PR based on `main`.
 
 Design goals, in priority order:
@@ -22,7 +22,8 @@ Design goals, in priority order:
 | 0 | `project-settings` | R10 (permissions as data), and the R15 risk gate's stored permission | Spec written |
 | 1 | `onboarding-v2` | R1 (kept), R3 (default storage shown as a choice), R5 step, R10 step, resumable flow | |
 | 1 | `dossier-at-onboarding` | R7, R8: dossier at onboarding, working agreements, dossier PR merges on approval | |
-| 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8 | |
+| 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8; the sprint goal flow | |
+| 1 | `sprint-audit` | Every sprint must have merged PRs with meaningful changes; the Auditor validates each sprint | |
 | 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | |
 | 2 | `crew-context` | R11: one shared context bundle built from stored records | |
 | 2 | `question-overlays` | R10: non-blocking overlays, each question scoped to the work it blocks | |
@@ -40,11 +41,27 @@ Design goals, in priority order:
 - **Sprint goals.** The owner can set a goal for each of the next 4 sprints. These goals are
   pinned and labelled "set by you". The crew plans around them and never overwrites them.
   Sprint 1 uses the owner's goal word for word.
+- **Sprint goal when the owner set none.** The crew drafts a grounded goal: it cites the
+  dossier, the direction's milestone and recent work. The owner is asked to confirm it, with
+  a deadline. With no answer by the deadline, the CTO, PO and PE settle on a goal that stays
+  within low to medium risk. The sprint goes ahead on that goal, and the proposal says it
+  was not confirmed.
+- **Every sprint is audited.** When a sprint closes, the Auditor checks it. It must have
+  merged PRs. Each PR must make a meaningful change, judged from its diff (paths and size),
+  never from its description. The work must trace to the sprint goal. The verdict is valid,
+  thin or invalid, with reasons. It is recorded and shown to the owner, and the next
+  sprint's planning reads it.
 - **Teams.** Every project has a clear team. A preset provisions the whole crew, each
   member introduces themselves on the project, and the project page shows who works on it.
 - **One merge gate for every project.** The founder's projects included. Existing projects
   are migrated to settings that match today's behaviour.
 - **Order.** Phase 0 first.
+
+## Delivery
+
+The owner authorized merging redesign PRs to `main` without review. Every commit title
+starts with `[redesign] <change> <task>:` so the commits can be found and reverted.
+Migrations are additive only: new tables and new nullable columns.
 
 ## Beta cut line (proposed)
 
