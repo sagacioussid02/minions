@@ -40,6 +40,8 @@ const SCOPED_TABLES = [
   "project_baselines",
   "project_summaries",
   "project_directions",
+  "runs",
+  "run_events",
 ];
 
 // Scan every TypeScript file under app/ and lib/. The guard used to list
