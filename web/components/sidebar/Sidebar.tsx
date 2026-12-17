@@ -210,6 +210,14 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   const targets = view.targets ?? [];
   const tile = siteTile(view, targets);
   const { green, total } = siteCounts(view, targets);
+  // The compact rail footer (#347 Phase 4): when the freshest probe ran,
+  // from the samples themselves — the latest last_check_at across checks.
+  const lastChecked = view.projects
+    .flatMap((p) => p.checks)
+    .reduce<string | null>(
+      (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
+      null,
+    );
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
@@ -246,6 +254,15 @@ export function SentryTile({ initial }: { initial: SiteView }) {
         <p className="text-xs text-[var(--text-muted)]">
           No site to watch yet. Sentry starts once a project&apos;s repo has a production
           deployment.
+        </p>
+      )}
+      {total > 0 && lastChecked && (
+        <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
+          {green} of {total} verified · last checked{" "}
+          {new Date(lastChecked).toLocaleTimeString("en-GB", {
+            hour: "2-digit",
+            minute: "2-digit",
+          })}
         </p>
       )}
       {q.isError && (
