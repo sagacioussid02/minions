@@ -839,9 +839,16 @@ export async function listOpenQuestions(): Promise<Question[]> {
       project,
       payload->>'asker_role' AS asker_role,
       payload->>'asker_agent_id' AS asker_agent_id,
+      (
+        SELECT ap.display_name FROM agent_profiles ap
+        WHERE ap.tenant_id = ${tid} AND ap.agent_id = questions.payload->>'asker_agent_id'
+        LIMIT 1
+      ) AS asker_display_name,
       target_role,
       payload->>'question' AS question,
       payload->>'context' AS context,
+      payload->>'why' AS why,
+      payload->>'default_answer' AS default_answer,
       payload->>'related_decision_id' AS related_decision_id,
       payload->>'related_pr_url' AS related_pr_url,
       status,
@@ -872,9 +879,12 @@ export async function listOpenQuestions(): Promise<Question[]> {
     project: string;
     asker_role: string;
     asker_agent_id: string;
+    asker_display_name: string | null;
     target_role: string;
     question: string;
     context: string | null;
+    why: string | null;
+    default_answer: string | null;
     related_decision_id: string | null;
     related_pr_url: string | null;
     status: "open" | "escalated" | "asked" | "dropped" | "decided";
@@ -896,9 +906,12 @@ export async function listOpenQuestions(): Promise<Question[]> {
     project: r.project,
     asker_role: r.asker_role,
     asker_agent_id: r.asker_agent_id,
+    asker_display_name: r.asker_display_name,
     target_role: r.target_role,
     question: r.question,
     context: r.context,
+    why: r.why,
+    default_answer: r.default_answer,
     related_decision_id: r.related_decision_id,
     related_pr_url: r.related_pr_url,
     status: r.status,
