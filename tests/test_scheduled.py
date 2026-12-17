@@ -571,3 +571,53 @@ def test_a_dry_run_still_plans_without_a_profile(
         dry_run=True,
     )
     assert report.submitted == 2
+
+
+# ---- project-direction A1: the first profile is the baseline -----------------
+
+
+def test_a_real_planning_run_records_the_baseline_before_the_crew_runs(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+    from minions.scheduled import weekly_planning as wp
+    from tests.test_plan_grounding import _profile
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    monkeypatch.setattr(wp, "build_profile", lambda *_a, **_k: _profile(has_tests=True))
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        baseline_store=baselines,
+    )
+    for name in ("alpha", "beta"):
+        b = baselines.get("founder", name)
+        assert b is not None and b.source == "onboarding" and b.facts.has_tests is True
+
+
+def test_a_dry_run_writes_no_baseline(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+        baseline_store=baselines,
+    )
+    assert not (tmp_path / "baselines.json").exists()
