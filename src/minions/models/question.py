@@ -59,6 +59,10 @@ class QuestionRecord(BaseModel):
     # if the owner does not answer by ``decide_at``. Optional; old rows have neither.
     why: str | None = None
     default_answer: str | None = None
+    # project-direction B3: the direction this question belongs to. Its deadline
+    # is handled by the direction meeting (the default becomes an assumption),
+    # never by the PO's judged meeting.
+    direction_id: str | None = None
 
     # Optional link back to the work-unit that triggered the question.
     related_decision_id: UUID | None = None
@@ -91,6 +95,7 @@ class QuestionRecord(BaseModel):
     follow_ups: list[str] = Field(default_factory=list)
     meeting_at: datetime | None = None  # when the judged meeting ran
     meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
+    meeting_failure: str | None = None  # machinery failure detail (#424); the crew never decided
     # --- D5, D5b ---
     decided_by: str | None = None  # "product_owner" or "cto"
     recommendation: str | None = None  # the CTO's note to the owner when it won't decide

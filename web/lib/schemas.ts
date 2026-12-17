@@ -163,6 +163,9 @@ export const QuestionSchema = z.object({
   context: z.string().nullable(),
   why: z.string().nullable().optional(),
   default_answer: z.string().nullable().optional(),
+  // project-direction B3: a direction meeting's question; its default becomes
+  // an assumption at the deadline instead of a PO decision.
+  direction_id: z.string().nullable().optional(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),

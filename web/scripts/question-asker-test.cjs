@@ -55,3 +55,11 @@ test("the questions query reads the roster name tenant-scoped", () => {
   const src = fs.readFileSync(path.join(__dirname, "../lib/queries.ts"), "utf8");
   assert.match(src, /ap\.tenant_id = \$\{tid\} AND ap\.agent_id = questions\.payload->>'asker_agent_id'/);
 });
+
+test("a direction question's clock says the crew goes ahead on its default", () => {
+  const src = fs.readFileSync(path.join(__dirname, "../components/crew/QuestionsInbox.tsx"), "utf8");
+  assert.match(src, /if \(q\.direction_id\) \{/);
+  assert.match(src, /the crew goes ahead on its default unless you answer/);
+  const queries = fs.readFileSync(path.join(__dirname, "../lib/queries.ts"), "utf8");
+  assert.match(queries, /payload->>'direction_id' AS direction_id/);
+});
