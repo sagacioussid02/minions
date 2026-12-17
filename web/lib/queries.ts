@@ -1826,12 +1826,17 @@ export function sprintReviewState(input: {
   if (input.decision_status === "rejected" || input.decision_status === "timed_out") {
     const rejected = input.decision_status === "rejected";
     const reason = input.resolved_reason?.trim();
+    // #389: the system closes a proposal the repo no longer supports; that is
+    // not an expiry, and its reason is the whole story.
+    const withdrawn = !rejected && /^withdrawn by the system/i.test(reason ?? "");
     return {
       status: rejected ? "rejected" : "timed_out",
-      label: rejected ? "Rejected" : "Expired",
+      label: rejected ? "Rejected" : withdrawn ? "Withdrawn" : "Expired",
       lastAction: rejected
         ? `Rejected by the owner${reason ? `: ${reason}` : "."}`
-        : `Expired before anyone approved it${reason ? ` (${reason})` : "."}`,
+        : withdrawn
+          ? `${reason}`
+          : `Expired before anyone approved it${reason ? ` (${reason})` : "."}`,
       reviewers: [],
     };
   }

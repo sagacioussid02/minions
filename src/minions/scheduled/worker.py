@@ -78,7 +78,7 @@ class JobDeferredError(Exception):
 # Kinds that succeed many times a day and write no "done" activity row: a
 # Site Sentry tick every 10 minutes would bury the feed (#262). Their
 # failures are still recorded, and Sentry reports state changes itself.
-QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset({JobKind.SITE_SENTRY})
+QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset({JobKind.SITE_SENTRY, JobKind.PROPOSAL_CHECK})
 
 Handler = Callable[[Job], str | None]
 
@@ -432,6 +432,16 @@ def make_execute_handler(
         if blocked:
             summary += f", blocked {len(blocked)} ({'; '.join(o.reason or '' for o in blocked)})"
         return summary
+
+    return handle
+
+
+def make_proposal_check_handler(*, check: Callable[[UUID], str]) -> Handler:
+    """Re-check the tenant's pending sprint proposals (#389). Withdrawals and
+    nudges are their own activity events, so a quiet pass records nothing."""
+
+    def handle(job: Job) -> str | None:
+        return check(job.tenant_id)
 
     return handle
 

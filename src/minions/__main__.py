@@ -2048,6 +2048,7 @@ def worker(
         make_po_judgment_handler,
         make_pr_review_handler,
         make_pr_sync_handler,
+        make_proposal_check_handler,
         make_scrum_handler,
         make_site_sentry_handler,
         pending_sprint_proposal,
@@ -2218,6 +2219,78 @@ def worker(
             manifests=manifests,
             decision_store=_store(),  # type: ignore[arg-type]
         )
+
+    def _proposal_check(tenant_id: UUID) -> str:
+        """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
+        from datetime import UTC, datetime
+
+        from minions.activity import ActivityEntry
+        from minions.activity import append as append_activity
+        from minions.crews.plan_grounding import PlanFacts
+        from minions.onboarding import build_profile
+        from minions.scheduled.proposal_lifecycle import (
+            ProposalContext,
+            is_sprint_proposal,
+            new_run_id,
+            run_proposal_lifecycle,
+        )
+        from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, sprint_facts
+
+        tenant = str(tenant_id)
+        store = _store()
+        runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        mine = {
+            (m.tenant_id, m.name): m
+            for m in load_active_manifests(PROJECTS_DIR).values()
+            if m.tenant_id == tenant
+        }
+        pending = [
+            d
+            for d in store.list_by_status(DecisionStatus.PENDING)
+            if d.tenant_id == tenant and is_sprint_proposal(d)
+        ]
+
+        def context_for(d: Decision) -> ProposalContext | None:
+            m = mine.get((tenant, d.project))
+            if m is None:
+                return None
+            gh = _open_github_client(m, required=False)
+            try:
+                profile = build_profile(m, github_client=gh)
+            except Exception:  # noqa: BLE001 - unreadable is unknown, never a withdrawal
+                return None
+            return ProposalContext(
+                profile=profile,
+                ref_lookup=_ref_lookup(gh),
+                facts=PlanFacts(
+                    sprints=sprint_facts(store, m, runs),  # type: ignore[arg-type]
+                    read_file=_file_lookup(gh, m.source.default_branch),
+                ),
+            )
+
+        def record(event: str, d: Decision, extra: dict[str, object]) -> None:
+            append_activity(
+                ActivityEntry(
+                    timestamp=datetime.now(tz=UTC),
+                    event=event,  # type: ignore[arg-type]
+                    run_id=new_run_id(d.project),
+                    crew="proposal_lifecycle",
+                    project=d.project,
+                    decision_id=str(d.id),
+                    agents=(),
+                    tenant_id=tenant,
+                    extra=extra,
+                )
+            )
+
+        result = run_proposal_lifecycle(
+            pending,
+            context_for=context_for,
+            store=store,
+            notify=lambda subject, body: _send_to_tenant(tenant, subject, body),
+            record=record,
+        )
+        return result.line()
 
     def _budget_ok(manifest: Any) -> bool:
         # Gate 9: the project's budget is ok and the operator's cap is not reached.
@@ -2463,6 +2536,7 @@ def worker(
                 tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+            JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
             JobKind.SITE_SENTRY: make_site_sentry_handler(
                 run=_site_sentry, run_deploy=_site_deploy_check
             ),

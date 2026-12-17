@@ -126,6 +126,10 @@ Event = Literal[
     # and the result of the owner's test notification.
     "autonomy_consent_changed",
     "notifier_test",
+    # Proposal lifecycle (#389): a pending proposal the system withdrew because
+    # it no longer holds, and the one nudge when an undecided one has aged.
+    "proposal_withdrawn",
+    "proposal_aged",
 ]
 
 
