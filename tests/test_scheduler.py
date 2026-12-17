@@ -391,3 +391,36 @@ def test_a_pending_proposal_schedules_a_proposal_check() -> None:
 
     assert "proposal_check" in kinds(3)
     assert "proposal_check" not in kinds(None)
+
+
+# ---- project-direction A2: "what changed" is rewritten after new merges --------
+
+
+def test_a_merge_newer_than_the_summary_queues_one_rewrite() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H, summary_through_at=NOW - 5 * H)
+    materialize_jobs(store, _inputs(p), NOW)
+    materialize_jobs(store, _inputs(p), NOW)  # idempotent: a burst still makes one job
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW
+
+
+def test_no_rewrite_when_the_summary_covers_the_newest_merge_or_nothing_merged() -> None:
+    store = FakeJobStore()
+    materialize_jobs(
+        store, _inputs(_project(newest_merge_at=NOW - H, summary_through_at=NOW - H)), NOW
+    )
+    materialize_jobs(store, _inputs(_project(project="q")), NOW)
+    assert not [j for j in store.all() if j.kind == JobKind.PROGRESS_SUMMARY]
+
+
+def test_rewrites_are_at_most_every_six_hours() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H)
+    materialize_jobs(store, _inputs(p), NOW)
+    _finish(store, JobKind.PROGRESS_SUMMARY, NOW)
+    later = NOW + H
+    newer = _project(newest_merge_at=later, summary_through_at=NOW - H)
+    materialize_jobs(store, _inputs(newer), later)
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW + 6 * H

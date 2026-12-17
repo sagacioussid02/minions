@@ -86,6 +86,27 @@ _SOURCE_EXTS: frozenset[str] = frozenset(
         ".scss",
     }
 )
+# Public views of the walk rules, for reading the same facts from a list of
+# paths (a reconstructed baseline reads a GitHub tree, not a checkout).
+SKIP_DIRS = _SKIP_DIRS
+SOURCE_EXTS = _SOURCE_EXTS
+README_NAMES: tuple[str, ...] = ("README.md", "README.rst", "README.txt", "README")
+PACKAGE_FILE_NAMES: tuple[str, ...] = (
+    "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "Gemfile",
+)  # fmt: skip
+CI_ROOT_FILES: tuple[str, ...] = (
+    "amplify.yml", ".circleci/config.yml", ".gitlab-ci.yml", "azure-pipelines.yml",
+)  # fmt: skip
+
+
+def is_ci_path(rel: str) -> bool:
+    """A CI config path, by the same rule ``_find_ci_files`` uses on a checkout."""
+    if rel in CI_ROOT_FILES:
+        return True
+    head, _, name = rel.rpartition("/")
+    return head == ".github/workflows" and name.endswith((".yml", ".yaml"))
+
+
 _TODO_PATTERN = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b")
 # tasks.md "| 1.1 | foo | ✅ Done | bar |" or "| 2.3 | … | ⬜ Todo | … |"
 _TASKS_MD_DONE = re.compile(r"✅\s*Done", re.IGNORECASE)

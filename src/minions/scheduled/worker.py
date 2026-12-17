@@ -78,7 +78,9 @@ class JobDeferredError(Exception):
 # Kinds that succeed many times a day and write no "done" activity row: a
 # Site Sentry tick every 10 minutes would bury the feed (#262). Their
 # failures are still recorded, and Sentry reports state changes itself.
-QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset({JobKind.SITE_SENTRY, JobKind.PROPOSAL_CHECK})
+QUIET_SUCCESS_KINDS: frozenset[JobKind] = frozenset(
+    {JobKind.SITE_SENTRY, JobKind.PROPOSAL_CHECK, JobKind.PROGRESS_SUMMARY}
+)
 
 Handler = Callable[[Job], str | None]
 
@@ -516,6 +518,18 @@ def make_initiative_handler(*, run: Callable[[UUID, str], str]) -> Handler:
     def handle(job: Job) -> str | None:
         if not job.project:
             raise JobFailedError("initiative job has no project")
+        return run(job.tenant_id, job.project)
+
+    return handle
+
+
+def make_progress_summary_handler(*, run: Callable[[UUID, str], str]) -> Handler:
+    """Rewrite one project's "what changed" points after new merges
+    (project-direction A2). A failed model call falls back; it never fails."""
+
+    def handle(job: Job) -> str | None:
+        if not job.project:
+            raise JobFailedError("progress_summary job has no project")
         return run(job.tenant_id, job.project)
 
     return handle
