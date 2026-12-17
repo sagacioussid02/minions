@@ -34,6 +34,7 @@ from uuid import UUID
 
 from minions.activity import ActivityEntry, Event
 from minions.models.question import QuestionRecord, QuestionStatus
+from minions.questions.attribution import asker_line
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -179,6 +180,11 @@ def _moot_reason(
     return None
 
 
+# How long the owner has to answer a direction meeting's question before its
+# default becomes an assumption (project-direction B3).
+DIRECTION_ANSWER_WINDOW = timedelta(hours=72)
+
+
 @dataclass
 class _Mail:
     asked: list[QuestionRecord] = field(default_factory=list)
@@ -238,7 +244,13 @@ def run_question_sweep(
 
             if q.asked_at is None:
                 waited = now - q.created_at
-                if q.status is QuestionStatus.OPEN and waited < clocks.adopt_after:
+                # A direction meeting's questions are for the owner from the
+                # start: asked on the next sweep, not after a role had its day.
+                if (
+                    q.status is QuestionStatus.OPEN
+                    and q.direction_id is None
+                    and waited < clocks.adopt_after
+                ):
                     continue
                 _adopt(q, now, clocks)
                 mail.asked.append(q)
@@ -246,6 +258,10 @@ def run_question_sweep(
                 continue
 
             if q.decide_at is not None and now >= q.decide_at:
+                if q.direction_id is not None:
+                    # The direction meeting takes its default as an assumption
+                    # when it revises; no PO judgment, no drop (project-direction B3).
+                    continue
                 if q.authority == "owner":
                     q.status = QuestionStatus.DROPPED
                     q.dropped_reason = (
@@ -369,6 +385,12 @@ def _learn(
 
 def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
     """The PO takes the question and asks the owner (D1)."""
+    if q.direction_id is not None:
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.decide_at = now + DIRECTION_ANSWER_WINDOW
+        return
     reason = owner_only_reason(q)
     if reason is not None:
         q.risk, q.risk_reason, q.authority = "high", reason, "owner"
@@ -431,6 +453,11 @@ def _day(when: datetime) -> str:
 
 def _what_next(q: QuestionRecord) -> str:
     deadline = _day(q.decide_at) if q.decide_at else "soon"
+    if q.direction_id is not None:
+        return (
+            f"If you don't answer by {deadline}, the crew goes ahead on its default "
+            "and lists it as an assumption in the direction you approve."
+        )
     if q.authority == "owner":
         return (
             f"High risk ({q.risk_reason}): no one on the crew decides this. "
@@ -443,7 +470,11 @@ def _what_next(q: QuestionRecord) -> str:
 
 
 def _block(q: QuestionRecord) -> list[str]:
-    lines = [f"[{q.project}] {q.question.strip()[:300]}"]
+    lines = [f"[{q.project}] {asker_line(q)}", f"  {q.question.strip()[:300]}"]
+    if q.why:
+        lines.append(f"  Why: {q.why.strip()[:300]}")
+    if q.default_answer:
+        lines.append(f"  If you don't answer: {q.default_answer.strip()[:300]}")
     if q.related_pr_url:
         lines.append(f"  PR: {q.related_pr_url}")
     if q.context:

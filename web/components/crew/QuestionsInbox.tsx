@@ -159,6 +159,11 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   const at = new Date(q.decide_at);
   const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
   const late = at.getTime() <= now.getTime();
+  if (q.direction_id) {
+    return late
+      ? "The crew is going ahead on its default; it is listed as an assumption in the direction."
+      : `On ${day} the crew goes ahead on its default unless you answer.`;
+  }
   if (q.authority === "owner") {
     return late
       ? "High risk: past its deadline, it is dropped on the next sweep unless you answer."
