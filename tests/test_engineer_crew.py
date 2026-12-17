@@ -94,7 +94,9 @@ def test_filter_files_caps_at_max():
     files = [FilePatch(path=f"f{i}.md", content="x") for i in range(10)]
     allowed, rejected = filter_files(files)
     assert len(allowed) == 5  # MAX_FILES_PER_PR
-    assert rejected == []  # excess is dropped silently (cap, not "rejected")
+    # #427: excess files are named as rejected, never dropped silently —
+    # a change set may only ship whole.
+    assert rejected == [f"f{i}.md" for i in range(5, 10)]
 
 
 # ---------- Engineer crew flow ----------
