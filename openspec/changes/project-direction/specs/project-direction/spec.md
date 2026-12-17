@@ -14,8 +14,8 @@ rewritten. A baseline rebuilt from an older proposal SHALL say so.
 
 #### Scenario: Existing project
 - **WHEN** the backfill runs for a project that already has sprint proposals
-- **THEN** the baseline comes from the earliest proposal's profile, with source `reconstructed`
-- **AND** the card says "Reconstructed from the first sprint proposal"
+- **THEN** the baseline comes from the repo's file tree at the last commit before the first proposal, with source `reconstructed`
+- **AND** the card says "Reconstructed from the repo before the first sprint proposal"
 
 #### Scenario: Unknown fact
 - **WHEN** the old profile has no `has_readme`
