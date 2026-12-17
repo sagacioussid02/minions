@@ -201,9 +201,10 @@ test("a decided proposal's failed email is no longer the latest failure (#312)",
   assert.ok(failure, "the latest-failure query ran");
   assert.match(failure.text, /al\.event = 'notification_failed'/);
   assert.match(failure.text, /d\.status <> 'pending'/);
-  // Both the events and the decision lookup stay inside the tenant.
-  assert.equal((failure.text.match(/tenant_id = \?::uuid/g) || []).length, 2);
-  assert.deepEqual(failure.values.filter((v) => v === "tenant-a").length, 2);
+  // The events, the job-recovery lookup (#415) and the decision lookup all stay
+  // inside the tenant.
+  assert.equal((failure.text.match(/tenant_id = \?::uuid/g) || []).length, 3);
+  assert.deepEqual(failure.values.filter((v) => v === "tenant-a").length, 3);
 });
 
 test("the pinned card shows the plan, its origin tags and both actions", () => {
