@@ -54,6 +54,10 @@ class JobKind(StrEnum):
     # Proposal lifecycle (#389): re-check a tenant's pending sprint proposals,
     # withdraw one the repo no longer supports, nudge the owner when one ages.
     PROPOSAL_CHECK = "proposal_check"
+    # Project direction (openspec project-direction): rewrite a project's
+    # "what changed" points after new merges, and the crew's direction meeting.
+    PROGRESS_SUMMARY = "progress_summary"
+    DIRECTION_SESSION = "direction_session"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
