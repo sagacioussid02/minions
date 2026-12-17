@@ -65,6 +65,17 @@ class PlanItem(BaseModel):
     # first; wave N+1 starts when wave N's PRs are merged. None means the
     # planner gave no order, and the item is not held back by one.
     wave: int | None = None
+    # Project direction (project-direction B5): the milestone of the direction
+    # in use this item serves, or None for off-roadmap work.
+    milestone: str | None = None
+
+    @field_validator("milestone", mode="before")
+    @classmethod
+    def _milestone_text(cls, v: object) -> object:
+        """A blank or non-text milestone means off-roadmap, not a failed plan."""
+        if not isinstance(v, str) or not v.strip():
+            return None
+        return v.strip()
 
     @field_validator("wave", mode="before")
     @classmethod
@@ -130,6 +141,9 @@ class StructuredSprintPlan(BaseModel):
     # accepted/rejected because Z" turn. Empty list for the legacy
     # 3-agent path and for fallbacks.
     discussion: list[str] = Field(default_factory=list)
+    # The direction version the plan was made against (project-direction B5);
+    # None when no direction existed. Stamped by planning, not the model.
+    direction_version: int | None = None
 
     def total_items(self) -> int:
         return sum(len(getattr(self, k)) for k in ("features", "bugs", "tech_debt", "ops", "docs"))

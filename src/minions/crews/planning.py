@@ -38,6 +38,14 @@ from minions.crews.plan_grounding import (
     premise_violations,
     small_repo_violations,
 )
+from minions.direction.model import DirectionRecord
+from minions.direction.planning import (
+    brief_block as direction_brief,
+)
+from minions.direction.planning import (
+    enforce_milestones,
+    milestone_violations,
+)
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
@@ -183,6 +191,7 @@ def run_planning_crew(
     plan_facts: PlanFacts | None = None,
     max_items: int | None = None,
     exempt_small: bool = False,
+    direction: DirectionRecord | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -196,9 +205,15 @@ def run_planning_crew(
     With a live ``war_room`` on this project (#178) the crew is told the
     outcome and labels each item P0/P1/P2; the labels are checked and
     enforced deterministically before the Decision is returned.
+
+    ``direction`` is the project's direction in use (project-direction B5):
+    the crew is told it and the current milestone, and each item names a
+    milestone or is off-roadmap. None means no direction exists yet.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
+    if direction is not None and direction.project != manifest.name:
+        direction = None
     if war_room is not None:
         manifest = manifest.model_copy(
             update={
@@ -207,6 +222,9 @@ def run_planning_crew(
                 )
             }
         )
+    # Its own prompt section, not operator guidance: a draft direction is not
+    # the owner's instruction.
+    direction_note = direction_brief(direction, sprint_number)
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -260,6 +278,8 @@ def run_planning_crew(
         if war_room is not None and dry.structured_plan is not None:
             dry.structured_plan, _ = enforce_labels(dry.structured_plan, war_room)
             _stamp_war_room(dry, war_room)
+        if dry.structured_plan is not None:
+            dry.structured_plan, _ = enforce_milestones(dry.structured_plan, direction)
         return dry
 
     if api_key is None:
@@ -279,6 +299,7 @@ def run_planning_crew(
             mgr_min=mgr_min,
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
+            direction_note=direction_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -297,6 +318,7 @@ def run_planning_crew(
             tenant_id=manifest.tenant_id,
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
+            direction_note=direction_note,
         )
 
     try:
@@ -330,6 +352,7 @@ def run_planning_crew(
         composition_violations.extend(premise_violations(structured_plan, plan_facts, profile))
         if war_room is not None:
             composition_violations.extend(label_violations(structured_plan, war_room))
+        composition_violations.extend(milestone_violations(structured_plan, direction))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -347,6 +370,7 @@ def run_planning_crew(
             tenant_id=manifest.tenant_id,
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
+            direction_note=direction_note,
         )
         if retried_text is not None:
             try:
@@ -401,6 +425,9 @@ def run_planning_crew(
         structured_plan, war_room_notes = enforce_labels(structured_plan, war_room)
         if war_room_notes:
             logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
+    structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
+    if milestone_notes:
+        logger.warning("milestones for %s: %s", project, "; ".join(milestone_notes))
     # Fill the legacy diff_or_plan from the structured plan so email + every
     # existing UI surface keeps rendering exactly as before. The planning
     # conversation tail (profile snapshot etc.) is appended for traceability.
@@ -425,6 +452,8 @@ def run_planning_crew(
         dossier_note += " Premises checked: " + "; ".join(premise_notes) + "."
     if war_room_notes:
         dossier_note += " War room: " + "; ".join(war_room_notes) + "."
+    if milestone_notes:
+        dossier_note += " Direction: " + "; ".join(milestone_notes) + "."
     decision = Decision(
         project=project,
         type=DecisionType.FEATURE,
@@ -500,6 +529,7 @@ def _sprint_context_block(
     *,
     today: date | None = None,
     recent_sprints: RecentSprints | None = None,
+    direction_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -535,7 +565,11 @@ def _sprint_context_block(
             label = _OUTCOME_LABELS.get(p.outcome or "", "")
             head = f"- Sprint {p.number}" + (f" ({label})" if label else "")
             lines.append(head + (": " + "; ".join(p.items) if p.items else ""))
-    return "\n\n## Sprint context\n" + "\n".join(lines)
+    out = "\n\n## Sprint context\n" + "\n".join(lines)
+    if direction_note:
+        # project-direction B5: the direction in use and this sprint's milestone.
+        out += "\n\n## Project direction\n" + direction_note
+    return out
 
 
 def _run_debate_planning_pipeline(
@@ -549,6 +583,7 @@ def _run_debate_planning_pipeline(
     mgr_min: MinionAgent,
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
+    direction_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -584,7 +619,7 @@ def _run_debate_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints
+        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -820,6 +855,7 @@ def _run_legacy_planning_pipeline(
     tenant_id: str | None = None,
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
+    direction_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -840,7 +876,7 @@ def _run_legacy_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints
+        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -917,6 +953,7 @@ def _retry_manager_synthesis(
     tenant_id: str | None = None,
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
+    direction_note: str = "",
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 
@@ -948,7 +985,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}

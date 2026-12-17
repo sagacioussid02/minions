@@ -849,6 +849,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'context' AS context,
       payload->>'why' AS why,
       payload->>'default_answer' AS default_answer,
+      payload->>'direction_id' AS direction_id,
       payload->>'related_decision_id' AS related_decision_id,
       payload->>'related_pr_url' AS related_pr_url,
       status,
@@ -885,6 +886,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
     context: string | null;
     why: string | null;
     default_answer: string | null;
+    direction_id: string | null;
     related_decision_id: string | null;
     related_pr_url: string | null;
     status: "open" | "escalated" | "asked" | "dropped" | "decided";
@@ -912,6 +914,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
     context: r.context,
     why: r.why,
     default_answer: r.default_answer,
+    direction_id: r.direction_id,
     related_decision_id: r.related_decision_id,
     related_pr_url: r.related_pr_url,
     status: r.status,

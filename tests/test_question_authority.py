@@ -156,10 +156,16 @@ def test_cto_step_that_would_merge_is_not_judged() -> None:
 
 
 def test_unreadable_cto_reply_goes_to_the_owner() -> None:
-    seats = Seats(**OPPOSED, **{CTO: ["no json here"]})
+    # Two unreadable replies: the first earns one retry with the schema
+    # error fed back (#424); only the second failure ends the CTO step.
+    seats = Seats(**OPPOSED, **{CTO: ["no json here", "still no json"]})
     w = Workspace(_q(), seats)
     w.run()
+    assert seats.calls.count(CTO) == 2
     assert w.result.authority == "owner" and "CTO step failed" in (w.result.escalation_reason or "")
+    # The parse failure is recorded as machinery detail on the question,
+    # not blended into the crew's reasoning.
+    assert w.result.meeting_failure is not None and "still no json" in w.result.meeting_failure
 
 
 def test_owner_only_question_skips_both_po_and_cto() -> None:

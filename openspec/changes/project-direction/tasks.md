@@ -49,7 +49,7 @@ the owner before any PR that needs it merges.
   `DecisionType.ROADMAP`; 3-file store with the one-approved, one-pending
   rule and supersede on approve. Depends on 0.
 
-- [ ] **6. Direction session, phase 1**
+- [x] **6. Direction session, phase 1**
   `crews/direction.py`: PO, CTO, Manager voices; question selection (at most
   5, each with asker, `why`, `default_answer`, `decide_at` 72 h); grounding
   checks with one retry; transcript stored as a meeting; dry-run gate.
@@ -68,7 +68,7 @@ the owner before any PR that needs it merges.
   owner approve, edit (new approved version), re-plan and reject. Depends
   on 5 and 7.
 
-- [ ] **9. Planning traces to the direction**
+- [x] **9. Planning traces to the direction**
   Direction and current milestone in the planning prompt; `PlanItem.milestone`;
   unknown-milestone grounding check (retry, then off-roadmap); milestone
   chip and off-roadmap count on the Sprint board. Depends on 5.
