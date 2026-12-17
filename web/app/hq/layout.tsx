@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { getCurrentTenant } from "@/lib/tenant";
 import { isOnboardingComplete } from "@/lib/onboarding";
+import { listProjects } from "@/lib/tenant-projects";
 import { ConsoleShell } from "@/components/shell/ConsoleShell";
 import { WarRoomSlot } from "@/components/war-room/WarRoomSlot";
 
@@ -21,11 +22,16 @@ export default async function HqLayout({
   if (!(await isOnboardingComplete(tenant.tenant_id))) {
     redirect("/onboard");
   }
+  // The header names the tenant's project(s) (#347 Phase 4). Display only,
+  // and best-effort: a failed read must never take the console down with it.
+  const projects = await listProjects(tenant.tenant_id).catch(() => []);
   return (
-    <>
-      <ConsoleShell isFounder={tenant.founder} />
+    // .hq-scope carries the Lively Home typography (serif body, sans
+    // chrome) for the console only — see globals.css.
+    <div className="hq-scope">
+      <ConsoleShell isFounder={tenant.founder} projects={projects.map((p) => p.name)} />
       <WarRoomSlot tenantId={tenant.tenant_id} />
       {children}
-    </>
+    </div>
   );
 }

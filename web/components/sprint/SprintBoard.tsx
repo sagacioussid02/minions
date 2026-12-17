@@ -14,6 +14,7 @@ import { Avatar } from "@/components/Avatar";
 import { ExpandableText } from "@/components/ExpandableText";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { SprintCrewList } from "@/components/sprint/SprintCrewList";
+import { SprintPipeline } from "@/components/sprint/SprintPipeline";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import { WarRoomChip } from "@/components/war-room/WarRoomChip";
 import { warRoomPriorityOf } from "@/lib/war-room";
@@ -209,8 +210,12 @@ export function SprintBoard({
   const windowParam = searchParams.get("window") as SprintWindow | null;
   const window: SprintWindow =
     windowParam && WINDOW_VALUES.has(windowParam) ? windowParam : "last_30d";
-  const view: "swimlane" | "board" =
-    searchParams.get("view") === "board" ? "board" : "swimlane";
+  const view: "swimlane" | "board" | "pipeline" =
+    searchParams.get("view") === "board"
+      ? "board"
+      : searchParams.get("view") === "pipeline"
+        ? "pipeline"
+        : "swimlane";
   const ownerFilter = searchParams.get("agent");
   const sprintParam = searchParams.get("sprint");
   const sprintFilter = sprintParam && /^\d+$/.test(sprintParam) ? Number(sprintParam) : null;
@@ -221,7 +226,7 @@ export function SprintBoard({
     setParams((sp) => (p ? sp.set("project", p) : sp.delete("project")));
   const setWindow = (w: SprintWindow) =>
     setParams((sp) => (w === "last_30d" ? sp.delete("window") : sp.set("window", w)));
-  const setView = (v: "swimlane" | "board") =>
+  const setView = (v: "swimlane" | "board" | "pipeline") =>
     setParams((sp) => (v === "swimlane" ? sp.delete("view") : sp.set("view", v)));
   const setOwnerFilter = (v: string | null) =>
     setParams((sp) => (v ? sp.set("agent", v) : sp.delete("agent")));
@@ -393,6 +398,8 @@ export function SprintBoard({
             onClear={clearFilters}
             onWiden={() => setWindow("last_30d")}
           />
+        ) : view === "pipeline" ? (
+          <SprintPipeline cards={filteredCards} />
         ) : view === "swimlane" ? (
           <SwimlaneBoard cards={filteredCards} onTaskSelect={openTask} />
         ) : (
@@ -757,12 +764,12 @@ function ViewToggle({
   view,
   onChange,
 }: {
-  view: "swimlane" | "board";
-  onChange: (v: "swimlane" | "board") => void;
+  view: "swimlane" | "board" | "pipeline";
+  onChange: (v: "swimlane" | "board" | "pipeline") => void;
 }) {
   return (
     <div className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--line)] p-0.5 text-[10px]">
-      {(["swimlane", "board"] as const).map((v) => (
+      {(["swimlane", "board", "pipeline"] as const).map((v) => (
         <button
           key={v}
           type="button"

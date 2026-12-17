@@ -162,6 +162,9 @@ export type HealthCheckEvidence = {
   project: string;
   label: string;
   state: "verified" | "failing" | "unverified";
+  /** The HTTP status the probe recorded, when it recorded one (Phase 4:
+   * the site-health card's pills read "Verified · 200" from this). */
+  status_code: number | null;
   detail: string;
 };
 
@@ -189,7 +192,7 @@ export function healthCheckEvidence(siteHealth: SiteHealth): HealthCheckEvidence
         if (c.latency_ms !== null) parts.push(`${Math.round(c.latency_ms)} ms`);
         detail = parts.length > 0 ? parts.join(" · ") : "probe passed";
       }
-      out.push({ project: p.project, label, state: c.state, detail });
+      out.push({ project: p.project, label, state: c.state, status_code: c.status_code, detail });
     }
   }
   return out;
