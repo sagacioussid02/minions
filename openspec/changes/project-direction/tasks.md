@@ -43,7 +43,7 @@ the owner before any PR that needs it merges.
 
 ## B. Direction
 
-- [ ] **5. Direction model, store and decision type**
+- [x] **5. Direction model, store and decision type**
   `ProjectDirection` model with its limits (vision length, 2 to 4 goals, 3
   milestones over 10 sprints, 2 concrete sprints, no date fields);
   `DecisionType.ROADMAP`; 3-file store with the one-approved, one-pending
