@@ -240,6 +240,11 @@ def item_violations(item: PlanItem, profile: ProjectProfile, refs: _Refs) -> lis
     return reasons
 
 
+# Bump when the deterministic grounding rules change materially (#389). It is
+# stamped on every proposal, so a pending one minted by an older build says so.
+PLANNER_VERSION = "grounding-2"
+
+
 @dataclass
 class PlanFacts:
     """Facts beyond the profile that premises are checked against (#328).

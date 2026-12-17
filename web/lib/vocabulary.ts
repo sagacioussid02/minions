@@ -23,6 +23,8 @@ const EVENT_PHRASES: Record<string, string> = {
   llm_fallback: "running on a fallback model",
   llm_fallback_unconfigured: "has no fallback AI provider",
   notification_failed: "owner notification failed",
+  proposal_withdrawn: "withdrew a proposal that no longer held",
+  proposal_aged: "nudged you about a waiting proposal",
   launch_sprint_closed: "closed a launch sprint",
   launch_budget_warning: "reached 70% of the launch budget",
   launch_budget_hold: "changed the launch spend hold",

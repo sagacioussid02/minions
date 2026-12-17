@@ -1,0 +1,154 @@
+"""Pending sprint proposals have a lifecycle (#389).
+
+A pending proposal parks planning for its project. Left alone it never dies,
+and nobody is told it is parked. This re-checks each one against the repo
+with the same deterministic grounding checks planning uses (no model call):
+
+* one that no longer holds is withdrawn by the system, with the reason on its
+  record, and the owner is told once, which unblocks planning;
+* one that holds is left byte-identical;
+* one that has waited past ``NUDGE_AFTER`` gets exactly one nudge to the owner.
+
+The crew never approves or rejects its own proposals; withdrawing is closing a
+proposal the repo contradicts, recorded as an expiry whose reason starts with
+``WITHDRAWN_PREFIX``. Anything it cannot read is unknown, and unknown is never a
+reason to withdraw.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+
+from minions.crews.plan_grounding import (
+    PLANNER_VERSION,
+    PlanFacts,
+    RefLookup,
+    grounding_violations,
+    premise_violations,
+)
+from minions.models.decision import Decision, DecisionStatus
+from minions.onboarding.profile import ProjectProfile
+
+NUDGE_AFTER = timedelta(hours=48)
+WITHDRAWN_PREFIX = "withdrawn by the system"
+
+
+@dataclass
+class ProposalContext:
+    """What a proposal is re-checked against. ``profile`` None = unreadable."""
+
+    profile: ProjectProfile | None
+    ref_lookup: RefLookup | None = None
+    facts: PlanFacts | None = None
+
+
+@dataclass
+class LifecycleResult:
+    checked: int = 0
+    withdrawn: list[Decision] = field(default_factory=list)
+    nudged: list[Decision] = field(default_factory=list)
+
+    def line(self) -> str:
+        return f"checked {self.checked}, withdrew {len(self.withdrawn)}, nudged {len(self.nudged)}"
+
+
+def revalidation_reasons(d: Decision, ctx: ProposalContext) -> list[str]:
+    """Why the proposal no longer holds, [] when it does or cannot be checked."""
+    plan = d.structured_plan
+    if plan is None or ctx.profile is None:
+        return []
+    reasons = [
+        f'"{v.title}": {v.reason}'
+        for v in grounding_violations(plan, ctx.profile, ctx.ref_lookup, ctx.facts)
+    ]
+    reasons.extend(premise_violations(plan, ctx.facts))
+    return reasons
+
+
+def is_sprint_proposal(d: Decision) -> bool:
+    return (
+        d.status is DecisionStatus.PENDING
+        and d.structured_plan is not None
+        and "[DRY RUN]" not in d.summary
+    )
+
+
+def stamp_of(d: Decision) -> str | None:
+    value = (d.__pydantic_extra__ or {}).get("planner_version")
+    return str(value) if value else None
+
+
+def withdraw_reason(d: Decision, reasons: list[str]) -> str:
+    stamp = stamp_of(d)
+    built = (
+        f" It was minted by planner build {stamp or 'unstamped'} (current: {PLANNER_VERSION})."
+        if stamp != PLANNER_VERSION
+        else ""
+    )
+    shown = "; ".join(reasons[:3]) + (f" (+{len(reasons) - 3} more)" if len(reasons) > 3 else "")
+    return f"{WITHDRAWN_PREFIX}: it no longer holds against the repo: {shown}.{built}"
+
+
+def run_proposal_lifecycle(
+    proposals: list[Decision],
+    *,
+    context_for: Callable[[Decision], ProposalContext | None],
+    store: object,
+    notify: Callable[[str, str], None],
+    record: Callable[[str, Decision, dict[str, object]], None],
+    now: datetime | None = None,
+) -> LifecycleResult:
+    """Re-check each pending proposal. ``store`` is a DecisionStore (update_status, save)."""
+    now = now or datetime.now(tz=UTC)
+    result = LifecycleResult()
+    for d in proposals:
+        if not is_sprint_proposal(d):
+            continue
+        result.checked += 1
+        ctx = context_for(d)
+        reasons = revalidation_reasons(d, ctx) if ctx is not None else []
+        sprint = f"Sprint {d.sprint_number}" if d.sprint_number is not None else "A proposal"
+        if reasons:
+            reason = withdraw_reason(d, reasons)
+            store.update_status(d.id, DecisionStatus.TIMED_OUT, reason=reason)  # type: ignore[attr-defined]
+            result.withdrawn.append(d)
+            record(
+                "proposal_withdrawn", d, {"reasons": reasons[:5], "planner_version": stamp_of(d)}
+            )
+            _tell(
+                notify,
+                f"[minions] {sprint} proposal for {d.project} was withdrawn",
+                f"{sprint} for {d.project} no longer held against the repo, so the crew "
+                f"withdrew it. Nothing was approved or rejected for you.\n\n{reason}\n\n"
+                "The crew will plan a fresh sprint.",
+            )
+            continue
+        extra = d.__pydantic_extra__ or {}
+        if now - d.created_at >= NUDGE_AFTER and not extra.get("age_nudged_at"):
+            d.__pydantic_extra__ = {**extra, "age_nudged_at": now.isoformat()}
+            store.save(d)  # type: ignore[attr-defined]
+            result.nudged.append(d)
+            hours = int((now - d.created_at).total_seconds() // 3600)
+            record("proposal_aged", d, {"age_hours": hours})
+            _tell(
+                notify,
+                f"[minions] {sprint} for {d.project} has waited {hours}h for you",
+                f"{sprint} for {d.project} is still waiting on your decision after {hours} hours. "
+                "While it waits, the crew plans nothing new for this project. "
+                "Approve it or reject it in HQ (Decisions).",
+            )
+    return result
+
+
+def _tell(notify: Callable[[str, str], None], subject: str, body: str) -> None:
+    try:
+        notify(subject, body)
+    except Exception:  # noqa: BLE001 - the state change stands; the owner sees it in HQ
+        pass
+
+
+def new_run_id(project: str) -> str:
+    return f"proposal-lifecycle-{project}-{uuid.uuid4().hex}"
