@@ -139,6 +139,7 @@ class PostgresEngineerRunStore:
             skipped=result.skipped,
             skip_reason=result.skip_reason,
             dry_run=result.dry_run,
+            preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
             # The JSON store's default: without it no run had an owner, so no
             # crew member's profile showed the work (#335).
             owner_agent_id=result.owner_agent_id or f"engineer@{project}",

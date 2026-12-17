@@ -132,6 +132,11 @@ class EngineerResult(BaseModel):
     preflight_failure_step: str | None = None
     preflight_failure_tail: str | None = None
     preflight_retries: int = 0
+    # #428: profile adjustments in play for this run — steps dropped as
+    # inapplicable to the project (learned earlier or during this run),
+    # rendered via ProfileAdjustment.describe(). Loud by design: they ride
+    # on the run record instead of vanishing into a log line.
+    preflight_adjustments: list[str] = Field(default_factory=list)
     # #290: false claims the deterministic check found in the docs and PR
     # body before the PR opened (after the engineer's one retry).
     claim_violations: list[str] = Field(default_factory=list)
@@ -203,6 +208,12 @@ def is_forbidden_path(path: str) -> bool:
     return any(p.endswith(suffix) for suffix in FORBIDDEN_PATH_SUFFIXES)
 
 
+# Correction attempts after the first pre-push gate failure (#428). The
+# engineer gets the gate output back and may fix its own change set this
+# many times within the same run before the run fails loudly.
+MAX_PREFLIGHT_CORRECTIONS = 2
+
+
 def _run_preflight_gate(
     *,
     decision: Decision,
@@ -213,19 +224,34 @@ def _run_preflight_gate(
     allowed_files: list[FilePatch],
     task: SprintTask | None,
     retry_attempt: int,
+    adjustment_store: object | None = None,
 ) -> tuple[list[FilePatch], dict[str, object], str | None]:
-    """Run preflight against ``allowed_files``; on failure, retry once.
+    """Validate ``allowed_files`` against the project's gates BEFORE any push.
 
-    Returns ``(files_to_use, state, skip_reason)``. ``skip_reason`` is None
-    on success; otherwise the engineer caller surfaces it as a skipped
-    EngineerResult with no PR opened.
+    The step list is the project's derived execution profile (#428):
+    the approved plan's declared gates win, then the manifest, then the
+    repo's CI workflows, then autodetect — minus the steps previous runs
+    learned are inapplicable to this project. Steps found inapplicable
+    during this run are recorded as profile adjustments (persisted, and
+    surfaced on the run record), never as failures and never silently.
 
-    The engineer's retry pass receives the failure output via the
-    ``preflight_failure`` kwarg on ``_run_engineer_llm`` so the model can
-    actually understand what to fix. Second failure → skip.
+    On a genuine gate failure the engineer gets the gate output back for
+    up to ``MAX_PREFLIGHT_CORRECTIONS`` correction attempts within the
+    same run. Still red after that: the run fails loudly — ``skip_reason``
+    carries the failing step and the gate output — and no push or PR
+    happens.
+
+    Returns ``(files_to_use, state, skip_reason)``. ``skip_reason`` is
+    None on success; otherwise the engineer caller surfaces it as a
+    skipped EngineerResult with no PR opened.
     """
     from pathlib import Path
 
+    from minions.preflight.adjustments_store import (
+        ProfileAdjustmentStore,
+        default_store,
+    )
+    from minions.preflight.profile import derive_profile
     from minions.preflight.runner import run_preflight
     from minions.working_tree import resolve_working_tree
 
@@ -235,6 +261,7 @@ def _run_preflight_gate(
         "step": None,
         "tail": None,
         "retries": 0,
+        "adjustments": [],
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
@@ -245,68 +272,91 @@ def _run_preflight_gate(
         state["attempted"] = False
         return allowed_files, state, None
 
-    report = run_preflight(
-        patches=allowed_files,
-        manifest=manifest,
-        repo_clone=repo_clone,
+    store: ProfileAdjustmentStore = (
+        adjustment_store if adjustment_store is not None else default_store()  # type: ignore[assignment]
     )
-    if report.ok:
-        state["ok"] = True
-        return allowed_files, state, None
+    profile = derive_profile(
+        manifest=manifest,
+        repo_root=repo_clone,
+        decision=decision,
+        store=store,
+    )
+    config = profile.to_config(manifest.preflight)
+    adjustments_seen: list[str] = [a.describe() for a in profile.adjustments]
+    state["adjustments"] = adjustments_seen
 
-    failed = report.failed_step
-    state["step"] = failed.step if failed else "unknown"
-    state["tail"] = (failed.stderr_tail or failed.stdout_tail)[-2000:] if failed else None
+    def _persist(report_adjustments: list) -> None:
+        for adjustment in report_adjustments:
+            with suppress(Exception):
+                store.record(adjustment)
+            described = adjustment.describe()
+            if described not in adjustments_seen:
+                adjustments_seen.append(described)
+        state["adjustments"] = adjustments_seen
 
-    # If we have no api_key (e.g. an output_override flow), can't retry.
-    if api_key is None:
-        state["ok"] = False
-        return (
-            allowed_files,
-            state,
-            (f"preflight failed on step '{state['step']}' and no api_key for retry"),
+    files = allowed_files
+    attempts = 0
+    while True:
+        report = run_preflight(
+            patches=files,
+            manifest=manifest,
+            repo_clone=repo_clone,
+            config_override=config,
         )
+        _persist(report.adjustments)
+        if report.ok:
+            state["ok"] = True
+            state["retries"] = attempts
+            return files, state, None
 
-    # ONE retry — feed the failure back into the engineer.
-    retry_output = _run_engineer_llm(
-        decision,
-        manifest,
-        eng_min,
-        github,
-        github.get_repo().default_branch,
-        api_key,
-        task=task,
-        retry_attempt=retry_attempt + 1,
-        is_conflict_resolution=False,
-        existing_pr_number=None,
-        preflight_failure=report,
-    )
-    state["retries"] = 1
-    retry_allowed, _ = filter_files(retry_output.files)
-    if not retry_allowed:
-        state["ok"] = False
-        return allowed_files, state, "preflight retry produced no allowed files"
+        failed = report.failed_step
+        state["step"] = failed.step if failed else "unknown"
+        state["tail"] = (failed.stderr_tail or failed.stdout_tail)[-2000:] if failed else None
 
-    report2 = run_preflight(
-        patches=retry_allowed,
-        manifest=manifest,
-        repo_clone=repo_clone,
-    )
-    if report2.ok:
-        state["ok"] = True
-        return retry_allowed, state, None
+        # If we have no api_key (e.g. an output_override flow), can't retry.
+        if api_key is None:
+            state["ok"] = False
+            state["retries"] = attempts
+            return (
+                files,
+                state,
+                (f"preflight failed on step '{state['step']}' and no api_key for retry"),
+            )
 
-    failed2 = report2.failed_step
-    state["step"] = failed2.step if failed2 else state["step"]
-    state["tail"] = (
-        (failed2.stderr_tail or failed2.stdout_tail)[-2000:] if failed2 else state["tail"]
-    )
-    state["ok"] = False
-    return (
-        retry_allowed,
-        state,
-        (f"preflight failed twice on step '{state['step']}' — operator action required"),
-    )
+        if attempts >= MAX_PREFLIGHT_CORRECTIONS:
+            state["ok"] = False
+            state["retries"] = attempts
+            return (
+                files,
+                state,
+                (
+                    f"preflight failed on step '{state['step']}' after {attempts} "
+                    "correction attempts — operator action required\n\n"
+                    f"Gate output:\n{state['tail'] or '(no output captured)'}"
+                ),
+            )
+
+        # Correction attempt — feed the gate failure back into the engineer.
+        attempts += 1
+        retry_output = _run_engineer_llm(
+            decision,
+            manifest,
+            eng_min,
+            github,
+            github.get_repo().default_branch,
+            api_key,
+            task=task,
+            retry_attempt=retry_attempt + attempts,
+            is_conflict_resolution=False,
+            existing_pr_number=None,
+            preflight_failure=report,
+        )
+        state["retries"] = attempts
+        retry_allowed, _ = filter_files(retry_output.files)
+        if not retry_allowed:
+            state["ok"] = False
+            return files, state, "preflight retry produced no allowed files"
+        files = retry_allowed
 
 
 PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
@@ -588,19 +638,21 @@ def run_engineer_crew(
                 dry_run=False,
             )
 
-    # Preflight gate (Phase 4 of engineer-preflight-execution). Runs the
-    # project's own build/test commands against a scratch checkout with the
-    # engineer's patches applied. Skipped for dry-runs, in-place fixes
-    # (those re-use an existing branch's CI), and projects with
-    # ``preflight.enabled=false``. On failure, ONE retry is attempted with
-    # the failure pasted into the engineer's prompt; on second failure the
-    # PR is NOT opened.
+    # Preflight gate (Phase 4 of engineer-preflight-execution; #428 for
+    # the profile + correction loop). Runs the project's derived gate
+    # steps against a scratch checkout with the engineer's patches
+    # applied, BEFORE anything is pushed. Skipped for dry-runs, in-place
+    # fixes (those re-use an existing branch's CI), and projects with
+    # ``preflight.enabled=false``. On failure, the engineer gets the gate
+    # output back for up to MAX_PREFLIGHT_CORRECTIONS correction attempts;
+    # still red, the run fails loudly and the PR is NOT opened.
     preflight_state: dict[str, object] = {
         "attempted": False,
         "ok": None,
         "step": None,
         "tail": None,
         "retries": 0,
+        "adjustments": [],
     }
     if (
         not dry_run
@@ -631,6 +683,7 @@ def run_engineer_crew(
                 preflight_failure_step=preflight_state["step"],  # type: ignore[arg-type]
                 preflight_failure_tail=preflight_state["tail"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
+                preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
             )
 
     # In-place mode: caller supplied an existing branch (typically from
@@ -959,6 +1012,7 @@ def _run_engineer_live_path(
         preflight_failure_step=(preflight_state or {}).get("step"),  # type: ignore[arg-type]
         preflight_failure_tail=(preflight_state or {}).get("tail"),  # type: ignore[arg-type]
         preflight_retries=int((preflight_state or {}).get("retries") or 0),
+        preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
     )
 
