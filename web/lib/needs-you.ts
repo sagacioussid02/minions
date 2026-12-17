@@ -118,6 +118,21 @@ export async function loadNeedsYou(
     WHERE al.tenant_id = ${tenantId}::uuid
       AND al.event = ANY(${FAILURE_EVENTS as unknown as string[]})
       AND al.ts > NOW() - INTERVAL '48 hours'
+      -- #415: a job failure stops being the latest failure once a later job of
+      -- the same kind and project has succeeded (the Jobs panel already treats
+      -- it as recovered); a failure with no kind to match stays.
+      AND NOT (
+        al.event IN ('job_dead', 'job_retrying')
+        AND al.payload->>'kind' IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM jobs s
+          WHERE s.tenant_id = ${tenantId}::uuid
+            AND s.kind = al.payload->>'kind'
+            AND s.project IS NOT DISTINCT FROM al.project
+            AND s.status = 'succeeded'
+            AND s.finished_at > al.ts
+        )
+      )
       -- #312: a proposal's failed email stops being news once the owner has
       -- decided it (they found it in HQ). The email-failing line above the
       -- tiles still says so while sends keep failing.
