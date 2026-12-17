@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from minions.baseline.store import BaselineStoreLike
     from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
     from minions.crews.plan_grounding import RefLookup
+    from minions.direction.model import DirectionRecord
+    from minions.direction.store import DirectionStoreLike
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
 
@@ -219,6 +221,7 @@ def run_weekly_planning(
     question_outcomes: Callable[[Manifest], list[QuestionRecord]] | None = None,
     engineer_runs_store: EngineerRunStoreLike | None = None,
     baseline_store: BaselineStoreLike | None = None,
+    direction_store: DirectionStoreLike | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -426,6 +429,8 @@ def run_weekly_planning(
                     ),
                     # #178: a live war room on this project steers the plan.
                     war_room=live_room_for(manifest.name, manifest.tenant_id),
+                    # project-direction B5: items trace to a milestone.
+                    direction=direction_in_use(direction_store, manifest),
                 )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
@@ -596,3 +601,26 @@ def _summarize_profile(profile: ProjectProfile | None) -> str | None:
     if profile.todo_count:
         bits.append(f"todos={profile.todo_count}")
     return ", ".join(bits) if bits else None
+
+
+def direction_in_use(
+    store: DirectionStoreLike | None, manifest: Manifest
+) -> DirectionRecord | None:
+    """The direction planning works to; None (plan without one) on any error.
+
+    Planning never waits for a direction, and a store outage must not stop a
+    sprint from being planned.
+    """
+    if store is None:
+        return None
+    from minions.baseline.capture import baseline_tenant
+    from minions.direction.store import in_use
+
+    tenant = baseline_tenant(manifest)
+    if tenant is None:
+        return None
+    try:
+        return in_use(store.history(tenant, manifest.name))
+    except Exception:  # noqa: BLE001
+        logger.warning("direction lookup failed for %s", manifest.name, exc_info=True)
+        return None

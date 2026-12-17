@@ -17,6 +17,7 @@ import { SprintCrewList } from "@/components/sprint/SprintCrewList";
 import { SprintPipeline } from "@/components/sprint/SprintPipeline";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import { WarRoomChip } from "@/components/war-room/WarRoomChip";
+import { milestoneChip, roadmapLine } from "@/lib/plan-milestones";
 import { warRoomPriorityOf } from "@/lib/war-room";
 import {
   type AgentState,
@@ -1564,6 +1565,11 @@ function StructuredPlanMini({
       <div className="line-clamp-2 text-[10px] leading-snug text-[var(--text-muted)]">
         Goal: {card.structured_plan.goal}
       </div>
+      {roadmapLine(card.structured_plan) && (
+        <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+          {roadmapLine(card.structured_plan)}
+        </div>
+      )}
       <div className="mt-2 space-y-1.5">
         {sections.map(([label, key]) => {
           const items: PlanItem[] = card.structured_plan?.[key] ?? [];
@@ -1605,6 +1611,7 @@ function StructuredPlanMini({
                           )}
                         </span>
                         <WarRoomChip priority={item.war_room_priority} />
+                        <MilestoneChip chip={milestoneChip(card.structured_plan, item)} />
                         <span className="rounded bg-[var(--bg-surface)] px-1 font-mono text-[9px] uppercase text-[var(--text-muted)]">
                           {item.estimated_effort}
                         </span>
@@ -1641,6 +1648,23 @@ function StructuredPlanMini({
         })}
       </div>
     </div>
+  );
+}
+
+function MilestoneChip({ chip }: { chip: { label: string; offRoadmap: boolean } | null }) {
+  if (!chip) return null;
+  return (
+    <span
+      className={`truncate rounded px-1 text-[9px] ${
+        chip.offRoadmap
+          ? "border border-dashed border-[var(--line)] text-[var(--text-muted)]"
+          : "bg-violet-50 text-violet-800"
+      }`}
+      style={{ maxWidth: "7rem" }}
+      title={chip.offRoadmap ? "Not part of the project direction's milestones" : `Milestone: ${chip.label}`}
+    >
+      {chip.label}
+    </span>
   );
 }
 
