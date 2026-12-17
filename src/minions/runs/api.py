@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from minions.runs.model import (
     TERMINAL,
@@ -226,10 +226,15 @@ def start_run(
     actor: str | None = None,
     store: RunStoreLike | None = None,
     clock: Clock = _utcnow,
+    run_id: UUID | None = None,
 ) -> RunHandle:
-    """Open a run that outlives one block of code (a PR waits for days)."""
+    """Open a run that outlives one block of code (a PR waits for days).
+
+    ``run_id`` reuses a known id: a job's run has the job's id, so a retry of
+    the job lands on the same run."""
     tenant = resolve_tenant(tenant_id)
     run = Run(
+        id=run_id or uuid4(),
         tenant_id=tenant or "unrecorded", project=project, kind=kind,
         parent_id=_parent_id(parent, inherit_parent), subject=subject or {},
         title=title[:200] or kind, actor=actor, created_at=clock(), updated_at=clock(),

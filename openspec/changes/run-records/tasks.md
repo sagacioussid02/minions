@@ -8,7 +8,7 @@ One PR per task, based on `main`.
 - [x] **1. Store and API** `src/minions/runs/` (model, JSON store, Postgres store, factory,
   `api.py` with `run_scope`, `current_run`, `step`, `wait`, `resume`, `adjust`, `fail`).
   A store error never breaks the work. Unit tests for the state rules.
-- [ ] **2. Worker and cost** Every claimed job opens a `job` run, and retries are events on
+- [x] **2. Worker and cost** Every claimed job opens a `job` run, and retries are events on
   it. `cost.py` writes `run_id` from `current_run()`. A test checks that a fake LLM call
   inside a job is attributed to the job's run.
 - [ ] **3. Engineer, PR, review, merge runs** `execute_approved` (and the tenant sweep in `tenant_execute`) open
