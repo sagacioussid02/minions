@@ -55,6 +55,10 @@ class QuestionRecord(BaseModel):
 
     question: str  # the actual question, one sentence preferred
     context: str | None = None  # optional longer-form context (logs, links)
+    # project-direction C3: why the asker needs it, and what the crew assumes
+    # if the owner does not answer by ``decide_at``. Optional; old rows have neither.
+    why: str | None = None
+    default_answer: str | None = None
 
     # Optional link back to the work-unit that triggered the question.
     related_decision_id: UUID | None = None

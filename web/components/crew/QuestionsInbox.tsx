@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { askerOf } from "@/lib/question-asker";
 import { type Question } from "@/lib/schemas";
 
 async function fetchQuestions(): Promise<{ questions: Question[] }> {
@@ -83,11 +84,15 @@ export function AnswerForm({ q }: { q: Question }) {
         if (answer.trim()) send.mutate();
       }}
     >
-      <div className="text-xs text-[var(--text-muted)]">
-        {q.project} · {q.asker_role.replace(/_/g, " ")}
-      </div>
+      <AskerLine q={q} />
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
+      {q.why && <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">Why: {q.why}</p>}
+      {q.default_answer && (
+        <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
+          If you don&apos;t answer: {q.default_answer}
+        </p>
+      )}
       {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
       <QuestionMeta q={q} />
       {q.recommendation && q.status !== "decided" && (
@@ -117,6 +122,27 @@ export function AnswerForm({ q }: { q: Question }) {
         </p>
       )}
     </form>
+  );
+}
+
+/** Who is asking: a named crew member with role and team, or the system process. */
+export function AskerLine({ q }: { q: Question }) {
+  const asker = askerOf(q.asker_role, q.asker_display_name);
+  return (
+    <div className="text-xs text-[var(--text-muted)]">
+      {q.project} ·{" "}
+      {asker.kind === "crew" ? (
+        <>
+          {asker.name && <span className="font-medium text-[var(--text-primary)]">{asker.name}</span>}
+          {asker.name ? " · " : ""}
+          {asker.title}, {asker.team} asks
+        </>
+      ) : (
+        <>
+          <span className="font-medium text-[var(--text-primary)]">Raised by the system</span> · {asker.process}
+        </>
+      )}
+    </div>
   );
 }
 

@@ -161,6 +161,9 @@ test("Home's questions tile points each viewer at their inbox", () => {
 test("the inbox shows an empty state on the Operator page, and hides elsewhere", () => {
   const inbox = (data) =>
     load("components/crew/QuestionsInbox.tsx", {
+    "@/lib/question-asker": load("lib/question-asker.ts", {
+      "./generated/role-teams.json": { default: require("../lib/generated/role-teams.json") },
+    }),
       "next/link": link,
       "@tanstack/react-query": {
         useQuery: () => ({ data, isError: false, isLoading: false }),

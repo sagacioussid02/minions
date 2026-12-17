@@ -155,9 +155,14 @@ export const QuestionSchema = z.object({
   project: z.string(),
   asker_role: z.string(),
   asker_agent_id: z.string(),
+  // project-direction C: the asker's roster name, why they ask, and what the
+  // crew assumes without an answer. Optional: old rows and other readers lack them.
+  asker_display_name: z.string().nullable().optional(),
   target_role: z.string(),
   question: z.string(),
   context: z.string().nullable(),
+  why: z.string().nullable().optional(),
+  default_answer: z.string().nullable().optional(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),

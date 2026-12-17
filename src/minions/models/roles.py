@@ -161,3 +161,99 @@ def resolve_model_id(
     if tier is not None:
         return tier.value
     return resolve_tier(role, cadence=cadence, overrides=overrides).value
+
+
+# --- Teams and titles: who a crew member is, for the owner (project-direction C2)
+
+
+class Team(StrEnum):
+    """The layer a role sits in, as the owner sees it."""
+
+    LEADERSHIP = "leadership"
+    PLATFORM = "platform"
+    PROJECT = "project"
+    AUDIT = "audit"
+    SPECIALISTS = "specialists"
+
+
+TEAM_LABELS: dict[Team, str] = {
+    Team.LEADERSHIP: "Leadership",
+    Team.PLATFORM: "Platform team",
+    Team.PROJECT: "Project team",
+    Team.AUDIT: "Audit team",
+    Team.SPECIALISTS: "Specialists",
+}
+
+TEAM_OF: dict[Role, Team] = {
+    Role.CEO: Team.LEADERSHIP,
+    Role.CTO: Team.LEADERSHIP,
+    Role.MD: Team.LEADERSHIP,
+    Role.ORG_OWNER: Team.LEADERSHIP,
+    Role.CLOUD_DEVOPS: Team.PLATFORM,
+    Role.DEVSECOPS: Team.PLATFORM,
+    Role.TEAM_ARCHITECT: Team.PLATFORM,
+    Role.PRODUCT_OWNER: Team.PROJECT,
+    Role.MANAGER: Team.PROJECT,
+    Role.PRINCIPAL: Team.PROJECT,
+    Role.TTL: Team.PROJECT,
+    Role.SR_ENGINEER: Team.PROJECT,
+    Role.ENGINEER: Team.PROJECT,
+    Role.INTERN: Team.PROJECT,
+    Role.SR_DEVOPS: Team.PROJECT,
+    Role.SECURITY_CHAMPION: Team.PROJECT,
+    Role.CHIEF_AUDITOR: Team.AUDIT,
+    Role.PROCESS_AUDITOR: Team.AUDIT,
+    Role.CODE_AUDITOR: Team.AUDIT,
+    Role.COST_AUDITOR: Team.AUDIT,
+    Role.DEVILS_ADVOCATE: Team.AUDIT,
+    Role.QA_ENGINEER: Team.SPECIALISTS,
+    Role.TEST_ARCHITECT: Team.SPECIALISTS,
+    Role.PERFORMANCE_ENGINEER: Team.SPECIALISTS,
+    Role.DATA_ENGINEER: Team.SPECIALISTS,
+    Role.DOCUMENTATION_ENGINEER: Team.SPECIALISTS,
+}
+
+ROLE_TITLES: dict[Role, str] = {
+    Role.CEO: "CEO",
+    Role.CTO: "CTO",
+    Role.MD: "Managing Director",
+    Role.ORG_OWNER: "Org Owner",
+    Role.CLOUD_DEVOPS: "Cloud DevOps",
+    Role.DEVSECOPS: "DevSecOps",
+    Role.TEAM_ARCHITECT: "Team Architect",
+    Role.PRODUCT_OWNER: "Product Owner",
+    Role.MANAGER: "Engineering Manager",
+    Role.PRINCIPAL: "Principal Engineer",
+    Role.TTL: "Tech Team Lead",
+    Role.SR_ENGINEER: "Senior Engineer",
+    Role.ENGINEER: "Engineer",
+    Role.INTERN: "Intern",
+    Role.SR_DEVOPS: "Senior DevOps",
+    Role.SECURITY_CHAMPION: "Security Champion",
+    Role.CHIEF_AUDITOR: "Chief Auditor",
+    Role.PROCESS_AUDITOR: "Process Auditor",
+    Role.CODE_AUDITOR: "Code Auditor",
+    Role.COST_AUDITOR: "Cost Auditor",
+    Role.DEVILS_ADVOCATE: "Devil's Advocate",
+    Role.QA_ENGINEER: "QA Engineer",
+    Role.TEST_ARCHITECT: "Test Architect",
+    Role.PERFORMANCE_ENGINEER: "Performance Engineer",
+    Role.DATA_ENGINEER: "Data Engineer",
+    Role.DOCUMENTATION_ENGINEER: "Documentation Engineer",
+}
+
+
+def crew_role(value: str) -> Role | None:
+    """The crew role a raw role string names, or None (a system process)."""
+    try:
+        return Role(value)
+    except ValueError:
+        return None
+
+
+def role_teams_document() -> dict[str, dict[str, str]]:
+    """The copy the web reads (``web/lib/generated/role-teams.json``)."""
+    return {
+        role.value: {"title": ROLE_TITLES[role], "team": TEAM_LABELS[TEAM_OF[role]]}
+        for role in Role
+    }

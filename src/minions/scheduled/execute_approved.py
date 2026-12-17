@@ -174,6 +174,10 @@ def _escalate_blocked_run(
                     "Edit the plan so the claim holds, or tell the crew to drop it."
                 ),
                 context=f"Why it stopped: {reason}",
+                why=(
+                    "A guardrail stopped the engineer before any code changed; "
+                    "the sprint's work stays parked until the plan is fixed or dropped."
+                ),
                 related_decision_id=decision.id,
                 status=QuestionStatus.ESCALATED,
                 escalated_at=datetime.now(tz=UTC),
