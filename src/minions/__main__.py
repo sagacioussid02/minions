@@ -32,6 +32,7 @@ from minions.agents.roster import (
 )
 from minions.approval.service import resolve, submit_for_approval
 from minions.approval.store import DecisionStore
+from minions.baseline.store_factory import make_baseline_store
 from minions.config.portfolio import load_portfolio_config
 from minions.crews.engineer import run_engineer_crew
 from minions.crews.planning import run_planning_crew
@@ -130,6 +131,61 @@ initiative_app = typer.Typer(
 app.add_typer(initiative_app, name="initiative")
 launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
 app.add_typer(launch_app, name="launch")
+direction_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project direction: baselines, what changed, and the crew's direction.",
+)
+app.add_typer(direction_app, name="direction")
+
+
+@direction_app.command("backfill-baselines")
+def direction_backfill_baselines(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Rebuild a baseline for projects that predate baselines, from the repo
+    as it stood before their first sprint proposal. Read-only on GitHub."""
+    from datetime import datetime
+
+    from minions.baseline.backfill import backfill_baselines
+    from minions.db.connection import has_database_url, tenant_scope
+
+    manifests: dict[str, Manifest] = dict(load_active_manifests(PROJECTS_DIR))
+    if has_database_url():
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        manifests.update(load_tenant_manifests())
+    if project:
+        manifests = {k: m for k, m in manifests.items() if m.name == project}
+
+    def _first_proposal_at(m: Manifest) -> datetime | None:
+        def _read() -> datetime | None:
+            times = [
+                d.created_at
+                for d in _store().list_all()
+                if d.project == m.name and d.sprint_number is not None
+            ]
+            return min(times) if times else None
+
+        if m.tenant_id:
+            with tenant_scope(m.tenant_id):
+                return _read()
+        return _read()
+
+    def _open(m: Manifest) -> GitHubClient | None:
+        return _open_github_client(m, required=False)
+
+    results = backfill_baselines(
+        manifests,
+        make_baseline_store(),
+        open_github=_open,
+        first_proposal_at=_first_proposal_at,
+        dry_run=dry_run,
+    )
+    for key, what in results:
+        typer.echo(f"{key}: {what}")
+    if dry_run:
+        typer.echo("Dry run: nothing written. Re-run with --no-dry-run to write.")
 
 
 @launch_app.command("report")
@@ -1766,6 +1822,7 @@ def cron_weekly(
         notifier=_notifier(),
         api_key=api_key,
         dry_run=dry_run,
+        baseline_store=make_baseline_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -1895,6 +1952,7 @@ def bootstrap_tenant(
             notifier=_notifier(),
             api_key=api_key,
             dry_run=False,
+            baseline_store=make_baseline_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2085,6 +2143,7 @@ def worker(
             notifier=_notifier(),
             api_key=api_key,
             dry_run=False,
+            baseline_store=make_baseline_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,

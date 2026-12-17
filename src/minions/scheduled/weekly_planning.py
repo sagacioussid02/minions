@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from minions.agents.memory_store_factory import AgentMemoryStoreLike
     from minions.agile.store_factory import AgileStoreLike
+    from minions.baseline.store import BaselineStoreLike
     from minions.crews.engineer_runs_store_factory import EngineerRunStoreLike
     from minions.crews.plan_grounding import RefLookup
     from minions.dossiers.store_factory import DossierStoreLike
@@ -217,6 +218,7 @@ def run_weekly_planning(
     source_job_id: str | None = None,
     question_outcomes: Callable[[Manifest], list[QuestionRecord]] | None = None,
     engineer_runs_store: EngineerRunStoreLike | None = None,
+    baseline_store: BaselineStoreLike | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -328,6 +330,12 @@ def run_weekly_planning(
             from minions.launch.onboard import brief_guidance, ensure_stage, needs_brief
 
             manifest = ensure_stage(manifest, gh=gh)
+            if baseline_store is not None and profile is not None and not dry_run:
+                # project-direction A1: the first profile is the project's
+                # starting point. Written once; a no-op on every later run.
+                from minions.baseline.capture import capture_from_profile
+
+                capture_from_profile(baseline_store, manifest, profile)
             if needs_brief(manifest):
                 # A fresh repo has nothing to ground a plan in but the owner's
                 # words. Ask, rather than invent the goal.
