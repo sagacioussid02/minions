@@ -54,6 +54,7 @@ from minions.observability import (
 from minions.observability import (
     host_url as langfuse_host_url,
 )
+from minions.runs.store_factory import make_run_store
 from minions.secrets import SecretNotFound, get_anthropic_api_key
 
 app = typer.Typer(
@@ -2726,6 +2727,7 @@ def worker(
         notifier=_notifier(),
         allow_forced_errors=allow_forced_errors
         or os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
+        run_store=make_run_store(),
     )
 
     while True:

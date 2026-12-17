@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -191,6 +191,9 @@ class CostEntry:
     tenant_id: str | None = None
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    # The run this call belongs to (openspec run-records D2); filled from
+    # ``runs.api.current_run()`` when the entry is appended.
+    run_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,10 +212,24 @@ class CostEntry:
                 if self.cache_creation_tokens
                 else {}
             ),
+            **({"run_id": self.run_id} if self.run_id else {}),
         }
 
 
+def _with_current_run(entry: CostEntry) -> CostEntry:
+    """Meter the call to the run it happens in, so spend reconciles per run."""
+    if entry.run_id is not None:
+        return entry
+    from minions.runs.api import current_run
+
+    run = current_run()
+    if run is None or run.run.tenant_id == "unrecorded":
+        return entry
+    return replace(entry, run_id=str(run.id))
+
+
 def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
+    entry = _with_current_run(entry)
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
         _pg_append(entry)
@@ -248,6 +265,7 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
                 tenant_id=d.get("tenant_id") or None,
                 cache_read_tokens=int(d.get("cache_read_tokens", 0)),
                 cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
+                run_id=d.get("run_id") or None,
             )
             if tenant_id is not None and entry.tenant_id != tenant_id:
                 continue
@@ -266,8 +284,8 @@ def _pg_append(entry: CostEntry) -> None:
                 """
                 INSERT INTO cost_log (
                     ts, project, role, decision_id, model,
-                    in_tokens, out_tokens, cost_usd, payload, tenant_id
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                    in_tokens, out_tokens, cost_usd, payload, tenant_id, run_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                 """,
                 (
                     entry.timestamp,
@@ -280,6 +298,7 @@ def _pg_append(entry: CostEntry) -> None:
                     round(entry.cost_usd, 6),
                     json.dumps(entry.to_dict()),
                     entry.tenant_id,
+                    entry.run_id,
                 ),
             )
             return
@@ -287,8 +306,8 @@ def _pg_append(entry: CostEntry) -> None:
             """
             INSERT INTO cost_log (
                 ts, project, role, decision_id, model,
-                in_tokens, out_tokens, cost_usd, payload
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                in_tokens, out_tokens, cost_usd, payload, run_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
             """,
             (
                 entry.timestamp,
@@ -300,6 +319,7 @@ def _pg_append(entry: CostEntry) -> None:
                 entry.output_tokens,
                 round(entry.cost_usd, 6),
                 json.dumps(entry.to_dict()),
+                entry.run_id,
             ),
         )
 

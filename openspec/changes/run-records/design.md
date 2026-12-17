@@ -89,7 +89,7 @@ with run_scope(kind, title, project=..., tenant_id=..., parent=..., subject=...,
 
 | Flow | Run | Children |
 |---|---|---|
-| Worker `_run_job` | one `job` run per claimed job; `jobs.run_id` set; retries are `retried` events on the same run | whatever the handler opens |
+| Worker `_run_job` | one `job` run per job, whose id is the job's id (so `jobs.run_id` is not needed for it); retries are `retried` events on the same run | whatever the handler opens |
 | `execute_approved` (and the tenant sweep in `tenant_execute`) | `sprint_task` run per decision or issue | `pr` run when the PR opens |
 | PR review loop | `review` run per reviewer per head SHA | under the `pr` run |
 | Merge (`pr_review_loop`, `autonomy/act.py`) | `merge` run | under the `pr` run; a refused merge is `failed` with kind `policy` and the gate that refused |

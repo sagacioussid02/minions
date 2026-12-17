@@ -46,6 +46,9 @@ from minions.activity import ActivityEntry
 from minions.db.connection import tenant_scope
 from minions.jobs.models import Job, JobKind, JobLostError, JobStatus
 from minions.jobs.store import JobStore
+from minions.runs.api import RunHandle, activate, load_run, start_run
+from minions.runs.model import Failure, FailureKind
+from minions.runs.store import RunStoreLike
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +103,9 @@ class WorkerDeps:
     monotonic: Callable[[], float] = time.monotonic
     heartbeat_interval: float = HEARTBEAT_INTERVAL_SECONDS
     allow_forced_errors: bool = False
+    # Run records (openspec run-records task 2): every claimed job is a run.
+    # None records nothing (tests); the CLI passes ``make_run_store()``.
+    run_store: RunStoreLike | None = None
 
 
 @dataclass
@@ -158,6 +164,7 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
         return JobResult(job.id, job.kind, job.tenant_id, job.project, status, detail)
 
     job_started = deps.monotonic()
+    run = _job_run(deps, job)
     stop = threading.Event()
     beat = threading.Thread(
         target=_heartbeat_loop,
@@ -168,14 +175,18 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
     beat.start()
     try:
         try:
-            outcome = _invoke(deps, job)
+            with _active(run):
+                outcome = _invoke(deps, job)
         except JobDeferredError as deferred:
+            until = deps.clock() + deferred.delay
             deps.store.defer(
                 job.id,
-                deps.clock() + deferred.delay,
+                until,
                 reason=f"deferred: {deferred.reason}",
                 worker_id=worker_id,
             )
+            if run is not None:
+                run.wait("retry_at", f"Deferred: {deferred.reason}"[:200], ref=until.isoformat())
             return result("deferred", deferred.reason)
         except Exception as e:  # noqa: BLE001 — every failure is recorded on the job
             error = str(e) if isinstance(e, JobFailedError) else f"{type(e).__name__}: {e}"
@@ -187,6 +198,8 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
                 final=isinstance(e, JobBlockedError),
             )
             dead = failed.status == JobStatus.DEAD
+            if run is not None:
+                _record_failure(run, job, e, failed.last_error or error, dead=dead)
             _record(
                 deps,
                 failed,
@@ -198,6 +211,10 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
                 _notify_dead(deps, failed)
             return result("dead" if dead else "retrying", failed.last_error)
         deps.store.complete(job.id, outcome, worker_id=worker_id, now=deps.clock())
+        if run is not None:
+            if outcome:
+                run.note(str(outcome)[:300])
+            run.succeed()
         if job.kind not in QUIET_SUCCESS_KINDS:
             _record(
                 deps,
@@ -210,10 +227,67 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
     except JobLostError as lost:
         # Reaped while running (heartbeat missed); another worker may own it now.
         logger.warning("job %s lost: %s", job.id, lost)
+        if run is not None:
+            run.note(f"lost by this worker: {lost}"[:300])
         return result("lost", str(lost))
     finally:
         stop.set()
         beat.join(timeout=5)
+
+
+def _failure_kind(e: BaseException) -> FailureKind:
+    """Whose problem the failure is (run-records D4). A guardrail refusal is
+    policy; a handler's own failure is the work; anything else broke on our
+    side and is machinery, which the system retries and never hands the owner."""
+    if isinstance(e, JobBlockedError):
+        return "policy"
+    if isinstance(e, JobFailedError):
+        return getattr(e, "kind", None) or "work"
+    return "machinery"
+
+
+def _job_run(deps: WorkerDeps, job: Job) -> RunHandle | None:
+    """The job's run: its id is the job's id, so a retry continues the same run."""
+    if deps.run_store is None:
+        return None
+    tenant = str(job.tenant_id)
+    existing = load_run(tenant, job.id, store=deps.run_store)
+    if existing is not None:
+        return existing.start()
+    return start_run(
+        "job",
+        f"{job.kind.value.replace('_', ' ')} job" + (f" for {job.project}" if job.project else ""),
+        tenant_id=tenant,
+        project=job.project,
+        inherit_parent=False,
+        subject={"job_id": str(job.id), "job_kind": job.kind.value},
+        actor="worker",
+        store=deps.run_store,
+        clock=deps.clock,
+        run_id=job.id,
+    )
+
+
+def _record_failure(run: RunHandle, job: Job, e: BaseException, error: str, *, dead: bool) -> None:
+    failure = Failure(
+        step=f"job.{job.kind.value}",
+        kind=_failure_kind(e),
+        summary=error[:300] or type(e).__name__,
+        attempt=max(1, run.run.attempts),
+    )
+    if dead:
+        run.fail(failure.step, failure.kind, failure.summary)
+    else:
+        run.retried(failure)
+
+
+@contextmanager
+def _active(run: RunHandle | None) -> Iterator[None]:
+    if run is None:
+        yield
+        return
+    with activate(run):
+        yield
 
 
 def _invoke(deps: WorkerDeps, job: Job) -> str | None:
