@@ -15,6 +15,22 @@ export async function countProjects(tenantId: string): Promise<number> {
   return rows[0]?.n ?? 0;
 }
 
+/**
+ * Would saving these projects take the tenant over its cap? Only projects that
+ * are not already connected count: re-saving one the tenant already has (the
+ * wizard re-entered, or a retry after a partial save) updates it, it does not
+ * add one (#392). The cap is for adding, not for finishing setup.
+ */
+export function exceedsProjectCap(
+  existingSlugs: readonly string[],
+  submittedSlugs: readonly string[],
+  cap: number,
+): boolean {
+  const have = new Set(existingSlugs);
+  const added = new Set(submittedSlugs.filter((s) => !have.has(s)));
+  return have.size + added.size > cap;
+}
+
 export type TenantProjectSummary = { project: string; name: string; description: string };
 
 /** Project slugs + display names for the dossier step (Step C). */
