@@ -95,6 +95,12 @@ with run_scope(kind, title, project=..., tenant_id=..., parent=..., subject=...,
 | Merge (`pr_review_loop`, `autonomy/act.py`) | `merge` run | under the `pr` run; a refused merge is `failed` with kind `policy` and the gate that refused |
 | Weekly planning, progress summary, direction draft | `plan` / `summary` / `direction` run | none |
 
+How: `make_engineer_runs_store()` wraps the store so every save and update mirrors the
+record into its runs (`runs/mirror.py`): one choke point for every sweep. Run ids are
+derived (`uuid5`) from the task, the PR URL, the reviewer and round, and the merge attempt,
+so separate sweeps find the same run. `execute_approved` opens the task run before the
+engineer works, so the engineer's LLM spend is metered to it.
+
 A PR's run stays `waiting` (on CI, a review, the owner's merge) until it is merged or closed.
 That gives the Now strip its state.
 

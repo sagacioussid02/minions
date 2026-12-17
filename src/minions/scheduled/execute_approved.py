@@ -15,7 +15,7 @@ Design rules mirror the other `scheduled/*.py` modules:
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -37,6 +37,9 @@ from minions.launch.waves import WaveGate, has_waves
 from minions.launch.waves import gate as wave_gate_for
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.runs.api import activate
+from minions.runs.classify import skip_failure_kind
+from minions.runs.mirror import task_run_for
 from minions.war_room.fanout import is_labelled, pick_tasks
 from minions.war_room.priority import live_room_for
 
@@ -480,10 +483,24 @@ def run_execute_approved(
                     continue
                 output_override = build_dossier_engineer_output(draft, manifest)
 
+            task_run = (
+                None
+                if dry_run
+                else task_run_for(
+                    engineer_runs_store,
+                    tenant_id=manifest.tenant_id,
+                    project=manifest.name,
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task is not None else None,
+                    title=(f"Sprint task: {task.title}" if task is not None else decision.summary)[
+                        :200
+                    ],
+                )
+            )
             try:
                 if task is not None and not dry_run:
                     task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
-                with github:
+                with github, activate(task_run) if task_run is not None else nullcontext():
                     result = runner(
                         decision,
                         manifest,
@@ -499,6 +516,8 @@ def run_execute_approved(
                         output_override=output_override,
                     )
             except BudgetBreachError as e:
+                if task_run is not None:
+                    task_run.wait("external", f"Over budget: {e}"[:200])
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
@@ -509,6 +528,8 @@ def run_execute_approved(
                 )
                 continue
             except Exception as e:  # noqa: BLE001 — surface every failure in the report
+                if task_run is not None:
+                    task_run.fail("engineer", "machinery", f"{type(e).__name__}: {e}"[:300])
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
@@ -520,6 +541,9 @@ def run_execute_approved(
                 continue
 
             if result.skipped:
+                if task_run is not None:
+                    reason = result.skip_reason or "engineer crew skipped"
+                    task_run.fail("engineer", skip_failure_kind(reason), reason[:300])
                 if task is not None and not dry_run:
                     with suppress(Exception):
                         blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
