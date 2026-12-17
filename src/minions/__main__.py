@@ -138,6 +138,76 @@ direction_app = typer.Typer(
 app.add_typer(direction_app, name="direction")
 
 
+@direction_app.command("draft")
+def direction_draft(
+    project: str = typer.Option(..., "--project", "-p"),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Tenant id; omit for the founder workspace."
+    ),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Hold the direction meeting for one project: the PO, CTO and Engineering
+    Manager draft a 10-sprint direction and ask the owner up to 5 questions.
+    Dry run: no model call, nothing written."""
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+
+    from minions.baseline.store_factory import make_baseline_store
+    from minions.db.connection import tenant_scope
+    from minions.direction.session import run_direction_draft
+    from minions.direction.store_factory import make_direction_store
+    from minions.direction.wiring import gather_inputs, seat_call, transcript_recorder
+    from minions.onboarding import build_profile
+    from minions.progress.store_factory import make_summary_store
+    from minions.questions.store_factory import make_question_store
+    from minions.transcripts.store_factory import make_transcript_store
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No tenant: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    with tenant_scope(tenant) if tenant else nullcontext():
+        profile = None
+        if not dry_run:
+            try:
+                profile = build_profile(m, github_client=_open_github_client(m, required=False))
+            except Exception as e:  # noqa: BLE001 - the meeting is told the profile is missing
+                typer.echo(
+                    f"Repo profile unavailable ({type(e).__name__}); claims about the repo are off."
+                )
+        directions = make_direction_store()
+        inputs = gather_inputs(
+            tenant_id=tid,
+            manifest=m,
+            profile=profile,
+            decisions=_store().list_all(),
+            baselines=make_baseline_store(),
+            summaries=make_summary_store(),
+            directions=directions,
+        )
+        questions = make_question_store(QUESTIONS_PATH)
+        out = run_direction_draft(
+            tenant_id=tid,
+            inputs=inputs,
+            call=None if dry_run else seat_call(tenant_id=tid, project=m.name),
+            directions=directions,
+            save_question=questions.save,
+            record_turns=transcript_recorder(tid, make_transcript_store(CREW_TRANSCRIPTS_PATH)),
+            now=datetime.now(tz=UTC),
+            dry_run=dry_run,
+        )
+    typer.echo(f"{m.name}: {out}")
+
+
 @direction_app.command("backfill-baselines")
 def direction_backfill_baselines(
     project: str | None = typer.Option(None, "--project", "-p"),

@@ -49,7 +49,7 @@ the owner before any PR that needs it merges.
   `DecisionType.ROADMAP`; 3-file store with the one-approved, one-pending
   rule and supersede on approve. Depends on 0.
 
-- [ ] **6. Direction session, phase 1**
+- [x] **6. Direction session, phase 1**
   `crews/direction.py`: PO, CTO, Manager voices; question selection (at most
   5, each with asker, `why`, `default_answer`, `decide_at` 72 h); grounding
   checks with one retry; transcript stored as a meeting; dry-run gate.

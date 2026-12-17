@@ -59,6 +59,10 @@ class QuestionRecord(BaseModel):
     # if the owner does not answer by ``decide_at``. Optional; old rows have neither.
     why: str | None = None
     default_answer: str | None = None
+    # project-direction B3: the direction this question belongs to. Its deadline
+    # is handled by the direction meeting (the default becomes an assumption),
+    # never by the PO's judged meeting.
+    direction_id: str | None = None
 
     # Optional link back to the work-unit that triggered the question.
     related_decision_id: UUID | None = None
