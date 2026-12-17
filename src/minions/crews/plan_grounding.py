@@ -240,9 +240,52 @@ def item_violations(item: PlanItem, profile: ProjectProfile, refs: _Refs) -> lis
     return reasons
 
 
+# ---- "there is no X" claims (#419) ----------------------------------------------
+#
+# A plan that says the repo has no tests, README or CI, or is a clean slate, is
+# stating a fact the profile can check. The pattern needs the noun to END the
+# claim ("no existing CI gate", "no tests."), so "no tests for the parser" or
+# "no CI cache" is a narrower claim and is left alone.
+
+_END = r"(?=\s*(?:[,.;:)—–-]|$|\band\b|\bor\b|\byet\b|\bexists?\b|\bconfigured\b))"
+_NO = r"\b(?:no|without|lacks?|missing)\s+(?:an?\s+|any\s+)?(?:existing\s+|current\s+)?"
+_NO_CI = re.compile(
+    _NO
+    + r"(?:CI|continuous integration|GitHub Actions)(?:\s+(?:gate|pipeline|workflows?|config(?:uration)?|setup))?"
+    + _END,
+    re.IGNORECASE,
+)
+_NO_README = re.compile(_NO + r"README(?:\.md)?" + _END, re.IGNORECASE)
+_NO_TESTS = re.compile(_NO + r"(?:tests?|test suite|test files?|unit tests?)" + _END, re.IGNORECASE)
+_CLEAN_SLATE = re.compile(
+    r"\bclean slate\b"
+    r"|\b(?:empty|blank)\s+(?:repo|repository|project|codebase)\b"
+    r"|\b(?:repo|repository|project|codebase)\s+is\s+(?:effectively\s+|essentially\s+)?empty\b",
+    re.IGNORECASE,
+)
+
+
+def negative_claim_reasons(sentence: str, profile: ProjectProfile | None) -> list[str]:
+    """A sentence that says something is absent which the repo profile shows is there."""
+    if profile is None:
+        return []
+    out: list[str] = []
+    if profile.has_ci and _NO_CI.search(sentence):
+        out.append("says there is no CI, but the repo has CI workflows")
+    if profile.has_readme and _NO_README.search(sentence):
+        out.append("says there is no README, but the repo has one")
+    if profile.has_tests and _NO_TESTS.search(sentence):
+        out.append("says there are no tests, but the repo has test files")
+    if _CLEAN_SLATE.search(sentence) and (
+        profile.package_files or sum(profile.languages.values()) > 0
+    ):
+        out.append("calls the repo empty or a clean slate, but it already has code")
+    return out
+
+
 # Bump when the deterministic grounding rules change materially (#389). It is
 # stamped on every proposal, so a pending one minted by an older build says so.
-PLANNER_VERSION = "grounding-2"
+PLANNER_VERSION = "grounding-3"
 
 
 @dataclass
@@ -319,12 +362,17 @@ def file_claim_reasons(sentence: str, facts: PlanFacts) -> list[str]:
     return reasons
 
 
-def _fact_reasons(sentences: list[str], facts: PlanFacts | None) -> list[str]:
-    if facts is None:
+def _fact_reasons(
+    sentences: list[str], facts: PlanFacts | None, profile: ProjectProfile | None = None
+) -> list[str]:
+    if facts is None and profile is None:
         return []
     reasons: list[str] = []
     for sentence in sentences:
-        for why in sprint_citation_reasons(sentence, facts) + file_claim_reasons(sentence, facts):
+        found = negative_claim_reasons(sentence, profile)
+        if facts is not None:
+            found += sprint_citation_reasons(sentence, facts) + file_claim_reasons(sentence, facts)
+        for why in found:
             if why not in reasons:
                 reasons.append(why)
     return reasons
@@ -342,7 +390,7 @@ def grounding_violations(
         for i, item in enumerate(getattr(plan, section)):
             for reason in item_violations(item, profile, refs):
                 out.append(Violation(section, i, item.title, reason))
-            for reason in _fact_reasons(_sentences(item), facts):
+            for reason in _fact_reasons(_sentences(item), facts, profile):
                 out.append(Violation(section, i, item.title, reason))
     return out
 
@@ -351,15 +399,19 @@ def _split(text: str) -> list[str]:
     return [s for s in _SENTENCE.split(text) if s.strip()]
 
 
-def premise_violations(plan: StructuredSprintPlan, facts: PlanFacts | None) -> list[str]:
+def premise_violations(
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
+) -> list[str]:
     """The same fact checks over the prose around the items: goal, risks and
     discussion. Fed into the one corrective retry, like item violations."""
     out: list[str] = []
-    for why in _fact_reasons(_split(plan.goal), facts):
+    for why in _fact_reasons(_split(plan.goal), facts, profile):
         out.append(f"sprint goal: {why}")
     for field_name in ("risks", "discussion"):
         for line in getattr(plan, field_name):
-            for why in _fact_reasons(_split(line), facts):
+            for why in _fact_reasons(_split(line), facts, profile):
                 out.append(
                     f'{field_name[:-1] if field_name == "risks" else field_name} "{line[:60]}": {why}'
                 )
@@ -367,25 +419,27 @@ def premise_violations(plan: StructuredSprintPlan, facts: PlanFacts | None) -> l
 
 
 def drop_ungrounded_premises(
-    plan: StructuredSprintPlan, facts: PlanFacts | None
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
 ) -> tuple[StructuredSprintPlan, list[str]]:
     """Strip risk and discussion lines that still rest on a false premise
     after the retry, and replace a goal that does with the items' titles.
     The owner never reads a premise the facts contradict."""
-    if facts is None:
+    if facts is None and profile is None:
         return plan, []
     notes: list[str] = []
     update: dict[str, object] = {}
     for field_name in ("risks", "discussion"):
         keep = []
         for line in getattr(plan, field_name):
-            reasons = _fact_reasons(_split(line), facts)
+            reasons = _fact_reasons(_split(line), facts, profile)
             if reasons:
                 notes.append(f"removed a {field_name} line ({'; '.join(reasons)})")
             else:
                 keep.append(line)
         update[field_name] = keep
-    goal_reasons = _fact_reasons(_split(plan.goal), facts)
+    goal_reasons = _fact_reasons(_split(plan.goal), facts, profile)
     if goal_reasons:
         titles = [item.title for section in SECTIONS for item in getattr(plan, section)]
         update["goal"] = "; ".join(titles) if titles else "Sprint proposal"

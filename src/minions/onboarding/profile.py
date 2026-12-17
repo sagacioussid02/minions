@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
+from minions.onboarding.testfiles import is_test_path
+
 if TYPE_CHECKING:
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
@@ -153,6 +155,10 @@ class ProjectProfile(BaseModel):
     package_files: list[PackageFile] = Field(default_factory=list)
     ci_files: list[str] = Field(default_factory=list)
     has_ci: bool = False
+    # #419: None = not read. Lets a plan's "no existing tests / README" claim be
+    # checked against the repo instead of taken on the model's word.
+    has_tests: bool | None = None
+    has_readme: bool | None = None
 
     readme_excerpt: str | None = None
     tasks_md: TasksMdSummary | None = None
@@ -321,6 +327,8 @@ def build_profile(
     package_files = _find_package_files(root)
     ci_files = _find_ci_files(root)
     readme = _read_readme(root)
+    has_tests = _has_tests(root)
+    has_readme = _has_readme(root)
     tasks_md = _parse_tasks_md(root)
     todo_count = _count_todos(root)
     recent_commits = _git_recent_commits(root, limit=commit_limit)
@@ -386,6 +394,8 @@ def build_profile(
         package_files=package_files,
         ci_files=ci_files,
         has_ci=bool(ci_files),
+        has_tests=has_tests,
+        has_readme=has_readme,
         readme_excerpt=readme,
         tasks_md=tasks_md,
         todo_count=todo_count,
@@ -525,6 +535,20 @@ def _count_languages(root: Path) -> dict[str, int]:
         if ext in _SOURCE_EXTS:
             counts[ext.lstrip(".")] = counts.get(ext.lstrip("."), 0) + 1
     return counts
+
+
+def _has_tests(root: Path) -> bool | None:
+    try:
+        for p in _walk_source(root):
+            if is_test_path(str(p.relative_to(root))):
+                return True
+    except (OSError, ValueError):
+        return None
+    return False
+
+
+def _has_readme(root: Path) -> bool:
+    return any((root / n).exists() for n in ("README.md", "README.rst", "README.txt", "README"))
 
 
 def _find_package_files(root: Path) -> list[PackageFile]:
