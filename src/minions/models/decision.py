@@ -26,6 +26,8 @@ class DecisionType(StrEnum):
     PORTFOLIO_REVIEW = "portfolio_review"
     DOSSIER_REFRESH = "dossier_refresh"
     CHARTER = "charter"
+    # project-direction B: the crew's vision and 10-sprint roadmap for a project.
+    ROADMAP = "roadmap"
     OTHER = "other"
 
 
