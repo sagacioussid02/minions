@@ -529,9 +529,9 @@ def run_execute_approved(
                             result.skip_reason or "engineer crew skipped"
                         )
                         task_store.save(blocked)  # type: ignore[union-attr]
-                if result.claim_violations and not dry_run:
-                    # #290: false claims twice. Keep the run, with its reason, so
-                    # the next sweep doesn't pay for the same false claims again;
+                if (result.claim_violations or result.api_violations) and not dry_run:
+                    # #290/#427: guardrail blocks. Keep the run, with its reason, so
+                    # the next sweep doesn't pay for the same block again;
                     # the owner re-plans or answers instead.
                     with suppress(Exception):
                         engineer_runs_store.save(
