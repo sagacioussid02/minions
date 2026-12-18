@@ -163,7 +163,7 @@ def assemble_inputs(
     open_questions: dict[str, int] = {}
     if questions_store is not None:
         for q in questions_store.list_all():
-            if q.status.value not in ("open", "escalated"):
+            if not q.live:
                 continue
             open_questions[q.project] = open_questions.get(q.project, 0) + 1
 

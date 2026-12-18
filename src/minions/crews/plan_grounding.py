@@ -1,0 +1,514 @@
+"""Check a sprint plan against the repo's current facts (#299, design D2).
+
+Deterministic: no LLM. Checks per plan item, over its title,
+rationale, acceptance criteria and subtasks:
+
+- **References.** An item that plans to act on an issue that is already
+  closed, or treats a merged PR as pending, or names an ``#N`` that doesn't
+  exist. A bare mention ("builds on #4") passes.
+- **Stack.** Tooling from a stack the repo isn't (npm on a Python repo).
+  Adding a manifest for the repo's own stack is fine.
+- **CI.** Claims that CI exists, passes or gates merges when the repo has
+  no CI workflow. Adding one is fine.
+- **Prior sprints** (#328). Citing a sprint as an approval or decision
+  ("per the Sprint 21 decision", "approval already on record from Sprint
+  21") when that sprint shipped nothing (its PR closed unmerged), was
+  rejected or is still pending.
+- **File contents** (#328). "README.md says/decided X" where X is quoted or
+  names a license: X must actually be in that file on the default branch.
+
+The last two also run over the plan's goal, risks and discussion (the
+premise prose around the items), see ``premise_violations``.
+
+The planning crew feeds violations into its one corrective Manager retry,
+then drops what still violates.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Literal
+
+from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+from minions.onboarding.profile import ProjectProfile
+
+# What became of a prior sprint, for citation checks (#328).
+SprintFact = Literal["shipped", "in_progress", "not_started", "not_shipped", "rejected", "pending"]
+# path -> the file's text on the default branch, or None when it can't be read
+FileLookup = Callable[[str], str | None]
+
+RefState = Literal["open_issue", "closed_issue", "open_pr", "merged_pr", "closed_pr", "missing"]
+# number -> state, or None when it can't be read (unknown is never a violation)
+RefLookup = Callable[[int], RefState | None]
+
+SECTIONS: tuple[str, ...] = ("features", "bugs", "tech_debt", "ops", "docs")
+MAX_LOOKUPS = 10  # GitHub reads per plan, for numbers the profile doesn't know
+
+_REF = re.compile(r"(?<![\w/])(?:(PR|pull request)\s*)?#(\d{1,6})\b", re.IGNORECASE)
+_SENTENCE = re.compile(r"(?<=[.!?;\n])\s+")
+# Planning to do the work the ref names.
+_ACTS = re.compile(
+    r"\b(?:close[sd]?|closing|fix(?:es|ed)?|resolve[sd]?|ship|finish|complete|"
+    r"implement|land|address|tackle|deliver|merge|reopen)\b",
+    re.IGNORECASE,
+)
+# Mentioning done work as history, not as the plan.
+_HISTORY = re.compile(
+    r"\b(?:already|was|were|previously|earlier|follow[- ]up|builds? on|"
+    r"(?:closed|merged|shipped|landed|completed) (?:in|by|via|on))\b",
+    re.IGNORECASE,
+)
+
+# "Sprint 21" cited as authority: approval, a decision, a selection on record.
+_SPRINT = re.compile(r"\bsprint\s*#?\s*(\d{1,4})\b", re.IGNORECASE)
+_AUTHORITY = re.compile(
+    r"\b(?:approv\w*|decision(?:\s+record)?|decided|selected|selecting|selection|"
+    r"signed[- ]off|sign[- ]off|on record|agreed|mandated|per)\b",
+    re.IGNORECASE,
+)
+_UNCITABLE: dict[str, str] = {
+    "not_shipped": "its PR was closed without merging, so nothing from it is on record",
+    "rejected": "it was rejected",
+    "pending": "it is still waiting for approval",
+}
+
+# "README.md says ..." / "the LICENSE decided ..." — a claim about a file's contents.
+_FILE_CLAIM = re.compile(
+    r"(?P<file>\b(?:README|LICENSE|CHANGELOG|CONTRIBUTING|SECURITY)(?:\.(?:md|txt|rst))?\b"
+    r"|(?<![\w@/])(?:[\w.-]+/)*[\w-]+\.(?:md|markdown|rst|txt|toml|ya?ml|json|cfg|ini)\b)"
+    r"[`'\"’]*(?:\s+(?:file|section))?\s+(?:already\s+|explicitly\s+|clearly\s+)?"
+    r"(?P<verb>says|said|states|stated|decided|declares|declared|specifies|specified|lists|"
+    r"listed|documents|documented|mentions|mentioned|names|named|selects|selected|reads|"
+    r"records|recorded|claims|claimed|chose|chooses|picks|picked|uses)\b(?P<rest>[^.;\n]*)",
+    re.IGNORECASE,
+)
+_QUOTED = re.compile(r"[\"“`']([^\"”`']{3,80})[\"”`']")
+_LICENSES = (
+    "MIT", "Apache", "GPL", "AGPL", "LGPL", "BSD", "MPL", "ISC", "Unlicense", "CC0",
+    "CC-BY", "EPL", "Zlib", "Boost",
+)  # fmt: skip
+MAX_FILE_READS = 5
+
+_STACK_TERMS: dict[str, tuple[str, ...]] = {
+    "node": ("npm", "npx", "package.json", "package-lock.json", "node_modules", "yarn",
+             "pnpm", "jest", "vitest", "eslint", "setup-node", "nvm"),
+    "python": ("pip install", "pytest", "pyproject.toml", "requirements.txt", "poetry",
+               "setup-python", "virtualenv", "tox"),
+    "go": ("go.mod", "go test", "go build", "setup-go", "golangci"),
+    "rust": ("cargo", "Cargo.toml", "clippy", "rustup"),
+    "ruby": ("Gemfile", "bundle exec", "rspec", "rubocop"),
+}  # fmt: skip
+
+_CI = re.compile(
+    r"\b(?:CI|GitHub Actions|status checks?|workflow (?:files?|runs?)|build pipeline)\b"
+    r"|\.github/workflows",
+    re.IGNORECASE,
+)
+_CI_EXISTS = re.compile(
+    r"\b(?:live|green|passing|passes|running|already|existing|enforce[sd]?|enforcing|"
+    r"required (?:status )?checks?|gate[sd]?|confirm(?:ed|s)?|verif(?:y|ied|ies))\b",
+    re.IGNORECASE,
+)
+_CI_ADDS = re.compile(
+    r"\b(?:add(?:s|ing)?|create[sd]?|creating|set(?:s|ting)? up|introduce[sd]?|"
+    r"write|writes|bootstrap|first)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class Violation:
+    section: str
+    index: int
+    title: str
+    reason: str
+
+    def __str__(self) -> str:
+        return f'item "{self.title}": {self.reason}'
+
+
+def _texts(item: PlanItem) -> list[str]:
+    out = [item.title, item.rationale, item.acceptance_criteria]
+    for sub in item.subtasks:
+        out.extend(_texts(sub))
+    return [t for t in out if t]
+
+
+def _sentences(item: PlanItem) -> list[str]:
+    return [s for t in _texts(item) for s in _SENTENCE.split(t) if s.strip()]
+
+
+def _known_states(profile: ProjectProfile) -> dict[int, RefState]:
+    known: dict[int, RefState] = {}
+    for i in profile.open_issues:
+        known[i.number] = "open_issue"
+    for done in profile.recently_closed:
+        known[done.number] = "closed_issue"
+    for pr in profile.recently_merged:
+        known[pr.number] = "merged_pr"
+    return known
+
+
+class _Refs:
+    """Resolves #N: the profile first, then at most MAX_LOOKUPS GitHub reads."""
+
+    def __init__(self, profile: ProjectProfile, lookup: RefLookup | None) -> None:
+        self.known = _known_states(profile) if profile.github_facts else {}
+        self.lookup = lookup if profile.github_facts else None
+        self.reads = 0
+
+    def state(self, n: int) -> RefState | None:
+        if n in self.known:
+            return self.known[n]
+        if self.lookup is None or self.reads >= MAX_LOOKUPS:
+            return None
+        self.reads += 1
+        try:
+            state = self.lookup(n)
+        except Exception:  # noqa: BLE001 - unknown, never a violation
+            state = None
+        if state is not None:
+            self.known[n] = state
+        return state
+
+
+# How far before ``#N`` an action verb still acts on it ("fix the crash in #12").
+ACT_WINDOW = 40
+
+
+def _ref_reason(
+    sentence: str, in_title: bool, n: int, state: RefState | None, start: int | None = None
+) -> str | None:
+    if state == "missing":
+        return f"#{n} doesn't exist in the repo"
+    if state not in ("closed_issue", "merged_pr", "closed_pr"):
+        return None
+    # #328: the verb must act on the ref, not on other work in the same
+    # sentence ("PR #4 put a merge gate in CONTRIBUTING.md; implement it"
+    # plans CI, not PR #4), so look just before the ref.
+    near = sentence if start is None else sentence[max(0, start - ACT_WINDOW) : start]
+    if _HISTORY.search(sentence) or not (in_title or _ACTS.search(near)):
+        return None
+    return {
+        "closed_issue": f"plans work on #{n}, which is already closed",
+        "merged_pr": f"treats PR #{n} as pending, but it is already merged",
+        "closed_pr": f"plans work on PR #{n}, which was closed without merging",
+    }[state]
+
+
+def _term(text: str, term: str) -> bool:
+    return re.search(rf"(?<![\w.-]){re.escape(term)}(?![\w-])", text, re.IGNORECASE) is not None
+
+
+def item_violations(item: PlanItem, profile: ProjectProfile, refs: _Refs) -> list[str]:
+    reasons: list[str] = []
+    title_refs = {int(m.group(2)) for m in _REF.finditer(item.title)}
+    for sentence in _sentences(item):
+        for m in _REF.finditer(sentence):
+            n = int(m.group(2))
+            why = _ref_reason(sentence, n in title_refs, n, refs.state(n), m.start())
+            if why and why not in reasons:
+                reasons.append(why)
+
+    text = "\n".join(_texts(item))
+    own = set(profile.stack.kinds)
+    if own:
+        for stack, terms in _STACK_TERMS.items():
+            if stack in own:
+                continue
+            hits = [t for t in terms if _term(text, t)]
+            if hits:
+                reasons.append(
+                    f"uses {', '.join(hits[:3])} ({stack}), but this repo is "
+                    f"{'/'.join(profile.stack.kinds)}"
+                )
+
+    sentences = _sentences(item)
+    adds_ci = any(_CI.search(s) and _CI_ADDS.search(s) for s in sentences)
+    if not profile.has_ci and not adds_ci:
+        # An item that adds CI may say "done when the run is green".
+        for sentence in sentences:
+            if (
+                _CI.search(sentence)
+                and _CI_EXISTS.search(sentence)
+                and not _CI_ADDS.search(sentence)
+            ):
+                reasons.append("assumes CI exists, but the repo has no CI workflow")
+                break
+    return reasons
+
+
+# ---- "there is no X" claims (#419) ----------------------------------------------
+#
+# A plan that says the repo has no tests, README or CI, or is a clean slate, is
+# stating a fact the profile can check. The pattern needs the noun to END the
+# claim ("no existing CI gate", "no tests."), so "no tests for the parser" or
+# "no CI cache" is a narrower claim and is left alone.
+
+_END = r"(?=\s*(?:[,.;:)—–-]|$|\band\b|\bor\b|\byet\b|\bexists?\b|\bconfigured\b))"
+_NO = r"\b(?:no|without|lacks?|missing)\s+(?:an?\s+|any\s+)?(?:existing\s+|current\s+)?"
+_NO_CI = re.compile(
+    _NO
+    + r"(?:CI|continuous integration|GitHub Actions)(?:\s+(?:gate|pipeline|workflows?|config(?:uration)?|setup))?"
+    + _END,
+    re.IGNORECASE,
+)
+_NO_README = re.compile(_NO + r"README(?:\.md)?" + _END, re.IGNORECASE)
+_NO_TESTS = re.compile(_NO + r"(?:tests?|test suite|test files?|unit tests?)" + _END, re.IGNORECASE)
+_CLEAN_SLATE = re.compile(
+    r"\bclean slate\b"
+    r"|\b(?:empty|blank)\s+(?:repo|repository|project|codebase)\b"
+    r"|\b(?:repo|repository|project|codebase)\s+is\s+(?:effectively\s+|essentially\s+)?empty\b",
+    re.IGNORECASE,
+)
+
+
+def negative_claim_reasons(sentence: str, profile: ProjectProfile | None) -> list[str]:
+    """A sentence that says something is absent which the repo profile shows is there."""
+    if profile is None:
+        return []
+    out: list[str] = []
+    if profile.has_ci and _NO_CI.search(sentence):
+        out.append("says there is no CI, but the repo has CI workflows")
+    if profile.has_readme and _NO_README.search(sentence):
+        out.append("says there is no README, but the repo has one")
+    if profile.has_tests and _NO_TESTS.search(sentence):
+        out.append("says there are no tests, but the repo has test files")
+    if _CLEAN_SLATE.search(sentence) and (
+        profile.package_files or sum(profile.languages.values()) > 0
+    ):
+        out.append("calls the repo empty or a clean slate, but it already has code")
+    return out
+
+
+# Bump when the deterministic grounding rules change materially (#389). It is
+# stamped on every proposal, so a pending one minted by an older build says so.
+PLANNER_VERSION = "grounding-3"
+
+
+@dataclass
+class PlanFacts:
+    """Facts beyond the profile that premises are checked against (#328).
+
+    ``sprints``: what became of each prior sprint of this project.
+    ``read_file``: a file's text on the default branch (None when unknown).
+    Anything missing here is unknown, and unknown is never a violation.
+    """
+
+    sprints: dict[int, SprintFact] = field(default_factory=dict)
+    read_file: FileLookup | None = None
+    _files: dict[str, str | None] = field(default_factory=dict)
+    _reads: int = 0
+
+    def file_text(self, name: str) -> str | None:
+        candidates = [name]
+        if "." not in name.rsplit("/", 1)[-1]:
+            candidates = [f"{name}.md", name]
+        for path in candidates:
+            if path in self._files:
+                text = self._files[path]
+            elif self.read_file is None or self._reads >= MAX_FILE_READS:
+                continue
+            else:
+                self._reads += 1
+                try:
+                    text = self.read_file(path)
+                except Exception:  # noqa: BLE001 - unknown, never a violation
+                    text = None
+                self._files[path] = text
+            if text is not None:
+                return text
+        return None
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def sprint_citation_reasons(sentence: str, facts: PlanFacts) -> list[str]:
+    """A sentence that cites a prior sprint as approval or a decision."""
+    if not facts.sprints or not _AUTHORITY.search(sentence):
+        return []
+    reasons: list[str] = []
+    for m in _SPRINT.finditer(sentence):
+        n = int(m.group(1))
+        why = _UNCITABLE.get(facts.sprints.get(n, ""))
+        if why:
+            reasons.append(f"cites Sprint {n} as an approval or decision, but {why}")
+    return reasons
+
+
+def file_claim_reasons(sentence: str, facts: PlanFacts) -> list[str]:
+    """A sentence that says a file says something the file doesn't say."""
+    if facts.read_file is None and not facts._files:
+        return []
+    reasons: list[str] = []
+    for m in _FILE_CLAIM.finditer(sentence):
+        rest = m.group("rest")
+        claimed = [q.strip() for q in _QUOTED.findall(rest)]
+        claimed += [lic for lic in _LICENSES if _term(rest, lic)]
+        if not claimed:
+            continue
+        name = m.group("file").strip("`'\"’")
+        text = facts.file_text(name)
+        if text is None:
+            continue
+        body = _norm(text)
+        for value in claimed:
+            if _norm(value) not in body:
+                reasons.append(f'says {name} {m.group("verb").lower()} "{value}", but it does not')
+    return reasons
+
+
+def _fact_reasons(
+    sentences: list[str], facts: PlanFacts | None, profile: ProjectProfile | None = None
+) -> list[str]:
+    if facts is None and profile is None:
+        return []
+    reasons: list[str] = []
+    for sentence in sentences:
+        found = negative_claim_reasons(sentence, profile)
+        if facts is not None:
+            found += sprint_citation_reasons(sentence, facts) + file_claim_reasons(sentence, facts)
+        for why in found:
+            if why not in reasons:
+                reasons.append(why)
+    return reasons
+
+
+def grounding_violations(
+    plan: StructuredSprintPlan,
+    profile: ProjectProfile,
+    lookup: RefLookup | None = None,
+    facts: PlanFacts | None = None,
+) -> list[Violation]:
+    refs = _Refs(profile, lookup)
+    out: list[Violation] = []
+    for section in SECTIONS:
+        for i, item in enumerate(getattr(plan, section)):
+            for reason in item_violations(item, profile, refs):
+                out.append(Violation(section, i, item.title, reason))
+            for reason in _fact_reasons(_sentences(item), facts, profile):
+                out.append(Violation(section, i, item.title, reason))
+    return out
+
+
+def _split(text: str) -> list[str]:
+    return [s for s in _SENTENCE.split(text) if s.strip()]
+
+
+def premise_violations(
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
+) -> list[str]:
+    """The same fact checks over the prose around the items: goal, risks and
+    discussion. Fed into the one corrective retry, like item violations."""
+    out: list[str] = []
+    for why in _fact_reasons(_split(plan.goal), facts, profile):
+        out.append(f"sprint goal: {why}")
+    for field_name in ("risks", "discussion"):
+        for line in getattr(plan, field_name):
+            for why in _fact_reasons(_split(line), facts, profile):
+                out.append(
+                    f'{field_name[:-1] if field_name == "risks" else field_name} "{line[:60]}": {why}'
+                )
+    return out
+
+
+def drop_ungrounded_premises(
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
+) -> tuple[StructuredSprintPlan, list[str]]:
+    """Strip risk and discussion lines that still rest on a false premise
+    after the retry, and replace a goal that does with the items' titles.
+    The owner never reads a premise the facts contradict."""
+    if facts is None and profile is None:
+        return plan, []
+    notes: list[str] = []
+    update: dict[str, object] = {}
+    for field_name in ("risks", "discussion"):
+        keep = []
+        for line in getattr(plan, field_name):
+            reasons = _fact_reasons(_split(line), facts, profile)
+            if reasons:
+                notes.append(f"removed a {field_name} line ({'; '.join(reasons)})")
+            else:
+                keep.append(line)
+        update[field_name] = keep
+    goal_reasons = _fact_reasons(_split(plan.goal), facts, profile)
+    if goal_reasons:
+        titles = [item.title for section in SECTIONS for item in getattr(plan, section)]
+        update["goal"] = "; ".join(titles) if titles else "Sprint proposal"
+        notes.append(f"rewrote the sprint goal ({'; '.join(goal_reasons)})")
+    return plan.model_copy(update=update), notes
+
+
+def drop_ungrounded(
+    plan: StructuredSprintPlan, violations: list[Violation]
+) -> tuple[StructuredSprintPlan, list[str]]:
+    """The plan without the violating items, and a line per dropped item."""
+    bad: dict[tuple[str, int], list[str]] = {}
+    for v in violations:
+        bad.setdefault((v.section, v.index), []).append(v.reason)
+    if not bad:
+        return plan, []
+    update: dict[str, list[PlanItem]] = {}
+    dropped: list[str] = []
+    for section in SECTIONS:
+        keep: list[PlanItem] = []
+        for i, item in enumerate(getattr(plan, section)):
+            reasons = bad.get((section, i))
+            if reasons:
+                dropped.append(f'"{item.title}" ({"; ".join(reasons)})')
+            else:
+                keep.append(item)
+        update[section] = keep
+    return plan.model_copy(update=update), dropped
+
+
+# ---- small repos (#299 D4) -----------------------------------------------------
+
+_FILE_EXTS = (
+    "md|markdown|rst|txt|py|js|jsx|ts|tsx|mjs|cjs|json|ya?ml|toml|ini|cfg|lock|sh|html|css|"
+    "scss|go|rs|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|sql|xml|env\\.example"
+)
+_NAMES_FILE = re.compile(
+    rf"(?<![\w@])(?:[\w.-]+/)*[\w-]+\.(?:{_FILE_EXTS})\b"  # hello.py, docs/setup.md
+    r"|(?<![\w])\.(?:github|gitignore|editorconfig|gitattributes|nvmrc|python-version)\b"
+    r"|\b(?:README|LICENSE|CHANGELOG|CONTRIBUTING|Makefile|Dockerfile|Procfile)\b",
+    re.IGNORECASE,
+)
+
+
+def small_repo_violations(plan: StructuredSprintPlan) -> list[Violation]:
+    """On a small repo every item names the file it changes; vague items
+    are how invented work gets in."""
+    out: list[Violation] = []
+    for section in SECTIONS:
+        for i, item in enumerate(getattr(plan, section)):
+            if not any(_NAMES_FILE.search(t) for t in _texts(item)):
+                out.append(Violation(section, i, item.title, "names no file it changes"))
+    return out
+
+
+def cap_items(
+    plan: StructuredSprintPlan, cap: int, *, why: str = "a small repo"
+) -> tuple[StructuredSprintPlan, list[str]]:
+    """Keep the first ``cap`` items in section order; name the rest."""
+    kept = 0
+    update: dict[str, list[PlanItem]] = {}
+    dropped: list[str] = []
+    for section in SECTIONS:
+        keep: list[PlanItem] = []
+        for item in getattr(plan, section):
+            if kept < cap:
+                keep.append(item)
+                kept += 1
+            else:
+                dropped.append(f'"{item.title}" (over the {cap}-item cap for {why})')
+        update[section] = keep
+    return (plan.model_copy(update=update), dropped) if dropped else (plan, [])

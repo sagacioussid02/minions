@@ -1,0 +1,83 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+function loadModule(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod, Date, console, process: { env: {} },
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+function loadQueries(imports) {
+  const source = fs.readFileSync(path.join(__dirname, "..", "lib/queries.ts"), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, {
+    exports,
+    Date,
+    console,
+    process: { env: {} },
+    require: (name) => name in imports ? imports[name] : require(name),
+  });
+  return exports;
+}
+
+test("HQ cost summary reads weekly and project spend from one tenant snapshot", async () => {
+  const calls = [];
+  const row = {
+    today_usd: 0.02,
+    week_to_date_usd: 0.02,
+    weekly_budget_usd: 25,
+    sandbox_limits: [
+      { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },
+    ],
+  };
+  const query = async (strings, ...values) => {
+    calls.push({ text: strings.join("?"), values });
+    return [row];
+  };
+  const queries = loadQueries({
+    "./incident-brief": {}, "./pr-verification": loadModule("lib/pr-verification.ts"),
+    "./db": { sql: () => query },
+    "./runs": loadModule("lib/runs.ts", { "./db": { sql: () => query } }),
+    "./tenant": { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({}) },
+    "./schemas": {},
+    "./roles": { tierFor: () => "engineering" },
+    "./activity-renderer": { describe: () => "", deepLinks: () => [] },
+    "./error-presentation": { humanizeEventName: (n) => n },
+    "./roster": { configuredAgentRoster: () => [] }, "./agent-activity": loadModule("lib/agent-activity.ts"), "./agent-work": loadModule("lib/agent-work.ts"),
+    "./settings": { normalizeTeam: () => null },
+    "./team": { rowsOnSeats: (rows) => rows, seatKey: (role, project) => `${role}@${project ?? "shared"}` },
+    "./meetings/rituals": {},
+    "./sentry": loadModule("lib/sentry.ts"),
+  });
+
+  const summary = await queries.costSummary();
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /FROM cost_log/);
+  assert.match(calls[0].text, /FROM tenant_projects/);
+  assert.ok(calls[0].values.every((value) => value === "tenant-a"));
+  assert.equal(summary.week_to_date_usd, 0.02);
+  assert.equal(summary.sandbox_limits[0].recorded_spend_usd, 0.02);
+  assert.equal(summary.week_cap_usd, 25);
+  // #166: spend logged with no project counts against the sandbox limit, so
+  // the "lifetime" figure can never be smaller than the week's total.
+  assert.match(calls[0].text, /OR c\.project IS NULL/);
+});

@@ -4,7 +4,7 @@
 
 **An autonomous AI engineering *organization* — not a single coding agent, but a whole org of role-based AI agents that plan, build, review, and ship software across a portfolio of projects. You are the only human, and you sit at the top as the approver.**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-purple.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
 [![Next.js](https://img.shields.io/badge/dashboard-Next.js-black.svg)](https://nextjs.org/)
 
@@ -29,8 +29,6 @@ You watch it all happen in a live operator console: a **meeting room** where you
 ---
 
 ## Screenshots
-
-> 📸 _Drop images into `docs/screenshots/` with the filenames below and they'll render here._
 
 | Live meeting room (2D round-table) | 3D round-table |
 |---|---|
@@ -84,20 +82,24 @@ minions is two pieces: the **Python orchestrator** (the agent org + CLI) and the
 
 ### 1. The agent org (Python)
 
+Prerequisites: Python 3.12+, [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended; `pip` works too), and — for the web console only — Node 20+ with [`pnpm`](https://pnpm.io/installation).
+
 ```bash
 git clone https://github.com/sagacioussid02/minions
 cd minions
 
 # uv recommended (fast); pip works too
-uv venv && uv pip install -e ".[dev]"
-#   or: python3.12 -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"
+uv venv && uv pip install -e .
+#   or: python3.12 -m venv .venv && source .venv/bin/activate && pip install -e .
+#   optional extras: ".[dashboard]" (Streamlit UI), ".[webhook]" (approval server),
+#   ".[aws]" (Secrets Manager), ".[all]" — contributors use ".[dev]"
 
 minions check                 # validate config + manifests
 minions org                   # print the full org topology + model tiers
 minions roster                # see the named agents
 
 # Run the full plan → decision → approve loop with ZERO spend:
-minions plan demo             # dry-run by default — no LLM calls, $0
+minions plan demo             # dry-run by default — no LLM calls, $0 (no GitHub token needed; runs ungrounded without one)
 minions decisions list        # the Decision it produced
 minions decisions approve <id-prefix>
 ```
@@ -109,16 +111,18 @@ export ANTHROPIC_API_KEY=sk-ant-...
 minions plan demo --no-dry-run
 ```
 
+To point it at **your own repos**, run `minions projects add your-org/your-repo` and see [docs/SETUP.md](docs/SETUP.md) (project manifests, GitHub access, Postgres, scheduling).
+
 ### 2. The operator console (web dashboard)
 
 ```bash
 cd web
 pnpm install
-cp ../.env.example .env.local   # set DATABASE_URL (Neon Postgres) — see below
+cp ../.env.example .env.local   # set MINIONS_DATABASE_URL (Neon Postgres) — see below
 pnpm dev                        # → http://localhost:3000
 ```
 
-The dashboard reads from the same Postgres the orchestrator writes to. Point `DATABASE_URL` at a [Neon](https://neon.tech) database (free tier is plenty). With an empty DB the UI renders cleanly with empty states; run the orchestrator to populate live meetings, roster, and the sprint board.
+The dashboard reads from the same Postgres the orchestrator writes to. Point `MINIONS_DATABASE_URL` (`DATABASE_URL` also works) at a [Neon](https://neon.tech) database (free tier is plenty). With an empty DB the UI renders cleanly with empty states; run the orchestrator to populate live meetings, roster, and the sprint board.
 
 That's it — clone, install, run. No required external services for the dry-run path.
 
@@ -128,12 +132,12 @@ That's it — clone, install, run. No required external services for the dry-run
 
 The system is organized around **Decision Records flowing through an approval graph**. A few load-bearing ideas:
 
-- **Roles → model tiers.** Every role maps to a Claude tier (Opus / Sonnet / Haiku) so cheap work runs cheap and hard work runs strong.
+- **Roles → model tiers.** Every role maps to a Claude tier (Opus / Sonnet / Haiku) so cheap work runs cheap and hard work runs strong. Override any role without code changes via `MODEL_<ROLE>` — a tier nickname or a full model ID, e.g. `MODEL_ENGINEER=opus` (see `.env.example`; registry in `src/minions/models/roles.py`).
 - **Crews.** Sequential [CrewAI](https://crewai.com) crews: planning, engineer, code-audit, security, devil's-advocate, QA, portfolio-review.
 - **Approval pipeline.** Durable Decision store + a [LangGraph](https://www.langchain.com/langgraph) state machine (notify → interrupt → resolve) + HMAC-signed magic-link approvals.
 - **Dual-backend stores.** Every persistent object has a JSON backend (local dev) and a Neon Postgres backend (production), chosen by env. Same interface either way.
 - **Observability.** [Langfuse](https://langfuse.com) traces every crew run when configured; a true no-op when not.
-- **The console.** A Next.js 16 app that reads the activity log + transcripts and renders the org as a living, watchable place.
+- **The console.** A Next.js app that reads the activity log + transcripts and renders the org as a living, watchable place.
 
 📖 **Deep dive:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
 
@@ -155,7 +159,7 @@ minions/
 
 ## Contributing
 
-**We'd genuinely love your help** — and there's a comfortable on-ramp: most of the codebase runs locally with no API keys, and the test suite runs in seconds.
+**We'd genuinely love your help** — and there's a comfortable on-ramp: most of the codebase runs locally with no API keys, and the test suite runs in about two minutes.
 
 ```bash
 uv pip install -e ".[dev]"
@@ -167,10 +171,17 @@ Great first contributions: dashboard/UX polish (`web/`), new CLI commands, more 
 
 One thing that makes this project unusual: **it's a framework for accountable AI engineering, so we hold contributions to the same bar** — AI-assisted PRs are explicitly welcome, but they must be human-reviewed, disclosed, and scoped. Full details (including the safety-critical files that need maintainer review) are in **[`CONTRIBUTING.md`](CONTRIBUTING.md)**.
 
+Every pull request needs a short Contributor License Agreement, explained in [`CONTRIBUTING.md`](CONTRIBUTING.md#contributor-license-agreement).
+
 By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). Security issues: see [`SECURITY.md`](SECURITY.md) — please don't open public issues for those.
 
 ---
 
 ## License
 
-[MIT](LICENSE) © 2026 Siddharth Shankar and contributors. Use it, fork it, build your own org.
+minions is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE) © 2026 Siddharth Shankar.
+
+- **Free for noncommercial use:** personal projects, hobby use, research and experiments, and use by charities, schools, public research bodies and government institutions.
+- **Companies need a commercial license:** any use for a commercial purpose, including a company running minions for its own team, needs a separate commercial license. To ask about one, contact the maintainer, Siddharth Shankar, through [GitHub](https://github.com/sagacioussid02).
+
+Every version published before this change, including the `pre-p3-multitenant` release, was released under the MIT License and stays available under it. See [`LICENSE-MIT`](LICENSE-MIT).

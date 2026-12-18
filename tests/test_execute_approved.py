@@ -98,6 +98,32 @@ def test_skips_dry_run_decisions(tmp_path: Path) -> None:
     assert "dry-run" in (report.outcomes[0].reason or "")
 
 
+def test_leaves_platform_incident_fixes_to_the_worker(tmp_path: Path) -> None:
+    from minions.incidents.diagnosis import PLATFORM_PROJECT
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    store.save(_decision(PLATFORM_PROJECT))
+    calls: list[str] = []
+
+    def runner(decision: Decision, *_a: Any, **_k: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(decision_id=str(decision.id), pr_url="x", dry_run=False)
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+    )
+
+    assert calls == []
+    assert [o.status for o in report.outcomes] == ["skipped"]  # not "error"
+    assert "incident fix" in (report.outcomes[0].reason or "")
+
+
 def test_skips_decisions_that_already_have_engineer_run(tmp_path: Path) -> None:
     store = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "engineer_runs.json")
@@ -576,3 +602,190 @@ def test_fresh_pr_decision_has_no_in_place_fields(tmp_path: Path) -> None:
     assert captured.get("target_branch") is None
     assert captured.get("existing_pr_number") is None
     assert captured.get("retry_attempt") == 0
+
+
+def test_a_claim_check_stop_is_kept_so_the_next_sweep_does_not_pay_again(
+    tmp_path: Path,
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    calls: list[str] = []
+
+    def false_claims(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="claim check failed twice; no PR opened: README describes CI",
+            claim_violations=["`README.md` describes CI as running, but …"],
+            dry_run=False,
+        )
+
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": runs,
+        "open_github_client": _fake_github_client,
+        "dry_run": False,
+        "runner": false_claims,
+    }
+    first = run_execute_approved(**kwargs)
+    assert first.skipped == 1
+    kept = runs.get(str(d.id))
+    assert kept is not None and kept.skipped and "claim check" in (kept.skip_reason or "")
+    second = run_execute_approved(**kwargs)
+    assert "already" in (second.outcomes[0].reason or "")
+    assert len(calls) == 1
+
+
+# ---- #410: an approved plan becomes tasks before the engineer runs -------------
+
+
+def _planned(project: str = "Demo") -> Decision:
+    from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+
+    d = _decision(project, summary="Sprint 24 proposal")
+    d.structured_plan = StructuredSprintPlan(
+        goal="g",
+        features=[PlanItem(title="Add pricing page"), PlanItem(title="Add signup flow")],
+    )
+    return d
+
+
+def test_an_approved_plan_with_no_tasks_is_refined_before_it_runs(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    seen: list[str | None] = []
+
+    def runner(decision: Decision, *_a: Any, task: Task | None = None, **_k: Any) -> EngineerResult:
+        seen.append(task.title if task else None)
+        return EngineerResult(
+            decision_id=str(decision.id),
+            task_id=str(task.id) if task else None,
+            pr_url="https://example/pr/3",
+            pr_number=3,
+            branch_name="minions/eng/t",
+            files_changed=["README.md"],
+            dry_run=False,
+        )
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+    )
+
+    assert {t.title for t in tasks.list_by_decision(decision.id)} == {
+        "Add pricing page",
+        "Add signup flow",
+    }
+    assert len(seen) == 1 and seen[0] in {"Add pricing page", "Add signup flow"}
+
+
+def test_a_dry_run_creates_no_tasks(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=True,
+        runner=_success_runner(),
+        task_store=tasks,
+    )
+    assert tasks.list_by_decision(decision.id) == []
+
+
+def test_a_failed_refinement_is_reported_and_the_decision_does_not_run(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    decision = _planned()
+    store.save(decision)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr("minions.crews.refinement.refine_decision", boom)
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")),
+        task_store=TaskStore(tmp_path / "tasks.json"),
+    )
+    assert [o.status for o in report.outcomes] == ["error"]
+    assert "store down" in (report.outcomes[0].reason or "")
+
+
+# ---- #410: a guardrail stop reaches the owner --------------------------------
+
+
+def _blocked_runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+    return EngineerResult(
+        decision_id=str(decision.id),
+        skipped=True,
+        skip_reason="claim check failed twice; no PR opened: README describes CI",
+        claim_violations=["`README.md` describes CI as running, but …"],
+        dry_run=False,
+    )
+
+
+def _run_blocked(tmp_path: Path, *, dry_run: bool = False) -> tuple[Any, Decision]:
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision("Demo")
+    store.save(d)
+    questions = QuestionStore(tmp_path / "questions.json")
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": EngineerRunStore(tmp_path / "engineer_runs.json"),
+        "open_github_client": _fake_github_client,
+        "dry_run": dry_run,
+        "runner": _blocked_runner,
+        "questions_store": questions,
+    }
+    run_execute_approved(**kwargs)
+    return questions, d
+
+
+def test_a_blocked_sprint_files_one_question_for_the_owner(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    (q,) = questions.list_by_status(QuestionStatus.ESCALATED)
+    assert q.related_decision_id == d.id
+    assert q.authority == "owner" and q.target_role == "operator"
+    assert "README describes CI" in (q.context or "")
+    assert "opened no PR" in q.question
+
+
+def test_a_dry_run_files_no_question(tmp_path: Path) -> None:
+    questions, _ = _run_blocked(tmp_path, dry_run=True)
+    assert questions.list_all() == []
+
+
+def test_the_same_blocked_decision_is_not_escalated_twice(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    from minions.scheduled.execute_approved import _escalate_blocked_run
+
+    _escalate_blocked_run(questions, d, None, "again")
+    assert len(questions.list_by_status(QuestionStatus.ESCALATED)) == 1

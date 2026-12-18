@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { Renewal, SiteHealth, SiteHealthCheck, SiteHealthProject } from "@/lib/schemas";
+import { checkCounts } from "@/lib/sentry";
 
 type Severity = "ok" | "amber" | "red" | "overdue";
 
@@ -23,7 +24,14 @@ async function fetchSiteHealth(): Promise<SiteHealth> {
   return r.json();
 }
 
-export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
+export function SiteHealthPanel({
+  initial,
+  quietWhenEmpty = false,
+}: {
+  initial: SiteHealth;
+  /** Render nothing when empty: the page already explains (Sentry targets). */
+  quietWhenEmpty?: boolean;
+}) {
   const q = useQuery({
     queryKey: ["site-health"],
     queryFn: fetchSiteHealth,
@@ -34,16 +42,16 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
   const renewals = q.data.renewals ?? [];
 
   if (projects.length === 0 && renewals.length === 0) {
+    if (quietWhenEmpty) return null;
     return (
       <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
-        No site-health samples yet. Configure{" "}
-        <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">
-          deploy.production_url
-        </code>{" "}
-        + <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">health_checks</code>{" "}
-        in a project manifest, then wait for the next{" "}
-        <code className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-xs">Site Sentry</code>{" "}
-        cron run.
+        <p className="font-medium text-[var(--text-primary)]">Site health isn&apos;t configured yet</p>
+        <p className="mx-auto mt-1 max-w-md">
+          Sentry probes each project&apos;s production URL and health checks every 10 minutes
+          and shows uptime, latency, and certificate renewals here. No project has declared a
+          production URL yet, so there is nothing to watch — checks appear automatically once
+          one does.
+        </p>
       </div>
     );
   }
@@ -51,16 +59,20 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
   return (
     <div className="space-y-6">
       <RenewalRadar renewals={renewals} />
-      {projects.map((p) => (
+      {projects.map((p) => {
+        const counts = checkCounts(p);
+        return (
         <section
           key={p.project}
           className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4"
         >
           <header className="mb-3 flex items-center gap-2">
-            <StatusDot ok={p.ok} />
+            <StatusDot state={counts.failing > 0 ? "bad" : counts.unverified > 0 ? "warn" : "ok"} />
             <h2 className="font-semibold text-[var(--text-primary)]">{p.project}</h2>
             <span className="text-xs text-[var(--text-muted)]">
-              {p.checks.filter((c) => c.ok).length} / {p.checks.length} checks healthy
+              {counts.verified} of {counts.total} verified
+              {counts.failing > 0 && <> · {counts.failing} failing</>}
+              {counts.unverified > 0 && <> · {counts.unverified} unverified</>}
             </span>
             <CertBadge project={p} />
           </header>
@@ -87,7 +99,8 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
             </table>
           </div>
         </section>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -95,9 +108,12 @@ export function SiteHealthPanel({ initial }: { initial: SiteHealth }) {
 function CheckRow({ check }: { check: SiteHealthCheck }) {
   return (
     <tr className="border-t border-[var(--line)] text-[var(--text-primary)]">
-      <td className="px-2 py-1.5 font-mono text-xs">{check.check_path}</td>
+      <td className="px-2 py-1.5 font-mono text-xs">
+        {check.name ?? check.check_path}
+        {check.name && <span className="ml-1.5 text-[var(--text-muted)]">{check.check_path}</span>}
+      </td>
       <td className="px-2 py-1.5">
-        <StatusPill ok={check.ok} statusCode={check.status_code} />
+        <StatusPill check={check} />
       </td>
       <td className="px-2 py-1.5 font-mono text-xs tabular-nums">
         {check.latency_ms != null ? `${check.latency_ms} ms` : "—"}
@@ -208,26 +224,37 @@ function RenewalPill({ severity, daysUntil }: { severity: Severity; daysUntil: n
   );
 }
 
-function StatusDot({ ok }: { ok: boolean }) {
+function StatusDot({ state }: { state: "ok" | "warn" | "bad" }) {
+  const color =
+    state === "ok"
+      ? "var(--state-success)"
+      : state === "warn"
+        ? "var(--state-warning,#b7791f)"
+        : "var(--state-danger)";
   return (
     <span
       className="inline-block h-2.5 w-2.5 rounded-full"
-      style={{
-        backgroundColor: ok ? "var(--state-success)" : "var(--state-danger)",
-        boxShadow: `0 0 0 3px ${ok ? "var(--state-success)" : "var(--state-danger)"}33`,
-      }}
+      style={{ backgroundColor: color, boxShadow: `0 0 0 3px ${color}33` }}
     />
   );
 }
 
-function StatusPill({ ok, statusCode }: { ok: boolean; statusCode: number | null }) {
+function StatusPill({ check }: { check: SiteHealthCheck }) {
+  if (check.state === "unverified") {
+    return (
+      <span className="rounded bg-[var(--state-warning,#b7791f)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-warning,#b7791f)]">
+        unverified
+      </span>
+    );
+  }
+  const ok = check.state === "verified";
   const cls = ok
     ? "bg-[var(--state-success)]/15 text-[var(--state-success)]"
     : "bg-[var(--state-danger)]/15 text-[var(--state-danger)]";
   return (
     <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${cls}`}>
       {ok ? "ok" : "fail"}
-      {statusCode != null && ` · ${statusCode}`}
+      {check.status_code != null && ` · ${check.status_code}`}
     </span>
   );
 }
