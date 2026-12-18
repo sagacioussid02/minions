@@ -788,6 +788,14 @@ def run_execute_approved(
                 manifests_by_key=manifests_by_key,
                 open_github_client=open_github_client,
             )
+        with suppress(Exception):
+            _audit_sprints(
+                store=store,
+                task_store=task_store,
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                open_github_client=open_github_client,
+            )
 
     return ExecuteApprovedReport(
         started_at=started,
@@ -938,6 +946,52 @@ def _close_launch_sprints(
         if payload is not None:
             written += 1
     return written
+
+
+def _audit_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> int:
+    """Audit sprints that have closed (openspec sprint-audit). Never raises."""
+    from minions.sprint_audit.close import audit_closed_sprints
+    from minions.sprint_audit.store_factory import make_sprint_audit_store
+
+    clients: dict[tuple[str | None, str], GitHubClient | None] = {}
+
+    def github_for(d: Decision) -> GitHubClient | None:
+        key = (d.tenant_id, d.project)
+        if key not in clients:
+            manifest = manifests_by_key.get(key)
+            clients[key] = open_github_client(manifest) if manifest is not None else None
+        return clients[key]
+
+    def tasks_for(d: Decision) -> list[Task]:
+        return list(task_store.list_by_decision(d.id))
+
+    def decision_pr(d: Decision) -> int | None:
+        run = engineer_runs_store.get(str(d.id))
+        return run.pr_number if run is not None else None
+
+    try:
+        return len(
+            audit_closed_sprints(
+                decisions=store.list_all(),
+                tasks_for=tasks_for,
+                github_for=github_for,
+                audit_store=make_sprint_audit_store(),
+                decision_store=store,
+                decision_pr=decision_pr,
+            )
+        )
+    finally:
+        for c in clients.values():
+            if c is not None:
+                with suppress(Exception):
+                    c.close()
 
 
 def _approved_sort_key(decision: Decision) -> tuple[int, int, object]:
