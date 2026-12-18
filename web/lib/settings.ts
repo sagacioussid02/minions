@@ -48,9 +48,12 @@ export function emptyIntent(): Intent {
   return { vision: "", targets: [], sprint_goals: [] };
 }
 
-/** The next 4 sprint numbers after the current one (settings/model.py goals_window). */
+/**
+ * The next 4 sprint numbers after the current one (settings/model.py
+ * goals_window). Before the first plan: 0 to 3, as a project's first sprint is 0.
+ */
 export function goalsWindow(currentSprint: number | null): number[] {
-  const start = (currentSprint ?? 0) + 1;
+  const start = currentSprint === null ? 0 : currentSprint + 1;
   return Array.from({ length: GOALS_AHEAD }, (_, i) => start + i);
 }
 

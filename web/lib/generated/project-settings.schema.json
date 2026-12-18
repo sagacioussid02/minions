@@ -170,10 +170,10 @@
     },
     "SprintGoal": {
       "additionalProperties": false,
-      "description": "The owner's goal for one sprint, by its absolute number.",
+      "description": "The owner's goal for one sprint, by its absolute number. A project's\nfirst sprint is sprint 0 (the sprint counter starts there).",
       "properties": {
         "sprint": {
-          "minimum": 1,
+          "minimum": 0,
           "title": "Sprint",
           "type": "integer"
         },

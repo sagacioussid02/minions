@@ -8,6 +8,7 @@ import type { TenantProjectSummary } from "@/lib/tenant-projects";
 import type { OnboardingStep } from "@/lib/onboarding";
 import WORDS from "@/lib/generated/project-settings-wording.json";
 import { hasDate } from "@/lib/settings-input";
+import { goalsWindow } from "@/lib/settings";
 
 type Answers = {
   project: string;
@@ -21,8 +22,8 @@ type Answers = {
   goals: string[];
 };
 
-// A new project's first sprints; the server maps them to the project's next 4.
-const SPRINTS = [1, 2, 3, 4];
+// A new project's first sprints (0 to 3); the server maps them to the project's next 4.
+const SPRINTS = goalsWindow(null);
 
 const input =
   "w-full rounded-md border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-sm text-[var(--text-primary)]";

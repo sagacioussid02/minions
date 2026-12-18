@@ -37,7 +37,8 @@ def test_goals_sorted_one_per_sprint_at_most_four() -> None:
     with pytest.raises(ValidationError):
         _intent(sprint_goals=[{"sprint": n, "text": "x"} for n in range(1, 6)])
     with pytest.raises(ValidationError):
-        SprintGoal(sprint=0, text="x")
+        SprintGoal(sprint=-1, text="x")
+    assert SprintGoal(sprint=0, text="the first sprint").sprint == 0
     with pytest.raises(ValidationError):
         SprintGoal(sprint=1, text="   ")
 
@@ -67,7 +68,9 @@ def test_limits() -> None:
 
 
 def test_window_is_the_next_four_sprints() -> None:
-    assert goals_window(None) == [1, 2, 3, 4]
+    # The sprint counter numbers a project's first sprint 0.
+    assert goals_window(None) == [0, 1, 2, 3]
+    assert goals_window(0) == [1, 2, 3, 4]
     assert goals_window(6) == [7, 8, 9, 10]
 
 
