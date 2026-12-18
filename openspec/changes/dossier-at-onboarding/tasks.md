@@ -14,7 +14,7 @@ One PR per task, each based on `main`. Commit titles start with
 - [x] **3. v2 sections and citations.** New sections and order, prompts, the branching
   section fed by the agreements, citation kinds and their verification, "(inferred)"
   rendering, `crew_version` v2, v1 dossiers still read.
-- [ ] **4. Open, then ask.** `DecisionType.DOSSIER_MERGE`; PR on `minions/dossier`; the
+- [x] **4. Open, then ask.** `DecisionType.DOSSIER_MERGE`; PR on `minions/dossier`; the
   decision on open; `merge_dossier_pr` with its three checks; decline closes and keeps;
   head change re-asks; refresh updates the open PR. Tests for each scenario.
 - [ ] **5. Accepted dossier.** `accepted_dossier()` (merged or kept, else latest verified)

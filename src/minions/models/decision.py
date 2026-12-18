@@ -25,6 +25,8 @@ class DecisionType(StrEnum):
     BUDGET_RAISE = "budget_raise"
     PORTFOLIO_REVIEW = "portfolio_review"
     DOSSIER_REFRESH = "dossier_refresh"
+    # dossier-at-onboarding D5: merge the open dossier PR, as it stands.
+    DOSSIER_MERGE = "dossier_merge"
     CHARTER = "charter"
     # project-direction B: the crew's vision and 10-sprint roadmap for a project.
     ROADMAP = "roadmap"

@@ -125,6 +125,9 @@ class TenantInput:
     unmerged_runs: int = 0
     # Crew merges from the last day whose post-merge CI check has not been recorded.
     postmerge_pending: int = 0
+    # dossier-at-onboarding D5: dossier asks the PR review sweep still has to
+    # act on (waiting, approved, or declined with the PR not yet closed).
+    dossier_waiting: int = 0
 
 
 @dataclass
@@ -439,7 +442,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 due=(last.run_at + SAFETY_NET_INTERVAL) if last else now,
                 now=now,
             )
-        if t.unmerged_runs > 0 or t.postmerge_pending > 0:
+        if t.unmerged_runs > 0 or t.postmerge_pending > 0 or t.dossier_waiting > 0:
             last = store.last_finished(t.tenant_id, JobKind.PR_SYNC)
             if t.unmerged_runs > 0:
                 _ensure(
@@ -631,6 +634,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
             SELECT d.tenant_id, COUNT(*)
             FROM decisions d
             WHERE d.status = 'approved'
+              AND d.type <> 'dossier_merge'
               AND COALESCE(d.payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
               AND NOT EXISTS (
                   SELECT 1 FROM engineer_runs er WHERE er.decision_id = d.id::text
@@ -667,6 +671,17 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         postmerge = {r[0]: int(r[1]) for r in cur.fetchall()}
+        cur.execute(
+            """
+            SELECT tenant_id, COUNT(*)
+            FROM decisions
+            WHERE type = 'dossier_merge'
+              AND (status IN ('pending', 'approved')
+                   OR (status = 'rejected' AND payload->>'dossier_pr_closed_at' IS NULL))
+            GROUP BY tenant_id
+            """
+        )
+        dossier_waiting = {r[0]: int(r[1]) for r in cur.fetchall()}
         cur.execute(
             """
             SELECT tenant_id, project, MAX((payload->>'merged_at')::timestamptz)
@@ -724,6 +739,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
             approved_unexecuted=approved.get(tid, 0),
             unmerged_runs=unmerged.get(tid, 0),
             postmerge_pending=postmerge.get(tid, 0),
+            dossier_waiting=dossier_waiting.get(tid, 0),
         )
         for tid in tenant_ids
     ]

@@ -1081,3 +1081,287 @@ def run_pr_review_loop(
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
     )
+
+
+# ---- the dossier rule (dossier-at-onboarding D5) ------------------------------------
+#
+# The dossier PR is the crew's write-up of the project, and the owner decides
+# whether it merges. This rule lives in the review-loop sweep so the set of
+# modules that call ``merge_pull_request`` does not grow. The owner's approval
+# stands in for the crew review and the risk gate; three checks still hold
+# at merge time, and a project's merge freeze and the client's branch refusal
+# still apply:
+#
+# 1. the decision is approved;
+# 2. the PR is open and its head is the one the owner was asked about;
+# 3. the PR changes exactly the dossier file.
+
+DossierAction = Literal["merged", "closed", "reasked", "waiting", "blocked", "gone"]
+
+
+class DossierSweepOutcome(BaseModel):
+    decision_id: str
+    project: str
+    action: DossierAction
+    reason: str | None = None
+
+
+def _dossier_extra(decision: Decision) -> dict[str, Any]:
+    return dict(getattr(decision, "model_extra", None) or {})
+
+
+def _save_extra(store: Any, decision: Decision, **changes: Any) -> None:
+    extra = _dossier_extra(decision)
+    extra.update(changes)
+    decision.__pydantic_extra__ = extra
+    store.save(decision)
+
+
+def _set_draft(dossier_store: Any, draft_id: str | None, **update: Any) -> None:
+    if not draft_id or dossier_store is None:
+        return
+    draft = dossier_store.get(draft_id)
+    if draft is not None:
+        dossier_store.save(draft.model_copy(update=update))
+
+
+def merge_dossier_pr(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    dossier_store: Any,
+    frozen: bool,
+    now: datetime | None = None,
+) -> DossierSweepOutcome:
+    """Merge an approved dossier PR when all three checks hold (D5 step 3)."""
+    from minions.dossiers.pr import BLOCKED_KEY, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
+        return DossierSweepOutcome(
+            decision_id=str(decision.id), project=decision.project, action=action, reason=reason
+        )
+
+    number, head_sha, path = pinned(decision)
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if decision.status != DecisionStatus.APPROVED:
+        return out("waiting", "not approved")
+    if number is None or not head_sha or not path:
+        return out("blocked", "the ask does not name a PR, head and file")
+    pr = github.get_pull_request(number)
+    if pr.merged:
+        _set_draft(dossier_store, draft_id, status=DossierStatus.MERGED)
+        decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
+        return out("gone", "already merged")
+    if pr.state != "open":
+        decision_store.update_status(
+            decision.id, DecisionStatus.TIMED_OUT, reason="the dossier PR was closed"
+        )
+        return out("gone", "the PR was closed")
+    if pr.head_sha != head_sha:
+        return out("reasked", "the PR's head changed after the owner was asked")
+    files = {f.get("filename") for f in github.list_pull_request_files(number, per_page=100)}
+    if files != {path}:
+        reason = f"the PR changes more than {path}: {', '.join(sorted(str(f) for f in files))}"
+        if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
+            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+        return out("blocked", reason)
+    if frozen:
+        return out("waiting", "agent merges are frozen for this project")
+    try:
+        merged = github.merge_pull_request(
+            number=number,
+            commit_title=f"dossier: {path} (#{number})",
+            sha=head_sha,
+        )
+    except GitHubError as e:
+        # Branch protection or a moved head: the owner merges by hand.
+        reason = f"GitHub refused the merge: {e}"[:300]
+        if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
+            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+        return out("blocked", reason)
+    if not merged:
+        return out("blocked", "GitHub did not merge it")
+    _set_draft(
+        dossier_store,
+        draft_id,
+        status=DossierStatus.MERGED,
+        merged_at=now or datetime.now(tz=UTC),
+    )
+    decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
+    return out("merged")
+
+
+def close_declined_dossier_pr(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    dossier_store: Any,
+    now: datetime | None = None,
+) -> DossierSweepOutcome:
+    """D5 step 4: the owner declined. Close the PR with a comment; the crew
+    keeps using the dossier."""
+    from minions.dossiers.pr import CLOSED_KEY, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    number, _, _ = pinned(decision)
+    if number is not None:
+        pr = github.get_pull_request(number)
+        if pr.state == "open":
+            github.comment_on_pull_request(
+                number=number,
+                body=(
+                    "The owner declined this dossier, so it is closed without merging. "
+                    "Minions keeps it and the crew still uses it."
+                ),
+            )
+            github.close_pull_request(number=number)
+    _set_draft(dossier_store, _dossier_extra(decision).get(DRAFT_ID_KEY), status=DossierStatus.KEPT)
+    _save_extra(decision_store, decision, **{CLOSED_KEY: (now or datetime.now(tz=UTC)).isoformat()})
+    return DossierSweepOutcome(
+        decision_id=str(decision.id), project=decision.project, action="closed"
+    )
+
+
+def reask_dossier(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    notifier: Any,
+) -> DossierSweepOutcome:
+    """D5 step 5: someone pushed to the PR. Withdraw this ask and ask again
+    about the new head; the merge checks run on that one."""
+    from minions.dossiers.pr import ask_to_merge, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY, TARGET_PATH_KEY
+
+    number, _, path = pinned(decision)
+    assert number is not None
+    pr = github.get_pull_request(number)
+    extra = _dossier_extra(decision)
+    ask_to_merge(
+        project=decision.project,
+        tenant_id=decision.tenant_id,
+        draft_id=str(extra.get(DRAFT_ID_KEY) or ""),
+        path=str(path or extra.get(TARGET_PATH_KEY) or ""),
+        pr_number=number,
+        pr_url=pr.html_url,
+        head_sha=str(pr.head_sha or ""),
+        store=decision_store,
+        notifier=notifier,
+    )
+    return DossierSweepOutcome(
+        decision_id=str(decision.id),
+        project=decision.project,
+        action="reasked",
+        reason="the PR's head changed; the owner is asked about the new head",
+    )
+
+
+def sweep_dossier_prs(
+    decisions: list[Decision],
+    *,
+    open_github: Callable[[str], Any],
+    decision_store: Any,
+    dossier_store: Any,
+    notifier: Any,
+    frozen: Callable[[str], bool],
+    now: datetime | None = None,
+) -> list[DossierSweepOutcome]:
+    """Every dossier ask, one pass: merge the approved, close the declined,
+    re-ask where the head moved. One project's failure never stops another."""
+    from minions.dossiers.pr import CLOSED_KEY, is_dossier_merge, pinned
+
+    out: list[DossierSweepOutcome] = []
+    for d in decisions:
+        if not is_dossier_merge(d):
+            continue
+        declined = d.status == DecisionStatus.REJECTED and not _dossier_extra(d).get(CLOSED_KEY)
+        if d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED) and not declined:
+            continue
+        gh = open_github(d.project)
+        if gh is None:
+            out.append(
+                DossierSweepOutcome(
+                    decision_id=str(d.id),
+                    project=d.project,
+                    action="waiting",
+                    reason="no GitHub access",
+                )
+            )
+            continue
+        try:
+            if declined:
+                out.append(
+                    close_declined_dossier_pr(
+                        d,
+                        github=gh,
+                        decision_store=decision_store,
+                        dossier_store=dossier_store,
+                        now=now,
+                    )
+                )
+                continue
+            number, head_sha, _ = pinned(d)
+            if number is not None and head_sha:
+                pr = gh.get_pull_request(number)
+                if d.status == DecisionStatus.PENDING and (pr.merged or pr.state != "open"):
+                    # Someone merged or closed it by hand: nothing left to ask.
+                    from minions.dossiers.refresh import DRAFT_ID_KEY
+                    from minions.models.dossier import DossierStatus
+
+                    if pr.merged:
+                        _set_draft(
+                            dossier_store,
+                            _dossier_extra(d).get(DRAFT_ID_KEY),
+                            status=DossierStatus.MERGED,
+                        )
+                    decision_store.update_status(
+                        d.id,
+                        DecisionStatus.TIMED_OUT,
+                        reason="the dossier PR was merged by hand"
+                        if pr.merged
+                        else "the dossier PR was closed",
+                    )
+                    out.append(
+                        DossierSweepOutcome(decision_id=str(d.id), project=d.project, action="gone")
+                    )
+                    continue
+                if pr.state == "open" and not pr.merged and pr.head_sha != head_sha:
+                    out.append(
+                        reask_dossier(
+                            d, github=gh, decision_store=decision_store, notifier=notifier
+                        )
+                    )
+                    continue
+            if d.status == DecisionStatus.APPROVED:
+                out.append(
+                    merge_dossier_pr(
+                        d,
+                        github=gh,
+                        decision_store=decision_store,
+                        dossier_store=dossier_store,
+                        frozen=frozen(d.project),
+                        now=now,
+                    )
+                )
+            else:
+                out.append(
+                    DossierSweepOutcome(
+                        decision_id=str(d.id), project=d.project, action="waiting", reason="asked"
+                    )
+                )
+        except Exception as e:  # noqa: BLE001 - one project's failure is its own
+            out.append(
+                DossierSweepOutcome(
+                    decision_id=str(d.id),
+                    project=d.project,
+                    action="blocked",
+                    reason=f"{type(e).__name__}: {e}"[:300],
+                )
+            )
+    return out
