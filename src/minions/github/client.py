@@ -439,6 +439,26 @@ class GitHubClient:
         r = self._request("GET", f"/repos/{self.repo}/compare/{base}...{head}")
         return str(r.json()["merge_base_commit"]["sha"])
 
+    def compare_commits(self, *, base: str, head: str) -> list[dict[str, str]]:
+        """The commits on ``head`` since ``base``, oldest first: sha and subject."""
+        r = self._request("GET", f"/repos/{self.repo}/compare/{base}...{head}")
+        return [
+            {
+                "sha": str(c.get("sha") or ""),
+                "subject": str((c.get("commit") or {}).get("message") or "").split("\n", 1)[0],
+            }
+            for c in (r.json().get("commits") or [])
+        ]
+
+    def list_commit_shas(self, *, ref: str, path: str, per_page: int = 30) -> list[str]:
+        """The latest commits on ``ref`` that touched ``path``, newest first."""
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/commits",
+            params={"sha": ref, "path": path, "per_page": per_page},
+        )
+        return [str(c.get("sha") or "") for c in (r.json() or [])]
+
     def get_commit_tree_sha(self, commit_sha: str) -> str:
         r = self._request("GET", f"/repos/{self.repo}/git/commits/{commit_sha}")
         return str(r.json()["tree"]["sha"])
