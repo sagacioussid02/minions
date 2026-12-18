@@ -1076,6 +1076,74 @@ def dossier_freshness() -> None:
     console.print(table)
 
 
+def _analysis_deps(
+    *,
+    api_key: str | None,
+    cache_dir: Path,
+    token: str | None = None,
+    jobs: Any = None,
+) -> Any:
+    """Real dependencies for a dossier analysis (dossier-at-onboarding D1)."""
+    from minions.budget import evaluate as evaluate_budget
+    from minions.crews.discoverer import collect_repo_readings, run_discoverer
+    from minions.dossiers.analysis import AnalysisDeps
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.working_tree import resolve_working_tree
+
+    def over_budget(m: Manifest) -> str | None:
+        b = evaluate_budget(m, cost_log_path=COST_LOG_PATH)
+        if b.state != "breach":
+            return None
+        return (
+            f"over the monthly budget ({b.fraction:.0%} of ${b.monthly_cap_usd:.2f}); "
+            "the analysis was not run"
+        )
+
+    return AnalysisDeps(
+        resolve_tree=lambda m: resolve_working_tree(m, cache_dir=cache_dir, token=token),
+        collect_readings=collect_repo_readings,
+        discover=lambda m, r: run_discoverer(m, api_key=api_key, dry_run=False, readings=r),
+        save_draft=make_dossier_store(DOSSIER_DRAFTS_PATH).save,
+        over_budget=over_budget,
+        jobs=jobs,
+    )
+
+
+@dossier_app.command("analyze")
+def dossier_analyze(
+    project: str = typer.Argument(..., help="Project name from projects/."),
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="Dry run (default) reads the repo; no model call."
+    ),
+) -> None:
+    """Analyse one project's repo and store its dossier draft (dossier-at-onboarding D1).
+
+    The worker runs this as the ``dossier_analysis`` job for tenant projects;
+    here it runs once, for a project in ``projects/``, and queues nothing.
+    """
+    from uuid import UUID
+
+    from minions.dossiers.analysis import run_dossier_analysis
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    m = manifests.get(project)
+    if m is None:
+        rprint(f"[red]No active project named {project!r}.[/red]")
+        raise typer.Exit(1)
+    api_key = None if dry_run else get_anthropic_api_key()
+    outcome = run_dossier_analysis(
+        m,
+        tenant_id=UUID(int=0),
+        project=project,
+        deps=_analysis_deps(api_key=api_key, cache_dir=REPO_ROOT / "data" / "repos"),
+        final_attempt=True,
+        dry_run=dry_run,
+    )
+    console.print(outcome.line())
+    if outcome.status not in ("drafted", "dry_run"):
+        raise typer.Exit(1)
+
+
 @backlog_app.command("propose")
 def backlog_propose(
     project: str = typer.Argument(..., help="Project name (case-insensitive)."),
@@ -2193,7 +2261,7 @@ def worker(
     from minions.agile.store_factory import make_agile_store
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.dossiers.store_factory import make_dossier_store
-    from minions.jobs.models import JobKind
+    from minions.jobs.models import Job, JobKind
     from minions.jobs.store_factory import is_durable, make_job_store
     from minions.models.manifest import load_active_manifests
     from minions.questions.store_factory import make_question_store
@@ -2205,6 +2273,7 @@ def worker(
         JobFailedError,
         WorkerDeps,
         in_flight_sprint,
+        make_dossier_analysis_handler,
         make_execute_handler,
         make_initiative_handler,
         make_planning_handler,
@@ -2329,6 +2398,33 @@ def worker(
         return (
             f"initiative: {run.signals} signal(s), {len(run.filed)} proposal(s), "
             f"{filed} filed, ${run.spent_usd:.3f} reserved"
+        )
+
+    def _dossier_analysis(job: Job) -> object:
+        """dossier-at-onboarding D1: analyse one tenant project's repo."""
+        from minions.dossiers.analysis import run_dossier_analysis
+        from minions.github.app_auth import get_installation_token
+        from minions.sentry.tenant import load_tenant_manifest
+
+        assert job.project is not None  # the handler checks
+        m = load_tenant_manifest(job.tenant_id, job.project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {job.project}")
+        try:
+            token: str | None = get_installation_token(str(job.tenant_id))
+        except Exception:  # noqa: BLE001 - a public repo still clones
+            token = None
+        return run_dossier_analysis(
+            m,
+            tenant_id=job.tenant_id,
+            project=job.project,
+            deps=_analysis_deps(
+                api_key=api_key,
+                cache_dir=REPO_ROOT / "data" / "repos" / str(job.tenant_id),
+                token=token,
+                jobs=store,
+            ),
+            final_attempt=job.attempts >= job.max_attempts,
         )
 
     def _site_deploy_check(tenant_id: UUID, project: str, sha: str) -> str:
@@ -2758,6 +2854,7 @@ def worker(
             ),
             JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
             JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
+            JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
             # #178 D4: a war room re-plans while its sprint is still in flight
             # (the planner is told what's in flight), but never over a pending
             # proposal.
