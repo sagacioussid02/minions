@@ -58,6 +58,9 @@ class JobKind(StrEnum):
     # "what changed" points after new merges, and the crew's direction meeting.
     PROGRESS_SUMMARY = "progress_summary"
     DIRECTION_SESSION = "direction_session"
+    # Dossier at onboarding (D1): read the repo, draft and verify the dossier,
+    # then queue planning and scrum. Once per project, plus the backstop.
+    DOSSIER_ANALYSIS = "dossier_analysis"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -175,6 +178,14 @@ def site_sentry_deploy_key(tenant_id: UUID | str, project: str, sha: str) -> str
 def initiative_key(tenant_id: UUID | str, project: str) -> str:
     """One active initiative run per tenant project (#337)."""
     return f"{tenant_id}:{project}:{JobKind.INITIATIVE.value}"
+
+
+def dossier_analysis_key(tenant_id: UUID | str, project: str, *, onboarding: bool = False) -> str:
+    """One active analysis per tenant project (dossier-at-onboarding D1).
+    Onboarding's own key is separate, so a backstop job never swallows the
+    one the owner just started."""
+    key = f"{tenant_id}:{project}:{JobKind.DOSSIER_ANALYSIS.value}"
+    return f"{key}:onboarding" if onboarding else key
 
 
 def progress_summary_key(tenant_id: UUID | str, project: str) -> str:

@@ -4,7 +4,7 @@ One PR per task, each based on `main`. Commit titles start with
 `[redesign] dossier-at-onboarding <n>:`.
 
 - [x] **0. Migration.** `0048_phase1.sql`: `jobs_kind_check` gains `dossier_analysis`.
-- [ ] **1. Job and handler.** `JobKind.DOSSIER_ANALYSIS`, dedupe key, worker handler that
+- [x] **1. Job and handler.** `JobKind.DOSSIER_ANALYSIS`, dedupe key, worker handler that
   runs today's discoverer, stores the draft and queues D6; run record steps;
   machinery-first retries; scheduler backstop for projects with no dossier. Dry run by
   default for the CLI path (`minions dossier analyze <project>`).

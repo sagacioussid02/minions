@@ -45,6 +45,7 @@ from minions.jobs.models import (
     Job,
     JobKind,
     JobStatus,
+    dossier_analysis_key,
     execute_sweep_key,
     initiative_key,
     pr_review_key,
@@ -109,6 +110,9 @@ class ProjectInput:
     # project's "what changed" summary already covers.
     newest_merge_at: datetime | None = None
     summary_through_at: datetime | None = None
+    # dossier-at-onboarding D1: False when the project has no dossier draft
+    # in any state. Defaults to True so a project is never analysed by accident.
+    has_dossier: bool = True
 
 
 @dataclass(frozen=True)
@@ -400,6 +404,23 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             max_attempts=2,
         )
 
+    for p in inputs.projects:
+        # Backstop (dossier-at-onboarding D1): a project with no dossier and no
+        # analysis ever finished gets one, at once. A finished one (succeeded
+        # or dead) is not repeated: its outcome is on its run.
+        if p.has_dossier or store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
+            continue
+        _ensure(
+            store,
+            report,
+            tenant_id=p.tenant_id,
+            project=p.project,
+            kind=JobKind.DOSSIER_ANALYSIS,
+            dedupe_key=dossier_analysis_key(p.tenant_id, p.project),
+            due=now,
+            now=now,
+        )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -652,6 +673,8 @@ def load_scheduler_inputs() -> SchedulerInputs:
         newest_merge = {(r[0], r[1]): r[2] for r in cur.fetchall()}
         cur.execute("SELECT tenant_id, project, through_merged_at FROM project_summaries")
         summary_through = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+        cur.execute("SELECT DISTINCT tenant_id, project FROM dossier_drafts")
+        with_dossier = {(r[0], r[1]) for r in cur.fetchall()}
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -677,6 +700,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 launch_extended=raw.get("launch_extended") is True,
                 newest_merge_at=newest_merge.get((tenant_id, name)),
                 summary_through_at=summary_through.get((tenant_id, name)),
+                has_dossier=(tenant_id, name) in with_dossier,
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
             )
         )

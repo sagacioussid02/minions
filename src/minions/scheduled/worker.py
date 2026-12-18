@@ -239,6 +239,9 @@ def _failure_kind(e: BaseException) -> FailureKind:
     """Whose problem the failure is (run-records D4). A guardrail refusal is
     policy; a handler's own failure is the work; anything else broke on our
     side and is machinery, which the system retries and never hands the owner."""
+    explicit = getattr(e, "kind", None)
+    if explicit in ("machinery", "work", "policy"):
+        return explicit  # type: ignore[no-any-return]
     if isinstance(e, JobBlockedError):
         return "policy"
     if isinstance(e, JobFailedError):
@@ -622,6 +625,47 @@ def make_progress_summary_handler(*, run: Callable[[UUID, str], str]) -> Handler
         if not job.project:
             raise JobFailedError("progress_summary job has no project")
         return run(job.tenant_id, job.project)
+
+    return handle
+
+
+class KindedJobError(JobFailedError):
+    """A failure that names its own kind (run-records D4)."""
+
+    def __init__(self, message: str, kind: FailureKind) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class FinalJobError(JobBlockedError):
+    """Ends the job now, with its own failure kind: a retry cannot change it."""
+
+    def __init__(self, message: str, kind: FailureKind) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def make_dossier_analysis_handler(*, run: Callable[[Job], Any]) -> Handler:
+    """Dossier analysis for one project (dossier-at-onboarding D1).
+
+    ``run`` returns an ``AnalysisOutcome``. A drafted dossier or a dry run
+    completes the job; machinery trouble retries (the last attempt has already
+    queued planning); a grounding failure and a budget stop end it at once.
+    Every outcome but a retried one has queued the next steps.
+    """
+
+    def handle(job: Job) -> str | None:
+        if not job.project:
+            raise JobFailedError("dossier_analysis job has no project")
+        outcome = run(job)
+        line = str(outcome.line())
+        if outcome.status in ("drafted", "dry_run"):
+            return line
+        if outcome.status == "machinery":
+            raise KindedJobError(line, "machinery")
+        if outcome.status == "budget":
+            raise FinalJobError(line, "policy")
+        raise FinalJobError(line, "work")
 
     return handle
 
