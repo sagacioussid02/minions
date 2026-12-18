@@ -1,0 +1,118 @@
+"""What reviews tell an engineer seat (engineer-learning D1).
+
+Each crew review of a PR becomes one learning record for the PR's author seat,
+with the themes it raised. A theme is a fixed keyword rule, so the same review
+always yields the same themes. Only a request for changes, or a comment that
+asks for something, raises themes; an approval is kept without any.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import TYPE_CHECKING
+
+from minions.learning.capture import capture_enabled
+from minions.models.learning import AgentLearningRecord
+
+if TYPE_CHECKING:
+    from minions.crews.engineer_runs_store import EngineerRunRecord, PRReviewerAssignment
+    from minions.learning.store_factory import AgentLearningStoreLike
+
+logger = logging.getLogger(__name__)
+
+SOURCE_TYPE = "review"
+MAX_FACT_CHARS = 420
+
+# theme -> (the line the engineer reads, keyword pattern)
+THEMES: dict[str, tuple[str, str]] = {
+    "tests": (
+        "Add tests for the behaviour you change, including the edge cases.",
+        r"\btests?\b|\bcoverage\b|\bedge cases?\b|\bregression\b|\bassert",
+    ),
+    "error_handling": (
+        "Handle the failure paths: errors, empty input and timeouts.",
+        r"\berror handling\b|\bexceptions?\b|\bfailure (?:path|case|mode)s?\b|\btimeouts?\b"
+        r"|\bnull (?:check|case)s?\b|\bempty (?:input|list|case|string)\b|\bunhandled\b",
+    ),
+    "scope": (
+        "Keep the PR to the planned task; leave unrelated changes out.",
+        r"\bscope\b|\bunrelated\b|\bout of scope\b|\bnot in the plan\b|\bsplit (?:this|it|the)\b",
+    ),
+    "naming": (
+        "Name things for what they do; follow the codebase's names.",
+        r"\bnam(?:e|es|ing)\b|\brename\b|\bunclear\b|\bconfusing\b|\breadab",
+    ),
+    "duplication": (
+        "Reuse what the codebase already has instead of copying it.",
+        r"\bduplicat|\bcopy(?:-| )paste|\breuse\b|\balready (?:exists|has)\b|\bDRY\b",
+    ),
+    "types": (
+        "Type what you add, and keep the type checker clean.",
+        r"\btyp(?:e|es|ing|ed)\b|\btype hints?\b|\bmypy\b|\btsc\b|\buntyped\b",
+    ),
+    "docs": (
+        "Update the docs and comments that your change makes wrong.",
+        r"\bdocs?\b|\bdocumentation\b|\bdocstring|\breadme\b|\bchangelog\b",
+    ),
+    "security": (
+        "Validate input and keep secrets and permissions tight.",
+        r"\bsecurity\b|\bsecrets?\b|\bvalidat|\binjection\b|\bauth(?:entication|orization)?\b"
+        r"|\bpermissions?\b|\bsaniti",
+    ),
+}
+_PATTERNS = {k: re.compile(p, re.IGNORECASE) for k, (_line, p) in THEMES.items()}
+_ACTIONABLE = re.compile(
+    r"\b(?:add|missing|should|needs?|please|consider|rename|remove|handle|split|extract|"
+    r"move|fix|avoid|must)\b",
+    re.IGNORECASE,
+)
+
+
+def themes_of(text: str) -> list[str]:
+    """The themes ``text`` raises, in ``THEMES`` order."""
+    return [k for k, p in _PATTERNS.items() if p.search(text or "")]
+
+
+def counts_toward_themes(verdict: str | None, text: str) -> bool:
+    if verdict == "request_changes":
+        return True
+    return verdict == "comment" and bool(_ACTIONABLE.search(text or ""))
+
+
+def source_id(record: EngineerRunRecord, reviewer: PRReviewerAssignment) -> str:
+    return f"{record.pr_url}#{reviewer.role}#{record.review_round}"
+
+
+def capture_review(
+    store: AgentLearningStoreLike,
+    *,
+    record: EngineerRunRecord,
+    reviewer: PRReviewerAssignment,
+    verdict: str | None,
+    summary: str,
+) -> AgentLearningRecord | None:
+    """One learning record for the PR author's seat; once per review."""
+    if not capture_enabled() or not record.pr_url:
+        return None
+    sid = source_id(record, reviewer)
+    author = record.owner_agent_id or f"engineer@{record.project}"
+    if any(
+        r.source_type == SOURCE_TYPE and r.source_id == sid and r.agent_id == author
+        for r in store.list_by_agent(author, include_inactive=True)
+    ):
+        return None
+    text = " ".join((summary or "").split())
+    fact = f"{reviewer.display_name} on {record.pr_url} ({verdict or 'no verdict'}): {text}"
+    learning = AgentLearningRecord(
+        agent_id=author,
+        role="engineer",
+        project=record.project,
+        kind="process",
+        fact=fact if len(fact) <= MAX_FACT_CHARS else fact[: MAX_FACT_CHARS - 1] + "…",
+        source_type=SOURCE_TYPE,
+        source_id=sid,
+        confidence="medium",
+        themes=themes_of(text) if counts_toward_themes(verdict, text) else [],
+    )
+    return store.save(learning)

@@ -34,3 +34,5 @@ class AgentLearningRecord(BaseModel):
     last_used_at: datetime | None = None
     superseded_by: UUID | None = None
     expires_at: datetime | None = None
+    # engineer-learning D1: what a review raised (``learning.reviews.THEMES``).
+    themes: list[str] = Field(default_factory=list)
