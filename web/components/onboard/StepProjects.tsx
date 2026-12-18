@@ -4,6 +4,9 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { OnboardShell } from "./OnboardShell";
 import type { PickedRepo } from "@/lib/tenant-projects";
+import type { OnboardingStep } from "@/lib/onboarding";
+
+export type ProjectForm = Form;
 
 type Form = {
   repoFullName: string;
@@ -20,18 +23,34 @@ const input =
   "w-full rounded-md border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-sm text-[var(--text-primary)]";
 const labelCls = "mb-1 block text-xs uppercase tracking-wider text-[var(--text-muted)]";
 
-export function StepManifest({ repos }: { repos: PickedRepo[] }) {
+function defaults(r: PickedRepo): Form {
+  return {
+    repoFullName: r.full_name,
+    defaultBranch: r.default_branch || "main",
+    name: r.full_name.split("/")[1] ?? r.full_name,
+    description: "",
+    weeklyBudgetUsd: 25,
+    monthlyBudgetUsd: 100,
+    goal: "",
+    pocMeans: "",
+  };
+}
+
+export function StepProjects({
+  repos,
+  saved = [],
+  furthest = "projects",
+}: {
+  repos: PickedRepo[];
+  // onboarding-v2 D2: answers saved on an earlier visit, filled back in.
+  saved?: Partial<Form>[];
+  furthest?: OnboardingStep;
+}) {
   const router = useRouter();
   const [forms, setForms] = useState<Form[]>(
     repos.map((r) => ({
-      repoFullName: r.full_name,
-      defaultBranch: r.default_branch || "main",
-      name: r.full_name.split("/")[1] ?? r.full_name,
-      description: "",
-      weeklyBudgetUsd: 25,
-      monthlyBudgetUsd: 100,
-      goal: "",
-      pocMeans: "",
+      ...defaults(r),
+      ...(saved.find((s) => s.repoFullName === r.full_name) ?? {}),
     })),
   );
   const [busy, setBusy] = useState(false);
@@ -51,6 +70,8 @@ export function StepManifest({ repos }: { repos: PickedRepo[] }) {
         body: JSON.stringify({ projects: forms }),
       });
       if (res.ok) {
+        // Back to the furthest step, also when this one was opened from the step bar.
+        router.push("/onboard");
         router.refresh();
         return;
       }
@@ -62,7 +83,7 @@ export function StepManifest({ repos }: { repos: PickedRepo[] }) {
   }
 
   return (
-    <OnboardShell stepIndex={1} title="Configure each project">
+    <OnboardShell step="projects" furthest={furthest} title="Configure each project">
       <div className="mb-6 space-y-5">
         {forms.map((f, i) => (
           <div key={f.repoFullName} className="rounded-lg border border-[var(--line)] p-4">

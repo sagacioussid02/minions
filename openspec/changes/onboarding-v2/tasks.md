@@ -2,7 +2,7 @@
 
 One PR per task, each based on `main`. Commit titles start with `[redesign] onboarding-v2 <n>:`.
 
-- [ ] **1. Steps, ranks and resume.** `lib/onboarding.ts`: new steps, `RANK`, legacy
+- [x] **1. Steps, ranks and resume.** `lib/onboarding.ts`: new steps, `RANK`, legacy
   mapping, SQL CASE generated from `RANK`, per-project payload writes (`jsonb_set`),
   `nextStep()` with the team step off. Step bar with view-only back navigation; prefill
   from the payload. Existing `StepManifest`/`StepDossier` renamed to `projects`/`about`.

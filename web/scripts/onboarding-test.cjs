@@ -6,6 +6,9 @@
 // into a wizard that counted their existing project against the plan cap
 // — an unwinnable lockout. These tests pin the monotonic-step rule and
 // the SQL guard that enforces it for every caller.
+//
+// onboarding-v2 task 1: the new steps and ranks, legacy rows, resume with
+// saved answers, and back navigation that never moves progress back.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -22,10 +25,14 @@ function load(file, imports = {}) {
   vm.runInNewContext(compiled, {
     exports: mod,
     console,
+    JSON,
+    Object,
+    String,
     require: (name) => (name in imports ? imports[name] : require(name)),
   });
   return mod;
 }
+const read = (f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8");
 
 const dbCalls = [];
 const recordingSql = async (strings, ...values) => {
@@ -34,41 +41,111 @@ const recordingSql = async (strings, ...values) => {
 };
 const onboarding = load("lib/onboarding.ts", { "./db": { sql: () => recordingSql } });
 
+test("the steps in order, each with its fixed rank", () => {
+  assert.deepEqual(
+    [...onboarding.ONBOARDING_STEPS],
+    ["repos", "projects", "storage", "team", "permissions", "about"],
+  );
+  const ranks = onboarding.ONBOARDING_STEPS.map((s) => onboarding.STEP_RANK[s]);
+  assert.equal(ranks.join(","), [...ranks].sort((a, b) => a - b).join(","));
+  assert.ok(onboarding.STEP_RANK.complete > onboarding.STEP_RANK.about);
+});
+
+test("rows written before v2 keep their place", () => {
+  assert.equal(onboarding.normalizeStep("manifest"), "projects");
+  assert.equal(onboarding.normalizeStep("dossier"), "about");
+  assert.equal(onboarding.normalizeStep("complete"), "complete");
+  assert.equal(onboarding.normalizeStep("nonsense"), "repos");
+  assert.equal(onboarding.SQL_RANKS.manifest, onboarding.STEP_RANK.projects);
+  assert.equal(onboarding.SQL_RANKS.dossier, onboarding.STEP_RANK.about);
+});
+
 test("furthestStep only moves forward", () => {
-  assert.equal(onboarding.furthestStep("repos", "manifest"), "manifest");
-  assert.equal(onboarding.furthestStep("manifest", "dossier"), "dossier");
-  assert.equal(onboarding.furthestStep("dossier", "complete"), "complete");
+  assert.equal(onboarding.furthestStep("repos", "projects"), "projects");
+  assert.equal(onboarding.furthestStep("projects", "about"), "about");
+  assert.equal(onboarding.furthestStep("about", "complete"), "complete");
   assert.equal(onboarding.furthestStep("repos", "repos"), "repos");
 });
 
 test("furthestStep never sends a tenant backwards (#392)", () => {
   // The exact lockout: a complete tenant recorded as returning to "repos".
-  assert.equal(onboarding.furthestStep("complete", "repos"), "complete");
-  assert.equal(onboarding.furthestStep("complete", "manifest"), "complete");
-  assert.equal(onboarding.furthestStep("complete", "dossier"), "complete");
-  assert.equal(onboarding.furthestStep("dossier", "repos"), "dossier");
-  assert.equal(onboarding.furthestStep("manifest", "repos"), "manifest");
+  for (const s of onboarding.ONBOARDING_STEPS) {
+    assert.equal(onboarding.furthestStep("complete", s), "complete");
+  }
+  assert.equal(onboarding.furthestStep("about", "repos"), "about");
+  assert.equal(onboarding.furthestStep("projects", "repos"), "projects");
 });
 
-test("saveOnboardingStep writes a monotonic upsert, payload still merging", async () => {
+test("nextStep skips steps not shown yet", () => {
+  assert.equal(onboarding.nextStep("repos"), "projects");
+  // storage, team and permissions are off until their tasks land.
+  assert.equal(onboarding.nextStep("projects"), "about");
+  assert.equal(onboarding.nextStep("about"), "complete");
+});
+
+test("an earlier step can be viewed; a later or hidden one cannot", () => {
+  assert.equal(onboarding.viewStep("about", "projects"), "projects");
+  assert.equal(onboarding.viewStep("about", "repos"), "repos");
+  assert.equal(onboarding.viewStep("projects", "about"), "projects");
+  assert.equal(onboarding.viewStep("about", "team"), "about");
+  assert.equal(onboarding.viewStep("about", undefined), "about");
+  assert.equal(onboarding.viewStep("complete", "repos"), "complete");
+});
+
+test("saved answers are read per project and step", () => {
+  const payload = { projects: { a: { projects: { name: "A" } }, b: { about: { purpose: "x" } } } };
+  assert.equal(onboarding.projectAnswers(payload, "a", "projects").name, "A");
+  assert.equal(onboarding.projectAnswers(payload, "a", "about"), undefined);
+  assert.equal(onboarding.projectAnswers({}, "a", "projects"), undefined);
+});
+
+test("saveOnboardingStep writes a monotonic upsert ranked by the same table", async () => {
   dbCalls.length = 0;
   await onboarding.saveOnboardingStep("tenant-1", "repos", { installation_id: 42 });
   assert.equal(dbCalls.length, 1);
   const { text, values } = dbCalls[0];
   // The step update is guarded by rank comparison, not a blind overwrite.
-  assert.match(text, /CASE EXCLUDED\.step/);
-  assert.match(text, /CASE tenant_onboarding\.step/);
+  assert.match(text, /::jsonb ->> EXCLUDED\.step/);
+  assert.match(text, /::jsonb ->> tenant_onboarding\.step/);
   assert.match(text, /ELSE tenant_onboarding\.step/);
   assert.doesNotMatch(text, /step = EXCLUDED\.step,/);
   // Payload merges so the installation id is still recorded.
   assert.match(text, /payload = tenant_onboarding\.payload \|\| EXCLUDED\.payload/);
-  assert.deepEqual(values, ["tenant-1", "repos", JSON.stringify({ installation_id: 42 })]);
+  assert.equal(values[0], "tenant-1");
+  assert.equal(values[1], "repos");
+  assert.equal(values[2], JSON.stringify({ installation_id: 42 }));
+  // The rank table the SQL reads is SQL_RANKS, legacy names included.
+  assert.equal(values[3], JSON.stringify(onboarding.SQL_RANKS));
 });
 
-test("the /onboard Setup-URL return sends complete tenants back to HQ", () => {
-  const page = fs.readFileSync(
-    path.join(__dirname, "..", "app/onboard/page.tsx"),
-    "utf8",
-  );
+test("saveProjectAnswers writes one project's slice and leaves the others", async () => {
+  dbCalls.length = 0;
+  await onboarding.saveProjectAnswers("tenant-1", "demo", "projects", { name: "Demo" });
+  const { text, values } = dbCalls[0];
+  assert.match(text, /jsonb_set\(\s*tenant_onboarding\.payload,\s*'\{projects\}'/);
+  assert.match(text, /COALESCE\(tenant_onboarding\.payload->'projects'->\?, '\{\}'::jsonb\)\s*\|\| \?::jsonb/);
+  assert.doesNotMatch(text, /DO UPDATE SET\s+step/);
+  assert.ok(values.includes("demo"));
+  assert.ok(values.includes(JSON.stringify({ projects: { name: "Demo" } })));
+});
+
+test("routes advance with nextStep and save answers per project", () => {
+  assert.match(read("app/api/onboard/repos/route.ts"), /saveOnboardingStep\(tenant\.tenant_id, nextStep\("repos"\)/);
+  const projects = read("app/api/onboard/projects/route.ts");
+  assert.match(projects, /saveProjectAnswers\(tenant\.tenant_id, project, "projects"/);
+  assert.match(projects, /nextStep\("projects"\)/);
+  assert.match(read("app/api/onboard/dossier/route.ts"), /saveProjectAnswers\(tenant\.tenant_id, a\.project, "about"/);
+});
+
+test("the /onboard page resumes at the furthest step with saved answers", () => {
+  const page = read("app/onboard/page.tsx");
+  // The Setup-URL return sends complete tenants back to HQ.
   assert.match(page, /step === "complete" \? "\/hq" : "\/onboard"/);
+  assert.match(page, /viewStep\(furthest, sp\.view\)/);
+  assert.match(page, /saved=\{saved<ProjectForm>\("projects"\)\}/);
+  assert.match(page, /saved=\{saved<AboutAnswers>\("about"\)\}/);
+  // After a submit the owner goes to the furthest step, not the viewed one.
+  for (const f of ["components/onboard/StepRepos.tsx", "components/onboard/StepProjects.tsx"]) {
+    assert.match(read(f), /router\.push\("\/onboard"\)/);
+  }
 });
