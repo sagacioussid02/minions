@@ -969,7 +969,8 @@ def dossier_show(
     project: str = typer.Argument(..., help="Project name (case-insensitive)."),
     full: bool = typer.Option(False, "--full", help="Print the full dossier markdown body."),
 ) -> None:
-    """Print the latest merged dossier for a project, with freshness label."""
+    """Print the dossier the crew works from, with freshness label."""
+    from minions.dossiers.accepted import accepted_dossier
     from minions.dossiers.freshness import compute_freshness
     from minions.dossiers.store_factory import make_dossier_store
 
@@ -977,7 +978,7 @@ def dossier_show(
     manifest = _resolve_project(project, manifests)
     store = make_dossier_store(DOSSIER_DRAFTS_PATH)
 
-    latest = store.latest_merged(manifest.name)
+    latest = accepted_dossier(store, manifest.name)
     if latest is None:
         # Fall back to the most recent draft of any status so the operator sees
         # *something* during the period between first discovery and first merge.

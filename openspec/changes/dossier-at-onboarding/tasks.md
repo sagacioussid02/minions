@@ -17,7 +17,7 @@ One PR per task, each based on `main`. Commit titles start with
 - [x] **4. Open, then ask.** `DecisionType.DOSSIER_MERGE`; PR on `minions/dossier`; the
   decision on open; `merge_dossier_pr` with its three checks; decline closes and keeps;
   head change re-asks; refresh updates the open PR. Tests for each scenario.
-- [ ] **5. Accepted dossier.** `accepted_dossier()` (merged or kept, else latest verified)
+- [x] **5. Accepted dossier.** `accepted_dossier()` (merged or kept, else latest verified)
   used by planning, the digest and the direction inputs.
 - [ ] **6. Web.** Project page: dossier sections with citations, its PR and decision
   state, analysis run link. Decision page for `dossier_merge`.

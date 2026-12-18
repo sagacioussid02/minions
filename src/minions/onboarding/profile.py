@@ -390,10 +390,11 @@ def build_profile(
     dossier_freshness: str | None = None
     if dossier_store is not None:
         try:
+            from minions.dossiers.accepted import accepted_dossier
             from minions.dossiers.digest import digest_from_draft
             from minions.dossiers.freshness import compute_freshness
 
-            latest = dossier_store.latest_merged(manifest.name)
+            latest = accepted_dossier(dossier_store, manifest.name)
             if latest is not None:
                 dossier_digest = digest_from_draft(latest, manifest=manifest, repo_root=root)
                 dossier_freshness = dossier_digest.freshness
