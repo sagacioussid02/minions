@@ -174,7 +174,7 @@ test("intent: the schema generated from Python has the same limits", () => {
   assert.equal(intent.properties.sprint_goals.maxItems, 4);
   assert.equal(schema.$defs.SprintGoal.properties.text.maxLength, 200);
   assert.equal(schema.$defs.SprintGoal.properties.sprint.minimum, 0);
-  assert.deepEqual([...settings.TRACKED_PATHS].slice(-3), ["intent.vision", "intent.targets", "intent.sprint_goals"]);
+  for (const p of ["intent.vision", "intent.targets", "intent.sprint_goals"]) assert.ok(settings.TRACKED_PATHS.includes(p), p);
   const words = JSON.parse(read("lib/generated/project-settings-wording.json"));
   assert.equal(words.goal_source.owner, "Set by you");
   assert.equal(words.intent.no_dates, "Name sprints, not dates.");
@@ -241,4 +241,49 @@ test("the settings route checks goals against the project's sprints", () => {
   assert.match(route, /input\.change\.kind === "intent"/);
   assert.match(route, /goalsOutsideWindow/);
   assert.match(read("lib/settings.ts"), /MAX\(sprint_number\) AS n FROM decisions\s+WHERE tenant_id = \$\{tenantId\}::uuid AND project = \$\{name\}/);
+});
+
+// team-presets task 1: the team.
+test("team: the schema generated from Python has the same limits and paths", () => {
+  const team = schema.$defs.TeamSettings;
+  assert.equal(team.additionalProperties, false);
+  assert.deepEqual([...team.properties.preset.enum], ["lean", "full"]);
+  assert.equal(team.properties.engineers.minimum, 1);
+  assert.equal(team.properties.engineers.maximum, 5);
+  assert.equal(
+    [...settings.TRACKED_PATHS].slice(-5).join(","),
+    "team.preset,team.engineers,team.manager,team.security,team.ui_healthchecker",
+  );
+  const presets = JSON.parse(read("lib/generated/team-presets.json"));
+  assert.equal(presets.presets.lean.engineers, 2);
+  assert.equal(presets.presets.full.manager, true);
+});
+
+test("team: a stored team is read back, an unreadable one is not chosen", () => {
+  assert.equal(settings.defaultSettings().team, null);
+  assert.equal(settings.normalize({}).team, null);
+  const lean = { preset: "lean", engineers: 2, manager: false, security: true, ui_healthchecker: false };
+  assert.equal(JSON.stringify(settings.normalize({ team: lean }).team), JSON.stringify(lean));
+  assert.equal(settings.normalize({ team: { ...lean, engineers: 9 } }).team, null);
+  assert.equal(settings.normalize({ team: { ...lean, preset: "huge" } }).team, null);
+  const withPerms = settings.normalize({ permissions: { merge: "crew_low" }, team: lean });
+  assert.equal(withPerms.team.preset, "lean");
+});
+
+test("team: the change is checked and becomes the stored team", () => {
+  const change = { kind: "team", preset: "full", engineers: 4, manager: true, security: false, ui_healthchecker: true };
+  assert.ok(input.parseSettingsRequest({ project: "demo", version: 1, change }));
+  for (const bad of [
+    { ...change, engineers: 0 },
+    { ...change, engineers: 6 },
+    { ...change, preset: "custom" },
+    { ...change, qa: false },
+  ]) {
+    assert.equal(input.parseSettingsRequest({ project: "demo", version: 1, change: bad }), null, JSON.stringify(bad));
+  }
+  const next = input.applyChange(settings.defaultSettings(), change, 0);
+  assert.equal(next.team.engineers, 4);
+  assert.equal(next.team.preset, "full");
+  const diff = settings.diffSettings(settings.defaultSettings(), next).map((d) => d.path);
+  assert.equal(diff.join(","), "team.preset,team.engineers,team.manager,team.security,team.ui_healthchecker");
 });

@@ -162,5 +162,9 @@ def _role_backstory_and_goal(role: Role, project: str | None) -> tuple[str, str]
         ),
         Role.DATA_ENGINEER: ("Data engineer.", f"Data pipelines and modeling{scope}."),
         Role.DOCUMENTATION_ENGINEER: ("Documentation engineer.", f"Docs quality{scope}."),
+        Role.UI_HEALTHCHECKER: (
+            "UI healthchecker.",
+            f"Check that the live site works for its users{scope}.",
+        ),
     }
     return backstories.get(role, ("Agent in the minions org.", f"Contribute{scope}."))

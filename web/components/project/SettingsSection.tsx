@@ -24,6 +24,11 @@ const PATH_LABEL: Record<string, string> = {
   "intent.vision": "Vision",
   "intent.targets": "Targets",
   "intent.sprint_goals": "Sprint goals",
+  "team.preset": "Team",
+  "team.engineers": "Engineers",
+  "team.manager": "Engineering Manager seat",
+  "team.security": "Security seat",
+  "team.ui_healthchecker": "UI Healthchecker seat",
 };
 
 function day(iso: string | null | undefined): string {
@@ -49,6 +54,8 @@ function said(path: string, v: unknown): string {
       : "none";
   }
   if (path === "intent.vision" && v === "") return "none";
+  if (path === "team.preset") return (WORDS.team as Record<string, string>)[String(v)] ?? String(v);
+  if (path.startsWith("team.") && typeof v === "boolean") return v ? "on" : "off";
   if (Array.isArray(v)) {
     return v.length
       ? v.map((r) => (r && typeof r === "object" ? Object.values(r as object).join(" up to ") : String(r))).join(", ")

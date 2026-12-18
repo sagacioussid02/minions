@@ -36,7 +36,33 @@ export type ProjectSettings = {
   storage: { mode: StorageMode };
   // ten-sprint-plan D1: the owner's vision, targets and next sprints' goals.
   intent: Intent;
+  // team-presets D1: the preset and its resolved seats; null until the owner chooses.
+  team: TeamSettings | null;
 };
+
+export type TeamPreset = "lean" | "full";
+export type TeamSettings = {
+  preset: TeamPreset;
+  engineers: number;
+  manager: boolean;
+  security: boolean;
+  ui_healthchecker: boolean;
+};
+
+/** A stored team, or null when it is missing or not one we can read. */
+export function normalizeTeam(raw: unknown): TeamSettings | null {
+  const t = raw as Partial<TeamSettings> | null | undefined;
+  if (!t || (t.preset !== "lean" && t.preset !== "full")) return null;
+  const n = Number(t.engineers);
+  if (!Number.isInteger(n) || n < 1 || n > 5) return null;
+  return {
+    preset: t.preset,
+    engineers: n,
+    manager: t.manager === true,
+    security: t.security === true,
+    ui_healthchecker: t.ui_healthchecker === true,
+  };
+}
 
 export type SprintGoal = { sprint: number; text: string };
 export type Intent = { vision: string; targets: string[]; sprint_goals: SprintGoal[] };
@@ -100,6 +126,7 @@ export function defaultSettings(): ProjectSettings {
     },
     storage: { mode: "minions_default" },
     intent: emptyIntent(),
+    team: null,
   };
 }
 
@@ -166,14 +193,18 @@ function normalizeIntent(raw: unknown): Intent {
 
 export function normalize(raw: unknown): ProjectSettings {
   const s = defaultSettings();
-  const doc = raw as { permissions?: Partial<ProjectSettings["permissions"]>; intent?: unknown } | null;
+  const doc = raw as
+    | { permissions?: Partial<ProjectSettings["permissions"]>; intent?: unknown; team?: unknown }
+    | null;
   s.intent = normalizeIntent(doc?.intent);
+  s.team = normalizeTeam(doc?.team);
   const p = doc?.permissions;
   if (!p) return s;
   return {
     // One storage mode exists; anything else stored is not a mode we know.
     storage: { mode: "minions_default" },
     intent: s.intent,
+    team: s.team,
     permissions: {
       ...s.permissions,
       ...p,
@@ -235,6 +266,11 @@ export const TRACKED_PATHS = [
   "intent.vision",
   "intent.targets",
   "intent.sprint_goals",
+  "team.preset",
+  "team.engineers",
+  "team.manager",
+  "team.security",
+  "team.ui_healthchecker",
 ] as const;
 
 function at(doc: unknown, path: string): unknown {

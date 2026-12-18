@@ -70,6 +70,23 @@ INTENT: dict[str, str] = {
     ),
     "no_dates": "Name sprints, not dates.",
 }
+# team-presets D7: the owner's words for the team choice.
+TEAM: dict[str, str] = {
+    "lean": "Lean",
+    "full": "Full",
+    "lean_blurb": "A small crew: two engineers, a principal engineer and a product owner.",
+    "full_blurb": "A bigger crew: three engineers and a manager, with a UI healthchecker.",
+    "adjusted": "adjusted",
+    "shared": "Shared across your projects",
+    "not_chosen": "Choose a team. Until you do, the project keeps its current crew.",
+    "cost": "More seats spend more of the project's budget each sprint.",
+    "former": "Former crew",
+    "engineers": "Engineers",
+    "manager": "Engineering Manager",
+    "security": "Security",
+    "ui_healthchecker": "UI Healthchecker",
+}
+
 GOAL_SOURCE: dict[str, str] = {
     "owner": "Set by you",
     "confirmed": "Confirmed by you",
@@ -112,4 +129,5 @@ def wording_document() -> dict[str, object]:
         "storage_s3_unavailable": STORAGE_S3_UNAVAILABLE,
         "intent": dict(INTENT),
         "goal_source": dict(GOAL_SOURCE),
+        "team": dict(TEAM),
     }

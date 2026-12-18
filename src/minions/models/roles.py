@@ -53,6 +53,9 @@ class Role(StrEnum):
     DATA_ENGINEER = "data_engineer"
     DOCUMENTATION_ENGINEER = "documentation_engineer"
 
+    # team-presets: a seat (shared), doing Site Sentry's checks.
+    UI_HEALTHCHECKER = "ui_healthchecker"
+
 
 # Target tier mapping (full-budget end-state).
 TARGET_TIER: dict[Role, ModelTier] = {
@@ -82,6 +85,7 @@ TARGET_TIER: dict[Role, ModelTier] = {
     Role.PERFORMANCE_ENGINEER: ModelTier.SONNET,
     Role.DATA_ENGINEER: ModelTier.SONNET,
     Role.DOCUMENTATION_ENGINEER: ModelTier.HAIKU,
+    Role.UI_HEALTHCHECKER: ModelTier.HAIKU,
 }
 
 
@@ -211,6 +215,7 @@ TEAM_OF: dict[Role, Team] = {
     Role.PERFORMANCE_ENGINEER: Team.SPECIALISTS,
     Role.DATA_ENGINEER: Team.SPECIALISTS,
     Role.DOCUMENTATION_ENGINEER: Team.SPECIALISTS,
+    Role.UI_HEALTHCHECKER: Team.SPECIALISTS,
 }
 
 ROLE_TITLES: dict[Role, str] = {
@@ -240,6 +245,7 @@ ROLE_TITLES: dict[Role, str] = {
     Role.PERFORMANCE_ENGINEER: "Performance Engineer",
     Role.DATA_ENGINEER: "Data Engineer",
     Role.DOCUMENTATION_ENGINEER: "Documentation Engineer",
+    Role.UI_HEALTHCHECKER: "UI Healthchecker",
 }
 
 

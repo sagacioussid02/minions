@@ -55,6 +55,19 @@ export function goalsOutsideWindow(change: IntentChange, window: number[]): numb
   return change.sprint_goals.map((g) => g.sprint).filter((n) => !window.includes(n));
 }
 
+/** team-presets D1: the preset and the seats it resolved to, as the overlay sends them. */
+export const TeamChange = z
+  .object({
+    kind: z.literal("team"),
+    preset: z.enum(["lean", "full"]),
+    engineers: z.number().int().min(1).max(5),
+    manager: z.boolean(),
+    security: z.boolean(),
+    ui_healthchecker: z.boolean(),
+  })
+  .strict();
+export type TeamChange = z.infer<typeof TeamChange>;
+
 export const SettingsChange = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("merge"), merge: z.enum(MERGE_CHOICES) }),
   z.object({ kind: z.literal("sprint_plans"), sprint_plans: z.enum(SPRINT_PLAN_CHOICES) }),
@@ -65,6 +78,7 @@ export const SettingsChange = z.discriminatedUnion("kind", [
     never_auto_approve: z.array(z.object({ cls: issueClass }).strict()).max(20),
   }),
   IntentChange,
+  TeamChange,
 ]);
 export type SettingsChange = z.infer<typeof SettingsChange>;
 
@@ -122,6 +136,15 @@ export function applyChange(s: ProjectSettings, change: SettingsChange, nowMs: n
         sprint_goals: change.sprint_goals
           .map((g) => ({ sprint: g.sprint, text: g.text }))
           .sort((a, b) => a.sprint - b.sprint),
+      };
+      return next;
+    case "team":
+      next.team = {
+        preset: change.preset,
+        engineers: change.engineers,
+        manager: change.manager,
+        security: change.security,
+        ui_healthchecker: change.ui_healthchecker,
       };
       return next;
   }
