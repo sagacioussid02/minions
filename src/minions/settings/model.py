@@ -119,9 +119,10 @@ def _no_date(text: str) -> str:
 
 
 class SprintGoal(_Strict):
-    """The owner's goal for one sprint, by its absolute number."""
+    """The owner's goal for one sprint, by its absolute number. A project's
+    first sprint is sprint 0 (the sprint counter starts there)."""
 
-    sprint: int = Field(ge=1)
+    sprint: int = Field(ge=0)
     text: str = Field(min_length=1, max_length=200)
 
     @field_validator("text")
@@ -178,8 +179,9 @@ class Intent(_Strict):
 
 def goals_window(current_sprint: int | None) -> list[int]:
     """The sprint numbers the owner may set goals for: the next 4 after the
-    current one (sprint 1 onward when nothing is planned yet)."""
-    start = (current_sprint or 0) + 1
+    current one. Before the first plan that is sprints 0 to 3: the sprint
+    counter numbers a project's first sprint 0."""
+    start = 0 if current_sprint is None else current_sprint + 1
     return list(range(start, start + GOALS_AHEAD))
 
 
