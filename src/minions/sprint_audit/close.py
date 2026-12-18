@@ -1,0 +1,231 @@
+"""Close sprints and audit them (openspec sprint-audit task 3, design D5).
+
+A sprint closes when every task has merged, been cancelled or been blocked,
+or when a later sprint's plan for the same project is approved, whichever
+comes first. Each closed sprint is audited once. Only a project's two newest
+sprints are considered, so turning the audit on does not re-judge history.
+
+The only I/O is GitHub reads (did a PR merge, which files it changed). A
+failed read is a machinery failure: the sprint stays unaudited and is tried
+again on the next sweep, at most ``MAX_ATTEMPTS`` times, each attempt recorded
+on the same run. No model is called, so nothing is spent.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from minions.launch.close import is_closable
+from minions.models.decision import Decision, DecisionStatus
+from minions.runs.api import load_run, resolve_tenant, start_run
+from minions.runs.model import Failure
+from minions.sprint_audit.rules import PlannedTask, PrFile, SprintPR, audit_sprint
+from minions.sprint_audit.store import ClosedBy, SprintAuditStoreLike, StoredAudit
+
+if TYPE_CHECKING:
+    from minions.models.task import Task
+    from minions.runs.api import RunHandle
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 3
+MAX_PER_SWEEP = 5
+ATTEMPTS_KEY = "sprint_audit_attempts"
+NEWEST_SPRINTS = 2
+_LIVE = (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
+
+
+class PullRequests(Protocol):
+    """The two GitHub reads the audit needs."""
+
+    def get_pull_request(self, number: int) -> Any: ...
+
+    def list_pull_request_files(
+        self, number: int, *, per_page: int = 30
+    ) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class Candidate:
+    decision: Decision
+    later_plan_approved: bool
+
+
+def run_id_for(decision_id: object) -> UUID:
+    """One run per sprint audit, so each retry lands on the same run."""
+    return uuid5(NAMESPACE_URL, f"minions:sprint-audit:{decision_id}")
+
+
+def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
+    """The newest sprints of each project, each with whether a later plan is approved."""
+    by_project: dict[tuple[str | None, str], list[Decision]] = {}
+    for d in decisions:
+        if isinstance(d.sprint_number, int) and d.status in _LIVE:
+            by_project.setdefault((d.tenant_id, d.project), []).append(d)
+    out: list[Candidate] = []
+    for sprints in by_project.values():
+        sprints.sort(key=lambda d: (d.sprint_number, d.created_at))
+        newest = sprints[-NEWEST_SPRINTS:]
+        top = max(d.sprint_number for d in sprints if d.sprint_number is not None)
+        out.extend(Candidate(d, (d.sprint_number or 0) < top) for d in newest)
+    return out
+
+
+def closed_by(
+    tasks: Sequence[Task], merged: Callable[[Task], bool | None], later_plan_approved: bool
+) -> ClosedBy | None:
+    if is_closable(tasks, merged):
+        return "all_tasks_ended"
+    if later_plan_approved:
+        return "next_plan_approved"
+    return None
+
+
+def gather(
+    tasks: Sequence[Task], gh: PullRequests, extra_pr: int | None = None
+) -> tuple[list[SprintPR], list[PlannedTask]]:
+    """Each task's PR (and the decision's own PR, if no task has it) with its files.
+
+    Raises on a GitHub error: the caller records it as a machinery failure."""
+    planned = [PlannedTask(str(t.id), t.category, t.status) for t in tasks]
+    numbers: dict[int, str | None] = {}
+    for t in tasks:
+        if t.pr_number is not None:
+            numbers.setdefault(t.pr_number, str(t.id))
+    if extra_pr is not None and extra_pr not in numbers:
+        numbers[extra_pr] = None
+    prs: list[SprintPR] = []
+    for n, task_id in sorted(numbers.items()):
+        merged = bool(gh.get_pull_request(n).merged)
+        files: tuple[PrFile, ...] = ()
+        if merged:
+            files = tuple(
+                PrFile(
+                    str(f.get("filename", "")),
+                    int(f.get("additions", 0) or 0),
+                    int(f.get("deletions", 0) or 0),
+                    f.get("patch"),
+                )
+                for f in gh.list_pull_request_files(n, per_page=100)
+            )
+        prs.append(SprintPR(n, merged, files, task_id))
+    return prs, planned
+
+
+def _attempts(d: Decision, decision_store: Any | None) -> int:
+    """Count this attempt on the decision; 1 when nothing can be stored."""
+    if decision_store is None:
+        return 1
+    try:
+        persisted = decision_store.get(d.id)
+        if persisted is None:
+            return 1
+        extra = persisted.__pydantic_extra__ or {}
+        n = int(extra.get(ATTEMPTS_KEY, 0)) + 1
+        persisted.__pydantic_extra__ = {**extra, ATTEMPTS_KEY: n}
+        decision_store.save(persisted)
+        return n
+    except Exception:  # noqa: BLE001
+        logger.warning("could not count sprint audit attempts for %s", d.id, exc_info=True)
+        return 1
+
+
+def gave_up(d: Decision) -> bool:
+    """True once the audit stopped retrying (planning then reads "audit unavailable")."""
+    extra = d.__pydantic_extra__ or {}
+    return int(extra.get(ATTEMPTS_KEY, 0)) >= MAX_ATTEMPTS
+
+
+def _run(tenant: str, d: Decision) -> RunHandle:
+    rid = run_id_for(d.id)
+    existing = load_run(tenant, rid)
+    if existing is not None:
+        return existing.start()  # a retry: the same run, one more attempt
+    return start_run(
+        "analysis", f"Sprint {d.sprint_number} audit", tenant_id=tenant, project=d.project,
+        subject={"decision_id": str(d.id), "sprint": d.sprint_number}, actor="auditor",
+        run_id=rid,
+    )  # fmt: skip
+
+
+def audit_closed_sprints(
+    *,
+    decisions: Iterable[Decision],
+    tasks_for: Callable[[Decision], Sequence[Task]],
+    github_for: Callable[[Decision], PullRequests | None],
+    audit_store: SprintAuditStoreLike,
+    decision_store: Any | None = None,
+    decision_pr: Callable[[Decision], int | None] = lambda _d: None,
+    max_audits: int = MAX_PER_SWEEP,
+) -> list[StoredAudit]:
+    """Audit every closed, unaudited sprint among the newest ones. Never raises."""
+    written: list[StoredAudit] = []
+    for c in candidates(decisions):
+        if len(written) >= max_audits:
+            break
+        d = c.decision
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None or gave_up(d):
+            continue
+        try:
+            if audit_store.for_decision(tenant, str(d.id)) is not None:
+                continue
+            tasks = tasks_for(d)
+            gh = github_for(d)
+        except Exception:  # noqa: BLE001
+            logger.warning("could not read sprint %s", d.id, exc_info=True)
+            continue
+        if gh is None:
+            continue
+        client: PullRequests = gh
+
+        def merged(t: Task, gh: PullRequests = client) -> bool | None:
+            if t.pr_number is None:
+                return None
+            try:
+                return bool(gh.get_pull_request(t.pr_number).merged)
+            except Exception:  # noqa: BLE001
+                return None
+
+        why = closed_by(tasks, merged, c.later_plan_approved)
+        if why is None:
+            continue
+        run = _run(tenant, d)
+        try:
+            with run.step("read_prs"):
+                prs, planned = gather(tasks, gh, decision_pr(d))
+        except Exception as e:  # noqa: BLE001
+            n = _attempts(d, decision_store)
+            failure = Failure(
+                step="read_prs", kind="machinery", summary=f"{type(e).__name__}: {e}"[:300]
+            )
+            if n >= MAX_ATTEMPTS:
+                run.fail(
+                    "read_prs",
+                    "machinery",
+                    f"GitHub could not be read {n} times; audit unavailable",
+                )
+            else:
+                with suppress(Exception):
+                    run.retried(failure)
+            continue
+        result = audit_sprint(prs, planned)
+        stored = audit_store.insert(
+            StoredAudit.of(
+                result,
+                tenant_id=tenant,
+                project=d.project,
+                decision_id=str(d.id),
+                sprint_number=d.sprint_number,
+                closed_by=why,
+            )  # fmt: skip
+        )
+        run.note(f"{result.verdict}: " + " ".join(r.text for r in result.reasons))
+        run.succeed()
+        written.append(stored)
+    return written
