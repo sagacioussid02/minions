@@ -20,7 +20,7 @@ refusal can be recorded on the run. Until then they log the refusal only.
   `settings.permissions.consent`. Grant, renew and pause write through the settings store.
 - [x] **6. Backfill** `minions settings backfill [--no-dry-run]` (design D6). Run it read-only
   against production first and paste the counts (no names) into the PR.
-- [ ] **7. Settings section** On `/hq/projects/[slug]`: the merge, sprint plan, direction
+- [x] **7. Settings section** On `/hq/projects/[slug]`: the merge, sprint plan, direction
   and issue rules; consent state; pause; history; the platform-switch banner; server
   actions validated against the schema; owner-only.
 - [ ] **Follow-up (org repo)** Port the `may()` check into the org repo's review loop.

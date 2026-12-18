@@ -1,5 +1,8 @@
 import Link from "next/link";
 import { NowStrip } from "@/components/project/NowStrip";
+import { SettingsSection } from "@/components/project/SettingsSection";
+import { sql } from "@/lib/db";
+import { loadSettings, loadSettingsHistory } from "@/lib/settings";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -36,6 +39,13 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
   }
 
   const data = await loadProjectPage(tenant.tenant_id, project);
+  const db = sql();
+  const [settings, history] = await Promise.all([
+    loadSettings(db, tenant.tenant_id, project.name, { founder: tenant.founder }).catch(() => null),
+    loadSettingsHistory(db, tenant.tenant_id, project.name).catch(() => null),
+  ]);
+  // The platform switch, when the web can see it (the same variable the worker reads).
+  const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
     <main className="mx-auto w-full max-w-3xl px-6 py-6">
       <div className="flex flex-col gap-5">
@@ -63,6 +73,14 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           newestMergeAt={data.newestMergeAt}
           inProgress={data.inProgress}
           numbers={data.numbers}
+        />
+        <SettingsSection
+          key={settings?.version ?? -1}
+          project={project.name}
+          loaded={settings}
+          history={history}
+          autonomyOff={autonomyOff}
+          nowMs={Date.now()}
         />
       </div>
     </main>
