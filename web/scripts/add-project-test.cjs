@@ -216,12 +216,9 @@ test("the add route verifies server-side and writes only through the validated p
   assert.match(route, /listInstallationRepos/);
   assert.match(route, /createProjectValidated/);
   assert.doesNotMatch(route, /[^A-Za-z]createProject\(/);
-  // First planning + scrum queued like onboarding's Step C, same dedupe keys.
-  assert.match(route, /enqueueJob/);
-  assert.match(route, /weekly_planning/);
-  assert.match(route, /scrum/);
-  assert.match(route, /ritualKey/);
-  assert.match(route, /add_project/);
+  // onboarding-v2 task 5: nothing is queued here; finishing the project's
+  // own steps queues its analysis, which queues the first planning.
+  assert.doesNotMatch(route, /enqueueJob/);
   // Adding a project must not disturb the tenant's onboarding state.
   assert.doesNotMatch(route, /saveOnboardingStep/);
 });

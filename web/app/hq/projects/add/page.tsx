@@ -24,9 +24,9 @@ function Shell({ children }: { children: React.ReactNode }) {
         <div className="mx-auto w-full max-w-3xl">
           <h1 className="mb-1 font-mono text-lg tracking-tight">add a project</h1>
           <p className="mb-6 text-xs text-[var(--text-muted)]">
-            Connect another repository from your GitHub App installation. Your
-            crew starts planning its first sprint right away; autonomy stays
-            off for the new project until you grant it.
+            Connect another repository from your GitHub App installation. Next
+            you choose where its data is kept and what the crew may do without
+            you; then the crew reads its code and plans its first sprint.
           </p>
           {children}
         </div>

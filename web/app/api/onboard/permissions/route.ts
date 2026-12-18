@@ -36,7 +36,10 @@ export async function POST(req: NextRequest) {
         sprint_plans: c.sprint_plans,
       });
     }
-    await saveOnboardingStep(tenant.tenant_id, nextStep("permissions"), {});
+    // Adding a project after onboarding leaves onboarding's progress alone.
+    if (input.flow !== "add_project") {
+      await saveOnboardingStep(tenant.tenant_id, nextStep("permissions"), {});
+    }
     return NextResponse.json({ ok: true });
   } catch (err) {
     if (err instanceof StaleSettingsError) {

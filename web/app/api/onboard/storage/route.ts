@@ -21,6 +21,7 @@ export async function POST(req: NextRequest) {
     const tenant = await getCurrentTenant();
     const body = (await req.json().catch(() => null)) as {
       choices?: Array<{ project?: string; mode?: string }>;
+      flow?: string;
     } | null;
     const choices = body?.choices ?? [];
     if (choices.length === 0) return NextResponse.json({ error: "no projects" }, { status: 400 });
@@ -41,7 +42,10 @@ export async function POST(req: NextRequest) {
       );
       await saveProjectAnswers(tenant.tenant_id, String(c.project), "storage", { mode });
     }
-    await saveOnboardingStep(tenant.tenant_id, nextStep("storage"), {});
+    // Adding a project after onboarding leaves onboarding's progress alone.
+    if (body?.flow !== "add_project") {
+      await saveOnboardingStep(tenant.tenant_id, nextStep("storage"), {});
+    }
     return NextResponse.json({ ok: true });
   } catch (err) {
     if (err instanceof StaleSettingsError) {

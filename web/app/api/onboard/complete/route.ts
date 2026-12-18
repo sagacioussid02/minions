@@ -49,8 +49,15 @@ function answered(a: DossierAnswers): boolean {
  */
 export async function POST(req: NextRequest) {
   const tenant = await getCurrentTenant();
-  const body = (await req.json().catch(() => null)) as { answers?: DossierAnswers[] } | null;
+  const body = (await req.json().catch(() => null)) as {
+    answers?: DossierAnswers[];
+    flow?: string;
+  } | null;
   const answers = body?.answers ?? [];
+  // Adding a project (onboarding-v2 task 5) runs this for its one project and
+  // leaves onboarding's progress alone.
+  const adding = body?.flow === "add_project";
+  const source = adding ? "add_project" : "onboarding";
 
   const db = sql();
 
@@ -91,7 +98,7 @@ export async function POST(req: NextRequest) {
     `;
   }
 
-  await saveOnboardingStep(tenant.tenant_id, "complete", {});
+  if (!adding) await saveOnboardingStep(tenant.tenant_id, "complete", {});
 
   // Projects the crew has already analysed (any crew draft, not the Q&A).
   const analysed = new Set(
@@ -106,7 +113,9 @@ export async function POST(req: NextRequest) {
 
   let queued = 0;
   let failed = 0;
+  const asked = new Set(answers.map((a) => a.project));
   for (const { project } of owned) {
+    if (adding && !asked.has(project)) continue;
     if (analysed.has(nameBySlug.get(project) ?? project)) continue;
     try {
       await enqueueJob(db, {
@@ -114,7 +123,7 @@ export async function POST(req: NextRequest) {
         kind: "dossier_analysis",
         project,
         dedupeKey: dossierAnalysisKey(tenant.tenant_id, project, { onboarding: true }),
-        payload: { source: "onboarding" },
+        payload: { source },
       });
       queued++;
     } catch (err) {

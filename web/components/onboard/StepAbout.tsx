@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { useOnboardFlow } from "./OnboardFlow";
 import { OnboardShell } from "./OnboardShell";
 import type { TenantProjectSummary } from "@/lib/tenant-projects";
 import type { OnboardingStep } from "@/lib/onboarding";
@@ -33,6 +34,7 @@ export function StepAbout({
   furthest?: OnboardingStep;
 }) {
   const router = useRouter();
+  const flow = useOnboardFlow();
   const [answers, setAnswers] = useState<Answers[]>(
     projects.map((p) => ({
       project: p.project,
@@ -57,10 +59,10 @@ export function StepAbout({
       const res = await fetch("/api/onboard/complete", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ answers }),
+        body: JSON.stringify({ answers, flow: flow.kind }),
       });
       if (res.ok) {
-        router.push("/hq?welcome=1");
+        router.push(flow.after("about"));
         router.refresh();
         return;
       }

@@ -1,7 +1,7 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useState } from "react";
-import Link from "next/link";
 import type { GhRepo } from "@/lib/github-app";
 
 const labelCls = "mb-1 block text-xs uppercase tracking-wider text-[var(--text-muted)]";
@@ -37,7 +37,7 @@ export function AddProjectForm({
   const [pocMeans, setPocMeans] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ErrorState>(null);
-  const [done, setDone] = useState<string | null>(null);
+  const router = useRouter();
 
   function pick(fullName: string) {
     setPicked(fullName);
@@ -67,8 +67,9 @@ export function AddProjectForm({
         installUrl?: string;
         warning?: string;
       };
-      if (res.ok && data.ok) {
-        setDone(data.warning ?? null);
+      if (res.ok && data.ok && data.project) {
+        // onboarding-v2 task 5: the project's own steps come next.
+        router.push(`/hq/projects/add/setup?project=${encodeURIComponent(data.project)}`);
         return;
       }
       if (data.error === "repo_not_in_installation") {
@@ -98,28 +99,6 @@ export function AddProjectForm({
     } finally {
       setBusy(false);
     }
-  }
-
-  if (done !== null) {
-    return (
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-5">
-        <p className="text-sm font-medium text-[var(--text-primary)]">
-          {name || picked} is connected — your crew is planning its first
-          sprint.
-        </p>
-        {done && (
-          <p className="mt-2 text-sm text-[var(--text-muted)]">{done}</p>
-        )}
-        <div className="mt-4 flex gap-4">
-          <Link href="/hq/sprint" className={link}>
-            Go to the sprint board →
-          </Link>
-          <Link href="/hq" className={link}>
-            Back to Home
-          </Link>
-        </div>
-      </div>
-    );
   }
 
   return (

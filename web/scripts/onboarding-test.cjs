@@ -179,3 +179,55 @@ test("permissions are asked per project with Never merge without me pre-selected
   assert.match(step, /WORDS\.merge\[m\]/);
   assert.match(step, /WORDS\.merge_high_risk/);
 });
+
+// ---- Add Project (onboarding-v2 task 5) ----------------------------------------
+
+function loadTsx(file, imports = {}) {
+  const source = read(file);
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+const flowMod = loadTsx("components/onboard/OnboardFlow.tsx", { "@/lib/onboarding": onboarding });
+
+test("adding a project walks storage, permissions, then About for that project", () => {
+  const flow = flowMod.addProjectFlow("new app");
+  assert.equal(flow.kind, "add_project");
+  assert.equal(flow.steps.join(","), "storage,permissions,about");
+  assert.equal(flow.href("storage"), "/hq/projects/add/setup?project=new%20app&step=storage");
+  assert.equal(flow.after("storage"), "/hq/projects/add/setup?project=new%20app&step=permissions");
+  assert.equal(flow.after("permissions"), "/hq/projects/add/setup?project=new%20app&step=about");
+  assert.equal(flow.after("about"), "/hq/projects/new%20app?added=1");
+});
+
+test("onboarding's own flow is unchanged", () => {
+  const flow = flowMod.onboardingFlow();
+  assert.equal(flow.steps.join(","), onboarding.ENABLED_STEPS.join(","));
+  assert.equal(flow.href("storage"), "/onboard?view=storage");
+  assert.equal(flow.after("permissions"), "/onboard");
+  assert.equal(flow.after("about"), "/hq?welcome=1");
+});
+
+test("the add-project flow uses the same routes and leaves onboarding's progress alone", () => {
+  for (const step of ["StepStorage", "StepPermissions", "StepAbout"]) {
+    const src = read(`components/onboard/${step}.tsx`);
+    assert.match(src, /flow: flow\.kind/, step);
+    assert.match(src, /router\.push\(flow\.after\(/, step);
+    assert.doesNotMatch(src, /router\.push\("\/onboard"\)/, step);
+  }
+  assert.match(read("app/api/onboard/storage/route.ts"), /if \(body\?\.flow !== "add_project"\)/);
+  assert.match(read("app/api/onboard/permissions/route.ts"), /if \(input\.flow !== "add_project"\)/);
+  const complete = read("app/api/onboard/complete/route.ts");
+  assert.match(complete, /if \(!adding\) await saveOnboardingStep/);
+  assert.match(complete, /if \(adding && !asked\.has\(project\)\) continue;/);
+  const setup = read("app/hq/projects/add/setup/page.tsx");
+  assert.match(setup, /listProjects\(tenant\.tenant_id\)/);
+  assert.match(setup, /AddProjectFlowProvider/);
+  assert.match(read("components/projects/AddProjectForm.tsx"), /\/hq\/projects\/add\/setup\?project=/);
+});
