@@ -52,6 +52,15 @@ function onboardRoute(opts = {}) {
     "@/lib/db": { sql: () => wrapped },
     "@/lib/actions-dispatch": { dispatchTenantWorkflow: async (...args) => { dispatches.push(args); return dispatched; } },
     "@/lib/jobs": jobs,
+    // ten-sprint-plan task 2: these answers carry no goals (intent-overlay-test covers them).
+    "@/lib/intent": {
+      formIsEmpty: (f) => !(f.vision || "").trim() && !(f.targets || "").trim() && !(f.goals || []).some((g) => g.trim()),
+      changeFromForm: () => ({}),
+      intentProblem: () => null,
+      saveIntent: async () => {
+        throw new Error("no goals were given");
+      },
+    },
   }, { crypto: { randomUUID: () => "uuid" } });
   const purpose = opts.purpose ?? "x";
   const answers = projects.map((p) => ({ project: p, purpose, primaryUsers: "", topFeatures: "", nonGoals: "" }));

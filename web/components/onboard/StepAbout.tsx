@@ -6,6 +6,8 @@ import { useOnboardFlow } from "./OnboardFlow";
 import { OnboardShell } from "./OnboardShell";
 import type { TenantProjectSummary } from "@/lib/tenant-projects";
 import type { OnboardingStep } from "@/lib/onboarding";
+import WORDS from "@/lib/generated/project-settings-wording.json";
+import { hasDate } from "@/lib/settings-input";
 
 type Answers = {
   project: string;
@@ -13,7 +15,14 @@ type Answers = {
   primaryUsers: string;
   topFeatures: string;
   nonGoals: string;
+  // ten-sprint-plan task 2: the same fields as the goals overlay.
+  vision: string;
+  targets: string;
+  goals: string[];
 };
+
+// A new project's first sprints; the server maps them to the project's next 4.
+const SPRINTS = [1, 2, 3, 4];
 
 const input =
   "w-full rounded-md border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-sm text-[var(--text-primary)]";
@@ -42,6 +51,9 @@ export function StepAbout({
       primaryUsers: "",
       topFeatures: "",
       nonGoals: "",
+      vision: "",
+      targets: "",
+      goals: ["", "", "", ""],
       ...(saved.find((s) => s.project === p.project) ?? {}),
     })),
   );
@@ -51,6 +63,10 @@ export function StepAbout({
   function update(i: number, patch: Partial<Answers>) {
     setAnswers((a) => a.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   }
+
+  const dated = answers.some((a) =>
+    [a.vision, ...a.targets.split("\n"), ...a.goals].some((t) => (t ?? "").trim() && hasDate(t)),
+  );
 
   async function finish() {
     setBusy(true);
@@ -66,7 +82,8 @@ export function StepAbout({
         router.refresh();
         return;
       }
-      setError("Could not save — try again.");
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      setError(body.message ?? "Could not save — try again.");
     } catch {
       setError("Could not reach the server — check your connection and try again.");
     } finally {
@@ -129,16 +146,57 @@ export function StepAbout({
                   onChange={(e) => update(i, { nonGoals: e.target.value })}
                 />
               </div>
+              <div>
+                <label className={labelCls}>{WORDS.intent.vision}</label>
+                <textarea
+                  className={input}
+                  rows={2}
+                  maxLength={600}
+                  value={a.vision}
+                  onChange={(e) => update(i, { vision: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className={labelCls}>{WORDS.intent.targets} (one per line, up to 5)</label>
+                <textarea
+                  className={input}
+                  rows={2}
+                  value={a.targets}
+                  onChange={(e) => update(i, { targets: e.target.value })}
+                />
+              </div>
+              <fieldset>
+                <legend className={labelCls}>{WORDS.intent.sprint_goals}</legend>
+                <div className="space-y-2">
+                  {SPRINTS.map((n, k) => (
+                    <label key={n} className="flex items-center gap-2">
+                      <span className="w-16 shrink-0 text-xs text-[var(--text-muted)]">Sprint {n}</span>
+                      <input
+                        className={input}
+                        maxLength={200}
+                        value={a.goals[k] ?? ""}
+                        onChange={(e) =>
+                          update(i, { goals: SPRINTS.map((_, j) => (j === k ? e.target.value : a.goals[j] ?? "")) })
+                        }
+                      />
+                    </label>
+                  ))}
+                </div>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  {WORDS.intent.empty} {WORDS.intent.no_dates}
+                </p>
+              </fieldset>
             </div>
           </div>
         ))}
       </div>
+      {dated && <p className="mb-3 text-sm text-[var(--state-danger)]">{WORDS.intent.no_dates}</p>}
       {error && <p className="mb-3 text-sm text-[var(--state-danger)]">{error}</p>}
       <div className="flex justify-end">
         <button
           type="button"
           onClick={finish}
-          disabled={busy}
+          disabled={busy || dated}
           className="rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
         >
           {busy ? "Finishing…" : "Finish"}
