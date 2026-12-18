@@ -27,9 +27,9 @@ Design goals, in priority order:
 | 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | Done |
 | 2 | `crew-context` | R11: one shared context bundle built from stored records | Done |
 | 2 | `question-overlays` | R10: non-blocking overlays, each question scoped to the work it blocks | Done |
-| 3 | `engineer-loop` | R12, R13, R14, R15: peer review, design questions to the PE, QA gating, self-verification | |
-| 3 | `engineer-conflicts` | R16: the engineer resolves conflicts, re-runs checks, escalates with analysis | |
-| 3 | `engineer-learning` | R17: review themes become guidance the next PR reads | |
+| 3 | `engineer-loop` | R12, R13, R14, R15: peer review, design questions to the PE, QA gating, self-verification | Spec written |
+| 3 | `engineer-conflicts` | R16: the engineer resolves conflicts, re-runs checks, escalates with analysis | Spec written |
+| 3 | `engineer-learning` | R17: review themes become guidance the next PR reads | Spec written |
 | 4 | `leadership-kpis` | R18, R19: PE technical KPIs and design queue, PO non-technical KPIs and progress | |
 | 5 | `byo-storage` | R2: the owner's own S3 location; per-tenant encryption keys | |
 
