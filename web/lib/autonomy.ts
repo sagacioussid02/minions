@@ -10,6 +10,7 @@
  */
 
 import type { sql as SqlFn } from "./db";
+import { saveConsent } from "./settings";
 
 export const CONSENT_DAYS = 30;
 export const CONSENT_SCOPE = "low and medium risk changes in this project";
@@ -84,19 +85,30 @@ type Sql = ReturnType<typeof SqlFn>;
 export async function loadAutonomy(db: Sql, tenantId: string): Promise<AutonomyRow[] | null> {
   try {
     const rows = (await db`
-      SELECT project,
-             COALESCE(manifest_json->>'name', project) AS name,
-             manifest_json->>'autonomy_consented_at' AS consented_at,
-             manifest_json->>'autonomy_expires_at' AS expires_at,
-             manifest_json->>'autonomy_paused' AS paused,
+      SELECT tp.project,
+             COALESCE(manifest_json->>'name', tp.project) AS name,
+             -- Consent lives in the project's settings once saved
+             -- (project-settings D4); before that, in the manifest.
+             CASE WHEN ps.version IS NOT NULL
+                  THEN ps.settings->'permissions'->'consent'->>'consented_at'
+                  ELSE manifest_json->>'autonomy_consented_at' END AS consented_at,
+             CASE WHEN ps.version IS NOT NULL
+                  THEN ps.settings->'permissions'->'consent'->>'expires_at'
+                  ELSE manifest_json->>'autonomy_expires_at' END AS expires_at,
+             CASE WHEN ps.version IS NOT NULL
+                  THEN ps.settings->'permissions'->'consent'->>'paused'
+                  ELSE manifest_json->>'autonomy_paused' END AS paused,
              manifest_json->>'notifier_verified_at' AS verified,
              manifest_json->>'notifier_test_requested_at' AS requested,
              manifest_json->>'notifier_test_attempted_at' AS attempted,
              manifest_json->>'autonomy_frozen_at' AS frozen_at,
              manifest_json->>'autonomy_frozen_reason' AS frozen_reason
-      FROM tenant_projects
-      WHERE tenant_id = ${tenantId}
-      ORDER BY created_at
+      FROM tenant_projects tp
+      LEFT JOIN project_settings ps
+        ON ps.tenant_id = ${tenantId}::uuid
+       AND ps.project = COALESCE(tp.manifest_json->>'name', tp.project)
+      WHERE tp.tenant_id = ${tenantId}
+      ORDER BY tp.created_at
     `) as {
       project: string;
       name: string;
@@ -198,6 +210,11 @@ export async function saveAutonomy(
   if (rows.length === 0) return false;
   if (input.action !== "test_notifier") {
     const name = rows[0].name ?? input.project;
+    if (input.action !== "lift_freeze") {
+      // The settings are where consent is read from (project-settings D4).
+      // The manifest keys above stay written until every reader has moved.
+      await saveConsent(db, tenantId, name, input.action, by ?? "owner");
+    }
     const payload = { action: input.action, by, summary: SUMMARY[input.action] };
     await db`
       INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload, tenant_id)

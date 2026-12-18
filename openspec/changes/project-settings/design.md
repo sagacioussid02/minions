@@ -63,11 +63,23 @@ Permit(allowed: bool, reason: str, setting: str, needs: Literal["owner", "none"]
 - `may()` is pure. The caller loads the settings through the store factory, so a test can
   drive every row of this table without a database.
 - **Both merge paths call it.**
-  - `pr_review_loop`'s merge block (the `allow_merge=True` path) replaces its inline
-    condition with `may(...)` + `gates.evaluate`.
-  - `autonomy/review.py` already builds `GateInputs`; it adds the setting check before it.
-- A refusal is written to the PR's `merge` run as a `policy` failure:
-  `{"step": "merge.permit", "summary": "Merges: low risk only; this PR is medium"}`.
+  - `pr_review_loop`'s merge block (the founder `allow_merge=True` path) calls `may()`
+    with the effective risk computed the way the risk gate computes it (planner risk
+    raised by `risk_floor`; unreadable files count as high). It keeps its existing
+    conditions (crew approved, CI green, owner not required). It does not run all
+    eleven gates: several read inputs the founder path does not have (notifier,
+    consent, daily cap), and a real merge treats an unread gate as blocking, so the
+    full set would stop every founder merge, not just high-risk ones.
+  - `autonomy/review.py` runs the gates as before, then adds a twelfth gate,
+    `settings`, from `may()` with the gates' effective risk. A refusal (or settings
+    that cannot be read) leaves the PR for the owner and shows in the ledger.
+- A project with no saved row uses the settings the backfill (D6) would write for it
+  (`settings/derive.py`), and every reason says "settings not saved yet". This never
+  allows more than the manifest's consent already did; for founder projects it stops
+  high-risk merges. `may(None, ...)` on its own still reads as the strictest settings.
+- A refusal hands the PR to the owner (`owner_must_merge`, a PR comment) and is written
+  to the PR's `merge` run as a `policy` failure:
+  `{"step": "merge.permit", "summary": "Merges: low risk only; this pull request is medium risk"}`.
 
 ## D4. Consent
 

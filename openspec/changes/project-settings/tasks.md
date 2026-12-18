@@ -11,12 +11,12 @@ refusal can be recorded on the run. Until then they log the refusal only.
 - [x] **2. `may()`** A pure check covering merge, sprint plan, issue and direction. A
   table-driven test covers every row of design D3, including the missing-record, expired
   consent and high-risk cases.
-- [ ] **3. Both merge paths** `pr_review_loop` (`allow_merge=True`) and
+- [x] **3. Both merge paths** `pr_review_loop` (`allow_merge=True`) and
   `autonomy/review.py` call `may()` before `gates.evaluate`. A refusal is recorded with
   the setting. Tests: same PR, two settings, two outcomes, no other difference.
-- [ ] **4. Sprint plan approval** The submit path for sprint proposals uses
+- [x] **4. Sprint plan approval** The submit path for sprint proposals uses
   `may(run_sprint_plan)`. `owner_approves` is unchanged.
-- [ ] **5. Consent moves into settings** Readers of the manifest consent fields read
+- [x] **5. Consent moves into settings** Readers of the manifest consent fields read
   `settings.permissions.consent`. Grant, renew and pause write through the settings store.
 - [ ] **6. Backfill** `minions settings backfill [--no-dry-run]` (design D6). Run it read-only
   against production first and paste the counts (no names) into the PR.

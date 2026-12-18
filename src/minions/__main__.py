@@ -56,6 +56,7 @@ from minions.observability import (
 )
 from minions.runs.store_factory import make_run_store
 from minions.secrets import SecretNotFound, get_anthropic_api_key
+from minions.settings.store_factory import make_settings_store
 
 app = typer.Typer(
     help="Minions — autonomous AI engineering organization.",
@@ -1906,6 +1907,7 @@ def cron_weekly(
         baseline_store=make_baseline_store(),
         direction_store=make_direction_store(),
         run_store=make_run_store(),
+        settings_store=make_settings_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2038,6 +2040,7 @@ def bootstrap_tenant(
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
             run_store=make_run_store(),
+            settings_store=make_settings_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2231,6 +2234,7 @@ def worker(
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
             run_store=make_run_store(),
+            settings_store=make_settings_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2486,7 +2490,7 @@ def worker(
         from minions.activity import append as append_activity
         from minions.autonomy.act import merge_and_tell
         from minions.autonomy.conflicts import handle_conflicts
-        from minions.autonomy.consent import consent_state, notifier_proven
+        from minions.autonomy.consent import notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
         from minions.autonomy.notifier_check import run_test, save_keys
@@ -2497,6 +2501,14 @@ def worker(
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
+        from minions.settings.derive import load_settings, settings_consent
+        from minions.settings.permit import ActionContext, may
+        from minions.settings.store_factory import make_settings_store
+
+        settings_store = make_settings_store()
+
+        def _consent(project: str) -> str:
+            return settings_consent(settings_store, tenant, by_name[project])
 
         def _operator_commits(gh: Any, branch: str) -> bool | None:
             try:
@@ -2593,7 +2605,7 @@ def worker(
             record_activity=append_activity,
             mode=autonomy_mode(),
             budget_ok=lambda p: _budget_ok(by_name[p]),
-            consent=lambda p: consent_state(by_name[p]),
+            consent=_consent,
             notifier_verified=lambda p: notifier_proven(by_name[p]),
             frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
             notify_failed=lambda p: by_name[p].autonomy_notify_failed_at is not None,
@@ -2601,6 +2613,11 @@ def worker(
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
             act=_act,
+            merge_permit=lambda rec, risk: may(
+                load_settings(settings_store, tenant, by_name[rec.project]).settings,
+                "merge_pr",
+                ActionContext(effective_risk=risk),
+            ),
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
@@ -2669,7 +2686,7 @@ def worker(
                 open_github=lambda p: _open_github_client(by_name[p], required=False),
                 mode=autonomy_mode(),
                 planner_risk=_risk,
-                consent=lambda p: consent_state(by_name[p]),
+                consent=_consent,
                 frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
                 planned_files=_planned,
                 operator_commits=lambda gh, branch: _operator_commits(gh, branch),
@@ -4816,6 +4833,7 @@ def cron_pr_review_loop(
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_pr_review_loop
+    from minions.settings.store_factory import make_settings_store
 
     # When the Anthropic key is available, reviewers run LLM-driven and
     # actually read the diff + prior comments. Without it, the legacy
@@ -4833,6 +4851,7 @@ def cron_pr_review_loop(
         dry_run=dry_run,
         api_key=api_key,
         questions_store=make_question_store(QUESTIONS_PATH),
+        settings_store=make_settings_store(),
     )
 
     rprint(
