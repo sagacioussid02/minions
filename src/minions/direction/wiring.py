@@ -16,10 +16,13 @@ from minions.direction.store import approved
 if TYPE_CHECKING:
     from minions.baseline.store import BaselineStoreLike
     from minions.direction.store import DirectionStoreLike
+    from minions.dossiers.accepted import _Lists as DossierLists
     from minions.models.decision import Decision
     from minions.models.manifest import Manifest
     from minions.onboarding.profile import ProjectProfile
     from minions.progress.store import SummaryStoreLike
+    from minions.settings.model import Intent
+    from minions.settings.store import SettingsStoreLike
     from minions.transcripts.store_factory import TranscriptStoreLike
 
 logger = logging.getLogger(__name__)
@@ -157,6 +160,21 @@ def next_sprint(decisions: Iterable[Decision], project: str) -> int:
     return (max(nums) + 1) if nums else 0
 
 
+def intent_for(store: SettingsStoreLike, tenant_id: str, project: str) -> Intent | None:
+    """The owner's saved intent; None when nothing is saved or it is empty."""
+    stored = store.get(tenant_id, project)
+    if stored is None or stored.settings.intent.is_empty:
+        return None
+    return stored.settings.intent
+
+
+def dossier_summary(store: DossierLists, project: str) -> list[str]:
+    from minions.dossiers.accepted import accepted_dossier, summary_lines
+
+    d = accepted_dossier(store, project)
+    return summary_lines(d.markdown) if d is not None else []
+
+
 def gather_inputs(
     *,
     tenant_id: str,
@@ -167,6 +185,8 @@ def gather_inputs(
     summaries: SummaryStoreLike,
     directions: DirectionStoreLike,
     owner_reason: str | None = None,
+    settings: SettingsStoreLike | None = None,
+    dossiers: DossierLists | None = None,
 ) -> DirectionInputs:
     def part(f: Any, default: Any) -> Any:
         try:
@@ -190,4 +210,7 @@ def gather_inputs(
         recent_sprints=sprint_lines(decisions, project),
         current=current,
         owner_reason=owner_reason,
+        # ten-sprint-plan D3: the owner's intent and the accepted dossier.
+        intent=part(lambda: intent_for(settings, tenant_id, project), None) if settings else None,
+        dossier=part(lambda: dossier_summary(dossiers, project), []) if dossiers else [],
     )

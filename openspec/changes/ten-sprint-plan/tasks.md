@@ -8,7 +8,7 @@ One PR per task, each based on `main`. Commit titles start with
   dropping of planned sprints' goals.
 - [x] **2. Intent overlay.** From the project card on HQ and the project page; the next 4
   sprint numbers; saves via `/api/settings`; onboarding's about step shows the same fields.
-- [ ] **3. Direction inputs.** Intent and accepted dossier in `DirectionInputs`; the two PO
+- [x] **3. Direction inputs.** Intent and accepted dossier in `DirectionInputs`; the two PO
   rules; grounding check for monetization and personal-use assumptions.
 - [ ] **4. Direction phase 2 and triggers** (`project-direction` task 7). Worker handler for
   `direction_session`; the four triggers; never two pending; phase 2 revise, assumptions,

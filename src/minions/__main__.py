@@ -165,9 +165,11 @@ def direction_draft(
     from minions.direction.session import run_direction_draft
     from minions.direction.store_factory import make_direction_store
     from minions.direction.wiring import gather_inputs, seat_call, transcript_recorder
+    from minions.dossiers.store_factory import make_dossier_store
     from minions.onboarding import build_profile
     from minions.progress.store_factory import make_summary_store
     from minions.questions.store_factory import make_question_store
+    from minions.settings.store_factory import make_settings_store
     from minions.transcripts.store_factory import make_transcript_store
 
     tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
@@ -201,6 +203,8 @@ def direction_draft(
             baselines=make_baseline_store(),
             summaries=make_summary_store(),
             directions=directions,
+            settings=make_settings_store(),
+            dossiers=make_dossier_store(DOSSIER_DRAFTS_PATH),
         )
         questions = make_question_store(QUESTIONS_PATH)
         out = run_direction_draft(
