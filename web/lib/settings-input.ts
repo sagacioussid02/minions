@@ -14,6 +14,47 @@ export const RISKS = ["low", "medium", "high"] as const;
 
 const issueClass = z.string().trim().min(1).max(40).regex(/^[a-z][a-z0-9_]*$/);
 
+/**
+ * A date or a calendar promise: the same pattern as `_DATE` in
+ * src/minions/direction/model.py (settings-section-test pins the cases).
+ * Sprints are numbers; no intent field holds a date.
+ */
+const DATE_RE = new RegExp(
+  [
+    String.raw`\b\d{4}-\d{2}-\d{2}\b`,
+    String.raw`\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b`,
+    String.raw`\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b`,
+    String.raw`\bq[1-4]\s*'?\d{2,4}\b`,
+    String.raw`\bby\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|next\s+(?:week|month|quarter|year))\b`,
+    String.raw`\bin\s+\d+\s+(?:days?|weeks?|months?)\b`,
+  ].join("|"),
+  "i",
+);
+
+export function hasDate(text: string): boolean {
+  return DATE_RE.test(text);
+}
+
+const noDate = (s: z.ZodString) => s.refine((v) => !hasDate(v), { message: "Name sprints, not dates." });
+
+export const IntentChange = z
+  .object({
+    kind: z.literal("intent"),
+    vision: noDate(z.string().trim().max(600)),
+    targets: z.array(noDate(z.string().trim().min(1).max(200))).max(5),
+    sprint_goals: z
+      .array(z.object({ sprint: z.number().int().min(1), text: noDate(z.string().trim().min(1).max(200)) }).strict())
+      .max(4)
+      .refine((gs) => new Set(gs.map((g) => g.sprint)).size === gs.length, { message: "One goal per sprint." }),
+  })
+  .strict();
+export type IntentChange = z.infer<typeof IntentChange>;
+
+/** Goals for sprints outside the window the owner may set (already planned, or too far ahead). */
+export function goalsOutsideWindow(change: IntentChange, window: number[]): number[] {
+  return change.sprint_goals.map((g) => g.sprint).filter((n) => !window.includes(n));
+}
+
 export const SettingsChange = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("merge"), merge: z.enum(MERGE_CHOICES) }),
   z.object({ kind: z.literal("sprint_plans"), sprint_plans: z.enum(SPRINT_PLAN_CHOICES) }),
@@ -23,6 +64,7 @@ export const SettingsChange = z.discriminatedUnion("kind", [
     auto_approve: z.array(z.object({ cls: issueClass, max_risk: z.enum(RISKS) }).strict()).max(20),
     never_auto_approve: z.array(z.object({ cls: issueClass }).strict()).max(20),
   }),
+  IntentChange,
 ]);
 export type SettingsChange = z.infer<typeof SettingsChange>;
 
@@ -71,6 +113,15 @@ export function applyChange(s: ProjectSettings, change: SettingsChange, nowMs: n
       p.issues = {
         auto_approve: change.auto_approve.map((r) => ({ cls: r.cls, max_risk: r.max_risk })),
         never_auto_approve: change.never_auto_approve.map((r) => ({ cls: r.cls })),
+      };
+      return next;
+    case "intent":
+      next.intent = {
+        vision: change.vision,
+        targets: [...change.targets],
+        sprint_goals: change.sprint_goals
+          .map((g) => ({ sprint: g.sprint, text: g.text }))
+          .sort((a, b) => a.sprint - b.sprint),
       };
       return next;
   }

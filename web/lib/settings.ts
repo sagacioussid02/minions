@@ -34,7 +34,35 @@ export type ProjectSettings = {
   };
   // onboarding-v2 D4: where the crew's data about the project is kept.
   storage: { mode: StorageMode };
+  // ten-sprint-plan D1: the owner's vision, targets and next sprints' goals.
+  intent: Intent;
 };
+
+export type SprintGoal = { sprint: number; text: string };
+export type Intent = { vision: string; targets: string[]; sprint_goals: SprintGoal[] };
+
+/** Goals are set for at most this many sprints after the current one (GOALS_AHEAD). */
+export const GOALS_AHEAD = 4;
+
+export function emptyIntent(): Intent {
+  return { vision: "", targets: [], sprint_goals: [] };
+}
+
+/** The next 4 sprint numbers after the current one (settings/model.py goals_window). */
+export function goalsWindow(currentSprint: number | null): number[] {
+  const start = (currentSprint ?? 0) + 1;
+  return Array.from({ length: GOALS_AHEAD }, (_, i) => start + i);
+}
+
+/** The project's latest planned sprint number, or null before its first plan. */
+export async function currentSprint(db: Sql, tenantId: string, name: string): Promise<number | null> {
+  const rows = (await db`
+    SELECT MAX(sprint_number) AS n FROM decisions
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${name} AND sprint_number IS NOT NULL
+  `) as Array<{ n: number | null }>;
+  const n = rows[0]?.n;
+  return n === null || n === undefined ? null : Number(n);
+}
 
 export type StorageMode = "minions_default";
 
@@ -68,6 +96,7 @@ export function defaultSettings(): ProjectSettings {
       consent: null,
     },
     storage: { mode: "minions_default" },
+    intent: emptyIntent(),
   };
 }
 
@@ -118,13 +147,30 @@ export function deriveSettings(manifest: Record<string, unknown>, nowMs: number)
 }
 
 /** Merge a stored document over the defaults, so an older row stays readable. */
+function normalizeIntent(raw: unknown): Intent {
+  const i = (raw ?? {}) as Partial<Intent>;
+  return {
+    vision: typeof i.vision === "string" ? i.vision : "",
+    targets: Array.isArray(i.targets) ? i.targets.filter((t) => typeof t === "string") : [],
+    sprint_goals: Array.isArray(i.sprint_goals)
+      ? i.sprint_goals
+          .filter((g) => g && Number.isInteger(g.sprint) && typeof g.text === "string")
+          .map((g) => ({ sprint: g.sprint, text: g.text }))
+          .sort((a, b) => a.sprint - b.sprint)
+      : [],
+  };
+}
+
 export function normalize(raw: unknown): ProjectSettings {
   const s = defaultSettings();
-  const p = (raw as { permissions?: Partial<ProjectSettings["permissions"]> } | null)?.permissions;
+  const doc = raw as { permissions?: Partial<ProjectSettings["permissions"]>; intent?: unknown } | null;
+  s.intent = normalizeIntent(doc?.intent);
+  const p = doc?.permissions;
   if (!p) return s;
   return {
     // One storage mode exists; anything else stored is not a mode we know.
     storage: { mode: "minions_default" },
+    intent: s.intent,
     permissions: {
       ...s.permissions,
       ...p,
@@ -183,6 +229,9 @@ export const TRACKED_PATHS = [
   "permissions.issues.never_auto_approve",
   "permissions.consent",
   "storage.mode",
+  "intent.vision",
+  "intent.targets",
+  "intent.sprint_goals",
 ] as const;
 
 function at(doc: unknown, path: string): unknown {

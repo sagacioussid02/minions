@@ -164,3 +164,79 @@ test("onboarding permissions input is validated", () => {
     assert.equal(input.parseOnboardingPermissions(bad), null, JSON.stringify(bad));
   }
 });
+
+// ten-sprint-plan task 1: the owner's intent.
+test("intent: the schema generated from Python has the same limits", () => {
+  const intent = schema.$defs.Intent;
+  assert.equal(intent.additionalProperties, false);
+  assert.equal(intent.properties.vision.maxLength, 600);
+  assert.equal(intent.properties.targets.maxItems, 5);
+  assert.equal(intent.properties.sprint_goals.maxItems, 4);
+  assert.equal(schema.$defs.SprintGoal.properties.text.maxLength, 200);
+  assert.equal(schema.$defs.SprintGoal.properties.sprint.minimum, 1);
+  assert.deepEqual([...settings.TRACKED_PATHS].slice(-3), ["intent.vision", "intent.targets", "intent.sprint_goals"]);
+  const words = JSON.parse(read("lib/generated/project-settings-wording.json"));
+  assert.equal(words.goal_source.owner, "Set by you");
+  assert.equal(words.intent.no_dates, "Name sprints, not dates.");
+});
+
+test("intent: no field holds a date (the cases tests/test_settings_intent.py refuses)", () => {
+  for (const text of ["Launch by March", "100 users in 3 weeks", "Ship billing 2027-01-05", "Beta in Q1 2027", "Demo Jan 5"]) {
+    assert.ok(input.hasDate(text), text);
+  }
+  for (const text of ["Ship billing", "Sprint 3: onboarding", "10 paying teams", "March of the penguins theme"]) {
+    assert.equal(input.hasDate(text), false, text);
+  }
+  const ok = {
+    project: "demo",
+    version: 1,
+    change: { kind: "intent", vision: "A calm inbox", targets: ["Ten teams"], sprint_goals: [{ sprint: 3, text: "Billing" }] },
+  };
+  assert.ok(input.parseSettingsRequest(ok));
+  for (const change of [
+    { ...ok.change, vision: "Live by March" },
+    { ...ok.change, targets: ["a", "b", "c", "d", "e", "f"] },
+    { ...ok.change, sprint_goals: [{ sprint: 3, text: "a" }, { sprint: 3, text: "b" }] },
+    { ...ok.change, sprint_goals: [{ sprint: 0, text: "a" }] },
+    { ...ok.change, sprint_goals: [{ sprint: 2, text: "  " }] },
+    { ...ok.change, mood: "x" },
+  ]) {
+    assert.equal(input.parseSettingsRequest({ ...ok, change }), null, JSON.stringify(change));
+  }
+});
+
+test("intent: saved sorted, nothing else touched, and the window is the next 4 sprints", () => {
+  const base = settings.defaultSettings();
+  const change = {
+    kind: "intent",
+    vision: "v",
+    targets: [],
+    sprint_goals: [{ sprint: 5, text: "b" }, { sprint: 4, text: "a" }],
+  };
+  const next = input.applyChange(base, change, NOW);
+  assert.equal(next.intent.sprint_goals.map((g) => g.sprint).join(","), "4,5");
+  assert.equal(JSON.stringify(next.permissions), JSON.stringify(base.permissions));
+  assert.equal(
+    settings.diffSettings(base, next).map((c) => c.path).join(","),
+    "intent.vision,intent.sprint_goals",
+  );
+  assert.equal(settings.goalsWindow(null).join(","), "1,2,3,4");
+  assert.equal(settings.goalsWindow(3).join(","), "4,5,6,7");
+  assert.equal(input.goalsOutsideWindow(change, settings.goalsWindow(3)).join(","), "");
+  assert.equal(input.goalsOutsideWindow(change, settings.goalsWindow(4)).join(","), "4");
+});
+
+test("intent: older rows read as no intent; a stored one survives normalize", () => {
+  assert.equal(settings.normalize({ permissions: { merge: "crew_low" } }).intent.sprint_goals.length, 0);
+  const stored = { permissions: { merge: "owner_only" }, intent: { vision: "v", targets: ["t"], sprint_goals: [{ sprint: 2, text: "g" }] } };
+  const n = settings.normalize(stored);
+  assert.equal(n.intent.vision, "v");
+  assert.equal(n.intent.sprint_goals[0].text, "g");
+});
+
+test("the settings route checks goals against the project's sprints", () => {
+  const route = read("app/api/settings/route.ts");
+  assert.match(route, /input\.change\.kind === "intent"/);
+  assert.match(route, /goalsOutsideWindow/);
+  assert.match(read("lib/settings.ts"), /MAX\(sprint_number\) AS n FROM decisions\s+WHERE tenant_id = \$\{tenantId\}::uuid AND project = \$\{name\}/);
+});

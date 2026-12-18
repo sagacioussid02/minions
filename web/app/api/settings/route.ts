@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { resolveProject } from "@/lib/project-page";
-import { loadSettings, saveSettings, StaleSettingsError } from "@/lib/settings";
-import { applyChange, parseSettingsRequest } from "@/lib/settings-input";
+import { currentSprint, goalsWindow, loadSettings, saveSettings, StaleSettingsError } from "@/lib/settings";
+import { applyChange, goalsOutsideWindow, parseSettingsRequest } from "@/lib/settings-input";
 import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +22,20 @@ export async function POST(req: NextRequest) {
     if (!project) return NextResponse.json({ error: "not found" }, { status: 404 });
 
     const db = sql();
+    if (input.change.kind === "intent") {
+      // ten-sprint-plan D1: goals only for the next 4 sprints, none already planned.
+      const window = goalsWindow(await currentSprint(db, tenant.tenant_id, project.name));
+      const outside = goalsOutsideWindow(input.change, window);
+      if (outside.length > 0) {
+        return NextResponse.json(
+          {
+            error: "invalid",
+            message: `Goals can be set for sprints ${window[0]} to ${window.at(-1)}; not for sprint ${outside.join(", ")}.`,
+          },
+          { status: 400 },
+        );
+      }
+    }
     const loaded = await loadSettings(db, tenant.tenant_id, project.name, { founder: tenant.founder });
     if (loaded.version !== input.version) {
       return NextResponse.json(

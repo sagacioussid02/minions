@@ -29,5 +29,17 @@
   "storage": {
     "minions_default": "Stored in Minions' database, encrypted at rest by our database provider."
   },
-  "storage_s3_unavailable": "Your own S3 location: not available yet."
+  "storage_s3_unavailable": "Your own S3 location: not available yet.",
+  "intent": {
+    "vision": "Where you want the project to go",
+    "targets": "What would make it a success",
+    "sprint_goals": "Your goal for each of the next sprints",
+    "empty": "Nothing set. The crew works out goals from what the project does today and lists each guess as an assumption for you to check.",
+    "no_dates": "Name sprints, not dates."
+  },
+  "goal_source": {
+    "owner": "Set by you",
+    "confirmed": "Confirmed by you",
+    "unconfirmed": "Not confirmed: chosen by the CTO, PO and PE"
+  }
 }

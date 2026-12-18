@@ -5,6 +5,9 @@ forbids unknown keys, so a typo is refused rather than silently ignored. Later
 changes add sections (storage, team, vision) as optional fields, so older
 records stay valid.
 
+``intent`` (ten-sprint-plan D1) is the owner's vision, targets and goals for
+the next sprints. No field holds a date: sprints are numbers.
+
 A missing record is never read as "allowed": ``may()`` treats it as
 ``owner_only`` and the page says "Not set up yet".
 """
@@ -14,7 +17,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from minions.direction.model import has_date
 
 MergePermission = Literal["owner_only", "crew_low", "crew_low_medium"]
 SprintPlanPermission = Literal["owner_approves", "within_policy"]
@@ -23,6 +28,8 @@ Risk = Literal["low", "medium", "high"]
 ConsentState = Literal["none", "active", "expired", "paused"]
 
 CONSENT_DAYS = 30
+# Goals are set for at most this many sprints after the current one (D1).
+GOALS_AHEAD = 4
 
 
 def _aware(dt: datetime) -> datetime:
@@ -104,9 +111,82 @@ class Storage(_Strict):
     mode: StorageMode = "minions_default"
 
 
+def _no_date(text: str) -> str:
+    text = text.strip()
+    if has_date(text):
+        raise ValueError(f"name sprints, not dates: {text[:80]!r}")
+    return text
+
+
+class SprintGoal(_Strict):
+    """The owner's goal for one sprint, by its absolute number."""
+
+    sprint: int = Field(ge=1)
+    text: str = Field(min_length=1, max_length=200)
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, v: str) -> str:
+        v = _no_date(v)
+        if not v:
+            raise ValueError("a sprint goal needs words")
+        return v
+
+
+class Intent(_Strict):
+    """What the owner wants from the project (ten-sprint-plan D1). Empty means
+    the crew derives goals from the dossier and states them as assumptions."""
+
+    vision: str = Field(default="", max_length=600)
+    targets: list[str] = Field(default_factory=list, max_length=5)
+    sprint_goals: list[SprintGoal] = Field(default_factory=list, max_length=GOALS_AHEAD)
+
+    @field_validator("vision")
+    @classmethod
+    def _vision(cls, v: str) -> str:
+        return _no_date(v)
+
+    @field_validator("targets")
+    @classmethod
+    def _targets(cls, v: list[str]) -> list[str]:
+        out = [_no_date(t) for t in v]
+        if any(not t or len(t) > 200 for t in out):
+            raise ValueError("each target is 1 to 200 characters")
+        return out
+
+    @field_validator("sprint_goals")
+    @classmethod
+    def _goals(cls, v: list[SprintGoal]) -> list[SprintGoal]:
+        numbers = [g.sprint for g in v]
+        if len(set(numbers)) != len(numbers):
+            raise ValueError("one goal per sprint")
+        return sorted(v, key=lambda g: g.sprint)
+
+    def goal_for(self, sprint: int) -> SprintGoal | None:
+        return next((g for g in self.sprint_goals if g.sprint == sprint), None)
+
+    def without_planned(self, through_sprint: int) -> Intent:
+        """The intent with goals for sprints up to ``through_sprint`` dropped
+        (they are planned; the history keeps them)."""
+        kept = [g for g in self.sprint_goals if g.sprint > through_sprint]
+        return self.model_copy(update={"sprint_goals": kept})
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.vision or self.targets or self.sprint_goals)
+
+
+def goals_window(current_sprint: int | None) -> list[int]:
+    """The sprint numbers the owner may set goals for: the next 4 after the
+    current one (sprint 1 onward when nothing is planned yet)."""
+    start = (current_sprint or 0) + 1
+    return list(range(start, start + GOALS_AHEAD))
+
+
 class ProjectSettings(_Strict):
     permissions: Permissions = Field(default_factory=Permissions)
     storage: Storage = Field(default_factory=Storage)
+    intent: Intent = Field(default_factory=Intent)
 
 
 class StoredSettings(BaseModel):
@@ -143,6 +223,9 @@ TRACKED_PATHS = (
     "permissions.issues.never_auto_approve",
     "permissions.consent",
     "storage.mode",
+    "intent.vision",
+    "intent.targets",
+    "intent.sprint_goals",
 )
 
 

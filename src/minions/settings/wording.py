@@ -59,6 +59,23 @@ STORAGE: dict[StorageMode, str] = {
 }
 STORAGE_S3_UNAVAILABLE = "Your own S3 location: not available yet."
 
+# ten-sprint-plan D1/D6: the owner's intent, and where a sprint's goal came from.
+INTENT: dict[str, str] = {
+    "vision": "Where you want the project to go",
+    "targets": "What would make it a success",
+    "sprint_goals": "Your goal for each of the next sprints",
+    "empty": (
+        "Nothing set. The crew works out goals from what the project does today and "
+        "lists each guess as an assumption for you to check."
+    ),
+    "no_dates": "Name sprints, not dates.",
+}
+GOAL_SOURCE: dict[str, str] = {
+    "owner": "Set by you",
+    "confirmed": "Confirmed by you",
+    "unconfirmed": "Not confirmed: chosen by the CTO, PO and PE",
+}
+
 
 def merge_scope(permission: MergePermission) -> str:
     """Which risks the crew may merge, for refusal reasons: "low risk only"."""
@@ -93,4 +110,6 @@ def wording_document() -> dict[str, object]:
         "consent_days": CONSENT_DAYS,
         "storage": dict(STORAGE),
         "storage_s3_unavailable": STORAGE_S3_UNAVAILABLE,
+        "intent": dict(INTENT),
+        "goal_source": dict(GOAL_SOURCE),
     }
