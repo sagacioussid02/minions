@@ -25,5 +25,9 @@
     "medium": "medium risk",
     "high": "high risk"
   },
-  "consent_days": 30
+  "consent_days": 30,
+  "storage": {
+    "minions_default": "Stored in Minions' database, encrypted at rest by our database provider."
+  },
+  "storage_s3_unavailable": "Your own S3 location: not available yet."
 }

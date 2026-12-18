@@ -16,6 +16,7 @@ from minions.settings.model import (
     DirectionPermission,
     MergePermission,
     SprintPlanPermission,
+    StorageMode,
 )
 
 MERGE: dict[MergePermission, str] = {
@@ -52,6 +53,12 @@ AUTONOMY_OFF = (
 
 RISK: dict[str, str] = {"low": "low risk", "medium": "medium risk", "high": "high risk"}
 
+# onboarding-v2 D4: only what is true about where the data lives.
+STORAGE: dict[StorageMode, str] = {
+    "minions_default": "Stored in Minions' database, encrypted at rest by our database provider.",
+}
+STORAGE_S3_UNAVAILABLE = "Your own S3 location: not available yet."
+
 
 def merge_scope(permission: MergePermission) -> str:
     """Which risks the crew may merge, for refusal reasons: "low risk only"."""
@@ -69,6 +76,7 @@ def wording_document() -> dict[str, object]:
         ("sprint_plans", SPRINT_PLANS, SprintPlanPermission),
         ("direction", DIRECTION, DirectionPermission),
         ("consent", CONSENT, ConsentState),
+        ("storage", STORAGE, StorageMode),
     ):
         missing = set(get_args(lit)) - set(table)
         if missing:  # pragma: no cover - guarded by the drift test
@@ -83,4 +91,6 @@ def wording_document() -> dict[str, object]:
         "autonomy_off": AUTONOMY_OFF,
         "risk": dict(RISK),
         "consent_days": CONSENT_DAYS,
+        "storage": dict(STORAGE),
+        "storage_s3_unavailable": STORAGE_S3_UNAVAILABLE,
     }

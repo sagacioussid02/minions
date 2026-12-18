@@ -92,8 +92,21 @@ class Permissions(_Strict):
     consent: Consent | None = None
 
 
+StorageMode = Literal["minions_default"]
+
+
+class Storage(_Strict):
+    """Where the crew keeps what it writes about the project (onboarding-v2 D4).
+
+    One choice today; ``byo-storage`` adds the owner's own S3 location. Every
+    project uses Minions' database now, so the default is the truth for all."""
+
+    mode: StorageMode = "minions_default"
+
+
 class ProjectSettings(_Strict):
     permissions: Permissions = Field(default_factory=Permissions)
+    storage: Storage = Field(default_factory=Storage)
 
 
 class StoredSettings(BaseModel):
@@ -129,6 +142,7 @@ TRACKED_PATHS = (
     "permissions.issues.auto_approve",
     "permissions.issues.never_auto_approve",
     "permissions.consent",
+    "storage.mode",
 )
 
 

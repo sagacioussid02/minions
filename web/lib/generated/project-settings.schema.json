@@ -137,12 +137,29 @@
       },
       "title": "Permissions",
       "type": "object"
+    },
+    "Storage": {
+      "additionalProperties": false,
+      "description": "Where the crew keeps what it writes about the project (onboarding-v2 D4).\n\nOne choice today; ``byo-storage`` adds the owner's own S3 location. Every\nproject uses Minions' database now, so the default is the truth for all.",
+      "properties": {
+        "mode": {
+          "const": "minions_default",
+          "default": "minions_default",
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "title": "Storage",
+      "type": "object"
     }
   },
   "additionalProperties": false,
   "properties": {
     "permissions": {
       "$ref": "#/$defs/Permissions"
+    },
+    "storage": {
+      "$ref": "#/$defs/Storage"
     }
   },
   "title": "ProjectSettings",
