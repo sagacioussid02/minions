@@ -476,6 +476,33 @@ def _ensure_next_goals(keys: list[str]) -> None:
             rprint(f"[yellow]Sprint goal for {m.name} failed:[/yellow] {type(e).__name__}: {e}")
 
 
+context_app = typer.Typer(
+    help="The crew's shared context for a project (crew-context).", no_args_is_help=True
+)
+app.add_typer(context_app, name="context")
+
+
+@context_app.command("show")
+def context_show(
+    project: str,
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (tenant projects)."),
+) -> None:
+    """Print the context every crew agent reads for PROJECT. Reads only: no model call."""
+    from minions.crew_context.build import context_for
+    from minions.crew_context.model import render
+
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    typer.echo(render(context_for(m)))
+
+
 @direction_app.command("next-goal")
 def direction_next_goal(
     project: str,

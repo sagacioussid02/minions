@@ -3,7 +3,7 @@
 One PR per task, each based on `main`. Commit titles start with
 `[redesign] crew-context <n>:`. No migration.
 
-- [ ] **1. The bundle.** `crew_context/` model, `build_context` over injected stores, the
+- [x] **1. The bundle.** `crew_context/` model, `build_context` over injected stores, the
   eight sections with sources and `missing`, caps, `render`. Risk criteria from
   `autonomy/risk.py`; `escalation.py` table pinned to the code paths. Generated
   `crew-context.json` with a drift test. `minions context show <project>`.
