@@ -127,6 +127,8 @@ by a `work` or `policy` cause.
   `runSpend(runId)`, `nowAndWaiting(tid, project)`.
 - Every page that shows spend (project page, Home, Activity, replay as-of) calls these.
   A test fails if `FROM cost_log` appears outside `runs.ts` and the as-of module.
+  The only other reads use `cost_log` to learn which projects or roles exist; each
+  carries a `-- presence, not spend` marker on its line and may never sum money.
 - Spend = `SUM(cost_usd)` grouped by run. Rows with no run show as an "Unattributed" line.
   It should trend to zero, and the reconcile test asserts that the per-run sum plus
   unattributed equals the project total.

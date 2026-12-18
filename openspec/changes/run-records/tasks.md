@@ -20,7 +20,7 @@ One PR per task, based on `main`.
 - [x] **5. Machinery-first** Classify failures in the worker, `_escalate_blocked_run` and
   `pr_owner_sweep._escalate`. Machinery causes requeue; dead jobs go to the operator only.
   Add a test over every `QuestionRecord(` site.
-- [ ] **6. One spend query** `web/lib/runs.ts`. Move every `FROM cost_log` read to it.
+- [x] **6. One spend query** `web/lib/runs.ts`. Move every `FROM cost_log` read to it.
   Add the Unattributed line, a reconcile test, and a tripwire against new direct
   `cost_log` reads.
 - [ ] **7. Now strip and run page** The project page strip and `/hq/runs/[id]`. Stalled
