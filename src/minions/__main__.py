@@ -1083,12 +1083,22 @@ def _analysis_deps(
     token: str | None = None,
     jobs: Any = None,
 ) -> Any:
-    """Real dependencies for a dossier analysis (dossier-at-onboarding D1)."""
+    """Real dependencies for a dossier analysis (dossier-at-onboarding D1, D3)."""
     from minions.budget import evaluate as evaluate_budget
-    from minions.crews.discoverer import collect_repo_readings, run_discoverer
-    from minions.dossiers.analysis import AnalysisDeps
+    from minions.crews.discoverer import RepoReadings, collect_repo_readings, run_discoverer
+    from minions.dossiers.analysis import AnalysisDeps, owner_answers_for, with_agreements
     from minions.dossiers.store_factory import make_dossier_store
     from minions.working_tree import resolve_working_tree
+
+    store = make_dossier_store(DOSSIER_DRAFTS_PATH)
+
+    def collect(m: Manifest, root: Path) -> RepoReadings:
+        return with_agreements(
+            collect_repo_readings(m, root),
+            m,
+            gh=_open_github_client(m, required=False),
+            owner_answers=owner_answers_for(store.list_for_project(m.name)),
+        )
 
     def over_budget(m: Manifest) -> str | None:
         b = evaluate_budget(m, cost_log_path=COST_LOG_PATH)
@@ -1101,9 +1111,9 @@ def _analysis_deps(
 
     return AnalysisDeps(
         resolve_tree=lambda m: resolve_working_tree(m, cache_dir=cache_dir, token=token),
-        collect_readings=collect_repo_readings,
+        collect_readings=collect,
         discover=lambda m, r: run_discoverer(m, api_key=api_key, dry_run=False, readings=r),
-        save_draft=make_dossier_store(DOSSIER_DRAFTS_PATH).save,
+        save_draft=store.save,
         over_budget=over_budget,
         jobs=jobs,
     )
