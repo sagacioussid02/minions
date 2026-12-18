@@ -6,7 +6,9 @@ import { DossierPanel } from "@/components/project/DossierPanel";
 import { loadProjectDossier } from "@/lib/dossier";
 import { lastSprintAudit } from "@/lib/sprint-audit";
 import { sql } from "@/lib/db";
-import { loadSettings, loadSettingsHistory } from "@/lib/settings";
+import { currentSprint, goalsWindow, loadSettings, loadSettingsHistory } from "@/lib/settings";
+import { formFromIntent } from "@/lib/intent";
+import { IntentPanel } from "@/components/project/IntentPanel";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -50,6 +52,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
   ]);
   const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
   const dossier = await loadProjectDossier(tenant.tenant_id, project, db).catch(() => null);
+  const goalWindow = goalsWindow(await currentSprint(db, tenant.tenant_id, project.name).catch(() => null));
   // The platform switch, when the web can see it (the same variable the worker reads).
   const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
@@ -80,6 +83,15 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           inProgress={data.inProgress}
           numbers={data.numbers}
         />
+        {settings && (
+          <IntentPanel
+            project={project.name}
+            intent={settings.settings.intent}
+            version={settings.version}
+            window={goalWindow}
+            form={formFromIntent(settings.settings.intent, goalWindow)}
+          />
+        )}
         {dossier && <DossierPanel data={dossier} />}
         {lastAudit && (
           <section

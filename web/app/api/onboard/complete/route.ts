@@ -4,6 +4,7 @@ import { saveOnboardingStep, saveProjectAnswers } from "@/lib/onboarding";
 import { sql } from "@/lib/db";
 import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
 import { dispatchViaActions, dossierAnalysisKey, enqueueJob, wakeWorker } from "@/lib/jobs";
+import { changeFromForm, formIsEmpty, intentProblem, saveIntent, type IntentForm } from "@/lib/intent";
 
 /** The owner's own answers, kept as a draft beside the crew's analysis. */
 const QA_CREW_VERSION = "onboarding-qa/v1";
@@ -14,7 +15,15 @@ type DossierAnswers = {
   primaryUsers: string;
   topFeatures: string;
   nonGoals: string;
-};
+} & Partial<IntentForm>;
+
+function intentForm(a: DossierAnswers): IntentForm {
+  return {
+    vision: typeof a.vision === "string" ? a.vision : "",
+    targets: typeof a.targets === "string" ? a.targets : "",
+    goals: Array.isArray(a.goals) ? a.goals.slice(0, 4).map((g) => (typeof g === "string" ? g : "")) : [],
+  };
+}
 
 function composeMarkdown(a: DossierAnswers): string {
   return [
@@ -74,10 +83,41 @@ export async function POST(req: NextRequest) {
   }
   const nameBySlug = new Map(owned.map((r) => [r.project, r.name ?? r.project]));
 
+  // ten-sprint-plan task 2: the goals are checked for every project before
+  // anything is saved, so a refused one changes nothing.
+  for (const a of answers) {
+    const form = intentForm(a);
+    if (!nameBySlug.has(a.project) || formIsEmpty(form)) continue;
+    const problem = intentProblem(changeFromForm(form, [1, 2, 3, 4]));
+    if (problem) {
+      return NextResponse.json(
+        { error: "invalid", message: `${nameBySlug.get(a.project)}: ${problem}` },
+        { status: 400 },
+      );
+    }
+  }
+
+  const goalsNotSaved: string[] = [];
   for (const a of answers) {
     const name = nameBySlug.get(a.project);
     if (!name) continue; // not this tenant's project — skip silently
     await saveProjectAnswers(tenant.tenant_id, a.project, "about", { ...a });
+    const form = intentForm(a);
+    if (!formIsEmpty(form)) {
+      // The owner's intent goes into the project's settings (pinned goals).
+      const saved = await saveIntent(db, tenant.tenant_id, name, form, {
+        by: tenant.clerk_user_id,
+        founder: tenant.founder,
+        expectedVersion: null,
+      }).catch((err) => {
+        console.error(`[onboard] could not save the goals for ${name}`, err);
+        return null;
+      });
+      if (!saved?.ok) {
+        goalsNotSaved.push(name);
+        if (saved) console.error(`[onboard] goals for ${name} not saved: ${saved.message}`);
+      }
+    }
     if (!answered(a)) continue;
 
     const markdown = composeMarkdown(a);
@@ -143,9 +183,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       ok: true,
       jobs: { queued, failed },
+      ...(goalsNotSaved.length ? { goals_not_saved: goalsNotSaved } : {}),
       warning:
         "Onboarding is complete, but the crew's first look at your code could not be fully queued. It will be retried automatically.",
     });
   }
-  return NextResponse.json({ ok: true, jobs: { queued, failed } });
+  return NextResponse.json({
+    ok: true,
+    jobs: { queued, failed },
+    ...(goalsNotSaved.length ? { goals_not_saved: goalsNotSaved } : {}),
+  });
 }

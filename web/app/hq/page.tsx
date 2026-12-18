@@ -25,6 +25,7 @@ import { loadLaneBoard } from "@/lib/lanes";
 import { loadLaunchSetup } from "@/lib/launch-setup";
 import { loadAutonomy } from "@/lib/autonomy";
 import { AutonomyCard } from "@/components/home/AutonomyCard";
+import { IntentOverlay } from "@/components/project/IntentOverlay";
 import { DoneWithoutYouCard, LaunchProgressCard, ReviewQueueCard } from "@/components/home/LaunchHome";
 import { ComingUp } from "@/components/home/ComingUp";
 import { loadUpcoming } from "@/lib/upcoming";
@@ -142,13 +143,16 @@ export default async function Home({
               <nav aria-label="Your projects" className="flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-muted)]">
                 <span>What changed:</span>
                 {projects.map((p) => (
-                  <Link
-                    key={p.slug}
-                    href={`/hq/projects/${encodeURIComponent(p.slug)}`}
-                    className="font-medium text-[var(--text-primary)] hover:text-[var(--accent)] hover:underline"
-                  >
-                    {p.name}
-                  </Link>
+                  <span key={p.slug} className="inline-flex items-center gap-1">
+                    <Link
+                      href={`/hq/projects/${encodeURIComponent(p.slug)}`}
+                      className="font-medium text-[var(--text-primary)] hover:text-[var(--accent)] hover:underline"
+                    >
+                      {p.name}
+                    </Link>
+                    {/* ten-sprint-plan task 2: the owner's goals, from the project's link. */}
+                    <IntentOverlay project={p.slug} trigger="(goals)" />
+                  </span>
                 ))}
               </nav>
             )}
