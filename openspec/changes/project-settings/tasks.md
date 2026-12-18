@@ -3,7 +3,7 @@
 One PR per task, based on `main`. Tasks 3 and 4 depend on `run-records` task 1, so that a
 refusal can be recorded on the run. Until then they log the refusal only.
 
-- [ ] **0. Migration** `project_settings`, `project_settings_changes`; RLS, grants,
+- [x] **0. Migration** `project_settings`, `project_settings_changes`; RLS, grants,
   SCOPED_TABLES.
 - [ ] **1. Model, store, wording** `src/minions/settings/` (model, JSON and Postgres
   stores, factory, compare-and-set updates, change history, `wording.py`). Generated JSON
