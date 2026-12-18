@@ -14,6 +14,7 @@ comment.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -40,6 +41,9 @@ from minions.settings.permit import ActionContext, Permit, may
 if TYPE_CHECKING:
     from minions.github.client import GitHubClient
     from minions.questions.store_factory import QuestionStoreLike
+
+
+logger = logging.getLogger(__name__)
 
 
 OutcomeStatus = Literal[
@@ -797,6 +801,7 @@ def run_pr_review_loop(
     started = datetime.now(tz=UTC).isoformat()
     manifests = {(m.tenant_id, m.name): m for m in load_active_manifests(projects_dir).values()}
     outcomes: list[PRReviewLoopOutcome] = []
+    held = held_scopes(questions_store)
     build_review = review_builder or _make_llm_review_builder(api_key)
 
     for record in engineer_runs_store.list_all():
@@ -1018,6 +1023,9 @@ def run_pr_review_loop(
                     and not record.owner_must_merge
                     and ci_conclusion == "success"
                     and allow_merge
+                    # question-overlays D2: a live question about this PR or
+                    # its plan holds its merge until it is settled.
+                    and not _held(held, record)
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)
                     permit = _merge_permit(
@@ -1097,6 +1105,31 @@ def run_pr_review_loop(
         started_at=started,
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
+    )
+
+
+def held_scopes(questions_store: QuestionStoreLike | None) -> set[str]:
+    """What live questions hold up (question-overlays D2). An unreadable
+    store holds nothing: a question never stalls work it does not name."""
+    if questions_store is None:
+        return set()
+    from minions.models.question import LIVE_STATUSES
+    from minions.questions.ask import NOTHING, blocks_of
+
+    try:
+        live = [q for s in LIVE_STATUSES for q in questions_store.list_by_status(s)]
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read live questions; holding nothing", exc_info=True)
+        return set()
+    return {b for b in (blocks_of(q) for q in live) if b != NOTHING}
+
+
+def _held(held: set[str], record: EngineerRunRecord) -> bool:
+    from minions.questions.ask import blocks_decision, blocks_pr
+
+    return bool(
+        (record.pr_url and blocks_pr(record.pr_url) in held)
+        or blocks_decision(record.decision_id) in held
     )
 
 
