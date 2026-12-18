@@ -43,7 +43,10 @@ function onboardRoute(opts = {}) {
   const api = compile("app/api/onboard/dossier/route.ts", {
     "next/server": { NextResponse: { json: (body, init) => ({ body, status: init?.status ?? 200 }) } },
     "@/lib/tenant": { getCurrentTenant: async () => ({ founder: false, tenant_id: TENANT }) },
-    "@/lib/onboarding": { saveOnboardingStep: async (...args) => { steps.push(args); } },
+    "@/lib/onboarding": {
+      saveOnboardingStep: async (...args) => { steps.push(args); },
+      saveProjectAnswers: async () => {},
+    },
     "@/lib/db": { sql: () => wrapped },
     "@/lib/actions-dispatch": { dispatchTenantWorkflow: async (...args) => { dispatches.push(args); return dispatched; } },
     "@/lib/jobs": jobs,

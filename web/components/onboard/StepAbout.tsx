@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { OnboardShell } from "./OnboardShell";
 import type { TenantProjectSummary } from "@/lib/tenant-projects";
+import type { OnboardingStep } from "@/lib/onboarding";
 
 type Answers = {
   project: string;
@@ -17,12 +18,19 @@ const input =
   "w-full rounded-md border border-[var(--line)] bg-[var(--bg-surface)] px-2 py-1.5 text-sm text-[var(--text-primary)]";
 const labelCls = "mb-1 block text-xs uppercase tracking-wider text-[var(--text-muted)]";
 
-export function StepDossier({
+export type AboutAnswers = Answers;
+
+export function StepAbout({
   projects,
   isSandbox,
+  saved = [],
+  furthest = "about",
 }: {
   projects: TenantProjectSummary[];
   isSandbox: boolean;
+  // onboarding-v2 D2: answers saved on an earlier visit, filled back in.
+  saved?: Partial<Answers>[];
+  furthest?: OnboardingStep;
 }) {
   const router = useRouter();
   const [answers, setAnswers] = useState<Answers[]>(
@@ -32,6 +40,7 @@ export function StepDossier({
       primaryUsers: "",
       topFeatures: "",
       nonGoals: "",
+      ...(saved.find((s) => s.project === p.project) ?? {}),
     })),
   );
   const [busy, setBusy] = useState(false);
@@ -64,7 +73,7 @@ export function StepDossier({
   }
 
   return (
-    <OnboardShell stepIndex={2} title="Tell the agents about each project">
+    <OnboardShell step="about" furthest={furthest} title="Tell the agents about each project">
       <p className="mb-2 text-sm leading-relaxed text-[var(--text-muted)]">
         A few questions per project, then the crew plans your first sprint —
         no waiting for the weekly cadence.

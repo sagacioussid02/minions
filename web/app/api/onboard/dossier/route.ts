@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentTenant } from "@/lib/tenant";
-import { saveOnboardingStep } from "@/lib/onboarding";
+import { saveOnboardingStep, saveProjectAnswers } from "@/lib/onboarding";
 import { sql } from "@/lib/db";
 import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
 import { dispatchViaActions, enqueueJob, ritualKey, wakeWorker } from "@/lib/jobs";
@@ -62,6 +62,7 @@ export async function POST(req: NextRequest) {
   for (const a of answers) {
     const name = nameBySlug.get(a.project);
     if (!name) continue; // not this tenant's project — skip silently
+    await saveProjectAnswers(tenant.tenant_id, a.project, "about", { ...a });
 
     const markdown = composeMarkdown(a);
     const payload = {
