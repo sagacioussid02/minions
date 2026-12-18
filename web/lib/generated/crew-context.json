@@ -1,0 +1,47 @@
+{
+  "order": [
+    "dossier",
+    "permissions",
+    "risk",
+    "goal",
+    "plan",
+    "crew",
+    "knowledge",
+    "escalation"
+  ],
+  "titles": {
+    "dossier": "Dossier",
+    "permissions": "What you may do without the owner",
+    "risk": "How pull requests are classified by risk",
+    "goal": "This sprint's goal",
+    "plan": "The ten-sprint plan",
+    "crew": "Your crew",
+    "knowledge": "What the crew has learned about this project",
+    "escalation": "Who decides what"
+  },
+  "caps": {
+    "dossier": 13,
+    "permissions": 8,
+    "risk": 8,
+    "goal": 3,
+    "plan": 6,
+    "crew": 16,
+    "knowledge": 10,
+    "escalation": 8
+  },
+  "risk": [
+    "Every pull request is low, medium or high risk. The planner's label can only be raised by the checks below, never lowered.",
+    "High: it touches a protected path (secret handling change, ci change, db migration, auth change, infra change, dependency change), changes more than 25 files or more than 800 lines, or goes outside the planned scope.",
+    "Medium: its source changes span more than one directory.",
+    "Low: tests, docs, or source in one directory.",
+    "High-risk pull requests always go to the owner."
+  ],
+  "escalation": [
+    "Design or technical approach: Ask the Principal Engineer (a question with target_role principal_engineer).",
+    "Scope, priority or what the product should do: Ask the Product Owner (target_role product_owner).",
+    "Merging a pull request: The merge gate decides, by the permissions above; anything above them goes to the owner.",
+    "Approving a sprint plan or the project direction: By the permissions above; the owner approves what they keep.",
+    "Protected changes (secrets, CI, migrations) and budget: Always the owner.",
+    "A question for the owner: Asked with a default and a deadline; unrelated work goes on. If the deadline passes, the PO decides low and medium risk, and the rest goes back to the owner."
+  ]
+}
