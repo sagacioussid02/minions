@@ -11,7 +11,7 @@ import { ENABLED_STEPS, type WizardStep } from "@/lib/onboarding";
  */
 export type FlowKind = "onboarding" | "add_project";
 
-export const ADD_PROJECT_STEPS: readonly WizardStep[] = ["storage", "permissions", "about"];
+export const ADD_PROJECT_STEPS: readonly WizardStep[] = ["storage", "team", "permissions", "about"];
 
 export type OnboardFlow = {
   kind: FlowKind;
