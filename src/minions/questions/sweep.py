@@ -249,6 +249,7 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
+                    and q.kind != "sprint_goal"
                     and waited < clocks.adopt_after
                 ):
                     continue
@@ -258,9 +259,11 @@ def run_question_sweep(
                 continue
 
             if q.decide_at is not None and now >= q.decide_at:
-                if q.direction_id is not None:
+                if q.direction_id is not None or q.kind == "sprint_goal":
                     # The direction meeting takes its default as an assumption
                     # when it revises; no PO judgment, no drop (project-direction B3).
+                    # A sprint goal is settled by the CTO, PO and PE when planning
+                    # needs it (ten-sprint-plan D5).
                     continue
                 if q.authority == "owner":
                     q.status = QuestionStatus.DROPPED
@@ -391,6 +394,15 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         q.nudges_sent = 0
         q.decide_at = now + DIRECTION_ANSWER_WINDOW
         return
+    if q.kind == "sprint_goal":
+        # Asked at once; its deadline was set when it was filed (D5).
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "po"
+        if q.decide_at is None:
+            q.decide_at = now + DIRECTION_ANSWER_WINDOW
+        return
     reason = owner_only_reason(q)
     if reason is not None:
         q.risk, q.risk_reason, q.authority = "high", reason, "owner"
@@ -457,6 +469,12 @@ def _what_next(q: QuestionRecord) -> str:
         return (
             f"If you don't answer by {deadline}, the crew goes ahead on its default "
             "and lists it as an assumption in the direction you approve."
+        )
+    if q.kind == "sprint_goal":
+        return (
+            f"If you don't answer by {deadline}, or the sprint is planned first, the CTO, "
+            "PO and PE choose the goal. That sprint then holds no high-risk work, and its "
+            "plan says the goal was not confirmed."
         )
     if q.authority == "owner":
         return (

@@ -169,6 +169,7 @@ def test_after_the_last_attempt_the_task_says_it_was_our_side(tmp_path: Path) ->
 # policy, never machinery. A new site fails this test until it is reviewed.
 QUESTION_SITES = {
     "direction/session.py": "the crew asks the owner about the direction (product)",
+    "goals/settle.py": "the PO asks the owner to confirm the next sprint's goal (product)",
     "scheduled/execute_approved.py": "a guardrail blocked the plan (policy); machinery is requeued",
     "scheduled/pr_owner_sweep.py": "CI, conflict or review rounds ran out (work)",
     "scheduled/pr_review_loop.py": "review rounds ran out (work)",
