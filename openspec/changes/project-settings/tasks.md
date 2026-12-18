@@ -5,7 +5,7 @@ refusal can be recorded on the run. Until then they log the refusal only.
 
 - [x] **0. Migration** `project_settings`, `project_settings_changes`; RLS, grants,
   SCOPED_TABLES.
-- [ ] **1. Model, store, wording** `src/minions/settings/` (model, JSON and Postgres
+- [x] **1. Model, store, wording** `src/minions/settings/` (model, JSON and Postgres
   stores, factory, compare-and-set updates, change history, `wording.py`). Generated JSON
   schema and wording for the web, with a drift test.
 - [ ] **2. `may()`** A pure check covering merge, sprint plan, issue and direction. A

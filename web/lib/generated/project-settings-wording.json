@@ -1,0 +1,28 @@
+{
+  "merge": {
+    "owner_only": "I merge every pull request myself",
+    "crew_low": "The crew merges low-risk pull requests; I merge the rest",
+    "crew_low_medium": "The crew merges low- and medium-risk pull requests; I merge the rest"
+  },
+  "merge_high_risk": "High-risk pull requests always come to you.",
+  "sprint_plans": {
+    "owner_approves": "I approve every sprint plan",
+    "within_policy": "Run plans that stay within policy; I approve features"
+  },
+  "direction": {
+    "owner_approves": "I approve the project direction"
+  },
+  "consent": {
+    "none": "Not given. The crew reviews and reports, and never merges on its own.",
+    "active": "Given for 30 days. You are told about every merge.",
+    "expired": "Ran out. The crew is back to review-only until you renew it.",
+    "paused": "Paused. The crew still reviews and reports, and does not merge."
+  },
+  "not_set_up": "Not set up yet. Until you choose, every merge and plan comes to you.",
+  "risk": {
+    "low": "low risk",
+    "medium": "medium risk",
+    "high": "high risk"
+  },
+  "consent_days": 30
+}

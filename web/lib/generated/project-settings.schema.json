@@ -1,0 +1,150 @@
+{
+  "$defs": {
+    "AutoApproveIssue": {
+      "additionalProperties": false,
+      "description": "Issues of this class the crew may file as ready, up to this risk.",
+      "properties": {
+        "cls": {
+          "maxLength": 40,
+          "minLength": 1,
+          "title": "Cls",
+          "type": "string"
+        },
+        "max_risk": {
+          "default": "low",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Max Risk",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cls"
+      ],
+      "title": "AutoApproveIssue",
+      "type": "object"
+    },
+    "Consent": {
+      "additionalProperties": false,
+      "description": "The owner's opt-in for crew merges. Choosing a crew merge option is the\nconsent: it lasts 30 days, then asks again. Pause is a one-click stop.",
+      "properties": {
+        "consented_at": {
+          "format": "date-time",
+          "title": "Consented At",
+          "type": "string"
+        },
+        "expires_at": {
+          "format": "date-time",
+          "title": "Expires At",
+          "type": "string"
+        },
+        "paused": {
+          "default": false,
+          "title": "Paused",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "consented_at",
+        "expires_at"
+      ],
+      "title": "Consent",
+      "type": "object"
+    },
+    "IssuePolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_approve": {
+          "items": {
+            "$ref": "#/$defs/AutoApproveIssue"
+          },
+          "title": "Auto Approve",
+          "type": "array"
+        },
+        "never_auto_approve": {
+          "items": {
+            "$ref": "#/$defs/NeverAutoApproveIssue"
+          },
+          "title": "Never Auto Approve",
+          "type": "array"
+        }
+      },
+      "title": "IssuePolicy",
+      "type": "object"
+    },
+    "NeverAutoApproveIssue": {
+      "additionalProperties": false,
+      "description": "Issues of this class always wait for the owner; this wins over auto-approve.",
+      "properties": {
+        "cls": {
+          "maxLength": 40,
+          "minLength": 1,
+          "title": "Cls",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cls"
+      ],
+      "title": "NeverAutoApproveIssue",
+      "type": "object"
+    },
+    "Permissions": {
+      "additionalProperties": false,
+      "properties": {
+        "consent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Consent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "direction": {
+          "const": "owner_approves",
+          "default": "owner_approves",
+          "title": "Direction",
+          "type": "string"
+        },
+        "issues": {
+          "$ref": "#/$defs/IssuePolicy"
+        },
+        "merge": {
+          "default": "owner_only",
+          "enum": [
+            "owner_only",
+            "crew_low",
+            "crew_low_medium"
+          ],
+          "title": "Merge",
+          "type": "string"
+        },
+        "sprint_plans": {
+          "default": "owner_approves",
+          "enum": [
+            "owner_approves",
+            "within_policy"
+          ],
+          "title": "Sprint Plans",
+          "type": "string"
+        }
+      },
+      "title": "Permissions",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "permissions": {
+      "$ref": "#/$defs/Permissions"
+    }
+  },
+  "title": "ProjectSettings",
+  "type": "object"
+}
