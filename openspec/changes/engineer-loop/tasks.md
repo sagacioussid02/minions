@@ -1,7 +1,7 @@
 # Tasks: engineer loop
 
 - [x] **0. Spec.** (shared Phase 3 spec PR)
-- [ ] **1. The verification report.** `engineer/verify.py` (answers + the three contradiction
+- [x] **1. The verification report.** `engineer/verify.py` (answers + the three contradiction
   checks, Python and JS/TS imports), pure over fixtures; the ts-tally fixture is detected.
 - [ ] **2. Verification on the PR.** The review loop builds it per head SHA from GitHub, posts
   it, stores it; `engineer_loop_mode`; in `on` mode a contradiction blocks the merge.
