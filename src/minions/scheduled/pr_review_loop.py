@@ -802,6 +802,9 @@ def run_pr_review_loop(
     manifests = {(m.tenant_id, m.name): m for m in load_active_manifests(projects_dir).values()}
     outcomes: list[PRReviewLoopOutcome] = []
     held = held_scopes(questions_store)
+    from minions.engineer.loop import engineer_loop_mode
+
+    loop_mode = engineer_loop_mode()
     build_review = review_builder or _make_llm_review_builder(api_key)
 
     for record in engineer_runs_store.list_all():
@@ -916,6 +919,17 @@ def run_pr_review_loop(
                     record.reviewed_head_sha = None
                     record.merge_attempted_at = None
 
+                if loop_mode != "off" and head_sha:
+                    # engineer-loop D1: verify the pushed code once per head.
+                    from minions.engineer.loop import verify_and_post
+
+                    try:
+                        verify_and_post(
+                            github, record, decision, head_sha=head_sha, dry_run=dry_run
+                        )
+                    except Exception:  # noqa: BLE001 - unverified, never crashes the sweep
+                        logger.warning("verification failed for %s", record.pr_url, exc_info=True)
+
                 ci_conclusion, details_url = github.get_pr_check_status(record.pr_number or 0)
                 record.ci_conclusion = ci_conclusion
                 record.ci_last_checked_at = datetime.now(tz=UTC)
@@ -1026,6 +1040,8 @@ def run_pr_review_loop(
                     # question-overlays D2: a live question about this PR or
                     # its plan holds its merge until it is settled.
                     and not _held(held, record)
+                    # engineer-loop D1/D5: the pushed code must verify (on mode).
+                    and not _verification_blocks(record, head_sha, loop_mode)
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)
                     permit = _merge_permit(
@@ -1122,6 +1138,27 @@ def held_scopes(questions_store: QuestionStoreLike | None) -> set[str]:
         logger.warning("could not read live questions; holding nothing", exc_info=True)
         return set()
     return {b for b in (blocks_of(q) for q in live) if b != NOTHING}
+
+
+def _verification_blocks(record: EngineerRunRecord, head_sha: str | None, mode: str) -> bool:
+    """True when the merge must wait for the self-verification. In shadow
+    mode it never waits; what it would have blocked is recorded instead."""
+    if mode == "off":
+        return False
+    current = bool(head_sha) and record.verified_head_sha == head_sha
+    if current and record.verification_ok:
+        record.shadow_would_block = None
+        return False
+    reason = (
+        "self-verification: " + "; ".join(record.verification_contradictions[:3])
+        if current
+        else "self-verification has not run on the pushed head"
+    )
+    if mode == "shadow":
+        record.shadow_would_block = reason
+        return False
+    record.merge_blocked_reason = reason
+    return True
 
 
 def _held(held: set[str], record: EngineerRunRecord) -> bool:

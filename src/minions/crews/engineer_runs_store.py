@@ -96,6 +96,12 @@ class EngineerRunRecord(BaseModel):
     # dropped as inapplicable to the project), rendered one per line.
     # Empty for runs that predate the field.
     preflight_adjustments: list[str] = Field(default_factory=list)
+    # engineer-loop D1: the self-verification of the PR at this head SHA.
+    verified_head_sha: str | None = None
+    verification_ok: bool | None = None
+    verification_contradictions: list[str] = Field(default_factory=list)
+    # engineer-loop D5: in shadow mode, what the new gates would have blocked.
+    shadow_would_block: str | None = None
 
     # Set once the QA crew has posted a review comment on the PR.
     qa_review_posted_at: datetime | None = None
