@@ -27,8 +27,18 @@ class _FakeGH:
         merge_result: bool = True,
         merge_state_for: dict[int, str | None] | None = None,
         merged_prs: set[int] | None = None,
+        files: list[dict[str, Any]] | None = None,
     ) -> None:
         self.ci_for = ci_for
+        # A small diff in one source directory plus its test: low risk.
+        self.files = (
+            files
+            if files is not None
+            else [
+                {"filename": "src/app.py", "additions": 4, "deletions": 1},
+                {"filename": "tests/test_app.py", "additions": 6, "deletions": 0},
+            ]
+        )
         self.comments: list[tuple[int, str]] = []
         self.merge_error = merge_error
         self.merge_result = merge_result
@@ -75,6 +85,9 @@ class _FakeGH:
 
     def comment_on_pull_request(self, *, number: int, body: str) -> None:
         self.comments.append((number, body))
+
+    def list_pull_request_files(self, *, number: int, **_: Any) -> list[dict[str, Any]]:
+        return self.files
 
     def merge_pull_request(self, *, number: int, **_: Any) -> bool:
         self.merge_calls.append(number)

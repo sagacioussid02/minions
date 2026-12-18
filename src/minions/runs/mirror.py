@@ -223,6 +223,14 @@ def mirror_engineer_record(rec: EngineerRunRecord, store: RunStoreLike) -> None:
             )  # fmt: skip
             if rec.pr_state == "merged" or rec.review_status == "merged":
                 apply(merge, Target("succeeded"))
+            elif rec.merge_refused_by:
+                apply(
+                    merge,
+                    Target(
+                        "failed", step="merge.permit", failure_kind="policy",
+                        summary=rec.merge_blocked_reason or f"refused by {rec.merge_refused_by}",
+                    ),
+                )  # fmt: skip
             elif rec.review_status == "merge_blocked":
                 apply(
                     merge,

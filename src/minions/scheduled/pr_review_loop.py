@@ -32,6 +32,9 @@ from minions.crews.engineer_runs_store import (
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.runs.api import resolve_tenant
+from minions.settings.derive import load_settings
+from minions.settings.permit import ActionContext, Permit, may
 
 if TYPE_CHECKING:
     from minions.github.client import GitHubClient
@@ -237,6 +240,50 @@ def _human_handoff_comment(record: EngineerRunRecord, reason: str) -> str:
         "so it is ready for your review and merge.\n\n"
         f"**GitHub response:** {reason[:500]}"
     )
+
+
+def _left_for_owner_comment(reason: str) -> str:
+    return (
+        "🤖 **Left for you to merge**\n\n"
+        "The crew approved this PR and CI passed. Your project settings say this "
+        "one is yours to merge.\n\n"
+        f"**Why:** {reason[:500]}"
+    )
+
+
+def _effective_risk(decision: Decision, files: Any, extra_globs: list[str]) -> str:
+    """The planner's risk raised by the risk floor, as the merge gates compute it.
+    Unreadable files count as high."""
+    from minions.autonomy.risk import max_risk, risk_floor
+
+    if not isinstance(files, list):
+        return "high"
+    floor, _why = risk_floor(files, extra_globs=extra_globs)
+    return max_risk(str(decision.risk), floor)
+
+
+def _merge_permit(
+    *,
+    record: EngineerRunRecord,
+    decision: Decision,
+    manifest: Manifest,
+    github: Any,
+    settings_store: Any,
+    tenant_id: str | None,
+) -> Permit:
+    """May the crew merge this PR under the project's settings (project-settings D3)?"""
+    files = _LLM_CONTEXT.get((record.decision_id, "files"))
+    if files is None:
+        try:
+            files = github.list_pull_request_files(number=record.pr_number or 0)
+        except Exception:  # noqa: BLE001 - unreadable counts as high risk
+            files = None
+    risk = _effective_risk(decision, files, [])
+    loaded = load_settings(settings_store, resolve_tenant(tenant_id), manifest)
+    permit = may(loaded.settings, "merge_pr", ActionContext(effective_risk=risk))
+    if loaded.note:
+        permit = Permit(permit.allowed, permit.reason + loaded.note, permit.setting, permit.needs)
+    return permit
 
 
 def _superseded_comment(record: EngineerRunRecord, followup: EngineerRunRecord) -> str:
@@ -711,6 +758,7 @@ def run_pr_review_loop(
     questions_store: QuestionStoreLike | None = None,
     allow_merge: bool = True,
     tenant_id: str | None = None,
+    settings_store: Any = None,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -955,7 +1003,23 @@ def run_pr_review_loop(
                     and allow_merge
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)
-                    if not dry_run:
+                    permit = _merge_permit(
+                        record=record, decision=decision, manifest=manifest, github=github,
+                        settings_store=settings_store, tenant_id=tenant_id,
+                    )  # fmt: skip
+                    if not permit.allowed:
+                        # The settings say the owner merges this one: hand it over.
+                        record.owner_must_merge = True
+                        record.merge_blocked_reason = permit.reason
+                        record.merge_refused_by = permit.setting
+                        if not dry_run and record.human_handoff_posted_at is None:
+                            github.comment_on_pull_request(
+                                number=record.pr_number or 0,
+                                body=_left_for_owner_comment(permit.reason),
+                            )
+                            record.human_handoff_posted_at = datetime.now(tz=UTC)
+                        outcome_status = "handoff"
+                    elif not dry_run:
                         try:
                             merged = github.merge_pull_request(
                                 number=record.pr_number or 0,

@@ -11,12 +11,12 @@ import logging
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
-from minions.approval.service import NotificationError, submit_for_approval
+from minions.approval.service import NotificationError, resolve, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
@@ -39,7 +39,9 @@ from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
 from minions.questions.outcomes import planning_notes
-from minions.runs.api import activate, start_run
+from minions.runs.api import activate, resolve_tenant, start_run
+from minions.settings.derive import load_settings
+from minions.settings.permit import ActionContext, Permit, may
 from minions.war_room.priority import live_room_for
 
 logger = logging.getLogger(__name__)
@@ -201,6 +203,21 @@ def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
     return lookup
 
 
+def _plan_permit(
+    decision: Decision, manifest: Manifest, settings_store: Any, within_budget: bool | None
+) -> Permit:
+    """May this sprint plan run without the owner's approval (project-settings D3)?
+    ``owner_approves`` (the default, and what an unsaved project gets) never does."""
+    plan = decision.structured_plan
+    has_features = None if plan is None else bool(plan.features)
+    loaded = load_settings(settings_store, resolve_tenant(manifest.tenant_id), manifest)
+    return may(
+        loaded.settings,
+        "run_sprint_plan",
+        ActionContext(plan_has_features=has_features, within_budget=within_budget),
+    )
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -225,6 +242,7 @@ def run_weekly_planning(
     baseline_store: BaselineStoreLike | None = None,
     direction_store: DirectionStoreLike | None = None,
     run_store: RunStoreLike | None = None,
+    settings_store: Any = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -268,6 +286,7 @@ def run_weekly_planning(
 
     outcomes: list[PlanningOutcome] = []
     for name, manifest in sorted(manifests.items()):
+        within_budget: bool | None = None
         try:
             # §6.5 throttle — skip non-critical planning when project is at ≥80%.
             # Dry-run sweeps cost $0, so let them through unconditionally.
@@ -289,6 +308,7 @@ def run_weekly_planning(
                         )
                     )
                     continue
+                within_budget = True
 
             gh = None
             if open_github_client is not None and manifest.source.kind == "github":
@@ -533,8 +553,19 @@ def run_weekly_planning(
                 with suppress(Exception):
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
             notify_error: str | None = None
+            permit = _plan_permit(decision, manifest, settings_store, within_budget)
             try:
-                submit_for_approval(decision, store=store, notifier=notifier)
+                if permit.allowed:
+                    # The owner's settings let plans within policy run without
+                    # approval: record it as approved, and tell the owner.
+                    decision.status = DecisionStatus.PENDING
+                    store.save(decision)
+                    resolve(
+                        decision.id, store=store, notifier=notifier,
+                        action="approve", reason=f"Within your settings: {permit.reason}",
+                    )  # fmt: skip
+                else:
+                    submit_for_approval(decision, store=store, notifier=notifier)
             except NotificationError as e:
                 # #226: the proposal is saved and waiting; only the owner's
                 # notification failed (after retries). Finish as submitted,
@@ -561,7 +592,8 @@ def run_weekly_planning(
                 raise
             if plan_run is not None:
                 plan_run.note(
-                    f"submitted proposal {decision.id}"
+                    ("approved within policy: " + permit.reason + "; " if permit.allowed else "")
+                    + f"submitted proposal {decision.id}"
                     + (f"; {notify_error}" if notify_error else "")
                 )
                 plan_run.succeed()

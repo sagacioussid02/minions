@@ -116,6 +116,8 @@ class EngineerRunRecord(BaseModel):
     autonomy_checked_key: str | None = None
     merge_attempted_at: datetime | None = None
     merge_blocked_reason: str | None = None
+    # The settings path that kept the merge for the owner (project-settings D3).
+    merge_refused_by: str | None = None
     human_handoff_posted_at: datetime | None = None
     conflict_resolution_queued_at: datetime | None = None
     # "<head>:<base>" of the last merge the crew could not do, so it is not

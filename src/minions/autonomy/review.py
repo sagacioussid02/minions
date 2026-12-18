@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from minions.activity import ActivityEntry
-from minions.autonomy.gates import GateInputs, Mode, evaluate
+from minions.autonomy.gates import Gate, GateInputs, Mode, evaluate
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
@@ -57,6 +57,7 @@ def shadow_pass(
     daily_cap: Callable[[str], int] = lambda _p: 10,
     planned_files: Callable[[EngineerRunRecord], list[str] | None] = lambda _r: None,
     act: Callable[[EngineerRunRecord, Any, Any, Any], str] | None = None,
+    merge_permit: Callable[[EngineerRunRecord, str], Any] | None = None,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -101,6 +102,18 @@ def shadow_pass(
             logger.warning("autonomy shadow check failed for %s", rec.decision_id, exc_info=True)
             report.errors += 1
             continue
+        if merge_permit is not None:
+            # The project's settings (project-settings D3): checked with the
+            # effective risk the gates computed. A refusal keeps it for the owner.
+            try:
+                permit = merge_permit(rec, verdict.effective_risk)
+                allowed, why = bool(permit.allowed), str(permit.reason)
+            except Exception:  # noqa: BLE001 - unreadable settings never allow a merge
+                logger.warning("settings check failed for %s", rec.decision_id, exc_info=True)
+                allowed, why = False, "project settings could not be read"
+            verdict.gates.append(Gate("settings", allowed, why))
+            if not allowed:
+                verdict.outcome = "left_for_owner"
         report.checked += 1
         if verdict.outcome == "merge":
             if act is None:
