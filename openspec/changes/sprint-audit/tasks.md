@@ -3,7 +3,7 @@
 One PR per task, each based on `main`. Commit titles start with
 `[redesign] sprint-audit <n>:`.
 
-- [ ] **0. Migration** `0048_sprint_audits.sql` (next free number when it lands): the table,
+- [x] **0. Migration** `0048_phase1.sql` (shared with `dossier-at-onboarding` task 0): the table,
   RLS, grants, SCOPED_TABLES.
 - [x] **1. Rules.** `sprint_audit/rules.py`: ignored paths, `meaningful`, whitespace-only
   check, trace, the verdict rules, reasons in words. Pure, with edge tests at each
