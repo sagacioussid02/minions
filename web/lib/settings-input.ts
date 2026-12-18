@@ -75,3 +75,40 @@ export function applyChange(s: ProjectSettings, change: SettingsChange, nowMs: n
       return next;
   }
 }
+
+/** The onboarding permissions step (onboarding-v2 task 3): one choice pair per project. */
+export const OnboardingPermissions = z
+  .object({
+    choices: z
+      .array(
+        z
+          .object({
+            project: z.string().min(1).max(200),
+            merge: z.enum(MERGE_CHOICES),
+            sprint_plans: z.enum(SPRINT_PLAN_CHOICES),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(50),
+  })
+  .strict();
+export type OnboardingPermissions = z.infer<typeof OnboardingPermissions>;
+
+export function parseOnboardingPermissions(raw: unknown): OnboardingPermissions | null {
+  const r = OnboardingPermissions.safeParse(raw);
+  return r.success ? r.data : null;
+}
+
+/**
+ * The settings an onboarding choice gives: exactly what the Settings section
+ * would save for the same two changes, so the two can never differ.
+ */
+export function applyOnboardingChoice(
+  s: ProjectSettings,
+  choice: { merge: (typeof MERGE_CHOICES)[number]; sprint_plans: (typeof SPRINT_PLAN_CHOICES)[number] },
+  nowMs: number,
+): ProjectSettings {
+  const merged = applyChange(s, { kind: "merge", merge: choice.merge }, nowMs);
+  return applyChange(merged, { kind: "sprint_plans", sprint_plans: choice.sprint_plans }, nowMs);
+}

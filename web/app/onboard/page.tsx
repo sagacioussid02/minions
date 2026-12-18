@@ -18,6 +18,7 @@ import { StepRepos } from "@/components/onboard/StepRepos";
 import { StepProjects, type ProjectForm } from "@/components/onboard/StepProjects";
 import { StepAbout, type AboutAnswers } from "@/components/onboard/StepAbout";
 import { StepStorage } from "@/components/onboard/StepStorage";
+import { StepPermissions, type PermissionAnswers } from "@/components/onboard/StepPermissions";
 import type { StorageMode } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
@@ -69,6 +70,15 @@ export default async function OnboardPage({
         .filter(([, m]) => m),
     ) as Record<string, StorageMode>;
     return <StepStorage projects={projects} saved={modes} furthest={furthest} />;
+  }
+  if (step === "permissions") {
+    const projects = await listProjects(tenant.tenant_id);
+    const answers = Object.fromEntries(
+      projects
+        .map((p) => [p.project, projectAnswers<PermissionAnswers>(payload, p.project, "permissions")])
+        .filter(([, a]) => a),
+    ) as Record<string, PermissionAnswers>;
+    return <StepPermissions projects={projects} saved={answers} furthest={furthest} />;
   }
   if (step === "about") {
     const projects = await listProjects(tenant.tenant_id);

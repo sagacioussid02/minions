@@ -133,3 +133,34 @@ test("the project page shows the Settings section with history and the platform 
   }
   assert.doesNotMatch(section.replace(/\/\*[\s\S]*?\*\//g, ""), /\bETA\b|estimat/i);
 });
+
+test("an onboarding choice gives exactly the settings the Settings section would (onboarding-v2 3)", () => {
+  const base = settings.defaultSettings();
+  for (const merge of input.MERGE_CHOICES) {
+    for (const sprint_plans of input.SPRINT_PLAN_CHOICES) {
+      const viaOnboarding = input.applyOnboardingChoice(base, { merge, sprint_plans }, NOW);
+      const viaSettings = input.applyChange(
+        input.applyChange(base, { kind: "merge", merge }, NOW),
+        { kind: "sprint_plans", sprint_plans },
+        NOW,
+      );
+      assert.equal(JSON.stringify(viaOnboarding), JSON.stringify(viaSettings));
+    }
+  }
+  const crew = input.applyOnboardingChoice(base, { merge: "crew_low", sprint_plans: "owner_approves" }, NOW);
+  assert.equal(settings.consentState(crew.permissions.consent, NOW), "active");
+});
+
+test("onboarding permissions input is validated", () => {
+  const ok = { choices: [{ project: "demo", merge: "owner_only", sprint_plans: "owner_approves" }] };
+  assert.ok(input.parseOnboardingPermissions(ok));
+  for (const bad of [
+    null,
+    { choices: [] },
+    { choices: [{ project: "demo", merge: "crew_all", sprint_plans: "owner_approves" }] },
+    { choices: [{ project: "demo", merge: "owner_only", sprint_plans: "owner_approves", direction: "crew" }] },
+    { ...ok, extra: true },
+  ]) {
+    assert.equal(input.parseOnboardingPermissions(bad), null, JSON.stringify(bad));
+  }
+});

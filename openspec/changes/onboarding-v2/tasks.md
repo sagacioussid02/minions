@@ -11,7 +11,7 @@ One PR per task, each based on `main`. Commit titles start with `[redesign] onbo
   and backfill set it, schema and wording regenerated, drift test. `StepStorage` and its
   route (save via `saveSettings`). Settings section shows storage read-only with the same
   wording.
-- [ ] **3. Permissions step.** `StepPermissions` with the generated wording; route parses
+- [x] **3. Permissions step.** `StepPermissions` with the generated wording; route parses
   with `settings-input` and applies with `applyChange`; "Never merge without me"
   pre-selected. Test: same choice in onboarding and Settings gives identical settings.
 - [ ] **4. About step and completion.** Q&A optional; vision and sprint goal fields
