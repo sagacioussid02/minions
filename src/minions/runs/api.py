@@ -169,7 +169,7 @@ class RunHandle:
     def retried(self, failure: Failure) -> None:
         """An attempt failed and will be tried again: recorded, not overwritten."""
         self._event(failure.step, "retried", failure=failure.model_dump(mode="json"))
-        self._set(state="queued", waiting_on=None)
+        self._set(state="queued", waiting_on=None, failure=None, finished_at=None)
 
     def heartbeat(self) -> None:
         self._set(heartbeat_at=self._clock())

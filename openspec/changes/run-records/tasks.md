@@ -11,7 +11,7 @@ One PR per task, based on `main`.
 - [x] **2. Worker and cost** Every claimed job opens a `job` run, and retries are events on
   it. `cost.py` writes `run_id` from `current_run()`. A test checks that a fake LLM call
   inside a job is attributed to the job's run.
-- [ ] **3. Engineer, PR, review, merge runs** `execute_approved` (and the tenant sweep in `tenant_execute`) open
+- [x] **3. Engineer, PR, review, merge runs** `execute_approved` (and the tenant sweep in `tenant_execute`) open
   `sprint_task`; PR open → `pr` child (waiting on CI or review); `pr_review_loop` →
   `review` children; both merge paths → `merge` child. A refused merge is `policy` and
   names the gate.
