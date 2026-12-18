@@ -74,12 +74,29 @@ export function describe(e: ActivityEvent): string {
     case "sprint_planned":
       return `${who} prepared the sprint plan`;
     case "sprint_skipped": {
-      // #299: every proposed item contradicted the repo's facts.
+      // #299: no sprint — but say which skip this was. #488: when the
+      // grounding check dropped every item, name each item and its
+      // contradiction (the payload carries them); never bundle a guess
+      // at the causes.
       const p = e.payload ?? {};
       const n = typeof p["sprint_number"] === "number" ? ` ${p["sprint_number"]}` : "";
-      const dropped = Array.isArray(p["dropped"]) ? p["dropped"].length : 0;
       const where = e.project ? ` for ${e.project}` : "";
-      return `No sprint${n}${where}: all ${dropped || ""} proposed item${dropped === 1 ? "" : "s"} contradicted the repo (closed issues, another stack's tools, or CI that doesn't exist)`.replace("all  ", "all ");
+      if (p["reason"] === "repo_unreadable") {
+        const detail = typeof p["detail"] === "string" && p["detail"] ? `: ${p["detail"]}` : "";
+        return `No sprint${n}${where}: the repo could not be read, so nothing was planned${detail}`;
+      }
+      if (p["reason"] === "needs_launch_brief") {
+        return `No sprint${n}${where}: a fresh project needs a launch brief before the crew can plan`;
+      }
+      const dropped = Array.isArray(p["dropped"])
+        ? (p["dropped"] as unknown[]).filter((d): d is string => typeof d === "string")
+        : [];
+      const total = typeof p["dropped_total"] === "number" ? p["dropped_total"] : dropped.length;
+      if (!dropped.length) {
+        return `No sprint${n}${where}: nothing proposed survived the check against the repo`;
+      }
+      const more = total > dropped.length ? `; and ${total - dropped.length} more` : "";
+      return `No sprint${n}${where}: ${total} proposed item${total === 1 ? "" : "s"} contradicted the repo — ${dropped.join("; ")}${more}`;
     }
     case "ritual_missed": {
       const label =

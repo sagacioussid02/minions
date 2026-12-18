@@ -215,10 +215,20 @@ export function describeAgentEvent(row: ActivityRow): { sentence: string; detail
       sentence = `Planned ${n !== null ? `Sprint ${n}` : "a sprint"}${on}`;
       break;
     }
-    case "sprint_skipped":
-      sentence = "Skipped planning · nothing grounded to build";
-      detail = Array.isArray(p.dropped) && typeof p.dropped[0] === "string" ? p.dropped[0] : null;
+    case "sprint_skipped": {
+      // #488: the count and the first item's named contradiction, rather
+      // than the first item alone standing in for all of them.
+      const dropped = Array.isArray(p.dropped)
+        ? (p.dropped as unknown[]).filter((d): d is string => typeof d === "string")
+        : [];
+      const total = typeof p.dropped_total === "number" ? p.dropped_total : dropped.length;
+      sentence =
+        total > 0
+          ? `Skipped planning · ${total} proposed item${total === 1 ? "" : "s"} contradicted the repo`
+          : "Skipped planning · nothing grounded to build";
+      detail = dropped[0] ?? null;
       break;
+    }
     case "pr_opened":
     case "pr_merged": {
       const n = num(p.pr_number);

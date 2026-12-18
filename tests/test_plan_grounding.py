@@ -258,6 +258,49 @@ def test_weekly_planning_records_a_skipped_week(
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     [entry] = [e for e in rows if e["event"] == "sprint_skipped"]
     assert entry["dropped"][0].startswith('"Close issue #1"')
+    assert entry["dropped_total"] == 1
+
+
+def test_weekly_planning_keeps_every_dropped_items_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#488: the record carries each dropped item whole — title and named
+    contradiction — not a capped, truncated sample the feed must guess from."""
+    from minions.notify.console import ConsoleNotifier
+    from minions.scheduled import weekly_planning
+    from minions.scheduled.weekly_planning import run_weekly_planning
+
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    src = tmp_path / "demo-site"
+    src.mkdir()
+    (src / "hello.py").write_text("print(1)\n")
+    (projects / "demo-site.yaml").write_text(
+        f"name: demo-site\ndescription: t\nsource:\n  kind: local\n  path: {src}\n"
+        "  default_branch: main\nweekly_budget_usd: 1.0\nmonthly_budget_usd: 4.0\nowner: t@t\n"
+    )
+    long_reason = "plans work on #7, which is already closed; " + "evidence " * 30 + "end"
+    dropped = [f'"Item {i}" (plans work on #{i}, which is already closed)' for i in range(1, 10)]
+    dropped.append(f'"Long one" ({long_reason})')
+    assert len(long_reason) > 200  # the old per-item cap would have severed it
+
+    def refuse(*_a: object, **_k: object) -> None:
+        raise PlanningNothingGroundedError(project="demo-site", dropped=dropped)
+
+    monkeypatch.setattr(weekly_planning, "run_planning_crew", refuse)
+    log = tmp_path / "activity.jsonl"
+    store = DecisionStore(tmp_path / "decisions.json")
+    run_weekly_planning(
+        projects_dir=projects,
+        store=store,
+        notifier=ConsoleNotifier(),
+        dry_run=True,
+        activity_log_path=log,
+    )
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    [entry] = [e for e in rows if e["event"] == "sprint_skipped"]
+    assert entry["dropped_total"] == 10
+    assert entry["dropped"] == dropped
 
 
 def test_github_ref_state_reads_issues_prs_and_missing_numbers() -> None:
