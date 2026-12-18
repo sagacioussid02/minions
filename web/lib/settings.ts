@@ -84,6 +84,18 @@ export function manifestConsent(manifest: Record<string, unknown>): Consent | nu
   return { consented_at: given, expires_at: expires, paused };
 }
 
+/** What the backfill writes for a founder project: crew merges low and medium risk. */
+export function founderSettings(nowMs: number): ProjectSettings {
+  const s = defaultSettings();
+  s.permissions.merge = "crew_low_medium";
+  s.permissions.consent = {
+    consented_at: new Date(nowMs).toISOString(),
+    expires_at: new Date(nowMs + CONSENT_DAYS * 86_400_000).toISOString(),
+    paused: false,
+  };
+  return s;
+}
+
 /** What the backfill writes for a tenant project (settings/derive.py derived_settings). */
 export function deriveSettings(manifest: Record<string, unknown>, nowMs: number): ProjectSettings {
   const s = defaultSettings();
@@ -116,34 +128,38 @@ export function normalize(raw: unknown): ProjectSettings {
   };
 }
 
-/** The project's settings: the saved row, else derived from its manifest. */
-export async function loadSettings(db: Sql, tenantId: string, name: string): Promise<LoadedSettings> {
-  const rows = (await db`
-    SELECT ps.version, ps.settings, ps.updated_at, ps.updated_by, tp.manifest_json
-    FROM tenant_projects tp
-    LEFT JOIN project_settings ps
-      ON ps.tenant_id = ${tenantId}::uuid AND ps.project = COALESCE(tp.manifest_json->>'name', tp.project)
-    WHERE tp.tenant_id = ${tenantId} AND COALESCE(tp.manifest_json->>'name', tp.project) = ${name}
-    LIMIT 1
-  `) as Array<{
-    version: number | null;
-    settings: unknown;
-    updated_at: unknown;
-    updated_by: string | null;
-    manifest_json: Record<string, unknown> | null;
-  }>;
-  const r = rows[0];
-  if (r && r.version !== null && r.version !== undefined) {
+/**
+ * The project's settings: the saved row, else derived from its manifest. A
+ * founder project (no tenant_projects row) derives the founder settings.
+ */
+export async function loadSettings(
+  db: Sql,
+  tenantId: string,
+  name: string,
+  opts: { founder?: boolean } = {},
+): Promise<LoadedSettings> {
+  const saved = (await db`
+    SELECT version, settings, updated_at, updated_by FROM project_settings
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${name}
+  `) as Array<{ version: number; settings: unknown; updated_at: unknown; updated_by: string }>;
+  if (saved[0]) {
     return {
-      settings: normalize(r.settings),
-      version: Number(r.version),
+      settings: normalize(saved[0].settings),
+      version: Number(saved[0].version),
       source: "saved",
-      updated_at: iso(r.updated_at),
-      updated_by: r.updated_by,
+      updated_at: iso(saved[0].updated_at),
+      updated_by: saved[0].updated_by,
     };
   }
+  const rows = (await db`
+    SELECT manifest_json FROM tenant_projects
+    WHERE tenant_id = ${tenantId} AND COALESCE(manifest_json->>'name', project) = ${name}
+    LIMIT 1
+  `) as Array<{ manifest_json: Record<string, unknown> | null }>;
+  const manifest = rows[0]?.manifest_json;
   return {
-    settings: deriveSettings(r?.manifest_json ?? {}, Date.now()),
+    settings:
+      !manifest && opts.founder ? founderSettings(Date.now()) : deriveSettings(manifest ?? {}, Date.now()),
     version: 0,
     source: "derived",
     updated_at: null,
@@ -274,4 +290,28 @@ export async function saveConsent(
       if (!(err instanceof StaleSettingsError) || attempt === 1) throw err;
     }
   }
+}
+
+export type SettingsChangeLine = {
+  at: string;
+  by: string;
+  path: string;
+  before: unknown;
+  after: unknown;
+};
+
+/** The last changes to a project's settings, newest first. */
+export async function loadSettingsHistory(
+  db: Sql,
+  tenantId: string,
+  name: string,
+  limit = 10,
+): Promise<SettingsChangeLine[]> {
+  const rows = (await db`
+    SELECT at, by, path, before, after FROM project_settings_changes
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${name}
+    ORDER BY at DESC, id DESC
+    LIMIT ${limit}
+  `) as Array<{ at: unknown; by: string; path: string; before: unknown; after: unknown }>;
+  return rows.map((r) => ({ at: iso(r.at) ?? "", by: r.by, path: r.path, before: r.before, after: r.after }));
 }

@@ -43,7 +43,12 @@ CONSENT: dict[ConsentState, str] = {
     "paused": "Paused. The crew still reviews and reports, and does not merge.",
 }
 
-NOT_SET_UP = "Not set up yet. Until you choose, every merge and plan comes to you."
+NOT_SET_UP = "Not saved yet. These follow your project's current setup until you change one."
+
+# Shown when the platform switch MINIONS_AUTONOMY is off.
+AUTONOMY_OFF = (
+    "Autonomous merges are off across Minions right now; your setting applies when they are on."
+)
 
 RISK: dict[str, str] = {"low": "low risk", "medium": "medium risk", "high": "high risk"}
 
@@ -75,6 +80,7 @@ def wording_document() -> dict[str, object]:
         "direction": dict(DIRECTION),
         "consent": dict(CONSENT),
         "not_set_up": NOT_SET_UP,
+        "autonomy_off": AUTONOMY_OFF,
         "risk": dict(RISK),
         "consent_days": CONSENT_DAYS,
     }
