@@ -117,6 +117,10 @@ class QuestionRecord(BaseModel):
     kind: Literal["sprint_goal"] | None = None
     goal_sprint: int | None = None
     war_room_escalated_at: datetime | None = None
+    # question-overlays D2: the work this question holds up, and only that
+    # ("pr:<url>", "decision:<id>", "sprint_goal:<n>", "direction:<id>",
+    # "nothing"). Older records: see ``questions.ask.blocks_of``.
+    blocks: str | None = None
 
     @property
     def live(self) -> bool:

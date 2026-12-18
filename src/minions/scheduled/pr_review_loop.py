@@ -704,7 +704,6 @@ def _escalate_review_round(
     """File ONE Question Record + post a handoff comment when the review-round
     cap is exceeded. Modeled on ``pr_owner_sweep._escalate``.
     """
-    from minions.models.question import QuestionRecord, QuestionStatus
 
     feedback_lines = [
         f"- {r.display_name} ({r.role}): {r.summary or '(no summary)'}"
@@ -712,11 +711,20 @@ def _escalate_review_round(
         if r.status == "changes_requested"
     ] or ["- (no per-reviewer summaries available)"]
 
-    question = QuestionRecord(
+    from minions.questions.ask import ask, blocks_decision, blocks_pr
+
+    question = ask(
         project=record.project,
         asker_role="pr_review_loop",
-        asker_agent_id=f"pr_review_loop@{record.project}",
-        target_role="operator",
+        why=(
+            "The crew's reviewers and the engineer have not converged; another automatic "
+            "round is unlikely to help."
+        ),
+        default=(
+            "Nothing merges. The PR stays open, the Product Owner decides at the deadline "
+            "what to do with it, and you're told."
+        ),
+        blocks=(blocks_pr(record.pr_url) if record.pr_url else blocks_decision(record.decision_id)),
         question=(
             f"PR {record.pr_url} — crew reviewers still requesting changes "
             f"after {MAX_REVIEW_ROUNDS_PER_PR} engineer-response rounds. "
@@ -734,9 +742,7 @@ def _escalate_review_round(
         ),
         related_decision_id=record.decision_id,
         related_pr_url=record.pr_url,
-        status=QuestionStatus.ESCALATED,
-        escalated_at=datetime.now(tz=UTC),
-        escalation_reason="review_round cap exceeded",
+        escalate="review_round cap exceeded",
     )
     if dry_run or questions_store is None:
         return str(question.id)

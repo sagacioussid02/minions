@@ -340,9 +340,8 @@ def _escalate_blocked_run(
     """
     if questions_store is None:
         return
-    from datetime import UTC, datetime
-
-    from minions.models.question import QuestionRecord, QuestionStatus
+    from minions.models.question import QuestionStatus
+    from minions.questions.ask import ask, blocks_decision
 
     try:
         for q in questions_store.list_by_status(QuestionStatus.ESCALATED):
@@ -361,11 +360,10 @@ def _escalate_blocked_run(
                 return
         title = f" ({task.title})" if task is not None else ""
         questions_store.save(
-            QuestionRecord(
+            ask(
                 project=decision.project,
                 asker_role="engineer_guardrail",
                 asker_agent_id=f"engineer@{decision.project}",
-                target_role="operator",
                 question=(
                     f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
                     "Edit the plan so the claim holds, or tell the crew to drop it."
@@ -375,10 +373,14 @@ def _escalate_blocked_run(
                     "A guardrail stopped the engineer before any code changed; "
                     "the sprint's work stays parked until the plan is fixed or dropped."
                 ),
+                default=(
+                    "Nothing in the repository changes and this sprint's blocked work stays "
+                    "parked. At the deadline the Product Owner decides how to go on, and "
+                    "you're told. Other work goes on."
+                ),
+                blocks=blocks_decision(decision.id),
                 related_decision_id=decision.id,
-                status=QuestionStatus.ESCALATED,
-                escalated_at=datetime.now(tz=UTC),
-                escalation_reason="a guardrail blocked the sprint's work",
+                escalate="a guardrail blocked the sprint's work",
                 authority="owner",
             )
         )

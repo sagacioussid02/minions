@@ -35,7 +35,6 @@ from minions.crews.branch_update import BranchUpdate, llm_resolver, update_branc
 from minions.crews.engineer import EngineerResult, run_engineer_crew
 from minions.crews.engineer_runs_store import EngineerRunRecord, EngineerRunStore
 from minions.models.manifest import Manifest, load_active_manifests
-from minions.models.question import QuestionRecord, QuestionStatus
 from minions.notify.base import Notifier
 
 if TYPE_CHECKING:
@@ -508,11 +507,20 @@ def _escalate(
 ) -> str:
     """File ONE Question Record + post the handoff comment on the PR."""
     owner = _resolve_owner(record, manifest)
-    question = QuestionRecord(
+    from minions.questions.ask import ask, blocks_pr
+
+    question = ask(
         project=record.project,
         asker_role="pr_owner_sweep",
-        asker_agent_id=f"pr_owner_sweep@{record.project}",
-        target_role="operator",
+        why=(
+            f"The PR's engineer has used all {manifest.flow_control.max_retries_per_pr} "
+            "attempts to fix it; the crew will not try again on its own."
+        ),
+        default=(
+            "Nothing merges. The PR stays open, the Product Owner decides at the deadline "
+            "what to do with it, and you're told."
+        ),
+        blocks=blocks_pr(record.pr_url or ""),
         question=(
             f"PR {record.pr_url} ({failure}) — owner {owner} hit "
             f"max_retries_per_pr={manifest.flow_control.max_retries_per_pr}. "
@@ -533,9 +541,7 @@ def _escalate(
         ),
         related_decision_id=None,
         related_pr_url=record.pr_url,
-        status=QuestionStatus.ESCALATED,
-        escalated_at=datetime.now(tz=UTC),
-        escalation_reason=f"reached max_retries_per_pr after {failure}",
+        escalate=f"reached max_retries_per_pr after {failure}",
     )
     if dry_run:
         # Don't write or notify; report what we WOULD have done.
