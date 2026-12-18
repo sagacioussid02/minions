@@ -532,7 +532,12 @@ def run_weekly_planning(
                             tenant_id=manifest.tenant_id,
                             extra={
                                 "sprint_number": sprint_number,
-                                "dropped": [d[:200] for d in nothing.dropped[:8]],
+                                # #488: the per-item verdicts are the record's
+                                # point — carry them whole (item + its named
+                                # contradiction) so the feed can list them
+                                # instead of guessing at bundled causes.
+                                "dropped": [d[:500] for d in nothing.dropped[:20]],
+                                "dropped_total": len(nothing.dropped),
                             },
                         ),
                         path=activity_log_path,
