@@ -41,6 +41,28 @@ export function WorkList({ work }: { work: WorkLine[] }) {
           {w.detail && (
             <div className="mt-0.5 text-xs leading-5 text-[var(--text-muted)]">{w.detail}</div>
           )}
+          {w.requirements.length > 0 && (
+            <ul className="mt-1 flex flex-wrap gap-1.5 text-[11px]" aria-label="Merge requirements">
+              {w.requirements.map((r) => (
+                <li
+                  key={r.name}
+                  title={r.detail}
+                  className={`rounded border border-[var(--line)] px-1.5 py-0.5 ${
+                    r.met === true
+                      ? "text-emerald-600"
+                      : r.met === false
+                        ? "text-rose-600"
+                        : "text-[var(--text-muted)]"
+                  }`}
+                >
+                  {r.met === true ? "✓" : r.met === false ? "✗" : "…"} {r.label}
+                  <span className="sr-only">
+                    {r.met === true ? " met" : r.met === false ? " not met" : " pending"}: {r.detail}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="mt-0.5 flex flex-wrap gap-x-2 text-[11px] text-[var(--text-muted)]">
             <span>{KIND[w.kind]}</span>
             <span>{w.project}</span>

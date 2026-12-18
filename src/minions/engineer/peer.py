@@ -123,6 +123,7 @@ def answer_design_questions(
                     answered_by=f"principal_engineer@{record.project}",
                 )
             )
+            record.design_answered_ids.append(qid)
     return answered
 
 

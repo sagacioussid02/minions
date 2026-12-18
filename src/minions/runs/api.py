@@ -166,6 +166,10 @@ class RunHandle:
     def note(self, text: str, **detail: Any) -> None:
         self._event(self._last_step, "note", text=text, **detail)
 
+    def mark(self, step: str, text: str, **detail: Any) -> None:
+        """A note on a named step, without starting or finishing it."""
+        self._event(step, "note", text=text, **detail)
+
     def retried(self, failure: Failure) -> None:
         """An attempt failed and will be tried again: recorded, not overwritten."""
         self._event(failure.step, "retried", failure=failure.model_dump(mode="json"))
