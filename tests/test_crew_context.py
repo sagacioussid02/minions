@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from minions.autonomy.risk import MAX_FILES, MAX_LINES
 from minions.crew_context.build import ContextSources, build_context
+from minions.crew_context.lines import CREW_WORDS
 from minions.crew_context.model import SECTION_ORDER, render
 from minions.crew_context.rules import ESCALATION, document
 from minions.direction.model import DirectionRecord, ProjectDirection
@@ -17,7 +18,6 @@ from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_manifest
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.settings.model import Permissions, ProjectSettings, StoredSettings, TeamSettings
-from minions.settings.wording import MERGE
 from tests.test_direction_model import body
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -107,7 +107,7 @@ def test_the_three_questions_are_answered_by_the_stored_records() -> None:
     text = render(build_context(TID, m, _sources(m)))
     assert "Sprint 3: Ship billing" in text
     assert "The goal was confirmed by the owner." in text
-    assert f"Merges: {MERGE['crew_low']}." in text
+    assert CREW_WORDS["merge"]["crew_low"] in text
     assert "(from project settings v7)" in text
     assert "Design or technical approach: Ask the Principal Engineer" in text
 
@@ -177,3 +177,20 @@ def test_the_web_copy_matches() -> None:
     #   PYTHONPATH=src python -c "import json; from minions.crew_context.rules import document as d;
     #   print(json.dumps(d(), indent=2))" > web/lib/generated/crew-context.json
     assert json.loads(GENERATED.read_text()) == document()
+
+
+def test_the_crew_wording_covers_every_setting_value() -> None:
+    from typing import get_args
+
+    from minions.settings.model import (
+        ConsentState,
+        DirectionPermission,
+        MergePermission,
+        SprintPlanPermission,
+    )
+
+    for key, lit in [
+        ("merge", MergePermission), ("consent", ConsentState),
+        ("sprint_plans", SprintPlanPermission), ("direction", DirectionPermission),
+    ]:  # fmt: skip
+        assert set(CREW_WORDS[key]) == set(get_args(lit)), key

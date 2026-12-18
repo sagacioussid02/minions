@@ -71,6 +71,7 @@ def escalation_lines() -> list[str]:
 
 def document() -> dict[str, object]:
     """The fixed text the web reads (``web/lib/generated/crew-context.json``)."""
+    from minions.crew_context.lines import CREW_WORDS, GOAL_SOURCE_WORDS, HIGH_RISK, sample
     from minions.crew_context.model import LINE_CAPS, SECTION_ORDER, TITLES
 
     return {
@@ -79,4 +80,8 @@ def document() -> dict[str, object]:
         "caps": dict(LINE_CAPS),
         "risk": risk_lines(),
         "escalation": escalation_lines(),
+        "goal_source": dict(GOAL_SOURCE_WORDS),
+        "words": CREW_WORDS,
+        "high_risk": HIGH_RISK,
+        "sample": sample(),
     }

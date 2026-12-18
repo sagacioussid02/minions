@@ -43,5 +43,159 @@
     "Approving a sprint plan or the project direction: By the permissions above; the owner approves what they keep.",
     "Protected changes (secrets, CI, migrations) and budget: Always the owner.",
     "A question for the owner: Asked with a default and a deadline; unrelated work goes on. If the deadline passes, the PO decides low and medium risk, and the rest goes back to the owner."
-  ]
+  ],
+  "goal_source": {
+    "owner": "set by the owner",
+    "confirmed": "confirmed by the owner",
+    "unconfirmed": "not confirmed: chosen by the CTO, PO and PE"
+  },
+  "words": {
+    "merge": {
+      "owner_only": "You merge nothing; the owner merges every pull request.",
+      "crew_low": "The crew may merge low-risk pull requests; the owner merges the rest.",
+      "crew_low_medium": "The crew may merge low- and medium-risk pull requests; the owner merges the rest."
+    },
+    "consent": {
+      "none": "Consent to merge has not been given: review and report, never merge.",
+      "active": "Consent to merge is active; the owner is told about every merge.",
+      "expired": "Consent to merge has run out: review and report, never merge.",
+      "paused": "Consent to merge is paused: review and report, never merge."
+    },
+    "sprint_plans": {
+      "owner_approves": "The owner approves every sprint plan.",
+      "within_policy": "Plans within policy go ahead; the owner approves features."
+    },
+    "direction": {
+      "owner_approves": "The owner approves the project direction."
+    }
+  },
+  "high_risk": "High-risk pull requests always go to the owner.",
+  "sample": {
+    "inputs": {
+      "project": "demo",
+      "dossier": {
+        "published": true,
+        "markdown": "# Purpose\n\n- A small library that rounds money correctly.\n# Functional requirements\n- Round half-even by default.\n# Non-functional requirements\n* No dependencies."
+      },
+      "permissions": {
+        "merge": "crew_low",
+        "sprint_plans": "owner_approves",
+        "direction": "owner_approves",
+        "issues": {
+          "auto_approve": [
+            {
+              "cls": "bug",
+              "max_risk": "low"
+            }
+          ],
+          "never_auto_approve": [
+            {
+              "cls": "db_migration"
+            }
+          ]
+        },
+        "consent": null
+      },
+      "consent": "none",
+      "goal": {
+        "sprint": 5,
+        "goal": "Ship rounding modes",
+        "goal_source": "confirmed",
+        "milestone": "Solid core"
+      },
+      "plan": {
+        "vision": "Money that adds up.",
+        "starts_at_sprint": 4,
+        "milestones": [
+          {
+            "name": "Solid core",
+            "theme": "Correct rounding",
+            "sprints": [
+              1,
+              3
+            ]
+          },
+          {
+            "name": "Adoption",
+            "theme": "Docs and examples",
+            "sprints": [
+              4,
+              7
+            ]
+          }
+        ]
+      },
+      "team": {
+        "preset": "lean",
+        "engineers": 2,
+        "manager": false,
+        "security": true,
+        "ui_healthchecker": false
+      },
+      "names": {
+        "engineer@demo": "Ada",
+        "product_owner@demo": "Lin"
+      },
+      "learning": [
+        {
+          "fact": "Tests run with pytest -q.",
+          "role": "engineer",
+          "confidence": "high",
+          "created_at": "2026-12-01T00:00:00+00:00"
+        },
+        {
+          "fact": "CI is slow on Mondays.",
+          "role": "qa_engineer",
+          "confidence": "low",
+          "created_at": "2026-12-09T00:00:00+00:00"
+        },
+        {
+          "fact": "The PO prefers small PRs.",
+          "role": "product_owner",
+          "confidence": "medium",
+          "created_at": "2026-12-05T00:00:00+00:00"
+        }
+      ]
+    },
+    "lines": {
+      "dossier": [
+        "Kept in the repository at PROJECT_DOSSIER.md.",
+        "Purpose: A small library that rounds money correctly.",
+        "Functional requirements: Round half-even by default.",
+        "Non-functional requirements: No dependencies."
+      ],
+      "permissions": [
+        "The crew may merge low-risk pull requests; the owner merges the rest. High-risk pull requests always go to the owner.",
+        "Consent to merge has not been given: review and report, never merge.",
+        "The owner approves every sprint plan.",
+        "The owner approves the project direction.",
+        "Issues filed ready without the owner: bug up to low risk.",
+        "Issues that always go to the owner: db_migration."
+      ],
+      "goal": [
+        "Sprint 5: Ship rounding modes",
+        "The goal was confirmed by the owner.",
+        "It serves the milestone 'Solid core'."
+      ],
+      "plan": [
+        "Vision: Money that adds up.",
+        "Solid core (sprints 4 to 6): Correct rounding",
+        "Adoption (sprints 7 to 10): Docs and examples"
+      ],
+      "crew": [
+        "Lin, Product Owner",
+        "Principal Engineer",
+        "Ada, Engineer",
+        "Engineer",
+        "QA Engineer (shared across the owner's projects)",
+        "Auditor (shared across the owner's projects)",
+        "Security (shared across the owner's projects)",
+        "No Engineering Manager on this team: the Principal Engineer does that work."
+      ],
+      "knowledge": [
+        "The PO prefers small PRs. (product_owner)",
+        "Tests run with pytest -q. (engineer)"
+      ]
+    }
+  }
 }

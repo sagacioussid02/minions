@@ -9,11 +9,11 @@ import pytest
 from minions.agents.roster import build_named_agent
 from minions.crew_context import runtime
 from minions.crew_context.build import build_context
+from minions.crew_context.lines import CREW_WORDS
 from minions.crew_context.model import render
 from minions.crews.factory import make_crewai_agent
 from minions.models.roles import Role
 from minions.settings.model import TeamSettings
-from minions.settings.wording import MERGE
 from tests.test_crew_context import TID, _manifest, _sources
 
 
@@ -44,7 +44,7 @@ def test_any_agent_answers_the_three_questions_from_the_records(context: Any) ->
     for role in (Role.ENGINEER, Role.PRODUCT_OWNER, Role.PRINCIPAL):
         text = _backstory(role, "demo")
         assert "Sprint 3: Ship billing" in text
-        assert f"Merges: {MERGE['crew_low']}." in text
+        assert CREW_WORDS["merge"]["crew_low"] in text
         assert "Design or technical approach: Ask the Principal Engineer" in text
 
 
