@@ -134,6 +134,11 @@ initiative_app = typer.Typer(
 app.add_typer(initiative_app, name="initiative")
 launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
 app.add_typer(launch_app, name="launch")
+settings_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project settings: what the crew may do without the owner.",
+)
+app.add_typer(settings_app, name="settings")
 direction_app = typer.Typer(
     no_args_is_help=True,
     help="Project direction: baselines, what changed, and the crew's direction.",
@@ -5509,3 +5514,34 @@ def initiative_signals(
 
 if __name__ == "__main__":
     app()
+
+
+@settings_app.command("backfill")
+def settings_backfill(
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="Report only (default). --no-dry-run writes."
+    ),
+) -> None:
+    """Write each project's settings from its manifest, once (project-settings D6).
+
+    Projects that already have settings are left alone. Founder projects get
+    crew merges for low and medium risk: high-risk PRs then come to the owner.
+    Prints counts only, never project names.
+    """
+    from minions.settings.backfill import run_backfill
+
+    founder = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None
+    report = run_backfill(
+        load_active_manifests(PROJECTS_DIR).values(),
+        make_settings_store(),
+        founder_tenant_id=founder,
+        dry_run=dry_run,
+    )
+    for line in report.lines():
+        typer.echo(line)
+    for err in report.errors[:5]:
+        typer.echo(f"  error: {err}", err=True)
+    if not founder:
+        typer.echo("  note: MINIONS_FOUNDER_TENANT_ID is unset, so founder projects were skipped.")
+    if report.errors:
+        raise typer.Exit(1)
