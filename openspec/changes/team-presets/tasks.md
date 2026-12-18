@@ -23,7 +23,7 @@ One PR per task, each based on `main`. Commit titles start with
   - `listActiveAgents` and `queries-asof` map activity to seats.
   - Shared seats shown once.
   - Site Sentry's activity under the UI Healthchecker seat when the team has it.
-- [ ] **4. Team panel and overlay.** Project page panel (seats, shared marks, preset,
+- [x] **4. Team panel and overlay.** Project page panel (seats, shared marks, preset,
   former crew); overlay with preset cards, engineers stepper and toggles; saves through
   `/api/settings`.
 - [ ] **5. Hello.**
