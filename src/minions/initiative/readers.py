@@ -85,13 +85,15 @@ def dossier_reader(
     row-level security picks this tenant's row when two share a project name."""
 
     def read() -> str | None:
+        from minions.dossiers.accepted import accepted_dossier
+
         if has_database_url():
             from minions.db.connection import tenant_scope
 
             with tenant_scope(tenant_id):
-                draft = store.latest_merged(project)
+                draft = accepted_dossier(store, project)
         else:
-            draft = store.latest_merged(project)
+            draft = accepted_dossier(store, project)
         return draft.markdown if draft is not None else None
 
     return read
