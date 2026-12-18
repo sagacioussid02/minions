@@ -8,7 +8,7 @@
  *
  * onboarding-v2 D1/D2: the steps are repos → projects → storage → team →
  * permissions → about. A step is only shown once the task that builds it is
- * in (`ENABLED_STEPS`); its rank is fixed from the start so rows written
+ * in (`ENABLED_STEPS`; team since team-presets task 6); its rank is fixed from the start so rows written
  * today keep their place. Rows from before v2 say `manifest` or `dossier`;
  * they are read as `projects` and `about` (no data migration).
  */
@@ -49,11 +49,12 @@ export const LEGACY_STEPS: Record<string, OnboardingStep> = {
   dossier: "about",
 };
 
-/** The steps shown today. Team turns on with `team-presets`. */
+/** The steps shown today. Team is on since `team-presets` task 6. */
 export const ENABLED_STEPS: readonly WizardStep[] = [
   "repos",
   "projects",
   "storage",
+  "team",
   "permissions",
   "about",
 ];

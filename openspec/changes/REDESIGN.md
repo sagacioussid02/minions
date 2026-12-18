@@ -20,11 +20,11 @@ Design goals, in priority order:
 |---|---|---|---|
 | 0 | `run-records` | Cross-cutting: run records, machinery-first failures, spend per run, one source of truth | Done |
 | 0 | `project-settings` | R10 (permissions as data), and the R15 risk gate's stored permission | Done (org repo port open) |
-| 1 | `onboarding-v2` | R1 (kept), R3 (default storage shown as a choice), R5 step, R10 step, resumable flow | Done except the team step (turns on with `team-presets`) |
+| 1 | `onboarding-v2` | R1 (kept), R3 (default storage shown as a choice), R5 step, R10 step, resumable flow | Done |
 | 1 | `dossier-at-onboarding` | R7, R8: dossier at onboarding, working agreements, dossier PR merges on approval | Done |
 | 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8; the sprint goal flow | Done except tasks 4 and 5 (parked) |
 | 1 | `sprint-audit` | Every sprint must have merged PRs with meaningful changes; the Auditor validates each sprint | Done |
-| 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | Spec written |
+| 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | Done |
 | 2 | `crew-context` | R11: one shared context bundle built from stored records | |
 | 2 | `question-overlays` | R10: non-blocking overlays, each question scoped to the work it blocks | |
 | 3 | `engineer-loop` | R12, R13, R14, R15: peer review, design questions to the PE, QA gating, self-verification | |
