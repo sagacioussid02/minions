@@ -801,6 +801,7 @@ def run_pr_review_loop(
     tenant_id: str | None = None,
     settings_store: Any = None,
     design_answerer: DesignAnswerer | None = None,
+    learning_store: Any = None,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -1018,6 +1019,20 @@ def run_pr_review_loop(
                     )
                     reviewer.comment_posted_at = datetime.now(tz=UTC)
                     comments_posted += 1
+                    if learning_store is not None and not dry_run:
+                        # engineer-learning D1: the author's seat learns from it.
+                        from minions.learning.reviews import capture_review
+
+                        try:
+                            capture_review(
+                                learning_store,
+                                record=record,
+                                reviewer=reviewer,
+                                verdict=review.verdict,
+                                summary=review.summary,
+                            )
+                        except Exception:  # noqa: BLE001 - learning never breaks the review
+                            logger.warning("could not capture the review", exc_info=True)
                     if review.design_question and questions_store is not None and not dry_run:
                         from minions.engineer.peer import file_design_question
 

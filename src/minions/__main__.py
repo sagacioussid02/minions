@@ -2777,6 +2777,7 @@ def worker(
         from minions.autonomy.postmerge import watch_merges
         from minions.autonomy.review import shadow_pass
         from minions.crews.engineer import branch_has_operator_commits
+        from minions.learning.store_factory import make_agent_learning_store
         from minions.scheduled import run_pr_review_loop
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
@@ -2824,6 +2825,7 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             allow_merge=False,
             tenant_id=tenant,
+            learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
         )
 
         def _risk(decision_id: str) -> str:
@@ -5129,6 +5131,7 @@ def cron_pr_review_loop(
     from contextlib import suppress
 
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.learning.store_factory import make_agent_learning_store
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_pr_review_loop
     from minions.settings.store_factory import make_settings_store
@@ -5150,6 +5153,7 @@ def cron_pr_review_loop(
         api_key=api_key,
         questions_store=make_question_store(QUESTIONS_PATH),
         settings_store=make_settings_store(),
+        learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
     )
 
     rprint(
