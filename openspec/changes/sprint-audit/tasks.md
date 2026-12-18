@@ -5,7 +5,7 @@ One PR per task, each based on `main`. Commit titles start with
 
 - [x] **0. Migration** `0048_phase1.sql` (shared with `dossier-at-onboarding` task 0): the table,
   RLS, grants, SCOPED_TABLES.
-- [ ] **1. Rules.** `sprint_audit/rules.py`: ignored paths, `meaningful`, whitespace-only
+- [x] **1. Rules.** `sprint_audit/rules.py`: ignored paths, `meaningful`, whitespace-only
   check, trace, the verdict rules, reasons in words. Pure, with edge tests at each
   threshold and the oversold-description case.
 - [ ] **2. Store.** 3-file store (insert only, latest per project, by decision).
