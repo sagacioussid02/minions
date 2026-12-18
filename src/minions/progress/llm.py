@@ -14,6 +14,7 @@ def summary_call(*, tenant_id: str, project: str) -> Call:
     from crewai import LLM
 
     from minions.cost import clear_attribution, set_attribution
+    from minions.crew_context.runtime import with_context
     from minions.llm import _temperature_kwargs
     from minions.llm_failover import build_failover_llm, load_config
     from minions.models.roles import Role, resolve_model_id
@@ -37,7 +38,7 @@ def summary_call(*, tenant_id: str, project: str) -> Call:
             role=Role.DOCUMENTATION_ENGINEER.value, tenant_id=tenant_id,
         )  # fmt: skip
         try:
-            payload: Any = messages
+            payload: Any = with_context(messages, tenant_id=tenant_id, project=project)
             return str(llm.call(payload))
         finally:
             clear_attribution()
