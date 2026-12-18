@@ -1096,6 +1096,7 @@ def run_pr_review_loop(
                         )
                         outcome_status = "handoff"
 
+                permit: Permit | None = None
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
@@ -1155,6 +1156,11 @@ def run_pr_review_loop(
                                 outcome_status = "handoff"
                     else:
                         outcome_status = "reviewed"
+
+                _record_requirements(
+                    record, head_sha=head_sha, mode=loop_mode, permit=permit,
+                    held=_held(held, record),
+                )  # fmt: skip
 
                 if not dry_run:
                     engineer_runs_store.update(record)
@@ -1224,6 +1230,31 @@ def _verification_blocks(record: EngineerRunRecord, head_sha: str | None, mode: 
         return False
     record.merge_blocked_reason = reason
     return True
+
+
+def _record_requirements(
+    record: EngineerRunRecord,
+    *,
+    head_sha: str | None,
+    mode: str,
+    permit: Permit | None,
+    held: bool,
+) -> None:
+    """engineer-loop D3: what the PR needs to merge and what it waits on, on
+    the run record. In shadow, what the new gates would block."""
+    from minions.engineer import requirements as req
+
+    reqs = req.merge_requirements(
+        record,
+        head_sha=head_sha,
+        mode=mode,
+        permit=(permit.allowed, permit.reason) if permit is not None else None,
+    )
+    record.requirements = [r.as_dict() for r in reqs]
+    merged = record.review_status == "merged" or record.pr_state == "merged"
+    record.waiting_on = None if merged else req.waiting_on(reqs, held=held)
+    if mode == "shadow":
+        record.shadow_would_block = req.shadow_would_block(reqs)
 
 
 def _held(held: set[str], record: EngineerRunRecord) -> bool:
