@@ -44,6 +44,7 @@ const SCOPED_TABLES = [
   "run_events",
   "project_settings",
   "project_settings_changes",
+  "sprint_audits",
 ];
 
 // Scan every TypeScript file under app/ and lib/. The guard used to list

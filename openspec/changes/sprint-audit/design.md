@@ -12,7 +12,7 @@ sprint_audits(
   closed_by text NOT NULL,           -- 'all_tasks_ended' | 'next_plan_approved'
   rules_version text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (tenant_id, decision_id)
+  UNIQUE (tenant_id, decision_id, rules_version)
 )
 ```
 
