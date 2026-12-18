@@ -20,6 +20,7 @@ Design parallels ``scheduled/execute_approved.py``:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -38,8 +39,11 @@ from minions.models.manifest import Manifest, load_active_manifests
 from minions.notify.base import Notifier
 
 if TYPE_CHECKING:
+    from minions.conflicts.analyze import ConflictAnalysis
     from minions.github.client import GitHubClient
     from minions.questions.store_factory import QuestionStoreLike
+
+logger = logging.getLogger(__name__)
 
 
 FailureKind = Literal["ci_failure", "merge_conflict", "review_changes_requested"]
@@ -260,6 +264,7 @@ def _process_one(
                     record=record,
                     manifest=manifest,
                     github=github,
+                    questions_store=questions_store,
                     engineer_runs_store=engineer_runs_store,
                     notifier=notifier,
                     api_key=api_key,
@@ -414,8 +419,11 @@ def _resolve_conflict(
     dry_run: bool,
     cost_log_path: Path | None,
     branch_updater: BranchUpdater,
+    questions_store: QuestionStoreLike | None = None,
 ) -> OwnerSweepOutcome:
-    """Merge the default branch into the PR, or tell the owner why not."""
+    """Merge the default branch into the PR, or tell the owner why not. Either
+    way the PR says what conflicted, why, and what resolving it solves
+    (engineer-conflicts D2, D3)."""
 
     def outcome(status: OutcomeStatus, reason: str | None) -> OwnerSweepOutcome:
         return OwnerSweepOutcome(
@@ -449,6 +457,11 @@ def _resolve_conflict(
     if update.status == "up_to_date":
         return outcome("healthy", "already up to date; GitHub has not recomputed yet")
 
+    from minions.conflicts.analyze import gather
+
+    analysis = gather(github, update)
+    record.conflict_analysis = analysis.render() if analysis else None
+
     if update.status == "needs_owner":
         record.conflict_blocked_key = update.key
         body = (
@@ -457,6 +470,12 @@ def _resolve_conflict(
             "Nothing was pushed. Your choices: fix the conflict yourself, or "
             "close this PR and the work goes back into planning."
         )
+        if analysis is not None:
+            body += "\n\n" + analysis.render()
+        if questions_store is not None:
+            record.conflict_question_id = _ask_about_conflict(
+                record, update.reason, analysis, questions_store
+            )
         with suppress(Exception):
             github.comment_on_pull_request(number=record.pr_number or 0, body=body)
         with suppress(Exception):
@@ -478,6 +497,10 @@ def _resolve_conflict(
     engineer_runs_store.update(record)
 
     body = f"🤖 **Merged `{update.base}` into this PR.** The conflict is gone."
+    if analysis is not None:
+        record.conflict_resolved_sha = update.commit_sha or update.key
+        engineer_runs_store.update(record)
+        body += "\n\n" + analysis.render()
     if update.resolved_files:
         record.owner_must_merge = True
         engineer_runs_store.update(record)
@@ -488,6 +511,44 @@ def _resolve_conflict(
     with suppress(Exception):
         github.comment_on_pull_request(number=record.pr_number or 0, body=body)
     return outcome("retried", f"merged {update.base} into the branch")
+
+
+def _ask_about_conflict(
+    record: EngineerRunRecord,
+    reason: str | None,
+    analysis: ConflictAnalysis | None,
+    questions_store: QuestionStoreLike,
+) -> str | None:
+    """The owner's question for a conflict the crew could not resolve, carrying
+    the analysis (engineer-conflicts D3). Never breaks the sweep."""
+    from minions.questions.ask import ask, blocks_pr
+
+    why = analysis.what() + " " + analysis.why() if analysis else ""
+    try:
+        q = ask(
+            project=record.project,
+            asker_role="pr_owner_sweep",
+            asker_agent_id=record.owner_agent_id,
+            question=(
+                "This PR conflicts with main and the crew could not resolve it safely. "
+                "Resolve it yourself, or close it?"
+            ),
+            why=(why.strip() or "The crew could not merge main into the PR.")
+            + (f" It stopped because {reason}." if reason else ""),
+            default=(
+                "The PR stays open and does not merge; the Product Owner decides at the "
+                "deadline whether to close it"
+            ),
+            blocks=blocks_pr(record.pr_url or ""),
+            context=analysis.render() if analysis else reason,
+            related_pr_url=record.pr_url,
+            related_decision_id=record.decision_id,
+        )
+        questions_store.save(q)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not file the conflict question", exc_info=True)
+        return None
+    return str(q.id)
 
 
 # ---------------------------------------------------------------------------

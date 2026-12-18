@@ -111,6 +111,10 @@ class EngineerRunRecord(BaseModel):
     # engineer-loop D3: what the PR needs to merge, and what it waits on.
     requirements: list[dict[str, Any]] = Field(default_factory=list)
     waiting_on: str | None = None
+    # engineer-conflicts D2/D3: the last conflict's analysis, and how it ended.
+    conflict_analysis: str | None = None
+    conflict_resolved_sha: str | None = None
+    conflict_question_id: str | None = None
 
     # Set once the QA crew has posted a review comment on the PR.
     qa_review_posted_at: datetime | None = None
