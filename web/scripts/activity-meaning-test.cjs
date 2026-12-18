@@ -151,7 +151,12 @@ test("headline falls back to prettied roles, and a crew that is its own agent is
   });
   const g = groupOf(events);
   const headline = grouping.runHeadline(g, { labelFor: prettyLabelFor, nowMs: BASE });
-  assert.equal(headline.text, "Security Champion @ Demo — worked for under a second");
+  // #487: this start/finish pair recorded nothing in between, so it is
+  // not work — the instant-run wording is pinned in instant-runs-487-test.
+  assert.equal(
+    headline.text,
+    "Security Champion @ Demo — ended in under a second — no work recorded",
+  );
 });
 
 test("a live run claims no duration — it says when it started", () => {
@@ -311,13 +316,14 @@ test("rendered feed: a decision-linked run names its agents and links its Decisi
   assert.match(html, />Decision</);
 });
 
-test("rendered feed: a sub-second run reads 'under a second', never 'instant'", () => {
+test("rendered feed: a sub-second run with nothing recorded is not work (#487)", () => {
   const River = loadRiver();
   const events = crewRun(20, "run-2", BASE - 600_000, 400, {
     crew: "security_champion",
     agents: ["security_champion"],
   });
   const html = renderToStaticMarkup(React.createElement(River, { initial: events }));
-  assert.match(html, /worked for under a second/);
+  assert.match(html, /ended in under a second — no work recorded/);
+  assert.ok(!html.includes("worked for"));
   assert.ok(!html.includes("instant"));
 });

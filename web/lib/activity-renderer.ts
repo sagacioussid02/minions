@@ -238,6 +238,11 @@ export function describe(e: ActivityEvent): string {
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} updated the launch budget`;
     }
+    case "crew_hello": {
+      // team-presets D6: the member's own intro, composed from stored fields.
+      const line = e.payload?.["intro"];
+      return typeof line === "string" && line ? line : `${who} joined the team`;
+    }
     case "launch_sprint_closed": {
       // The crew's own summary line (built from task and PR facts, never a model).
       const line = e.payload?.["summary"];

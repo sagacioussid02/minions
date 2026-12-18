@@ -9,6 +9,7 @@ import {
   type CrewIntro,
 } from "@/lib/meet-the-crew";
 import { prettyRole } from "@/lib/roles";
+import { crewToShow } from "@/lib/team-hello";
 
 /**
  * "Meet your crew" (owner direction, Dec 16, 2026): one overlay that
@@ -25,11 +26,17 @@ import { prettyRole } from "@/lib/roles";
 export function MeetTheCrew({
   members,
   tenantId,
+  hellos = [],
 }: {
   members: CrewIntro[];
   tenantId: string | null;
+  /** Recent hellos (team-presets D6): newcomers reopen the overlay. */
+  hellos?: Array<{ roster_key: string; at: string }>;
 }) {
   const [open, setOpen] = useState(false);
+  // Who the overlay lists: everyone, or only newcomers when it reopened for them.
+  const [shown, setShown] = useState<CrewIntro[]>(members);
+  const [newcomers, setNewcomers] = useState(false);
   const seenKey = meetCrewSeenKey(tenantId);
 
   const markSeen = () => {
@@ -41,15 +48,25 @@ export function MeetTheCrew({
     }
   };
 
-  // Auto-open once per tenant on the first Home load that has a crew.
+  // Auto-open once per tenant on the first Home load that has a crew, and
+  // again when members joined since it was last seen (only them).
   useEffect(() => {
-    let seen = false;
+    let seenAt: string | null = null;
     try {
-      seen = window.localStorage.getItem(seenKey) !== null;
+      seenAt = window.localStorage.getItem(seenKey);
     } catch {
-      seen = false;
+      seenAt = null;
     }
-    if (shouldAutoOpenCrewIntro(seen, members.length)) {
+    if (shouldAutoOpenCrewIntro(seenAt !== null, members.length)) {
+      setShown(members);
+      setOpen(true);
+      markSeen();
+      return;
+    }
+    const fresh = crewToShow(members, hellos, seenAt);
+    if (seenAt !== null && fresh.length > 0) {
+      setShown(fresh);
+      setNewcomers(true);
       setOpen(true);
       markSeen();
     }
@@ -70,6 +87,8 @@ export function MeetTheCrew({
   if (members.length === 0) return null;
 
   const openOverlay = () => {
+    setShown(members);
+    setNewcomers(false);
     setOpen(true);
     markSeen();
   };
@@ -103,8 +122,9 @@ export function MeetTheCrew({
                   Meet your crew
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-                  One crew works across all your projects. Here&apos;s
-                  everyone on it — say hello.
+                  {newcomers
+                    ? "New on your crew since you last looked."
+                    : "One crew works across all your projects. Here’s everyone on it — say hello."}
                 </p>
               </div>
               <button
@@ -118,7 +138,7 @@ export function MeetTheCrew({
               </button>
             </div>
             <ul className="divide-y divide-[var(--line)] overflow-y-auto px-5">
-              {members.map((m) => (
+              {shown.map((m) => (
                 <li key={m.agentId}>
                   <Link
                     href={`/hq/roster/${encodeURIComponent(m.agentId)}`}

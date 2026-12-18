@@ -88,7 +88,8 @@ the founder chooses.
 Seat ids are stable, so lowering engineers from 3 to 2 retires `engineer@p#2`:
 
 - Its profile, activity and transcripts stay.
-- It is listed under "Former crew" on the Team panel with the sprint it left.
+- It is listed under "Former crew" on the Team panel (a member with a stored profile on
+  the project whose seat the team no longer has).
 - A run in flight finishes. Work is assigned only to current seats (`seats_for`
   follows the team), so a retired seat gets nothing new.
 

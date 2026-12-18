@@ -18,8 +18,9 @@ import { StepRepos } from "@/components/onboard/StepRepos";
 import { StepProjects, type ProjectForm } from "@/components/onboard/StepProjects";
 import { StepAbout, type AboutAnswers } from "@/components/onboard/StepAbout";
 import { StepStorage } from "@/components/onboard/StepStorage";
+import { StepTeam } from "@/components/onboard/StepTeam";
 import { StepPermissions, type PermissionAnswers } from "@/components/onboard/StepPermissions";
-import type { StorageMode } from "@/lib/settings";
+import { normalizeTeam, type StorageMode, type TeamSettings } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Welcome to minions — set up" };
@@ -70,6 +71,15 @@ export default async function OnboardPage({
         .filter(([, m]) => m),
     ) as Record<string, StorageMode>;
     return <StepStorage projects={projects} saved={modes} furthest={furthest} />;
+  }
+  if (step === "team") {
+    const projects = await listProjects(tenant.tenant_id);
+    const teams = Object.fromEntries(
+      projects
+        .map((p) => [p.project, normalizeTeam(projectAnswers(payload, p.project, "team"))])
+        .filter(([, t]) => t),
+    ) as Record<string, TeamSettings>;
+    return <StepTeam projects={projects} saved={teams} furthest={furthest} />;
   }
   if (step === "permissions") {
     const projects = await listProjects(tenant.tenant_id);

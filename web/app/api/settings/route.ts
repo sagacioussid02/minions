@@ -4,6 +4,7 @@ import { resolveProject } from "@/lib/project-page";
 import { currentSprint, goalsWindow, loadSettings, saveSettings, StaleSettingsError } from "@/lib/settings";
 import { applyChange, goalsOutsideWindow, parseSettingsRequest } from "@/lib/settings-input";
 import { getCurrentTenant } from "@/lib/tenant";
+import { postHellos } from "@/lib/team-hello-post";
 
 export const dynamic = "force-dynamic";
 
@@ -47,6 +48,10 @@ export async function POST(req: NextRequest) {
     const version = await saveSettings(
       db, tenant.tenant_id, project.name, next, loaded.version, loaded.settings, tenant.clerk_user_id,
     );
+    // team-presets D6: members who joined say hello on the project.
+    if (input.change.kind === "team" && next.team) {
+      await postHellos(db, tenant.tenant_id, project.name, loaded.settings.team, next.team);
+    }
     return NextResponse.json({ ok: true, version });
   } catch (err) {
     if (err instanceof StaleSettingsError) {

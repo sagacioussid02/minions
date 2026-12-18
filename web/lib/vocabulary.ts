@@ -32,6 +32,7 @@ const EVENT_PHRASES: Record<string, string> = {
   operator_cap_reached: "reached the operator daily cap",
   autonomy_consent_changed: "changed the autonomy setting",
   notifier_test: "sent a test notification",
+  crew_hello: "said hello",
 };
 
 /** A short human phrase for an activity event name. */

@@ -20,4 +20,4 @@ One PR per task, each based on `main`. Commit titles start with `[redesign] onbo
   backstop for projects with no dossier and no analysis job.
 - [x] **5. Add Project.** The per-project steps for a repo added after onboarding; the same
   routes; completion enqueues its analysis.
-- [ ] **Later (with `team-presets`).** Turn the team step on.
+- [x] **Later (with `team-presets`).** Turn the team step on (team-presets task 6).

@@ -79,8 +79,9 @@ test("furthestStep never sends a tenant backwards (#392)", () => {
 test("nextStep skips steps not shown yet", () => {
   assert.equal(onboarding.nextStep("repos"), "projects");
   assert.equal(onboarding.nextStep("projects"), "storage");
-  // team is off until team-presets lands.
-  assert.equal(onboarding.nextStep("storage"), "permissions");
+  // team is on since team-presets task 6.
+  assert.equal(onboarding.nextStep("storage"), "team");
+  assert.equal(onboarding.nextStep("team"), "permissions");
   assert.equal(onboarding.nextStep("permissions"), "about");
   assert.equal(onboarding.nextStep("about"), "complete");
 });
@@ -89,7 +90,8 @@ test("an earlier step can be viewed; a later or hidden one cannot", () => {
   assert.equal(onboarding.viewStep("about", "projects"), "projects");
   assert.equal(onboarding.viewStep("about", "repos"), "repos");
   assert.equal(onboarding.viewStep("projects", "about"), "projects");
-  assert.equal(onboarding.viewStep("about", "team"), "about");
+  assert.equal(onboarding.viewStep("about", "team"), "team");
+  assert.equal(onboarding.viewStep("storage", "team"), "storage");
   assert.equal(onboarding.viewStep("about", undefined), "about");
   assert.equal(onboarding.viewStep("complete", "repos"), "complete");
 });
@@ -199,9 +201,10 @@ const flowMod = loadTsx("components/onboard/OnboardFlow.tsx", { "@/lib/onboardin
 test("adding a project walks storage, permissions, then About for that project", () => {
   const flow = flowMod.addProjectFlow("new app");
   assert.equal(flow.kind, "add_project");
-  assert.equal(flow.steps.join(","), "storage,permissions,about");
+  assert.equal(flow.steps.join(","), "storage,team,permissions,about");
   assert.equal(flow.href("storage"), "/hq/projects/add/setup?project=new%20app&step=storage");
-  assert.equal(flow.after("storage"), "/hq/projects/add/setup?project=new%20app&step=permissions");
+  assert.equal(flow.after("storage"), "/hq/projects/add/setup?project=new%20app&step=team");
+  assert.equal(flow.after("team"), "/hq/projects/add/setup?project=new%20app&step=permissions");
   assert.equal(flow.after("permissions"), "/hq/projects/add/setup?project=new%20app&step=about");
   assert.equal(flow.after("about"), "/hq/projects/new%20app?added=1");
 });
@@ -215,13 +218,14 @@ test("onboarding's own flow is unchanged", () => {
 });
 
 test("the add-project flow uses the same routes and leaves onboarding's progress alone", () => {
-  for (const step of ["StepStorage", "StepPermissions", "StepAbout"]) {
+  for (const step of ["StepStorage", "StepTeam", "StepPermissions", "StepAbout"]) {
     const src = read(`components/onboard/${step}.tsx`);
     assert.match(src, /flow: flow\.kind/, step);
     assert.match(src, /router\.push\(flow\.after\(/, step);
     assert.doesNotMatch(src, /router\.push\("\/onboard"\)/, step);
   }
   assert.match(read("app/api/onboard/storage/route.ts"), /if \(body\?\.flow !== "add_project"\)/);
+  assert.match(read("app/api/onboard/team/route.ts"), /if \(body\?\.flow !== "add_project"\)/);
   assert.match(read("app/api/onboard/permissions/route.ts"), /if \(input\.flow !== "add_project"\)/);
   const complete = read("app/api/onboard/complete/route.ts");
   assert.match(complete, /if \(!adding\) await saveOnboardingStep/);
@@ -230,4 +234,21 @@ test("the add-project flow uses the same routes and leaves onboarding's progress
   assert.match(setup, /listProjects\(tenant\.tenant_id\)/);
   assert.match(setup, /AddProjectFlowProvider/);
   assert.match(read("components/projects/AddProjectForm.tsx"), /\/hq\/projects\/add\/setup\?project=/);
+});
+
+// team-presets task 6: the team step.
+test("the team step saves each project's team, says hello, and advances", () => {
+  const route = read("app/api/onboard/team/route.ts");
+  assert.match(route, /TeamChange\.safeParse/);
+  assert.match(route, /saveSettings\(/);
+  assert.match(route, /postHellos\(db, tenant\.tenant_id, name, loaded\.settings\.team, next\.team\)/);
+  assert.match(route, /saveProjectAnswers\(tenant\.tenant_id, p\.project, "team", team\)/);
+  assert.match(route, /nextStep\("team"\)/);
+  // Only the tenant's own projects.
+  assert.match(route, /if \(!name \|\| !p\.change\.success\) continue/);
+  const step = read("components/onboard/StepTeam.tsx");
+  assert.match(step, /teamFromPreset\(DEFAULT_PRESET\)/);
+  assert.match(step, /<TeamChooser/);
+  assert.match(read("app/onboard/page.tsx"), /step === "team"/);
+  assert.match(read("app/hq/projects/add/setup/page.tsx"), /step === "team"/);
 });
