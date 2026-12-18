@@ -199,3 +199,58 @@ def seat_reviews(
 def guidance_text(seat: str, store: AgentLearningStoreLike | None = None) -> str:
     """The prompt section for ``seat``, or "" when its reviews raise nothing."""
     return guidance_block(guidance_for(seat_reviews(seat, store)))
+
+
+# ---- measured (engineer-learning D3) ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Effect:
+    """A theme's guidance and what changed after it: of the seat's reviewed
+    PRs up to the one that made the theme a line, how many raised it; of the
+    PRs since, how many still do."""
+
+    theme: str
+    line: str
+    before: int
+    before_prs: int
+    since: int
+    since_prs: int
+
+
+def measured(records: list[AgentLearningRecord]) -> list[Effect]:
+    """Per theme that ever became a line, the before/after counts, in the
+    order the lines first appeared."""
+    prs = reviewed_prs(records)
+    raised = [_themes_on(reviews) for _pr, reviews in prs]
+    first: dict[str, int] = {}
+    for i in range(len(prs)):
+        window = raised[max(0, i - WINDOW + 1) : i + 1]
+        counts = Counter(t for themes in window for t in themes)
+        for t, n in counts.items():
+            if n >= MIN_PRS and t in THEMES:
+                first.setdefault(t, i)
+    out = []
+    for t, i in sorted(first.items(), key=lambda kv: (kv[1], list(THEMES).index(kv[0]))):
+        out.append(
+            Effect(
+                theme=t,
+                line=THEMES[t][0],
+                before=sum(1 for themes in raised[: i + 1] if t in themes),
+                before_prs=i + 1,
+                since=sum(1 for themes in raised[i + 1 :] if t in themes),
+                since_prs=len(prs) - i - 1,
+            )
+        )
+    return out
+
+
+def document() -> dict[str, object]:
+    """What the console reads to compute the same guidance and counts
+    (``web/lib/generated/review-themes.json``)."""
+    return {
+        "window": WINDOW,
+        "min_prs": MIN_PRS,
+        "max_lines": MAX_LINES,
+        "themes": [{"theme": k, "line": line} for k, (line, _p) in THEMES.items()],
+    }
