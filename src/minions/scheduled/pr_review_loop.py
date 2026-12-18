@@ -39,6 +39,7 @@ from minions.settings.model import TeamSettings
 from minions.settings.permit import ActionContext, Permit, may
 
 if TYPE_CHECKING:
+    from minions.engineer.peer import DesignAnswerer
     from minions.github.client import GitHubClient
     from minions.questions.store_factory import QuestionStoreLike
 
@@ -114,6 +115,8 @@ class StructuredReview(BaseModel):
     verdict: ReviewerVerdict
     summary: str
     body: str
+    # engineer-loop D2: a design choice the Principal Engineer should settle.
+    design_question: str | None = None
 
 
 ReviewBuilder = Callable[
@@ -175,7 +178,11 @@ def _is_open(record: EngineerRunRecord) -> bool:
 
 
 def _default_reviewers(
-    decision: Decision, team: TeamSettings | None = None
+    decision: Decision,
+    team: TeamSettings | None = None,
+    *,
+    author: str | None = None,
+    mode: str = "off",
 ) -> list[PRReviewerAssignment]:
     """The crew reviewers for a PR. With a chosen team (team-presets D3) each
     review pass is assigned to the seat that does it: the Principal Engineer
@@ -202,10 +209,22 @@ def _default_reviewers(
     passes = [lead, qa]
     if decision.risk in {"medium", "high"} or decision.security_review is not None:
         passes.append(sec)
-    return [
+    out = [
         PRReviewerAssignment(role=role, agent_id=agent_id, display_name=name)
         for role, agent_id, name in passes
     ]
+    if team is not None:
+        from minions.engineer.peer import peer_reviewer
+
+        peer = peer_reviewer(p, team.engineers, author, mode)
+        if peer is not None:
+            out.append(peer)
+    return out
+
+
+def _counted(record: EngineerRunRecord) -> list[PRReviewerAssignment]:
+    """The reviewers whose verdict counts toward the merge (not advisory)."""
+    return [r for r in record.reviewers if not r.advisory]
 
 
 def _assignment_comment(record: EngineerRunRecord) -> str:
@@ -223,7 +242,7 @@ def _creator_response_comment(
     *,
     fix_id: str | None,
 ) -> str:
-    blockers = [r for r in record.reviewers if r.status == "changes_requested"]
+    blockers = [r for r in _counted(record) if r.status == "changes_requested"]
     lines = [
         "🤖 **Creator response**",
         "",
@@ -415,10 +434,11 @@ def _advance_review_status(record: EngineerRunRecord) -> None:
     if not record.reviewers:
         record.review_status = "not_started"
         return
-    if any(r.status == "changes_requested" for r in record.reviewers):
+    counted = _counted(record)
+    if any(r.status == "changes_requested" for r in counted):
         record.review_status = "changes_requested"
         return
-    if all(r.status == "approved" for r in record.reviewers):
+    if all(r.status == "approved" for r in counted):
         record.review_status = "crew_approved"
         if record.crew_approved_at is None:
             record.crew_approved_at = datetime.now(tz=UTC)
@@ -434,7 +454,7 @@ def _fix_decision_summary(record: EngineerRunRecord) -> str:
 def _fix_decision_plan(record: EngineerRunRecord) -> str:
     feedback = [
         f"- {r.display_name}: {r.summary or 'requested changes'}"
-        for r in record.reviewers
+        for r in _counted(record)
         if r.status == "changes_requested"
     ]
     if not feedback:
@@ -711,7 +731,7 @@ def _escalate_review_round(
 
     feedback_lines = [
         f"- {r.display_name} ({r.role}): {r.summary or '(no summary)'}"
-        for r in record.reviewers
+        for r in _counted(record)
         if r.status == "changes_requested"
     ] or ["- (no per-reviewer summaries available)"]
 
@@ -780,6 +800,7 @@ def run_pr_review_loop(
     allow_merge: bool = True,
     tenant_id: str | None = None,
     settings_store: Any = None,
+    design_answerer: DesignAnswerer | None = None,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -806,6 +827,11 @@ def run_pr_review_loop(
 
     loop_mode = engineer_loop_mode()
     build_review = review_builder or _make_llm_review_builder(api_key)
+    answerer = design_answerer
+    if answerer is None and api_key is not None:
+        from minions.engineer.peer import llm_answerer
+
+        answerer = llm_answerer(api_key)
 
     for record in engineer_runs_store.list_all():
         if not _is_open(record) or record.dry_run or record.skipped:
@@ -936,7 +962,12 @@ def run_pr_review_loop(
 
                 assigned_now = False
                 if not record.reviewers:
-                    record.reviewers = _default_reviewers(decision, manifest.crew_team)
+                    record.reviewers = _default_reviewers(
+                        decision,
+                        manifest.crew_team,
+                        author=record.owner_agent_id,
+                        mode=loop_mode,
+                    )
                     record.review_status = "assigned"
                     record.review_started_at = datetime.now(tz=UTC)
                     assigned_now = True
@@ -987,6 +1018,40 @@ def run_pr_review_loop(
                     )
                     reviewer.comment_posted_at = datetime.now(tz=UTC)
                     comments_posted += 1
+                    if review.design_question and questions_store is not None and not dry_run:
+                        from minions.engineer.peer import file_design_question
+
+                        try:
+                            asked = file_design_question(
+                                questions_store,
+                                record=record,
+                                reviewer=reviewer,
+                                question=review.design_question,
+                                mode=loop_mode,
+                            )
+                            held.add(asked.blocks or "nothing")
+                        except Exception:  # noqa: BLE001 - the review stands without it
+                            logger.warning("could not file design question", exc_info=True)
+
+                if (
+                    record.design_question_ids
+                    and answerer is not None
+                    and questions_store is not None
+                    and not dry_run
+                ):
+                    # engineer-loop D2: the PE's pass answers open design questions.
+                    from minions.engineer.peer import answer_comment, answer_design_questions
+
+                    settled = answer_design_questions(
+                        questions_store, record=record, decision=decision, answerer=answerer
+                    )
+                    for q in settled:
+                        with suppress(Exception):
+                            github.comment_on_pull_request(
+                                number=record.pr_number or 0, body=answer_comment(q)
+                            )
+                    if settled:
+                        held = held_scopes(questions_store)
 
                 _advance_review_status(record)
                 if record.review_status == "crew_approved" and record.reviewed_head_sha is None:

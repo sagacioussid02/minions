@@ -50,6 +50,9 @@ class PRReviewerAssignment(BaseModel):
     verdict: ReviewerVerdict | None = None
     summary: str | None = None
     comment_posted_at: datetime | None = None
+    # engineer-loop D2: an advisory pass (the peer, outside ``on`` mode) is
+    # posted and recorded but does not count toward the merge.
+    advisory: bool = False
 
 
 class EngineerRunRecord(BaseModel):
@@ -102,6 +105,8 @@ class EngineerRunRecord(BaseModel):
     verification_contradictions: list[str] = Field(default_factory=list)
     # engineer-loop D5: in shadow mode, what the new gates would have blocked.
     shadow_would_block: str | None = None
+    # engineer-loop D2: design questions raised on this PR, filed to the PE.
+    design_question_ids: list[str] = Field(default_factory=list)
 
     # Set once the QA crew has posted a review comment on the PR.
     qa_review_posted_at: datetime | None = None
