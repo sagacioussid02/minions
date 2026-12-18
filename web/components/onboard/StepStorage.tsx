@@ -6,6 +6,7 @@ import WORDS from "@/lib/generated/project-settings-wording.json";
 import type { OnboardingStep } from "@/lib/onboarding";
 import type { StorageMode } from "@/lib/settings";
 import type { TenantProjectSummary } from "@/lib/tenant-projects";
+import { useOnboardFlow } from "./OnboardFlow";
 import { OnboardShell } from "./OnboardShell";
 
 const btnPrimary =
@@ -26,6 +27,7 @@ export function StepStorage({
   furthest?: OnboardingStep;
 }) {
   const router = useRouter();
+  const flow = useOnboardFlow();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,11 +39,12 @@ export function StepStorage({
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          flow: flow.kind,
           choices: projects.map((p) => ({ project: p.project, mode: saved[p.project] ?? "minions_default" })),
         }),
       });
       if (res.ok) {
-        router.push("/onboard");
+        router.push(flow.after("storage"));
         router.refresh();
         return;
       }

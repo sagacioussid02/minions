@@ -70,6 +70,9 @@ INITIATIVE_INTERVAL = timedelta(hours=24)
 # #389: how often a tenant's pending sprint proposals are re-checked.
 PROPOSAL_CHECK_INTERVAL = timedelta(hours=6)
 PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
+# A new project's owner is still choosing its settings; their own finish
+# queues the analysis. The backstop waits this long (onboarding-v2 task 5).
+DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 
@@ -408,7 +411,9 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
         # Backstop (dossier-at-onboarding D1): a project with no dossier and no
         # analysis ever finished gets one, at once. A finished one (succeeded
         # or dead) is not repeated: its outcome is on its run.
-        if p.has_dossier or store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
+        if p.has_dossier or p.created_at > now - DOSSIER_BACKSTOP_GRACE:
+            continue
+        if store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
             continue
         _ensure(
             store,

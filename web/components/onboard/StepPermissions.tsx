@@ -6,6 +6,7 @@ import WORDS from "@/lib/generated/project-settings-wording.json";
 import type { OnboardingStep } from "@/lib/onboarding";
 import { MERGE_CHOICES, SPRINT_PLAN_CHOICES } from "@/lib/settings-input";
 import type { TenantProjectSummary } from "@/lib/tenant-projects";
+import { useOnboardFlow } from "./OnboardFlow";
 import { OnboardShell } from "./OnboardShell";
 
 const btnPrimary =
@@ -31,6 +32,7 @@ export function StepPermissions({
   furthest?: OnboardingStep;
 }) {
   const router = useRouter();
+  const flow = useOnboardFlow();
   const [choices, setChoices] = useState<Record<string, PermissionAnswers>>(() =>
     Object.fromEntries(
       projects.map((p) => [
@@ -54,11 +56,12 @@ export function StepPermissions({
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          flow: flow.kind,
           choices: projects.map((p) => ({ project: p.project, ...choices[p.project] })),
         }),
       });
       if (res.ok) {
-        router.push("/onboard");
+        router.push(flow.after("permissions"));
         router.refresh();
         return;
       }

@@ -255,6 +255,15 @@ def test_the_backstop_queues_an_analysis_for_a_project_with_no_dossier() -> None
     assert len(_analysis_jobs(store)) == 1
 
 
+def test_the_backstop_waits_while_a_new_projects_owner_is_still_choosing() -> None:
+    store = FakeJobStore()
+    fresh = _project(has_dossier=False, created_at=NOW - timedelta(minutes=10))
+    materialize_jobs(store, SchedulerInputs(projects=[fresh]), NOW)
+    assert _analysis_jobs(store) == []
+    materialize_jobs(store, SchedulerInputs(projects=[fresh]), NOW + timedelta(hours=1))
+    assert len(_analysis_jobs(store)) == 1
+
+
 def test_the_backstop_leaves_projects_with_a_dossier_alone() -> None:
     store = FakeJobStore()
     materialize_jobs(store, SchedulerInputs(projects=[_project()]), NOW)

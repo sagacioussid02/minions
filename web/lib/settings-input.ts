@@ -91,6 +91,7 @@ export const OnboardingPermissions = z
       )
       .min(1)
       .max(50),
+    flow: z.enum(["onboarding", "add_project"]).optional(),
   })
   .strict();
 export type OnboardingPermissions = z.infer<typeof OnboardingPermissions>;

@@ -18,6 +18,6 @@ One PR per task, each based on `main`. Commit titles start with `[redesign] onbo
   (shown once `ten-sprint-plan` task 1 is in, hidden before). `POST /api/onboard/complete`
   enqueues `dossier_analysis` (depends on `dossier-at-onboarding` task 1); scheduler
   backstop for projects with no dossier and no analysis job.
-- [ ] **5. Add Project.** The per-project steps for a repo added after onboarding; the same
+- [x] **5. Add Project.** The per-project steps for a repo added after onboarding; the same
   routes; completion enqueues its analysis.
 - [ ] **Later (with `team-presets`).** Turn the team step on.

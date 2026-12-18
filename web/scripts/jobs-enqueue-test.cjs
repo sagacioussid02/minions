@@ -55,7 +55,7 @@ function onboardRoute(opts = {}) {
   }, { crypto: { randomUUID: () => "uuid" } });
   const purpose = opts.purpose ?? "x";
   const answers = projects.map((p) => ({ project: p, purpose, primaryUsers: "", topFeatures: "", nonGoals: "" }));
-  const submit = () => api.POST({ json: async () => ({ answers }) });
+  const submit = (extra = {}) => api.POST({ json: async () => ({ answers, ...extra }) });
   return { submit, db, dispatches, steps, drafts };
 }
 
@@ -197,4 +197,14 @@ test("the fallback flag dispatches tenant_bootstrap instead of the wake", async 
   await submit();
   assert.deepEqual(dispatches.map((d) => d[0]), ["tenant_bootstrap.yml"]);
   assert.equal(db.jobs.length, 1);
+});
+
+test("adding a project queues its one analysis and leaves onboarding's progress alone", async () => {
+  const run = onboardRoute({ projects: ["old", "new"] });
+  // The add flow sends answers for the new project only.
+  const api = run.submit;
+  const result = await api({ flow: "add_project", answers: [{ project: "new", purpose: "", primaryUsers: "", topFeatures: "", nonGoals: "" }] });
+  assert.equal(result.status, 200);
+  assert.deepEqual(run.db.jobs.map((j) => [j.project, j.payload.source]), [["new", "add_project"]]);
+  assert.equal(run.steps.length, 0);
 });
