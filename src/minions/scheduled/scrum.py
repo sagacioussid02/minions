@@ -19,6 +19,7 @@ from minions.models.agile import AgileRitualRecord
 from minions.models.decision import DecisionStatus
 from minions.models.manifest import load_active_manifests
 from minions.models.question import QuestionRecord
+from minions.questions.ask import NOTHING, ask, blocks_pr
 from minions.questions.store_factory import QuestionStoreLike
 
 
@@ -296,17 +297,23 @@ def _raise_to_po(
         key = f"{SCRUM_BLOCKER}{item.text}"
         if key in live_keys:
             continue
-        q = QuestionRecord(
+        url = item.run.pr_url
+        q = ask(
             project=project,
             asker_role="scrum",
-            asker_agent_id=f"scrum@{project}",
             target_role="product_owner",
             question=(
                 f"{item.text} and the crew hasn't cleared it in two scrums. "
                 "Give it another round, narrow it, or close it?"
             ),
+            why="The same blocker has held this work through two scrums.",
+            default=(
+                "The Product Owner decides between another round, narrowing it and closing "
+                "it, and you're told. Other work goes on."
+            ),
+            blocks=blocks_pr(url) if url else NOTHING,
             context=key,
-            related_pr_url=item.run.pr_url,
+            related_pr_url=url,
             created_at=now,
         )
         questions_store.save(q)

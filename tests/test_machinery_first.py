@@ -181,7 +181,8 @@ def test_every_question_site_is_reviewed() -> None:
     sites = {
         str(p.relative_to(SRC))
         for p in SRC.rglob("*.py")
-        if re.search(r"\bQuestionRecord\(\s*$|\bQuestionRecord\(\n|QuestionRecord\(", p.read_text())
+        # Every question is filed through questions/ask.py (question-overlays D1).
+        if re.search(r"from minions\.questions\.ask import [^\n]*\bask\b", p.read_text())
         and not str(p.relative_to(SRC)).startswith(("models/", "questions/"))
     }
     assert sites == set(QUESTION_SITES)

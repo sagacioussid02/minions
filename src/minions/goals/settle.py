@@ -164,15 +164,16 @@ def goal_question(
 ) -> QuestionRecord:
     """The owner's question: confirm or edit, with the draft as the default."""
     cited = ", ".join(draft.cites)
-    return QuestionRecord(
+    from minions.questions.ask import ask, blocks_sprint_goal
+
+    return ask(
         project=project,
         asker_role=PO,
-        asker_agent_id=f"{PO}@{project}",
-        target_role="operator",
         question=f'Is this the goal for sprint {sprint}? "{draft.goal}" Reply to confirm, or '
         "write the goal you want.",
         why=f"{draft.why} (from: {cited})",
-        default_answer=draft.goal,
+        default=draft.goal,
+        blocks=blocks_sprint_goal(sprint),
         kind=SPRINT_GOAL,
         goal_sprint=sprint,
         created_at=now,

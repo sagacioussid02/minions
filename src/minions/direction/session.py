@@ -39,6 +39,7 @@ from minions.direction.model import (
 from minions.direction.store import DirectionStoreLike, pending
 from minions.models.question import QuestionRecord
 from minions.onboarding.profile import ProjectProfile
+from minions.questions.ask import ask, blocks_direction
 from minions.runs.api import run_scope
 from minions.runs.store import RunStoreLike
 from minions.settings.model import Intent
@@ -444,14 +445,13 @@ def _hold(
     )
     for q in result.questions:
         save_question(
-            QuestionRecord(
+            ask(
                 project=project,
                 asker_role=q.asker_role,
-                asker_agent_id=f"{q.asker_role}@{project}",
-                target_role="operator",
                 question=q.question,
                 why=q.why,
-                default_answer=q.default_answer,
+                default=q.default_answer,
+                blocks=blocks_direction(rec.id),
                 direction_id=str(rec.id),
                 created_at=now,
             )
