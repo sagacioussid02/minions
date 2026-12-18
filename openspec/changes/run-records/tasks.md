@@ -17,7 +17,7 @@ One PR per task, based on `main`.
   names the gate.
 - [x] **4. Planning, summary and direction runs** `weekly_planning`, `progress_summary` and
   `direction draft` open their runs.
-- [ ] **5. Machinery-first** Classify failures in the worker, `_escalate_blocked_run` and
+- [x] **5. Machinery-first** Classify failures in the worker, `_escalate_blocked_run` and
   `pr_owner_sweep._escalate`. Machinery causes requeue; dead jobs go to the operator only.
   Add a test over every `QuestionRecord(` site.
 - [ ] **6. One spend query** `web/lib/runs.ts`. Move every `FROM cost_log` read to it.

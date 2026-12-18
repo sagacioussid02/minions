@@ -14,6 +14,7 @@ Design rules mirror the other `scheduled/*.py` modules:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -37,9 +38,10 @@ from minions.launch.waves import WaveGate, has_waves
 from minions.launch.waves import gate as wave_gate_for
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.manifest import Manifest, load_active_manifests
-from minions.runs.api import activate
+from minions.runs.api import RunHandle, activate
 from minions.runs.classify import skip_failure_kind
 from minions.runs.mirror import task_run_for
+from minions.runs.model import Failure
 from minions.war_room.fanout import is_labelled, pick_tasks
 from minions.war_room.priority import live_room_for
 
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
     from minions.questions.store_factory import QuestionStoreLike
     from minions.tasks.store_factory import TaskStoreLike
     from minions.war_room.store import WarRoomStoreLike
+
+logger = logging.getLogger(__name__)
 
 
 EngineerRunner = Callable[..., EngineerResult]
@@ -143,6 +147,93 @@ def _refine_into_tasks(
     return ready
 
 
+MACHINERY_ATTEMPTS = 3
+MACHINERY_BLOCKED = "Minions hit a problem on its side; the operator has been told"
+
+
+def _machinery_failure(
+    reason: str,
+    *,
+    decision: Decision,
+    task: Task | None,
+    task_run: RunHandle | None,
+    task_store: TaskStoreLike | None,
+    alert_operator: Callable[[str, str], None] | None,
+    decision_store: DecisionStore | None = None,
+) -> str:
+    """Requeue work our side broke, or alert the operator when retries run out.
+
+    Returns the outcome's reason. Never files a question for the owner.
+    """
+    attempt = max(
+        task_run.run.attempts if task_run is not None else 0,
+        _bump_machinery_attempts(decision, task, task_store, decision_store),
+    )
+    failure = Failure(step="engineer", kind="machinery", summary=reason[:300] or "failed",
+                      attempt=max(1, attempt))  # fmt: skip
+    if attempt < MACHINERY_ATTEMPTS:
+        if task_run is not None:
+            task_run.retried(failure)
+        if task is not None and task_store is not None:
+            with suppress(Exception):
+                task_store.update_status(task.id, "queued")
+        return f"machinery failure (attempt {attempt} of {MACHINERY_ATTEMPTS}), requeued: {reason}"
+    if task_run is not None:
+        task_run.fail(failure.step, "machinery", failure.summary)
+    if task is not None and task_store is not None:
+        with suppress(Exception):
+            blocked = task_store.update_status(task.id, "blocked")
+            blocked.payload["blocked_reason"] = MACHINERY_BLOCKED
+            task_store.save(blocked)
+    subject = f"[minions] machinery failure: {decision.project}"
+    body = (
+        f"The engineer failed {attempt} times on our side for {decision.summary}"
+        + (f" ({task.title})" if task is not None else "")
+        + f".\n\nproject: {decision.project}\ndecision: {decision.id}\n"
+        + (f"run: {task_run.id}\n" if task_run is not None else "")
+        + f"\nlast error:\n{reason}\n"
+    )
+    if alert_operator is None:
+        logger.error("%s: %s", subject, reason)
+    else:
+        try:
+            alert_operator(subject, body)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not alert the operator: %s", subject)
+    return f"machinery failure after {attempt} attempts; operator alerted: {reason}"
+
+
+def _bump_machinery_attempts(
+    decision: Decision,
+    task: Task | None,
+    task_store: TaskStoreLike | None,
+    decision_store: DecisionStore | None,
+) -> int:
+    """Count machinery attempts on the task (or the decision when it has no
+    tasks), so retries stop even where no run is recorded. Returns the count
+    including this attempt; 1 when nothing can be stored."""
+    try:
+        if task is not None and task_store is not None:
+            current = task_store.get(task.id) or task
+            n = int(current.payload.get("machinery_attempts", 0)) + 1
+            current.payload["machinery_attempts"] = n
+            task_store.save(current)
+            return n
+        if decision_store is not None:
+            persisted = decision_store.get(decision.id)
+            if persisted is not None:
+                extra = (
+                    persisted.__pydantic_extra__ if persisted.__pydantic_extra__ is not None else {}
+                )
+                n = int(extra.get("machinery_attempts", 0)) + 1
+                persisted.__pydantic_extra__ = {**extra, "machinery_attempts": n}
+                decision_store.save(persisted)
+                return n
+    except Exception:  # noqa: BLE001
+        logger.warning("could not count machinery attempts for %s", decision.id, exc_info=True)
+    return 1
+
+
 def _escalate_blocked_run(
     questions_store: QuestionStoreLike | None,
     decision: Decision,
@@ -210,6 +301,7 @@ def run_execute_approved(
     projects: list[str] | None = None,
     war_room_store: WarRoomStoreLike | None = None,
     questions_store: QuestionStoreLike | None = None,
+    alert_operator: Callable[[str, str], None] | None = None,
 ) -> ExecuteApprovedReport:
     """Iterate approved Decisions and run the engineer crew on each.
 
@@ -236,6 +328,12 @@ def run_execute_approved(
     ``minions.war_room.fanout``), and its P2 tasks stay parked until it ends.
 
     ``runner`` defaults to ``run_engineer_crew`` and is injectable for tests.
+
+    Machinery-first (run-records D4): when the engineer crashes or is skipped
+    for a machinery reason (an unparsable reply, a provider or GitHub outage),
+    the task is requeued and retried, up to ``MACHINERY_ATTEMPTS``. After that
+    the platform operator is alerted (``alert_operator``). The project owner
+    never gets a question for it.
     """
     from datetime import UTC, datetime
 
@@ -528,22 +626,48 @@ def run_execute_approved(
                 )
                 continue
             except Exception as e:  # noqa: BLE001 — surface every failure in the report
-                if task_run is not None:
-                    task_run.fail("engineer", "machinery", f"{type(e).__name__}: {e}"[:300])
+                why = f"{type(e).__name__}: {e}"
+                if not dry_run:
+                    why = _machinery_failure(
+                        why, decision=decision, task=task, task_run=task_run,
+                        task_store=task_store, alert_operator=alert_operator,
+                        decision_store=store,
+                    )  # fmt: skip
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
                         project=decision.project,
                         status="error",
-                        reason=f"{type(e).__name__}: {e}",
+                        reason=why,
                     )
                 )
                 continue
 
             if result.skipped:
+                reason = result.skip_reason or "engineer crew skipped"
+                guardrail = bool(result.claim_violations or result.api_violations)
+                kind = "policy" if guardrail else skip_failure_kind(reason)
+                if kind == "machinery" and not dry_run:
+                    # Our side broke, not the plan: retry it, never ask the owner.
+                    outcomes.append(
+                        ExecuteOutcome(
+                            decision_id=str(decision.id),
+                            project=decision.project,
+                            status="error",
+                            reason=_machinery_failure(
+                                reason,
+                                decision=decision,
+                                task=task,
+                                task_run=task_run,
+                                task_store=task_store,
+                                alert_operator=alert_operator,
+                                decision_store=store,
+                            ),  # fmt: skip
+                        )
+                    )
+                    continue
                 if task_run is not None:
-                    reason = result.skip_reason or "engineer crew skipped"
-                    task_run.fail("engineer", skip_failure_kind(reason), reason[:300])
+                    task_run.fail("engineer", kind, reason[:300])
                 if task is not None and not dry_run:
                     with suppress(Exception):
                         blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]

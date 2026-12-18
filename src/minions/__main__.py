@@ -382,6 +382,12 @@ def _store() -> DecisionStoreLike:
     return make_decision_store(DECISION_STORE_PATH)
 
 
+def _alert_operator(subject: str, body: str) -> None:
+    """Machinery failures go to the platform operator, never a project owner
+    (run-records D4). The operator is the portfolio owner the notifier mails."""
+    _notifier().notify_text(subject=subject, body=body)
+
+
 def _notifier() -> Notifier:
     """Pick the notifier from env. Default ConsoleNotifier; opt in to Gmail.
 
@@ -2264,6 +2270,7 @@ def worker(
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
         )
 
     def _tenant_projects(tenant_id: object) -> list[str]:
@@ -3283,6 +3290,7 @@ def execute_approved_tenant(
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
         )
 
     def _sync_prs(tid: str) -> None:
@@ -4005,6 +4013,7 @@ def cron_execute_approved(
         task_store=make_task_store(TASKS_PATH),
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        alert_operator=_alert_operator,
     )
 
     rprint(
