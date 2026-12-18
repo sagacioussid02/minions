@@ -503,6 +503,34 @@ def context_show(
     typer.echo(render(context_for(m)))
 
 
+engineer_app = typer.Typer(
+    help="What the engineer seats learn from their reviews (engineer-learning).",
+    no_args_is_help=True,
+)
+app.add_typer(engineer_app, name="engineer")
+
+
+@engineer_app.command("guidance")
+def engineer_guidance(
+    seat: str = typer.Argument(
+        ..., help="The engineer seat, e.g. engineer@Demo or engineer@Demo#1"
+    ),
+) -> None:
+    """The lines SEAT's prompt carries from its recent reviews. Reads only: no model call."""
+    from minions.learning.reviews import WINDOW, guidance_for, reviewed_prs, seat_reviews
+    from minions.learning.store_factory import make_agent_learning_store
+
+    reviews = seat_reviews(seat, make_agent_learning_store(AGENT_LEARNING_PATH))
+    prs = len(reviewed_prs(reviews))
+    lines = guidance_for(reviews)
+    typer.echo(f"{seat}: {prs} reviewed PR(s); guidance looks at the last {WINDOW}.")
+    if not lines:
+        typer.echo("No theme was raised on two or more of them, so the prompt adds nothing.")
+        return
+    for g in lines:
+        typer.echo(f"- {g.text()}")
+
+
 @direction_app.command("next-goal")
 def direction_next_goal(
     project: str,

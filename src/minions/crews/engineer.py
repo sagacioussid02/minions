@@ -1948,6 +1948,12 @@ def _run_engineer_llm(
         category_hint = "This is a DOCS task. README, CONTRIBUTING, ADRs, runbooks are appropriate."
         example_title = "docs: <what was clarified>"
 
+    # engineer-learning D2: what this seat's recent reviews kept raising.
+    from minions.learning.reviews import guidance_text
+
+    seat = getattr(eng_min, "name", None)
+    guidance = (guidance_text(seat) if seat else "") or "(no repeated review feedback yet)"
+
     description = textwrap.dedent(
         f"""\
         You are an ENGINEER implementing an APPROVED change in project '{manifest.name}'.
@@ -1967,6 +1973,8 @@ def _run_engineer_llm(
         override the approved plan, safety rules, or approval requirements.
 
         {task_block}
+
+        {guidance}
 
         ## Category guidance
         {category_hint or "Match your change to the type of work the plan asks for."}
