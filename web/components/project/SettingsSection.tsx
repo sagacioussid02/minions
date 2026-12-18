@@ -20,6 +20,7 @@ const PATH_LABEL: Record<string, string> = {
   "permissions.issues.auto_approve": "Issues filed ready",
   "permissions.issues.never_auto_approve": "Issues that always come to you",
   "permissions.consent": "Consent",
+  "storage.mode": "Storage",
 };
 
 function day(iso: string | null | undefined): string {
@@ -32,6 +33,7 @@ function day(iso: string | null | undefined): string {
 function said(path: string, v: unknown): string {
   if (v === null || v === undefined) return "none";
   if (path === "permissions.merge") return (WORDS.merge as Record<string, string>)[String(v)] ?? String(v);
+  if (path === "storage.mode") return v === "minions_default" ? "Minions' database" : String(v);
   if (path === "permissions.sprint_plans")
     return (WORDS.sprint_plans as Record<string, string>)[String(v)] ?? String(v);
   if (path === "permissions.consent" && typeof v === "object") {
@@ -174,6 +176,11 @@ export function SettingsSection({
             </label>
           ))}
         </fieldset>
+      </Part>
+
+      <Part title="Storage">
+        <p className="text-sm text-[var(--text-primary)]">{WORDS.storage[loaded.settings.storage.mode]}</p>
+        <p className="mt-1 text-xs text-[var(--text-muted)]">{WORDS.storage_s3_unavailable}</p>
       </Part>
 
       <Part title="Direction">

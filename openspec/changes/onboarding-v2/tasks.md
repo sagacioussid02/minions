@@ -7,7 +7,7 @@ One PR per task, each based on `main`. Commit titles start with `[redesign] onbo
   `nextStep()` with the team step off. Step bar with view-only back navigation; prefill
   from the payload. Existing `StepManifest`/`StepDossier` renamed to `projects`/`about`.
   Tests: ranks, legacy rows, resume, back navigation keeps `step`.
-- [ ] **2. Storage section and step.** `Storage` in `settings/model.py`, `derived_settings`
+- [x] **2. Storage section and step.** `Storage` in `settings/model.py`, `derived_settings`
   and backfill set it, schema and wording regenerated, drift test. `StepStorage` and its
   route (save via `saveSettings`). Settings section shows storage read-only with the same
   wording.

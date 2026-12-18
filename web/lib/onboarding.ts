@@ -49,8 +49,8 @@ export const LEGACY_STEPS: Record<string, OnboardingStep> = {
   dossier: "about",
 };
 
-/** The steps shown today. Storage, team and permissions turn on in later tasks. */
-export const ENABLED_STEPS: readonly WizardStep[] = ["repos", "projects", "about"];
+/** The steps shown today. Team and permissions turn on in later tasks. */
+export const ENABLED_STEPS: readonly WizardStep[] = ["repos", "projects", "storage", "about"];
 
 /**
  * Rank of every value the `step` column may hold, legacy names included.

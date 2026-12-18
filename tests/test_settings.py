@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from minions.settings.model import (
+    TRACKED_PATHS,
     Consent,
     IssuePolicy,
     Permissions,
@@ -79,7 +80,7 @@ def test_first_save_records_every_tracked_path(tmp_path: Path) -> None:
     store = SettingsStore(tmp_path / "s.json")
     saved = store.save(TID, "demo", ProjectSettings(), by="migration", expected_version=0, now=NOW)
     assert saved.version == 1
-    assert len(store.history(TID, "demo")) == 6
+    assert len(store.history(TID, "demo")) == len(TRACKED_PATHS)
 
 
 def test_compare_and_set_refuses_a_stale_edit(tmp_path: Path) -> None:

@@ -32,7 +32,11 @@ export type ProjectSettings = {
     };
     consent: Consent | null;
   };
+  // onboarding-v2 D4: where the crew's data about the project is kept.
+  storage: { mode: StorageMode };
 };
+
+export type StorageMode = "minions_default";
 
 export type LoadedSettings = {
   settings: ProjectSettings;
@@ -63,6 +67,7 @@ export function defaultSettings(): ProjectSettings {
       issues: { auto_approve: [], never_auto_approve: [] },
       consent: null,
     },
+    storage: { mode: "minions_default" },
   };
 }
 
@@ -118,6 +123,8 @@ export function normalize(raw: unknown): ProjectSettings {
   const p = (raw as { permissions?: Partial<ProjectSettings["permissions"]> } | null)?.permissions;
   if (!p) return s;
   return {
+    // One storage mode exists; anything else stored is not a mode we know.
+    storage: { mode: "minions_default" },
     permissions: {
       ...s.permissions,
       ...p,
@@ -175,6 +182,7 @@ export const TRACKED_PATHS = [
   "permissions.issues.auto_approve",
   "permissions.issues.never_auto_approve",
   "permissions.consent",
+  "storage.mode",
 ] as const;
 
 function at(doc: unknown, path: string): unknown {

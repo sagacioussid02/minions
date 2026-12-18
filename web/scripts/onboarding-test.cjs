@@ -78,8 +78,9 @@ test("furthestStep never sends a tenant backwards (#392)", () => {
 
 test("nextStep skips steps not shown yet", () => {
   assert.equal(onboarding.nextStep("repos"), "projects");
-  // storage, team and permissions are off until their tasks land.
-  assert.equal(onboarding.nextStep("projects"), "about");
+  assert.equal(onboarding.nextStep("projects"), "storage");
+  // team and permissions are off until their tasks land.
+  assert.equal(onboarding.nextStep("storage"), "about");
   assert.equal(onboarding.nextStep("about"), "complete");
 });
 
@@ -148,4 +149,20 @@ test("the /onboard page resumes at the furthest step with saved answers", () => 
   for (const f of ["components/onboard/StepRepos.tsx", "components/onboard/StepProjects.tsx"]) {
     assert.match(read(f), /router\.push\("\/onboard"\)/);
   }
+});
+
+test("storage is an explicit choice saved to the project's settings (onboarding-v2 2)", () => {
+  const route = read("app/api/onboard/storage/route.ts");
+  assert.match(route, /MODES = new Set<StorageMode>\(\["minions_default"\]\)/);
+  assert.match(route, /status: 400/);
+  // Only the tenant's own projects; compare-and-set like the Settings section.
+  assert.match(route, /listProjects\(tenant\.tenant_id\)/);
+  assert.match(route, /saveSettings\(\s*db, tenant\.tenant_id, name, next, loaded\.version/);
+  assert.match(route, /saveProjectAnswers\(tenant\.tenant_id, String\(c\.project\), "storage"/);
+  assert.match(route, /nextStep\("storage"\)/);
+  const step = read("components/onboard/StepStorage.tsx");
+  assert.match(step, /WORDS\.storage\.minions_default/);
+  assert.match(step, /WORDS\.storage_s3_unavailable/);
+  assert.doesNotMatch(step, /\bETA\b|coming soon|estimat/i);
+  assert.match(read("components/project/SettingsSection.tsx"), /WORDS\.storage\[loaded\.settings\.storage\.mode\]/);
 });

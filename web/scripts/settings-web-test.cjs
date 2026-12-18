@@ -77,7 +77,7 @@ test("the history names each changed path, and a first save records them all", (
   const a = st.defaultSettings();
   const b = st.applyConsent(a, "grant", NOW);
   assert.deepEqual([...st.diffSettings(a, b).map((c) => c.path)], ["permissions.merge", "permissions.consent"]);
-  assert.equal(st.diffSettings(null, b).length, 6);
+  assert.equal(st.diffSettings(null, b).length, st.TRACKED_PATHS.length);
   assert.equal(st.diffSettings(b, b).length, 0);
 });
 
@@ -93,7 +93,7 @@ test("a save is compare-and-set and refuses a stale version", async () => {
   const v = await st.saveSettings(db, "tenant-a", "demo", next, 0, st.defaultSettings(), "user-1");
   assert.equal(v, 1);
   assert.match(calls[0].text, /ON CONFLICT DO NOTHING/);
-  assert.equal(calls.filter((c) => /project_settings_changes/.test(c.text)).length, 6);
+  assert.equal(calls.filter((c) => /project_settings_changes/.test(c.text)).length, st.TRACKED_PATHS.length);
   await assert.rejects(
     st.saveSettings(db, "tenant-a", "demo", next, 3, st.defaultSettings(), "user-1"),
     /changed by someone else/,

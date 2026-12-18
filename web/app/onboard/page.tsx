@@ -17,6 +17,8 @@ import { listProjects, type PickedRepo } from "@/lib/tenant-projects";
 import { StepRepos } from "@/components/onboard/StepRepos";
 import { StepProjects, type ProjectForm } from "@/components/onboard/StepProjects";
 import { StepAbout, type AboutAnswers } from "@/components/onboard/StepAbout";
+import { StepStorage } from "@/components/onboard/StepStorage";
+import type { StorageMode } from "@/lib/settings";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Welcome to minions — set up" };
@@ -58,6 +60,15 @@ export default async function OnboardPage({
   if (step === "projects") {
     const repos = (payload.repos as PickedRepo[] | undefined) ?? [];
     return <StepProjects repos={repos} saved={saved<ProjectForm>("projects")} furthest={furthest} />;
+  }
+  if (step === "storage") {
+    const projects = await listProjects(tenant.tenant_id);
+    const modes = Object.fromEntries(
+      projects
+        .map((p) => [p.project, projectAnswers<{ mode: StorageMode }>(payload, p.project, "storage")?.mode])
+        .filter(([, m]) => m),
+    ) as Record<string, StorageMode>;
+    return <StepStorage projects={projects} saved={modes} furthest={furthest} />;
   }
   if (step === "about") {
     const projects = await listProjects(tenant.tenant_id);
