@@ -7,6 +7,7 @@ import { ADD_PROJECT_STEPS, AddProjectFlowProvider } from "@/components/onboard/
 import { StepAbout } from "@/components/onboard/StepAbout";
 import { StepPermissions } from "@/components/onboard/StepPermissions";
 import { StepStorage } from "@/components/onboard/StepStorage";
+import { StepTeam } from "@/components/onboard/StepTeam";
 import type { WizardStep } from "@/lib/onboarding";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +15,7 @@ export const metadata = { title: "Set up a new project — minions" };
 
 /**
  * The per-project onboarding steps for a repo added after onboarding
- * (onboarding-v2 task 5): storage, permissions, then About, whose
+ * (onboarding-v2 task 5): storage, team, permissions, then About, whose
  * completion queues the project's analysis. The same components and routes
  * as onboarding; the choices shown are the project's current settings.
  */
@@ -40,6 +41,12 @@ export default async function AddProjectSetupPage({
     <AddProjectFlowProvider project={project.project}>
       {step === "storage" && (
         <StepStorage projects={projects} saved={{ [project.project]: settings.storage.mode }} />
+      )}
+      {step === "team" && (
+        <StepTeam
+          projects={projects}
+          saved={settings.team ? { [project.project]: settings.team } : {}}
+        />
       )}
       {step === "permissions" && (
         <StepPermissions

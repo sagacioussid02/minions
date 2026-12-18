@@ -23,13 +23,14 @@ One PR per task, each based on `main`. Commit titles start with
   - `listActiveAgents` and `queries-asof` map activity to seats.
   - Shared seats shown once.
   - Site Sentry's activity under the UI Healthchecker seat when the team has it.
-- [ ] **4. Team panel and overlay.** Project page panel (seats, shared marks, preset,
+- [x] **4. Team panel and overlay.** Project page panel (seats, shared marks, preset,
   former crew); overlay with preset cards, engineers stepper and toggles; saves through
   `/api/settings`.
-- [ ] **5. Hello.**
+- [x] **5. Hello.**
   - `crew_hello` rows written when a team change saves.
   - Feed rendering of the intro.
   - `Meet your crew` keyed by the newest hello it showed.
-- [ ] **6. Onboarding team step.** `ENABLED_STEPS` adds `team`; per-project cards, Lean
-  preselected; the complete route stores the team and the hellos follow. Closes the
-  `onboarding-v2` "team step" task.
+- [x] **6. Onboarding team step.** `ENABLED_STEPS` and the add-project flow add `team`;
+  per-project cards, Lean preselected. Like the storage step, the team step's own route
+  (`/api/onboard/team`) stores each team in settings at once and the hellos follow.
+  Closes the `onboarding-v2` "team step" task.

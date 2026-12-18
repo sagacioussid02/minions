@@ -100,6 +100,23 @@ export async function loadTeams(tid: string): Promise<Record<string, TeamSetting
   return out;
 }
 
+/** Recent hellos (team-presets D6): which roster card said hello, and when. */
+export async function listCrewHellos(): Promise<Array<{ roster_key: string; at: string }>> {
+  const tid = await getTenantId();
+  const rows = (await sql()`
+    SELECT payload->>'roster_key' AS roster_key, ts FROM activity_log
+    WHERE tenant_id = ${tid} AND event = 'crew_hello' AND ts > NOW() - INTERVAL '30 days'
+    ORDER BY ts DESC
+    LIMIT 200
+  `) as Array<{ roster_key: string | null; ts: Date | string }>;
+  return rows
+    .filter((r) => r.roster_key)
+    .map((r) => ({
+      roster_key: String(r.roster_key),
+      at: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
+    }));
+}
+
 /** Every stored profile for this tenant — the roster's durable identities. */
 export async function listAgentProfiles(): Promise<AgentProfile[]> {
   const s = sql();

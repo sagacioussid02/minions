@@ -40,6 +40,7 @@ import {
   headlineCounters,
   listActiveAgents,
   listAgentProfiles,
+  listCrewHellos,
   listMeetings,
   listOpenQuestions,
   listRecentEvents,
@@ -74,6 +75,9 @@ export default async function Home({
   // The "Meet your crew" overlay's member list: the same roster the
   // presence strip derives, with intros composed from stored profiles.
   const crewMembers = crewIntros(agents, profiles);
+  // team-presets D6: members who said hello recently, so the overlay can
+  // reopen for newcomers.
+  const crewHellos = await listCrewHellos().catch(() => []);
   // One 24h window for both the digest and the feed below it, so the two
   // can't disagree about what happened.
   const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
@@ -137,7 +141,7 @@ export default async function Home({
           {/* #347: the crew now, then one feed: what changed, the decision
               waiting on you, and events newest first. */}
           <PresenceStrip initialAgents={agents} />
-          <MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} />
+          <MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} hellos={crewHellos} />
           <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
             {projects.length > 0 && (
               <nav aria-label="Your projects" className="flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-muted)]">

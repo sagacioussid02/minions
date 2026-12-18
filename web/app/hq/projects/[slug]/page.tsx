@@ -9,6 +9,9 @@ import { sql } from "@/lib/db";
 import { currentSprint, goalsWindow, loadSettings, loadSettingsHistory } from "@/lib/settings";
 import { formFromIntent } from "@/lib/intent";
 import { IntentPanel } from "@/components/project/IntentPanel";
+import { TeamPanel } from "@/components/project/TeamPanel";
+import { teamPanel } from "@/lib/team-panel";
+import { listAgentProfiles } from "@/lib/queries";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -50,6 +53,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
     loadSettings(db, tenant.tenant_id, project.name, { founder: tenant.founder }).catch(() => null),
     loadSettingsHistory(db, tenant.tenant_id, project.name).catch(() => null),
   ]);
+  const profiles = await listAgentProfiles().catch(() => []);
   const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
   const dossier = await loadProjectDossier(tenant.tenant_id, project, db).catch(() => null);
   const goalWindow = goalsWindow(await currentSprint(db, tenant.tenant_id, project.name).catch(() => null));
@@ -90,6 +94,14 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
             version={settings.version}
             window={goalWindow}
             form={formFromIntent(settings.settings.intent, goalWindow)}
+          />
+        )}
+        {settings && (
+          <TeamPanel
+            project={project.name}
+            version={settings.version}
+            team={settings.settings.team}
+            data={teamPanel(project.name, settings.settings.team, profiles)}
           />
         )}
         {dossier && <DossierPanel data={dossier} />}
