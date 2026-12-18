@@ -8,7 +8,7 @@ One PR per task, each based on `main`. Commit titles start with
   runs today's discoverer, stores the draft and queues D6; run record steps;
   machinery-first retries; scheduler backstop for projects with no dossier. Dry run by
   default for the CLI path (`minions dossier analyze <project>`).
-- [ ] **2. Working agreement readers.** `dossiers/agreements.py`: the five readers,
+- [x] **2. Working agreement readers.** `dossiers/agreements.py`: the five readers,
   `WorkingAgreement`, fixtures for each (feature-branch deploys, protected main,
   CONTRIBUTING rules, no signals).
 - [ ] **3. v2 sections and citations.** New sections and order, prompts, the branching

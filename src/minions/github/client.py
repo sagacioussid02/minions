@@ -210,6 +210,43 @@ class GitHubClient:
     def get_default_branch(self) -> str:
         return self.get_repo().default_branch
 
+    def get_branch_protection(self, branch: str) -> dict[str, Any] | None:
+        """Branch protection as GitHub returns it (read-only), or None when the
+        branch is unprotected or the token may not read it (404/403)."""
+        try:
+            r = self._request("GET", f"/repos/{self.repo}/branches/{branch}/protection")
+        except GitHubError as e:
+            if e.status_code in (403, 404):
+                return None
+            raise
+        body: dict[str, Any] = r.json()
+        return body
+
+    def recent_merge_subjects(self, branch: str, *, limit: int = 200) -> list[str]:
+        """First lines of the merge commits among ``branch``'s last ``limit``
+        commits (read-only; dossier working agreements)."""
+        out: list[str] = []
+        seen = 0
+        page = 1
+        while seen < limit:
+            r = self._request(
+                "GET",
+                f"/repos/{self.repo}/commits",
+                params={"sha": branch, "per_page": "100", "page": str(page)},
+            )
+            items = r.json()
+            if not items:
+                break
+            for c in items:
+                seen += 1
+                if len(c.get("parents") or []) > 1:
+                    msg = str((c.get("commit") or {}).get("message") or "")
+                    out.append(msg.splitlines()[0] if msg else "")
+                if seen >= limit:
+                    break
+            page += 1
+        return out
+
     def get_branch_ref(self, branch: str) -> BranchRef:
         r = self._request("GET", f"/repos/{self.repo}/git/ref/heads/{branch}")
         body = r.json()
