@@ -621,3 +621,58 @@ def test_a_dry_run_writes_no_baseline(
         baseline_store=baselines,
     )
     assert not (tmp_path / "baselines.json").exists()
+
+
+# ---- run-records task 4: a plan is a run -------------------------------------
+
+
+def test_a_real_plan_is_a_run_that_succeeds_when_submitted(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+    real = wp.run_planning_crew
+    monkeypatch.setattr(wp, "run_planning_crew", lambda m, **kw: real(m, **{**kw, "dry_run": True}))
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert len(plans) == report.submitted
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.state == "succeeded" for r in plans)
+
+
+def test_a_crashed_plan_is_a_machinery_failure(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.failure is not None and r.failure.kind == "machinery" for r in plans)
