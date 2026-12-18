@@ -2,6 +2,8 @@ import Link from "next/link";
 import { NowStrip } from "@/components/project/NowStrip";
 import { SettingsSection } from "@/components/project/SettingsSection";
 import { AuditDetails } from "@/components/sprint/AuditChip";
+import { DossierPanel } from "@/components/project/DossierPanel";
+import { loadProjectDossier } from "@/lib/dossier";
 import { lastSprintAudit } from "@/lib/sprint-audit";
 import { sql } from "@/lib/db";
 import { loadSettings, loadSettingsHistory } from "@/lib/settings";
@@ -47,6 +49,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
     loadSettingsHistory(db, tenant.tenant_id, project.name).catch(() => null),
   ]);
   const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
+  const dossier = await loadProjectDossier(tenant.tenant_id, project, db).catch(() => null);
   // The platform switch, when the web can see it (the same variable the worker reads).
   const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
@@ -77,6 +80,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           inProgress={data.inProgress}
           numbers={data.numbers}
         />
+        {dossier && <DossierPanel data={dossier} />}
         {lastAudit && (
           <section
             aria-label="Last sprint audit"

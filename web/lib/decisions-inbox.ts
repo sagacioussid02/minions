@@ -26,6 +26,8 @@ export type ApprovalItem = {
   sprint_number: number | null;
   risk: string | null;
   created_at: string;
+  /** The decision's type; a dossier ask is answered on its own page. */
+  type?: string | null;
   /** Top-level items of the proposal's structured plan, in section order. */
   plan_items: ApprovalPlanItem[];
 };
@@ -74,7 +76,7 @@ export async function listPendingApprovals(db: Sql, tenantId: string): Promise<A
   const rows = (await db`
     SELECT id::text AS decision_id, project,
            COALESCE(payload->>'summary', '(no summary)') AS summary,
-           sprint_number, risk, created_at,
+           sprint_number, risk, created_at, type,
            COALESCE(structured_plan, payload->'structured_plan') AS structured_plan
     FROM decisions
     WHERE tenant_id = ${tenantId}::uuid AND status = 'pending'
@@ -92,6 +94,7 @@ export async function listPendingApprovals(db: Sql, tenantId: string): Promise<A
     summary: r.summary,
     sprint_number: r.sprint_number,
     risk: r.risk,
+    type: r.type ?? null,
     created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
     plan_items: planItemsOf(r.structured_plan),
   }));
@@ -101,7 +104,10 @@ export async function listPendingApprovals(db: Sql, tenantId: string): Promise<A
  * Approving means reading the plan, which lives on the Sprint board: link
  * straight to the proposal's project and sprint there.
  */
-export function approvalHref(a: Pick<ApprovalItem, "project" | "sprint_number">): string {
+export function approvalHref(
+  a: Pick<ApprovalItem, "project" | "sprint_number"> & Partial<Pick<ApprovalItem, "type" | "decision_id">>,
+): string {
+  if (a.type === "dossier_merge" && a.decision_id) return `/hq/decisions/${a.decision_id}`;
   const sprint = a.sprint_number !== null ? `&sprint=${a.sprint_number}` : "";
   return `/hq/sprint?project=${encodeURIComponent(a.project)}${sprint}`;
 }

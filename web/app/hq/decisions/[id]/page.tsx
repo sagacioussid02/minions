@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { sql } from "@/lib/db";
+import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
 import { planItemsOf } from "@/lib/decisions-inbox";
 import { getCurrentTenant } from "@/lib/tenant";
 
@@ -20,6 +21,10 @@ type Row = {
   resolved_reason: string | null;
   created_at: Date | string;
   structured_plan: unknown;
+  pr_url: string | null;
+  dossier_head: string | null;
+  dossier_path: string | null;
+  dossier_blocked: string | null;
 };
 
 /**
@@ -39,7 +44,11 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
                payload->>'rationale' AS rationale,
                payload->>'resolved_reason' AS resolved_reason,
                created_at,
-               COALESCE(structured_plan, payload->'structured_plan') AS structured_plan
+               COALESCE(structured_plan, payload->'structured_plan') AS structured_plan,
+               payload->>'pr_url' AS pr_url,
+               payload->>'dossier_head_sha' AS dossier_head,
+               payload->>'dossier_target_path' AS dossier_path,
+               payload->>'dossier_merge_blocked' AS dossier_blocked
         FROM decisions
         WHERE tenant_id = ${tenant.tenant_id}::uuid AND id = ${id}::uuid
       `) as Row[])
@@ -107,6 +116,40 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
 
         {d.rationale && <p className="text-sm text-[var(--text-primary)]">{d.rationale}</p>}
 
+        {d.type === "dossier_merge" ? (
+          <section aria-label="Dossier pull request" className="flex flex-col gap-2 text-sm">
+            <p className="text-[var(--text-primary)]">
+              {d.pr_url ? (
+                <a href={d.pr_url} className="text-[var(--accent)] hover:underline">
+                  Read the pull request
+                </a>
+              ) : (
+                "The pull request link is missing."
+              )}
+              {d.dossier_path && (
+                <>
+                  {" "}
+                  · changes <code className="font-mono text-[12px]">{d.dossier_path}</code> only
+                </>
+              )}
+              {d.dossier_head && (
+                <>
+                  {" "}
+                  · head <code className="font-mono text-[12px]">{d.dossier_head.slice(0, 12)}</code>
+                </>
+              )}
+            </p>
+            <p className="text-xs text-[var(--text-muted)]">
+              Approving merges it as it stands now. If anyone pushes to it first, nothing merges and
+              you are asked again. Declining closes it; the crew still uses the dossier.
+            </p>
+            {d.dossier_blocked && (
+              <p className="text-sm text-[var(--text-primary)]">Not merged: {d.dossier_blocked}</p>
+            )}
+            {d.status === "pending" && <DossierAskButtons id={d.id} />}
+          </section>
+        ) : (
+        <>
         <section aria-label="Plan items">
           <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">
             Plan ({items.length})
@@ -168,6 +211,10 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
           </p>
         </section>
 
+        </>
+        )}
+
+        {d.type !== "dossier_merge" && (
         <p className="text-xs text-[var(--text-muted)]">
           Approving and reviewing happen on the{" "}
           <Link href="/hq/sprint" className="text-[var(--accent)] hover:underline">
@@ -175,6 +222,7 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
           </Link>
           .
         </p>
+        )}
       </div>
     </main>
   );

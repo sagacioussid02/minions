@@ -19,5 +19,5 @@ One PR per task, each based on `main`. Commit titles start with
   head change re-asks; refresh updates the open PR. Tests for each scenario.
 - [x] **5. Accepted dossier.** `accepted_dossier()` (merged or kept, else latest verified)
   used by planning, the digest and the direction inputs.
-- [ ] **6. Web.** Project page: dossier sections with citations, its PR and decision
+- [x] **6. Web.** Project page: dossier sections with citations, its PR and decision
   state, analysis run link. Decision page for `dossier_merge`.
