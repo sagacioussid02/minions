@@ -23,7 +23,10 @@ function load(file, imports = {}, extra = "") {
     Date,
     console,
     process: { env: {} },
-    require: (name) => name in imports ? imports[name] : require(name),
+    require: (name) => {
+      if (name === "./runs" && !(name in imports) && imports["./db"]) return load("lib/runs.ts", { "./db": imports["./db"] });
+      return name in imports ? imports[name] : require(name);
+    },
   });
   return exports;
 }
@@ -51,6 +54,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
   const sql = async (strings, ...values) => {
     const query = strings.join("?");
     assert.ok(values.includes("tenant-a"));
+    if (/SUM\(cost_usd\)/.test(query)) return []; // today's spend, from lib/runs.ts
     call += 1;
     if (call === 1) {
       assert.match(query, /ARRAY_AGG\(error ORDER BY ts DESC, event_id DESC\)/);

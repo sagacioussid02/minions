@@ -26,6 +26,8 @@ export type ProjectNumbers = {
   prs_merged: number;
   questions: number;
   spend_usd: number;
+  /** Spend recorded before runs existed, or by work not yet tied to a run. */
+  unattributed_usd?: number;
 };
 
 export type InProgressInput = {
@@ -68,7 +70,12 @@ export function numbersLine(n: ProjectNumbers): string {
   if (n.sprints_held > 0) parts.push(`${n.sprints_held} held or withdrawn`);
   parts.push(`${plural(n.prs_merged, "PR")} merged`);
   parts.push(`${plural(n.questions, "question")} asked`);
-  parts.push(`$${n.spend_usd.toFixed(2)} spent`);
+  const loose = n.unattributed_usd ?? 0;
+  parts.push(
+    loose >= 0.005
+      ? `$${n.spend_usd.toFixed(2)} spent ($${loose.toFixed(2)} unattributed)`
+      : `$${n.spend_usd.toFixed(2)} spent`,
+  );
   return parts.join(" · ");
 }
 

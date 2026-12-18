@@ -5,6 +5,7 @@
  */
 import { sql } from "@/lib/db";
 import type { Baseline } from "@/lib/baseline";
+import { projectSpend } from "@/lib/runs";
 import type { InProgressInput, MergedPr, ProjectNumbers, Summary } from "@/lib/what-changed";
 
 export type ProjectRef = { slug: string; name: string };
@@ -155,10 +156,9 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
             AND status IN ('rejected', 'timed_out')
             AND COALESCE(payload->>'summary', '') NOT LIKE ${NOT_DRY_RUN}) AS held,
         (SELECT COUNT(*)::int FROM questions
-          WHERE tenant_id = ${tenantId}::uuid AND project = ${name}) AS questions,
-        (SELECT COALESCE(SUM(cost_usd), 0)::float8 FROM cost_log
-          WHERE tenant_id = ${tenantId}::uuid AND project = ${name}) AS spend
-    `) as Array<{ proposed: number; approved: number; held: number; questions: number; spend: number }>;
+          WHERE tenant_id = ${tenantId}::uuid AND project = ${name}) AS questions
+    `) as Array<{ proposed: number; approved: number; held: number; questions: number }>;
+    const spend = await projectSpend(tenantId, name);
     const r = rows[0];
     return {
       sprints_proposed: Number(r?.proposed ?? 0),
@@ -166,7 +166,8 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
       sprints_held: Number(r?.held ?? 0),
       prs_merged: merged?.length ?? 0,
       questions: Number(r?.questions ?? 0),
-      spend_usd: Number(r?.spend ?? 0),
+      spend_usd: spend.total_usd,
+      unattributed_usd: spend.unattributed_usd,
     } satisfies ProjectNumbers;
   });
 

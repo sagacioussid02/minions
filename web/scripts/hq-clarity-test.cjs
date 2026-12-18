@@ -19,7 +19,10 @@ function load(file, imports = {}) {
   const exports = {};
   vm.runInNewContext(compiled, {
     exports, Date, Number, String, JSON, console, process: { env: {} },
-    require: (name) => (name in imports ? imports[name] : require(name)),
+    require: (name) => {
+      if (name === "./runs" && !(name in imports) && imports["./db"]) return load("lib/runs.ts", { "./db": imports["./db"] });
+      return name in imports ? imports[name] : require(name);
+    },
   });
   return exports;
 }

@@ -24,6 +24,7 @@ function load(file, imports) {
     Date,
     process: { env: {} },
     require: (name) => {
+      if (name === "./runs" && !(name in imports) && imports["./db"]) return load("lib/runs.ts", { "./db": imports["./db"] });
       if (name in imports) return imports[name];
       return require(require.resolve(name, { paths: [modulesDir, __dirname] }));
     },
