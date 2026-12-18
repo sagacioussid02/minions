@@ -204,6 +204,47 @@
       },
       "title": "Storage",
       "type": "object"
+    },
+    "TeamSettings": {
+      "additionalProperties": false,
+      "description": "The project's team (team-presets D1): a preset and its resolved seats.\n\nStored resolved, so a later change to a preset's definition never\nreshapes an existing team, and the history reads as the seats that\nchanged. The PO, PE, QA and Auditor seats are always on.",
+      "properties": {
+        "engineers": {
+          "maximum": 5,
+          "minimum": 1,
+          "title": "Engineers",
+          "type": "integer"
+        },
+        "manager": {
+          "title": "Manager",
+          "type": "boolean"
+        },
+        "preset": {
+          "enum": [
+            "lean",
+            "full"
+          ],
+          "title": "Preset",
+          "type": "string"
+        },
+        "security": {
+          "title": "Security",
+          "type": "boolean"
+        },
+        "ui_healthchecker": {
+          "title": "Ui Healthchecker",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "preset",
+        "engineers",
+        "manager",
+        "security",
+        "ui_healthchecker"
+      ],
+      "title": "TeamSettings",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -216,6 +257,17 @@
     },
     "storage": {
       "$ref": "#/$defs/Storage"
+    },
+    "team": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TeamSettings"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "title": "ProjectSettings",

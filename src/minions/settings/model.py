@@ -8,6 +8,9 @@ records stay valid.
 ``intent`` (ten-sprint-plan D1) is the owner's vision, targets and goals for
 the next sprints. No field holds a date: sprints are numbers.
 
+``team`` (team-presets D1) is the preset and the seats it resolved to. None
+means the owner has not chosen: the project keeps its current crew.
+
 A missing record is never read as "allowed": ``may()`` treats it as
 ``owner_only`` and the page says "Not set up yet".
 """
@@ -20,6 +23,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from minions.direction.model import has_date
+from minions.team.presets import ENGINEERS_MAX, ENGINEERS_MIN, PRESETS, PresetName
 
 MergePermission = Literal["owner_only", "crew_low", "crew_low_medium"]
 SprintPlanPermission = Literal["owner_approves", "within_policy"]
@@ -185,10 +189,29 @@ def goals_window(current_sprint: int | None) -> list[int]:
     return list(range(start, start + GOALS_AHEAD))
 
 
+class TeamSettings(_Strict):
+    """The project's team (team-presets D1): a preset and its resolved seats.
+
+    Stored resolved, so a later change to a preset's definition never
+    reshapes an existing team, and the history reads as the seats that
+    changed. The PO, PE, QA and Auditor seats are always on."""
+
+    preset: PresetName
+    engineers: int = Field(ge=ENGINEERS_MIN, le=ENGINEERS_MAX)
+    manager: bool
+    security: bool
+    ui_healthchecker: bool
+
+    @classmethod
+    def from_preset(cls, preset: PresetName) -> TeamSettings:
+        return cls(preset=preset, **PRESETS[preset])
+
+
 class ProjectSettings(_Strict):
     permissions: Permissions = Field(default_factory=Permissions)
     storage: Storage = Field(default_factory=Storage)
     intent: Intent = Field(default_factory=Intent)
+    team: TeamSettings | None = None
 
 
 class StoredSettings(BaseModel):
@@ -228,6 +251,11 @@ TRACKED_PATHS = (
     "intent.vision",
     "intent.targets",
     "intent.sprint_goals",
+    "team.preset",
+    "team.engineers",
+    "team.manager",
+    "team.security",
+    "team.ui_healthchecker",
 )
 
 

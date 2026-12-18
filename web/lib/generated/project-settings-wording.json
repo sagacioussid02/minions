@@ -41,5 +41,20 @@
     "owner": "Set by you",
     "confirmed": "Confirmed by you",
     "unconfirmed": "Not confirmed: chosen by the CTO, PO and PE"
+  },
+  "team": {
+    "lean": "Lean",
+    "full": "Full",
+    "lean_blurb": "A small crew: two engineers, a principal engineer and a product owner.",
+    "full_blurb": "A bigger crew: three engineers and a manager, with a UI healthchecker.",
+    "adjusted": "adjusted",
+    "shared": "Shared across your projects",
+    "not_chosen": "Choose a team. Until you do, the project keeps its current crew.",
+    "cost": "More seats spend more of the project's budget each sprint.",
+    "former": "Former crew",
+    "engineers": "Engineers",
+    "manager": "Engineering Manager",
+    "security": "Security",
+    "ui_healthchecker": "UI Healthchecker"
   }
 }
