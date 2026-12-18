@@ -4,6 +4,7 @@ import { isOnboardingComplete } from "@/lib/onboarding";
 import { listProjects } from "@/lib/tenant-projects";
 import { ConsoleShell } from "@/components/shell/ConsoleShell";
 import { WarRoomSlot } from "@/components/war-room/WarRoomSlot";
+import { QuestionOverlay } from "@/components/hq/QuestionOverlay";
 
 /**
  * Onboarding gate for the whole console (P6). Any /hq/* page is only reachable
@@ -32,6 +33,7 @@ export default async function HqLayout({
       <ConsoleShell isFounder={tenant.founder} projects={projects.map((p) => p.name)} />
       <WarRoomSlot tenantId={tenant.tenant_id} />
       {children}
+      <QuestionOverlay />
     </div>
   );
 }
