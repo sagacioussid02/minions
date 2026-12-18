@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from minions.learning.capture import capture_enabled
@@ -116,3 +118,84 @@ def capture_review(
         themes=themes_of(text) if counts_toward_themes(verdict, text) else [],
     )
     return store.save(learning)
+
+
+# ---- guidance (engineer-learning D2) ------------------------------------------------
+
+WINDOW = 5  # the seat's last reviewed PRs
+MIN_PRS = 2  # a theme raised on this many of them becomes a line
+MAX_LINES = 4
+
+
+@dataclass(frozen=True)
+class Guidance:
+    theme: str
+    line: str
+    prs: int  # of the last ``window`` reviewed PRs, how many raised it
+    window: int
+
+    def text(self) -> str:
+        return f"{self.line} (raised on {self.prs} of your last {self.window} reviewed PRs)"
+
+
+def pr_of(learning: AgentLearningRecord) -> str:
+    return learning.source_id.split("#", 1)[0]
+
+
+def reviewed_prs(
+    records: list[AgentLearningRecord],
+) -> list[tuple[str, list[AgentLearningRecord]]]:
+    """The seat's review records grouped by PR, oldest PR first."""
+    by_pr: dict[str, list[AgentLearningRecord]] = {}
+    for r in records:
+        if r.source_type == SOURCE_TYPE:
+            by_pr.setdefault(pr_of(r), []).append(r)
+    return sorted(by_pr.items(), key=lambda kv: min(r.created_at for r in kv[1]))
+
+
+def _themes_on(reviews: list[AgentLearningRecord]) -> set[str]:
+    return {t for r in reviews for t in r.themes}
+
+
+def guidance_for(records: list[AgentLearningRecord]) -> list[Guidance]:
+    """Over the seat's last ``WINDOW`` reviewed PRs, each theme raised on
+    ``MIN_PRS`` or more, most frequent first. Recomputed from the reviews."""
+    recent = reviewed_prs(records)[-WINDOW:]
+    counts = Counter(t for _pr, reviews in recent for t in _themes_on(reviews))
+    order = list(THEMES)
+    lines = [
+        Guidance(t, THEMES[t][0], n, len(recent))
+        for t, n in counts.items()
+        if n >= MIN_PRS and t in THEMES
+    ]
+    lines.sort(key=lambda g: (-g.prs, order.index(g.theme)))
+    return lines[:MAX_LINES]
+
+
+def guidance_block(lines: list[Guidance]) -> str:
+    if not lines:
+        return ""
+    return "## From your reviews\n" + "\n".join(f"- {g.text()}" for g in lines)
+
+
+def seat_reviews(
+    seat: str, store: AgentLearningStoreLike | None = None
+) -> list[AgentLearningRecord]:
+    """The seat's review records; empty when the store cannot be read."""
+    try:
+        if store is None:
+            from minions.crew_context.build import repo_root
+            from minions.learning.store_factory import make_agent_learning_store
+
+            store = make_agent_learning_store(
+                repo_root() / "data" / "local" / "agent_learning.json"
+            )
+        return [r for r in store.list_by_agent(seat) if r.source_type == SOURCE_TYPE]
+    except Exception:  # noqa: BLE001 - no guidance rather than no engineer
+        logger.warning("could not read the reviews for %s", seat, exc_info=True)
+        return []
+
+
+def guidance_text(seat: str, store: AgentLearningStoreLike | None = None) -> str:
+    """The prompt section for ``seat``, or "" when its reviews raise nothing."""
+    return guidance_block(guidance_for(seat_reviews(seat, store)))
