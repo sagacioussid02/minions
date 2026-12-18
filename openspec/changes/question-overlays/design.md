@@ -27,16 +27,19 @@ def owner_question(*, project, asker_role, asker_agent_id, question, why, defaul
 `blocks_of(q)` derives it for older records from the related fields, so every live question
 has one.
 
-The loops consult it, and only it:
+What holds, and only that:
 
-- `execute_approved` / `execute_issues`: skip a decision only when a live question blocks
-  `decision:<its id>`. Other decisions in the same project run.
-- `pr_review_loop` / `pr_followup`: hold a PR only when a live question blocks `pr:<its url>`.
-- Planning: a `sprint_goal:<n>` question never holds planning (ten-sprint-plan D5); a
+- **A PR's merge.** The review loop does not merge a PR while a live question blocks
+  `pr:<its url>` or `decision:<its plan>`; once the question is settled the next sweep may
+  merge it. Every other PR in the project is reviewed and merged as its permissions allow.
+  An unreadable question store holds nothing.
+- **A plan's blocked task.** A guardrail stop already parks that task (its own state), not
+  the plan's other tasks and not other plans. The execute loop does not read questions.
+- **Planning.** A `sprint_goal:<n>` question never holds planning (ten-sprint-plan D5); a
   `direction:` one never holds a sprint (project-direction B3).
 
-An acceptance test runs the execute loop with a live owner question on decision A and
-checks that decision B in the same project runs.
+Acceptance tests: with a live question on plan A, plan B in the same project runs; with a
+live question on PR 21, PR 22 merges and PR 21 does not.
 
 ## D3. The overlay
 
