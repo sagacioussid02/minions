@@ -1,5 +1,7 @@
 "use client";
 
+import { AuditChip, SprintAuditsProvider } from "@/components/sprint/AuditChip";
+import type { SprintAuditView } from "@/lib/sprint-audit";
 import {
   createContext,
   useCallback,
@@ -182,11 +184,14 @@ export function SprintBoard({
   initialProject = null,
   initialWindow = "last_30d",
   initialAgents = [],
+  initialAudits = {},
 }: {
   initial: Board;
   initialProject?: string | null;
   initialWindow?: SprintWindow;
   initialAgents?: AgentState[];
+  // sprint-audit: the latest verdict per sprint decision (read server-side).
+  initialAudits?: Record<string, SprintAuditView>;
 }) {
   // The URL is the single source of truth for navigation state — so views are
   // shareable, survive the 5s refetch/refresh, and the browser Back button
@@ -361,6 +366,7 @@ export function SprintBoard({
   }, [filteredCards, ownerFilter]);
 
   return (
+    <SprintAuditsProvider audits={initialAudits}>
     <ViewerIsFounder.Provider value={board.viewer_is_founder}>
       <div className="flex flex-col gap-4">
         {/* Condensed control bar: project tabs on the left; window, filters and
@@ -442,6 +448,7 @@ export function SprintBoard({
         )}
       </div>
     </ViewerIsFounder.Provider>
+    </SprintAuditsProvider>
   );
 }
 
@@ -1219,6 +1226,10 @@ function Card({
               Sprint {card.sprint_number}
             </div>
           )}
+          <AuditChip
+            decisionId={card.decision_id}
+            repoUrl={card.pr_url ? card.pr_url.replace(/\/pull\/\d+.*$/, "") : null}
+          />
           <SubtaskProgress tasks={card.tasks} />
           {(card.rationale || proposalBody) && (
             <details className="mt-2 text-xs">

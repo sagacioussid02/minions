@@ -13,4 +13,4 @@ One PR per task, each based on `main`. Commit titles start with
   sweep; run record; machinery retries; "next plan approved" closing.
 - [x] **4. Planning reads it.** `last_audit` in the planning context and prompt;
   `addresses_audit` with its grounding check.
-- [ ] **5. Web.** `lib/sprint-audit.ts`; Sprint board chip with reasons; project page line.
+- [x] **5. Web.** `lib/sprint-audit.ts`; Sprint board chip with reasons; project page line.
