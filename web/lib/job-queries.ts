@@ -178,7 +178,10 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
       -- ritual off the panel (#262). Failed and pending ones still show, and
       -- the Sentry page has the samples.
       AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
-    ORDER BY j.created_at DESC
+    -- Batch-enqueued jobs share a created_at; without the id tiebreak the
+    -- LIMIT window's membership is execution-dependent, so the panel's
+    -- status counts changed between loads of an unchanged queue.
+    ORDER BY j.created_at DESC, j.id DESC
     LIMIT ${limit}
   `) as Array<Record<string, unknown>>;
   const dead = (await db`
@@ -195,7 +198,7 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
           AND s.status = 'succeeded'
           AND s.finished_at > d.finished_at
       )
-    ORDER BY d.finished_at DESC
+    ORDER BY d.finished_at DESC, d.id DESC
   `) as Array<Record<string, unknown>>;
   return orderJobs(dead.map(toJobRow), recent.map(toJobRow));
 }

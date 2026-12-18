@@ -802,6 +802,13 @@ export async function costSummary(): Promise<CostSummary> {
 
 // ---------- Questions ----------
 
+/**
+ * The /api/questions list: waiting questions PLUS recently settled ones
+ * (dropped / decided within 14 days — answering one reopens it, #287).
+ * Consumers must split by WAITING_QUESTION_STATUSES (lib/decisions-inbox)
+ * before counting or heading anything "waiting"; the raw list's length is
+ * not a waiting count.
+ */
 export async function listOpenQuestions(): Promise<Question[]> {
   const s = sql();
   const tid = await getTenantId();
