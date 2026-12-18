@@ -9,6 +9,13 @@ why, and what the crew will assume without an answer.
 The draft's claims about the repo are checked against the profile, like a
 sprint plan's: a false one gets one corrective retry, then is dropped. The
 model never sees a date it could promise; the model refuses dates anyway.
+
+ten-sprint-plan D3: the meeting also reads the owner's intent and the
+accepted dossier. With an intent, the owner's vision, targets and sprint
+goals are fixed; without one, the Product Owner derives the goals from the
+dossier and states each judgement as an assumption. An assumption about
+monetization or personal use must name the dossier section or file it came
+from, or it is corrected once and then dropped.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from minions.models.question import QuestionRecord
 from minions.onboarding.profile import ProjectProfile
 from minions.runs.api import run_scope
 from minions.runs.store import RunStoreLike
+from minions.settings.model import Intent
 
 PO, CTO, MANAGER = "product_owner", "cto", "manager"
 SEATS = (PO, CTO, MANAGER)
@@ -68,6 +76,16 @@ class DirectionInputs:
     recent_sprints: list[str] = field(default_factory=list)  # one line each, newest first
     current: ProjectDirection | None = None  # the approved direction, on a re-plan
     owner_reason: str | None = None  # why the owner rejected the last draft
+    intent: Intent | None = None  # the owner's vision, targets and sprint goals
+    dossier: list[str] = field(default_factory=list)  # "<Section>: <line>", accepted dossier
+
+    @property
+    def has_intent(self) -> bool:
+        return self.intent is not None and not self.intent.is_empty
+
+    def relative(self, sprint: int) -> int:
+        """A sprint's number within this direction (1 is ``starts_at_sprint``)."""
+        return sprint - self.starts_at_sprint + 1
 
     def context(self) -> str:
         parts = [f"Project: {self.project}"]
@@ -77,10 +95,21 @@ class DirectionInputs:
             parts.append(
                 "## Repo profile\nUnavailable: say nothing about what the repo has or lacks."
             )
+        if self.has_intent and self.intent is not None:
+            fixed = []
+            if self.intent.vision:
+                fixed.append(f"Vision: {self.intent.vision}")
+            fixed += [f"Target: {t}" for t in self.intent.targets]
+            fixed += [
+                f"Sprint {g.sprint} (sprint {self.relative(g.sprint)} of this direction): {g.text}"
+                for g in self.intent.sprint_goals
+            ]
+            parts.append("## The owner's intent (fixed)\n" + "\n".join(f"- {x}" for x in fixed))
         for title, lines in (
             ("When minions started", self.baseline),
             ("What merged work changed", self.changed),
             ("The owner's brief", self.brief),
+            ("The dossier (cite a section by its name)", self.dossier),
             ("Recent sprints, newest first", self.recent_sprints),
         ):
             if lines:
@@ -145,6 +174,52 @@ MANAGER_PROMPT = (
 )
 
 
+# ten-sprint-plan D3: one of these is added to the Product Owner's and the
+# Manager's instructions (the Manager builds the milestones).
+INTENT_RULE = (
+    "The owner's vision, targets and sprint goals are fixed: keep them as written. Build "
+    "the milestones around them; milestone 1 must serve the owner's goal for sprint 1 of "
+    "this direction."
+)
+NO_INTENT_RULE = (
+    "The owner set no vision, targets or goals. Derive 2 to 4 goals from the dossier. Weigh "
+    "whether the project can make money, whether it looks like a personal project, and what "
+    "it does today. State each of those judgements as an assumption that names the dossier "
+    'section or file it came from, e.g. {"text": "A personal tool, not a product '
+    '(Purpose)"}. Put assumptions in "assumptions": [{"text": "..."}].'
+)
+
+
+def rule_for(inputs: DirectionInputs) -> str:
+    return INTENT_RULE if inputs.has_intent else NO_INTENT_RULE
+
+
+# Judgements the owner did not make: whether the project earns money, or is
+# personal. Each must say where in the dossier it came from.
+_JUDGEMENT = re.compile(
+    r"monetiz|monetis|revenue|\bpaid\b|pricing|subscription|\bmoney\b|commercial|"
+    r"\bcustomers?\b|business model|personal (?:project|use|tool)|hobby|side project|"
+    r"for (?:my|him|her|them)sel(?:f|ves)|internal tool",
+    re.IGNORECASE,
+)
+_PATH = re.compile(r"\b[\w./-]+\.[A-Za-z0-9]{1,6}\b")
+
+
+def ungrounded_assumptions(d: ProjectDirection, inputs: DirectionInputs) -> list[str]:
+    """Assumptions about monetization or personal use that name no source:
+    a dossier section the meeting was given, or a file."""
+    sections = [line.split(":", 1)[0].strip().lower() for line in inputs.dossier]
+    out: list[str] = []
+    for a in d.assumptions:
+        if a.from_question or not _JUDGEMENT.search(a.text):
+            continue
+        low = a.text.lower()
+        if any(s and s in low for s in sections) or _PATH.search(a.text):
+            continue
+        out.append(a.text)
+    return out
+
+
 def _json(raw: str) -> dict[str, Any]:
     start, end = raw.find("{"), raw.rfind("}")
     if start < 0 or end <= start:
@@ -155,9 +230,10 @@ def _json(raw: str) -> dict[str, Any]:
     return data
 
 
-def _messages(system: str, user: str) -> list[dict[str, str]]:
+def _messages(system: str, user: str, rule: str = "") -> list[dict[str, str]]:
+    extra = f"\n\n{rule}" if rule else ""
     return [
-        {"role": "system", "content": f"{system}\n\n{RULES}"},
+        {"role": "system", "content": f"{system}{extra}\n\n{RULES}"},
         {"role": "user", "content": user},
     ]
 
@@ -233,9 +309,10 @@ def drop_false_claims(
 def draft_direction(inputs: DirectionInputs, call: Call) -> DraftResult:
     """Run the three voices and the Manager's synthesis; one corrective retry."""
     ctx = inputs.context()
+    rule = rule_for(inputs)
     turns: list[Turn] = []
 
-    po_raw = call(PO, _messages(PO_PROMPT, ctx))
+    po_raw = call(PO, _messages(PO_PROMPT, ctx, rule))
     turns.append(Turn(PO, po_raw))
     cto_raw = call(CTO, _messages(CTO_PROMPT, f"{ctx}\n\n## The Product Owner's draft\n{po_raw}"))
     turns.append(Turn(CTO, cto_raw))
@@ -250,7 +327,7 @@ def draft_direction(inputs: DirectionInputs, call: Call) -> DraftResult:
             if problem is None
             else f"{proposals}\n\n## Fix this and answer again\n{problem}"
         )
-        raw = call(MANAGER, _messages(MANAGER_PROMPT, user))
+        raw = call(MANAGER, _messages(MANAGER_PROMPT, user, rule))
         turns.append(Turn(MANAGER, raw))
         try:
             data = _json(raw)
@@ -263,16 +340,37 @@ def draft_direction(inputs: DirectionInputs, call: Call) -> DraftResult:
             problem = f"The draft is not valid: {str(e)[:800]}"
             continue
         claims = false_claims(direction, inputs.profile)
-        if not claims:
+        unsourced = ungrounded_assumptions(direction, inputs)
+        if not claims and not unsourced:
             return DraftResult(direction, questions, turns)
-        problem = "These claims contradict the repo profile; remove or correct them:\n" + "\n".join(
-            f"- {c}" for c in claims
-        )
+        problems = []
+        if claims:
+            problems.append(
+                "These claims contradict the repo profile; remove or correct them:\n"
+                + "\n".join(f"- {c}" for c in claims)
+            )
+        if unsourced:
+            problems.append(
+                "These assumptions about money or personal use do not say where they came "
+                "from; name the dossier section or file, or remove them:\n"
+                + "\n".join(f"- {u}" for u in unsourced)
+            )
+        problem = "\n\n".join(problems)
         if attempt == 1:
+            unsourced_dropped: list[str] = []
+            if unsourced:
+                keep = [a for a in direction.assumptions if a.text not in unsourced]
+                direction = direction.model_copy(update={"assumptions": keep})
+                unsourced_dropped = [f"an unsourced assumption: {u[:80]!r}" for u in unsourced]
+            if not claims:
+                return DraftResult(direction, questions, turns, unsourced_dropped)
             cleaned, dropped = drop_false_claims(direction, inputs.profile)
             if cleaned is None:
-                return DraftResult(None, [], turns, dropped, "the draft still contradicts the repo")
-            return DraftResult(cleaned, questions, turns, dropped)
+                return DraftResult(
+                    None, [], turns, unsourced_dropped + dropped,
+                    "the draft still contradicts the repo",
+                )  # fmt: skip
+            return DraftResult(cleaned, questions, turns, unsourced_dropped + dropped)
     return DraftResult(None, [], turns, error=problem or "no valid draft")
 
 

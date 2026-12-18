@@ -40,3 +40,36 @@ def pick_accepted(drafts: list[DossierDraft]) -> DossierDraft | None:
 
 def accepted_dossier(store: _Lists, project: str) -> DossierDraft | None:
     return pick_accepted(store.list_for_project(project, limit=100))
+
+
+# The sections the direction meeting reads, one line each (ten-sprint-plan D3).
+DIRECTION_SECTIONS = (
+    ("Purpose", "# Purpose"),
+    ("Functional requirements", "# Functional requirements"),
+    ("Non-functional requirements", "# Non-functional requirements"),
+    ("Branching & working agreements", "# Branching & working agreements"),
+)
+MAX_LINE = 300
+
+
+def summary_lines(markdown: str) -> list[str]:
+    """``"<Section>: <first line>"`` for each direction section the dossier has.
+
+    A v1 dossier has none of them and gives an empty list: the meeting is
+    then told nothing, rather than something invented."""
+    lines = markdown.splitlines()
+    out: list[str] = []
+    for label, header in DIRECTION_SECTIONS:
+        try:
+            start = next(i for i, ln in enumerate(lines) if ln.strip() == header)
+        except StopIteration:
+            continue
+        for ln in lines[start + 1 :]:
+            text = ln.strip()
+            if text.startswith("# "):
+                break
+            text = text.lstrip("-*").strip()
+            if text and not text.startswith("#"):
+                out.append(f"{label}: {text[:MAX_LINE]}")
+                break
+    return out
