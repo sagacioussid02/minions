@@ -473,11 +473,21 @@ export async function loadUpcoming(
         Array<{ id: string; project: string; created_at: unknown; sprint_number: number | null; payload: Record<string, unknown> | null }>
       >,
       db`
-        SELECT COALESCE(manifest_json->>'name', project) AS name,
-               manifest_json->>'autonomy_consented_at' AS consented,
-               manifest_json->>'autonomy_expires_at' AS expires,
-               manifest_json->>'autonomy_paused' AS paused
-        FROM tenant_projects WHERE tenant_id = ${tid}
+        SELECT COALESCE(tp.manifest_json->>'name', tp.project) AS name,
+               CASE WHEN ps.version IS NOT NULL
+                    THEN ps.settings->'permissions'->'consent'->>'consented_at'
+                    ELSE tp.manifest_json->>'autonomy_consented_at' END AS consented,
+               CASE WHEN ps.version IS NOT NULL
+                    THEN ps.settings->'permissions'->'consent'->>'expires_at'
+                    ELSE tp.manifest_json->>'autonomy_expires_at' END AS expires,
+               CASE WHEN ps.version IS NOT NULL
+                    THEN ps.settings->'permissions'->'consent'->>'paused'
+                    ELSE tp.manifest_json->>'autonomy_paused' END AS paused
+        FROM tenant_projects tp
+        LEFT JOIN project_settings ps
+          ON ps.tenant_id = ${tid}::uuid
+         AND ps.project = COALESCE(tp.manifest_json->>'name', tp.project)
+        WHERE tp.tenant_id = ${tid}
       ` as Promise<Array<{ name: string; consented: string | null; expires: string | null; paused: string | null }>>,
       db`
         SELECT m.project, m.payload->>'label' AS label, m.payload->>'expected_at' AS expected_at

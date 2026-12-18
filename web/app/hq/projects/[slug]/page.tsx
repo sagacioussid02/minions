@@ -1,4 +1,10 @@
 import Link from "next/link";
+import { NowStrip } from "@/components/project/NowStrip";
+import { SettingsSection } from "@/components/project/SettingsSection";
+import { AuditDetails } from "@/components/sprint/AuditChip";
+import { lastSprintAudit } from "@/lib/sprint-audit";
+import { sql } from "@/lib/db";
+import { loadSettings, loadSettingsHistory } from "@/lib/settings";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -35,6 +41,14 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
   }
 
   const data = await loadProjectPage(tenant.tenant_id, project);
+  const db = sql();
+  const [settings, history] = await Promise.all([
+    loadSettings(db, tenant.tenant_id, project.name, { founder: tenant.founder }).catch(() => null),
+    loadSettingsHistory(db, tenant.tenant_id, project.name).catch(() => null),
+  ]);
+  const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
+  // The platform switch, when the web can see it (the same variable the worker reads).
+  const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
     <main className="mx-auto w-full max-w-3xl px-6 py-6">
       <div className="flex flex-col gap-5">
@@ -54,6 +68,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
             .
           </p>
         </div>
+        <NowStrip live={data.live} lastFinishedAt={data.lastFinishedAt} now={Date.now()} />
         <WhatChanged
           baseline={data.baseline}
           summary={data.summary}
@@ -61,6 +76,23 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           newestMergeAt={data.newestMergeAt}
           inProgress={data.inProgress}
           numbers={data.numbers}
+        />
+        {lastAudit && (
+          <section
+            aria-label="Last sprint audit"
+            className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-4"
+          >
+            <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Last sprint audit</h2>
+            <AuditDetails audit={lastAudit} repoUrl={null} />
+          </section>
+        )}
+        <SettingsSection
+          key={settings?.version ?? -1}
+          project={project.name}
+          loaded={settings}
+          history={history}
+          autonomyOff={autonomyOff}
+          nowMs={Date.now()}
         />
       </div>
     </main>

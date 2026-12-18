@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { OnboardShell } from "./OnboardShell";
 import type { GhRepo } from "@/lib/github-app";
+import type { OnboardingStep } from "@/lib/onboarding";
 
 const btnPrimary =
   "rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50";
@@ -14,11 +15,13 @@ export function StepRepos({
   repos,
   cap,
   selected,
+  furthest = "repos",
 }: {
   installUrl: string | null;
   repos: GhRepo[] | null;
   cap: number;
   selected: string[];
+  furthest?: OnboardingStep;
 }) {
   const router = useRouter();
   const [picked, setPicked] = useState<Set<string>>(new Set(selected));
@@ -27,7 +30,7 @@ export function StepRepos({
 
   if (!installUrl) {
     return (
-      <OnboardShell stepIndex={0} title="Connect your repositories">
+      <OnboardShell step="repos" furthest={furthest} title="Connect your repositories">
         <p className="text-sm leading-relaxed text-[var(--text-muted)]">
           The minions GitHub App isn&apos;t configured for this deployment
           yet, so repositories can&apos;t be connected. This is a one-time
@@ -43,7 +46,7 @@ export function StepRepos({
 
   if (repos === null) {
     return (
-      <OnboardShell stepIndex={0} title="Connect your repositories">
+      <OnboardShell step="repos" furthest={furthest} title="Connect your repositories">
         <p className="mb-6 text-sm leading-relaxed text-[var(--text-muted)]">
           Install the minions GitHub App and choose the repositories it may work
           on. You can change this anytime from GitHub.
@@ -77,6 +80,8 @@ export function StepRepos({
         body: JSON.stringify({ repos: chosen }),
       });
       if (res.ok) {
+        // Back to the furthest step, also when this one was opened from the step bar.
+        router.push("/onboard");
         router.refresh();
         return;
       }
@@ -94,7 +99,7 @@ export function StepRepos({
   }
 
   return (
-    <OnboardShell stepIndex={0} title="Choose repositories">
+    <OnboardShell step="repos" furthest={furthest} title="Choose repositories">
       <p className="mb-4 text-sm text-[var(--text-muted)]">
         Pick up to {cap}. ({picked.size}/{cap} selected)
       </p>

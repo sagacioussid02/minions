@@ -1,6 +1,11 @@
 import { redirect } from "next/navigation";
 import { getCurrentTenant } from "@/lib/tenant";
-import { getOnboarding, saveOnboardingStep } from "@/lib/onboarding";
+import {
+  getOnboarding,
+  projectAnswers,
+  saveOnboardingStep,
+  viewStep,
+} from "@/lib/onboarding";
 import {
   installUrl,
   isGithubAppConfigured,
@@ -10,8 +15,8 @@ import {
 import { saveInstallation } from "@/lib/github-installations";
 import { listProjects, type PickedRepo } from "@/lib/tenant-projects";
 import { StepRepos } from "@/components/onboard/StepRepos";
-import { StepManifest } from "@/components/onboard/StepManifest";
-import { StepDossier } from "@/components/onboard/StepDossier";
+import { StepProjects, type ProjectForm } from "@/components/onboard/StepProjects";
+import { StepAbout, type AboutAnswers } from "@/components/onboard/StepAbout";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Welcome to minions — set up" };
@@ -19,7 +24,7 @@ export const metadata = { title: "Welcome to minions — set up" };
 export default async function OnboardPage({
   searchParams,
 }: {
-  searchParams: Promise<{ installation_id?: string }>;
+  searchParams: Promise<{ installation_id?: string; view?: string }>;
 }) {
   const tenant = await getCurrentTenant();
   const sp = await searchParams;
@@ -40,21 +45,37 @@ export default async function OnboardPage({
     redirect(step === "complete" ? "/hq" : "/onboard");
   }
 
-  const { step, payload } = await getOnboarding(tenant.tenant_id);
-  if (step === "complete") redirect("/hq");
+  const { step: furthest, payload } = await getOnboarding(tenant.tenant_id);
+  if (furthest === "complete") redirect("/hq");
+  // onboarding-v2 D1: an earlier step opened from the step bar, with its
+  // saved answers; the furthest step reached does not change.
+  const step = viewStep(furthest, sp.view);
+  const saved = <T,>(s: "projects" | "about") =>
+    Object.keys((payload.projects as Record<string, unknown> | undefined) ?? {})
+      .map((slug) => projectAnswers<T>(payload, slug, s))
+      .filter((x): x is T => !!x);
 
-  if (step === "manifest") {
+  if (step === "projects") {
     const repos = (payload.repos as PickedRepo[] | undefined) ?? [];
-    return <StepManifest repos={repos} />;
+    return <StepProjects repos={repos} saved={saved<ProjectForm>("projects")} furthest={furthest} />;
   }
-  if (step === "dossier") {
+  if (step === "about") {
     const projects = await listProjects(tenant.tenant_id);
-    return <StepDossier projects={projects} isSandbox={tenant.plan === "free"} />;
+    return (
+      <StepAbout
+        projects={projects}
+        isSandbox={tenant.plan === "free"}
+        saved={saved<AboutAnswers>("about")}
+        furthest={furthest}
+      />
+    );
   }
 
   // step === "repos"
   if (!(await isGithubAppConfigured())) {
-    return <StepRepos installUrl={null} repos={null} cap={tenant.project_cap} selected={[]} />;
+    return (
+      <StepRepos installUrl={null} repos={null} cap={tenant.project_cap} selected={[]} furthest={furthest} />
+    );
   }
   const installationId = payload.installation_id as number | undefined;
   if (!installationId) {
@@ -64,6 +85,7 @@ export default async function OnboardPage({
         repos={null}
         cap={tenant.project_cap}
         selected={[]}
+        furthest={furthest}
       />
     );
   }
@@ -75,6 +97,7 @@ export default async function OnboardPage({
       repos={repos}
       cap={tenant.project_cap}
       selected={selected}
+      furthest={furthest}
     />
   );
 }

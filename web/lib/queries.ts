@@ -11,6 +11,7 @@
  */
 
 import { sql } from "./db";
+import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnapshot } from "./runs";
 import { verifyPrUrl, type PrVerification } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
@@ -161,7 +162,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         AND al.tenant_id = ${tid}
       UNION ALL
       SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
-      FROM cost_log
+      FROM cost_log -- presence, not spend (see lib/runs.ts)
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
     ),
@@ -175,12 +176,6 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         (ARRAY_AGG(decision_id ORDER BY ts DESC, event_id DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > NOW() - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
-      GROUP BY project, role
-    ),
-    cost_today AS (
-      SELECT project, role, SUM(cost_usd)::float8 AS cost_today_usd
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW()) AND tenant_id = ${tid}
       GROUP BY project, role
     ),
     -- Latest decision per (project, proposer_role) gives us a stable display
@@ -217,7 +212,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       r.last_error,
       r.last_decision_id,
       r.errored_recently,
-      COALESCE(c.cost_today_usd, 0)::float8 AS cost_today_usd,
+      0::float8 AS cost_today_usd,
       (r.last_event_at > NOW() - INTERVAL '90 seconds'
        AND COALESCE(r.last_event NOT IN ('crew_finished', 'crew_failed'), TRUE)) AS in_flight,
       -- Name resolution: the agent_names registry (this project, then the
@@ -252,7 +247,6 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         ELSE NULL
       END AS detail
     FROM recent r
-    LEFT JOIN cost_today c USING (project, role)
     LEFT JOIN display_names dn USING (project, role)
     LEFT JOIN agent_names an_proj ON an_proj.role = r.role AND an_proj.project = r.project
     LEFT JOIN agent_names an_shared ON an_shared.role = r.role AND an_shared.project = 'shared'
@@ -354,6 +348,9 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     detail: string | null;
   }>;
 
+  const spentToday = await roleSpendToday(tid);
+  for (const r of rows) r.cost_today_usd = spentToday.get(roleKey(r.project, r.role)) ?? 0;
+
   const recentEventRows = (await s`
     WITH agent_events AS (
       SELECT project, role, ts, event, decision_id, error, payload, id AS event_id
@@ -448,7 +445,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
           UNION ALL
           SELECT project FROM activity_log WHERE tenant_id = ${tid}
           UNION ALL
-          SELECT project FROM cost_log WHERE tenant_id = ${tid}
+          SELECT project FROM cost_log WHERE tenant_id = ${tid} -- presence, not spend (see lib/runs.ts)
         ) all_projects
         WHERE project IS NOT NULL AND project NOT IN ('p', '')
       `
@@ -727,93 +724,12 @@ export async function tenantSandboxLimits(
   tid: string,
   asOf: Date | null = null,
 ): Promise<CostSummary["sandbox_limits"]> {
-  const s = sql();
-  return (await s`
-    SELECT
-      COALESCE(tp.manifest_json->>'name', tp.project) AS project,
-      (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
-      COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
-    FROM tenant_projects tp
-    LEFT JOIN cost_log c
-      ON c.tenant_id = ${tid}
-      AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
-      AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
-    WHERE tp.tenant_id = ${tid}
-      AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
-    GROUP BY tp.project, tp.manifest_json
-  `) as CostSummary["sandbox_limits"];
+  return sandboxSpend(tid, asOf);
 }
 
 export async function costSummary(): Promise<CostSummary> {
-  const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
-    WITH cost_totals AS (
-      SELECT
-        COALESCE(SUM(cost_usd) FILTER (
-          WHERE ts >= DATE_TRUNC('day', NOW())
-        ), 0)::float8 AS today_usd,
-        COALESCE(SUM(cost_usd) FILTER (
-          WHERE ts >= DATE_TRUNC('week', NOW())
-        ), 0)::float8 AS week_to_date_usd,
-        COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
-      FROM cost_log
-      WHERE tenant_id = ${tid}
-    ),
-    weekly_budget AS (
-      SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS budget_usd
-      FROM tenant_projects
-      WHERE tenant_id = ${tid}
-        AND manifest_json->>'weekly_budget_usd' IS NOT NULL
-    ),
-    sandbox_limits AS (
-      SELECT
-        COALESCE(tp.manifest_json->>'name', tp.project) AS project,
-        (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
-        COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
-      FROM tenant_projects tp
-      -- Spend logged with no project counts against the limit too, as the
-      -- Python budget guard counts it (#166); otherwise the week total could
-      -- exceed the "lifetime" figure shown beside it.
-      LEFT JOIN cost_log c
-        ON c.tenant_id = ${tid}
-        AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
-      WHERE tp.tenant_id = ${tid}
-        AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
-      GROUP BY tp.project, tp.manifest_json
-    )
-    SELECT
-      totals.today_usd,
-      totals.week_to_date_usd,
-      totals.lifetime_usd,
-      budget.budget_usd AS weekly_budget_usd,
-      COALESCE((
-        SELECT jsonb_agg(
-          jsonb_build_object(
-            'project', project,
-            'limit_usd', limit_usd,
-            'recorded_spend_usd', recorded_spend_usd
-          ) ORDER BY project
-        )
-        FROM sandbox_limits
-      ), '[]'::jsonb) AS sandbox_limits
-    FROM cost_totals totals
-    CROSS JOIN weekly_budget budget
-  `) as Array<{
-    today_usd: number;
-    week_to_date_usd: number;
-    lifetime_usd: number;
-    weekly_budget_usd: number;
-    sandbox_limits: CostSummary["sandbox_limits"];
-  }>;
-
-  const row = rows[0] ?? {
-    today_usd: 0,
-    week_to_date_usd: 0,
-    lifetime_usd: 0,
-    weekly_budget_usd: 0,
-    sandbox_limits: [],
-  };
+  const row = await tenantSpendSnapshot(tid);
   // Spend totals and per-project limits share one DB snapshot. Keep the
   // configured tenant budget in that same result, falling back only when none
   // was stored at onboarding.
@@ -1642,8 +1558,7 @@ export async function listAgentWork(agentId: string): Promise<WorkLine[]> {
              d.payload->>'summary' AS summary, t.title AS task_title,
              COALESCE(t.sprint_number, d.sprint_number) AS sprint_number,
              t.estimated_effort, d.status, r.pr_url, r.payload AS run,
-             (SELECT SUM(c.cost_usd) FROM cost_log c
-               WHERE c.tenant_id = ${tid} AND c.decision_id = r.decision_id)::float8 AS cost_usd
+             NULL::float8 AS cost_usd
       FROM engineer_runs r
       LEFT JOIN decisions d ON d.tenant_id = ${tid} AND d.id::text = r.decision_id
       LEFT JOIN tasks t ON t.tenant_id = ${tid} AND t.id::text = r.payload->>'task_id'
@@ -1683,6 +1598,13 @@ export async function listAgentWork(agentId: string): Promise<WorkLine[]> {
     `,
   ]);
   const rows = [...runs, ...proposals, ...tasks] as Array<Omit<WorkRow, "at"> & { at: Date }>;
+  const builtIds = rows.filter((r) => r.kind === "built" && r.decision_id).map((r) => String(r.decision_id));
+  const spent = await spendByDecision(tid, builtIds);
+  for (const r of rows) {
+    if (r.kind === "built" && r.decision_id && spent.has(String(r.decision_id))) {
+      r.cost_usd = spent.get(String(r.decision_id)) ?? null;
+    }
+  }
   return workLines(rows.map((r) => ({ ...r, at: r.at.toISOString() })));
 }
 
@@ -2341,7 +2263,7 @@ export async function listAgilePanel(project?: string): Promise<AgilePanel> {
       UNION ALL
       SELECT project FROM activity_log WHERE tenant_id = ${tid}
       UNION ALL
-      SELECT project FROM cost_log WHERE tenant_id = ${tid}
+      SELECT project FROM cost_log WHERE tenant_id = ${tid} -- presence, not spend (see lib/runs.ts)
     ) all_projects
     WHERE project IS NOT NULL
       AND project NOT IN ('p', '')
