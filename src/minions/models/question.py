@@ -116,3 +116,37 @@ class QuestionRecord(BaseModel):
     @property
     def live(self) -> bool:
         return self.status in LIVE_STATUSES
+
+    @property
+    def notified(self) -> bool:
+        """Whether the owner has been told this question's text (#423).
+
+        ``asked_at`` is stamped when the question sweep first emails the
+        owner; ``escalated_at`` when it is escalated to the operator.
+        Once either is set, the question's text is frozen (see
+        :func:`freeze_question_text`).
+        """
+        return self.asked_at is not None or self.escalated_at is not None
+
+
+def freeze_question_text(
+    existing: QuestionRecord | None, incoming: QuestionRecord
+) -> QuestionRecord:
+    """Freeze a notified question's text (#423, the #328/#400 principle).
+
+    If ``existing`` was already notified to the owner and ``incoming``
+    tries to change its ``question`` text, the notified text wins: the
+    new wording is appended to ``context`` as additional context instead
+    of silently replacing what the owner was asked. Anything else is
+    returned unchanged.
+    """
+    if existing is None or not existing.notified:
+        return incoming
+    if existing.question == incoming.question:
+        return incoming
+    note = (
+        "Additional context added after notification (the question text "
+        "is frozen as first notified, #423): " + incoming.question.strip()
+    )
+    context = f"{incoming.context}\n\n{note}" if incoming.context else note
+    return incoming.model_copy(update={"question": existing.question, "context": context})

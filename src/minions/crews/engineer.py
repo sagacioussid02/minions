@@ -132,6 +132,9 @@ class EngineerResult(BaseModel):
     preflight_ok: bool | None = None
     preflight_failure_step: str | None = None
     preflight_failure_tail: str | None = None
+    # #423: the failing step's command, so an escalation can name what
+    # actually ran instead of only the step's label.
+    preflight_failure_command: str | None = None
     preflight_retries: int = 0
     # #428: profile adjustments in play for this run — steps dropped as
     # inapplicable to the project (learned earlier or during this run),
@@ -265,6 +268,7 @@ def _run_preflight_gate(
         "ok": None,
         "step": None,
         "tail": None,
+        "command": None,
         "retries": 0,
         "adjustments": [],
         # Per-step outcomes of the most recent gate run (#427): the PR
@@ -330,6 +334,7 @@ def _run_preflight_gate(
             failed = report.failed_step
             state["step"] = failed.step if failed else "unknown"
             state["tail"] = (failed.stderr_tail or failed.stdout_tail)[-2000:] if failed else None
+            state["command"] = failed.command if failed else None
 
         # If we have no api_key (e.g. an output_override flow), can't retry.
         if api_key is None:
@@ -344,7 +349,12 @@ def _run_preflight_gate(
             return (
                 files,
                 state,
-                (f"preflight failed on step '{state['step']}' and no api_key for retry"),
+                (
+                    f"preflight failed on step '{state['step']}' "
+                    f"(command: {state['command'] or 'unavailable \u2014 no command was recorded for this step'}) "
+                    "and no api_key for retry\n\n"
+                    f"Gate output:\n{state['tail'] or 'unavailable \u2014 no output was captured for this step'}"
+                ),
             )
 
         if attempts >= MAX_PREFLIGHT_CORRECTIONS:
@@ -362,7 +372,8 @@ def _run_preflight_gate(
                 (
                     f"preflight failed on step '{state['step']}' after {attempts} "
                     "correction attempts — operator action required\n\n"
-                    f"Gate output:\n{state['tail'] or '(no output captured)'}"
+                    f"Command: {state['command'] or 'unavailable \u2014 no command was recorded for this step'}\n"
+                    f"Gate output:\n{state['tail'] or 'unavailable \u2014 no output was captured for this step'}"
                 ),
             )
 
@@ -487,6 +498,13 @@ def _record_claim_block(
     )
 
 
+def _format_claims(violations: list[str]) -> str:
+    """Claim violations with stable per-run ids (#423): ``[claim-1]``,
+    ``[claim-2]``, ... in the order the claim check reported them, so an
+    escalation names the claim it means instead of "the named claim"."""
+    return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
+
+
 def _run_claim_gate(
     *,
     decision: Decision,
@@ -517,7 +535,7 @@ def _run_claim_gate(
             output,
             allowed_files,
             violations,
-            ("claim check failed and no api_key for retry: " + "; ".join(violations)),
+            ("claim check failed and no api_key for retry: " + _format_claims(violations)),
         )
     retry = _run_engineer_llm(
         decision,
@@ -553,7 +571,7 @@ def _run_claim_gate(
         retry,
         retry_files,
         again,
-        ("claim check failed twice; no PR opened: " + "; ".join(again)),
+        ("claim check failed twice; no PR opened: " + _format_claims(again)),
     )
 
 
@@ -902,7 +920,11 @@ def run_engineer_crew(
             skipped=True,
             skip_reason=(
                 "engineer produced no allowed file changes"
-                + (f" ({len(rejected)} forbidden paths rejected)" if rejected else "")
+                + (
+                    f" ({len(rejected)} forbidden paths rejected: {', '.join(rejected)})"
+                    if rejected
+                    else ""
+                )
             ),
             dry_run=dry_run,
         )
@@ -949,6 +971,7 @@ def run_engineer_crew(
         "ok": None,
         "step": None,
         "tail": None,
+        "command": None,
         "retries": 0,
         "adjustments": [],
         "steps": [],
@@ -981,6 +1004,7 @@ def run_engineer_crew(
                 preflight_ok=False,
                 preflight_failure_step=preflight_state["step"],  # type: ignore[arg-type]
                 preflight_failure_tail=preflight_state["tail"],  # type: ignore[arg-type]
+                preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
             )
@@ -1023,6 +1047,7 @@ def run_engineer_crew(
                 preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
                 preflight_failure_step=preflight_state["step"],  # type: ignore[arg-type]
                 preflight_failure_tail=preflight_state["tail"],  # type: ignore[arg-type]
+                preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
             )
@@ -1366,6 +1391,7 @@ def _run_engineer_live_path(
         preflight_ok=(preflight_state or {}).get("ok"),  # type: ignore[arg-type]
         preflight_failure_step=(preflight_state or {}).get("step"),  # type: ignore[arg-type]
         preflight_failure_tail=(preflight_state or {}).get("tail"),  # type: ignore[arg-type]
+        preflight_failure_command=(preflight_state or {}).get("command"),  # type: ignore[arg-type]
         preflight_retries=int((preflight_state or {}).get("retries") or 0),
         preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
