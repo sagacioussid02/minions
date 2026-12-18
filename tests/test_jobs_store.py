@@ -28,7 +28,7 @@ from minions.jobs import (
     ritual_key,
 )
 from minions.jobs.fake import FakeJobStore
-from minions.jobs.models import backoff_for
+from minions.jobs.models import backoff_for, dossier_analysis_key
 from minions.jobs.redact import MAX_ERROR_CHARS, redact
 
 TEST_DB = os.environ.get("MINIONS_TEST_DATABASE_URL")
@@ -374,6 +374,11 @@ def test_dedupe_keys_are_pinned() -> None:
     assert execute_key(A, d) == f"{A}:execute_approved:{d}"
     assert execute_sweep_key(A) == f"{A}:execute_approved:sweep"
     assert pr_sync_key(A) == f"{A}:pr_sync"
+    assert dossier_analysis_key(A, "demo-site") == f"{A}:demo-site:dossier_analysis"
+    assert (
+        dossier_analysis_key(A, "demo-site", onboarding=True)
+        == f"{A}:demo-site:dossier_analysis:onboarding"
+    )
     with pytest.raises(ValueError, match="not a ritual kind"):
         ritual_key(A, "p", JobKind.PR_SYNC)
 

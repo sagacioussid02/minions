@@ -14,7 +14,7 @@ One PR per task, each based on `main`. Commit titles start with `[redesign] onbo
 - [x] **3. Permissions step.** `StepPermissions` with the generated wording; route parses
   with `settings-input` and applies with `applyChange`; "Never merge without me"
   pre-selected. Test: same choice in onboarding and Settings gives identical settings.
-- [ ] **4. About step and completion.** Q&A optional; vision and sprint goal fields
+- [x] **4. About step and completion.** Q&A optional; vision and sprint goal fields
   (shown once `ten-sprint-plan` task 1 is in, hidden before). `POST /api/onboard/complete`
   enqueues `dossier_analysis` (depends on `dossier-at-onboarding` task 1); scheduler
   backstop for projects with no dossier and no analysis job.

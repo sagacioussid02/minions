@@ -136,7 +136,7 @@ test("routes advance with nextStep and save answers per project", () => {
   const projects = read("app/api/onboard/projects/route.ts");
   assert.match(projects, /saveProjectAnswers\(tenant\.tenant_id, project, "projects"/);
   assert.match(projects, /nextStep\("projects"\)/);
-  assert.match(read("app/api/onboard/dossier/route.ts"), /saveProjectAnswers\(tenant\.tenant_id, a\.project, "about"/);
+  assert.match(read("app/api/onboard/complete/route.ts"), /saveProjectAnswers\(tenant\.tenant_id, a\.project, "about"/);
 });
 
 test("the /onboard page resumes at the furthest step with saved answers", () => {

@@ -673,7 +673,13 @@ def load_scheduler_inputs() -> SchedulerInputs:
         newest_merge = {(r[0], r[1]): r[2] for r in cur.fetchall()}
         cur.execute("SELECT tenant_id, project, through_merged_at FROM project_summaries")
         summary_through = {(r[0], r[1]): r[2] for r in cur.fetchall()}
-        cur.execute("SELECT DISTINCT tenant_id, project FROM dossier_drafts")
+        # The owner's onboarding Q&A is not the crew's analysis (onboarding-v2 D5).
+        cur.execute(
+            """
+            SELECT DISTINCT tenant_id, project FROM dossier_drafts
+            WHERE COALESCE(payload->>'crew_version', '') <> 'onboarding-qa/v1'
+            """
+        )
         with_dossier = {(r[0], r[1]) for r in cur.fetchall()}
 
     projects: list[ProjectInput] = []

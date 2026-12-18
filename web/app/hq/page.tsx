@@ -122,7 +122,7 @@ export default async function Home({
         <div className="relative mx-auto flex w-full max-w-[1500px] flex-col gap-4 p-4 xl:p-5">
           {sp.welcome === "1" && (
             <div className="rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-4 py-3 text-sm text-[var(--text-primary)]">
-              Your first sprint is being planned. The crew is speaking — welcome.
+              Welcome. The crew is reading your code first; it plans your first sprint from what it finds.
               {tenant.plan === "free" && (
                 <span className="text-[var(--text-muted)]">
                   {" "}
