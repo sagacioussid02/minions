@@ -27,8 +27,10 @@ Checks that **contradict** (and block in `on` mode):
 - **Broken import.** A Python `from x import y` / `import x`, or a JS/TS relative or `@/`
   import, in a changed file that resolves to no file in the head tree, or names a symbol the
   target no longer defines.
-- **Removed export still used.** A top-level name defined at the base of a changed file, gone at
-  head, and still imported by a file in the head tree.
+- **Public export removed or renamed, or a dangling re-export** (TS/JS and Go): the
+  `crews/api_surface.py` diff (#427), run on the pushed PR. A removal the plan calls for is
+  excused, as before the PR opened. Python is checked through its imports: a changed file
+  that imports a name a module no longer defines is a broken import.
 - **Claimed gate not green.** The PR body names a gate (`tests pass`, `CI green`, `lint`) whose
   check at head did not succeed, or ran no checks at all.
 
