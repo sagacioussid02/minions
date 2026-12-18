@@ -54,6 +54,12 @@ class WorkingAgreement:
         mark = " (inferred)" if self.kind == "inferred" else ""
         return f"{self.text}{mark} [{self.evidence}]"
 
+    def render_cited(self) -> str:
+        """The dossier line: the claim, "(inferred)" when it is, then its
+        citation in backticks so the verifier can check it (D4)."""
+        mark = " (inferred)" if self.kind == "inferred" else ""
+        return f"{self.text}{mark} (`{self.evidence}`)"
+
 
 @dataclass(frozen=True)
 class Protection:

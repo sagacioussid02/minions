@@ -28,13 +28,19 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from minions.crews.discoverer import DossierVerificationError, RepoReadings
+from minions.dossiers.agreements import (
+    MergeHistory,
+    Protection,
+    history_branches,
+    read_working_agreements,
+)
 from minions.jobs.models import Job, JobKind, dossier_analysis_key, ritual_key
 from minions.jobs.store import JobStore
 from minions.models.dossier import DossierDraft, DossierStatus
@@ -74,6 +80,48 @@ class AnalysisDeps:
     over_budget: Callable[[Manifest], str | None]
     jobs: JobStore | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(tz=UTC)
+
+
+QA_CREW_VERSION = "onboarding-qa/v1"
+
+
+class _ReadsGitHub(Protocol):
+    def get_branch_protection(self, branch: str) -> dict[str, Any] | None: ...
+    def recent_merge_subjects(self, branch: str, *, limit: int = 200) -> list[str]: ...
+
+
+def owner_answers_for(drafts: list[DossierDraft]) -> str:
+    """The owner's onboarding answers, kept as a Q&A draft (onboarding-v2 D5)."""
+    qa = [d for d in drafts if d.crew_version == QA_CREW_VERSION]
+    if not qa:
+        return ""
+    return max(qa, key=lambda d: d.generated_at).markdown
+
+
+def with_agreements(
+    readings: RepoReadings,
+    manifest: Manifest,
+    *,
+    gh: _ReadsGitHub | None,
+    owner_answers: str = "",
+) -> RepoReadings:
+    """Add the working agreements (D3) and the owner's answers to the readings.
+
+    Without a GitHub client only the repo's own files are read. A GitHub
+    error other than "not protected / not allowed" propagates: the analysis
+    treats it as machinery trouble and the job retries.
+    """
+    default = manifest.source.default_branch or "main"
+    protection: Protection | None = None
+    history = MergeHistory()
+    if gh is not None:
+        protection = Protection.from_api(gh.get_branch_protection(default))
+        for branch in history_branches(readings.root, default):
+            history.by_branch[branch] = gh.recent_merge_subjects(branch)
+    agreements = read_working_agreements(
+        readings.root, default_branch=default, protection=protection, history=history
+    )
+    return replace(readings, agreements=tuple(agreements), owner_answers=owner_answers)
 
 
 def queue_next(jobs: JobStore | None, tenant_id: UUID, project: str, now: datetime) -> list[str]:

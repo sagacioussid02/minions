@@ -11,7 +11,7 @@ One PR per task, each based on `main`. Commit titles start with
 - [x] **2. Working agreement readers.** `dossiers/agreements.py`: the five readers,
   `WorkingAgreement`, fixtures for each (feature-branch deploys, protected main,
   CONTRIBUTING rules, no signals).
-- [ ] **3. v2 sections and citations.** New sections and order, prompts, the branching
+- [x] **3. v2 sections and citations.** New sections and order, prompts, the branching
   section fed by the agreements, citation kinds and their verification, "(inferred)"
   rendering, `crew_version` v2, v1 dossiers still read.
 - [ ] **4. Open, then ask.** `DecisionType.DOSSIER_MERGE`; PR on `minions/dossier`; the
