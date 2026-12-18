@@ -34,6 +34,7 @@ from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.runs.api import resolve_tenant
 from minions.settings.derive import load_settings
+from minions.settings.model import TeamSettings
 from minions.settings.permit import ActionContext, Permit, may
 
 if TYPE_CHECKING:
@@ -169,28 +170,38 @@ def _is_open(record: EngineerRunRecord) -> bool:
     return record.pr_state in (None, "open") and record.pr_number is not None
 
 
-def _default_reviewers(decision: Decision) -> list[PRReviewerAssignment]:
-    reviewers = [
-        PRReviewerAssignment(
-            role="ttl",
-            agent_id=f"ttl@{decision.project}",
-            display_name="Tech Team Lead",
-        ),
-        PRReviewerAssignment(
-            role="qa_engineer",
-            agent_id=f"qa_engineer@{decision.project}",
-            display_name="QA Engineer",
-        ),
-    ]
-    if decision.risk in {"medium", "high"} or decision.security_review is not None:
-        reviewers.append(
-            PRReviewerAssignment(
-                role="security_champion",
-                agent_id=f"security_champion@{decision.project}",
-                display_name="Security Champion",
+def _default_reviewers(
+    decision: Decision, team: TeamSettings | None = None
+) -> list[PRReviewerAssignment]:
+    """The crew reviewers for a PR. With a chosen team (team-presets D3) each
+    review pass is assigned to the seat that does it: the Principal Engineer
+    leads, QA is the shared seat, and a team with no Security seat has the
+    Principal Engineer do the security pass. The passes and the merge gate
+    are the same with any team."""
+    p = decision.project
+    if team is None:
+        lead = ("ttl", f"ttl@{p}", "Tech Team Lead")
+        qa = ("qa_engineer", f"qa_engineer@{p}", "QA Engineer")
+        sec = ("security_champion", f"security_champion@{p}", "Security Champion")
+    else:
+        lead = ("ttl", f"principal_engineer@{p}", "Principal Engineer")
+        qa = ("qa_engineer", "qa_engineer@org", "QA Engineer")
+        sec = (
+            ("security_champion", "security_champion@org", "Security")
+            if team.security
+            else (
+                "security_champion",
+                f"principal_engineer@{p}",
+                "Principal Engineer (security pass)",
             )
         )
-    return reviewers
+    passes = [lead, qa]
+    if decision.risk in {"medium", "high"} or decision.security_review is not None:
+        passes.append(sec)
+    return [
+        PRReviewerAssignment(role=role, agent_id=agent_id, display_name=name)
+        for role, agent_id, name in passes
+    ]
 
 
 def _assignment_comment(record: EngineerRunRecord) -> str:
@@ -900,7 +911,7 @@ def run_pr_review_loop(
 
                 assigned_now = False
                 if not record.reviewers:
-                    record.reviewers = _default_reviewers(decision)
+                    record.reviewers = _default_reviewers(decision, manifest.crew_team)
                     record.review_status = "assigned"
                     record.review_started_at = datetime.now(tz=UTC)
                     assigned_now = True

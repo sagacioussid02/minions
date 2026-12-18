@@ -183,6 +183,13 @@ def build_queued_discovery_decision(
 
 
 @observe_crew("planning_crew")
+def _seat_role(agent: object) -> str:
+    """The role the synthesis ran as: the Manager, or its stand-in on a team
+    without one (team-presets D3)."""
+    role = getattr(agent, "role", Role.MANAGER)
+    return role.value if isinstance(role, Role) else Role.MANAGER.value
+
+
 def run_planning_crew(
     manifest: Manifest,
     *,
@@ -505,7 +512,7 @@ def run_planning_crew(
         structured_plan=structured_plan,
         sprint_number=sprint_number,
         risk=risk,
-        proposer_role=Role.MANAGER.value,
+        proposer_role=_seat_role(mgr_min),
         proposer_agent_id=mgr_min.name,
         proposer_display_name=mgr_min.display_name,
         base_sha=base_sha,
@@ -847,7 +854,12 @@ def _run_debate_planning_pipeline(
         with crew_run(
             crew="planning",
             project=project,
-            agents=["product_owner", "principal_engineer", "cloud_devops", "engineer", "manager"],
+            agents=list(
+                dict.fromkeys(
+                    ["product_owner", "principal_engineer", "cloud_devops", "engineer"]
+                    + [_seat_role(mgr_min)]
+                )
+            ),
             tenant_id=manifest.tenant_id,
         ) as run_id:
             result = crew.kickoff()
@@ -866,7 +878,7 @@ def _run_debate_planning_pipeline(
                 ("rebuttal", princ_min, "principal_engineer", princ_rebut.output),
                 ("rebuttal", devops_min, "cloud_devops", devops_rebut.output),
                 ("rebuttal", eng_min, "engineer", eng_rebut.output),
-                ("synthesis", mgr_min, "manager", synthesis.output),
+                ("synthesis", mgr_min, _seat_role(mgr_min), synthesis.output),
             ]
             for seq, (role_in_conv, agent_min, role, output) in enumerate(tasks_in_order):
                 record_task_default(
@@ -1165,7 +1177,7 @@ def _dry_run_proposal(
         structured_plan=dry_plan,
         sprint_number=sprint_number,
         risk="low",
-        proposer_role=Role.MANAGER.value,
+        proposer_role=_seat_role(manager),
         proposer_agent_id=manager.name,
         proposer_display_name=manager.display_name,
         base_sha=base_sha,

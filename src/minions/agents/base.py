@@ -37,6 +37,9 @@ class MinionAgent:
     cadence_profile: CadenceProfile = "v0_frugal"
     display_name: str | None = None  # human-given name for UI / prompts (e.g., "Tara")
     seat_index: int = 0  # 0 for single-seat or first seat; 1, 2, ... for multi-seat roles
+    # team-presets D3: the role whose step this agent runs because the team
+    # has no seat for it (the PE running the Manager's steps in Lean).
+    stands_in_for: Role | None = None
 
     @property
     def system_prompt(self) -> str:

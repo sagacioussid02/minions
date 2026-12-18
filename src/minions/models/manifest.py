@@ -10,6 +10,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from minions.settings.model import TeamSettings
+
 logger = logging.getLogger(__name__)
 
 
@@ -295,6 +297,11 @@ class Manifest(BaseModel):
     delivery_targets: DeliveryTargets = Field(default_factory=DeliveryTargets)
 
     team: TeamOverrides = Field(default_factory=TeamOverrides)
+
+    # team-presets D4: the owner's chosen team, read from project_settings
+    # when the manifest is loaded (never written to YAML or manifest_json).
+    # None: the owner has not chosen, and ``team`` above shapes the crew.
+    crew_team: TeamSettings | None = None
     headcount_limits: HeadcountLimits | None = None
     tier_overrides: TierOverrides = Field(default_factory=TierOverrides)
 
@@ -434,4 +441,23 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
         logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
+    attach_founder_teams(manifests)
     return manifests
+
+
+def attach_founder_teams(manifests: dict[str, Manifest]) -> None:
+    """Give the founder's YAML projects the team saved in their settings
+    (team-presets D4). Best effort: with no database the crew is unchanged."""
+    founder = [m for m in manifests.values() if m.tenant_id is None and m.crew_team is None]
+    if not founder:
+        return
+    from minions.config.portfolio_per_tenant import load_founder_teams
+
+    try:
+        teams = load_founder_teams([m.name for m in founder])
+    except Exception as e:  # noqa: BLE001 — a missing team never blocks a crew
+        logger.warning("load_founder_teams failed, crews keep their manifest team: %s", e)
+        return
+    for m in founder:
+        if m.name in teams:
+            m.crew_team = teams[m.name]
