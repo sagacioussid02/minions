@@ -15,7 +15,7 @@ One PR per task, each based on `main`. Commit titles start with
   `roadmap` decision, one email; direction questions skip PO judgment. Dry run by default.
 - [ ] **5. Direction page** (`project-direction` task 8). Status, vision, goals, milestones,
   assumptions, transcript, questions; approve, edit, re-plan, reject.
-- [ ] **6. Settle the sprint goal.** `settle_goal`; `sprint_goal` question kind with
+- [x] **6. Settle the sprint goal.** `settle_goal`; `sprint_goal` question kind with
   default and deadline; the three-seat meeting at the deadline; transcript stored.
 - [ ] **7. Planning uses the settled goal.** `goal_source` and `milestone` on the plan;
   owner text kept verbatim; high-risk items dropped when unconfirmed; direction in use

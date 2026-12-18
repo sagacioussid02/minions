@@ -402,6 +402,92 @@ def _sprint_audit_store() -> object | None:
         return None
 
 
+def _goal_deps(m: Any, tid: str, *, live: bool) -> Any:
+    """Sprint goal settling for one project (ten-sprint-plan D5). Without
+    ``live`` there is no model call: a dry run says what it would do."""
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.direction.store_factory import make_direction_store
+    from minions.direction.wiring import seat_call
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.goals.wiring import goal_deps, transcript_recorder
+    from minions.questions.store_factory import make_question_store
+    from minions.settings.store_factory import make_settings_store
+    from minions.transcripts.store_factory import make_transcript_store
+
+    store = _store()
+    return goal_deps(
+        manifest=m,
+        tenant_id=tid,
+        decisions=store.list_all,
+        settings=make_settings_store(),
+        directions=make_direction_store(),
+        dossiers=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        audits=_sprint_audit_store(),
+        runs=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        questions=make_question_store(QUESTIONS_PATH),
+        call=seat_call(tenant_id=tid, project=m.name) if live else None,
+        record_turns=transcript_recorder(tid, make_transcript_store(CREW_TRANSCRIPTS_PATH)),
+    )
+
+
+def _ensure_next_goals(keys: list[str]) -> None:
+    """After a scrum: draft and ask the next sprint's goal where it is due.
+    Never raises; a failure leaves the sprint to plan without a goal."""
+    from datetime import UTC, datetime
+
+    from minions.config.portfolio_per_tenant import load_tenant_manifests
+    from minions.goals.settle import ensure_next_goal
+
+    try:
+        manifests = load_tenant_manifests()
+    except Exception as e:  # noqa: BLE001
+        rprint(f"[yellow]Sprint goals skipped:[/yellow] {type(e).__name__}: {e}")
+        return
+    for key in keys:
+        m = manifests.get(key)
+        if m is None or not m.tenant_id:
+            continue
+        try:
+            out = ensure_next_goal(
+                m.name, _goal_deps(m, str(m.tenant_id), live=True),
+                now=datetime.now(tz=UTC), dry_run=False,
+            )  # fmt: skip
+            rprint(f"[dim]Sprint goal for {m.name}: {out}[/dim]")
+        except Exception as e:  # noqa: BLE001 - the scrum job already succeeded
+            rprint(f"[yellow]Sprint goal for {m.name} failed:[/yellow] {type(e).__name__}: {e}")
+
+
+@direction_app.command("next-goal")
+def direction_next_goal(
+    project: str,
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (tenant projects)."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Draft the next sprint's goal and ask the owner (ten-sprint-plan D5).
+    Dry run by default: no model call, no question."""
+    from datetime import UTC, datetime
+
+    from minions.goals.settle import ensure_next_goal
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No tenant: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    out = ensure_next_goal(
+        m.name, _goal_deps(m, tid, live=not dry_run), now=datetime.now(tz=UTC), dry_run=dry_run
+    )
+    typer.echo(f"{m.name}: {out}")
+
+
 def _alert_operator(subject: str, body: str) -> None:
     """Machinery failures go to the platform operator, never a project owner
     (run-records D4). The operator is the portfolio owner the notifier mails."""
@@ -2363,7 +2449,7 @@ def worker(
         )
 
     def _scrum(projects: list[str]) -> object:
-        return run_scrum(
+        report = run_scrum(
             projects_dir=PROJECTS_DIR,
             store=_store(),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
@@ -2372,6 +2458,10 @@ def worker(
             dry_run=False,
             projects=projects,
         )
+        # ten-sprint-plan D5: once a sprint is approved, the PO drafts the next
+        # sprint's goal and asks the owner. Best-effort; never fails the scrum.
+        _ensure_next_goals(projects)
+        return report
 
     def _execute(projects: list[str]) -> ExecuteApprovedReport:
         return run_execute_approved(
