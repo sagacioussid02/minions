@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
 from minions.activity import ActivityEntry, append
-from minions.approval.service import NotificationError, submit_for_approval
+from minions.approval.service import NotificationError, resolve, submit_for_approval
 from minions.approval.store import DecisionStore
 from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
@@ -39,6 +39,10 @@ from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
 from minions.questions.outcomes import planning_notes
+from minions.runs.api import activate, resolve_tenant, start_run
+from minions.settings.derive import load_settings
+from minions.settings.permit import ActionContext, Permit, may
+from minions.sprint_audit.planning import last_audit_for
 from minions.war_room.priority import live_room_for
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,7 @@ if TYPE_CHECKING:
     from minions.direction.store import DirectionStoreLike
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
+    from minions.runs.store import RunStoreLike
 
 
 _WEEKDAY_NAMES = (
@@ -199,6 +204,32 @@ def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
     return lookup
 
 
+def _plan_permit(
+    decision: Decision, manifest: Manifest, settings_store: Any, within_budget: bool | None
+) -> Permit:
+    """May this sprint plan run without the owner's approval (project-settings D3)?
+    ``owner_approves`` (the default, and what an unsaved project gets) never does."""
+    plan = decision.structured_plan
+    has_features = None if plan is None else bool(plan.features)
+    loaded = load_settings(settings_store, resolve_tenant(manifest.tenant_id), manifest)
+    return may(
+        loaded.settings,
+        "run_sprint_plan",
+        ActionContext(plan_has_features=has_features, within_budget=within_budget),
+    )
+
+
+def _audit_gave_up(store: DecisionStore, manifest: Manifest) -> bool:
+    """Whether the newest prior sprint's audit stopped retrying."""
+    from minions.sprint_audit.close import gave_up
+
+    prior = [d for d in _project_sprints(store, manifest) if isinstance(d.sprint_number, int)]
+    if not prior:
+        return False
+    newest = max(prior, key=lambda d: (d.sprint_number or 0, d.created_at))
+    return gave_up(newest)
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -222,6 +253,9 @@ def run_weekly_planning(
     engineer_runs_store: EngineerRunStoreLike | None = None,
     baseline_store: BaselineStoreLike | None = None,
     direction_store: DirectionStoreLike | None = None,
+    run_store: RunStoreLike | None = None,
+    settings_store: Any = None,
+    sprint_audit_store: Any = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -265,6 +299,7 @@ def run_weekly_planning(
 
     outcomes: list[PlanningOutcome] = []
     for name, manifest in sorted(manifests.items()):
+        within_budget: bool | None = None
         try:
             # §6.5 throttle — skip non-critical planning when project is at ≥80%.
             # Dry-run sweeps cost $0, so let them through unconditionally.
@@ -286,6 +321,7 @@ def run_weekly_planning(
                         )
                     )
                     continue
+                within_budget = True
 
             gh = None
             if open_github_client is not None and manifest.source.kind == "github":
@@ -408,30 +444,57 @@ def run_weekly_planning(
                 planning_manifest = planning_manifest.model_copy(
                     update={"planning_guidance": merged}
                 )
-            try:
-                decision = run_planning_crew(
-                    planning_manifest,
-                    dry_run=dry_run,
-                    api_key=api_key,
-                    profile=profile,
-                    sprint_number=sprint_number,
-                    recent_sprints=recent_approved_sprints(
-                        store, manifest, runs=engineer_runs_store
-                    ),
-                    ref_lookup=_ref_lookup(gh),
-                    max_items=launch.max_plan_items if launch is not None else None,
-                    exempt_small=launch is not None and manifest.stage == "fresh",
-                    # #328: premises are checked against what prior sprints
-                    # came to and what the repo's files say.
-                    plan_facts=PlanFacts(
-                        sprints=sprint_facts(store, manifest, engineer_runs_store),
-                        read_file=_file_lookup(gh, manifest.source.default_branch),
-                    ),
-                    # #178: a live war room on this project steers the plan.
-                    war_room=live_room_for(manifest.name, manifest.tenant_id),
-                    # project-direction B5: items trace to a milestone.
-                    direction=direction_in_use(direction_store, manifest),
+            # run-records task 4: the plan is a run, so its LLM spend and its
+            # outcome are on one record. Dry runs record nothing.
+            plan_run = (
+                None
+                if dry_run or run_store is None
+                else start_run(
+                    "plan",
+                    f"Sprint {sprint_number} plan for {name}"
+                    if sprint_number
+                    else f"Plan for {name}",
+                    tenant_id=manifest.tenant_id,
+                    project=manifest.name,
+                    actor=f"manager@{manifest.name}",
+                    subject={"sprint_number": sprint_number},
+                    store=run_store,
                 )
+            )
+            last_audit, audit_unavailable = last_audit_for(
+                sprint_audit_store,
+                resolve_tenant(manifest.tenant_id),
+                manifest.name,
+                gave_up=_audit_gave_up(store, manifest),
+            )
+            try:
+                with activate(plan_run) if plan_run is not None else nullcontext():
+                    decision = run_planning_crew(
+                        planning_manifest,
+                        dry_run=dry_run,
+                        api_key=api_key,
+                        profile=profile,
+                        sprint_number=sprint_number,
+                        recent_sprints=recent_approved_sprints(
+                            store, manifest, runs=engineer_runs_store
+                        ),
+                        ref_lookup=_ref_lookup(gh),
+                        max_items=launch.max_plan_items if launch is not None else None,
+                        exempt_small=launch is not None and manifest.stage == "fresh",
+                        # #328: premises are checked against what prior sprints
+                        # came to and what the repo's files say.
+                        plan_facts=PlanFacts(
+                            sprints=sprint_facts(store, manifest, engineer_runs_store),
+                            read_file=_file_lookup(gh, manifest.source.default_branch),
+                        ),
+                        # #178: a live war room on this project steers the plan.
+                        war_room=live_room_for(manifest.name, manifest.tenant_id),
+                        # project-direction B5: items trace to a milestone.
+                        direction=direction_in_use(direction_store, manifest),
+                        # sprint-audit D6: the last verdict and its reasons.
+                        last_audit=last_audit,
+                        audit_unavailable=audit_unavailable,
+                    )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
                 decision.__pydantic_extra__ = {
@@ -439,6 +502,11 @@ def run_weekly_planning(
                     "planner_version": PLANNER_VERSION,
                 }
             except PlanningNothingGroundedError as nothing:
+                if plan_run is not None:
+                    plan_run.fail(
+                        "grounding", "work",
+                        "nothing grounded to plan: " + "; ".join(nothing.dropped)[:260],
+                    )  # fmt: skip
                 # #299 D3: say why there's no sprint, rather than propose
                 # work the engineer can't build.
                 with suppress(Exception):
@@ -469,6 +537,10 @@ def run_weekly_planning(
                 )
                 continue
             except PlanningRefusedStaleError as refused:
+                if plan_run is not None:
+                    plan_run.fail(
+                        "freshness", "policy", "the dossier is very stale; discovery queued"
+                    )
                 # Plant the queued-discovery decision so the next cron-discovery
                 # sweep picks it up; record an outcome and move on.
                 refused.queued.tenant_id = manifest.tenant_id
@@ -483,6 +555,10 @@ def run_weekly_planning(
                     )
                 )
                 continue
+            except Exception as e:
+                if plan_run is not None:
+                    plan_run.fail("planning", "machinery", f"{type(e).__name__}: {e}"[:300])
+                raise
             # §9.3 — risk≥medium decisions get a Devil's Advocate critique
             # attached before notification. Non-fatal on failure.
             if should_critique(decision) and api_key is not None:
@@ -499,8 +575,19 @@ def run_weekly_planning(
                 with suppress(Exception):
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
             notify_error: str | None = None
+            permit = _plan_permit(decision, manifest, settings_store, within_budget)
             try:
-                submit_for_approval(decision, store=store, notifier=notifier)
+                if permit.allowed:
+                    # The owner's settings let plans within policy run without
+                    # approval: record it as approved, and tell the owner.
+                    decision.status = DecisionStatus.PENDING
+                    store.save(decision)
+                    resolve(
+                        decision.id, store=store, notifier=notifier,
+                        action="approve", reason=f"Within your settings: {permit.reason}",
+                    )  # fmt: skip
+                else:
+                    submit_for_approval(decision, store=store, notifier=notifier)
             except NotificationError as e:
                 # #226: the proposal is saved and waiting; only the owner's
                 # notification failed (after retries). Finish as submitted,
@@ -521,6 +608,17 @@ def run_weekly_planning(
                     ),
                     path=activity_log_path,
                 )
+            except Exception as e:
+                if plan_run is not None:
+                    plan_run.fail("submit", "machinery", f"{type(e).__name__}: {e}"[:300])
+                raise
+            if plan_run is not None:
+                plan_run.note(
+                    ("approved within policy: " + permit.reason + "; " if permit.allowed else "")
+                    + f"submitted proposal {decision.id}"
+                    + (f"; {notify_error}" if notify_error else "")
+                )
+                plan_run.succeed()
             if memory_store is not None:
                 with suppress(Exception):
                     for role in ("product_owner", "principal_engineer", "manager"):

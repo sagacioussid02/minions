@@ -54,7 +54,9 @@ from minions.observability import (
 from minions.observability import (
     host_url as langfuse_host_url,
 )
+from minions.runs.store_factory import make_run_store
 from minions.secrets import SecretNotFound, get_anthropic_api_key
+from minions.settings.store_factory import make_settings_store
 
 app = typer.Typer(
     help="Minions — autonomous AI engineering organization.",
@@ -132,6 +134,11 @@ initiative_app = typer.Typer(
 app.add_typer(initiative_app, name="initiative")
 launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
 app.add_typer(launch_app, name="launch")
+settings_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project settings: what the crew may do without the owner.",
+)
+app.add_typer(settings_app, name="settings")
 direction_app = typer.Typer(
     no_args_is_help=True,
     help="Project direction: baselines, what changed, and the crew's direction.",
@@ -197,6 +204,7 @@ def direction_draft(
         )
         questions = make_question_store(QUESTIONS_PATH)
         out = run_direction_draft(
+            run_store=make_run_store(),
             tenant_id=tid,
             inputs=inputs,
             call=None if dry_run else seat_call(tenant_id=tid, project=m.name),
@@ -378,6 +386,22 @@ def _store() -> DecisionStoreLike:
     from minions.approval.store_factory import make_decision_store
 
     return make_decision_store(DECISION_STORE_PATH)
+
+
+def _sprint_audit_store() -> object | None:
+    """The sprint audit store for planning, or None when it can't be opened."""
+    try:
+        from minions.sprint_audit.store_factory import make_sprint_audit_store
+
+        return make_sprint_audit_store()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _alert_operator(subject: str, body: str) -> None:
+    """Machinery failures go to the platform operator, never a project owner
+    (run-records D4). The operator is the portfolio owner the notifier mails."""
+    _notifier().notify_text(subject=subject, body=body)
 
 
 def _notifier() -> Notifier:
@@ -1897,6 +1921,9 @@ def cron_weekly(
         dry_run=dry_run,
         baseline_store=make_baseline_store(),
         direction_store=make_direction_store(),
+        run_store=make_run_store(),
+        settings_store=make_settings_store(),
+        sprint_audit_store=_sprint_audit_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2028,6 +2055,9 @@ def bootstrap_tenant(
             dry_run=False,
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
+            run_store=make_run_store(),
+            settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2220,6 +2250,9 @@ def worker(
             dry_run=False,
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
+            run_store=make_run_store(),
+            settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2259,6 +2292,7 @@ def worker(
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
         )
 
     def _tenant_projects(tenant_id: object) -> list[str]:
@@ -2377,6 +2411,7 @@ def worker(
             except Exception:  # noqa: BLE001 - no model: the fallback writes it
                 call = None
         return run_progress_summary(
+            run_store=make_run_store(),
             tenant_id=str(tenant_id),
             project=m.name,
             runs=make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(m.name),
@@ -2473,7 +2508,7 @@ def worker(
         from minions.activity import append as append_activity
         from minions.autonomy.act import merge_and_tell
         from minions.autonomy.conflicts import handle_conflicts
-        from minions.autonomy.consent import consent_state, notifier_proven
+        from minions.autonomy.consent import notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
         from minions.autonomy.notifier_check import run_test, save_keys
@@ -2484,6 +2519,14 @@ def worker(
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
+        from minions.settings.derive import load_settings, settings_consent
+        from minions.settings.permit import ActionContext, may
+        from minions.settings.store_factory import make_settings_store
+
+        settings_store = make_settings_store()
+
+        def _consent(project: str) -> str:
+            return settings_consent(settings_store, tenant, by_name[project])
 
         def _operator_commits(gh: Any, branch: str) -> bool | None:
             try:
@@ -2580,7 +2623,7 @@ def worker(
             record_activity=append_activity,
             mode=autonomy_mode(),
             budget_ok=lambda p: _budget_ok(by_name[p]),
-            consent=lambda p: consent_state(by_name[p]),
+            consent=_consent,
             notifier_verified=lambda p: notifier_proven(by_name[p]),
             frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
             notify_failed=lambda p: by_name[p].autonomy_notify_failed_at is not None,
@@ -2588,6 +2631,11 @@ def worker(
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
             act=_act,
+            merge_permit=lambda rec, risk: may(
+                load_settings(settings_store, tenant, by_name[rec.project]).settings,
+                "merge_pr",
+                ActionContext(effective_risk=risk),
+            ),
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
@@ -2656,7 +2704,7 @@ def worker(
                 open_github=lambda p: _open_github_client(by_name[p], required=False),
                 mode=autonomy_mode(),
                 planner_risk=_risk,
-                consent=lambda p: consent_state(by_name[p]),
+                consent=_consent,
                 frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
                 planned_files=_planned,
                 operator_commits=lambda gh, branch: _operator_commits(gh, branch),
@@ -2726,6 +2774,7 @@ def worker(
         notifier=_notifier(),
         allow_forced_errors=allow_forced_errors
         or os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
+        run_store=make_run_store(),
     )
 
     while True:
@@ -3276,6 +3325,7 @@ def execute_approved_tenant(
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
         )
 
     def _sync_prs(tid: str) -> None:
@@ -3747,6 +3797,7 @@ def cron_progress_summary(
         if not dry_run and not evaluate_budget(m).is_throttled:
             call = summary_call(tenant_id=tenant, project=m.name)
         out = run_progress_summary(
+            run_store=make_run_store(),
             tenant_id=tenant,
             project=m.name,
             runs=runs_store.list_by_project(m.name),
@@ -3997,6 +4048,7 @@ def cron_execute_approved(
         task_store=make_task_store(TASKS_PATH),
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        alert_operator=_alert_operator,
     )
 
     rprint(
@@ -4799,6 +4851,7 @@ def cron_pr_review_loop(
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_pr_review_loop
+    from minions.settings.store_factory import make_settings_store
 
     # When the Anthropic key is available, reviewers run LLM-driven and
     # actually read the diff + prior comments. Without it, the legacy
@@ -4816,6 +4869,7 @@ def cron_pr_review_loop(
         dry_run=dry_run,
         api_key=api_key,
         questions_store=make_question_store(QUESTIONS_PATH),
+        settings_store=make_settings_store(),
     )
 
     rprint(
@@ -5473,3 +5527,34 @@ def initiative_signals(
 
 if __name__ == "__main__":
     app()
+
+
+@settings_app.command("backfill")
+def settings_backfill(
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="Report only (default). --no-dry-run writes."
+    ),
+) -> None:
+    """Write each project's settings from its manifest, once (project-settings D6).
+
+    Projects that already have settings are left alone. Founder projects get
+    crew merges for low and medium risk: high-risk PRs then come to the owner.
+    Prints counts only, never project names.
+    """
+    from minions.settings.backfill import run_backfill
+
+    founder = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None
+    report = run_backfill(
+        load_active_manifests(PROJECTS_DIR).values(),
+        make_settings_store(),
+        founder_tenant_id=founder,
+        dry_run=dry_run,
+    )
+    for line in report.lines():
+        typer.echo(line)
+    for err in report.errors[:5]:
+        typer.echo(f"  error: {err}", err=True)
+    if not founder:
+        typer.echo("  note: MINIONS_FOUNDER_TENANT_ID is unset, so founder projects were skipped.")
+    if report.errors:
+        raise typer.Exit(1)

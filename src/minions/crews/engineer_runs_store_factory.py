@@ -27,6 +27,20 @@ class EngineerRunStoreLike(Protocol):
 
 
 def make_engineer_runs_store(json_path: Path) -> EngineerRunStoreLike:
+    """The engineer run store, mirrored into run records (run-records task 3).
+
+    Every write also moves the record's sprint task, PR, review and merge
+    runs. With the JSON backend the runs live next to ``json_path``.
+    """
+    from minions.runs.mirror import MirroredEngineerRunStore
+    from minions.runs.store_factory import make_run_store
+
+    return MirroredEngineerRunStore(
+        _make_inner(json_path), make_run_store(json_path.parent / "runs.json")
+    )
+
+
+def _make_inner(json_path: Path) -> EngineerRunStoreLike:
     backend = (os.environ.get("MINIONS_STORE_BACKEND") or "").lower()
     if backend == "postgres":
         from minions.crews.engineer_runs_store_postgres import PostgresEngineerRunStore
