@@ -69,6 +69,10 @@ class ExecuteOutcome(BaseModel):
     # preflight, ...): the task is blocked and no PR was opened. Different
     # from a benign skip ("already has a run"), which is not a failure.
     blocked: bool = False
+    # #423: the per-project diagnostic for a blocked run (claim id + text,
+    # rejected paths, preflight step/command/output, with unavailable
+    # fields said so explicitly). ``reason`` stays the short skip reason.
+    diagnostic: str | None = None
 
 
 class ExecuteApprovedReport(BaseModel):
@@ -92,6 +96,28 @@ class ExecuteApprovedReport(BaseModel):
     @property
     def errored(self) -> int:
         return sum(1 for o in self.outcomes if o.status == "error")
+
+    @property
+    def blocked_count(self) -> int:
+        return sum(1 for o in self.outcomes if o.blocked)
+
+    def counts_by_project(self) -> dict[str, dict[str, int]]:
+        """Per-project executed/skipped/throttled/error/blocked counts (#423).
+
+        A sweep that covers several projects records its outcomes per
+        project here, never as one concatenated total attributed to
+        every project at once.
+        """
+        counts: dict[str, dict[str, int]] = {}
+        for o in self.outcomes:
+            entry = counts.setdefault(
+                o.project,
+                {"executed": 0, "skipped": 0, "throttled": 0, "error": 0, "blocked": 0},
+            )
+            entry[o.status] += 1
+            if o.blocked:
+                entry["blocked"] += 1
+        return counts
 
 
 def _is_dry_run_decision(d: Decision) -> bool:
@@ -145,6 +171,71 @@ def _refine_into_tasks(
                 continue
         ready.append(decision)
     return ready
+
+
+def format_claims(violations: list[str]) -> str:
+    """Claim violations with stable per-run ids (#423): ``[claim-1]``,
+    ``[claim-2]``, ... in report order."""
+    return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
+
+
+def blocked_diagnostic(decision: Decision, task: Task | None, result: EngineerResult) -> str:
+    """The diagnostic a blocked run's escalation must carry (#423).
+
+    One segment per field, for this run's project only: the claim (id +
+    text), the rejected path(s), and the preflight step's command and
+    output. A field the run did not record is stated as unavailable
+    explicitly — an escalation never refers to "the named claim" (or a
+    path, or a step) it does not actually name.
+    """
+    parts = [
+        f"project: {decision.project}",
+        f"decision: {decision.id}",
+        f"task: {task.title} ({task.id})"
+        if task is not None
+        else "task: unavailable \u2014 no task was recorded for this run",
+        f"reason: {result.skip_reason or 'unavailable \u2014 no reason was recorded'}",
+    ]
+    claims = getattr(result, "claim_violations", None) or []
+    parts.append(
+        "claims: " + format_claims(list(claims))
+        if claims
+        else "claims: unavailable \u2014 no claim violation was recorded for this run"
+    )
+    rejected = getattr(result, "files_rejected", None) or []
+    parts.append(
+        "rejected paths: " + ", ".join(rejected)
+        if rejected
+        else "rejected paths: unavailable \u2014 no rejected path was recorded for this run"
+    )
+    if getattr(result, "preflight_attempted", False):
+        parts.append(
+            "preflight step: "
+            + (result.preflight_failure_step or "unavailable \u2014 no failing step was recorded")
+        )
+        parts.append(
+            "preflight command: "
+            + (
+                result.preflight_failure_command
+                or "unavailable \u2014 no command was recorded for this step"
+            )
+        )
+        parts.append(
+            "preflight output: "
+            + (
+                result.preflight_failure_tail
+                or "unavailable \u2014 no output was captured for this step"
+            )
+        )
+    else:
+        parts.append(
+            "preflight: unavailable \u2014 preflight did not run for this run "
+            "(no step, command, or output recorded)"
+        )
+    api_violations = getattr(result, "api_violations", None) or []
+    if api_violations:
+        parts.append("public-API violations: " + "; ".join(api_violations))
+    return "; ".join(parts)
 
 
 MACHINERY_ATTEMPTS = 3
@@ -239,6 +330,7 @@ def _escalate_blocked_run(
     decision: Decision,
     task: Task | None,
     reason: str,
+    diagnostic: str | None = None,
 ) -> None:
     """File one owner question when a guardrail stops a sprint's work (#410).
 
@@ -255,6 +347,17 @@ def _escalate_blocked_run(
     try:
         for q in questions_store.list_by_status(QuestionStatus.ESCALATED):
             if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail":
+                # #423: the asked question is frozen once it exists (it is
+                # escalated to the owner on creation). A later blocked run
+                # may add context, but must not rewrite the question.
+                note = diagnostic or reason
+                if note and note not in (q.context or ""):
+                    q.context = (
+                        f"{q.context}\n\nAdditional blocked-run context: {note}"
+                        if q.context
+                        else f"Why it stopped: {note}"
+                    )
+                    questions_store.save(q)
                 return
         title = f" ({task.title})" if task is not None else ""
         questions_store.save(
@@ -267,7 +370,7 @@ def _escalate_blocked_run(
                     f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
                     "Edit the plan so the claim holds, or tell the crew to drop it."
                 ),
-                context=f"Why it stopped: {reason}",
+                context=f"Why it stopped: {diagnostic or reason}",
                 why=(
                     "A guardrail stopped the engineer before any code changed; "
                     "the sprint's work stays parked until the plan is fixed or dropped."
@@ -688,12 +791,14 @@ def run_execute_approved(
                             tenant_id=manifest.tenant_id,
                             repo=manifest.source.repo,
                         )
+                diagnostic = blocked_diagnostic(decision, task, result)
                 if not dry_run:
                     _escalate_blocked_run(
                         questions_store,
                         decision,
                         task,
                         result.skip_reason or "engineer crew skipped",
+                        diagnostic=diagnostic,
                     )
                 outcomes.append(
                     ExecuteOutcome(
@@ -702,6 +807,7 @@ def run_execute_approved(
                         status="skipped",
                         reason=result.skip_reason or "engineer crew skipped",
                         blocked=True,
+                        diagnostic=diagnostic,
                     )
                 )
                 continue

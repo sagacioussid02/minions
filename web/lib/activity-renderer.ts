@@ -93,11 +93,20 @@ export function describe(e: ActivityEvent): string {
       const p = e.payload ?? {};
       const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
       const where = e.project ? ` for ${e.project}` : "";
+      const attemptNum = typeof p["attempt"] === "number" ? p["attempt"] : null;
+      const maxAttempts = typeof p["max_attempts"] === "number" ? p["max_attempts"] : null;
       const attempt =
-        typeof p["attempt"] === "number" && typeof p["max_attempts"] === "number"
-          ? ` (try ${p["attempt"]} of ${p["max_attempts"]})`
-          : "";
-      const verdict = e.event === "job_dead" ? "FAILED, out of retries" : "failed, will retry";
+        attemptNum !== null && maxAttempts !== null ? ` (try ${attemptNum} of ${maxAttempts})` : "";
+      // #423: "out of retries" only when the attempt count says so — a job
+      // dead on try 1 of 3 (e.g. guardrail-blocked) is FAILED, not out of
+      // retries.
+      const outOfRetries = attemptNum !== null && maxAttempts !== null && attemptNum >= maxAttempts;
+      const verdict =
+        e.event === "job_dead"
+          ? outOfRetries
+            ? "FAILED, out of retries"
+            : "FAILED"
+          : "failed, will retry";
       return `${label}${where} ${verdict}${attempt}${e.error ? `: ${presentError(e.error).headline}` : ""}`;
     }
     case "llm_fallback": {
