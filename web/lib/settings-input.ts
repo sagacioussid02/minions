@@ -43,7 +43,7 @@ export const IntentChange = z
     vision: noDate(z.string().trim().max(600)),
     targets: z.array(noDate(z.string().trim().min(1).max(200))).max(5),
     sprint_goals: z
-      .array(z.object({ sprint: z.number().int().min(1), text: noDate(z.string().trim().min(1).max(200)) }).strict())
+      .array(z.object({ sprint: z.number().int().min(0), text: noDate(z.string().trim().min(1).max(200)) }).strict())
       .max(4)
       .refine((gs) => new Set(gs.map((g) => g.sprint)).size === gs.length, { message: "One goal per sprint." }),
   })

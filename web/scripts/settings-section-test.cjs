@@ -173,7 +173,7 @@ test("intent: the schema generated from Python has the same limits", () => {
   assert.equal(intent.properties.targets.maxItems, 5);
   assert.equal(intent.properties.sprint_goals.maxItems, 4);
   assert.equal(schema.$defs.SprintGoal.properties.text.maxLength, 200);
-  assert.equal(schema.$defs.SprintGoal.properties.sprint.minimum, 1);
+  assert.equal(schema.$defs.SprintGoal.properties.sprint.minimum, 0);
   assert.deepEqual([...settings.TRACKED_PATHS].slice(-3), ["intent.vision", "intent.targets", "intent.sprint_goals"]);
   const words = JSON.parse(read("lib/generated/project-settings-wording.json"));
   assert.equal(words.goal_source.owner, "Set by you");
@@ -197,7 +197,7 @@ test("intent: no field holds a date (the cases tests/test_settings_intent.py ref
     { ...ok.change, vision: "Live by March" },
     { ...ok.change, targets: ["a", "b", "c", "d", "e", "f"] },
     { ...ok.change, sprint_goals: [{ sprint: 3, text: "a" }, { sprint: 3, text: "b" }] },
-    { ...ok.change, sprint_goals: [{ sprint: 0, text: "a" }] },
+    { ...ok.change, sprint_goals: [{ sprint: -1, text: "a" }] },
     { ...ok.change, sprint_goals: [{ sprint: 2, text: "  " }] },
     { ...ok.change, mood: "x" },
   ]) {
@@ -220,7 +220,9 @@ test("intent: saved sorted, nothing else touched, and the window is the next 4 s
     settings.diffSettings(base, next).map((c) => c.path).join(","),
     "intent.vision,intent.sprint_goals",
   );
-  assert.equal(settings.goalsWindow(null).join(","), "1,2,3,4");
+  // A project's first sprint is 0 (the sprint counter starts there).
+  assert.equal(settings.goalsWindow(null).join(","), "0,1,2,3");
+  assert.equal(settings.goalsWindow(0).join(","), "1,2,3,4");
   assert.equal(settings.goalsWindow(3).join(","), "4,5,6,7");
   assert.equal(input.goalsOutsideWindow(change, settings.goalsWindow(3)).join(","), "");
   assert.equal(input.goalsOutsideWindow(change, settings.goalsWindow(4)).join(","), "4");
