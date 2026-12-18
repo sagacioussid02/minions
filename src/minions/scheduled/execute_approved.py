@@ -36,7 +36,7 @@ from minions.dossiers.store_factory import DossierStoreLike
 from minions.incidents.diagnosis import PLATFORM_PROJECT
 from minions.launch.waves import WaveGate, has_waves
 from minions.launch.waves import gate as wave_gate_for
-from minions.models.decision import Decision, DecisionStatus
+from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.runs.api import RunHandle, activate
 from minions.runs.classify import skip_failure_kind
@@ -484,6 +484,18 @@ def run_execute_approved(
                     project=decision.project,
                     status="skipped",
                     reason="dry-run decision (no real plan)",
+                )
+            )
+            continue
+
+        if decision.type == DecisionType.DOSSIER_MERGE:
+            # dossier-at-onboarding D5: the PR review sweep merges it.
+            outcomes.append(
+                ExecuteOutcome(
+                    decision_id=str(decision.id),
+                    project=decision.project,
+                    status="skipped",
+                    reason="dossier merge (the PR review sweep merges it)",
                 )
             )
             continue

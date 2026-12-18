@@ -79,6 +79,10 @@ class AnalysisDeps:
     save_draft: Callable[[DossierDraft], DossierDraft]
     over_budget: Callable[[Manifest], str | None]
     jobs: JobStore | None = None
+    # D5: open the dossier PR and ask the owner; returns the draft as it now
+    # stands (pr_open). None, or a manifest that keeps the dossier private,
+    # opens nothing.
+    open_pr: Callable[[Manifest, DossierDraft], DossierDraft] | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(tz=UTC)
 
 
@@ -210,8 +214,15 @@ def run_dossier_analysis(
         return finish("machinery", "the discoverer returned no draft")
     with _step(run, "store"):
         deps.save_draft(draft)
-    return finish(
-        "drafted",
-        f"{len(draft.sections_present)} sections at {draft.commit_sha[:12]}",
-        str(draft.id),
-    )
+    detail = f"{len(draft.sections_present)} sections at {draft.commit_sha[:12]}"
+    if deps.open_pr is not None and manifest.dossier.publish:
+        # The draft is already stored, so a PR failure does not rerun the
+        # analysis: it is reported, and the next refresh opens it.
+        try:
+            with _step(run, "pr"):
+                opened = deps.open_pr(manifest, draft)
+                deps.save_draft(opened)
+            detail += f"; PR #{opened.pr_number} open, the owner is asked"
+        except Exception as e:  # noqa: BLE001 - reported on the outcome
+            detail += f"; the dossier PR could not be opened ({type(e).__name__}: {e})"[:160]
+    return finish("drafted", detail, str(draft.id))

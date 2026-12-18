@@ -1082,6 +1082,7 @@ def _analysis_deps(
     cache_dir: Path,
     token: str | None = None,
     jobs: Any = None,
+    open_pr: bool = False,
 ) -> Any:
     """Real dependencies for a dossier analysis (dossier-at-onboarding D1, D3)."""
     from minions.budget import evaluate as evaluate_budget
@@ -1109,7 +1110,17 @@ def _analysis_deps(
             "the analysis was not run"
         )
 
+    def open_and_ask_pr(m: Manifest, draft: Any) -> Any:
+        from minions.dossiers.pr import open_and_ask
+
+        gh = _open_github_client(m, required=True)
+        assert gh is not None
+        with gh:
+            updated, _ = open_and_ask(draft, m, gh=gh, store=_store(), notifier=_notifier())
+        return updated
+
     return AnalysisDeps(
+        open_pr=open_and_ask_pr if open_pr else None,
         resolve_tree=lambda m: resolve_working_tree(m, cache_dir=cache_dir, token=token),
         collect_readings=collect,
         discover=lambda m, r: run_discoverer(m, api_key=api_key, dry_run=False, readings=r),
@@ -2433,6 +2444,7 @@ def worker(
                 cache_dir=REPO_ROOT / "data" / "repos" / str(job.tenant_id),
                 token=token,
                 jobs=store,
+                open_pr=True,
             ),
             final_attempt=job.attempts >= job.max_attempts,
         )
@@ -2835,10 +2847,27 @@ def worker(
             )
             for k, v in got.items():
                 watched[k] += v
+
+        # dossier-at-onboarding D5: the owner's dossier decisions. Merges only
+        # an approved PR on its asked-about head that changes only the dossier.
+        from collections import Counter
+
+        from minions.dossiers.store_factory import make_dossier_store
+        from minions.scheduled.pr_review_loop import sweep_dossier_prs
+
+        dossier_outcomes = sweep_dossier_prs(
+            [d for d in _store().list_all() if d.tenant_id == tenant and d.project in by_name],
+            open_github=lambda p: _open_github_client(by_name[p], required=False),
+            decision_store=_store(),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            notifier=_notifier(),
+            frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+        )
+        dossiers = dict(Counter(o.action for o in dossier_outcomes))
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
             f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}; "
-            f"conflicts {conflicts}; post-merge {watched}"
+            f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 
     deps = WorkerDeps(

@@ -26,6 +26,8 @@ class DossierStatus(StrEnum):
     PR_OPEN = "pr_open"
     MERGED = "merged"
     REJECTED = "rejected"
+    # dossier-at-onboarding D5: the owner declined the PR; the crew still uses it.
+    KEPT = "kept"
     SUPERSEDED = "superseded"
 
 
