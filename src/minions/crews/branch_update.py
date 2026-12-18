@@ -57,6 +57,16 @@ class BranchUpdate:
     reason: str | None = None
     resolved_files: list[str] = field(default_factory=list)
     commit_sha: str | None = None
+    # engineer-conflicts D1: the file both sides changed that stopped the merge.
+    blocked_path: str | None = None
+
+    @property
+    def conflicted(self) -> list[str]:
+        """The files both sides changed in ways that clash."""
+        out = list(self.resolved_files)
+        if self.blocked_path and self.blocked_path not in out:
+            out.append(self.blocked_path)
+        return out
 
     @property
     def key(self) -> str:
@@ -176,6 +186,7 @@ def update_branch_with_base(
                     )
                 continue
 
+            result.blocked_path = path
             if mine is None or other is None:
                 raise _CannotMergeError(f"{path} was deleted on one side and changed on the other")
             if is_forbidden_path(path) or path.rsplit("/", 1)[-1] in _GENERATED:
@@ -191,9 +202,11 @@ def update_branch_with_base(
                 # A dry run stops short of the model call: it would cost money.
                 if dry_run:
                     result.resolved_files.append(path)
+                    result.blocked_path = None
                     continue
                 merged = _splice(path, merged, resolver)
                 result.resolved_files.append(path)
+            result.blocked_path = None
             mode = mine[0] if was is None or mine[0] != was[0] else other[0]
             entries.append({"path": path, "mode": mode, "type": "blob", "content": merged})
     except _CannotMergeError as e:
