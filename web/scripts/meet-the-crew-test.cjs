@@ -197,7 +197,9 @@ test("the component wires the overlay: dialog, dismiss, seen flag, empty guard",
   assert.ok(componentSource.includes("meetCrewSeenKey(tenantId)"));
   assert.ok(componentSource.includes("localStorage.getItem(seenKey)"));
   assert.ok(componentSource.includes("localStorage.setItem(seenKey"));
-  assert.ok(componentSource.includes("shouldAutoOpenCrewIntro(seen, members.length)"));
+  assert.ok(componentSource.includes("shouldAutoOpenCrewIntro(seenAt !== null, members.length)"));
+  // team-presets D6: it reopens for members who said hello since it was seen.
+  assert.ok(componentSource.includes("crewToShow(members, hellos, seenAt)"));
   // The persistent reopen control, in the strip's pill voice.
   assert.ok(componentSource.includes("Meet the crew"));
   assert.ok(componentSource.includes("border-dashed"));
@@ -207,6 +209,6 @@ test("Home feeds the overlay from the roster reads it already makes", () => {
   assert.ok(pageSource.includes("listAgentProfiles()"));
   assert.ok(pageSource.includes("crewIntros(agents, profiles)"));
   assert.ok(
-    pageSource.includes("<MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} />"),
+    pageSource.includes("<MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} hellos={crewHellos} />"),
   );
 });

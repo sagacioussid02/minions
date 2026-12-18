@@ -27,7 +27,8 @@
         "product_owner",
         "documentation_engineer"
       ],
-      "required": true
+      "required": true,
+      "does": "I turn your goals into sprint plans and keep the work tied to them."
     },
     "principal_engineer": {
       "title": "Principal Engineer",
@@ -40,7 +41,8 @@
         "cloud_devops",
         "senior_devops"
       ],
-      "required": true
+      "required": true,
+      "does": "I own the design and the technical calls, and review the risky changes."
     },
     "manager": {
       "title": "Engineering Manager",
@@ -49,7 +51,8 @@
       "roles": [
         "manager"
       ],
-      "required": false
+      "required": false,
+      "does": "I run the sprint: who does what, and that it lands."
     },
     "engineer": {
       "title": "Engineer",
@@ -62,7 +65,8 @@
         "performance_engineer",
         "data_engineer"
       ],
-      "required": true
+      "required": true,
+      "does": "I build what the sprint plan asks for and open the pull requests."
     },
     "qa": {
       "title": "QA Engineer",
@@ -72,7 +76,8 @@
         "qa_engineer",
         "test_architect"
       ],
-      "required": true
+      "required": true,
+      "does": "I check that each change works and is tested before it merges."
     },
     "auditor": {
       "title": "Auditor",
@@ -85,7 +90,8 @@
         "cost_auditor",
         "devils_advocate"
       ],
-      "required": true
+      "required": true,
+      "does": "I audit every sprint: real merged work that serves the goal."
     },
     "security": {
       "title": "Security",
@@ -95,7 +101,8 @@
         "security_champion",
         "devsecops"
       ],
-      "required": false
+      "required": false,
+      "does": "I review changes for security problems before they merge."
     },
     "ui_healthchecker": {
       "title": "UI Healthchecker",
@@ -104,7 +111,8 @@
       "roles": [
         "ui_healthchecker"
       ],
-      "required": false
+      "required": false,
+      "does": "I watch the live site and tell you when it breaks."
     }
   },
   "leadership": [
