@@ -5,7 +5,8 @@
  */
 import { sql } from "@/lib/db";
 import type { Baseline } from "@/lib/baseline";
-import { projectSpend } from "@/lib/runs";
+import { nowAndWaiting, projectSpend } from "@/lib/runs";
+import type { RunRow } from "@/lib/run-view";
 import type { InProgressInput, MergedPr, ProjectNumbers, Summary } from "@/lib/what-changed";
 
 export type ProjectRef = { slug: string; name: string };
@@ -18,6 +19,9 @@ export type ProjectPageData = {
   newestMergeAt: string | null;
   inProgress: InProgressInput | null;
   numbers: ProjectNumbers | null;
+  /** Running, waiting and queued runs; null when they could not be read. */
+  live: RunRow[] | null;
+  lastFinishedAt: string | null;
 };
 
 const NOT_DRY_RUN = "%[DRY RUN]%";
@@ -171,5 +175,11 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
     } satisfies ProjectNumbers;
   });
 
-  return { project, baseline, summary, merged, newestMergeAt, inProgress, numbers };
+  const now = await safe(() => nowAndWaiting(tenantId, name));
+
+  return {
+    project, baseline, summary, merged, newestMergeAt, inProgress, numbers,
+    live: now?.live ?? null,
+    lastFinishedAt: now?.last_finished_at ?? null,
+  };
 }

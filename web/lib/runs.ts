@@ -12,6 +12,7 @@
  */
 
 import { sql } from "./db";
+import type { RunEventRow, RunRow } from "./run-view";
 
 export type RunSpendLine = {
   run_id: string;
@@ -254,4 +255,119 @@ export async function agentChatSpendTodayAllTenants(): Promise<number> {
       AND payload->>'surface' = 'agent_chat'
   `) as Array<{ total: number }>;
   return num(rows[0]?.total);
+}
+
+const iso = (v: unknown): string | null => {
+  if (v === null || v === undefined || v === "") return null;
+  const d = v instanceof Date ? v : new Date(String(v));
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+};
+
+/** Normalize a runs row (timestamps arrive as Date objects from the driver). */
+export function toRunRow(r: Record<string, unknown>): RunRow {
+  return {
+    id: String(r.id),
+    project: (r.project as string | null) ?? null,
+    kind: String(r.kind),
+    parent_id: r.parent_id ? String(r.parent_id) : null,
+    title: String(r.title ?? ""),
+    actor: (r.actor as string | null) ?? null,
+    state: r.state as RunRow["state"],
+    waiting_on: (r.waiting_on as RunRow["waiting_on"]) ?? null,
+    failure: (r.failure as RunRow["failure"]) ?? null,
+    attempts: Number(r.attempts ?? 1),
+    heartbeat_at: iso(r.heartbeat_at),
+    created_at: iso(r.created_at) ?? "",
+    started_at: iso(r.started_at),
+    finished_at: iso(r.finished_at),
+    updated_at: iso(r.updated_at) ?? "",
+    last_step: (r.last_step as string | null) ?? null,
+  };
+}
+
+export type NowAndWaiting = { live: RunRow[]; last_finished_at: string | null };
+
+/** A project's running, waiting and queued runs, and when the last one finished. */
+export async function nowAndWaiting(tid: string, project: string): Promise<NowAndWaiting> {
+  const s = sql();
+  const [live, last] = await Promise.all([
+    s`
+      SELECT r.*, (
+        SELECT e.step FROM run_events e
+        WHERE e.tenant_id = ${tid}::uuid AND e.run_id = r.id
+        ORDER BY e.at DESC, e.id DESC LIMIT 1
+      ) AS last_step
+      FROM runs r
+      WHERE r.tenant_id = ${tid}::uuid AND r.project = ${project}
+        AND r.state IN ('queued', 'running', 'waiting')
+      ORDER BY r.updated_at DESC
+      LIMIT 25
+    `,
+    s`
+      SELECT MAX(finished_at) AS at FROM runs
+      WHERE tenant_id = ${tid}::uuid AND project = ${project} AND finished_at IS NOT NULL
+    `,
+  ]);
+  const rows = live as Array<Record<string, unknown>>;
+  const lastRows = last as Array<{ at: unknown }>;
+  return { live: rows.map(toRunRow), last_finished_at: iso(lastRows[0]?.at) };
+}
+
+export type RunDetail = {
+  run: RunRow;
+  parents: RunRow[];
+  children: RunRow[];
+  events: RunEventRow[];
+  cost_usd: number;
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** One run with its parent chain (root first), children, events and cost. */
+export async function loadRun(tid: string, runId: string): Promise<RunDetail | null> {
+  if (!UUID_RE.test(runId)) return null;
+  const s = sql();
+  const found = (await s`
+    SELECT * FROM runs WHERE tenant_id = ${tid}::uuid AND id = ${runId}::uuid
+  `) as Array<Record<string, unknown>>;
+  if (found.length === 0) return null;
+  const [parents, children, events, cost] = await Promise.all([
+    s`
+      WITH RECURSIVE up AS (
+        SELECT p.*, 1 AS depth FROM runs p
+        JOIN runs c ON c.parent_id = p.id
+        WHERE c.tenant_id = ${tid}::uuid AND c.id = ${runId}::uuid AND p.tenant_id = ${tid}::uuid
+        UNION ALL
+        SELECT p.*, up.depth + 1 FROM runs p
+        JOIN up ON up.parent_id = p.id
+        WHERE p.tenant_id = ${tid}::uuid AND up.depth < 20
+      )
+      SELECT * FROM up ORDER BY depth DESC
+    `,
+    s`
+      SELECT * FROM runs
+      WHERE tenant_id = ${tid}::uuid AND parent_id = ${runId}::uuid
+      ORDER BY created_at
+    `,
+    s`
+      SELECT id, at, step, status, detail FROM run_events
+      WHERE tenant_id = ${tid}::uuid AND run_id = ${runId}::uuid
+      ORDER BY at, id
+      LIMIT 500
+    `,
+    runSpend(tid, runId),
+  ]);
+  return {
+    run: toRunRow(found[0]),
+    parents: (parents as Array<Record<string, unknown>>).map(toRunRow),
+    children: (children as Array<Record<string, unknown>>).map(toRunRow),
+    events: (events as Array<Record<string, unknown>>).map((e) => ({
+      id: Number(e.id),
+      at: iso(e.at) ?? "",
+      step: String(e.step),
+      status: e.status as RunEventRow["status"],
+      detail: (e.detail as Record<string, unknown>) ?? {},
+    })),
+    cost_usd: cost,
+  };
 }

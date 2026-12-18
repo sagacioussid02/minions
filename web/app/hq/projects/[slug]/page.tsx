@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { NowStrip } from "@/components/project/NowStrip";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
@@ -54,6 +55,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
             .
           </p>
         </div>
+        <NowStrip live={data.live} lastFinishedAt={data.lastFinishedAt} now={Date.now()} />
         <WhatChanged
           baseline={data.baseline}
           summary={data.summary}
