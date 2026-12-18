@@ -23,5 +23,5 @@ One PR per task, based on `main`.
 - [x] **6. One spend query** `web/lib/runs.ts`. Move every `FROM cost_log` read to it.
   Add the Unattributed line, a reconcile test, and a tripwire against new direct
   `cost_log` reads.
-- [ ] **7. Now strip and run page** The project page strip and `/hq/runs/[id]`. Stalled
+- [x] **7. Now strip and run page** The project page strip and `/hq/runs/[id]`. Stalled
   detection; no ETAs.
