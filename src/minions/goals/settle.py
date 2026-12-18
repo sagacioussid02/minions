@@ -214,7 +214,9 @@ MEETING_PROMPT = (
 TITLES = {PO: "Product Owner", CTO: "CTO", PE: "Principal Engineer"}
 
 
-def run_goal_meeting(q: QuestionRecord, inputs: GoalInputs, call: Call) -> tuple[str, list[Turn]]:
+def run_goal_meeting(
+    q: QuestionRecord, inputs: GoalInputs, call: Call, *, recorder: str = MANAGER
+) -> tuple[str, list[Turn]]:
     """The CTO, PO and PE each review the draft in turn; the last valid goal
     stands (the draft itself when none is valid). Returns (goal, turns)."""
     goal = (q.default_answer or "").strip()
@@ -241,7 +243,8 @@ def run_goal_meeting(q: QuestionRecord, inputs: GoalInputs, call: Call) -> tuple
         if _goal_problem(proposed) is None:
             goal = proposed
         said.append(f"{TITLES[seat]}: {proposed or goal} ({note})")
-    turns.append(Turn(MANAGER, json.dumps({"recorded_goal": goal})))
+    # The Manager records the goal; a team without one has the PE do it.
+    turns.append(Turn(recorder, json.dumps({"recorded_goal": goal})))
     return goal, turns
 
 
@@ -259,6 +262,8 @@ class GoalDeps:
     call: Call | None
     record_turns: RecordTurns | None = None
     cadence: timedelta | None = timedelta(days=7)
+    # Who records the settled goal (team-presets D3).
+    recorder: str = MANAGER
 
 
 def ensure_next_goal(project: str, deps: GoalDeps, *, now: datetime, dry_run: bool = True) -> str:
@@ -308,7 +313,7 @@ def goal_for_planning(
         return SettledGoal(sprint, q.decision, "unconfirmed", qid)
     if q.status not in LIVE_STATUSES or dry_run or deps.call is None:
         return None
-    goal, turns = run_goal_meeting(q, deps.inputs(sprint), deps.call)
+    goal, turns = run_goal_meeting(q, deps.inputs(sprint), deps.call, recorder=deps.recorder)
     run_id = f"sprint-goal-{project}-{sprint}-{now:%Y%m%d%H%M%S}"
     if deps.record_turns is not None:
         try:

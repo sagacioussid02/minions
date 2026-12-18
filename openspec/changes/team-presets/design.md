@@ -27,28 +27,31 @@ is audited, planning needs the PO and PE, and QA gates merges.
 
 `src/minions/team/seats.py` is the one source:
 
-| Seat | Scope | Roles whose work it does |
-|---|---|---|
-| `product_owner` | project | `product_owner` |
-| `principal_engineer` | project | `principal_engineer`, `tech_team_lead`, `team_architect` |
-| `manager` | project | `manager` |
-| `engineer` (×n) | project | `engineer`, `senior_engineer`, `intern` |
-| `qa` | shared | `qa_engineer`, `test_architect` |
-| `auditor` | shared | `chief_auditor`, `process_auditor`, `code_auditor`, `cost_auditor`, `devils_advocate` |
-| `security` | shared | `security_champion`, `devsecops` |
-| `ui_healthchecker` | shared | `ui_healthchecker` (new role; Site Sentry's checks) |
+| Seat | Scope | Runs as | Roles whose work it does |
+|---|---|---|---|
+| `product_owner` | project | `product_owner` | `product_owner`, `documentation_engineer` |
+| `principal_engineer` | project | `principal_engineer` | `principal_engineer`, `tech_team_lead`, `team_architect`, `cloud_devops`, `senior_devops` |
+| `manager` | project | `manager` | `manager` |
+| `engineer` (×n) | project | `engineer` | `engineer`, `senior_engineer`, `intern`, `performance_engineer`, `data_engineer` |
+| `qa` | shared | `qa_engineer` | `qa_engineer`, `test_architect` |
+| `auditor` | shared | `chief_auditor` | `chief_auditor`, `process_auditor`, `code_auditor`, `cost_auditor`, `devils_advocate` |
+| `security` | shared | `security_champion` | `security_champion`, `devsecops` |
+| `ui_healthchecker` | shared | `ui_healthchecker` | `ui_healthchecker` (new role; Site Sentry's checks) |
 
 `seats(team, project)` returns the project's seats. `workspace_seats(teams)` returns the
 union: project seats per project, plus each shared seat once if any project has it on.
-Seat ids are stable: `<seat>@<project>#<n>` for project seats and `<seat>@shared` for
-shared ones. `seat_of(role)` maps an activity row's role to its seat, so past activity
+Seat ids are the agent names the runtime already gives the seat's role
+(`MinionAgent.for_role`): `engineer@<project>`, `engineer@<project>#1`, and
+`qa_engineer@org` for a shared seat. A profile, its activity and its transcripts stay
+with the seat. `seat_of(role)` maps an activity row's role to its seat, so past activity
 is shown under the seat that now does that work.
 
 `web/lib/generated/team-presets.json` holds the presets, the seat table and titles. A
 test fails when it drifts, the same way `role-teams.json` works.
 
-A new `Role.UI_HEALTHCHECKER` gets a Haiku tier, a title and a team. Site Sentry records
-its runs under that role.
+A new `Role.UI_HEALTHCHECKER` gets a Haiku tier, a title and a team. The console shows
+Site Sentry's activity (crew `site_sentry`) under the UI Healthchecker seat when the
+team has it, and as a system job otherwise.
 
 ## D3. Stand-ins
 
@@ -60,8 +63,12 @@ Manager"):
 - `security` → `principal_engineer` (the PR review's security pass)
 - `ui_healthchecker` → no stand-in. Site Sentry runs as a system job, as it does today.
 
-`acting_role(team, role)` resolves this. The planning crew, the goal meeting, direction
-and refinement call it where they build a named agent today.
+`acting_role(team, role)` resolves this. The project's manifest carries the chosen team
+(`Manifest.crew_team`, read from `project_settings` when manifests load), and
+`build_named_agent` applies the stand-in, so every crew that builds an agent from the
+manifest follows the team. The planning synthesis, the goal meeting's record and the PR
+review's reviewer seats use it. The direction meeting (PO, CTO, Manager) is a leadership
+meeting and is unchanged here.
 
 **Safety is never a seat.** The four rules in `agents/safety.py`, preflight, the
 dependency guard, `classify_paths`, the merge gate and the merge freeze run the same with
@@ -82,8 +89,8 @@ Seat ids are stable, so lowering engineers from 3 to 2 retires `engineer@p#2`:
 
 - Its profile, activity and transcripts stay.
 - It is listed under "Former crew" on the Team panel with the sprint it left.
-- A run in flight finishes. The engineer sweep assigns nothing new to a retired seat.
-  Its claimed issues go back to ready on the next sweep.
+- A run in flight finishes. Work is assigned only to current seats (`seats_for`
+  follows the team), so a retired seat gets nothing new.
 
 Raising engineers adds `engineer@p#2` again. If that seat id was retired, it returns with
 its history.
@@ -123,6 +130,6 @@ opens again listing only members who joined since.
 
 ## Risks
 
-- **Crew steps that hard-code `Role.MANAGER`** (10 sites). `acting_role` must be used at
-  each site. A test lists the sites, as `test_machinery_first` does.
+- **Crew steps that name the Manager or Security without the manifest.** They keep
+  today's role. Tests cover the planning synthesis, the goal record and the reviewers.
 - **Cost.** Full runs more agent steps. Budget caps are unchanged and still bind.

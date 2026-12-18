@@ -152,4 +152,12 @@ def goal_deps(
         call=call,
         record_turns=record_turns,
         cadence=timedelta(hours=manifest.planning_cadence_hours),
+        recorder=_recorder(manifest),
     )
+
+
+def _recorder(manifest: Manifest) -> str:
+    from minions.models.roles import Role
+    from minions.team.seats import acting_role
+
+    return acting_role(manifest.crew_team, Role.MANAGER).value
