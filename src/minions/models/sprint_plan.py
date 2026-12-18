@@ -23,6 +23,9 @@ WarRoomPriority = Literal["p0", "p1", "p2"]
 # proposed it from its own signals. None means the plan predates the stamp
 # (or the planner didn't say): the UI shows no tag rather than guessing.
 PlanOrigin = Literal["instruction", "crew"]
+# ten-sprint-plan D6: where the sprint's goal came from.
+GoalSource = Literal["owner", "confirmed", "unconfirmed"]
+ItemRisk = Literal["low", "medium", "high"]
 
 
 class PlanItem(BaseModel):
@@ -68,6 +71,17 @@ class PlanItem(BaseModel):
     # Project direction (project-direction B5): the milestone of the direction
     # in use this item serves, or None for off-roadmap work.
     milestone: str | None = None
+    # ten-sprint-plan D5: the item's risk, stated by the crew. Required in
+    # spirit when the sprint goal is unconfirmed (no high-risk work then).
+    risk: ItemRisk | None = None
+
+    @field_validator("risk", mode="before")
+    @classmethod
+    def _risk_text(cls, v: object) -> object:
+        """An unknown risk word is "not stated", never a failed plan."""
+        if isinstance(v, str) and v.strip().lower() in ("low", "medium", "high"):
+            return v.strip().lower()
+        return None
 
     @field_validator("milestone", mode="before")
     @classmethod
@@ -148,6 +162,10 @@ class StructuredSprintPlan(BaseModel):
     # (written by the crew), and the verdict it was made after (stamped).
     addresses_audit: str = ""
     audit_verdict: str | None = None
+    # ten-sprint-plan D6: where the goal came from (None: the crew wrote it
+    # with no settled goal), and the direction milestone the sprint serves.
+    goal_source: GoalSource | None = None
+    milestone: str = ""
 
     def total_items(self) -> int:
         return sum(len(getattr(self, k)) for k in ("features", "bugs", "tech_debt", "ops", "docs"))
@@ -181,6 +199,10 @@ class StructuredSprintPlan(BaseModel):
         """
         lines: list[str] = []
         lines.append(f"**Sprint goal:** {self.goal}".strip())
+        if self.goal_source is not None:
+            from minions.settings.wording import GOAL_SOURCE
+
+            lines.append(f"_{GOAL_SOURCE[self.goal_source]}_")
         lines.append("")
         if self.audit_verdict and self.addresses_audit:
             lines.append(

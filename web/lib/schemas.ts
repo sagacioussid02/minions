@@ -335,6 +335,15 @@ export const StructuredSprintPlanSchema = z.object({
   // The direction version the plan was made against; null = none existed,
   // so "off-roadmap" means nothing for this plan.
   direction_version: z.number().nullable().optional().catch(null).transform((v) => v ?? null),
+  // ten-sprint-plan D6: where the goal came from (null: the crew wrote it),
+  // and the direction milestone the sprint serves ("" when none).
+  goal_source: z
+    .enum(["owner", "confirmed", "unconfirmed"])
+    .nullable()
+    .optional()
+    .catch(null)
+    .transform((v) => v ?? null),
+  milestone: z.string().optional().catch("").transform((v) => v ?? ""),
 });
 export type StructuredSprintPlan = z.infer<typeof StructuredSprintPlanSchema>;
 

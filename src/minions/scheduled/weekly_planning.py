@@ -256,6 +256,7 @@ def run_weekly_planning(
     run_store: RunStoreLike | None = None,
     settings_store: Any = None,
     sprint_audit_store: Any = None,
+    settle_goal: Callable[[Manifest, int], Any] | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -461,6 +462,14 @@ def run_weekly_planning(
                     store=run_store,
                 )
             )
+            # ten-sprint-plan D6: the sprint's settled goal (the owner's, their
+            # confirmation, or the CTO, PO and PE's). Never blocks planning.
+            goal = None
+            if settle_goal is not None and sprint_number is not None:
+                try:
+                    goal = settle_goal(manifest, sprint_number)
+                except Exception:  # noqa: BLE001 - plan without a settled goal
+                    logger.warning("sprint goal for %s not settled", name, exc_info=True)
             last_audit, audit_unavailable = last_audit_for(
                 sprint_audit_store,
                 resolve_tenant(manifest.tenant_id),
@@ -494,6 +503,7 @@ def run_weekly_planning(
                         # sprint-audit D6: the last verdict and its reasons.
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
+                        goal=goal,
                     )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id

@@ -21,6 +21,7 @@
  * structured plan.
  */
 import type { SprintCard, StructuredSprintPlan } from "./schemas";
+import WORDS from "./generated/project-settings-wording.json";
 
 type ProposalCard = Pick<SprintCard, "structured_plan" | "diff_or_plan">;
 
@@ -43,6 +44,7 @@ const SECTIONS: Array<[PlanSectionKey, string]> = [
 export function renderStructuredPlanMarkdown(plan: StructuredSprintPlan): string {
   const lines: string[] = [];
   lines.push(`**Sprint goal:** ${plan.goal}`.trim());
+  if (plan.goal_source) lines.push(`_${WORDS.goal_source[plan.goal_source]}_`);
   lines.push("");
   for (const [key, label] of SECTIONS) {
     const items = plan[key];
