@@ -51,10 +51,14 @@ from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
 from minions.onboarding.profile import SMALL_REPO_CAP
+from minions.sprint_audit.planning import audit_note, audit_violations, stamp_audit
+from minions.sprint_audit.store import StoredAudit
 from minions.war_room.models import WarRoom
 from minions.war_room.priority import brief_block, enforce_labels, highest, label_violations
 
 logger = logging.getLogger(__name__)
+
+_AUDIT_HEADER = "\n\n## The last sprint's audit\n"
 
 if TYPE_CHECKING:
     from minions.models.manifest import Manifest
@@ -192,6 +196,8 @@ def run_planning_crew(
     max_items: int | None = None,
     exempt_small: bool = False,
     direction: DirectionRecord | None = None,
+    last_audit: StoredAudit | None = None,
+    audit_unavailable: bool = False,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -225,6 +231,10 @@ def run_planning_crew(
     # Its own prompt section, not operator guidance: a draft direction is not
     # the owner's instruction.
     direction_note = direction_brief(direction, sprint_number)
+    # sprint-audit D6: the last verdict rides in the same context block under
+    # its own heading (see _sprint_context_block).
+    if note := audit_note(last_audit, unavailable=audit_unavailable):
+        direction_note += _AUDIT_HEADER + note
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -353,6 +363,7 @@ def run_planning_crew(
         if war_room is not None:
             composition_violations.extend(label_violations(structured_plan, war_room))
         composition_violations.extend(milestone_violations(structured_plan, direction))
+        composition_violations.extend(audit_violations(structured_plan, last_audit))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -426,6 +437,7 @@ def run_planning_crew(
         if war_room_notes:
             logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
+    structured_plan = stamp_audit(structured_plan, last_audit)
     if milestone_notes:
         logger.warning("milestones for %s: %s", project, "; ".join(milestone_notes))
     # Fill the legacy diff_or_plan from the structured plan so email + every
@@ -566,9 +578,12 @@ def _sprint_context_block(
             head = f"- Sprint {p.number}" + (f" ({label})" if label else "")
             lines.append(head + (": " + "; ".join(p.items) if p.items else ""))
     out = "\n\n## Sprint context\n" + "\n".join(lines)
-    if direction_note:
+    direction, audit_head, audit = direction_note.partition(_AUDIT_HEADER)
+    if direction:
         # project-direction B5: the direction in use and this sprint's milestone.
-        out += "\n\n## Project direction\n" + direction_note
+        out += "\n\n## Project direction\n" + direction
+    if audit_head:
+        out += audit_head + audit
     return out
 
 

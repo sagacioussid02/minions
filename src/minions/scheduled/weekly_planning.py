@@ -42,6 +42,7 @@ from minions.questions.outcomes import planning_notes
 from minions.runs.api import activate, resolve_tenant, start_run
 from minions.settings.derive import load_settings
 from minions.settings.permit import ActionContext, Permit, may
+from minions.sprint_audit.planning import last_audit_for
 from minions.war_room.priority import live_room_for
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,17 @@ def _plan_permit(
     )
 
 
+def _audit_gave_up(store: DecisionStore, manifest: Manifest) -> bool:
+    """Whether the newest prior sprint's audit stopped retrying."""
+    from minions.sprint_audit.close import gave_up
+
+    prior = [d for d in _project_sprints(store, manifest) if isinstance(d.sprint_number, int)]
+    if not prior:
+        return False
+    newest = max(prior, key=lambda d: (d.sprint_number or 0, d.created_at))
+    return gave_up(newest)
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -243,6 +255,7 @@ def run_weekly_planning(
     direction_store: DirectionStoreLike | None = None,
     run_store: RunStoreLike | None = None,
     settings_store: Any = None,
+    sprint_audit_store: Any = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -448,6 +461,12 @@ def run_weekly_planning(
                     store=run_store,
                 )
             )
+            last_audit, audit_unavailable = last_audit_for(
+                sprint_audit_store,
+                resolve_tenant(manifest.tenant_id),
+                manifest.name,
+                gave_up=_audit_gave_up(store, manifest),
+            )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -472,6 +491,9 @@ def run_weekly_planning(
                         war_room=live_room_for(manifest.name, manifest.tenant_id),
                         # project-direction B5: items trace to a milestone.
                         direction=direction_in_use(direction_store, manifest),
+                        # sprint-audit D6: the last verdict and its reasons.
+                        last_audit=last_audit,
+                        audit_unavailable=audit_unavailable,
                     )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id

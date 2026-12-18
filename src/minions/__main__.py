@@ -388,6 +388,16 @@ def _store() -> DecisionStoreLike:
     return make_decision_store(DECISION_STORE_PATH)
 
 
+def _sprint_audit_store() -> object | None:
+    """The sprint audit store for planning, or None when it can't be opened."""
+    try:
+        from minions.sprint_audit.store_factory import make_sprint_audit_store
+
+        return make_sprint_audit_store()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _alert_operator(subject: str, body: str) -> None:
     """Machinery failures go to the platform operator, never a project owner
     (run-records D4). The operator is the portfolio owner the notifier mails."""
@@ -1913,6 +1923,7 @@ def cron_weekly(
         direction_store=make_direction_store(),
         run_store=make_run_store(),
         settings_store=make_settings_store(),
+        sprint_audit_store=_sprint_audit_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2046,6 +2057,7 @@ def bootstrap_tenant(
             direction_store=make_direction_store(),
             run_store=make_run_store(),
             settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2240,6 +2252,7 @@ def worker(
             direction_store=make_direction_store(),
             run_store=make_run_store(),
             settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,

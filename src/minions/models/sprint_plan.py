@@ -144,6 +144,10 @@ class StructuredSprintPlan(BaseModel):
     # The direction version the plan was made against (project-direction B5);
     # None when no direction existed. Stamped by planning, not the model.
     direction_version: int | None = None
+    # sprint-audit D6: what this plan changes after a thin or invalid sprint
+    # (written by the crew), and the verdict it was made after (stamped).
+    addresses_audit: str = ""
+    audit_verdict: str | None = None
 
     def total_items(self) -> int:
         return sum(len(getattr(self, k)) for k in ("features", "bugs", "tech_debt", "ops", "docs"))
@@ -178,6 +182,11 @@ class StructuredSprintPlan(BaseModel):
         lines: list[str] = []
         lines.append(f"**Sprint goal:** {self.goal}".strip())
         lines.append("")
+        if self.audit_verdict and self.addresses_audit:
+            lines.append(
+                f"**After the last sprint's audit ({self.audit_verdict}):** {self.addresses_audit}"
+            )
+            lines.append("")
         for section_key, label in (
             ("features", "Features"),
             ("bugs", "Bugs"),
