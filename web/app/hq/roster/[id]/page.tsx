@@ -4,9 +4,12 @@ import {
   getAgentProfile,
   listAgentWork,
   listActiveAgents,
+  listSeatReviews,
   listTasksForProject,
 } from "@/lib/queries";
 import { RosterDetail } from "@/components/roster/RosterDetail";
+import { ReviewLearningPanel } from "@/components/roster/ReviewLearningPanel";
+import { seatLearning } from "@/lib/review-learning";
 
 export const dynamic = "force-dynamic";
 
@@ -34,6 +37,11 @@ export default async function RosterDetailPage({
 
   const profile = await getAgentProfile(id);
   const work = await listAgentWork(id);
+  // engineer-learning D3: only engineers write PRs that crew reviews.
+  const learning =
+    agent.role === "engineer"
+      ? await listSeatReviews(id).then(seatLearning, () => null)
+      : undefined;
 
   return (
     <div className="relative flex min-h-screen flex-col">
@@ -52,6 +60,7 @@ export default async function RosterDetailPage({
       </nav>
       <main className="relative flex-1 px-6 py-6">
         <RosterDetail agent={agent} tasks={tasks} profile={profile} work={work} />
+        {learning !== undefined && <ReviewLearningPanel seats={learning} />}
       </main>
     </div>
   );

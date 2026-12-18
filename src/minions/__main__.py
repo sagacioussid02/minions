@@ -517,7 +517,13 @@ def engineer_guidance(
     ),
 ) -> None:
     """The lines SEAT's prompt carries from its recent reviews. Reads only: no model call."""
-    from minions.learning.reviews import WINDOW, guidance_for, reviewed_prs, seat_reviews
+    from minions.learning.reviews import (
+        WINDOW,
+        guidance_for,
+        measured,
+        reviewed_prs,
+        seat_reviews,
+    )
     from minions.learning.store_factory import make_agent_learning_store
 
     reviews = seat_reviews(seat, make_agent_learning_store(AGENT_LEARNING_PATH))
@@ -526,9 +532,16 @@ def engineer_guidance(
     typer.echo(f"{seat}: {prs} reviewed PR(s); guidance looks at the last {WINDOW}.")
     if not lines:
         typer.echo("No theme was raised on two or more of them, so the prompt adds nothing.")
-        return
     for g in lines:
         typer.echo(f"- {g.text()}")
+    effects = measured(reviews)
+    if effects:
+        typer.echo("\nBefore and since each line first appeared:")
+    for e in effects:
+        typer.echo(
+            f"- {e.theme}: raised on {e.before} of {e.before_prs} PR(s) before; "
+            f"{e.since} of {e.since_prs} since"
+        )
 
 
 @direction_app.command("next-goal")

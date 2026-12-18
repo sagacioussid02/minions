@@ -15,6 +15,7 @@ import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnap
 import { verifyPrUrl, type PrVerification } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
+import type { ReviewRow } from "./review-learning";
 import {
   type ActivityEvent,
   type AgileArtifact,
@@ -3104,4 +3105,29 @@ async function listRenewals(tid: string): Promise<SiteHealth["renewals"]> {
 
 function _iso(v: Date | string): string {
   return v instanceof Date ? v.toISOString() : String(v);
+}
+
+/**
+ * An engineer's review learning (engineer-learning D3): the review records of
+ * each of the member's seats ("engineer@app", "engineer@app#1"), oldest
+ * first. The guidance and counts are computed by lib/review-learning.ts.
+ */
+export async function listSeatReviews(agentId: string): Promise<ReviewRow[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const rows = (await s`
+    SELECT agent_id, source_id, COALESCE(payload->'themes', '[]'::jsonb) AS themes, created_at
+    FROM agent_learning
+    WHERE tenant_id = ${tid}::uuid
+      AND source_type = 'review'
+      AND regexp_replace(agent_id, '#[0-9]+$', '') = ${agentId}
+    ORDER BY created_at ASC
+    LIMIT 500
+  `) as Array<{ agent_id: string; source_id: string; themes: unknown; created_at: Date }>;
+  return rows.map((r) => ({
+    agent_id: r.agent_id,
+    source_id: r.source_id,
+    themes: Array.isArray(r.themes) ? r.themes.filter((t): t is string => typeof t === "string") : [],
+    created_at: r.created_at.toISOString(),
+  }));
 }
