@@ -54,7 +54,7 @@ export function StepAbout({
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch("/api/onboard/dossier", {
+      const res = await fetch("/api/onboard/complete", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ answers }),
@@ -75,8 +75,9 @@ export function StepAbout({
   return (
     <OnboardShell step="about" furthest={furthest} title="Tell the agents about each project">
       <p className="mb-2 text-sm leading-relaxed text-[var(--text-muted)]">
-        A few questions per project, then the crew plans your first sprint —
-        no waiting for the weekly cadence.
+        Optional: a few questions per project, in your own words. When you
+        finish, the crew reads each repo and writes up what it finds, then plans
+        your first sprint.
       </p>
       {isSandbox && (
         <p className="mb-6 text-xs text-[var(--text-muted)]">
@@ -138,7 +139,7 @@ export function StepAbout({
           disabled={busy}
           className="rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
         >
-          {busy ? "Kicking off your first sprint…" : "Finish & plan my first sprint"}
+          {busy ? "Finishing…" : "Finish"}
         </button>
       </div>
     </OnboardShell>

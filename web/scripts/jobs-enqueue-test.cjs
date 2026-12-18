@@ -29,18 +29,20 @@ function approveRoute(opts = {}) {
 }
 
 function onboardRoute(opts = {}) {
-  const { dispatched = true, env = {}, failInserts = false, projects = ["demo-site"] } = opts;
+  const { dispatched = true, env = {}, failInserts = false, projects = ["demo-site"], analysed = [] } = opts;
   const db = fakeDb({ failInserts });
   const realDb = db;
+  const drafts = [];
   const wrapped = async (strings, ...values) => {
     const text = strings.join("?");
     if (/FROM tenant_projects/.test(text)) return projects.map((p) => ({ project: p, name: p }));
-    if (/INSERT INTO dossier_drafts/.test(text)) return [];
+    if (/INSERT INTO dossier_drafts/.test(text)) { drafts.push(values); return []; }
+    if (/SELECT DISTINCT project FROM dossier_drafts/.test(text)) return analysed.map((p) => ({ project: p }));
     return realDb(strings, ...values);
   };
   const { jobs, dispatches } = loadJobs({ dispatched, env });
   const steps = [];
-  const api = compile("app/api/onboard/dossier/route.ts", {
+  const api = compile("app/api/onboard/complete/route.ts", {
     "next/server": { NextResponse: { json: (body, init) => ({ body, status: init?.status ?? 200 }) } },
     "@/lib/tenant": { getCurrentTenant: async () => ({ founder: false, tenant_id: TENANT }) },
     "@/lib/onboarding": {
@@ -51,9 +53,10 @@ function onboardRoute(opts = {}) {
     "@/lib/actions-dispatch": { dispatchTenantWorkflow: async (...args) => { dispatches.push(args); return dispatched; } },
     "@/lib/jobs": jobs,
   }, { crypto: { randomUUID: () => "uuid" } });
-  const answers = projects.map((p) => ({ project: p, purpose: "x", primaryUsers: "", topFeatures: "", nonGoals: "" }));
+  const purpose = opts.purpose ?? "x";
+  const answers = projects.map((p) => ({ project: p, purpose, primaryUsers: "", topFeatures: "", nonGoals: "" }));
   const submit = () => api.POST({ json: async () => ({ answers }) });
-  return { submit, db, dispatches, steps };
+  return { submit, db, dispatches, steps, drafts };
 }
 
 // ---- keys ------------------------------------------------------------------------
@@ -66,6 +69,11 @@ test("dedupe keys match src/minions/jobs/models.py exactly", () => {
   assert.equal(jobs.executeKey(TENANT, "d1"), `${TENANT}:execute_approved:d1`);
   assert.equal(jobs.siteSentryKey(TENANT, "demo-site"), `${TENANT}:demo-site:site_sentry`);
   assert.equal(jobs.siteSentryDeployKey(TENANT, "demo-site", "abc1234"), `site_sentry_deploy:${TENANT}:demo-site:abc1234`);
+  assert.equal(jobs.dossierAnalysisKey(TENANT, "demo-site"), `${TENANT}:demo-site:dossier_analysis`);
+  assert.equal(
+    jobs.dossierAnalysisKey(TENANT, "demo-site", { onboarding: true }),
+    `${TENANT}:demo-site:dossier_analysis:onboarding`,
+  );
 });
 
 // ---- approve ------------------------------------------------------------------------
@@ -136,17 +144,15 @@ test("the founder's approvals are unchanged: no job, no dispatch", async () => {
 
 // ---- onboarding ------------------------------------------------------------------------
 
-test("onboarding queues planning and scrum for every project and wakes a worker", async () => {
+test("completing onboarding queues one analysis per project and no planning (onboarding-v2 D5)", async () => {
   const { submit, db, dispatches, steps } = onboardRoute({ projects: ["a", "b"] });
   const result = await submit();
-  assert.deepEqual(plain(result.body), { ok: true, jobs: { queued: 4, failed: 0 } });
+  assert.deepEqual(plain(result.body), { ok: true, jobs: { queued: 2, failed: 0 } });
   assert.deepEqual(
     db.jobs.map((j) => [j.project, j.kind, j.dedupeKey]),
     [
-      ["a", "weekly_planning", `${TENANT}:a:weekly_planning`],
-      ["a", "scrum", `${TENANT}:a:scrum`],
-      ["b", "weekly_planning", `${TENANT}:b:weekly_planning`],
-      ["b", "scrum", `${TENANT}:b:scrum`],
+      ["a", "dossier_analysis", `${TENANT}:a:dossier_analysis:onboarding`],
+      ["b", "dossier_analysis", `${TENANT}:b:dossier_analysis:onboarding`],
     ],
   );
   assert.ok(db.jobs.every((j) => j.payload.source === "onboarding"));
@@ -154,17 +160,34 @@ test("onboarding queues planning and scrum for every project and wakes a worker"
   assert.equal(steps[0][1], "complete");
 });
 
-test("submitting onboarding twice does not queue a second first sprint", async () => {
+test("submitting onboarding twice does not queue a second analysis", async () => {
   const run = onboardRoute();
   await run.submit();
   await run.submit();
-  assert.equal(run.db.jobs.length, 2);
+  assert.equal(run.db.jobs.length, 1);
+});
+
+test("a project the crew already analysed gets no new analysis", async () => {
+  const { submit, db } = onboardRoute({ projects: ["a", "b"], analysed: ["a"] });
+  await submit();
+  assert.deepEqual(db.jobs.map((j) => j.project), ["b"]);
+});
+
+test("the About answers are optional: nothing written means no Q&A draft", async () => {
+  const blank = onboardRoute({ purpose: "  " });
+  const result = await blank.submit();
+  assert.equal(result.status, 200);
+  assert.equal(blank.drafts.length, 0);
+  assert.equal(blank.db.jobs.length, 1);
+  const written = onboardRoute();
+  await written.submit();
+  assert.equal(written.drafts.length, 1);
 });
 
 test("a failed onboarding insert is reported", async () => {
   const { submit, dispatches } = onboardRoute({ failInserts: true });
   const result = await submit();
-  assert.deepEqual(plain(result.body.jobs), { queued: 0, failed: 2 });
+  assert.deepEqual(plain(result.body.jobs), { queued: 0, failed: 1 });
   assert.match(result.body.warning, /could not be fully queued/);
   assert.equal(dispatches.length, 0);
 });
@@ -173,5 +196,5 @@ test("the fallback flag dispatches tenant_bootstrap instead of the wake", async 
   const { submit, db, dispatches } = onboardRoute({ env: { MINIONS_DISPATCH_VIA_ACTIONS: "1" } });
   await submit();
   assert.deepEqual(dispatches.map((d) => d[0]), ["tenant_bootstrap.yml"]);
-  assert.equal(db.jobs.length, 2);
+  assert.equal(db.jobs.length, 1);
 });

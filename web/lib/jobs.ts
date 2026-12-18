@@ -13,7 +13,13 @@
  */
 import { dispatchTenantWorkflow } from "./actions-dispatch";
 
-export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync" | "site_sentry";
+export type JobKind =
+  | "weekly_planning"
+  | "scrum"
+  | "execute_approved"
+  | "pr_sync"
+  | "site_sentry"
+  | "dossier_analysis";
 
 export function ritualKey(tenantId: string, project: string, kind: "weekly_planning" | "scrum"): string {
   return `${tenantId}:${project}:${kind}`;
@@ -31,6 +37,16 @@ export function siteSentryDeployKey(tenantId: string, project: string, sha: stri
 /** The scheduler's recurring Sentry job per project (#262). */
 export function siteSentryKey(tenantId: string, project: string): string {
   return `${tenantId}:${project}:site_sentry`;
+}
+
+/** One analysis per project; onboarding's own key is separate (dossier-at-onboarding D1). */
+export function dossierAnalysisKey(
+  tenantId: string,
+  project: string,
+  opts: { onboarding?: boolean } = {},
+): string {
+  const key = `${tenantId}:${project}:dossier_analysis`;
+  return opts.onboarding ? `${key}:onboarding` : key;
 }
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
