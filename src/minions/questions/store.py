@@ -34,9 +34,7 @@ class QuestionStore:
         raw_existing = data.get(str(question.id))
         if raw_existing is not None:
             # #423: a notified question's text is frozen on every save.
-            question = freeze_question_text(
-                QuestionRecord.model_validate(raw_existing), question
-            )
+            question = freeze_question_text(QuestionRecord.model_validate(raw_existing), question)
         data[str(question.id)] = question.model_dump(mode="json")
         self._save_all(data)
 

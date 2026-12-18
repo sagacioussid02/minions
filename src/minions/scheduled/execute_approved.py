@@ -215,7 +215,10 @@ def blocked_diagnostic(decision: Decision, task: Task | None, result: EngineerRe
         )
         parts.append(
             "preflight output: "
-            + (result.preflight_failure_tail or "unavailable \u2014 no output was captured for this step")
+            + (
+                result.preflight_failure_tail
+                or "unavailable \u2014 no output was captured for this step"
+            )
         )
     else:
         parts.append(

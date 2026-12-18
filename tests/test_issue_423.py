@@ -99,7 +99,9 @@ def test_report_counts_are_per_project() -> None:
         started_at="t0",
         finished_at="t1",
         outcomes=[
-            ExecuteOutcome(decision_id="1", project="hello-minions", status="skipped", blocked=True),
+            ExecuteOutcome(
+                decision_id="1", project="hello-minions", status="skipped", blocked=True
+            ),
             ExecuteOutcome(decision_id="2", project="go-tally", status="error"),
             ExecuteOutcome(decision_id="3", project="go-tally", status="executed"),
         ],
@@ -129,13 +131,17 @@ def _job() -> Any:
 
 
 def _blocked_outcome(project: str, reason: str) -> Any:
-    return SimpleNamespace(status="skipped", project=project, reason=reason, blocked=True, diagnostic=None)
+    return SimpleNamespace(
+        status="skipped", project=project, reason=reason, blocked=True, diagnostic=None
+    )
 
 
 def test_worker_blocked_message_is_per_project_and_names_no_unnamed_claim() -> None:
     report = SimpleNamespace(
         outcomes=[
-            _blocked_outcome("hello-minions", "no allowed changes (.github/workflows/ci.yml rejected)"),
+            _blocked_outcome(
+                "hello-minions", "no allowed changes (.github/workflows/ci.yml rejected)"
+            ),
             _blocked_outcome("go-tally", "preflight failed on step 'typecheck'"),
         ],
         executed=0,
