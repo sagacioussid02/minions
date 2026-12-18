@@ -7,5 +7,5 @@
 - [x] **2. Only the named work waits.** The review loop holds a PR's merge while a live
   question names it; the acceptance tests (unrelated plan runs; unrelated PR merges, the
   named one does not; owner-only merge is never crew-merged).
-- [ ] **3. The overlay.** `GET /api/questions/waiting`; `QuestionOverlay` in the HQ layout;
+- [x] **3. The overlay.** `GET /api/questions/waiting`; `QuestionOverlay` in the HQ layout;
   answer, go with the default, not now; tests.
