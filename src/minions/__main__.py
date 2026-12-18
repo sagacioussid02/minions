@@ -430,6 +430,25 @@ def _goal_deps(m: Any, tid: str, *, live: bool) -> Any:
     )
 
 
+def _goal_settler(*, live: bool) -> Any:
+    """What weekly planning calls for a sprint's settled goal (ten-sprint-plan
+    D6). Not live: no model call, so an unanswered goal is not settled."""
+    from datetime import UTC, datetime
+
+    from minions.goals.settle import goal_for_planning
+
+    def settle(m: Any, sprint: int) -> Any:
+        tid = str(m.tenant_id or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+        if not tid:
+            return None
+        return goal_for_planning(
+            m.name, sprint, _goal_deps(m, tid, live=live),
+            now=datetime.now(tz=UTC), dry_run=not live,
+        )  # fmt: skip
+
+    return settle
+
+
 def _ensure_next_goals(keys: list[str]) -> None:
     """After a scrum: draft and ask the next sprint's goal where it is due.
     Never raises; a failure leaves the sprint to plan without a goal."""
@@ -2116,6 +2135,7 @@ def cron_weekly(
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
         engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
         question_outcomes=_question_outcomes,
+        settle_goal=_goal_settler(live=not dry_run),
     )
     rprint(
         f"\n[bold]Weekly planning sweep[/bold] — "
@@ -2249,6 +2269,7 @@ def bootstrap_tenant(
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
+            settle_goal=_goal_settler(live=True),
         )
         rprint(
             f"\n[bold]Tenant bootstrap[/bold] {tenant_id} — "
@@ -2446,6 +2467,7 @@ def worker(
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
             source_job_id=source_job_id,
+            settle_goal=_goal_settler(live=True),
         )
 
     def _scrum(projects: list[str]) -> object:

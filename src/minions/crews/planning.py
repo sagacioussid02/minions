@@ -28,6 +28,7 @@ from minions.activity import crew_run
 from minions.agents.base import MinionAgent
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
+from minions.crews.plan_goal import enforce_goal, goal_note, goal_violations
 from minions.crews.plan_grounding import (
     PlanFacts,
     RefLookup,
@@ -61,6 +62,7 @@ logger = logging.getLogger(__name__)
 _AUDIT_HEADER = "\n\n## The last sprint's audit\n"
 
 if TYPE_CHECKING:
+    from minions.goals.settle import SettledGoal
     from minions.models.manifest import Manifest
     from minions.onboarding.profile import ProjectProfile
 
@@ -198,6 +200,7 @@ def run_planning_crew(
     direction: DirectionRecord | None = None,
     last_audit: StoredAudit | None = None,
     audit_unavailable: bool = False,
+    goal: SettledGoal | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -215,6 +218,10 @@ def run_planning_crew(
     ``direction`` is the project's direction in use (project-direction B5):
     the crew is told it and the current milestone, and each item names a
     milestone or is off-roadmap. None means no direction exists yet.
+
+    ``goal`` is the sprint's settled goal (ten-sprint-plan D6): the plan's
+    goal is its text word for word, and an unconfirmed goal allows no
+    high-risk item. None means the crew writes the goal, as before.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
@@ -235,6 +242,7 @@ def run_planning_crew(
     # its own heading (see _sprint_context_block).
     if note := audit_note(last_audit, unavailable=audit_unavailable):
         direction_note += _AUDIT_HEADER + note
+    direction_note += goal_note(goal)
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -290,6 +298,9 @@ def run_planning_crew(
             _stamp_war_room(dry, war_room)
         if dry.structured_plan is not None:
             dry.structured_plan, _ = enforce_milestones(dry.structured_plan, direction)
+            dry.structured_plan, _ = enforce_goal(
+                dry.structured_plan, goal, direction=direction, sprint_number=sprint_number
+            )
         return dry
 
     if api_key is None:
@@ -364,6 +375,7 @@ def run_planning_crew(
             composition_violations.extend(label_violations(structured_plan, war_room))
         composition_violations.extend(milestone_violations(structured_plan, direction))
         composition_violations.extend(audit_violations(structured_plan, last_audit))
+        composition_violations.extend(goal_violations(structured_plan, goal))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -419,9 +431,11 @@ def run_planning_crew(
             logger.warning("dropped ungrounded items for %s: %s", project, "; ".join(dropped))
         if structured_plan.total_items() == 0:
             raise PlanningNothingGroundedError(project=project, dropped=dropped)
-        if dropped:
+        if dropped and goal is None:
             # #328: the goal was written for the items before the drop; say
             # so, rather than promise work the proposal no longer contains.
+            # A settled goal is never edited (ten-sprint-plan D6); the drop
+            # is in the note.
             structured_plan = structured_plan.model_copy(
                 update={
                     "goal": f"{structured_plan.goal} (narrowed: {len(dropped)} planned "
@@ -438,6 +452,11 @@ def run_planning_crew(
             logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
     structured_plan = stamp_audit(structured_plan, last_audit)
+    structured_plan, goal_notes = enforce_goal(
+        structured_plan, goal, direction=direction, sprint_number=sprint_number
+    )
+    if structured_plan.total_items() == 0:
+        raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
     if milestone_notes:
         logger.warning("milestones for %s: %s", project, "; ".join(milestone_notes))
     # Fill the legacy diff_or_plan from the structured plan so email + every
@@ -451,6 +470,9 @@ def run_planning_crew(
         dry_run=False,
     )
     risk = _infer_risk(proposal_text)
+    if goal is not None and goal.source == "unconfirmed" and risk == "high":
+        # The sprint holds no high-risk item; the proposal is not high risk.
+        risk = "medium"
 
     summary = (
         f"Sprint {sprint_number} proposal for {project}"
@@ -466,6 +488,10 @@ def run_planning_crew(
         dossier_note += " War room: " + "; ".join(war_room_notes) + "."
     if milestone_notes:
         dossier_note += " Direction: " + "; ".join(milestone_notes) + "."
+    if goal is not None:
+        dossier_note += f" Sprint goal: {goal.source}."
+    if goal_notes:
+        dossier_note += " Goal: " + "; ".join(goal_notes) + "."
     decision = Decision(
         project=project,
         type=DecisionType.FEATURE,

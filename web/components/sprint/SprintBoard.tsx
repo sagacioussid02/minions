@@ -1,6 +1,7 @@
 "use client";
 
 import { AuditChip, SprintAuditsProvider } from "@/components/sprint/AuditChip";
+import WORDS_FOR_GOALS from "@/lib/generated/project-settings-wording.json";
 import type { SprintAuditView } from "@/lib/sprint-audit";
 import {
   createContext,
@@ -1022,6 +1023,25 @@ function SubtaskCard({
   );
 }
 
+const GOAL_WORDS = WORDS_FOR_GOALS.goal_source;
+
+// ten-sprint-plan D6: where the sprint's goal came from, and its milestone.
+function GoalSourceChip({ plan }: { plan: SprintCard["structured_plan"] }) {
+  if (!plan || (!plan.goal_source && !plan.milestone)) return null;
+  const tone =
+    plan.goal_source === "unconfirmed"
+      ? "border-[var(--state-warning,#d97706)]/50 text-[var(--text-muted)]"
+      : "border-[var(--accent)]/40 text-[var(--text-primary)]";
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]" data-goal-source={plan.goal_source ?? "crew"}>
+      {plan.goal_source && (
+        <span className={`rounded border px-1.5 py-0.5 ${tone}`}>{GOAL_WORDS[plan.goal_source]}</span>
+      )}
+      {plan.milestone && <span className="text-[var(--text-muted)]">Milestone: {plan.milestone}</span>}
+    </div>
+  );
+}
+
 // Slim lineage header above a subtask card in the board view: the project dot +
 // the parent Story's goal/summary, so the subtask reads as that Story's child.
 function ParentChip({ card }: { card: SprintCard }) {
@@ -1221,6 +1241,7 @@ function Card({
               className="mt-1 block rounded-md border-l-2 border-[var(--accent)]/60 bg-[var(--bg-surface)]/60 px-2 py-1 text-[11px] font-medium leading-snug text-[var(--text-primary)]"
             />
           )}
+          <GoalSourceChip plan={card.structured_plan} />
           {card.sprint_number !== null && (
             <div className="mt-1 text-[10px] font-medium uppercase tracking-wider text-[var(--accent)]">
               Sprint {card.sprint_number}
