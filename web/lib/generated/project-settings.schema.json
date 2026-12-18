@@ -54,6 +54,36 @@
       "title": "Consent",
       "type": "object"
     },
+    "Intent": {
+      "additionalProperties": false,
+      "description": "What the owner wants from the project (ten-sprint-plan D1). Empty means\nthe crew derives goals from the dossier and states them as assumptions.",
+      "properties": {
+        "sprint_goals": {
+          "items": {
+            "$ref": "#/$defs/SprintGoal"
+          },
+          "maxItems": 4,
+          "title": "Sprint Goals",
+          "type": "array"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 5,
+          "title": "Targets",
+          "type": "array"
+        },
+        "vision": {
+          "default": "",
+          "maxLength": 600,
+          "title": "Vision",
+          "type": "string"
+        }
+      },
+      "title": "Intent",
+      "type": "object"
+    },
     "IssuePolicy": {
       "additionalProperties": false,
       "properties": {
@@ -138,6 +168,29 @@
       "title": "Permissions",
       "type": "object"
     },
+    "SprintGoal": {
+      "additionalProperties": false,
+      "description": "The owner's goal for one sprint, by its absolute number.",
+      "properties": {
+        "sprint": {
+          "minimum": 1,
+          "title": "Sprint",
+          "type": "integer"
+        },
+        "text": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sprint",
+        "text"
+      ],
+      "title": "SprintGoal",
+      "type": "object"
+    },
     "Storage": {
       "additionalProperties": false,
       "description": "Where the crew keeps what it writes about the project (onboarding-v2 D4).\n\nOne choice today; ``byo-storage`` adds the owner's own S3 location. Every\nproject uses Minions' database now, so the default is the truth for all.",
@@ -155,6 +208,9 @@
   },
   "additionalProperties": false,
   "properties": {
+    "intent": {
+      "$ref": "#/$defs/Intent"
+    },
     "permissions": {
       "$ref": "#/$defs/Permissions"
     },

@@ -612,6 +612,19 @@ def run_weekly_planning(
                 if plan_run is not None:
                     plan_run.fail("submit", "machinery", f"{type(e).__name__}: {e}"[:300])
                 raise
+            # ten-sprint-plan D1: this sprint's goal is planned; it leaves the
+            # intent section (the settings history keeps it).
+            plan_tenant = resolve_tenant(manifest.tenant_id)
+            if (
+                settings_store is not None
+                and plan_tenant
+                and sprint_number is not None
+                and not dry_run
+            ):
+                from minions.settings.intent import drop_planned_goals
+
+                with suppress(Exception):
+                    drop_planned_goals(settings_store, plan_tenant, manifest.name, sprint_number)
             if plan_run is not None:
                 plan_run.note(
                     ("approved within policy: " + permit.reason + "; " if permit.allowed else "")

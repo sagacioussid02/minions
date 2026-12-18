@@ -37,6 +37,11 @@ _DATE = re.compile(
 )
 
 
+def has_date(text: str) -> bool:
+    """Whether ``text`` names a date or a calendar promise (sprints are numbers)."""
+    return _DATE.search(text) is not None
+
+
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -21,6 +21,9 @@ const PATH_LABEL: Record<string, string> = {
   "permissions.issues.never_auto_approve": "Issues that always come to you",
   "permissions.consent": "Consent",
   "storage.mode": "Storage",
+  "intent.vision": "Vision",
+  "intent.targets": "Targets",
+  "intent.sprint_goals": "Sprint goals",
 };
 
 function day(iso: string | null | undefined): string {
@@ -40,6 +43,12 @@ function said(path: string, v: unknown): string {
     const c = v as { expires_at?: string; paused?: boolean };
     return c.paused ? "paused" : `given until ${day(c.expires_at)}`;
   }
+  if (path === "intent.sprint_goals" && Array.isArray(v)) {
+    return v.length
+      ? v.map((g) => `sprint ${(g as { sprint: number }).sprint}: ${(g as { text: string }).text}`).join("; ")
+      : "none";
+  }
+  if (path === "intent.vision" && v === "") return "none";
   if (Array.isArray(v)) {
     return v.length
       ? v.map((r) => (r && typeof r === "object" ? Object.values(r as object).join(" up to ") : String(r))).join(", ")

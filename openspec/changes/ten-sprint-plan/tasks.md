@@ -3,7 +3,7 @@
 One PR per task, each based on `main`. Commit titles start with
 `[redesign] ten-sprint-plan <n>:`. No migration.
 
-- [ ] **1. Intent.** `Intent` and `SprintGoal` in `settings/model.py`; date check; schema,
+- [x] **1. Intent.** `Intent` and `SprintGoal` in `settings/model.py`; date check; schema,
   wording and drift test; history paths; `intent` change kind in `settings-input`; the
   dropping of planned sprints' goals.
 - [ ] **2. Intent overlay.** From the project card on HQ and the project page; the next 4
