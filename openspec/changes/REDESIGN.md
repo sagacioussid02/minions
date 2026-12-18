@@ -25,7 +25,7 @@ Design goals, in priority order:
 | 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8; the sprint goal flow | Done except tasks 4 and 5 (parked) |
 | 1 | `sprint-audit` | Every sprint must have merged PRs with meaningful changes; the Auditor validates each sprint | Done |
 | 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | Done |
-| 2 | `crew-context` | R11: one shared context bundle built from stored records | Spec written |
+| 2 | `crew-context` | R11: one shared context bundle built from stored records | Done |
 | 2 | `question-overlays` | R10: non-blocking overlays, each question scoped to the work it blocks | |
 | 3 | `engineer-loop` | R12, R13, R14, R15: peer review, design questions to the PE, QA gating, self-verification | |
 | 3 | `engineer-conflicts` | R16: the engineer resolves conflicts, re-runs checks, escalates with analysis | |

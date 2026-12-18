@@ -15,6 +15,8 @@ import { listAgentProfiles } from "@/lib/queries";
 import { WhatChanged } from "@/components/project/WhatChanged";
 import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
+import { CrewContextPanel } from "@/components/project/CrewContextPanel";
+import { loadCrewContext } from "@/lib/crew-context";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Project" };
@@ -57,6 +59,24 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
   const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
   const dossier = await loadProjectDossier(tenant.tenant_id, project, db).catch(() => null);
   const goalWindow = goalsWindow(await currentSprint(db, tenant.tenant_id, project.name).catch(() => null));
+  const names = Object.fromEntries(
+    profiles.filter((p) => p.display_name).map((p) => [p.agent_id, p.display_name as string]),
+  );
+  const crewContext = await loadCrewContext(db, tenant.tenant_id, {
+    project: project.name,
+    settings,
+    dossier:
+      dossier === null
+        ? undefined
+        : dossier.dossier
+          ? {
+              markdown: dossier.dossier.markdown,
+              published: dossier.repo !== null,
+              commit_sha: dossier.dossier.commit_sha,
+            }
+          : null,
+    names,
+  }).catch(() => null);
   // The platform switch, when the web can see it (the same variable the worker reads).
   const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
@@ -105,6 +125,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           />
         )}
         {dossier && <DossierPanel data={dossier} />}
+        {crewContext && <CrewContextPanel sections={crewContext} />}
         {lastAudit && (
           <section
             aria-label="Last sprint audit"
