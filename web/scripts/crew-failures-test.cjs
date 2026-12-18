@@ -32,7 +32,10 @@ function load(file, imports = {}, extra = "") {
 }
 
 const roles = load("lib/roles.ts");
-const roster = load("lib/roster.ts");
+const team = load("lib/team.ts", {
+  "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") },
+});
+const roster = load("lib/roster.ts", { "./team": team });
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
@@ -55,6 +58,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     const query = strings.join("?");
     assert.ok(values.includes("tenant-a"));
     if (/SUM\(cost_usd\)/.test(query)) return []; // today's spend, from lib/runs.ts
+    if (query.includes("FROM project_settings")) return []; // no team chosen (team-presets)
     call += 1;
     if (call === 1) {
       assert.match(query, /ARRAY_AGG\(error ORDER BY ts DESC, event_id DESC\)/);
@@ -73,6 +77,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
     "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./settings": load("lib/settings.ts"), "./team": team,
   });
   const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@demo-site");
   assert.equal(agent.last_error, error);
@@ -87,7 +92,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
       return [row];
     } },
     "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer,
-    "./queries": live, "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
+    "./queries": live, "./roster": roster, "./team": team, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
   });
   const past = (await replay.listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
     .find((item) => item.id === "manager@demo-site");
@@ -97,7 +102,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
   const finished = (await load("lib/queries-asof.ts", {
     "./db": { sql: () => async () => [{ ...row, last_event: "crew_finished" }] },
     "./tenant": tenant, "./roles": roles, "./activity-renderer": renderer, "./queries": live,
-    "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
+    "./roster": roster, "./team": team, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
   }).listActiveAgentsAt(new Date("2026-12-05T14:01:00Z")))
     .find((item) => item.id === "manager@demo-site");
   assert.ok(finished);

@@ -33,6 +33,8 @@ import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { humanizeEventName } from "./error-presentation";
 import { configuredAgentRoster } from "./roster";
+import { normalizeTeam, type TeamSettings } from "./settings";
+import { rowsOnSeats, seatKey } from "./team";
 import { activityLines, type ActivityRow } from "./agent-activity";
 import { workLines, type WorkLine, type WorkRow } from "./agent-work";
 
@@ -78,6 +80,24 @@ export async function getAgentProfile(agentId: string): Promise<AgentProfile | n
     },
     updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
   };
+}
+
+/**
+ * Each project's chosen team (team-presets D1), by project name. Projects
+ * with no saved team, or one that does not read, are absent: their crew is
+ * today's (D4).
+ */
+export async function loadTeams(tid: string): Promise<Record<string, TeamSettings>> {
+  const rows = (await sql()`
+    SELECT project, settings->'team' AS team FROM project_settings
+    WHERE tenant_id = ${tid}::uuid
+  `) as Array<{ project: string; team: unknown }>;
+  const out: Record<string, TeamSettings> = {};
+  for (const r of rows) {
+    const team = normalizeTeam(r.team);
+    if (team) out[r.project] = team;
+  }
+  return out;
 }
 
 /** Every stored profile for this tenant — the roster's durable identities. */
@@ -164,6 +184,12 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
       FROM cost_log -- presence, not spend (see lib/runs.ts)
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
+        AND tenant_id = ${tid}
+      UNION ALL
+      -- team-presets: Site Sentry's checks are the UI Healthchecker seat's work.
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, id AS event_id
+      FROM activity_log
+      WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
         AND tenant_id = ${tid}
     ),
     recent AS (
@@ -350,6 +376,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
 
   const spentToday = await roleSpendToday(tid);
   for (const r of rows) r.cost_today_usd = spentToday.get(roleKey(r.project, r.role)) ?? 0;
+  // team-presets: activity moves onto the seats that do the work now.
+  const teams = await loadTeams(tid);
 
   const recentEventRows = (await s`
     WITH agent_events AS (
@@ -374,6 +402,11 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       WHERE al.ts > NOW() - INTERVAL '30 days'
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
+      UNION ALL
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, payload, id AS event_id
+      FROM activity_log
+      WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
+        AND tenant_id = ${tid}
     ),
     ranked AS (
       SELECT
@@ -412,7 +445,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // check-ins fold into one line (lib/agent-activity.ts).
   const rowsByKey = new Map<string, ActivityRow[]>();
   for (const event of recentEventRows) {
-    const key = `${event.role}@${event.project ?? "shared"}`;
+    const key = seatKey(event.role, event.project, teams);
+    if (key === null) continue;
     const list = rowsByKey.get(key) ?? [];
     list.push({
       ts: event.ts.toISOString(),
@@ -425,7 +459,10 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     rowsByKey.set(key, list);
   }
   const recentByKey = new Map<string, AgentState["recent_events"]>();
-  for (const [key, rows] of rowsByKey) recentByKey.set(key, activityLines(rows, 8));
+  for (const [key, rows] of rowsByKey) {
+    rows.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+    recentByKey.set(key, activityLines(rows, 8));
+  }
 
   // ---- Scaffold the full configured roster ----------------------------------
   // The Floor wants to show every agent that *should exist* in the org, not
@@ -458,11 +495,12 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     .filter((p): p is string => Boolean(p))
     .sort();
 
-  const configured = configuredAgentRoster(projects);
+  const configured = configuredAgentRoster(projects, teams);
 
   // Lookup map for activity data keyed by `${role}@${project ?? "shared"}`.
   const activityByKey = new Map<string, (typeof rows)[number]>();
-  for (const r of rows) {
+  const seated = rowsOnSeats(rows, teams);
+  for (const r of seated) {
     activityByKey.set(`${r.role}@${r.project ?? "shared"}`, r);
   }
 
@@ -495,7 +533,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // Surface any activity-derived agents that aren't in the static roster
   // (e.g. the `pr_followup` synthetic agent the PR-followup sweep emits).
   // Their seats default to 1.
-  for (const r of rows) {
+  for (const r of seated) {
     if (!tenant.founder && r.project && !projects.includes(r.project)) continue;
     const key = `${r.role}@${r.project ?? "shared"}`;
     if (configured.some((c) => `${c.role}@${c.project ?? "shared"}` === key)) {
