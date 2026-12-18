@@ -8,7 +8,7 @@ refusal can be recorded on the run. Until then they log the refusal only.
 - [x] **1. Model, store, wording** `src/minions/settings/` (model, JSON and Postgres
   stores, factory, compare-and-set updates, change history, `wording.py`). Generated JSON
   schema and wording for the web, with a drift test.
-- [ ] **2. `may()`** A pure check covering merge, sprint plan, issue and direction. A
+- [x] **2. `may()`** A pure check covering merge, sprint plan, issue and direction. A
   table-driven test covers every row of design D3, including the missing-record, expired
   consent and high-risk cases.
 - [ ] **3. Both merge paths** `pr_review_loop` (`allow_merge=True`) and
