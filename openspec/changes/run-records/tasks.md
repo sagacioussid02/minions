@@ -15,7 +15,7 @@ One PR per task, based on `main`.
   `sprint_task`; PR open → `pr` child (waiting on CI or review); `pr_review_loop` →
   `review` children; both merge paths → `merge` child. A refused merge is `policy` and
   names the gate.
-- [ ] **4. Planning, summary and direction runs** `weekly_planning`, `progress_summary` and
+- [x] **4. Planning, summary and direction runs** `weekly_planning`, `progress_summary` and
   `direction draft` open their runs.
 - [ ] **5. Machinery-first** Classify failures in the worker, `_escalate_blocked_run` and
   `pr_owner_sweep._escalate`. Machinery causes requeue; dead jobs go to the operator only.

@@ -32,6 +32,8 @@ from minions.direction.model import (
 from minions.direction.store import DirectionStoreLike, pending
 from minions.models.question import QuestionRecord
 from minions.onboarding.profile import ProjectProfile
+from minions.runs.api import run_scope
+from minions.runs.store import RunStoreLike
 
 PO, CTO, MANAGER = "product_owner", "cto", "manager"
 SEATS = (PO, CTO, MANAGER)
@@ -289,8 +291,12 @@ def run_direction_draft(
     record_turns: RecordTurns | None,
     now: datetime,
     dry_run: bool = True,
+    run_store: RunStoreLike | None = None,
 ) -> str:
     """Hold the meeting, store the draft, file the owner's questions.
+
+    With ``run_store`` the meeting is recorded as a ``direction`` run
+    (openspec run-records task 4).
 
     Dry run: no model call, no draft, no question. Never a second draft
     while one is in flight for the project."""
@@ -302,6 +308,30 @@ def run_direction_draft(
             f"would hold the direction meeting for {project} "
             f"(sprints {inputs.starts_at_sprint} to {inputs.starts_at_sprint + HORIZON_SPRINTS - 1})"
         )
+    if run_store is None:
+        return _hold(tenant_id, inputs, call, directions, save_question, record_turns, now)
+    with run_scope(
+        "direction", f"Direction meeting for {project}", tenant_id=tenant_id,
+        project=project, actor="manager", store=run_store,
+    ) as run:  # fmt: skip
+        out = _hold(tenant_id, inputs, call, directions, save_question, record_turns, now)
+        if out.startswith("no draft"):
+            run.fail("draft", "work", out[:300])
+        else:
+            run.note(out)
+        return out
+
+
+def _hold(
+    tenant_id: str,
+    inputs: DirectionInputs,
+    call: Call,
+    directions: DirectionStoreLike,
+    save_question: Callable[[QuestionRecord], None],
+    record_turns: RecordTurns | None,
+    now: datetime,
+) -> str:
+    project = inputs.project
     result = draft_direction(inputs, call)
     run_id = f"direction-{project}-{now:%Y%m%d%H%M%S}"
     if record_turns is not None:

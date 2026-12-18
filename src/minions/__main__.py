@@ -198,6 +198,7 @@ def direction_draft(
         )
         questions = make_question_store(QUESTIONS_PATH)
         out = run_direction_draft(
+            run_store=make_run_store(),
             tenant_id=tid,
             inputs=inputs,
             call=None if dry_run else seat_call(tenant_id=tid, project=m.name),
@@ -1898,6 +1899,7 @@ def cron_weekly(
         dry_run=dry_run,
         baseline_store=make_baseline_store(),
         direction_store=make_direction_store(),
+        run_store=make_run_store(),
         open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2029,6 +2031,7 @@ def bootstrap_tenant(
             dry_run=False,
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
+            run_store=make_run_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2221,6 +2224,7 @@ def worker(
             dry_run=False,
             baseline_store=make_baseline_store(),
             direction_store=make_direction_store(),
+            run_store=make_run_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -2378,6 +2382,7 @@ def worker(
             except Exception:  # noqa: BLE001 - no model: the fallback writes it
                 call = None
         return run_progress_summary(
+            run_store=make_run_store(),
             tenant_id=str(tenant_id),
             project=m.name,
             runs=make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(m.name),
@@ -3749,6 +3754,7 @@ def cron_progress_summary(
         if not dry_run and not evaluate_budget(m).is_throttled:
             call = summary_call(tenant_id=tenant, project=m.name)
         out = run_progress_summary(
+            run_store=make_run_store(),
             tenant_id=tenant,
             project=m.name,
             runs=runs_store.list_by_project(m.name),
