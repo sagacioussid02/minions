@@ -26,7 +26,7 @@ One PR per task, each based on `main`. Commit titles start with
 - [x] **4. Team panel and overlay.** Project page panel (seats, shared marks, preset,
   former crew); overlay with preset cards, engineers stepper and toggles; saves through
   `/api/settings`.
-- [ ] **5. Hello.**
+- [x] **5. Hello.**
   - `crew_hello` rows written when a team change saves.
   - Feed rendering of the intro.
   - `Meet your crew` keyed by the newest hello it showed.

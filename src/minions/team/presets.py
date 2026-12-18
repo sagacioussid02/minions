@@ -49,6 +49,8 @@ class SeatSpec(TypedDict):
     roles: list[str]
     # Always on, whatever the team.
     required: bool
+    # What the seat does, in the member's own words (their hello, D6).
+    does: str
 
 
 # Order is the order the console lists seats in.
@@ -59,6 +61,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "product_owner",
         "roles": ["product_owner", "documentation_engineer"],
         "required": True,
+        "does": "I turn your goals into sprint plans and keep the work tied to them.",
     },
     "principal_engineer": {
         "title": "Principal Engineer",
@@ -72,6 +75,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
             "senior_devops",
         ],
         "required": True,
+        "does": "I own the design and the technical calls, and review the risky changes.",
     },
     "manager": {
         "title": "Engineering Manager",
@@ -79,6 +83,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "manager",
         "roles": ["manager"],
         "required": False,
+        "does": "I run the sprint: who does what, and that it lands.",
     },
     "engineer": {
         "title": "Engineer",
@@ -86,6 +91,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "engineer",
         "roles": ["engineer", "senior_engineer", "intern", "performance_engineer", "data_engineer"],
         "required": True,
+        "does": "I build what the sprint plan asks for and open the pull requests.",
     },
     "qa": {
         "title": "QA Engineer",
@@ -93,6 +99,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "qa_engineer",
         "roles": ["qa_engineer", "test_architect"],
         "required": True,
+        "does": "I check that each change works and is tested before it merges.",
     },
     "auditor": {
         "title": "Auditor",
@@ -106,6 +113,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
             "devils_advocate",
         ],
         "required": True,
+        "does": "I audit every sprint: real merged work that serves the goal.",
     },
     "security": {
         "title": "Security",
@@ -113,6 +121,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "security_champion",
         "roles": ["security_champion", "devsecops"],
         "required": False,
+        "does": "I review changes for security problems before they merge.",
     },
     "ui_healthchecker": {
         "title": "UI Healthchecker",
@@ -120,6 +129,7 @@ SEATS: dict[SeatKind, SeatSpec] = {
         "role": "ui_healthchecker",
         "roles": ["ui_healthchecker"],
         "required": False,
+        "does": "I watch the live site and tell you when it breaks.",
     },
 }
 
