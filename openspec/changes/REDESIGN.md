@@ -18,12 +18,12 @@ Design goals, in priority order:
 
 | Phase | Change | Covers | Status |
 |---|---|---|---|
-| 0 | `run-records` | Cross-cutting: run records, machinery-first failures, spend per run, one source of truth | Spec written |
-| 0 | `project-settings` | R10 (permissions as data), and the R15 risk gate's stored permission | Spec written |
-| 1 | `onboarding-v2` | R1 (kept), R3 (default storage shown as a choice), R5 step, R10 step, resumable flow | |
-| 1 | `dossier-at-onboarding` | R7, R8: dossier at onboarding, working agreements, dossier PR merges on approval | |
-| 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8; the sprint goal flow | |
-| 1 | `sprint-audit` | Every sprint must have merged PRs with meaningful changes; the Auditor validates each sprint | |
+| 0 | `run-records` | Cross-cutting: run records, machinery-first failures, spend per run, one source of truth | Done |
+| 0 | `project-settings` | R10 (permissions as data), and the R15 risk gate's stored permission | Done (org repo port open) |
+| 1 | `onboarding-v2` | R1 (kept), R3 (default storage shown as a choice), R5 step, R10 step, resumable flow | Spec written |
+| 1 | `dossier-at-onboarding` | R7, R8: dossier at onboarding, working agreements, dossier PR merges on approval | Spec written |
+| 1 | `ten-sprint-plan` | R4, R9. Absorbs `project-direction` tasks 7 and 8; the sprint goal flow | Spec written |
+| 1 | `sprint-audit` | Every sprint must have merged PRs with meaningful changes; the Auditor validates each sprint | Spec written |
 | 2 | `team-presets` | R5, R6: one roster source, Lean/Full presets, the crew says hello, a Team panel | |
 | 2 | `crew-context` | R11: one shared context bundle built from stored records | |
 | 2 | `question-overlays` | R10: non-blocking overlays, each question scoped to the work it blocks | |
