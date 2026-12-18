@@ -107,6 +107,10 @@ class EngineerRunRecord(BaseModel):
     shadow_would_block: str | None = None
     # engineer-loop D2: design questions raised on this PR, filed to the PE.
     design_question_ids: list[str] = Field(default_factory=list)
+    design_answered_ids: list[str] = Field(default_factory=list)
+    # engineer-loop D3: what the PR needs to merge, and what it waits on.
+    requirements: list[dict[str, Any]] = Field(default_factory=list)
+    waiting_on: str | None = None
 
     # Set once the QA crew has posted a review comment on the PR.
     qa_review_posted_at: datetime | None = None

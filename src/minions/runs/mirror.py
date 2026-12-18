@@ -240,7 +240,21 @@ def mirror_engineer_record(rec: EngineerRunRecord, store: RunStoreLike) -> None:
                     ),
                 )  # fmt: skip
         apply(pr, pr_t)
+    _chain(store, task, tenant, rec)
     apply(task, task_target(rec, pr_t, pr_id))
+
+
+def _chain(store: RunStoreLike, task: RunHandle, tenant: str, rec: EngineerRunRecord) -> None:
+    """Each step of the task (engineer-loop D3) as one event on its run."""
+    from minions.engineer.requirements import chain_events
+
+    steps = chain_events(rec)
+    if not steps:
+        return
+    seen = {e.detail.get("key") for e in store.events(tenant, task.id)}
+    for key, step, text in steps:
+        if key not in seen:
+            task.mark(step, text, key=key)
 
 
 class MirroredEngineerRunStore:
