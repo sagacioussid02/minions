@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from minions.crew_context.model import CrewContext, Section, SectionKey, capped
@@ -215,12 +216,13 @@ def build_context(tenant_id: str | None, m: Manifest, src: ContextSources) -> Cr
     return CrewContext(m.name, sections)
 
 
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
 def sources_for() -> ContextSources:
     """The store factories, each best effort (a missing store becomes a missing section)."""
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[3]
-    local = root / "data" / "local"
+    local = repo_root() / "data" / "local"
 
     def _try(make: Callable[[], Any]) -> Any:
         try:

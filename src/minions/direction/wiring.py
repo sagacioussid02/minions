@@ -40,6 +40,7 @@ def seat_call(*, tenant_id: str, project: str) -> Call:
     from crewai import LLM
 
     from minions.cost import clear_attribution, set_attribution
+    from minions.crew_context.runtime import with_context
     from minions.llm import _temperature_kwargs
     from minions.llm_failover import build_failover_llm, load_config
     from minions.models.roles import Role, resolve_model_id
@@ -68,7 +69,7 @@ def seat_call(*, tenant_id: str, project: str) -> Call:
             project=project, decision_id=f"direction-{project}", role=seat, tenant_id=tenant_id
         )
         try:
-            payload: Any = messages
+            payload: Any = with_context(messages, tenant_id=tenant_id, project=project)
             return str(llm_for(seat).call(payload))
         finally:
             clear_attribution()

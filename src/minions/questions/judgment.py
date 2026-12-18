@@ -889,6 +889,7 @@ def seat_call(*, tenant_id: str, project: str, question_id: str, allow_free: boo
     from crewai import LLM
 
     from minions.cost import clear_attribution, set_attribution
+    from minions.crew_context.runtime import with_context
     from minions.llm import _temperature_kwargs
     from minions.llm_failover import build_failover_llm, load_config
     from minions.secrets import get_anthropic_api_key
@@ -919,7 +920,7 @@ def seat_call(*, tenant_id: str, project: str, question_id: str, allow_free: boo
             tenant_id=tenant_id,
         )  # fmt: skip
         try:
-            payload: Any = messages
+            payload: Any = with_context(messages, tenant_id=tenant_id, project=project)
             return str(llm_for(seat).call(payload))
         finally:
             clear_attribution()
