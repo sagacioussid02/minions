@@ -17,7 +17,7 @@ One PR per task, each based on `main`. Commit titles start with
   - `build_named_agent` builds the stand-in; planning synthesis, the goal record and PR
     reviewer seats follow it.
   - Retired engineer seats get no new work.
-- [ ] **3. Console roster.**
+- [x] **3. Console roster.**
   - `roster.ts` built from the generated seats and each project's team (D4 for projects
     without one).
   - `listActiveAgents` and `queries-asof` map activity to seats.

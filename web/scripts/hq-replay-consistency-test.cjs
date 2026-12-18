@@ -121,14 +121,16 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     getTenantId: async () => "tenant-a",
     getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }),
   };
-  const roster = load("lib/roster.ts", {});
+  const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
+  const roster = load("lib/roster.ts", { "./team": team });
   const imports = {
     "./db": { sql: () => sql },
     "./schemas": {},
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./tenant": tenant,
-    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0 },
+    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0, loadTeams: async () => ({}) },
+    "./team": team,
     "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
   };
   const queries = load("lib/queries-asof.ts", imports);
@@ -198,7 +200,8 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     if (query.includes("WITH agent_events")) return [];
     return [{ project: "demo-site" }];
   };
-  const roster = load("lib/roster.ts", {});
+  const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
+  const roster = load("lib/roster.ts", { "./team": team });
   const live = load("lib/queries.ts", {
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts", {}),
     "./db": { sql: () => sql },
@@ -213,6 +216,8 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./schemas": {},
     "./meetings/rituals": {},
     "./sentry": load("lib/sentry.ts", {}),
+    "./settings": load("lib/settings.ts", {}),
+    "./team": team,
   });
   const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@demo-site");
   assert.match(liveQuery, /WHEN r\.last_event = 'crew_failed' THEN 'blocked'/);

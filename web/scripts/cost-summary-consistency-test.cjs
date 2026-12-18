@@ -62,6 +62,8 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": { humanizeEventName: (n) => n },
     "./roster": { configuredAgentRoster: () => [] }, "./agent-activity": loadModule("lib/agent-activity.ts"), "./agent-work": loadModule("lib/agent-work.ts"),
+    "./settings": { normalizeTeam: () => null },
+    "./team": { rowsOnSeats: (rows) => rows, seatKey: (role, project) => `${role}@${project ?? "shared"}` },
     "./meetings/rituals": {},
     "./sentry": loadModule("lib/sentry.ts"),
   });

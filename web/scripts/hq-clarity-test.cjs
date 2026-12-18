@@ -28,6 +28,7 @@ function load(file, imports = {}) {
 }
 
 const roles = load("lib/roles.ts");
+const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const INCIDENT = "214ee6c2-0016-4289-b045-64359ffb37b4";
@@ -127,8 +128,9 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
-    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts"), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
+    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts", { "./team": team }), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
     "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./settings": load("lib/settings.ts"), "./team": team,
   });
   const [pr] = JSON.parse(JSON.stringify(await queries.listOpenPrs()));
   assert.deepEqual(pr, {

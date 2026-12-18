@@ -21,8 +21,9 @@ import {
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { getCurrentTenant, getTenantId } from "./tenant";
-import { tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
+import { loadTeams, tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
 import { configuredAgentRoster } from "./roster";
+import { rowsOnSeats } from "./team";
 
 const MEANINGFUL_EVENTS = [
   "pr_opened",
@@ -61,7 +62,9 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     .map((row) => row.project)
     .filter((project): project is string => Boolean(project))
     .sort();
-  const configured = configuredAgentRoster(projects);
+  // team-presets: the current teams (a team's history is in settings).
+  const teams = await loadTeams(tid);
+  const configured = configuredAgentRoster(projects, teams);
   const rows = (await s`
     WITH all_events AS (
       SELECT project, role, ts, event, decision_id, error, id AS event_id
@@ -94,6 +97,13 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         AND ts <= ${asOf}::timestamptz
         AND ts > ${asOf}::timestamptz - INTERVAL '30 days'
         AND role IS NOT NULL
+      UNION ALL
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, id AS event_id
+      FROM activity_log
+      WHERE tenant_id = ${tid}
+        AND ts <= ${asOf}::timestamptz
+        AND ts > ${asOf}::timestamptz - INTERVAL '30 days'
+        AND crew = 'site_sentry'
     ),
     recent AS (
       SELECT
@@ -128,7 +138,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
   }>;
 
   const asOfMs = asOf.getTime();
-  const observed = rows.map((r) => {
+  const observed = rowsOnSeats(rows, teams).map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
     // A terminal event decides the status before the recency rule: a run
     // whose last event is crew_failed is not "running" just because it
