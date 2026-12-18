@@ -18,7 +18,7 @@ refusal can be recorded on the run. Until then they log the refusal only.
   `may(run_sprint_plan)`. `owner_approves` is unchanged.
 - [x] **5. Consent moves into settings** Readers of the manifest consent fields read
   `settings.permissions.consent`. Grant, renew and pause write through the settings store.
-- [ ] **6. Backfill** `minions settings backfill [--no-dry-run]` (design D6). Run it read-only
+- [x] **6. Backfill** `minions settings backfill [--no-dry-run]` (design D6). Run it read-only
   against production first and paste the counts (no names) into the PR.
 - [ ] **7. Settings section** On `/hq/projects/[slug]`: the merge, sprint plan, direction
   and issue rules; consent state; pause; history; the platform-switch banner; server
