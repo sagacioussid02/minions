@@ -79,8 +79,9 @@ test("furthestStep never sends a tenant backwards (#392)", () => {
 test("nextStep skips steps not shown yet", () => {
   assert.equal(onboarding.nextStep("repos"), "projects");
   assert.equal(onboarding.nextStep("projects"), "storage");
-  // team and permissions are off until their tasks land.
-  assert.equal(onboarding.nextStep("storage"), "about");
+  // team is off until team-presets lands.
+  assert.equal(onboarding.nextStep("storage"), "permissions");
+  assert.equal(onboarding.nextStep("permissions"), "about");
   assert.equal(onboarding.nextStep("about"), "complete");
 });
 
@@ -165,4 +166,16 @@ test("storage is an explicit choice saved to the project's settings (onboarding-
   assert.match(step, /WORDS\.storage_s3_unavailable/);
   assert.doesNotMatch(step, /\bETA\b|coming soon|estimat/i);
   assert.match(read("components/project/SettingsSection.tsx"), /WORDS\.storage\[loaded\.settings\.storage\.mode\]/);
+});
+
+test("permissions are asked per project with Never merge without me pre-selected (onboarding-v2 3)", () => {
+  const route = read("app/api/onboard/permissions/route.ts");
+  assert.match(route, /parseOnboardingPermissions/);
+  assert.match(route, /applyOnboardingChoice\(loaded\.settings, c, Date\.now\(\)\)/);
+  assert.match(route, /listProjects\(tenant\.tenant_id\)/);
+  assert.match(route, /nextStep\("permissions"\)/);
+  const step = read("components/onboard/StepPermissions.tsx");
+  assert.match(step, /merge: "owner_only", sprint_plans: "owner_approves"/);
+  assert.match(step, /WORDS\.merge\[m\]/);
+  assert.match(step, /WORDS\.merge_high_risk/);
 });
