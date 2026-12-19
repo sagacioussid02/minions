@@ -9,6 +9,7 @@ from typing import Protocol
 from minions.crews.engineer import EngineerResult
 from minions.crews.engineer_runs_store import EngineerRunRecord
 from minions.db.connection import has_database_url
+from minions.db.identity import log_store_fallback
 
 
 class EngineerRunStoreLike(Protocol):
@@ -49,6 +50,7 @@ def _make_inner(json_path: Path) -> EngineerRunStoreLike:
     if backend == "json":
         from minions.crews.engineer_runs_store import EngineerRunStore
 
+        log_store_fallback("engineer_runs", backend="json", reason="explicit_json")
         return EngineerRunStore(json_path)
     if has_database_url():
         from minions.crews.engineer_runs_store_postgres import PostgresEngineerRunStore
@@ -56,4 +58,5 @@ def _make_inner(json_path: Path) -> EngineerRunStoreLike:
         return PostgresEngineerRunStore()
     from minions.crews.engineer_runs_store import EngineerRunStore
 
+    log_store_fallback("engineer_runs", backend="json", reason="no_database_url")
     return EngineerRunStore(json_path)

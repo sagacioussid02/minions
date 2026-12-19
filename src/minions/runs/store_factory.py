@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
+from minions.db.identity import fallback_reason, log_store_fallback
 from minions.runs.store import RunStore, RunStoreLike
 
 DEFAULT_JSON_PATH = Path(__file__).resolve().parents[3] / "data" / "local" / "runs.json"
@@ -17,4 +18,5 @@ def make_run_store(json_path: Path = DEFAULT_JSON_PATH) -> RunStoreLike:
         from minions.runs.store_postgres import PostgresRunStore
 
         return PostgresRunStore()
+    log_store_fallback("runs", backend="json", reason=fallback_reason(backend))
     return RunStore(json_path)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
+from minions.db.identity import fallback_reason, log_store_fallback
 from minions.direction.store import DirectionStore, DirectionStoreLike
 
 DEFAULT_JSON_PATH = (
@@ -19,4 +20,5 @@ def make_direction_store(json_path: Path = DEFAULT_JSON_PATH) -> DirectionStoreL
         from minions.direction.store_postgres import PostgresDirectionStore
 
         return PostgresDirectionStore()
+    log_store_fallback("direction", backend="json", reason=fallback_reason(backend))
     return DirectionStore(json_path)
