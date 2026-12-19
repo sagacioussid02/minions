@@ -1,0 +1,67 @@
+# Design: leadership KPIs
+
+## D1. Storage
+
+`project_kpis`: tenant, project, key, kind (`technical` | `outcome`), label, unit, good
+direction (`up` | `down`), target (nullable), set_by (seat or owner), source
+(`computed` | `owner_reported`), active.
+
+`kpi_values`: tenant, project, key, day, value (nullable), sample size, evidence (PR numbers,
+check runs), unique per (tenant, project, key, day).
+
+Both tenant scoped with RLS. A null value means "not measured" and is shown as that, never
+as zero.
+
+## D2. Technical catalogue (no model call)
+
+Each is over the trailing 14 days, from the sources named.
+
+| Key | Meaning | Source |
+|---|---|---|
+| `ci_pass_rate` | checks that passed on the default branch | `list_workflow_runs` |
+| `ci_duration` | median minutes per CI run | `list_workflow_runs` |
+| `changes_with_tests` | share of merged code PRs that also changed tests | PR files, `classify_path` |
+| `rework_rate` | share of crew PRs that got "changes requested" | engineer run reviews |
+| `defect_rate` | bug issues opened per merged PR | GitHub issues labelled bug, merged runs |
+| `red_merges` | merges whose commit went red | post-merge records |
+
+Under 3 samples the value is null. A project with no CI gets null for the CI keys with the
+reason. The PE's defaults are the first four; the PE (or the owner) can add, drop or set a
+target. Task 2 checks each source is stored before using it; one that is not stays null.
+
+Computed once a day by the scrum pass. A failure is a machinery failure on its run record
+and never stops the scrum.
+
+## D3. The PE's queue
+
+A question whose `target_role` is not `operator` is excluded from the owner's overlay,
+"needs you" count, upcoming list and request list, by one shared predicate on each side
+(web and Python) pinned by a test. It returns to the owner only when the service escalates
+it, which sets the target to `operator`. The project page lists the PE's open and recently
+answered questions, read only.
+
+This applies in every `MINIONS_ENGINEER_LOOP` mode. In shadow the question blocks nothing
+and still belongs to the PE.
+
+## D4. Architecture suggestions
+
+A PE pass, at most weekly, reads the dossier, the KPI values and recent PR paths and returns
+nothing or one suggestion: problem, proposal, why, and the files it rests on. It is dropped
+unless every named file exists. Stored as a question to the owner that blocks nothing, with
+the default "not now". Accepted ones are planning input. Dry run unless
+`MINIONS_PE_SUGGESTIONS=on`.
+
+## D5. Outcome KPIs
+
+For each `intent` target the PO drafts one KPI (label, unit, direction), at most 5, stored
+as `outcome`. Where the target is countable from the repo (milestone items merged) it is
+computed. Otherwise the owner enters the value on the project page. A removed target
+deactivates its KPI and keeps its history.
+
+## D6. Progress
+
+`progress_against_plan(project) -> PlanProgress`, pure over: the direction in use and its
+current milestone (or "no direction yet"), sprint number out of 10, the last sprint audit
+verdicts, KPI latest value and change over 14 days, pinned sprint goals, and the next
+queued rituals. The project page renders it, and the PO's answers are given it as context,
+so both say the same thing.
