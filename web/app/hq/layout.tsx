@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { getCurrentTenant } from "@/lib/tenant";
 import { isOnboardingComplete } from "@/lib/onboarding";
 import { listProjects } from "@/lib/tenant-projects";
+import { BuildStamp } from "@/components/shell/BuildStamp";
 import { ConsoleShell } from "@/components/shell/ConsoleShell";
 import { WarRoomSlot } from "@/components/war-room/WarRoomSlot";
 import { QuestionOverlay } from "@/components/hq/QuestionOverlay";
@@ -33,6 +34,7 @@ export default async function HqLayout({
       <ConsoleShell isFounder={tenant.founder} projects={projects.map((p) => p.name)} />
       <WarRoomSlot tenantId={tenant.tenant_id} />
       {children}
+      <BuildStamp />
       <QuestionOverlay />
     </div>
   );
