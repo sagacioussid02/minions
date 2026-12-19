@@ -5060,6 +5060,41 @@ def cron_assign_backlog_tasks() -> None:
         rprint(line)
 
 
+@cron_app.command("blocker-escalation")
+def cron_blocker_escalation() -> None:
+    """Escalate Tasks blocked past a day to the owner (#519).
+
+    A blocked Task files one owner question when its age crosses 24h,
+    re-escalates at growing intervals once the previous question has
+    closed, and withdraws its escalation when the block clears.
+    Machinery-blocked tasks are skipped — the operator was already told.
+    """
+    from minions.questions.store_factory import make_question_store
+    from minions.scheduled import run_blocker_escalation
+    from minions.tasks.store_factory import make_task_store
+
+    report = run_blocker_escalation(
+        task_store=make_task_store(TASKS_PATH),
+        questions_store=make_question_store(QUESTIONS_PATH),
+    )
+    rprint(
+        f"\n[bold]Blocker escalation[/bold] — "
+        f"escalated {report.escalated}, resolved {report.resolved}"
+    )
+    for o in report.outcomes:
+        tag = {
+            "escalated": "[red]![/red]",
+            "resolved": "[green]✓[/green]",
+            "already_escalated": "[dim]·[/dim]",
+            "waiting": "[dim]·[/dim]",
+            "machinery": "[dim]·[/dim]",
+        }[o.status]
+        line = f"  {tag} {o.project} ({o.task_id[:8]}) {o.status}"
+        if o.level:
+            line += f" — level {o.level}"
+        rprint(line)
+
+
 @cron_app.command("branch-sweep")
 def cron_branch_sweep(
     dry_run: bool = typer.Option(
