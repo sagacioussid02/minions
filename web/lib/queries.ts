@@ -2263,7 +2263,11 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
       project: r.project,
       prUrl: r.pr_url,
       prNumber: m ? Number(m[1]) : null,
-      title: r.decision_summary,
+      // The PR's own title, kept on the run record by pr_sync. The
+      // decision summary is only the fallback for never-synced runs —
+      // as the primary it titled every PR of a sprint with the
+      // proposal's summary ("Sprint 0 proposal for …").
+      title: str("pr_title") ?? r.decision_summary,
       branch: str("branch_name"),
       openedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
       reviewStatus: str("review_status"),

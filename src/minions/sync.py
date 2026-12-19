@@ -109,6 +109,9 @@ def sync_record(
     updated = record.model_copy(
         update={
             "pr_state": new_state,
+            # The sync already fetched the PR — keep its real title on the
+            # record so HQ lists the PR's own title, not the decision's.
+            "pr_title": pr.title or record.pr_title,
             "merged_at": merged_at,
             "last_synced_at": now,
             "sync_error": None,
