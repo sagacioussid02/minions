@@ -275,6 +275,8 @@ def _machinery_failure(
         with suppress(Exception):
             blocked = task_store.update_status(task.id, "blocked")
             blocked.payload["blocked_reason"] = MACHINERY_BLOCKED
+            # #519: the blocker-aging sweep reads this stamp.
+            blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
             task_store.save(blocked)
     subject = f"[minions] machinery failure: {decision.project}"
     body = (
@@ -793,6 +795,8 @@ def run_execute_approved(
                         blocked.payload["blocked_reason"] = (
                             result.skip_reason or "engineer crew skipped"
                         )
+                        # #519: the blocker-aging sweep reads this stamp.
+                        blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
                         task_store.save(blocked)  # type: ignore[union-attr]
                 if (result.claim_violations or result.api_violations) and not dry_run:
                     # #290/#427: guardrail blocks. Keep the run, with its reason, so
