@@ -16,17 +16,11 @@ from minions.models.roles import (
     ModelTier,
     Role,
     resolve_tier,
+    tier_from_name,
 )
 
 if TYPE_CHECKING:
     from minions.models.manifest import Manifest
-
-
-_NAME_TO_TIER: dict[str, ModelTier] = {
-    "haiku": ModelTier.HAIKU,
-    "sonnet": ModelTier.SONNET,
-    "opus": ModelTier.OPUS,
-}
 
 
 @dataclass
@@ -43,6 +37,9 @@ class MinionAgent:
     cadence_profile: CadenceProfile = "v0_frugal"
     display_name: str | None = None  # human-given name for UI / prompts (e.g., "Tara")
     seat_index: int = 0  # 0 for single-seat or first seat; 1, 2, ... for multi-seat roles
+    # team-presets D3: the role whose step this agent runs because the team
+    # has no seat for it (the PE running the Manager's steps in Lean).
+    stands_in_for: Role | None = None
 
     @property
     def system_prompt(self) -> str:
@@ -105,7 +102,7 @@ def _coerce_tier_overrides(raw: dict[str, str]) -> dict[Role, ModelTier]:
             role = Role(role_str)
         except ValueError:
             continue
-        tier = _NAME_TO_TIER.get(str(tier_str).lower())
+        tier = tier_from_name(str(tier_str))
         if tier is not None:
             overrides[role] = tier
     return overrides
@@ -168,5 +165,9 @@ def _role_backstory_and_goal(role: Role, project: str | None) -> tuple[str, str]
         ),
         Role.DATA_ENGINEER: ("Data engineer.", f"Data pipelines and modeling{scope}."),
         Role.DOCUMENTATION_ENGINEER: ("Documentation engineer.", f"Docs quality{scope}."),
+        Role.UI_HEALTHCHECKER: (
+            "UI healthchecker.",
+            f"Check that the live site works for its users{scope}.",
+        ),
     }
     return backstories.get(role, ("Agent in the minions org.", f"Contribute{scope}."))

@@ -1,10 +1,12 @@
+import Link from "next/link";
 import { Suspense } from "react";
 import { SprintBoard } from "@/components/sprint/SprintBoard";
 import { AmbientParticles } from "@/components/AmbientParticles";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
-import { listSprintBoard } from "@/lib/queries";
-import type { SprintWindow } from "@/lib/schemas";
-import Link from "next/link";
+import { listActiveAgents, listSprintBoard } from "@/lib/queries";
+import type { AgentState, SprintWindow } from "@/lib/schemas";
+import { sql } from "@/lib/db";
+import { loadSprintAudits, type SprintAuditView } from "@/lib/sprint-audit";
+import { getTenantId } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -29,53 +31,35 @@ export default async function SprintPage({
   const windowParam = typeof sp.window === "string" ? sp.window : "";
   const window = WINDOWS.has(windowParam as SprintWindow)
     ? (windowParam as SprintWindow)
-    : "this_week";
+    : "last_30d";
   const board = await listSprintBoard(project ?? undefined, window);
+  // Best-effort: the crew strip (#294) degrades to task-only names without it.
+  const agents = await listActiveAgents().catch(() => [] as AgentState[]);
+  // sprint-audit: verdicts are read here, not in the 5s board refetch; they
+  // change once per sprint. A failed read shows the board without them.
+  const audits = await loadSprintAudits(sql(), await getTenantId(), project).catch(
+    () => ({}) as Record<string, SprintAuditView>,
+  );
   return (
     <div className="relative flex min-h-screen flex-col">
       <main className="relative flex-1 overflow-hidden">
         <AmbientParticles />
-        <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
-          <div className="flex items-center gap-3">
-            <Link href="/hq" className="font-mono text-sm tracking-tight text-[var(--accent)]">
-              ⌬ minions
-            </Link>
-            <span className="text-xs text-[var(--text-muted)]">sprint board</span>
-          </div>
-          <div className="flex items-center gap-4">
-            <Link
-              href="/hq/meetings"
-              className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              meetings
-            </Link>
-            <Link
-              href="/hq/roster"
-              className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              roster
-            </Link>
-            <Link
-              href="/hq"
-              className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              live
-            </Link>
-            <a
-              href="/hq/replay"
-              className="rounded border border-[var(--line)] px-2 py-0.5 text-[10px] uppercase tracking-wider text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
-            >
-              replay
-            </a>
-            <HeartbeatDot />
-          </div>
-        </header>
         <div className="relative flex flex-col gap-4 p-6">
+          <div className="flex justify-end">
+            <Link
+              href="/hq/projects/add"
+              className="text-xs font-medium text-[var(--text-muted)] hover:text-[var(--accent)] hover:underline"
+            >
+              Add a project →
+            </Link>
+          </div>
           <Suspense fallback={null}>
             <SprintBoard
               initial={board}
               initialProject={project}
               initialWindow={window}
+              initialAgents={agents}
+              initialAudits={audits}
             />
           </Suspense>
         </div>

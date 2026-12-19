@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -74,11 +74,64 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    # #299: every proposed item contradicted the repo's facts, so no sprint.
+    "sprint_skipped",
+    "ritual_missed",
     "monthly_demo_ready",
     "pm_answered",
     "spokesperson_answered",
     "agent_spoke",  # per-task transcript message (see crew-transcripts)
     "guardrail_blocked",  # safety layer refused an unsafe action
+    # Tenant control plane job outcomes (epic #212). Written by the worker.
+    "job_succeeded",
+    "job_retrying",
+    "job_dead",
+    # A provider failover step served an LLM call (#225): degraded, not silent.
+    "llm_fallback",
+    # No cross-account fallback step is usable, so a provider outage would
+    # stop the tenant's crews (#284). A config warning, once per tenant.
+    "llm_fallback_unconfigured",
+    # A pending Decision's owner could not be notified, after retries (#226).
+    "notification_failed",
+    # Tenant Site Sentry (#262, D5): the site's alert opened or closed, or a
+    # deploy's own check failed.
+    "site_down",
+    "site_recovered",
+    "deploy_check_failed",
+    # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
+    "incident_opened",
+    "incident_resolved",
+    "incident_regressed",
+    # Question deadlines (openspec question-deadlines D2): the sweep's moves.
+    "question_asked",
+    "question_nudged",
+    "question_withdrawn",
+    "question_judgment_queued",
+    "question_dropped",
+    # The crew merged (or, in shadow mode, would have merged) a PR on its own,
+    # with every gate and its result (always-busy-crew autonomy).
+    "autonomous_action",
+    # A launch sprint ended: what merged, what slipped, what comes next
+    # (always-busy-crew launch mode).
+    "launch_sprint_closed",
+    # Launch budget (always-busy-crew task 7): the 70% warning, a hold starting
+    # or lifting, and the owner raising the budget (written by the web app).
+    "launch_budget_warning",
+    "launch_budget_hold",
+    "launch_budget_raised",
+    # team-presets D6: a member who joined a project says hello (web-written).
+    "crew_hello",
+    # The operator's cohort-wide daily cap was reached: launch work is paused
+    # everywhere until the next UTC day (operator's feed only).
+    "operator_cap_reached",
+    # Autonomy consent (task 8): the owner's own change (written by the web app)
+    # and the result of the owner's test notification.
+    "autonomy_consent_changed",
+    "notifier_test",
+    # Proposal lifecycle (#389): a pending proposal the system withdrew because
+    # it no longer holds, and the one nudge when an undecided one has aged.
+    "proposal_withdrawn",
+    "proposal_aged",
 ]
 
 
@@ -124,8 +177,10 @@ class ActivityEntry:
             # Merge into the top-level dict so the UI's `event.payload[<key>]`
             # access pattern stays unchanged.
             for k, v in self.extra.items():
-                if k not in d:  # never let extra clobber a core field
+                if k not in d and k != "tenant_id":  # never let extra clobber a core field
                     d[k] = v
+        if self.tenant_id is not None:
+            d["tenant_id"] = self.tenant_id
         return d
 
 
@@ -144,6 +199,54 @@ def append(entry: ActivityEntry, *, path: Path | None = None) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a") as f:
         f.write(json.dumps(entry.to_dict()) + "\n")
+
+
+_CORE_KEYS = frozenset(
+    {
+        "timestamp",
+        "event",
+        "run_id",
+        "crew",
+        "project",
+        "decision_id",
+        "agents",
+        "error",
+        "tenant_id",
+    }
+)
+
+
+def _extra_of(d: dict[str, Any]) -> dict[str, Any] | None:
+    """The free-form fields of a stored entry (everything but the core ones)."""
+    extra = {k: v for k, v in d.items() if k not in _CORE_KEYS}
+    return extra or None
+
+
+def read_events(
+    events: Sequence[str],
+    *,
+    project: str | None = None,
+    tenant_id: str | None = None,
+    path: Path | None = None,
+) -> list[ActivityEntry]:
+    """Entries of the named events only, oldest first, with their extra fields.
+
+    Postgres filters in SQL, so a check that needs one event kind never reads
+    the whole log. ``project`` and ``tenant_id`` narrow it further.
+    """
+    wanted = list(events)
+    if path is None and _use_postgres():
+        try:
+            return _pg_read_events(wanted, project=project, tenant_id=tenant_id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("activity.read_events pg failed, falling back to JSONL: %s", e)
+    return [
+        e
+        for e in read_log(path)
+        if e.event in wanted
+        and (project is None or e.project == project)
+        and (tenant_id is None or e.tenant_id == tenant_id)
+    ]
 
 
 def read_log(path: Path | None = None) -> list[ActivityEntry]:
@@ -172,6 +275,8 @@ def read_log(path: Path | None = None) -> list[ActivityEntry]:
                     decision_id=d.get("decision_id", ""),
                     agents=tuple(d.get("agents", [])),
                     error=d.get("error"),
+                    tenant_id=d.get("tenant_id"),
+                    extra=_extra_of(d),
                 )
             )
         except (ValueError, KeyError):
@@ -222,36 +327,58 @@ def _pg_append(entry: ActivityEntry) -> None:
         )
 
 
+def _pg_read_events(
+    events: list[str], *, project: str | None, tenant_id: str | None
+) -> list[ActivityEntry]:
+    from minions.db.connection import connect
+
+    sql = (
+        "SELECT ts, event, run_id, crew, project, decision_id, payload, error, tenant_id "
+        "FROM activity_log WHERE event = ANY(%s)"
+    )
+    args: list[Any] = [events]
+    if project is not None:
+        sql += " AND project = %s"
+        args.append(project)
+    if tenant_id is not None:
+        sql += " AND tenant_id = %s"
+        args.append(tenant_id)
+    sql += " ORDER BY ts ASC"
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(sql, args)
+        rows = cur.fetchall()
+    return [_row_to_entry(r) for r in rows]
+
+
+def _row_to_entry(row: Any) -> ActivityEntry:
+    ts, event, run_id, crew, project, decision_id, payload, error, tenant_id = row
+    d: dict[str, Any] = {}
+    if payload:
+        d = payload if isinstance(payload, dict) else json.loads(payload)
+    return ActivityEntry(
+        timestamp=ts,
+        event=event,
+        run_id=run_id or "",
+        crew=crew or "",
+        project=project or "",
+        decision_id=decision_id or "",
+        agents=tuple(d.get("agents", [])),
+        error=error,
+        tenant_id=str(tenant_id) if tenant_id is not None else None,
+        extra=_extra_of(d),
+    )
+
+
 def _pg_read_log() -> list[ActivityEntry]:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT ts, event, run_id, crew, project, decision_id, payload, error "
+            "SELECT ts, event, run_id, crew, project, decision_id, payload, error, tenant_id "
             "FROM activity_log ORDER BY ts ASC"
         )
         rows = cur.fetchall()
-    out: list[ActivityEntry] = []
-    for row in rows:
-        ts, event, run_id, crew, project, decision_id, payload, error = row
-        # Pull agents from payload (column-less by design).
-        agents: tuple[str, ...] = ()
-        if payload:
-            d = payload if isinstance(payload, dict) else json.loads(payload)
-            agents = tuple(d.get("agents", []))
-        out.append(
-            ActivityEntry(
-                timestamp=ts,
-                event=event,
-                run_id=run_id or "",
-                crew=crew or "",
-                project=project or "",
-                decision_id=decision_id or "",
-                agents=agents,
-                error=error,
-            )
-        )
-    return out
+    return [_row_to_entry(r) for r in rows]
 
 
 def running_now(
@@ -355,6 +482,7 @@ def crew_run(
     project: str,
     agents: list[str],
     decision_id: str | None = None,
+    tenant_id: str | None = None,
     path: Path | None = None,
 ) -> Iterator[str]:
     """Context manager that brackets a crew run with start/finish events.
@@ -376,6 +504,7 @@ def crew_run(
         project=project,
         decision_id=str(decision_id or ""),
         agents=tuple(agents),
+        tenant_id=tenant_id,
     )
     try:
         append(start, path=path)
@@ -396,6 +525,7 @@ def crew_run(
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
                     error=str(e)[:200],
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )
@@ -413,6 +543,7 @@ def crew_run(
                     project=project,
                     decision_id=str(decision_id or ""),
                     agents=tuple(agents),
+                    tenant_id=tenant_id,
                 ),
                 path=path,
             )

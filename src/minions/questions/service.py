@@ -16,6 +16,7 @@ from uuid import UUID
 
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.notify.base import Notifier
+from minions.questions.attribution import asker_line
 from minions.questions.store_factory import QuestionStoreLike
 
 
@@ -41,10 +42,17 @@ def answer_question(
     q = store.get(question_id)
     if q is None:
         raise KeyError(question_id)
+    now = datetime.now(UTC)
+    if q.status is QuestionStatus.DECIDED:
+        # The owner overrides the crew's decision (question-deadlines D5b).
+        q.overridden_decision = q.decision or q.answer
+        q.overridden_at = now
+    elif q.status is QuestionStatus.DROPPED:
+        q.reopened_at = now
     q.status = QuestionStatus.ANSWERED
     q.answer = answer
     q.answered_by = answered_by
-    q.answered_at = datetime.now(UTC)
+    q.answered_at = now
     store.save(q)
     return q
 
@@ -65,13 +73,18 @@ def escalate_question(
     q.escalation_reason = reason
     store.save(q)
 
+    who = asker_line(q)
     body_lines = [
         f"Project: {q.project}",
-        f"Asker:   {q.asker_role} ({q.asker_agent_id})",
+        who,
         f"Target:  {q.target_role} — could not resolve, escalated to you",
         "",
         f"Question: {q.question}",
     ]
+    if q.why:
+        body_lines += [f"Why: {q.why}"]
+    if q.default_answer:
+        body_lines += [f"If you don't answer: {q.default_answer}"]
     if q.context:
         body_lines += ["", "Context:", q.context]
     if q.related_pr_url:
@@ -80,7 +93,7 @@ def escalate_question(
         body_lines += ["", f"Escalation reason: {reason}"]
 
     notifier.notify_text(
-        subject=f"[minions/{q.project}] {q.asker_role} → operator: {q.question[:60]}",
+        subject=f"[minions/{q.project}] {who}: {q.question[:60]}",
         body="\n".join(body_lines),
     )
     return q

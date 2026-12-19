@@ -1,0 +1,110 @@
+{
+  "ceo": {
+    "title": "CEO",
+    "team": "Leadership"
+  },
+  "cto": {
+    "title": "CTO",
+    "team": "Leadership"
+  },
+  "managing_director": {
+    "title": "Managing Director",
+    "team": "Leadership"
+  },
+  "org_owner": {
+    "title": "Org Owner",
+    "team": "Leadership"
+  },
+  "cloud_devops": {
+    "title": "Cloud DevOps",
+    "team": "Platform team"
+  },
+  "devsecops": {
+    "title": "DevSecOps",
+    "team": "Platform team"
+  },
+  "team_architect": {
+    "title": "Team Architect",
+    "team": "Platform team"
+  },
+  "product_owner": {
+    "title": "Product Owner",
+    "team": "Project team"
+  },
+  "manager": {
+    "title": "Engineering Manager",
+    "team": "Project team"
+  },
+  "principal_engineer": {
+    "title": "Principal Engineer",
+    "team": "Project team"
+  },
+  "tech_team_lead": {
+    "title": "Tech Team Lead",
+    "team": "Project team"
+  },
+  "senior_engineer": {
+    "title": "Senior Engineer",
+    "team": "Project team"
+  },
+  "engineer": {
+    "title": "Engineer",
+    "team": "Project team"
+  },
+  "intern": {
+    "title": "Intern",
+    "team": "Project team"
+  },
+  "senior_devops": {
+    "title": "Senior DevOps",
+    "team": "Project team"
+  },
+  "security_champion": {
+    "title": "Security Champion",
+    "team": "Project team"
+  },
+  "chief_auditor": {
+    "title": "Chief Auditor",
+    "team": "Audit team"
+  },
+  "process_auditor": {
+    "title": "Process Auditor",
+    "team": "Audit team"
+  },
+  "code_auditor": {
+    "title": "Code Auditor",
+    "team": "Audit team"
+  },
+  "cost_auditor": {
+    "title": "Cost Auditor",
+    "team": "Audit team"
+  },
+  "devils_advocate": {
+    "title": "Devil's Advocate",
+    "team": "Audit team"
+  },
+  "qa_engineer": {
+    "title": "QA Engineer",
+    "team": "Specialists"
+  },
+  "test_architect": {
+    "title": "Test Architect",
+    "team": "Specialists"
+  },
+  "performance_engineer": {
+    "title": "Performance Engineer",
+    "team": "Specialists"
+  },
+  "data_engineer": {
+    "title": "Data Engineer",
+    "team": "Specialists"
+  },
+  "documentation_engineer": {
+    "title": "Documentation Engineer",
+    "team": "Specialists"
+  },
+  "ui_healthchecker": {
+    "title": "UI Healthchecker",
+    "team": "Specialists"
+  }
+}

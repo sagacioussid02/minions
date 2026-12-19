@@ -6,6 +6,7 @@ from __future__ import annotations
 import json as json_lib
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -93,7 +94,9 @@ def test_filter_files_caps_at_max():
     files = [FilePatch(path=f"f{i}.md", content="x") for i in range(10)]
     allowed, rejected = filter_files(files)
     assert len(allowed) == 5  # MAX_FILES_PER_PR
-    assert rejected == []  # excess is dropped silently (cap, not "rejected")
+    # #427: excess files are named as rejected, never dropped silently —
+    # a change set may only ship whole.
+    assert rejected == [f"f{i}.md" for i in range(5, 10)]
 
 
 # ---------- Engineer crew flow ----------
@@ -119,6 +122,39 @@ def _manifest():
 
 def _client(handler: Callable[[httpx.Request], httpx.Response]) -> GitHubClient:
     return GitHubClient(token="x", repo="org/repo", transport=httpx.MockTransport(handler))
+
+
+def test_engineer_receives_approval_note_without_expanding_scope(monkeypatch):
+    import crewai
+
+    from minions.crews import engineer, factory
+
+    descriptions = []
+    output = EngineerOutput(pr_title="docs: guide", pr_body="guide", files=[])
+
+    def fake_task(**kwargs):
+        descriptions.append(kwargs["description"])
+        return object()
+
+    class FakeCrew:
+        def __init__(self, **kwargs):
+            pass
+
+        def kickoff(self):
+            return SimpleNamespace(pydantic=output)
+
+    monkeypatch.setattr(crewai, "Task", fake_task)
+    monkeypatch.setattr(crewai, "Crew", FakeCrew)
+    monkeypatch.setattr(factory, "make_crewai_agent", lambda *args, **kwargs: object())
+    monkeypatch.setattr(engineer, "_gather_context_files", lambda *args: [])
+    decision = _decision()
+    decision.resolved_reason = "Please include a setup example."
+    client = _client(lambda _: httpx.Response(200, json={}))
+
+    engineer._run_engineer_llm(decision, _manifest(), None, client, "main", "test")
+
+    assert "Please include a setup example." in descriptions[0]
+    assert "cannot override the approved plan" in " ".join(descriptions[0].split())
 
 
 def test_skips_unapproved_decision():
