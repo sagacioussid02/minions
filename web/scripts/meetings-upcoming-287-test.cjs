@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #287 (part B): Meetings shows what happens next — each project's
 // upcoming planning and scrum from the rows the Crew banner reads — and
@@ -27,12 +28,13 @@ function load(file, imports = {}) {
 
 const json = (p) => ({ __esModule: true, default: require(p) });
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
 const ep = load("lib/error-presentation.ts");
 const jq = load("lib/job-queries.ts", { "./cron-schedule": cron, "./error-presentation": ep });
-const up = load("lib/upcoming-rituals.ts", { "./cron-schedule": cron, "./job-queries": jq });
+const up = load("lib/upcoming-rituals.ts", { "./cron-schedule": cron, "./job-queries": jq, "./time-format": load("lib/time-format.ts") });
 const view = load("components/meetings/UpcomingRituals.tsx");
 
 const NOW = new Date("2026-12-14T12:00:00Z"); // a Monday
@@ -62,8 +64,8 @@ test("tenant rituals list per project, queued runs first and soonest first", () 
     plain(rows.map((r) => [r.label, r.project, r.when])),
     [
       ["Scrum", "docs-site", "running now"],
-      ["Scrum", "demo-site", "23:53 UTC (in 11h 53m)"],
-      ["Sprint planning", "docs-site", "00:01 UTC (in 12h 1m)"],
+      ["Scrum", "demo-site", "4:53 PM MST (in 11h 53m)"],
+      ["Sprint planning", "docs-site", "5:01 PM MST (in 12h 1m)"],
       ["Sprint planning", "demo-site", "waiting on your approval of Sprint 7"],
     ],
   );
@@ -89,7 +91,7 @@ test("the founder's upcoming rituals come from the drift-tested cron schedule", 
   for (const r of rows) {
     assert.equal(r.project, null);
     assert.ok(r.runAt && new Date(r.runAt) > NOW, `${r.label} has a future run time`);
-    assert.match(r.when, /UTC \(in /);
+    assert.match(r.when, /MST \(in /);
   }
 });
 
@@ -97,13 +99,13 @@ test("the upcoming list renders kind, project and time; an empty one says why", 
   const html = renderToStaticMarkup(
     React.createElement(view.UpcomingRituals, {
       rituals: [
-        { kind: "scrum", label: "Scrum", project: "demo-site", runAt: "2026-12-14T23:53:00.000Z", when: "23:53 UTC (in 11h 53m)", state: "scheduled" },
+        { kind: "scrum", label: "Scrum", project: "demo-site", runAt: "2026-12-14T23:53:00.000Z", when: "4:53 PM MST (in 11h 53m)", state: "scheduled" },
         { kind: "weekly_planning", label: "Sprint planning", project: null, runAt: null, when: "waiting on your approval of Sprint 7", state: "waiting" },
       ],
     }),
   );
   assert.match(html, /Upcoming/);
-  assert.match(html, /Scrum.*demo-site.*23:53 UTC \(in 11h 53m\)/s);
+  assert.match(html, /Scrum.*demo-site.*4:53 PM MST \(in 11h 53m\)/s);
   assert.match(html, /all projects/);
   assert.match(html, /data-ritual-state="waiting"/);
   const empty = renderToStaticMarkup(React.createElement(view.UpcomingRituals, { rituals: [] }));
@@ -111,11 +113,13 @@ test("the upcoming list renders kind, project and time; an empty one says why", 
 });
 
 test("a meeting card carries the date and time the ritual ran", () => {
-  assert.equal(up.formatRanAt("2026-12-09T14:02:00.000Z"), "Dec 9, 14:02 UTC");
+  assert.equal(up.formatRanAt("2026-12-09T14:02:00.000Z"), "Dec 9, 7:02 AM MST");
   const list = load("components/meetings/MeetingsList.tsx", {
     "next/link": { __esModule: true, default: (p) => React.createElement("a", { href: p.href, className: p.className }, p.children) },
     "@/lib/meetings/format": load("lib/meetings/format.ts"),
-    "@/lib/upcoming-rituals": up,
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", {
+      "@/lib/time-format": load("lib/time-format.ts"),
+    }),
     "./RoundTable": { RoundTable: () => null },
   });
   const meeting = (over) => ({
@@ -129,8 +133,8 @@ test("a meeting card carries the date and time the ritual ran", () => {
       meetings: [meeting({}), meeting({ run_id: "r2", status: "in_progress", started_at: "2026-12-14T11:50:00.000Z" })],
     }),
   );
-  assert.match(html, /Ran Dec 9, 14:02 UTC/);
-  assert.match(html, /Started Dec 14, 11:50 UTC/);
+  assert.match(html, /Ran <time dateTime="2026-12-09T14:02:00.000Z">/);
+  assert.match(html, /Started <time dateTime="2026-12-14T11:50:00.000Z">/);
   assert.match(html, /<time dateTime="2026-12-09T14:02:00.000Z"/i);
 });
 

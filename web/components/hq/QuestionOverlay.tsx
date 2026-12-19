@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { blocksWords, visible, type WaitingQuestion } from "@/lib/question-overlay";
+import { formatLocalDate } from "@/lib/time-format";
 
 const HIDDEN_KEY = "minions.overlay.hidden";
 // The inbox pages list every question already.
@@ -11,7 +12,7 @@ const INBOX_PATHS = ["/hq/decisions"];
 function deadline(q: WaitingQuestion): string | null {
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
-  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const day = formatLocalDate(at, { weekday: true });
   const late = at.getTime() <= Date.now();
   if (q.direction_id) return late ? "Past its deadline: the crew goes ahead on the default." : `On ${day} the crew goes ahead on the default.`;
   if (q.authority === "owner") return late ? "Past its deadline: dropped on the next sweep unless you answer." : `Only you can decide this. Dropped on ${day} unless you answer.`;

@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Coming up (openspec coming-up, task 1): sources, the enforcer rule, overdue,
 // collapsed checks, ordering, the horizon, and the tenant-scoped read.
@@ -21,8 +22,8 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const cron = load("lib/cron-schedule.ts");
-const up = load("lib/upcoming.ts", { "./cron-schedule": cron });
+const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
+const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts") });
 
 const NOW = new Date("2026-12-16T12:00:00Z"); // a Wednesday
 const H = 3600000;

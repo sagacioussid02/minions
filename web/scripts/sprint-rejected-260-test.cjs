@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #260: a rejected sprint proposal used to vanish from HQ — the board
 // query gave rejected/timed-out Decisions no column and the card was dropped.
@@ -29,7 +30,7 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const { decisionStatusLine } = load("lib/sprint-status.ts");
+const { decisionStatusLine } = load("lib/sprint-status.ts", { "./time-format": load("lib/time-format.ts") });
 
 // The row the board query returns for a rejected proposal. Its SQL column is
 // whatever the query's CASE gives a rejected Decision, read back from the text.

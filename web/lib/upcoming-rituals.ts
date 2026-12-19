@@ -9,6 +9,7 @@
  * schedule (#201); its rituals are not per-project jobs.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime, nextCronTick } from "./cron-schedule";
+import { formatLocalDateTime } from "./time-format";
 import { describeRitualState, tenantRitualStates, type RitualKind, type RitualState } from "./job-queries";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -25,7 +26,7 @@ export type UpcomingRitual = {
   project: string | null;
   /** When it runs, as an ISO time, or null when nothing is queued. */
   runAt: string | null;
-  /** The one line shown: "Wed 14:00 UTC (in 1d 2h)", "running now", "waiting on …". */
+  /** The one line shown: "Wed 7:00 AM MST (in 1d 2h)", "running now", "waiting on …". */
   when: string;
   state: RitualState["state"] | "scheduled";
 };
@@ -100,12 +101,8 @@ export async function loadUpcomingRituals(
   );
 }
 
-/** "Dec 9, 14:02 UTC" — when a ritual ran. UTC like every other HQ time. */
+/** "Dec 9, 7:02 AM MST" — when a ritual ran, via the shared local
+ * formatter (lib/time-format), like every other HQ time. */
 export function formatRanAt(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const month = d.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${month} ${d.getUTCDate()}, ${hh}:${mm} UTC`;
+  return formatLocalDateTime(iso);
 }

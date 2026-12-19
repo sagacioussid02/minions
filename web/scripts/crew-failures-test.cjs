@@ -73,7 +73,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     return [{ project: row.project }];
   };
   const live = load("lib/queries.ts", {
-    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
     "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
@@ -136,6 +136,7 @@ test("a failed role card renders the complete error", () => {
 
 test("grouped and single failed activity entries show the error without expansion", () => {
   const river = load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     "@/lib/activity-renderer": renderer, "@/lib/roles": roles,
     "@/lib/stage-grouping": grouping,

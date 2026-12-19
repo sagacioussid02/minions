@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Epic #212, WS5: HQ shows tenant next runs and job history from the queue.
 const assert = require("node:assert/strict");
@@ -25,6 +26,7 @@ function load(file, imports = {}) {
 
 const json = (p) => ({ __esModule: true, default: require(p) });
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
@@ -49,7 +51,7 @@ function job(overrides = {}) {
 
 test("a pending job is the next run, with its real time", () => {
   const s = q.ritualStateFromRow({ project: "p", status: "pending", run_at: new Date("2026-12-09T14:00:00Z"), pending_sprint: null }, "scrum");
-  assert.equal(q.describeRitualState(s, NOW), "Wed 14:00 UTC (in 1d 2h)");
+  assert.equal(q.describeRitualState(s, NOW), "Wed 7:00 AM MST (in 1d 2h)");
 });
 
 test("a running job reads as running now", () => {

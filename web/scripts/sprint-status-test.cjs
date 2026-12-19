@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #293: the card's state line comes from the Decision + its PR, and a
 // resolved proposal never shows its stale "approval required" section.
@@ -8,7 +9,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
 
-function load(file) {
+function load(file, imports = {}) {
   const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -20,12 +21,12 @@ function load(file) {
     Date,
     process: { env: {} },
     console,
-    require: () => stub,
+    require: (name) => (name in imports ? imports[name] : stub),
   });
   return mod;
 }
 
-const { decisionStatusLine, stripApprovalSection } = load("lib/sprint-status.ts");
+const { decisionStatusLine, stripApprovalSection } = load("lib/sprint-status.ts", { "./time-format": load("lib/time-format.ts") });
 
 const RESOLVED = "2026-12-09T18:00:00.000Z"; // Dec 9 in every US timezone
 function card(overrides = {}) {
