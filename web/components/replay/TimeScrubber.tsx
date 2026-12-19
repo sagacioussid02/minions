@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { format } from "date-fns";
+import { LocalTime } from "@/components/time/LocalTime";
 
 /**
  * Bottom-of-page time scrubber for /replay.
@@ -84,7 +84,7 @@ export function TimeScrubber({
           {playing ? "⏸" : "▶"}
         </button>
         <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
-          {format(new Date(currMs), "yyyy-MM-dd HH:mm:ss")}
+          <LocalTime iso={currMs} variant="datetime" seconds year />
         </span>
         <div className="ml-auto flex items-center gap-2">
           <span>speed</span>
@@ -131,8 +131,8 @@ export function TimeScrubber({
       </div>
 
       <div className="flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-        <span>{format(new Date(minMs), "MMM d, HH:mm")}</span>
-        <span>{format(new Date(maxMs), "MMM d, HH:mm")}</span>
+        <span><LocalTime iso={minMs} variant="datetime" /></span>
+        <span><LocalTime iso={maxMs} variant="datetime" /></span>
       </div>
     </div>
   );

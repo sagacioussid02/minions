@@ -10,6 +10,8 @@
  * severity, raw error or other tenant ever reaches the note.
  */
 
+import { formatLocalDateTime, formatLocalTime } from "./time-format";
+
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
 export const FIXED_FOR_MS = 24 * 60 * 60 * 1000;
@@ -40,11 +42,13 @@ const KIND_LABEL: Record<string, string> = {
 const toDate = (v: Date | string): Date => (v instanceof Date ? v : new Date(v));
 
 function when(d: Date, now: Date): string {
-  const hm = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
-  const sameDay = d.toISOString().slice(0, 10) === now.toISOString().slice(0, 10);
-  if (sameDay) return hm;
-  const day = d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-  return `${day}, ${hm}`;
+  // Same local calendar day → time alone; older → date + time. Both via
+  // the shared local formatter (lib/time-format), abbreviation included.
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return sameDay ? formatLocalTime(d) : formatLocalDateTime(d);
 }
 
 function joinWords(words: string[]): string {

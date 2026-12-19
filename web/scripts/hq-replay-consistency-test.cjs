@@ -78,6 +78,7 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
 test("Replay activity uses an isolated snapshot query and never fetches live events", () => {
   const hooks = componentHooks();
   const river = load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     ...hooks.mocks,
     "@/lib/activity-renderer": {},
     "@/lib/roles": {},
@@ -203,7 +204,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
   const roster = load("lib/roster.ts", { "./team": team });
   const live = load("lib/queries.ts", {
-    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts") }), "./pr-verification": load("lib/pr-verification.ts", {}),
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts", {}),
     "./db": { sql: () => sql },
     "./tenant": {
       getTenantId: async () => "tenant-a",

@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Sprint pipeline view (#347 Phase 4): a card sits at the stage its own
 // record reached — and a run that opened no PR (#410) sits in Blocked with
@@ -217,7 +218,7 @@ test("groupPipeline places every card exactly once and keeps empty stages", () =
 
 // ---------- the rendered board
 
-const status = load("lib/sprint-status.ts");
+const status = load("lib/sprint-status.ts", { "./time-format": load("lib/time-format.ts") });
 const comp = load("components/sprint/SprintPipeline.tsx", {
   "@/lib/sprint-pipeline": pipeline,
   "@/lib/sprint-status": status,

@@ -20,6 +20,7 @@
  */
 
 import { CRON_SCHEDULES, nextCronTick, runsFor, type MinionsCron } from "./cron-schedule";
+import { formatLocalDateTime } from "./time-format";
 
 export type UpcomingItem = {
   id: string;
@@ -311,7 +312,7 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
         at: (check ?? new Date(proceed)).toISOString(),
         who: "owner",
         next: "The crew starts it",
-        source: `default-yes after ${new Date(proceed).toISOString().slice(0, 16)} UTC, at the next daily check`,
+        source: `default-yes after ${formatLocalDateTime(proceed)}, at the next daily check`,
         href: "/hq/decisions",
       });
       continue;

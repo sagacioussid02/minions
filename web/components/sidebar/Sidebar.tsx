@@ -7,6 +7,7 @@ import {
   type HeadlineCounters,
 } from "@/lib/schemas";
 import { costGaugeState } from "@/lib/cost-gauge";
+import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
 
 type CostResp = CostSummary;
@@ -258,11 +259,7 @@ export function SentryTile({ initial }: { initial: SiteView }) {
       )}
       {total > 0 && lastChecked && (
         <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
-          {green} of {total} verified · last checked{" "}
-          {new Date(lastChecked).toLocaleTimeString("en-GB", {
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
+          {green} of {total} verified · last checked <LocalTime iso={lastChecked} variant="time" />
         </p>
       )}
       {q.isError && (

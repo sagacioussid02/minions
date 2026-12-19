@@ -2,7 +2,8 @@
  * The Schedule page's views of the Coming up list (openspec coming-up, task 3):
  * an agenda grouped by day and a two-week grid. Pure; the data is the loader's
  * (`lib/upcoming.ts`), so this page cannot disagree with the Home card.
- * Days are UTC days, like every time on the card.
+ * Days are the viewer's LOCAL calendar days, like every time on the card:
+ * an item belongs to the day it falls on where the viewer is.
  */
 
 import type { UpcomingItem } from "./upcoming";
@@ -19,19 +20,33 @@ const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const DAY_MS = 86_400_000;
 
-function utcDay(ms: number): number {
-  return Math.floor(ms / DAY_MS) * DAY_MS;
+/** Local midnight at the start of the calendar day containing `ms`. */
+function localDay(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** The local calendar day after the one starting at `dayMs` (DST-safe:
+ *  calendar arithmetic, not +24h). */
+function nextLocalDay(dayMs: number): number {
+  const d = new Date(dayMs);
+  d.setDate(d.getDate() + 1);
+  return d.getTime();
 }
 
 export function dayKey(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
 /** "Today", "Tomorrow", or "Fri Dec 18". */
 export function dayLabel(dayMs: number, nowMs: number): string {
-  const diff = Math.round((dayMs - utcDay(nowMs)) / DAY_MS);
+  const diff = Math.round((dayMs - localDay(nowMs)) / DAY_MS);
   const d = new Date(dayMs);
-  const date = `${WEEKDAYS[d.getUTCDay()]} ${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  const date = `${WEEKDAYS[d.getDay()]} ${MONTHS[d.getMonth()]} ${d.getDate()}`;
   if (diff === 0) return `Today · ${date}`;
   if (diff === 1) return `Tomorrow · ${date}`;
   return date;
@@ -55,7 +70,7 @@ export function agenda(items: UpcomingItem[], nowMs: number): AgendaGroups {
   const timed = items.filter((i) => i.kind !== "overdue" && i.kind !== "waiting" && i.at);
   const byDay = new Map<number, UpcomingItem[]>();
   for (const i of timed) {
-    const d = utcDay(Date.parse(i.at as string));
+    const d = localDay(Date.parse(i.at as string));
     byDay.set(d, [...(byDay.get(d) ?? []), i]);
   }
   const days = Array.from(byDay.keys())
@@ -73,19 +88,19 @@ export function agenda(items: UpcomingItem[], nowMs: number): AgendaGroups {
 
 export type GridDay = { key: string; label: string; today: boolean; items: UpcomingItem[] };
 
-/** `days` consecutive UTC days from today, including empty ones. Late and waiting items stay out of the grid. */
+/** `days` consecutive local days from today, including empty ones. Late and waiting items stay out of the grid. */
 export function weekGrid(items: UpcomingItem[], nowMs: number, days = 14): GridDay[] {
-  const start = utcDay(nowMs);
   const out: GridDay[] = [];
+  let d = localDay(nowMs);
   for (let n = 0; n < days; n += 1) {
-    const d = start + n * DAY_MS;
     const dd = new Date(d);
     out.push({
       key: dayKey(d),
-      label: `${WEEKDAYS[dd.getUTCDay()]} ${dd.getUTCDate()}`,
+      label: `${WEEKDAYS[dd.getDay()]} ${dd.getDate()}`,
       today: n === 0,
       items: [],
     });
+    d = nextLocalDay(d);
   }
   for (const i of items) {
     if (i.kind === "overdue" || i.kind === "waiting" || !i.at) continue;

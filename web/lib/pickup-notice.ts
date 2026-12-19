@@ -10,6 +10,7 @@
  * dispatch stays visible until the run starts.
  */
 import { CRON_SCHEDULES, describeScheduleFor } from "./cron-schedule";
+import { formatLocalTime } from "./time-format";
 import type { SprintCard } from "./schemas";
 
 export type PickupNotice = {
@@ -23,10 +24,7 @@ type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch"> &
   Partial<Pick<SprintCard, "execution_job">>;
 
 function hhmm(iso: string): string {
-  const d = new Date(iso);
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm} UTC`;
+  return formatLocalTime(iso);
 }
 
 export function pickupNotice(

@@ -164,6 +164,7 @@ test("deepLinks name what they open: scrum notes, not a bare hash", () => {
 
 function loadRiver() {
   return load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     "@/lib/activity-renderer": renderer,
     "@/lib/roles": roles,

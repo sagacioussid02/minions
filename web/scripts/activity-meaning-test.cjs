@@ -274,6 +274,7 @@ test("failed, decision-linked and live runs never roll up — and break a run of
 
 function loadRiver() {
   return load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     "@/lib/activity-renderer": renderer,
     "@/lib/roles": roles,

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isWaitingQuestion } from "@/lib/decisions-inbox";
+import { formatLocalDate } from "@/lib/time-format";
 import { askerOf } from "@/lib/question-asker";
 import { type Question } from "@/lib/schemas";
 
@@ -177,7 +178,7 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   }
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
-  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const day = formatLocalDate(at, { weekday: true });
   const late = at.getTime() <= now.getTime();
   if (q.direction_id) {
     return late

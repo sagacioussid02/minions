@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // The Schedule page's views (openspec coming-up, task 3): grouping, the grid,
 // filters, and what the page wires together.
@@ -118,8 +119,8 @@ test("the page reads the same loader as Home over 14 days, shows the calendar pl
 });
 
 test("the shared placeholder is still disabled, labelled and linkless", () => {
-  const cron = load("lib/cron-schedule.ts");
-  const up = load("lib/upcoming.ts", { "./cron-schedule": cron });
+  const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
+  const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts") });
   const comp = load("components/home/ComingUp.tsx", { "@/lib/cron-schedule": cron, "@/lib/upcoming": up, react: React });
   const out = renderToStaticMarkup(React.createElement(comp.CalendarComingSoon));
   assert.match(out, /disabled=""/);

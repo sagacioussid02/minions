@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { sql } from "@/lib/db";
 import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
+import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
 import { getCurrentTenant } from "@/lib/tenant";
 
@@ -107,7 +108,7 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
           <p className="mt-1 text-xs text-[var(--text-muted)]" data-decision-status={d.status}>
             {d.status}
             {d.type ? ` · ${d.type}` : ""}
-            {d.risk ? ` · ${d.risk} risk` : ""} · {created.slice(0, 16).replace("T", " ")} UTC
+            {d.risk ? ` · ${d.risk} risk` : ""} · <LocalTime iso={created} variant="datetime" />
           </p>
           {d.resolved_reason && (
             <p className="mt-2 text-sm text-[var(--text-muted)]">{d.resolved_reason}</p>

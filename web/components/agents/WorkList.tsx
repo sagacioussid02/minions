@@ -1,4 +1,5 @@
 import type { WorkLine } from "@/lib/agent-work";
+import { LocalTime } from "@/components/time/LocalTime";
 
 const KIND: Record<WorkLine["kind"], string> = {
   built: "Built",
@@ -68,7 +69,7 @@ export function WorkList({ work }: { work: WorkLine[] }) {
             <span>{w.project}</span>
             {w.sprint && <span>{w.sprint}</span>}
             {w.issue && <span>{w.issue}</span>}
-            <span>{new Date(w.at).toLocaleDateString()}</span>
+            <span><LocalTime iso={w.at} variant="date" /></span>
             {w.pr_url && (
               <a
                 className="font-medium text-[var(--accent)] hover:underline"
