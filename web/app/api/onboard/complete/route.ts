@@ -117,6 +117,10 @@ export async function POST(req: NextRequest) {
         goalsNotSaved.push(name);
         if (saved) console.error(`[onboard] goals for ${name} not saved: ${saved.message}`);
       }
+      await saveProjectAnswers(tenant.tenant_id, a.project, "goal_recovery", {
+        goalsNotSaved: !saved?.ok,
+        draft: saved?.ok ? null : form,
+      });
     }
     if (!answered(a)) continue;
 
@@ -156,6 +160,9 @@ export async function POST(req: NextRequest) {
   const asked = new Set(answers.map((a) => a.project));
   for (const { project } of owned) {
     if (adding && !asked.has(project)) continue;
+    // Persist the intent to analyse before enqueueing. HQ derives actual job
+    // state from the queue, including recovery by the scheduler after a failed insert.
+    await saveProjectAnswers(tenant.tenant_id, project, "completion", {});
     if (analysed.has(nameBySlug.get(project) ?? project)) continue;
     try {
       await enqueueJob(db, {

@@ -166,7 +166,7 @@ export async function saveOnboardingStep(
 export async function saveProjectAnswers(
   tenantId: string,
   slug: string,
-  step: WizardStep,
+  step: WizardStep | "completion" | "goal_recovery",
   answers: Record<string, unknown>,
 ): Promise<void> {
   const db = sql();
@@ -188,5 +188,17 @@ export async function saveProjectAnswers(
              )
       ),
       updated_at = NOW()
+  `;
+}
+
+/** A manual save resolves only an existing recovery warning, not project setup. */
+export async function clearOnboardingGoalWarning(tenantId: string, slug: string): Promise<void> {
+  const db = sql();
+  await db`
+    UPDATE tenant_onboarding
+    SET payload = jsonb_set(payload, ARRAY['projects', ${slug}::text, 'goal_recovery', 'goalsNotSaved'],
+                            'false'::jsonb, false)
+    WHERE tenant_id = ${tenantId}
+      AND payload->'projects'->${slug}->'goal_recovery'->>'goalsNotSaved' = 'true'
   `;
 }

@@ -16,6 +16,7 @@ import { LaneBoard } from "@/components/home/LaneBoard";
 import { LaunchSetupCard } from "@/components/home/LaunchSetupCard";
 import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
+import { loadOnboardingRecovery } from "@/lib/onboarding-recovery";
 import { sql } from "@/lib/db";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
@@ -99,6 +100,7 @@ export default async function Home({
   const upcoming = await loadUpcoming(sql(), tenant, nowDate, 7);
   // project-direction A3: each project's page (what changed). Best-effort.
   const projects = await projectRefs(tenant.tenant_id).catch(() => []);
+  const onboardingRecovery = await loadOnboardingRecovery(sql(), tenant.tenant_id).catch(() => null);
   const nextRituals = (upcoming?.items ?? [])
     .filter((i) => i.kind === "ritual" && i.at !== null)
     .slice(0, 2)
@@ -127,7 +129,7 @@ export default async function Home({
         <div className="relative mx-auto flex w-full max-w-[1500px] flex-col gap-4 p-4 xl:p-5">
           {sp.welcome === "1" && (
             <div className="rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-4 py-3 text-sm text-[var(--text-primary)]">
-              Welcome. The crew is reading your code first; it plans your first sprint from what it finds.
+              Welcome. Check each project’s first analysis below.
               {tenant.plan === "free" && (
                 <span className="text-[var(--text-muted)]">
                   {" "}
@@ -137,6 +139,27 @@ export default async function Home({
                 </span>
               )}
             </div>
+          )}
+          {onboardingRecovery === null ? (
+            <p className="text-sm text-[var(--text-muted)]">Project setup status is unavailable right now.</p>
+          ) : onboardingRecovery.length > 0 && (
+            <section aria-label="Project setup status" className="rounded-md border border-[var(--line)] p-4 text-sm">
+              <h2 className="font-medium">Project setup</h2>
+              <ul className="mt-2 space-y-2">
+                {onboardingRecovery.map((row) => (
+                  <li key={row.slug}>
+                    <Link className="underline" href={`/hq/projects/${encodeURIComponent(row.slug)}`}>{row.name}</Link>
+                    {": "}{row.analysis}
+                    {row.unsavedGoals && (
+                      <details>
+                        <summary>Goals were not saved. Review the draft and retry in the project’s Your goals editor.</summary>
+                        <p className="whitespace-pre-wrap">{row.unsavedGoals}</p>
+                      </details>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
           {/* #347: the crew now, then one feed: what changed, the decision
               waiting on you, and events newest first. */}
