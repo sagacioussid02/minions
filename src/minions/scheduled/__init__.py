@@ -21,6 +21,11 @@ from minions.scheduled.assign_backlog_tasks import (
     AssignmentOutcome,
     run_assign_backlog_tasks,
 )
+from minions.scheduled.blocker_escalation import (
+    BlockerEscalationOutcome,
+    BlockerEscalationReport,
+    run_blocker_escalation,
+)
 from minions.scheduled.crew_heartbeat import (
     CrewHeartbeatReport,
     HeartbeatOutcome,
@@ -76,6 +81,8 @@ __all__ = [
     "AgentMemoryDemoteReport",
     "AssignBacklogReport",
     "AssignmentOutcome",
+    "BlockerEscalationOutcome",
+    "BlockerEscalationReport",
     "CrewHeartbeatReport",
     "DiscoveryOutcome",
     "DiscoverySweepReport",
@@ -100,6 +107,7 @@ __all__ = [
     "run_daily_monitor",
     "run_agent_memory_demote",
     "run_assign_backlog_tasks",
+    "run_blocker_escalation",
     "run_crew_heartbeat",
     "run_discovery_sweep",
     "run_execute_approved",
