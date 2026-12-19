@@ -9,6 +9,7 @@
  * detail page shows, because it is computed from the same rows (#347
  * acceptance: one source of truth).
  */
+import { WAITING_QUESTION_STATUSES } from "./decisions-inbox";
 import { checkCounts } from "./sentry";
 import type {
   ActivityEvent,
@@ -372,12 +373,12 @@ export function crewInterlocutor(agents: AgentState[]): AgentState | null {
   return (first && agents.find((a) => a.id === first.agentId)) || agents[0];
 }
 
-/** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
-export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
-  "open",
-  "escalated",
-  "asked",
-]);
+/**
+ * The canonical waiting-status set lives in decisions-inbox.ts (with the
+ * split every question surface must use); re-exported here so existing
+ * importers keep working.
+ */
+export { WAITING_QUESTION_STATUSES };
 
 /**
  * How many questions are waiting on the owner, from the /api/questions

@@ -18,7 +18,7 @@ export function CrewQuestions() {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
   if (q.isLoading) return null;
-  const { escalations, questions } = splitQuestions(q.data?.questions ?? []);
+  const { escalations, questions, settled } = splitQuestions(q.data?.questions ?? []);
   return (
     <>
       <QuestionSection
@@ -37,6 +37,16 @@ export function CrewQuestions() {
         empty="No questions waiting on you."
         tone="accent"
       />
+      {settled.length > 0 && (
+        <QuestionSection
+          id="settled-questions"
+          title="Recently settled"
+          hint="Decided by the crew or dropped. Not waiting on you — answering one reopens it."
+          items={settled}
+          empty=""
+          tone="muted"
+        />
+      )}
     </>
   );
 }
@@ -54,10 +64,10 @@ function QuestionSection({
   hint: string;
   items: Question[];
   empty: string;
-  tone: "danger" | "accent";
+  tone: "danger" | "accent" | "muted";
 }) {
   const border =
-    items.length === 0
+    items.length === 0 || tone === "muted"
       ? "border-[var(--line)]"
       : tone === "danger"
         ? "border-[var(--state-danger)]/50"

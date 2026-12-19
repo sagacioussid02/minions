@@ -112,10 +112,41 @@ export function approvalHref(
   return `/hq/sprint?project=${encodeURIComponent(a.project)}${sprint}`;
 }
 
-/** Escalations first-class; everything else the crew asked is a question. */
-export function splitQuestions(qs: Question[]): { escalations: Question[]; questions: Question[] } {
+/**
+ * Question statuses that count as "waiting on the owner" — THE canonical
+ * set. loadNeedsYou's SQL counts exactly these, Home's digest filters the
+ * /api/questions list by them (waitingQuestionTotal in lively-home.ts,
+ * re-exported from here), and splitQuestions below splits by them. The
+ * /api/questions list itself also carries recently settled rows (dropped /
+ * decided — answering one reopens it, #287), so any surface that counts or
+ * lists "waiting" questions MUST split by this set; counting the raw list
+ * was the Home-vs-Decisions count mismatch (6 vs 8) behind the "no single
+ * source of truth" reports. scripts/questions-waiting-consistency-test.cjs
+ * pins every reader to this set.
+ */
+export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
+  "open",
+  "escalated",
+  "asked",
+]);
+
+export function isWaitingQuestion(q: Pick<Question, "status">): boolean {
+  return WAITING_QUESTION_STATUSES.has(q.status);
+}
+
+/**
+ * Escalations first-class; other waiting questions next; settled rows
+ * (decided / dropped / answered) apart — still listed, because answering
+ * one reopens it, but never counted or headed as waiting.
+ */
+export function splitQuestions(qs: Question[]): {
+  escalations: Question[];
+  questions: Question[];
+  settled: Question[];
+} {
   return {
     escalations: qs.filter((q) => q.status === "escalated"),
-    questions: qs.filter((q) => q.status !== "escalated"),
+    questions: qs.filter((q) => q.status !== "escalated" && isWaitingQuestion(q)),
+    settled: qs.filter((q) => !isWaitingQuestion(q)),
   };
 }

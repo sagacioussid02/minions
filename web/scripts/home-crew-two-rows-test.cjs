@@ -26,7 +26,9 @@ function load(file, imports = {}) {
 }
 
 const sentry = load("lib/sentry.ts");
-const lively = load("lib/lively-home.ts", { "./sentry": sentry });
+const schemas = load("lib/schemas.ts");
+const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const lively = load("lib/lively-home.ts", { "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
 
 // The lib loads through a vm realm, so its result objects carry that
 // realm's prototype — compare the window field by field, not deepEqual.
