@@ -2494,6 +2494,7 @@ def worker(
     from minions.scheduled.worker import (
         JobFailedError,
         WorkerDeps,
+        dossier_gate,
         in_flight_sprint,
         make_dossier_analysis_handler,
         make_execute_handler,
@@ -3088,6 +3089,7 @@ def worker(
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
                 in_flight=in_flight_sprint,
+                dossier_gate=dossier_gate,
                 lock=tenant_planning_lock,
             ),
             JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
