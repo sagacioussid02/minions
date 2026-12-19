@@ -331,3 +331,34 @@ def test_a_failed_refresh_is_recorded_on_the_run_and_cleared_by_the_next(tmp_pat
     assert fresh is not None
     assert fresh.sync_error is None
     assert fresh.pr_state == "merged"
+
+
+def test_sync_record_stores_real_pr_title(tmp_path: Path) -> None:
+    """The sync already fetches the PR — its real title lands on the run
+    record, so HQ's PR list shows the PR's own title instead of the
+    decision's summary (every PR of one sprint wore the proposal title)."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+    assert rec.pr_title is None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "number": 1,
+                "title": "feat: add formatMoney helper with tests",
+                "body": "",
+                "state": "open",
+                "head": {"ref": "x"},
+                "base": {"ref": "main"},
+                "draft": True,
+                "html_url": "u",
+                "merged": False,
+                "merged_at": None,
+            },
+        )
+
+    sync_record(rec, github=_client(handler), store=store)
+    after = store.get("dec-1")
+    assert after is not None
+    assert after.pr_title == "feat: add formatMoney helper with tests"

@@ -80,6 +80,11 @@ class EngineerRunRecord(BaseModel):
     # Populated by sync_pr_status — None until the first sync, then either
     # "open" / "merged" / "closed" with merged_at when merged.
     pr_state: str | None = None
+    # The PR's real title on GitHub, refreshed by the same sync. HQ's PR
+    # list shows this; without it the list fell back to the *decision's*
+    # summary, so every PR one sprint decision opened wore the proposal's
+    # title ("Sprint 0 proposal for …") instead of its own.
+    pr_title: str | None = None
     merged_at: datetime | None = None
     last_synced_at: datetime | None = None
     # Why the last PR-state sync couldn't refresh this run, or None when it
