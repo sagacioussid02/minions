@@ -4,7 +4,7 @@ One PR per task, each based on `main`. Commit titles start with
 `[redesign] leadership-kpis <n>:`. Migrations are additive only.
 
 - [x] **0. Spec.**
-- [ ] **1. The PE's queue.** Owner surfaces exclude PE questions; escalation returns them;
+- [x] **1. The PE's queue.** Owner surfaces exclude PE questions; escalation returns them;
   project page panel; tests on both sides.
 - [ ] **2. Technical KPIs.** Migration, `kpis/` store and rules, daily computation,
   `minions kpis show <project>`.

@@ -40,11 +40,13 @@ that time, and mark the values stale when it is more than 36 hours old.
 
 ## D3. The PE's queue
 
-A question whose `target_role` is not `operator` is excluded from the owner's overlay,
-"needs you" count, upcoming list and request list, by one shared predicate on each side
-(web and Python) pinned by a test. It returns to the owner only when the service escalates
-it, which sets the target to `operator`. The project page lists the PE's open and recently
-answered questions, read only.
+A design question (`target_role = "principal_engineer"`) is excluded from the owner's overlay,
+"needs you" count, upcoming list and request list, by one rule on each side (web and Python)
+pinned by tests. The question sweep no longer hands it to the PO and the owner after a day;
+unanswered at the decide deadline, it is withdrawn and the asker's default stands. It reaches
+the owner when escalated, or when its topic is owner-only (money, credentials, legal,
+protected paths). Questions for other roles are unchanged. The project page lists the PE's
+open and recently closed questions, read only.
 
 This applies in every `MINIONS_ENGINEER_LOOP` mode. In shadow the question blocks nothing
 and still belongs to the PE.

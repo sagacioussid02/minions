@@ -197,6 +197,9 @@ export async function loadNeedsYou(
              FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
     FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
   `.catch(() => [])) as Array<{
     total: number;
     next_decide: Date | string | null;
