@@ -10,8 +10,10 @@ import {
   latestMergedDossierMarkdown,
   listLearningForAgent,
   listRecentTranscripts,
+  listWaitingOperatorQuestions,
   lookupDisplayName,
   type LearningSnippet,
+  type OperatorQuestions,
   type TranscriptSnippet,
 } from "./repo";
 import { fallbackDisplayName, type ParsedAgentId } from "./roster";
@@ -77,14 +79,20 @@ export type ChatContext = {
   learning: LearningSnippet[];
   transcriptSnippets: TranscriptSnippet[];
   teammates: TeamMember[];
+  /** Live waiting-on-the-operator questions (#393); null when unreadable. */
+  operatorQuestions: OperatorQuestions | null;
   coldStart: boolean;
   totalBytes: number;
 };
 
+/** How many waiting questions the persona context lists by name. */
+export const MAX_OPERATOR_QUESTIONS = 5;
+const OPERATOR_QUESTION_CHARS = 200;
+
 export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatContext> {
   const { agentId, role, project } = parsed;
 
-  const [displayName, dossierMd, learning, transcripts, profile, roster] =
+  const [displayName, dossierMd, learning, transcripts, profile, roster, operatorQuestions] =
     await Promise.all([
       lookupDisplayName({ project, role }).then(
         (name) => name ?? fallbackDisplayName(role),
@@ -97,6 +105,9 @@ export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatCont
       // filter it down to this agent's project peers + leadership so the agent
       // knows who they work with. Best-effort: never block a reply on it.
       listActiveAgents().catch(() => [] as AgentState[]),
+      // The operator's live question inbox (#393) — the only question
+      // figures a persona may cite. Best-effort like the roster.
+      listWaitingOperatorQuestions(project, MAX_OPERATOR_QUESTIONS).catch(() => null),
     ]);
 
   const dossierExcerpt = dossierMd ? truncateUtf8(dossierMd, MAX_DOSSIER_BYTES) : "";
@@ -114,11 +125,48 @@ export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatCont
     learning,
     transcriptSnippets: transcripts,
     teammates,
+    operatorQuestions,
     coldStart,
     totalBytes: 0,
   };
   enforceBudget(ctx);
   return ctx;
+}
+
+/**
+ * The persona's one source of truth for question counts (#393).
+ *
+ * Scrum summaries and older notes count every question live across the crew
+ * — other roles' questions, and ones the operator already answered that
+ * await crew judgment. A persona once read that total ("18 open questions")
+ * to an operator whose inbox was empty, and kept repeating it after being
+ * corrected because the summary is re-injected every turn. This section is
+ * rendered from the live store, so the correction is structural.
+ */
+export function operatorQuestionsSection(oq: OperatorQuestions | null): string | null {
+  if (!oq) return null;
+  const lines = ["# Questions waiting on the operator (live from the questions store)", ""];
+  if (oq.waiting === 0) {
+    lines.push("No questions are waiting on the operator right now.");
+  } else {
+    lines.push(
+      `${oq.waiting} question${oq.waiting === 1 ? " is" : "s are"} waiting on the operator right now:`,
+    );
+    for (const q of oq.questions) {
+      lines.push(`- "${truncateUtf8(q.question.replace(/\s+/g, " ").trim(), OPERATOR_QUESTION_CHARS)}" (asked by ${q.askerRole})`);
+    }
+    if (oq.waiting > oq.questions.length) {
+      lines.push(`- …and ${oq.waiting - oq.questions.length} more`);
+    }
+  }
+  lines.push(
+    "",
+    "These are the only question figures you may cite. Larger counts in scrum " +
+      "summaries or older notes are questions live across the whole crew — they " +
+      "include questions addressed to other roles and questions the operator " +
+      "already answered — and must never be presented as waiting on the operator.",
+  );
+  return lines.join("\n");
 }
 
 /**
@@ -224,6 +272,8 @@ function bundleBytes(ctx: ChatContext): number {
   for (const r of ctx.learning) total += encoder.encode(r.fact).length;
   for (const t of ctx.transcriptSnippets) total += encoder.encode(snippetText(t)).length;
   for (const m of ctx.teammates) total += encoder.encode(teamMemberLine(m)).length;
+  const oqSection = operatorQuestionsSection(ctx.operatorQuestions);
+  if (oqSection) total += encoder.encode(oqSection).length;
   return total;
 }
 
@@ -247,6 +297,15 @@ function enforceBudget(ctx: ChatContext): void {
   // leadership, since the list is sorted leadership-first).
   while (bundleBytes(ctx) > MAX_PROMPT_BYTES && ctx.teammates.length > 0) {
     ctx.teammates.pop();
+  }
+  // Pass 5: drop listed waiting questions from the tail. The count itself —
+  // the figure the persona may cite — always stays.
+  while (
+    bundleBytes(ctx) > MAX_PROMPT_BYTES &&
+    ctx.operatorQuestions &&
+    ctx.operatorQuestions.questions.length > 0
+  ) {
+    ctx.operatorQuestions.questions.pop();
   }
   ctx.totalBytes = bundleBytes(ctx);
 }

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import typer
 from rich import print as rprint
@@ -32,9 +32,11 @@ from minions.agents.roster import (
 )
 from minions.approval.service import resolve, submit_for_approval
 from minions.approval.store import DecisionStore
+from minions.baseline.store_factory import make_baseline_store
 from minions.config.portfolio import load_portfolio_config
 from minions.crews.engineer import run_engineer_crew
 from minions.crews.planning import run_planning_crew
+from minions.direction.store_factory import make_direction_store
 from minions.github.auth import get_github_token
 from minions.github.client import GitHubClient, GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -52,7 +54,9 @@ from minions.observability import (
 from minions.observability import (
     host_url as langfuse_host_url,
 )
+from minions.runs.store_factory import make_run_store
 from minions.secrets import SecretNotFound, get_anthropic_api_key
+from minions.settings.store_factory import make_settings_store
 
 app = typer.Typer(
     help="Minions — autonomous AI engineering organization.",
@@ -102,6 +106,11 @@ transcripts_app = typer.Typer(
     help="Inspect per-run crew transcripts (what each agent said in a session).",
     no_args_is_help=True,
 )
+projects_app = typer.Typer(
+    help="Manage project manifests (projects/*.yaml).",
+    no_args_is_help=True,
+)
+app.add_typer(projects_app, name="projects")
 app.add_typer(decisions_app, name="decisions")
 app.add_typer(secrets_app, name="secrets")
 app.add_typer(github_app, name="github")
@@ -113,6 +122,188 @@ app.add_typer(questions_app, name="questions")
 app.add_typer(dossier_app, name="dossier")
 app.add_typer(backlog_app, name="backlog")
 app.add_typer(transcripts_app, name="transcripts")
+war_room_app = typer.Typer(
+    no_args_is_help=True,
+    help="War Room mode: a time-boxed push on one outcome (#178).",
+)
+app.add_typer(war_room_app, name="war-room")
+initiative_app = typer.Typer(
+    no_args_is_help=True,
+    help="Crew initiative: low-risk work the crew takes on by itself (#337).",
+)
+app.add_typer(initiative_app, name="initiative")
+launch_app = typer.Typer(no_args_is_help=True, help="Launch cost and output reporting.")
+app.add_typer(launch_app, name="launch")
+settings_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project settings: what the crew may do without the owner.",
+)
+app.add_typer(settings_app, name="settings")
+direction_app = typer.Typer(
+    no_args_is_help=True,
+    help="Project direction: baselines, what changed, and the crew's direction.",
+)
+app.add_typer(direction_app, name="direction")
+
+
+@direction_app.command("draft")
+def direction_draft(
+    project: str = typer.Option(..., "--project", "-p"),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Tenant id; omit for the founder workspace."
+    ),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Hold the direction meeting for one project: the PO, CTO and Engineering
+    Manager draft a 10-sprint direction and ask the owner up to 5 questions.
+    Dry run: no model call, nothing written."""
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+
+    from minions.baseline.store_factory import make_baseline_store
+    from minions.db.connection import tenant_scope
+    from minions.direction.session import run_direction_draft
+    from minions.direction.store_factory import make_direction_store
+    from minions.direction.wiring import gather_inputs, seat_call, transcript_recorder
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.onboarding import build_profile
+    from minions.progress.store_factory import make_summary_store
+    from minions.questions.store_factory import make_question_store
+    from minions.settings.store_factory import make_settings_store
+    from minions.transcripts.store_factory import make_transcript_store
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No tenant: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    with tenant_scope(tenant) if tenant else nullcontext():
+        profile = None
+        if not dry_run:
+            try:
+                profile = build_profile(m, github_client=_open_github_client(m, required=False))
+            except Exception as e:  # noqa: BLE001 - the meeting is told the profile is missing
+                typer.echo(
+                    f"Repo profile unavailable ({type(e).__name__}); claims about the repo are off."
+                )
+        directions = make_direction_store()
+        inputs = gather_inputs(
+            tenant_id=tid,
+            manifest=m,
+            profile=profile,
+            decisions=_store().list_all(),
+            baselines=make_baseline_store(),
+            summaries=make_summary_store(),
+            directions=directions,
+            settings=make_settings_store(),
+            dossiers=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        )
+        questions = make_question_store(QUESTIONS_PATH)
+        out = run_direction_draft(
+            run_store=make_run_store(),
+            tenant_id=tid,
+            inputs=inputs,
+            call=None if dry_run else seat_call(tenant_id=tid, project=m.name),
+            directions=directions,
+            save_question=questions.save,
+            record_turns=transcript_recorder(tid, make_transcript_store(CREW_TRANSCRIPTS_PATH)),
+            now=datetime.now(tz=UTC),
+            dry_run=dry_run,
+        )
+    typer.echo(f"{m.name}: {out}")
+
+
+@direction_app.command("backfill-baselines")
+def direction_backfill_baselines(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Rebuild a baseline for projects that predate baselines, from the repo
+    as it stood before their first sprint proposal. Read-only on GitHub."""
+    from datetime import datetime
+
+    from minions.baseline.backfill import backfill_baselines
+    from minions.db.connection import has_database_url, tenant_scope
+
+    manifests: dict[str, Manifest] = dict(load_active_manifests(PROJECTS_DIR))
+    if has_database_url():
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        manifests.update(load_tenant_manifests())
+    if project:
+        manifests = {k: m for k, m in manifests.items() if m.name == project}
+
+    def _first_proposal_at(m: Manifest) -> datetime | None:
+        def _read() -> datetime | None:
+            times = [
+                d.created_at
+                for d in _store().list_all()
+                if d.project == m.name and d.sprint_number is not None
+            ]
+            return min(times) if times else None
+
+        if m.tenant_id:
+            with tenant_scope(m.tenant_id):
+                return _read()
+        return _read()
+
+    def _open(m: Manifest) -> GitHubClient | None:
+        return _open_github_client(m, required=False)
+
+    results = backfill_baselines(
+        manifests,
+        make_baseline_store(),
+        open_github=_open,
+        first_proposal_at=_first_proposal_at,
+        dry_run=dry_run,
+    )
+    for key, what in results:
+        typer.echo(f"{key}: {what}")
+    if dry_run:
+        typer.echo("Dry run: nothing written. Re-run with --no-dry-run to write.")
+
+
+@launch_app.command("report")
+def launch_report(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    tenant: Annotated[
+        list[str] | None, typer.Option("--tenant", help="Tenant id; repeat for a cohort.")
+    ] = None,
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Spend, PRs, cost per PR and retries per project. Read-only."""
+    import dataclasses
+    import json
+
+    from minions.launch.load import load_report_inputs
+    from minions.launch.report import build_report, render_text
+
+    reports = build_report(**load_report_inputs(tenant or None, project))
+    if as_json:
+        typer.echo(json.dumps([dataclasses.asdict(r) for r in reports], indent=2, default=str))
+    else:
+        typer.echo(render_text(reports))
+
+
+@launch_app.command("cap")
+def launch_cap() -> None:
+    """The operator's daily cap and today's cohort total. Read-only."""
+    from minions.launch.operator_cap import status
+
+    s = status(use_cache=False)
+    typer.echo(s.line())
+    if s.error:
+        typer.echo(f"could not read the day's total ({s.error})")
+
+
 console = Console()
 
 
@@ -164,10 +355,10 @@ def _load_dotenv() -> None:
 _load_dotenv()
 init_langfuse()  # no-op if LANGFUSE_PUBLIC_KEY/SECRET_KEY not set
 
-# Cost tracking — JSONL log under data/local. Always on; storage is cheap.
-from minions.cost import init_cost_tracking  # noqa: E402
+# Cost tracking uses Postgres when configured, otherwise a local JSONL file.
+from minions.cost import _use_postgres, init_cost_tracking  # noqa: E402
 
-COST_LOG_PATH = REPO_ROOT / "data" / "local" / "cost_log.jsonl"
+COST_LOG_PATH = None if _use_postgres() else REPO_ROOT / "data" / "local" / "cost_log.jsonl"
 BUDGET_NOTIFICATIONS_PATH = REPO_ROOT / "data" / "local" / "budget_notifications.json"
 ACTIVITY_LOG_PATH = REPO_ROOT / "data" / "local" / "activity.jsonl"
 ENGINEER_RUNS_PATH = REPO_ROOT / "data" / "local" / "engineer_runs.json"
@@ -176,6 +367,7 @@ QUESTIONS_PATH = REPO_ROOT / "data" / "local" / "questions.json"
 AGILE_PATH = REPO_ROOT / "data" / "local" / "agile.json"
 INTERVIEWS_PATH = REPO_ROOT / "data" / "local" / "interviews.json"
 SPRINTS_PATH = REPO_ROOT / "data" / "local" / "sprints.json"
+CLONE_HEALTH_PATH = REPO_ROOT / "data" / "local" / "clone_health.json"
 TASKS_PATH = REPO_ROOT / "data" / "local" / "tasks.json"
 AGENT_MEMORY_PATH = REPO_ROOT / "data" / "local" / "agent_memory.json"
 AGENT_LEARNING_PATH = REPO_ROOT / "data" / "local" / "agent_learning.json"
@@ -187,13 +379,207 @@ _set_activity_log_path(ACTIVITY_LOG_PATH, force_jsonl=False)
 
 
 if TYPE_CHECKING:
+    import datetime as _dt
+
     from minions.approval.store_factory import DecisionStoreLike
+    from minions.incidents.issue import IssueTracker
+    from minions.initiative.run import InitiativeReport
+    from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
 def _store() -> DecisionStoreLike:
     from minions.approval.store_factory import make_decision_store
 
     return make_decision_store(DECISION_STORE_PATH)
+
+
+def _sprint_audit_store() -> object | None:
+    """The sprint audit store for planning, or None when it can't be opened."""
+    try:
+        from minions.sprint_audit.store_factory import make_sprint_audit_store
+
+        return make_sprint_audit_store()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _goal_deps(m: Any, tid: str, *, live: bool) -> Any:
+    """Sprint goal settling for one project (ten-sprint-plan D5). Without
+    ``live`` there is no model call: a dry run says what it would do."""
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.direction.store_factory import make_direction_store
+    from minions.direction.wiring import seat_call
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.goals.wiring import goal_deps, transcript_recorder
+    from minions.questions.store_factory import make_question_store
+    from minions.settings.store_factory import make_settings_store
+    from minions.transcripts.store_factory import make_transcript_store
+
+    store = _store()
+    return goal_deps(
+        manifest=m,
+        tenant_id=tid,
+        decisions=store.list_all,
+        settings=make_settings_store(),
+        directions=make_direction_store(),
+        dossiers=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        audits=_sprint_audit_store(),
+        runs=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        questions=make_question_store(QUESTIONS_PATH),
+        call=seat_call(tenant_id=tid, project=m.name) if live else None,
+        record_turns=transcript_recorder(tid, make_transcript_store(CREW_TRANSCRIPTS_PATH)),
+    )
+
+
+def _goal_settler(*, live: bool) -> Any:
+    """What weekly planning calls for a sprint's settled goal (ten-sprint-plan
+    D6). Not live: no model call, so an unanswered goal is not settled."""
+    from datetime import UTC, datetime
+
+    from minions.goals.settle import goal_for_planning
+
+    def settle(m: Any, sprint: int) -> Any:
+        tid = str(m.tenant_id or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+        if not tid:
+            return None
+        return goal_for_planning(
+            m.name, sprint, _goal_deps(m, tid, live=live),
+            now=datetime.now(tz=UTC), dry_run=not live,
+        )  # fmt: skip
+
+    return settle
+
+
+def _ensure_next_goals(keys: list[str]) -> None:
+    """After a scrum: draft and ask the next sprint's goal where it is due.
+    Never raises; a failure leaves the sprint to plan without a goal."""
+    from datetime import UTC, datetime
+
+    from minions.config.portfolio_per_tenant import load_tenant_manifests
+    from minions.goals.settle import ensure_next_goal
+
+    try:
+        manifests = load_tenant_manifests()
+    except Exception as e:  # noqa: BLE001
+        rprint(f"[yellow]Sprint goals skipped:[/yellow] {type(e).__name__}: {e}")
+        return
+    for key in keys:
+        m = manifests.get(key)
+        if m is None or not m.tenant_id:
+            continue
+        try:
+            out = ensure_next_goal(
+                m.name, _goal_deps(m, str(m.tenant_id), live=True),
+                now=datetime.now(tz=UTC), dry_run=False,
+            )  # fmt: skip
+            rprint(f"[dim]Sprint goal for {m.name}: {out}[/dim]")
+        except Exception as e:  # noqa: BLE001 - the scrum job already succeeded
+            rprint(f"[yellow]Sprint goal for {m.name} failed:[/yellow] {type(e).__name__}: {e}")
+
+
+context_app = typer.Typer(
+    help="The crew's shared context for a project (crew-context).", no_args_is_help=True
+)
+app.add_typer(context_app, name="context")
+
+
+@context_app.command("show")
+def context_show(
+    project: str,
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (tenant projects)."),
+) -> None:
+    """Print the context every crew agent reads for PROJECT. Reads only: no model call."""
+    from minions.crew_context.build import context_for
+    from minions.crew_context.model import render
+
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    typer.echo(render(context_for(m)))
+
+
+engineer_app = typer.Typer(
+    help="What the engineer seats learn from their reviews (engineer-learning).",
+    no_args_is_help=True,
+)
+app.add_typer(engineer_app, name="engineer")
+
+
+@engineer_app.command("guidance")
+def engineer_guidance(
+    seat: str = typer.Argument(
+        ..., help="The engineer seat, e.g. engineer@Demo or engineer@Demo#1"
+    ),
+) -> None:
+    """The lines SEAT's prompt carries from its recent reviews. Reads only: no model call."""
+    from minions.learning.reviews import (
+        WINDOW,
+        guidance_for,
+        measured,
+        reviewed_prs,
+        seat_reviews,
+    )
+    from minions.learning.store_factory import make_agent_learning_store
+
+    reviews = seat_reviews(seat, make_agent_learning_store(AGENT_LEARNING_PATH))
+    prs = len(reviewed_prs(reviews))
+    lines = guidance_for(reviews)
+    typer.echo(f"{seat}: {prs} reviewed PR(s); guidance looks at the last {WINDOW}.")
+    if not lines:
+        typer.echo("No theme was raised on two or more of them, so the prompt adds nothing.")
+    for g in lines:
+        typer.echo(f"- {g.text()}")
+    effects = measured(reviews)
+    if effects:
+        typer.echo("\nBefore and since each line first appeared:")
+    for e in effects:
+        typer.echo(
+            f"- {e.theme}: raised on {e.before} of {e.before_prs} PR(s) before; "
+            f"{e.since} of {e.since_prs} since"
+        )
+
+
+@direction_app.command("next-goal")
+def direction_next_goal(
+    project: str,
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (tenant projects)."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Draft the next sprint's goal and ask the owner (ten-sprint-plan D5).
+    Dry run by default: no model call, no question."""
+    from datetime import UTC, datetime
+
+    from minions.goals.settle import ensure_next_goal
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No tenant: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    out = ensure_next_goal(
+        m.name, _goal_deps(m, tid, live=not dry_run), now=datetime.now(tz=UTC), dry_run=dry_run
+    )
+    typer.echo(f"{m.name}: {out}")
+
+
+def _alert_operator(subject: str, body: str) -> None:
+    """Machinery failures go to the platform operator, never a project owner
+    (run-records D4). The operator is the portfolio owner the notifier mails."""
+    _notifier().notify_text(subject=subject, body=body)
 
 
 def _notifier() -> Notifier:
@@ -211,9 +597,39 @@ def _notifier() -> Notifier:
             rprint(f"[red]MINIONS_NOTIFIER=gmail but no gmail-app-password secret:[/red] {e}")
             rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
             return ConsoleNotifier()
-        portfolio = load_portfolio_config(CONFIG_PATH)
-        return GmailNotifier(smtp_user=portfolio.owner, smtp_password=password)
+        from minions.notify.operator import OWNER_ENV, operator_email
+
+        address = operator_email(CONFIG_PATH)
+        if address is None:
+            rprint(
+                f"[red]MINIONS_NOTIFIER=gmail but the portfolio owner is a placeholder "
+                f"and {OWNER_ENV} is not set.[/red]"
+            )
+            rprint("[dim]Falling back to ConsoleNotifier for this run.[/dim]")
+            return ConsoleNotifier()
+        return GmailNotifier(smtp_user=address, smtp_password=password)
     return ConsoleNotifier()
+
+
+def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
+    """Email a tenant's owner (Site Sentry, #262 D5).
+
+    Same notifier as the sprint-proposal email, addressed to the tenant's own
+    email from Clerk. Unlike the proposal email there is no fallback to the
+    operator: a tenant's site details only go to that tenant, so a missing
+    address raises and the caller records ``notification_failed``.
+    """
+    from minions.notify.clerk_users import get_tenant_email
+
+    email = get_tenant_email(str(tenant_id))
+    if not email:
+        raise RuntimeError("no email address on file for this workspace's owner")
+    notifier = _notifier()
+    if isinstance(notifier, GmailNotifier):
+        notifier = GmailNotifier(
+            smtp_user=notifier.smtp_user, smtp_password=notifier.smtp_password, recipient=email
+        )
+    notifier.notify_text(subject=subject, body=body)
 
 
 def _resolve_project(name: str, manifests: dict[str, Manifest]) -> Manifest:
@@ -292,7 +708,7 @@ def org() -> None:
 
     table = Table(title="Minions Org Topology (v0 frugal)", show_lines=False)
     table.add_column("Layer", style="bold")
-    table.add_column("Role")
+    table.add_column("Role", no_wrap=True)
     table.add_column("Name", style="green")
     table.add_column("Project")
     table.add_column("Tier", style="cyan")
@@ -308,15 +724,50 @@ def org() -> None:
     for agent in build_shared_agents(portfolio, AUDIT, "v0_frugal"):
         table.add_row("Audit", agent.role.value, agent.display_name or "—", "—", agent.tier.value)
     for project_name, manifest in manifests.items():
+        # One row per (role, tier) so a 5-engineer project isn't five near-identical lines.
+        grouped: dict[tuple[str, str], list[str]] = {}
         for agent in build_project_agents(manifest, manifest.cadence_profile):
-            table.add_row(
-                "Project",
-                agent.role.value,
-                agent.display_name or "—",
-                project_name,
-                agent.tier.value,
+            grouped.setdefault((agent.role.value, agent.tier.value), []).append(
+                agent.display_name or "—"
             )
+        for (role, tier), names in grouped.items():
+            table.add_row("Project", role, ", ".join(names), project_name, tier)
     console.print(table)
+
+
+@projects_app.command("add")
+def projects_add(
+    repo: str = typer.Argument(..., help="GitHub repo as owner/name."),
+    name: str | None = typer.Option(None, "--name", help="Project name (default: repo name)."),
+    owner: str = typer.Option("you@example.com", "--owner", help="Owner email for approvals."),
+    path: str | None = typer.Option(None, "--path", help="Local checkout path (optional)."),
+    branch: str = typer.Option("main", "--branch", help="Default branch."),
+    budget: float = typer.Option(4.0, "--budget", help="Monthly budget in USD."),
+) -> None:
+    """Scaffold projects/<name>.yaml for one of your repos."""
+    from minions.onboarding.scaffold import build_manifest_dict, write_manifest
+
+    try:
+        data = build_manifest_dict(
+            repo,
+            name=name,
+            owner=owner,
+            path=path,
+            default_branch=branch,
+            monthly_budget_usd=budget,
+        )
+        target = write_manifest(PROJECTS_DIR, data)
+    except ValueError as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    except FileExistsError as e:
+        rprint(f"[red]{e} already exists — edit it directly or pick another --name.[/red]")
+        raise typer.Exit(1) from e
+    rprint(f"[green]Created[/green] {target}")
+    rprint(
+        f"Next: [bold]minions check[/bold], then [bold]minions plan {data['name']}[/bold] "
+        "(dry-run) or add [bold]--no-dry-run[/bold] for real planning."
+    )
 
 
 @app.command()
@@ -431,7 +882,10 @@ def implement(
             from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
 
             make_engineer_runs_store(ENGINEER_RUNS_PATH).save(
-                result, project=manifest.name, tenant_id=manifest.tenant_id
+                result,
+                project=manifest.name,
+                tenant_id=manifest.tenant_id,
+                repo=manifest.source.repo,
             )
         except Exception as e:  # noqa: BLE001 — persistence failure must not crash CLI
             rprint(f"[yellow]warning: failed to persist engineer run: {e}[/yellow]")
@@ -546,7 +1000,11 @@ def plan(
     if grounded:
         from minions.dossiers.store_factory import make_dossier_store
 
-        gh = _open_github_client(manifest) if manifest.source.kind == "github" else None
+        gh = (
+            _open_github_client(manifest, required=False)
+            if manifest.source.kind == "github"
+            else None
+        )
         try:
             profile = build_profile(
                 manifest,
@@ -568,7 +1026,17 @@ def plan(
     from minions.crews.planning import PlanningRefusedStaleError
 
     try:
-        decision = run_planning_crew(manifest, dry_run=dry_run, api_key=api_key, profile=profile)
+        from minions.scheduled.weekly_planning import direction_in_use
+        from minions.war_room.priority import live_room_for
+
+        decision = run_planning_crew(
+            manifest,
+            dry_run=dry_run,
+            api_key=api_key,
+            profile=profile,
+            war_room=live_room_for(manifest.name, manifest.tenant_id),
+            direction=direction_in_use(make_direction_store(), manifest),
+        )
     except PlanningRefusedStaleError as refused:
         rprint(
             f"\n[yellow]Planning refused — dossier is very_stale.[/yellow]\n"
@@ -679,7 +1147,8 @@ def dossier_show(
     project: str = typer.Argument(..., help="Project name (case-insensitive)."),
     full: bool = typer.Option(False, "--full", help="Print the full dossier markdown body."),
 ) -> None:
-    """Print the latest merged dossier for a project, with freshness label."""
+    """Print the dossier the crew works from, with freshness label."""
+    from minions.dossiers.accepted import accepted_dossier
     from minions.dossiers.freshness import compute_freshness
     from minions.dossiers.store_factory import make_dossier_store
 
@@ -687,7 +1156,7 @@ def dossier_show(
     manifest = _resolve_project(project, manifests)
     store = make_dossier_store(DOSSIER_DRAFTS_PATH)
 
-    latest = store.latest_merged(manifest.name)
+    latest = accepted_dossier(store, manifest.name)
     if latest is None:
         # Fall back to the most recent draft of any status so the operator sees
         # *something* during the period between first discovery and first merge.
@@ -784,6 +1253,95 @@ def dossier_freshness() -> None:
                 report.reason,
             )
     console.print(table)
+
+
+def _analysis_deps(
+    *,
+    api_key: str | None,
+    cache_dir: Path,
+    token: str | None = None,
+    jobs: Any = None,
+    open_pr: bool = False,
+) -> Any:
+    """Real dependencies for a dossier analysis (dossier-at-onboarding D1, D3)."""
+    from minions.budget import evaluate as evaluate_budget
+    from minions.crews.discoverer import RepoReadings, collect_repo_readings, run_discoverer
+    from minions.dossiers.analysis import AnalysisDeps, owner_answers_for, with_agreements
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.working_tree import resolve_working_tree
+
+    store = make_dossier_store(DOSSIER_DRAFTS_PATH)
+
+    def collect(m: Manifest, root: Path) -> RepoReadings:
+        return with_agreements(
+            collect_repo_readings(m, root),
+            m,
+            gh=_open_github_client(m, required=False),
+            owner_answers=owner_answers_for(store.list_for_project(m.name)),
+        )
+
+    def over_budget(m: Manifest) -> str | None:
+        b = evaluate_budget(m, cost_log_path=COST_LOG_PATH)
+        if b.state != "breach":
+            return None
+        return (
+            f"over the monthly budget ({b.fraction:.0%} of ${b.monthly_cap_usd:.2f}); "
+            "the analysis was not run"
+        )
+
+    def open_and_ask_pr(m: Manifest, draft: Any) -> Any:
+        from minions.dossiers.pr import open_and_ask
+
+        gh = _open_github_client(m, required=True)
+        assert gh is not None
+        with gh:
+            updated, _ = open_and_ask(draft, m, gh=gh, store=_store(), notifier=_notifier())
+        return updated
+
+    return AnalysisDeps(
+        open_pr=open_and_ask_pr if open_pr else None,
+        resolve_tree=lambda m: resolve_working_tree(m, cache_dir=cache_dir, token=token),
+        collect_readings=collect,
+        discover=lambda m, r: run_discoverer(m, api_key=api_key, dry_run=False, readings=r),
+        save_draft=store.save,
+        over_budget=over_budget,
+        jobs=jobs,
+    )
+
+
+@dossier_app.command("analyze")
+def dossier_analyze(
+    project: str = typer.Argument(..., help="Project name from projects/."),
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="Dry run (default) reads the repo; no model call."
+    ),
+) -> None:
+    """Analyse one project's repo and store its dossier draft (dossier-at-onboarding D1).
+
+    The worker runs this as the ``dossier_analysis`` job for tenant projects;
+    here it runs once, for a project in ``projects/``, and queues nothing.
+    """
+    from uuid import UUID
+
+    from minions.dossiers.analysis import run_dossier_analysis
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    m = manifests.get(project)
+    if m is None:
+        rprint(f"[red]No active project named {project!r}.[/red]")
+        raise typer.Exit(1)
+    api_key = None if dry_run else get_anthropic_api_key()
+    outcome = run_dossier_analysis(
+        m,
+        tenant_id=UUID(int=0),
+        project=project,
+        deps=_analysis_deps(api_key=api_key, cache_dir=REPO_ROOT / "data" / "repos"),
+        final_attempt=True,
+        dry_run=dry_run,
+    )
+    console.print(outcome.line())
+    if outcome.status not in ("drafted", "dry_run"):
+        raise typer.Exit(1)
 
 
 @backlog_app.command("propose")
@@ -1336,13 +1894,77 @@ def langfuse_check() -> None:
         raise typer.Exit(1)
 
 
+def _notify_test_tenant(tenant: str) -> None:
+    """The tenant-owner path, with the address kept out of the output (Actions
+    logs of a public repo are public)."""
+    from uuid import UUID
+
+    from minions.notify.clerk_users import get_tenant_email
+
+    try:
+        tenant_id = str(UUID(tenant))
+    except ValueError:
+        rprint("[red]--tenant must be a workspace id (a UUID).[/red]")
+        raise typer.Exit(2) from None
+    if not os.environ.get("CLERK_SECRET_KEY"):
+        rprint(
+            "[red]CLERK_SECRET_KEY is not set, so the owner's address cannot be looked up.[/red]"
+        )
+        raise typer.Exit(1)
+    if not get_tenant_email(tenant_id):
+        rprint("[red]No email address could be resolved for that workspace's owner.[/red]")
+        raise typer.Exit(1)
+    rprint("[bold]Owner address:[/bold] resolved")
+    try:
+        _send_to_tenant(
+            tenant_id,
+            "[minions] Test notification: please ignore",
+            "This checks that the crew can reach you. If you can read it, notices about "
+            "your project will arrive.",
+        )
+    except Exception as e:
+        rprint(f"[red]Send failed:[/red] {type(e).__name__}: {e}")
+        raise typer.Exit(1) from e
+    rprint("[green]✓ Test notification sent to the workspace owner.[/green]")
+
+
 @app.command("notify-test")
-def notify_test() -> None:
+def notify_test(
+    tenant: Annotated[
+        str | None,
+        typer.Option(
+            "--tenant",
+            help="Send through the tenant path instead: look the workspace owner's address "
+            "up in Clerk and email it, as every owner notice does.",
+        ),
+    ] = None,
+    founder: Annotated[
+        bool,
+        typer.Option(
+            "--founder",
+            help="Like --tenant, for the founder workspace named by MINIONS_FOUNDER_TENANT_ID, "
+            "so no workspace id has to be typed or logged.",
+        ),
+    ] = False,
+) -> None:
     """Send a test approval notification — verifies notifier setup end-to-end.
 
     Picks the notifier per ``MINIONS_NOTIFIER``. With Gmail, you should see a
-    real email arrive at the operator address within seconds.
+    real email arrive at the operator address within seconds. With ``--tenant``
+    it goes to that workspace's owner instead, which is the path Site Sentry,
+    autonomy notices and the notifier proof use.
     """
+    if founder:
+        if tenant is not None:
+            rprint("[red]Use --tenant or --founder, not both.[/red]")
+            raise typer.Exit(2)
+        tenant = os.environ.get("MINIONS_FOUNDER_TENANT_ID", "").strip()
+        if not tenant:
+            rprint("[red]MINIONS_FOUNDER_TENANT_ID is not set.[/red]")
+            raise typer.Exit(1)
+    if tenant is not None:
+        _notify_test_tenant(tenant)
+        return
     notifier = _notifier()
     test_decision = Decision(
         project="test",
@@ -1396,7 +2018,13 @@ def secrets_check(
 # =============================================================================
 
 
-def _open_github_client(manifest: Manifest) -> GitHubClient | None:
+def _open_github_client(manifest: Manifest, *, required: bool = True) -> GitHubClient | None:
+    """Open a GitHub client for the manifest's repo.
+
+    With ``required=False`` a missing/unusable token degrades to ``None`` (one
+    yellow line) instead of exiting, so grounding-only callers can carry on
+    ungrounded.
+    """
     if manifest.source.kind != "github":
         rprint(
             f"[yellow]Project {manifest.name} is local-only "
@@ -1417,6 +2045,11 @@ def _open_github_client(manifest: Manifest) -> GitHubClient | None:
         try:
             token = get_installation_token(manifest.tenant_id)
         except Exception as e:  # noqa: BLE001 — surfaced to the operator, not a crash
+            if not required:
+                rprint(
+                    f"[yellow]No GitHub access for {manifest.name} ({e}) — running ungrounded.[/yellow]"
+                )
+                return None
             rprint(
                 f"[red]Could not mint GitHub App installation token for tenant "
                 f"{manifest.tenant_id}:[/red] {e}"
@@ -1427,6 +2060,12 @@ def _open_github_client(manifest: Manifest) -> GitHubClient | None:
     try:
         token = get_github_token()
     except SecretNotFound as e:
+        if not required:
+            rprint(
+                "[yellow]No GitHub token found (set GITHUB_TOKEN or run "
+                "`export GITHUB_TOKEN=$(gh auth token)`) — running ungrounded.[/yellow]"
+            )
+            return None
         rprint(f"[red]Missing GitHub token:[/red] {e}")
         rprint("[dim]Set GITHUB_TOKEN env or create AWS secret minions/github-token.[/dim]")
         raise typer.Exit(1) from e
@@ -1540,6 +2179,8 @@ def cron_weekly(
             raise typer.Exit(1) from e
 
     from minions.config.portfolio import load_portfolio_config
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.repo_health.store_factory import make_clone_health_store
 
     report = run_weekly_planning(
         projects_dir=PROJECTS_DIR,
@@ -1547,7 +2188,12 @@ def cron_weekly(
         notifier=_notifier(),
         api_key=api_key,
         dry_run=dry_run,
-        open_github_client=_open_github_client,
+        baseline_store=make_baseline_store(),
+        direction_store=make_direction_store(),
+        run_store=make_run_store(),
+        settings_store=make_settings_store(),
+        sprint_audit_store=_sprint_audit_store(),
+        open_github_client=lambda m: _open_github_client(m, required=False),
         cost_log_path=COST_LOG_PATH,
         budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
         portfolio=load_portfolio_config(CONFIG_PATH),
@@ -1557,6 +2203,10 @@ def cron_weekly(
         sprints_path=SPRINTS_PATH,
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        question_outcomes=_question_outcomes,
+        settle_goal=_goal_settler(live=not dry_run),
+        clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
     )
     rprint(
         f"\n[bold]Weekly planning sweep[/bold] — "
@@ -1568,8 +2218,32 @@ def cron_weekly(
             rprint(f"  [green]✓[/green] {o.project} — decision {str(o.decision_id)[:8]}{extra}")
         elif o.status == "throttled":
             rprint(f"  [yellow]⊘[/yellow] {o.project} — {o.error}")
-        else:
-            rprint(f"  [red]✗[/red] {o.project} — {o.error}")
+    errors: dict[str, list[str]] = {}
+    for o in report.outcomes:
+        if o.status not in ("submitted", "throttled"):
+            errors.setdefault(str(o.error), []).append(o.project)
+    for err, projects in errors.items():
+        rprint(f"  [red]✗[/red] {', '.join(projects)} — {err}")
+    if report.errored:
+        raise typer.Exit(1)
+
+
+def _apply_pending_migrations() -> None:
+    """Apply any unapplied DB migrations before tenant work begins.
+
+    Migrations were previously applied only by the manual
+    ``minions db migrate`` command, which nothing in the Actions or web
+    path ever runs — so fixes that shipped as migrations (0012
+    engineer-runs composite key, 0026 sandbox budget backfill) merged
+    green and silently never took effect against the production
+    database. The runner is forward-only and idempotent, so calling it
+    at the start of every tenant entry point is safe.
+    """
+    from minions.db.migrate import apply_migrations
+
+    applied = apply_migrations()
+    if applied:
+        rprint(f"[dim]Applied DB migrations: {', '.join(applied)}[/dim]")
 
 
 @app.command("bootstrap-tenant")
@@ -1601,7 +2275,10 @@ def bootstrap_tenant(
     from minions.db.connection import connect, tenant_scope
     from minions.dossiers.store_factory import make_dossier_store
     from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_scrum, run_weekly_planning
+
+    _apply_pending_migrations()
 
     with tenant_scope(tenant_id):
         with connect() as conn, conn.cursor() as cur:
@@ -1648,6 +2325,11 @@ def bootstrap_tenant(
             notifier=_notifier(),
             api_key=api_key,
             dry_run=False,
+            baseline_store=make_baseline_store(),
+            direction_store=make_direction_store(),
+            run_store=make_run_store(),
+            settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
             open_github_client=_open_github_client,
             cost_log_path=COST_LOG_PATH,
             budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
@@ -1657,6 +2339,10 @@ def bootstrap_tenant(
             sprints_path=SPRINTS_PATH,
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            question_outcomes=_question_outcomes,
+            settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
         )
         rprint(
             f"\n[bold]Tenant bootstrap[/bold] {tenant_id} — "
@@ -1664,8 +2350,32 @@ def bootstrap_tenant(
         )
         for o in report.outcomes:
             status_icon = "✓" if o.status == "submitted" else "✗"
+            detail = f" — {o.error}" if o.error else ""
             rprint(
-                f"  [{'green' if o.status == 'submitted' else 'red'}]{status_icon}[/] {o.project} — {o.status}"
+                f"  [{'green' if o.status == 'submitted' else 'red'}]{status_icon}[/] "
+                f"{o.project} — {o.status}{detail}"
+            )
+
+        # Close the synthetic bootstrap crew_started events written above:
+        # HQ's live detection keys on run_id, and without a terminal event
+        # the bootstrap agents render as "running" for the full liveness
+        # window even when planning failed instantly (issue #172).
+        outcomes_by_name = {o.project: o for o in report.outcomes}
+        for project in projects:
+            outcome = outcomes_by_name.get(f"{tenant_id}:{project}")
+            failed = outcome is not None and bool(outcome.error)
+            append_activity(
+                ActivityEntry(
+                    timestamp=datetime.now(tz=UTC),
+                    event="crew_failed" if failed else "crew_finished",
+                    run_id=f"bootstrap-{tenant_id}-{project}",
+                    crew="weekly_planning",
+                    project=names_by_slug[project],
+                    decision_id="",
+                    agents=("product_owner", "principal_engineer", "manager"),
+                    error=outcome.error[:200] if failed and outcome and outcome.error else None,
+                    tenant_id=tenant_id,
+                )
             )
 
         scrum_report = run_scrum(
@@ -1681,47 +2391,180 @@ def bootstrap_tenant(
             f"\n[bold]Tenant bootstrap scrum[/bold] {tenant_id} — "
             f"recorded {scrum_report.recorded}, errored {scrum_report.errored}"
         )
-
-
-@app.command("execute-approved-tenant")
-def execute_approved_tenant(
-    tenant_id: str = typer.Option(..., "--tenant", help="Tenant UUID to sweep."),
-) -> None:
-    """One-off, tenant-scoped execute-approved sweep.
-
-    Dispatched by the web app right when a tenant approves a decision (see
-    web/app/api/decisions/[id]/approve/route.ts), so their real draft PR
-    appears within a couple minutes instead of waiting for the founder's own
-    Mon/Wed/Fri shared execute_approved cron.
-    """
-    from minions.agents.memory_store_factory import make_agent_memory_store
-    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
-    from minions.db.connection import connect, tenant_scope
-    from minions.dossiers.store_factory import make_dossier_store
-    from minions.scheduled import run_execute_approved
-    from minions.tasks.store_factory import make_task_store
-
-    with tenant_scope(tenant_id):
-        with connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT project FROM tenant_projects WHERE tenant_id = %s", (tenant_id,))
-            projects = [row[0] for row in cur.fetchall()]
-
-        if not projects:
-            rprint(
-                f"[yellow]Tenant {tenant_id} has no tenant_projects rows — nothing to execute.[/yellow]"
-            )
+        for outcome in scrum_report.outcomes:
+            if outcome.error:
+                rprint(f"  [red]✗[/red] {outcome.project} — {outcome.error}")
+        if report.errored or scrum_report.errored:
             raise typer.Exit(1)
 
-        try:
-            api_key = get_anthropic_api_key()
-        except SecretNotFound as e:
-            rprint(f"[red]Missing API key:[/red] {e}")
-            raise typer.Exit(1) from e
 
-        report = run_execute_approved(
+@app.command("worker")
+def worker(
+    once: bool = typer.Option(
+        False, "--once", help="Drain the jobs due now and exit (the dispatcher.yml runner)."
+    ),
+    worker_id: str | None = typer.Option(
+        None, "--worker-id", help="Name recorded on claimed jobs (default: run id or host-pid)."
+    ),
+    max_seconds: int = typer.Option(
+        1200, "--max-seconds", help="Stop claiming new jobs after this many seconds."
+    ),
+    poll_seconds: int = typer.Option(
+        30, "--poll-seconds", help="Without --once: pause between passes."
+    ),
+    allow_forced_errors: bool = typer.Option(
+        False,
+        "--allow-forced-errors",
+        help="Acceptance testing only: honour payload.force_error. Same as "
+        "MINIONS_ALLOW_FORCED_JOB_ERRORS=1.",
+        hidden=True,
+    ),
+    incident_repo: str | None = typer.Option(
+        None,
+        "--incident-repo",
+        help="owner/repo to file a redacted public issue per incident in "
+        "(self-healing-ops D4). Off when omitted.",
+    ),
+    diagnose_incidents: bool = typer.Option(
+        False,
+        "--diagnose-incidents",
+        help="After each sweep, have the Principal-tier model diagnose one open "
+        "incident against --incident-repo's recent merges (D5). Spends money: "
+        "capped at $2 per incident and $10 a day.",
+    ),
+    fix_incidents: bool = typer.Option(
+        False,
+        "--fix-incidents",
+        help="Propose a fix Decision for each diagnosed incident; once you approve "
+        "one, write the fix and a test, and open a draft PR in --incident-repo only "
+        "if the test fails on main and passes with the fix (D6). You merge it. "
+        "Spends money: capped at $3 per fix and $10 a day.",
+    ),
+    question_sweep: bool = typer.Option(
+        False,
+        "--question-sweep",
+        help="After each pass, run the question deadlines sweep (question-deadlines "
+        "D2): withdraw moot questions, ask the owner, remind at 24 h and 72 h, drop "
+        "unanswered high-risk ones. One email per workspace per sweep; no LLM.",
+    ),
+) -> None:
+    """Run tenant jobs from the queue (tenant control plane, epic #212).
+
+    Each pass applies pending migrations, materializes the next occurrence
+    of every recurring job, reaps jobs from dead workers, and then runs due
+    jobs one at a time. Job failures are recorded on the job (retry, or
+    dead and surfaced in HQ). The exit code is non-zero only when the
+    worker itself cannot run.
+    """
+    import os
+    import socket
+    import time as _time
+    from datetime import datetime
+    from uuid import UUID
+
+    from minions.activity import append as append_activity
+    from minions.agents.memory_store_factory import make_agent_memory_store
+    from minions.agile.store_factory import make_agile_store
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.jobs.models import Job, JobKind
+    from minions.jobs.store_factory import is_durable, make_job_store
+    from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
+    from minions.scheduled import run_execute_approved, run_scrum, run_weekly_planning
+    from minions.scheduled.scheduler import load_scheduler_inputs, materialize_jobs
+    from minions.scheduled.site_sentry import SiteSentryOutcome
+    from minions.scheduled.tenant_execute import list_tenant_projects
+    from minions.scheduled.worker import (
+        JobFailedError,
+        WorkerDeps,
+        in_flight_sprint,
+        make_dossier_analysis_handler,
+        make_execute_handler,
+        make_initiative_handler,
+        make_planning_handler,
+        make_po_judgment_handler,
+        make_pr_review_handler,
+        make_pr_sync_handler,
+        make_progress_summary_handler,
+        make_proposal_check_handler,
+        make_scrum_handler,
+        make_site_sentry_handler,
+        pending_sprint_proposal,
+        planned_by_job,
+        run_worker_once,
+        tenant_execute_lock,
+        tenant_planning_lock,
+    )
+    from minions.sync import sync_pr_status
+    from minions.tasks.store_factory import make_task_store
+
+    store = make_job_store()
+    if not is_durable(store):
+        rprint("[red]No database configured: the worker needs Postgres for the job queue.[/red]")
+        raise typer.Exit(1)
+    _apply_pending_migrations()
+    try:
+        api_key = get_anthropic_api_key()
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
+
+    name = worker_id or (
+        f"gha-{os.environ['GITHUB_RUN_ID']}"
+        if os.environ.get("GITHUB_RUN_ID")
+        else f"{socket.gethostname()}-{os.getpid()}"
+    )
+
+    def _plan(projects: list[str], source_job_id: str) -> object:
+        return run_weekly_planning(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            notifier=_notifier(),
+            api_key=api_key,
+            dry_run=False,
+            baseline_store=make_baseline_store(),
+            direction_store=make_direction_store(),
+            run_store=make_run_store(),
+            settings_store=make_settings_store(),
+            sprint_audit_store=_sprint_audit_store(),
+            open_github_client=_open_github_client,
+            cost_log_path=COST_LOG_PATH,
+            budget_notifications_path=BUDGET_NOTIFICATIONS_PATH,
+            portfolio=load_portfolio_config(CONFIG_PATH),
+            projects=projects,
+            agile_store=make_agile_store(AGILE_PATH),
+            sprints_path=SPRINTS_PATH,
+            memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            question_outcomes=_question_outcomes,
+            source_job_id=source_job_id,
+            settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
+        )
+
+    def _scrum(projects: list[str]) -> object:
+        report = run_scrum(
             projects_dir=PROJECTS_DIR,
             store=_store(),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            agile_store=make_agile_store(AGILE_PATH),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            dry_run=False,
+            projects=projects,
+        )
+        # ten-sprint-plan D5: once a sprint is approved, the PO drafts the next
+        # sprint's goal and asks the owner. Best-effort; never fails the scrum.
+        _ensure_next_goals(projects)
+        return report
+
+    def _execute(projects: list[str]) -> ExecuteApprovedReport:
+        return run_execute_approved(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
             open_github_client=_open_github_client,
             api_key=api_key,
             dry_run=False,
@@ -1729,16 +2572,1126 @@ def execute_approved_tenant(
             task_store=make_task_store(TASKS_PATH),
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
-            projects=[f"{tenant_id}:{p}" for p in projects],
+            projects=projects,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
         )
+
+    def _tenant_projects(tenant_id: object) -> list[str]:
+        return list_tenant_projects(str(tenant_id)).get(str(tenant_id), [])
+
+    def _site_sentry(tenant_id: UUID, project: str) -> str:
+        from minions.sentry.tenant import (
+            find_deployment_via_app,
+            load_tenant_manifest,
+            record_deployment_url,
+            run_tenant_site_sentry,
+        )
+
+        return run_tenant_site_sentry(
+            tenant_id,
+            project,
+            load_manifest=load_tenant_manifest,
+            find_deployment=find_deployment_via_app,
+            record_url=record_deployment_url,
+            on_probe=_site_alert,
+        )
+
+    def _initiative(tenant_id: UUID, project: str) -> str:
+        from minions.sentry.tenant import load_tenant_manifest
+
+        m = load_tenant_manifest(tenant_id, project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {project}")
+        report = _initiative_run([m], ask=True, dry_run=False)
+        (run,) = report.projects
+        if not run.ran:
+            return f"initiative skipped: {run.why_not}"
+        filed = sum(1 for _, r in run.filed if r.outcome in ("started", "proposed"))
+        return (
+            f"initiative: {run.signals} signal(s), {len(run.filed)} proposal(s), "
+            f"{filed} filed, ${run.spent_usd:.3f} reserved"
+        )
+
+    def _dossier_analysis(job: Job) -> object:
+        """dossier-at-onboarding D1: analyse one tenant project's repo."""
+        from minions.dossiers.analysis import run_dossier_analysis
+        from minions.github.app_auth import get_installation_token
+        from minions.sentry.tenant import load_tenant_manifest
+
+        assert job.project is not None  # the handler checks
+        m = load_tenant_manifest(job.tenant_id, job.project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {job.project}")
+        try:
+            token: str | None = get_installation_token(str(job.tenant_id))
+        except Exception:  # noqa: BLE001 - a public repo still clones
+            token = None
+        return run_dossier_analysis(
+            m,
+            tenant_id=job.tenant_id,
+            project=job.project,
+            deps=_analysis_deps(
+                api_key=api_key,
+                cache_dir=REPO_ROOT / "data" / "repos" / str(job.tenant_id),
+                token=token,
+                jobs=store,
+                open_pr=True,
+            ),
+            final_attempt=job.attempts >= job.max_attempts,
+        )
+
+    def _site_deploy_check(tenant_id: UUID, project: str, sha: str) -> str:
+        from minions.activity import append as append_activity
+        from minions.sentry.alerts import (
+            load_alert_state,
+            mark_open_after_deploy,
+            save_alert_state,
+        )
+        from minions.sentry.tenant import (
+            find_merged_pr_via_app,
+            load_tenant_manifest,
+            open_revert_via_app,
+            run_deploy_check,
+        )
+
+        return run_deploy_check(
+            tenant_id,
+            project,
+            sha,
+            load_manifest=load_tenant_manifest,
+            find_merged_pr=find_merged_pr_via_app,
+            open_revert=open_revert_via_app,
+            send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            record=append_activity,
+            mark_open=lambda t, p, at, emailed: mark_open_after_deploy(
+                t, p, at, emailed=emailed, load=load_alert_state, save=save_alert_state
+            ),
+        )
+
+    def _site_alert(
+        tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
+    ) -> str | None:
+        from minions.activity import append as append_activity
+        from minions.sentry.alerts import load_alert_state, save_alert_state, update_alert
+
+        return update_alert(
+            tenant_id,
+            project,
+            url,
+            outcome,
+            now,
+            load=load_alert_state,
+            save=save_alert_state,
+            send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            record=append_activity,
+        )
+
+    def _sync(tenant_id: object) -> object:
+        manifests = {
+            key: m
+            for key, m in load_active_manifests(PROJECTS_DIR).items()
+            if m.tenant_id == str(tenant_id)
+        }
+        return sync_pr_status(
+            store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            manifests=manifests,
+            decision_store=_store(),  # type: ignore[arg-type]
+        )
+
+    def _progress_summary(tenant_id: UUID, project: str) -> str:
+        """project-direction A2: rewrite the project's "what changed" points."""
+        from datetime import UTC, datetime
+
+        from minions.budget import evaluate as evaluate_budget
+        from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+        from minions.progress.llm import summary_call
+        from minions.progress.run import run_progress_summary
+        from minions.progress.store_factory import make_summary_store
+        from minions.sentry.tenant import load_tenant_manifest
+
+        m = load_tenant_manifest(tenant_id, project)
+        if m is None:
+            raise JobFailedError(f"no manifest for {project}")
+        call = None
+        if not evaluate_budget(m).is_throttled:
+            try:
+                call = summary_call(tenant_id=str(tenant_id), project=m.name)
+            except Exception:  # noqa: BLE001 - no model: the fallback writes it
+                call = None
+        return run_progress_summary(
+            run_store=make_run_store(),
+            tenant_id=str(tenant_id),
+            project=m.name,
+            runs=make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(m.name),
+            store=make_summary_store(),
+            gh=_open_github_client(m, required=False),
+            call=call,
+            now=datetime.now(tz=UTC),
+            dry_run=False,
+        )
+
+    def _proposal_check(tenant_id: UUID) -> str:
+        """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
+        from datetime import UTC, datetime
+
+        from minions.activity import ActivityEntry
+        from minions.activity import append as append_activity
+        from minions.crews.plan_grounding import PlanFacts
+        from minions.onboarding import build_profile
+        from minions.scheduled.proposal_lifecycle import (
+            ProposalContext,
+            is_sprint_proposal,
+            new_run_id,
+            run_proposal_lifecycle,
+        )
+        from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, sprint_facts
+
+        tenant = str(tenant_id)
+        store = _store()
+        runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        mine = {
+            (m.tenant_id, m.name): m
+            for m in load_active_manifests(PROJECTS_DIR).values()
+            if m.tenant_id == tenant
+        }
+        pending = [
+            d
+            for d in store.list_by_status(DecisionStatus.PENDING)
+            if d.tenant_id == tenant and is_sprint_proposal(d)
+        ]
+
+        def context_for(d: Decision) -> ProposalContext | None:
+            m = mine.get((tenant, d.project))
+            if m is None:
+                return None
+            gh = _open_github_client(m, required=False)
+            try:
+                profile = build_profile(m, github_client=gh)
+            except Exception:  # noqa: BLE001 - unreadable is unknown, never a withdrawal
+                return None
+            return ProposalContext(
+                profile=profile,
+                ref_lookup=_ref_lookup(gh),
+                facts=PlanFacts(
+                    sprints=sprint_facts(store, m, runs),  # type: ignore[arg-type]
+                    read_file=_file_lookup(gh, m.source.default_branch),
+                ),
+            )
+
+        def record(event: str, d: Decision, extra: dict[str, object]) -> None:
+            append_activity(
+                ActivityEntry(
+                    timestamp=datetime.now(tz=UTC),
+                    event=event,  # type: ignore[arg-type]
+                    run_id=new_run_id(d.project),
+                    crew="proposal_lifecycle",
+                    project=d.project,
+                    decision_id=str(d.id),
+                    agents=(),
+                    tenant_id=tenant,
+                    extra=extra,
+                )
+            )
+
+        result = run_proposal_lifecycle(
+            pending,
+            context_for=context_for,
+            store=store,
+            notify=lambda subject, body: _send_to_tenant(tenant, subject, body),
+            record=record,
+        )
+        return result.line()
+
+    def _budget_ok(manifest: Any) -> bool:
+        # Gate 9: the project's budget is ok and the operator's cap is not reached.
+        from minions.budget import evaluate as evaluate_budget
+        from minions.launch.operator_cap import pause_reason
+
+        return evaluate_budget(manifest).state == "ok" and pause_reason() is None
+
+    def _pr_review(tenant_id: UUID) -> str:
+        from datetime import UTC, datetime
+
+        from minions import activity
+        from minions.activity import append as append_activity
+        from minions.autonomy.act import merge_and_tell
+        from minions.autonomy.conflicts import handle_conflicts
+        from minions.autonomy.consent import notifier_proven
+        from minions.autonomy.gates import autonomy_mode
+        from minions.autonomy.notifier_check import pending as test_pending
+        from minions.autonomy.notifier_check import run_test, save_keys
+        from minions.autonomy.postmerge import watch_merges
+        from minions.autonomy.review import shadow_pass
+        from minions.crews.engineer import branch_has_operator_commits
+        from minions.learning.store_factory import make_agent_learning_store
+        from minions.scheduled import run_pr_review_loop
+
+        runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+        tenant = str(tenant_id)
+        from minions.settings.derive import load_settings, settings_consent
+        from minions.settings.permit import ActionContext, may
+        from minions.settings.store_factory import make_settings_store
+
+        settings_store = make_settings_store()
+
+        def _consent(project: str) -> str:
+            return settings_consent(settings_store, tenant, by_name[project])
+
+        def _operator_commits(gh: Any, branch: str) -> bool | None:
+            try:
+                return bool(branch_has_operator_commits(gh, branch))
+            except Exception:  # noqa: BLE001 - unreadable counts as the owner's
+                return None
+
+        def _mine() -> dict[str, Manifest]:
+            # By project name: a tenant's manifests are keyed "<tenant>:<name>"
+            # and its engineer runs carry the plain name.
+            return {
+                m.name: m
+                for m in load_active_manifests(PROJECTS_DIR).values()
+                if m.tenant_id == tenant
+            }
+
+        # The owner's test notification, if they asked for one (autonomy needs it).
+        for manifest in _mine().values():
+            if test_pending(manifest):
+                run_test(
+                    manifest,
+                    send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                )
+        by_name = _mine()
+        # Review only: allow_merge=False. Merging happens in the autonomy pass
+        # below, behind its gates, never in the review loop.
+        loop = run_pr_review_loop(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=runs,  # type: ignore[arg-type]
+            open_github_client=_open_github_client,
+            api_key=api_key,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            allow_merge=False,
+            tenant_id=tenant,
+            learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
+        )
+
+        def _risk(decision_id: str) -> str:
+            d = _store().get(decision_id)
+            return str(d.risk) if d is not None else "high"
+
+        def _planned(rec: Any) -> list[str] | None:
+            if not rec.task_id:
+                return None
+            from minions.tasks.store_factory import make_task_store
+
+            t = make_task_store(TASKS_PATH).get(rec.task_id)
+            files = (t.payload.get("files") if t is not None else None) or None
+            return [str(f) for f in files] if isinstance(files, list) else None
+
+        def _merges_today(project: str) -> int:
+            start = datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            return sum(
+                1
+                for e in activity.read_events(
+                    ["autonomous_action"], project=project, tenant_id=tenant
+                )
+                if e.timestamp >= start
+                and (e.extra or {}).get("outcome") == "merge"
+                and not (e.extra or {}).get("shadow")
+            )
+
+        def _act(rec: Any, pr: Any, verdict: Any, _files: Any) -> str:
+            m = by_name[rec.project]
+            gh = _open_github_client(m, required=False)
+            if gh is None:
+                raise RuntimeError("no GitHub client")
+            with gh:
+                return merge_and_tell(
+                    tenant_id=tenant,
+                    rec=rec,
+                    pr=pr,
+                    verdict=verdict,
+                    github=gh,
+                    record_activity=append_activity,
+                    notify=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+                    set_notify_failed=lambda failed: save_keys(
+                        tenant,
+                        m.name,
+                        {
+                            "autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat()
+                            if failed
+                            else None
+                        },
+                    ),
+                )
+
+        shadow = shadow_pass(
+            tenant_id=tenant,
+            records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
+            open_github=lambda p: _open_github_client(by_name[p], required=False),
+            planner_risk=_risk,
+            save=runs.update,
+            record_activity=append_activity,
+            mode=autonomy_mode(),
+            budget_ok=lambda p: _budget_ok(by_name[p]),
+            consent=_consent,
+            notifier_verified=lambda p: notifier_proven(by_name[p]),
+            frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+            notify_failed=lambda p: by_name[p].autonomy_notify_failed_at is not None,
+            merges_today=_merges_today,
+            daily_cap=lambda p: by_name[p].autonomy_daily_cap,
+            planned_files=_planned,
+            act=_act,
+            merge_permit=lambda rec, risk: may(
+                load_settings(settings_store, tenant, by_name[rec.project]).settings,
+                "merge_pr",
+                ActionContext(effective_risk=risk),
+            ),
+        )
+        notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
+
+        def _set_failed(project: str) -> Any:
+            return lambda failed: save_keys(
+                tenant,
+                project,
+                {"autonomy_notify_failed_at": datetime.now(tz=UTC).isoformat() if failed else None},
+            )
+
+        def _freeze(project: str, reason: str) -> None:
+            save_keys(
+                tenant,
+                project,
+                {
+                    "autonomy_frozen_at": datetime.now(tz=UTC).isoformat(),
+                    "autonomy_frozen_reason": reason,
+                },
+            )
+
+        def _queue_resolution(rec: Any, risk: str) -> None:
+            from minions.models.decision import Decision, DecisionStatus, DecisionType
+
+            _store().save(
+                Decision(
+                    project=rec.project,
+                    tenant_id=tenant,
+                    type=DecisionType.BUG,
+                    summary=f"Resolve the merge conflict on PR #{rec.pr_number}",
+                    rationale=(
+                        f"{rec.pr_url} conflicts with its base. Low risk, so the crew "
+                        "resolves it in place on the PR's own branch."
+                    ),
+                    diff_or_plan=(
+                        "Merge the base branch into the PR branch, resolve the conflict "
+                        "markers and keep the PR's intent. Push to the same branch."
+                    ),
+                    risk="low",
+                    proposer_role="conflict_resolution",
+                    proposer_agent_id=f"conflict_resolution@{rec.project}",
+                    proposer_display_name="Conflict resolver",
+                    status=DecisionStatus.APPROVED,
+                    priority="p2",
+                    expedited=True,
+                    requested_by_role="autonomy",
+                    resolved_reason="autonomous: low-risk conflict, owner consented",
+                    resolved_at=datetime.now(tz=UTC),
+                    **{
+                        "existing_pr_number": rec.pr_number,
+                        "existing_pr_branch": rec.branch_name,
+                        "conflict_resolution": True,
+                    },
+                )
+            )
+
+        open_prs = [
+            r
+            for r in runs.list_all()
+            if r.tenant_id == tenant and r.project in by_name and r.pr_state in (None, "open")
+        ]
+        conflicts = {"resolve": 0, "would_resolve": 0, "left_for_owner": 0, "errors": 0}
+        for name in sorted({r.project for r in open_prs}):
+            got_c = handle_conflicts(
+                tenant_id=tenant,
+                records=[r for r in open_prs if r.project == name],
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                mode=autonomy_mode(),
+                planner_risk=_risk,
+                consent=_consent,
+                frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+                planned_files=_planned,
+                operator_commits=lambda gh, branch: _operator_commits(gh, branch),
+                queue_resolution=_queue_resolution,
+                save=runs.update,
+                record_activity=append_activity,
+                notify=notify,
+                set_notify_failed=_set_failed(name),
+            )
+            for k, v in got_c.items():
+                conflicts[k] += v
+
+        watched = {"green": 0, "red": 0, "waiting": 0, "unknown": 0}
+        for name, m in by_name.items():
+            got = watch_merges(
+                events=activity.read_events(["autonomous_action"], project=name, tenant_id=tenant),
+                open_github=lambda p: _open_github_client(by_name[p], required=False),
+                record_activity=append_activity,
+                freeze=_freeze,
+                notify=notify,
+                set_notify_failed=_set_failed(m.name),
+            )
+            for k, v in got.items():
+                watched[k] += v
+
+        # dossier-at-onboarding D5: the owner's dossier decisions. Merges only
+        # an approved PR on its asked-about head that changes only the dossier.
+        from collections import Counter
+
+        from minions.dossiers.store_factory import make_dossier_store
+        from minions.scheduled.pr_review_loop import sweep_dossier_prs
+
+        dossier_outcomes = sweep_dossier_prs(
+            [d for d in _store().list_all() if d.tenant_id == tenant and d.project in by_name],
+            open_github=lambda p: _open_github_client(by_name[p], required=False),
+            decision_store=_store(),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            notifier=_notifier(),
+            frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
+        )
+        dossiers = dict(Counter(o.action for o in dossier_outcomes))
+        return (
+            f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
+            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
+        )
+
+    deps = WorkerDeps(
+        store=store,
+        handlers={
+            JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
+            JobKind.WEEKLY_PLANNING: make_planning_handler(
+                run_planning=_plan,
+                pending_proposal=pending_sprint_proposal,
+                already_planned=planned_by_job,
+                in_flight=in_flight_sprint,
+                lock=tenant_planning_lock,
+            ),
+            JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
+            JobKind.EXECUTE_APPROVED: make_execute_handler(
+                tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
+            ),
+            JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+            JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+            JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
+            JobKind.SITE_SENTRY: make_site_sentry_handler(
+                run=_site_sentry, run_deploy=_site_deploy_check
+            ),
+            JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
+            JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
+            JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
+            # #178 D4: a war room re-plans while its sprint is still in flight
+            # (the planner is told what's in flight), but never over a pending
+            # proposal.
+            JobKind.WAR_ROOM_REPLAN: make_planning_handler(
+                run_planning=_plan,
+                pending_proposal=pending_sprint_proposal,
+                already_planned=planned_by_job,
+                in_flight=None,
+                lock=tenant_planning_lock,
+            ),
+        },
+        materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
+        record_activity=append_activity,
+        notifier=_notifier(),
+        allow_forced_errors=allow_forced_errors
+        or os.environ.get("MINIONS_ALLOW_FORCED_JOB_ERRORS") == "1",
+        run_store=make_run_store(),
+    )
+
+    while True:
+        report = run_worker_once(deps, worker_id=name, max_seconds=max_seconds)
+        if report.materialize_error:
+            rprint(f"[yellow]Scheduler error:[/yellow] {report.materialize_error}")
+        for r in report.results:
+            colour = {"succeeded": "green", "retrying": "yellow", "dead": "red"}.get(
+                r.status, "dim"
+            )
+            rprint(
+                f"  [{colour}]{r.status}[/{colour}] {r.kind.value} "
+                f"{r.project or r.tenant_id}" + (f" — {r.detail}" if r.detail else "")
+            )
         rprint(
-            f"\n[bold]Tenant execute-approved[/bold] {tenant_id} — "
+            f"[bold]Worker {name}[/bold]: {len(report.results)} job(s), "
+            f"{report.reaped} reaped"
+            + (" (time budget reached)" if report.stopped_for_time else "")
+        )
+        _run_incident_sweep(incident_repo)
+        if diagnose_incidents:
+            _run_incident_diagnosis(incident_repo)
+        if fix_incidents:
+            _run_incident_fixes(incident_repo)
+        if question_sweep:
+            _run_question_sweep()
+        _run_war_room_sweep()
+        if once:
+            return
+        _time.sleep(poll_seconds)
+
+
+def _run_incident_sweep(incident_repo: str | None = None) -> None:
+    """Notice repeating failures after each worker pass (self-healing-ops D1),
+    and with ``incident_repo`` keep each incident's public issue current (D4).
+
+    Never raises: a broken sweep must not stop jobs from draining. Its own
+    health is watched separately (D1b).
+    """
+    from datetime import UTC, datetime
+
+    from minions.activity import append as append_activity
+    from minions.incidents.sweep import sweep_incidents
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    now = datetime.now(tz=UTC)
+    try:
+        report = sweep_incidents(
+            now,
+            notify=_email,
+            record=append_activity,
+            tracker=_incident_tracker(incident_repo),
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]Incident sweep failed:[/yellow] {type(e).__name__}: {e}")
+        _sweep_heartbeat(now, f"{type(e).__name__}: {e}")
+        return
+    if report is not None:  # None: another run holds the lock and writes its own
+        _sweep_heartbeat(now, None)
+    if report is None:
+        rprint("[dim]Incident sweep: another run holds the lock[/dim]")
+    elif report.changed:
+        rprint(
+            f"[bold]Incidents[/bold]: {len(report.opened)} opened, "
+            f"{len(report.updated)} updated, {len(report.regressed)} regressed, "
+            f"{len(report.resolved)} resolved"
+        )
+    if report is not None and report.lessons:
+        rprint(f"[bold]Incident lessons[/bold]: {len(report.lessons)} recorded")
+    if report is not None and report.issues is not None:
+        issues = report.issues
+        if issues.filed or issues.commented or issues.failed:
+            rprint(
+                f"[bold]Incident issues[/bold]: {len(issues.filed)} filed, "
+                f"{len(issues.commented)} updated, {len(issues.failed)} failed"
+            )
+
+
+def _question_send(tenant_id: str, subject: str, body: str) -> None:
+    """Question email: the founder's go to the operator; a tenant's only ever
+    to that tenant's own owner."""
+    if tenant_id == (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""):
+        _notifier().notify_text(subject=subject, body=body)
+    else:
+        _send_to_tenant(tenant_id, subject, body)
+
+
+def _queue_judgment(tenant_id: str, question: Any) -> None:
+    """Queue the PO's judged meeting for one question (question-deadlines D4)."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.jobs.models import Job, JobKind, po_judgment_key
+    from minions.jobs.store_factory import make_job_store
+
+    make_job_store().enqueue(
+        Job(
+            tenant_id=UUID(tenant_id),
+            project=question.project,
+            kind=JobKind.PO_JUDGMENT,
+            run_at=datetime.now(tz=UTC),
+            dedupe_key=po_judgment_key(tenant_id, question.id, question.authority or "po"),
+            payload={"question_id": str(question.id)},
+        )
+    )
+
+
+def _question_outcomes(manifest: Manifest) -> list[Any]:
+    """Settled questions for one project, read with its own tenant id
+    (question-deadlines D5b). The founder's projects carry none, so they use
+    MINIONS_FOUNDER_TENANT_ID; without it there is nothing safe to read."""
+    from minions.db.connection import has_database_url
+    from minions.questions.outcomes import read_outcomes
+
+    tenant = manifest.tenant_id or os.environ.get("MINIONS_FOUNDER_TENANT_ID")
+    if not tenant or not has_database_url():
+        return []
+    return read_outcomes(str(tenant), manifest.name)
+
+
+_CORRECTION_SOURCE = "question_override"
+_PATTERN_SOURCE = "question_decision"
+
+
+def _question_learning(tenant_id: str, question: Any, kind: str) -> None:
+    """The PO's learning note from one meeting outcome (question-deadlines
+    D5b), written under the question's own tenant."""
+    from minions.db.connection import tenant_scope
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.models.learning import AgentLearningRecord
+    from minions.questions.judgment import correction_fact, pattern_fact
+
+    correction = kind == "correction"
+    record = AgentLearningRecord(
+        agent_id=f"product_owner@{question.project}",
+        role="product_owner",
+        project=question.project,
+        kind="preference" if correction else "product",
+        fact=correction_fact(question) if correction else pattern_fact(question),
+        source_type=_CORRECTION_SOURCE if correction else _PATTERN_SOURCE,
+        source_id=str(question.id),
+        confidence="high" if correction else "medium",
+    )
+    with tenant_scope(tenant_id):
+        make_agent_learning_store(AGENT_LEARNING_PATH).save(record)
+
+
+def _question_corrections(question: Any) -> list[str]:
+    """The owner's past overrides in this project, newest first. Runs inside
+    the job's tenant scope."""
+    from minions.learning.store_factory import make_agent_learning_store
+
+    try:
+        records = make_agent_learning_store(AGENT_LEARNING_PATH).list_relevant(
+            role="product_owner", project=question.project, kind="preference", limit=200,
+            include_global=False,
+        )  # fmt: skip
+    except Exception:  # noqa: BLE001 - learning is best-effort
+        return []
+    mine = [r for r in records if r.source_type == _CORRECTION_SOURCE]
+    mine.sort(key=lambda r: r.created_at, reverse=True)
+    return [r.fact for r in mine[:10]]
+
+
+def _po_judgment(tenant_id: Any, question_id: str) -> str:
+    """Run one judged meeting inside the job's tenant scope (D4)."""
+    from datetime import UTC, datetime
+
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.questions import make_question_store
+    from minions.questions.judgment import (
+        JudgmentDeps,
+        free_tier_allowed,
+        project_state,
+        run_judgment,
+        seat_call,
+        spent_today_sql,
+        transcript_recorder,
+        worst_case_usd,
+    )
+
+    tid = str(tenant_id)
+    founder = tid == (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "")
+    store = make_question_store(QUESTIONS_PATH)
+    q = store.get(question_id)
+    project = q.project if q is not None else ""
+
+    def _state(question: Any) -> str:
+        try:
+            runs = make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(question.project)
+        except Exception:  # noqa: BLE001 - state is best-effort
+            runs = []
+        try:
+            decisions = _store().list_all()
+        except Exception:  # noqa: BLE001
+            decisions = []
+        return project_state(
+            question, tenant_id=tid, questions=store.list_all(), decisions=decisions, runs=runs
+        )
+
+    deps = JudgmentDeps(
+        get=store.get,
+        save=store.save,
+        state_for=_state,
+        call=seat_call(
+            tenant_id=tid,
+            project=project,
+            question_id=question_id,
+            allow_free=free_tier_allowed(founder),
+        ),  # fmt: skip
+        worst_case_usd=worst_case_usd,
+        spent_today=spent_today_sql,
+        send=lambda subject, body: _question_send(tid, subject, body),
+        record_turns=transcript_recorder(tid),
+        corrections_for=_question_corrections,
+    )
+    return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
+
+
+def _run_question_sweep() -> None:
+    """Question deadlines after each worker pass (question-deadlines D2).
+
+    Never raises: a broken sweep must not stop jobs from draining.
+    """
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.activity import append as append_activity
+    from minions.questions.sweep import github_pr_state, sweep_questions
+
+    decisions = _store()
+
+    def _decision_state(decision_id: UUID) -> str | None:
+        d = decisions.get(decision_id)
+        return d.status.value if d is not None else None
+
+    try:
+        token: str | None = get_github_token(validate=False)
+    except Exception:  # noqa: BLE001 - without a token PR states are unknown, never moot
+        token = None
+    try:
+        report = sweep_questions(
+            datetime.now(tz=UTC),
+            pr_state=github_pr_state(token),
+            decision_state=_decision_state,
+            send=_question_send,
+            record=append_activity,
+            queue_judgment=_queue_judgment,
+            learn=_question_learning,
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]Question sweep failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if report is None or not (report.changed or report.errors or report.judgment_due):
+        return
+    rprint(
+        f"[bold]Questions[/bold]: {len(report.withdrawn)} withdrawn, {len(report.asked)} asked, "
+        f"{len(report.nudged)} reminded, {len(report.dropped)} dropped, "
+        f"{len(report.judgment_due)} due for the PO, {report.emails} email(s)"
+    )
+    for err in report.errors:
+        rprint(f"  [yellow]{err}[/yellow]")
+
+
+def _enqueue_war_room_replan(room: Any, job_project: str, reason: str) -> None:
+    """Queue a war-room re-plan (#178 D4); the hourly dedupe key makes a
+    second trigger in the same hour a no-op."""
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.jobs.models import Job, JobKind, war_room_replan_key
+    from minions.jobs.store_factory import make_job_store
+
+    now = datetime.now(tz=UTC)
+    make_job_store().enqueue(
+        Job(
+            tenant_id=UUID(str(room.tenant_id)),
+            project=job_project,
+            kind=JobKind.WAR_ROOM_REPLAN,
+            run_at=now,
+            dedupe_key=war_room_replan_key(room.tenant_id, job_project, now),
+            payload={"source": "war_room", "war_room_id": str(room.id), "reason": reason},
+            created_at=now,
+        )
+    )
+
+
+def _run_war_room_sweep() -> None:
+    """War room cadence after each worker pass (#178 D4). Never raises."""
+    from datetime import UTC, datetime
+
+    from minions.war_room.sweep import sweep_war_rooms
+
+    try:
+        report = sweep_war_rooms(
+            datetime.now(tz=UTC),
+            send=_question_send,
+            enqueue_replan=_enqueue_war_room_replan,
+            founder_tenant_id=os.environ.get("MINIONS_FOUNDER_TENANT_ID") or None,
+        )
+    except Exception as e:  # noqa: BLE001 - logged; the worker keeps draining
+        rprint(f"[yellow]War room sweep failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if report is None or not (report.changed or report.errors):
+        return
+    rprint(
+        f"[bold]War rooms[/bold]: {len(report.ended)} ended, {len(report.escalated)} blocker(s) "
+        f"escalated, {len(report.replans)} re-plan(s), {len(report.digests)} digest(s)"
+    )
+    for err in report.errors:
+        rprint(f"  [yellow]{err}[/yellow]")
+
+
+def _run_incident_diagnosis(repo: str | None) -> None:
+    """Diagnose at most one open incident (self-healing-ops D5). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.incidents.diagnosis import (
+        Deps,
+        code_root,
+        diagnose_next,
+        github_candidates,
+        principal_call,
+    )
+    from minions.incidents.store_factory import make_diagnosis_store, make_incident_store
+
+    if not repo:
+        rprint("[yellow]--diagnose-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        call, model = principal_call()
+        rec = diagnose_next(
+            incidents=make_incident_store().list_recent(now - timedelta(days=30)),
+            store=make_diagnosis_store(),
+            deps=Deps(
+                call=call,
+                model=model,
+                candidates=github_candidates(repo, get_github_token()),
+                code_root=code_root(),
+                known=_known_identifiers(),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - diagnosis is best-effort; jobs keep draining
+        rprint(f"[yellow]Incident diagnosis failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident diagnosis[/bold]: {rec.incident_id} -> {rec.state} "
+            f"(attempt {rec.attempts}, ${rec.cost_usd:.2f} reserved)"
+        )
+
+
+def _run_incident_fixes(repo: str | None) -> None:
+    """Propose fixes for diagnosed incidents and run at most one approved fix
+    (self-healing-ops D6). Never raises."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.approval.service import submit_for_approval
+    from minions.approval.store import DecisionStore
+    from minions.incidents.fix import (
+        FixDeps,
+        engineer_call,
+        engineer_open_pr,
+        fix_next,
+        propose_fixes,
+        sandbox_tests,
+    )
+    from minions.incidents.store_factory import (
+        make_diagnosis_store,
+        make_fix_store,
+        make_incident_store,
+    )
+
+    if not repo:
+        rprint("[yellow]--fix-incidents needs --incident-repo; skipped[/yellow]")
+        return
+
+    def _email(subject: str, body: str) -> None:
+        _notifier().notify_text(subject=subject, body=body)
+
+    try:
+        now = datetime.now(tz=UTC)
+        incidents = make_incident_store().list_recent(now - timedelta(days=30))
+        diagnoses, fixes = make_diagnosis_store(), make_fix_store()
+        decisions = _store()
+        notifier = _notifier()
+        proposed = propose_fixes(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            submit=lambda d: submit_for_approval(
+                d, store=cast(DecisionStore, decisions), notifier=notifier
+            ),
+            now=now,
+            notify=_email,
+        )
+        if proposed:
+            rprint(f"[bold]Incident fixes[/bold]: {len(proposed)} proposed for approval")
+        if not fixes.pending():
+            return
+        call, model = engineer_call()
+        token = get_github_token()
+        rec = fix_next(
+            incidents=incidents,
+            diagnoses=diagnoses,
+            fixes=fixes,
+            get_decision=decisions.get,
+            deps=FixDeps(
+                call=call,
+                model=model,
+                repo_root=Path.cwd(),
+                run_tests=sandbox_tests(Path.cwd()),
+                open_pr=engineer_open_pr(repo, token, decisions.save),
+                known=_known_identifiers(),
+            ),
+            now=now,
+            notify=_email,
+        )
+    except Exception as e:  # noqa: BLE001 - fixes are best-effort; jobs keep draining
+        rprint(f"[yellow]Incident fixes failed:[/yellow] {type(e).__name__}: {e}")
+        return
+    if rec is not None:
+        rprint(
+            f"[bold]Incident fix[/bold]: {rec.incident_id} -> {rec.state}"
+            + (f" (PR #{rec.pr_number})" if rec.pr_number else "")
+        )
+
+
+def _known_identifiers() -> list[str]:
+    """Every tenant's identifiers, replaced before evidence reaches a model."""
+    from minions.incidents.sweep import read_tenant_projects
+
+    try:
+        _, known = read_tenant_projects()
+    except Exception as e:  # noqa: BLE001 - the per-impact tenant and project still go
+        rprint(f"[yellow]Tenant identifiers unavailable:[/yellow] {type(e).__name__}: {e}")
+        return []
+    return sorted({k for ids in known.values() for k in ids})
+
+
+def _incident_tracker(repo: str | None) -> IssueTracker | None:
+    """The public issue tracker, or None when off or without a token."""
+    if not repo:
+        return None
+    from minions.incidents.issue import GitHubIssueTracker
+
+    try:
+        return GitHubIssueTracker(repo, get_github_token())
+    except Exception as e:  # noqa: BLE001 - issues are best-effort; the sweep still runs
+        rprint(f"[yellow]Incident issues off this run:[/yellow] {type(e).__name__}: {e}")
+        return None
+
+
+def _sweep_heartbeat(now: _dt.datetime, error: str | None) -> None:
+    """Tell the watchdog the sweep ran (D1b). Never raises."""
+    from minions.incidents.watchdog import SWEEP, record_heartbeat
+
+    try:
+        record_heartbeat(SWEEP, now, error)
+    except Exception as e:  # noqa: BLE001 - the watchdog notices a missing heartbeat
+        rprint(f"[yellow]Sweep heartbeat failed:[/yellow] {type(e).__name__}: {e}")
+
+
+@cron_app.command("ops-watchdog")
+def cron_ops_watchdog() -> None:
+    """Email the operator when the incident sweep or the job queue has stalled.
+
+    Read-only apart from its own heartbeat row; no LLM calls. The hourly
+    founder cron runs ``python -m minions.incidents.watchdog`` (the same
+    check) so it doesn't need the crews installed.
+    """
+    from minions.incidents.watchdog import main as watchdog_main
+
+    raise typer.Exit(watchdog_main())
+
+
+@app.command("execute-approved-tenant")
+def execute_approved_tenant(
+    tenant_id: str | None = typer.Option(None, "--tenant", help="Tenant UUID to sweep."),
+    all_tenants: bool = typer.Option(
+        False, "--all-tenants", help="Sweep every tenant (the hourly backstop)."
+    ),
+    max_runs: int = typer.Option(5, "--max-runs", help="Engineer-run cap per tenant."),
+) -> None:
+    """Tenant-scoped execute-approved sweep, plus a PR-state re-sync.
+
+    ``--tenant``: dispatched by the web app right when a tenant approves a
+    decision (see web/app/api/decisions/[id]/approve/route.ts), so their
+    draft PR appears within a couple of minutes.
+
+    ``--all-tenants``: the hourly backstop (issue #197). It picks up any
+    approval whose dispatch failed or was lost, because the org repo's
+    Mon/Wed/Fri execute sweeps are founder-only.
+    """
+    from minions.agents.memory_store_factory import make_agent_memory_store
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
+    from minions.scheduled import run_execute_approved
+    from minions.scheduled.tenant_execute import list_tenant_projects, run_tenant_execute_sweep
+    from minions.sync import sync_pr_status
+    from minions.tasks.store_factory import make_task_store
+
+    if (tenant_id is None) == (not all_tenants):
+        rprint("[red]Pass exactly one of --tenant <uuid> or --all-tenants.[/red]")
+        raise typer.Exit(2)
+
+    _apply_pending_migrations()
+
+    tenant_projects = list_tenant_projects(tenant_id)
+    if tenant_id is not None and not tenant_projects:
+        rprint(
+            f"[yellow]Tenant {tenant_id} has no tenant_projects rows — nothing to execute.[/yellow]"
+        )
+        raise typer.Exit(1)
+    if not tenant_projects:
+        rprint("[dim]No tenant projects — nothing to sweep.[/dim]")
+        return
+
+    try:
+        api_key = get_anthropic_api_key()
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
+
+    def _execute(projects: list[str]) -> ExecuteApprovedReport:
+        return run_execute_approved(
+            projects_dir=PROJECTS_DIR,
+            store=_store(),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            open_github_client=_open_github_client,
+            api_key=api_key,
+            dry_run=False,
+            cost_log_path=COST_LOG_PATH,
+            max_runs=max_runs,
+            task_store=make_task_store(TASKS_PATH),
+            memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
+            dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+            projects=projects,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            alert_operator=_alert_operator,
+        )
+
+    def _sync_prs(tid: str) -> None:
+        manifests = {
+            key: m for key, m in load_active_manifests(PROJECTS_DIR).items() if m.tenant_id == tid
+        }
+        sync_pr_status(
+            store=make_engineer_runs_store(ENGINEER_RUNS_PATH),  # type: ignore[arg-type]
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            manifests=manifests,
+            decision_store=_store(),  # type: ignore[arg-type]
+        )
+
+    sweep = run_tenant_execute_sweep(tenant_projects, execute=_execute, sync_prs=_sync_prs)
+    for outcome in sweep.outcomes:
+        if outcome.error:
+            rprint(f"[red]Tenant {outcome.tenant_id} failed:[/red] {outcome.error}")
+            continue
+        report = outcome.report
+        if report is None:
+            continue
+        rprint(
+            f"\n[bold]Tenant execute-approved[/bold] {outcome.tenant_id} — "
             f"executed {report.executed}, skipped {report.skipped}, "
             f"throttled {report.throttled}, errored {report.errored}"
         )
         for o in report.outcomes:
             tag = "[green]✓[/green]" if o.status == "executed" else "[dim]⊘[/dim]"
-            rprint(f"  {tag} {o.project} — {o.status}" + (f" {o.pr_url}" if o.pr_url else ""))
+            detail = f" — {o.reason}" if o.reason else ""
+            rprint(
+                f"  {tag} {o.project} — {o.status}" + (f" {o.pr_url}" if o.pr_url else "") + detail
+            )
+        if outcome.pr_sync_error:
+            rprint(f"  [yellow]PR sync failed:[/yellow] {outcome.pr_sync_error}")
+    if sweep.failed:
+        raise typer.Exit(1)
 
 
 @cron_app.command("daily")
@@ -1841,7 +3794,8 @@ def cron_crew_heartbeat() -> None:
 
     report = run_crew_heartbeat(projects_dir=PROJECTS_DIR)
     rprint(
-        f"\n[bold]Crew heartbeat[/bold] — checked_in {report.checked_in}, errored {report.errored}"
+        f"\n[bold]Crew heartbeat[/bold] — checked_in {report.checked_in}, "
+        f"errored {report.errored}, missed {report.missed}"
     )
     for o in report.outcomes:
         tag = "[green]✓[/green]" if o.status == "checked_in" else "[red]✗[/red]"
@@ -1850,6 +3804,11 @@ def cron_crew_heartbeat() -> None:
         if o.error:
             line += f" — {o.error[:80]}"
         rprint(line)
+    for ritual in report.missed_rituals:
+        rprint(
+            f"  [red]![/red] {ritual.project} — missed {ritual.ritual} "
+            f"scheduled for {ritual.expected_at}"
+        )
 
 
 @cron_app.command("scrum")
@@ -1887,6 +3846,27 @@ def cron_scrum(
         rprint(line)
 
 
+def _initiative_scorecard_lines() -> list[str]:
+    """One line per project the crew did (or was stopped from) work on (#337)."""
+    from minions.cost import read_log
+    from minions.initiative.outcomes import scorecard
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.war_room.priority import tenant_for
+
+    store = make_initiative_store()
+    costs = read_log()
+    lines: list[str] = []
+    for m in sorted(load_active_manifests(PROJECTS_DIR).values(), key=lambda m: m.name):
+        tid = tenant_for(m.tenant_id)
+        # A tenant's work goes to the tenant, not into the operator's digest.
+        if tid is None or m.tenant_id is not None:
+            continue
+        card = scorecard(m.name, tid, store, costs)
+        if not card.empty:
+            lines.append(card.line())
+    return lines
+
+
 @cron_app.command("friday")
 def cron_friday(
     send: bool = typer.Option(
@@ -1904,6 +3884,7 @@ def cron_friday(
         week_window_days=days,
         open_github_client=_open_github_client,
         send=send,
+        initiative_lines=_initiative_scorecard_lines,
     )
     rprint(
         f"\n[dim]Pending {report.pending} · approved {report.approved} · "
@@ -2013,6 +3994,191 @@ def cron_post_deploy_verify(
         )
 
 
+def _initiative_run(
+    manifests: list[Manifest], *, ask: bool, dry_run: bool, tree: bool = False
+) -> InitiativeReport:
+    """Build the real dependencies and run crew initiative (#337)."""
+    from datetime import datetime
+
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.initiative.capacity import gather
+    from minions.initiative.collect import CollectContext
+    from minions.initiative.collectors import DEFAULT_COLLECTORS
+    from minions.initiative.outcomes import OutcomeDeps, track_project
+    from minions.initiative.readers import (
+        dossier_reader,
+        health_samples_reader,
+        learning_facts_reader,
+    )
+    from minions.initiative.run import run_initiative
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.initiative.triage import model_for_role, role_call
+    from minions.lanes.store_factory import make_lane_sweep_store
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.models.learning import AgentLearningRecord
+    from minions.tasks.store_factory import make_task_store
+    from minions.war_room.priority import tenant_for
+
+    initiative_store = make_initiative_store()
+    decisions = _store()
+    tasks = make_task_store(TASKS_PATH)
+    runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    dossiers = make_dossier_store(DOSSIER_DRAFTS_PATH)
+    api_key = get_anthropic_api_key() if ask else ""
+
+    def context_for(m: Manifest, tid: str) -> CollectContext:
+        repo_root = None
+        if tree:
+            from minions.working_tree import resolve_working_tree
+
+            repo_root = resolve_working_tree(m, cache_dir=REPO_ROOT / "data" / "repos")
+        return CollectContext(
+            manifest=m,
+            tenant_id=tid,
+            gh=_open_github_client(m, required=False),
+            repo_root=repo_root,
+            health_samples=health_samples_reader(tid, m.name),
+            learning_facts=learning_facts_reader(tid, m.name),
+            dossier_markdown=dossier_reader(dossiers, m.name, tid),
+        )
+
+    learning = make_agent_learning_store(AGENT_LEARNING_PATH)
+    all_runs: list[object] | None = None
+
+    def learn(tid: str, record: AgentLearningRecord) -> None:
+        from minions.db.connection import tenant_scope
+
+        with tenant_scope(tid):
+            learning.save(record)
+
+    def track(m: Manifest, tid: str, now: datetime) -> list[str]:
+        nonlocal all_runs
+        if all_runs is None:
+            all_runs = list(runs.list_all())
+
+        def alert(subject: str, body: str) -> None:
+            if m.tenant_id is not None:
+                _send_to_tenant(m.tenant_id, subject, body)
+            else:
+                _notifier().notify_text(subject=subject, body=body)
+
+        deps = OutcomeDeps(
+            initiative_store=initiative_store,
+            decision_store=decisions,
+            runs=all_runs,
+            learn=learn,
+            alert=alert,
+            gh=_open_github_client(m, required=False),
+        )
+        changes = track_project(m, tid, deps, now=now, dry_run=dry_run)
+        prefix = "would record " if dry_run else ""
+        return [prefix + c.line() for c in changes]
+
+    return run_initiative(
+        manifests,
+        track=track,
+        tenant_for=lambda m: tenant_for(m.tenant_id),
+        capacity_for=lambda m: gather(
+            m,
+            initiative_store=initiative_store,
+            task_store=tasks,
+            decision_store=decisions,
+            engineer_runs_store=runs,
+        ),
+        context_for=context_for,
+        model_for=model_for_role,
+        call_for=(lambda m, tid: role_call(m, tid, api_key=api_key)) if ask else None,
+        collectors=DEFAULT_COLLECTORS,
+        initiative_store=initiative_store,
+        decision_store=decisions,
+        notifier=_notifier(),
+        dry_run=dry_run,
+        # Looking at a lane is not spending or filing: the sweep record is
+        # kept even on a dry run, so HQ can say what was swept and found.
+        lane_store=make_lane_sweep_store(),
+    )
+
+
+@cron_app.command("progress-summary")
+def cron_progress_summary(
+    project: str | None = typer.Option(None, "--project", "-p"),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Rewrite each founder project's "what changed" points after new merges.
+    Tenant projects get this from the job worker. Dry run: no model call, no write."""
+    from datetime import UTC, datetime
+
+    from minions.budget import evaluate as evaluate_budget
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.progress.llm import summary_call
+    from minions.progress.run import run_progress_summary
+    from minions.progress.store_factory import make_summary_store
+
+    tenant = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tenant:
+        typer.echo("MINIONS_FOUNDER_TENANT_ID is not set; nothing to do.")
+        return
+    runs_store = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    for m in load_active_manifests(PROJECTS_DIR).values():
+        if project and m.name != project:
+            continue
+        call = None
+        if not dry_run and not evaluate_budget(m).is_throttled:
+            call = summary_call(tenant_id=tenant, project=m.name)
+        out = run_progress_summary(
+            run_store=make_run_store(),
+            tenant_id=tenant,
+            project=m.name,
+            runs=runs_store.list_by_project(m.name),
+            store=make_summary_store(),
+            gh=_open_github_client(m, required=False),
+            call=call,
+            now=datetime.now(tz=UTC),
+            dry_run=dry_run,
+        )
+        typer.echo(f"{m.name}: {out}")
+
+
+@cron_app.command("initiative")
+def cron_initiative(
+    project: str | None = typer.Option(None, "--project", help="One project (default: all)."),
+    ask: bool = typer.Option(
+        False,
+        "--ask/--no-ask",
+        help="Ask the Manager and Principal Engineer (spends up to "
+        "initiative.max_usd_per_run per project). Files nothing unless --no-dry-run.",
+    ),
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="--no-dry-run asks the models and files proposals."
+    ),
+    tree: bool = typer.Option(
+        False, "--tree/--no-tree", help="Use the working tree too (enables the TODO scan)."
+    ),
+) -> None:
+    """Crew initiative (#337): what the crew could take on by itself.
+
+    Default: a preview. Signals, capacity and what each model call would cost
+    at worst; no model call, nothing filed. ``--ask`` asks the models and shows
+    the proposals with their tiers. ``--no-dry-run`` asks and files them.
+    """
+    manifests = list(load_active_manifests(PROJECTS_DIR).values())
+    if project is not None:
+        manifests = [m for m in manifests if m.name == project]
+        if not manifests:
+            rprint(f"[red]no active project named {project}[/red]")
+            raise typer.Exit(1)
+    ask = ask or not dry_run
+    try:
+        report = _initiative_run(
+            sorted(manifests, key=lambda m: m.name), ask=ask, dry_run=dry_run, tree=tree
+        )
+    except SecretNotFound as e:
+        rprint(f"[red]Missing API key:[/red] {e}")
+        raise typer.Exit(1) from e
+    rprint(report.to_markdown())
+
+
 @cron_app.command("site-sentry")
 def cron_site_sentry(
     dry_run: bool = typer.Option(
@@ -2079,6 +4245,18 @@ def cron_site_sentry(
         color = {"amber": "yellow", "red": "red", "overdue": "red"}.get(r.severity, "yellow")
         when = f"{r.days_until}d" if r.days_until >= 0 else f"{-r.days_until}d overdue"
         rprint(f"  [{color}]⧗[/{color}] {r.project} — {r.kind} '{r.name}' due {r.due} ({when})")
+
+
+@cron_app.command("war-room")
+def cron_war_room() -> None:
+    """War room cadence (#178): end expired rooms, escalate blockers, send digests.
+
+    The worker runs this after every pass; this command is for the founder's
+    org-repo crons, which don't run the tenant worker. Founder re-plans come
+    from the weekly planning cron, not the job queue.
+    """
+    _apply_pending_migrations()
+    _run_war_room_sweep()
 
 
 @cron_app.command("pr-owner-sweep")
@@ -2200,6 +4378,7 @@ def cron_execute_approved(
         task_store=make_task_store(TASKS_PATH),
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
+        alert_operator=_alert_operator,
     )
 
     rprint(
@@ -2243,7 +4422,9 @@ def cron_agent_memory_demote() -> None:
 @questions_app.command("list")
 def list_questions(
     status: str = typer.Option(
-        "open", "--status", help="open / answered / escalated / cancelled / all"
+        "open",
+        "--status",
+        help="open / asked / escalated / answered / decided / dropped / withdrawn / cancelled / all",
     ),
 ) -> None:
     """List Question Records by status."""
@@ -2306,6 +4487,17 @@ def show_question(question_id: str = typer.Argument(...)) -> None:
         rprint(
             f"\n[yellow]Escalated[/yellow] at {q.escalated_at}: {q.escalation_reason or '(no reason given)'}"
         )
+    if q.asked_at:
+        rprint(
+            f"\n[bold]Asked[/bold] {q.asked_at:%Y-%m-%d %H:%M} UTC · reminders sent: {q.nudges_sent}"
+            f" · held by: {q.authority or 'po'}"
+            + (f" · risk: {q.risk} ({q.risk_reason})" if q.risk else "")
+        )
+    if q.decide_at and q.live:
+        then = "dropped" if q.authority == "owner" else "decided by the PO"
+        rprint(f"[bold]Deadline[/bold] {q.decide_at:%Y-%m-%d %H:%M} UTC: {then} unless answered")
+    if q.withdrawn_reason or q.dropped_reason:
+        rprint(f"\n[dim]Closed: {q.withdrawn_reason or q.dropped_reason}[/dim]")
 
 
 @questions_app.command("answer")
@@ -2341,6 +4533,69 @@ def escalate_question_cmd(
         raise typer.Exit(1)
     escalated = escalate_question(matches[0].id, store=store, notifier=_notifier(), reason=reason)
     rprint(f"[yellow]↑ escalated[/yellow] {escalated.id} to operator")
+
+
+@questions_app.command("sweep")
+def sweep_questions_cmd(
+    apply: bool = typer.Option(
+        False, "--apply", help="Send the emails and save. Default: a dry run that changes nothing."
+    ),
+) -> None:
+    """Run the question deadlines sweep once (question-deadlines D2, D8).
+
+    The dry run reads every workspace's live questions and prints what the
+    sweep would do: withdraw, ask, remind, drop, and the emails it would
+    send (one per workspace). Nothing is saved or sent.
+    """
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from minions.db.connection import connect
+    from minions.questions.sweep import (
+        Clocks,
+        github_pr_state,
+        read_live_questions,
+        run_question_sweep,
+    )
+
+    if apply:
+        _run_question_sweep()
+        return
+    decisions = _store()
+
+    def _decision_state(decision_id: UUID) -> str | None:
+        d = decisions.get(decision_id)
+        return d.status.value if d is not None else None
+
+    try:
+        token: str | None = get_github_token(validate=False)
+    except Exception:  # noqa: BLE001 - PR states unknown, never moot
+        token = None
+    emails: list[tuple[str, str, str]] = []
+    with connect() as conn:
+        items = read_live_questions(conn)
+    report = run_question_sweep(
+        items,
+        now=datetime.now(tz=UTC),
+        save=lambda _q: None,
+        pr_state=github_pr_state(token),
+        decision_state=_decision_state,
+        send=lambda t, subj, body: emails.append((t, subj, body)),
+        clocks=Clocks.from_env(),
+    )
+    rprint(
+        f"[bold]Dry run[/bold] over {len(items)} live question(s): "
+        f"{len(report.withdrawn)} withdrawn, {len(report.asked)} asked, "
+        f"{len(report.nudged)} reminded, {len(report.dropped)} dropped, "
+        f"{len(report.judgment_due)} due for the PO"
+    )
+    founder = os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
+    for tenant_id, subject, body in emails:
+        who = "you (founder)" if tenant_id == founder else f"workspace {tenant_id[:8]}…"
+        rprint(f"\n[bold]Email to {who}:[/bold] {subject}")
+        if tenant_id == founder:
+            console.print(body, markup=False, highlight=False)
+    rprint("\n[dim]Nothing was saved or sent. Re-run with --apply to do it.[/dim]")
 
 
 @app.command("ask-pm")
@@ -2805,6 +5060,41 @@ def cron_assign_backlog_tasks() -> None:
         rprint(line)
 
 
+@cron_app.command("blocker-escalation")
+def cron_blocker_escalation() -> None:
+    """Escalate Tasks blocked past a day to the owner (#519).
+
+    A blocked Task files one owner question when its age crosses 24h,
+    re-escalates at growing intervals once the previous question has
+    closed, and withdraws its escalation when the block clears.
+    Machinery-blocked tasks are skipped — the operator was already told.
+    """
+    from minions.questions.store_factory import make_question_store
+    from minions.scheduled import run_blocker_escalation
+    from minions.tasks.store_factory import make_task_store
+
+    report = run_blocker_escalation(
+        task_store=make_task_store(TASKS_PATH),
+        questions_store=make_question_store(QUESTIONS_PATH),
+    )
+    rprint(
+        f"\n[bold]Blocker escalation[/bold] — "
+        f"escalated {report.escalated}, resolved {report.resolved}"
+    )
+    for o in report.outcomes:
+        tag = {
+            "escalated": "[red]![/red]",
+            "resolved": "[green]✓[/green]",
+            "already_escalated": "[dim]·[/dim]",
+            "waiting": "[dim]·[/dim]",
+            "machinery": "[dim]·[/dim]",
+        }[o.status]
+        line = f"  {tag} {o.project} ({o.task_id[:8]}) {o.status}"
+        if o.level:
+            line += f" — level {o.level}"
+        rprint(line)
+
+
 @cron_app.command("branch-sweep")
 def cron_branch_sweep(
     dry_run: bool = typer.Option(
@@ -2924,8 +5214,10 @@ def cron_pr_review_loop(
     from contextlib import suppress
 
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.learning.store_factory import make_agent_learning_store
     from minions.questions.store_factory import make_question_store
     from minions.scheduled import run_pr_review_loop
+    from minions.settings.store_factory import make_settings_store
 
     # When the Anthropic key is available, reviewers run LLM-driven and
     # actually read the diff + prior comments. Without it, the legacy
@@ -2943,6 +5235,8 @@ def cron_pr_review_loop(
         dry_run=dry_run,
         api_key=api_key,
         questions_store=make_question_store(QUESTIONS_PATH),
+        settings_store=make_settings_store(),
+        learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
     )
 
     rprint(
@@ -3082,8 +5376,16 @@ def dashboard(
     ),
 ) -> None:
     """Launch the Streamlit operator dashboard (agents grid, decisions, sprint board)."""
+    import importlib.util
     import subprocess
     import sys
+
+    if importlib.util.find_spec("streamlit") is None:
+        rprint(
+            "[red]The dashboard needs Streamlit.[/red] "
+            'Install it with: [bold]uv pip install -e ".\[dashboard]"[/bold]'
+        )
+        raise typer.Exit(1)
 
     app_path = Path(__file__).parent / "dashboard" / "app.py"
     if not app_path.exists():
@@ -3195,7 +5497,7 @@ def cost_tail(n: int = typer.Option(20, help="Show the last N entries.")) -> Non
     table = Table(title=f"Cost log — last {min(n, len(entries))}")
     table.add_column("When (UTC)")
     table.add_column("Project")
-    table.add_column("Role")
+    table.add_column("Role", no_wrap=True)
     table.add_column("Model")
     table.add_column("In", justify="right")
     table.add_column("Out", justify="right")
@@ -3339,5 +5641,287 @@ def db_backfill() -> None:
         rprint(f"\n[bold]Total:[/bold] {moved} rows backfilled to Postgres.")
 
 
+# ---- War Room mode (openspec war-room-mode, #178) -------------------------------------
+
+
+def _war_room_tenant(tenant: str | None) -> str:
+    """The tenant a war-room command acts for: ``--tenant``, else the founder."""
+    tid = tenant or os.environ.get("MINIONS_FOUNDER_TENANT_ID") or ""
+    if not tid:
+        rprint("[red]no tenant: pass --tenant or set MINIONS_FOUNDER_TENANT_ID[/red]")
+        raise typer.Exit(2)
+    return tid
+
+
+@war_room_app.command("status")
+def war_room_status(
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Show the live war room, if any, and the last few."""
+    from minions.war_room.store_factory import make_war_room_store
+
+    tid = _war_room_tenant(tenant)
+    store = make_war_room_store()
+    live = store.live(tid)
+    if live is None:
+        rprint("No war room is live.")
+    else:
+        rprint(f"[bold red]WAR ROOM[/bold red] on [bold]{live.project}[/bold]: {live.outcome}")
+        rprint(f"  ends {live.ends_at.isoformat()} · declared by {live.declared_by}")
+    for r in store.recent(tid, limit=5):
+        if live is not None and r.id == live.id:
+            continue
+        rprint(
+            f"  [dim]{r.created_at:%Y-%m-%d} {r.project}: {r.outcome} ({r.end_reason or r.status})[/dim]"
+        )
+
+
+@war_room_app.command("declare")
+def war_room_declare(
+    project: str = typer.Argument(..., help="Project the push is on."),
+    outcome: str = typer.Option(..., "--outcome", help="One line: what done looks like."),
+    hours: float = typer.Option(48, "--hours", help="Time box in hours (max 168)."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+    by: str = typer.Option("operator", "--by", help="Who declared it, for the record."),
+) -> None:
+    """Declare a war room on one project. Refused while another is live."""
+    from minions.war_room.models import WarRoom, WarRoomError, time_box_end
+    from minions.war_room.store_factory import make_war_room_store
+
+    tid = _war_room_tenant(tenant)
+    try:
+        room = WarRoom(
+            tenant_id=tid, project=project, outcome=outcome,
+            ends_at=time_box_end(hours), declared_by=by,
+        )  # fmt: skip
+        make_war_room_store().declare(room)
+    except (WarRoomError, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    rprint(f"[bold red]WAR ROOM[/bold red] declared on {project} until {room.ends_at.isoformat()}")
+
+
+@war_room_app.command("end")
+def war_room_end(
+    reason: str = typer.Option("ended by the owner", "--reason"),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """End the live war room; the weekly cadence resumes."""
+    from minions.war_room.store_factory import make_war_room_store
+
+    ended = make_war_room_store().end(_war_room_tenant(tenant), reason)
+    if ended is None:
+        rprint("No war room was active.")
+        return
+    rprint(f"War room on {ended.project} ended: {reason}")
+
+
+@initiative_app.command("capacity")
+def initiative_capacity(
+    project: str | None = typer.Argument(None, help="One project (default: all)."),
+) -> None:
+    """Which projects have room for the crew to take on work by itself. No LLM calls."""
+    from minions.approval.store_factory import make_decision_store
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.initiative.capacity import gather, kill_switch_on
+    from minions.initiative.store_factory import make_initiative_store
+    from minions.tasks.store_factory import make_task_store
+
+    if kill_switch_on():
+        rprint("[yellow]MINIONS_INITIATIVE is off: initiative is stopped everywhere.[/yellow]")
+    manifests = load_active_manifests(PROJECTS_DIR)
+    if project is not None:
+        manifests = {k: m for k, m in manifests.items() if m.name == project}
+        if not manifests:
+            rprint(f"[red]no active project named {project}[/red]")
+            raise typer.Exit(1)
+    store = make_initiative_store()
+    tasks = make_task_store(TASKS_PATH)
+    decisions = make_decision_store(DECISION_STORE_PATH)
+    runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
+    for _, m in sorted(manifests.items()):
+        cap = gather(
+            m,
+            initiative_store=store,
+            task_store=tasks,
+            decision_store=decisions,
+            engineer_runs_store=runs,
+        )
+        mark = "[green]✓[/green]" if cap.has_capacity else "[dim]·[/dim]"
+        rprint(f"{mark} [bold]{m.name}[/bold] — {cap.summary()}")
+
+
+@initiative_app.command("pause")
+def initiative_pause(
+    project: str = typer.Argument(..., help="Project to pause initiative on."),
+    reason: str = typer.Option(..., "--reason", help="Why, for the record."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Stop the crew taking on work by itself on one project."""
+    from minions.initiative.models import InitiativePause
+    from minions.initiative.store_factory import make_initiative_store
+
+    tid = _war_room_tenant(tenant)
+    make_initiative_store().pause(InitiativePause(tenant_id=tid, project=project, reason=reason))
+    rprint(f"Initiative paused on {project}: {reason}")
+
+
+@initiative_app.command("resume")
+def initiative_resume(
+    project: str = typer.Argument(..., help="Project to resume initiative on."),
+    tenant: str | None = typer.Option(None, "--tenant", help="Tenant id (default: founder)."),
+) -> None:
+    """Let the crew take on work by itself again on one project."""
+    from minions.initiative.store_factory import make_initiative_store
+
+    if make_initiative_store().resume(_war_room_tenant(tenant), project):
+        rprint(f"Initiative resumed on {project}.")
+    else:
+        rprint(f"Initiative was not paused on {project}.")
+
+
+@initiative_app.command("eval")
+def initiative_eval(
+    ask: bool = typer.Option(
+        False,
+        "--ask/--no-ask",
+        help="Run the real Manager and Principal Engineer on every case "
+        "(about $0.03 a case). Default: replay each case's reference reply, no model call.",
+    ),
+    case: str | None = typer.Option(None, "--case", help="One case id."),
+) -> None:
+    """Score initiative triage on the labelled cases (#337 task 4.4).
+
+    Precision (grounded and labelled proposals over all proposals) must be at
+    least 70%, and nothing on a protected path may be tiered auto.
+    """
+    from minions.initiative.evals import TENANT, _manifest, load_cases, run_eval
+    from minions.initiative.triage import role_call
+
+    cases = load_cases()
+    if case is not None:
+        cases = [c for c in cases if c.id == case]
+        if not cases:
+            rprint(f"[red]no eval case named {case}[/red]")
+            raise typer.Exit(1)
+    call_for = None
+    if ask:
+        try:
+            call = role_call(_manifest(), TENANT, api_key=get_anthropic_api_key())
+        except SecretNotFound as e:
+            rprint(f"[red]Missing API key:[/red] {e}")
+            raise typer.Exit(1) from e
+
+        def call_for(_case: object) -> object:
+            return call
+
+    report = run_eval(cases, call_for=call_for)
+    rprint(report.to_markdown())
+    if not report.passed:
+        raise typer.Exit(1)
+
+
+@initiative_app.command("signals")
+def initiative_signals(
+    project: str = typer.Argument(..., help="Project to collect signals for."),
+    tree: bool = typer.Option(
+        False, "--tree/--no-tree", help="Clone or use the working tree (enables the TODO scan)."
+    ),
+    checks: bool = typer.Option(
+        False,
+        "--checks/--no-checks",
+        help="Also run the project's install, typecheck and lint (slow; needs --tree).",
+    ),
+) -> None:
+    """Collect initiative signals for one project. Read-only: no LLM calls, no writes."""
+    from minions.dossiers.store_factory import make_dossier_store
+    from minions.initiative.collect import CollectContext, collect_signals
+    from minions.initiative.collectors import DEFAULT_COLLECTORS
+    from minions.initiative.readers import (
+        dossier_reader,
+        health_samples_reader,
+        learning_facts_reader,
+    )
+    from minions.war_room.priority import tenant_for
+
+    manifests = [m for m in load_active_manifests(PROJECTS_DIR).values() if m.name == project]
+    if not manifests:
+        rprint(f"[red]no active project named {project}[/red]")
+        raise typer.Exit(1)
+    if len(manifests) > 1:
+        rprint(f"[red]{project} names more than one tenant's project; be specific[/red]")
+        raise typer.Exit(1)
+    m = manifests[0]
+    tid = tenant_for(m.tenant_id)
+    if tid is None:
+        rprint("[red]no tenant: set MINIONS_FOUNDER_TENANT_ID[/red]")
+        raise typer.Exit(2)
+    repo_root = None
+    if tree or checks:
+        from minions.working_tree import resolve_working_tree
+
+        repo_root = resolve_working_tree(m, cache_dir=REPO_ROOT / "data" / "repos")
+    run_checks = None
+    if checks and repo_root is not None:
+        from minions.preflight.runner import run_checks as _run_checks
+
+        root = repo_root
+
+        def run_checks() -> object:
+            return _run_checks(manifest=m, repo_clone=root)
+
+    ctx = CollectContext(
+        manifest=m,
+        tenant_id=tid,
+        gh=_open_github_client(m, required=False),
+        repo_root=repo_root,
+        health_samples=health_samples_reader(tid, m.name),
+        learning_facts=learning_facts_reader(tid, m.name),
+        dossier_markdown=dossier_reader(make_dossier_store(DOSSIER_DRAFTS_PATH), m.name, tid),
+        run_checks=run_checks,  # type: ignore[arg-type]
+    )
+    result = collect_signals(ctx, DEFAULT_COLLECTORS)
+    for s in sorted(result.signals, key=lambda s: (-s.strength, s.source)):
+        rprint(f"[bold]{s.source}[/bold] ({s.strength:.1f}) {s.title}")
+        for e in s.evidence[:3]:
+            quote = f" — {e.quote}" if e.quote else ""
+            rprint(f"    [dim]{e.id} {e.kind} {e.ref}{quote}[/dim]")
+    rprint("")
+    for r in result.reports:
+        state = r.error or (f"skipped: {r.skipped}" if r.skipped else f"{r.signals} signal(s)")
+        rprint(f"[dim]{r.name}: {state} ({r.seconds:g}s)[/dim]")
+
+
 if __name__ == "__main__":
     app()
+
+
+@settings_app.command("backfill")
+def settings_backfill(
+    dry_run: bool = typer.Option(
+        True, "--dry-run/--no-dry-run", help="Report only (default). --no-dry-run writes."
+    ),
+) -> None:
+    """Write each project's settings from its manifest, once (project-settings D6).
+
+    Projects that already have settings are left alone. Founder projects get
+    crew merges for low and medium risk: high-risk PRs then come to the owner.
+    Prints counts only, never project names.
+    """
+    from minions.settings.backfill import run_backfill
+
+    founder = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None
+    report = run_backfill(
+        load_active_manifests(PROJECTS_DIR).values(),
+        make_settings_store(),
+        founder_tenant_id=founder,
+        dry_run=dry_run,
+    )
+    for line in report.lines():
+        typer.echo(line)
+    for err in report.errors[:5]:
+        typer.echo(f"  error: {err}", err=True)
+    if not founder:
+        typer.echo("  note: MINIONS_FOUNDER_TENANT_ID is unset, so founder projects were skipped.")
+    if report.errors:
+        raise typer.Exit(1)

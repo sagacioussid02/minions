@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel
 
 from minions.activity import ActivityEntry, append
+from minions.agile.pr_refs import pr_refs
 from minions.approval.service import submit_for_approval
 from minions.crews.devils_advocate import attach_critique, should_critique
 from minions.crews.portfolio_review import assemble_inputs
@@ -120,7 +121,7 @@ def run_monthly_portfolio_review(
                     period_end=datetime.now(tz=UTC),
                     summary=(
                         f"{project} monthly demo for {inputs.current_period_label}: "
-                        f"{len(project_runs)} merged PR(s), portfolio review "
+                        f"merged PRs: {pr_refs(project_runs)}, portfolio review "
                         f"Decision {str(decision.id)[:8]} submitted."
                     ),
                     blockers=[],

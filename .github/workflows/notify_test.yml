@@ -1,0 +1,24 @@
+name: Notify test
+
+# Manual only. Sends one test email to the founder workspace's owner from the
+# same environment the job worker runs in, so a green run proves the whole
+# path: the Clerk lookup of the owner's address, the Gmail app password, and
+# delivery from a GitHub runner.
+#
+# It takes no input on purpose. The workspace id comes from the
+# MINIONS_FOUNDER_TENANT_ID secret and the owner's address is never printed,
+# because this repo's Actions logs and run pages are public.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    uses: ./.github/workflows/_cron-shared.yml
+    with:
+      command: notify-test --founder
+      run_when_cron_disabled: true
+    secrets: inherit

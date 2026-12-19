@@ -26,10 +26,18 @@ class DossierStatus(StrEnum):
     PR_OPEN = "pr_open"
     MERGED = "merged"
     REJECTED = "rejected"
+    # dossier-at-onboarding D5: the owner declined the PR; the crew still uses it.
+    KEPT = "kept"
     SUPERSEDED = "superseded"
 
 
 class DossierSection(StrEnum):
+    # v2 (dossier-at-onboarding D2): what the project is for and how it is built.
+    PURPOSE = "purpose"
+    FUNCTIONAL = "functional"
+    NON_FUNCTIONAL = "non_functional"
+    BUILD = "build"
+    BRANCHING = "branching"
     ARCHITECTURE = "architecture"
     DATA = "data"
     INFRA = "infra"
@@ -44,6 +52,24 @@ REQUIRED_SECTION_ORDER: tuple[DossierSection, ...] = (
     DossierSection.ARCHITECTURE,
     DossierSection.DATA,
     DossierSection.INFRA,
+    DossierSection.SECURITY,
+    DossierSection.HOT_SPOTS,
+    DossierSection.TECH_DEBT,
+    DossierSection.INCIDENTS,
+    DossierSection.QUESTIONS,
+)
+
+# dossier-at-onboarding D2. v1 dossiers keep the order above; readers look
+# sections up by name, so an absent section is simply empty.
+REQUIRED_SECTION_ORDER_V2: tuple[DossierSection, ...] = (
+    DossierSection.PURPOSE,
+    DossierSection.FUNCTIONAL,
+    DossierSection.NON_FUNCTIONAL,
+    DossierSection.BUILD,
+    DossierSection.INFRA,
+    DossierSection.BRANCHING,
+    DossierSection.ARCHITECTURE,
+    DossierSection.DATA,
     DossierSection.SECURITY,
     DossierSection.HOT_SPOTS,
     DossierSection.TECH_DEBT,
