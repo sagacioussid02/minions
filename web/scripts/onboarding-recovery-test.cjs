@@ -42,7 +42,7 @@ test("HQ refresh shows goal failure separately from recovered queue status", asy
   assert.equal(refreshed[0].unsavedGoals, null);
 });
 
-function completion({ rejected, enqueueUnavailable }) {
+function completion({ rejected, enqueueUnavailable, checkpointUnavailable }) {
   const markers = {};
   const enqueue = [];
   let done = false;
@@ -53,7 +53,10 @@ function completion({ rejected, enqueueUnavailable }) {
     "@/lib/tenant": { getCurrentTenant: async () => ({ tenant_id: "tid" }) },
     "@/lib/onboarding": {
       saveOnboardingStep: async (_, step) => { done = step === "complete"; },
-      saveProjectAnswers: async (_, project, step, data) => { if (step === "goal_recovery") markers[project] = data; },
+      saveProjectAnswers: async (_, project, step, data) => {
+        if (project === checkpointUnavailable && step !== "about") throw new Error("checkpoint unavailable");
+        if (step === "goal_recovery") markers[project] = data;
+      },
     },
     "@/lib/db": { sql: () => db },
     "@/lib/actions-dispatch": {},
@@ -89,4 +92,29 @@ test("declined goals and a failed enqueue do not block the other project", async
   assert.equal(flow.markers.a.goalsNotSaved, true);
   assert.equal(flow.markers.b.goalsNotSaved, false);
   assert.deepEqual(flow.enqueue, ["a", "b"]);
+});
+
+test("goal and completion checkpoint errors return a recoverable 200 and still queue both projects", async () => {
+  const flow = completion({ rejected: "A", checkpointUnavailable: "a" });
+  const result = await flow.submit();
+  assert.equal(result.ok, true);
+  assert.equal(result.goals_not_saved[0], "A");
+  assert.equal(result.setup_status_not_saved.join(","), "A");
+  assert.equal(flow.completed(), true);
+  assert.deepEqual(flow.enqueue, ["a", "b"]);
+});
+
+test("manual save cleanup removes the entire draft only for the captured revision", async () => {
+  const calls = [];
+  const onboarding = load("lib/onboarding.ts", { "./db": { sql: () => async (strings, ...values) => {
+    calls.push({ sql: strings.join("?"), values });
+    return [{ step: "complete", payload: { projects: { a: { goal_recovery: { revision: "old" } } } } }];
+  } } });
+  const revision = await onboarding.onboardingGoalWarningRevision("tenant", "a");
+  await onboarding.clearOnboardingGoalWarning("tenant", "a", revision);
+  assert.equal(revision, "old");
+  assert.match(calls[1].sql, /payload #- ARRAY\[/);
+  assert.match(calls[1].sql, /->>'revision' = \?/);
+  assert.deepEqual(calls[1].values, ["a", "tenant", "a", "old"]);
+  assert.match(recovery.setupStatus(null, false, true), /operator/);
 });

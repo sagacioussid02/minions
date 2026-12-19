@@ -191,14 +191,19 @@ export async function saveProjectAnswers(
   `;
 }
 
-/** A manual save resolves only an existing recovery warning, not project setup. */
-export async function clearOnboardingGoalWarning(tenantId: string, slug: string): Promise<void> {
+/** Capture the exact draft this manual save can resolve. */
+export async function onboardingGoalWarningRevision(tenantId: string, slug: string): Promise<string | null> {
+  const { payload } = await getOnboarding(tenantId);
+  const projects = payload.projects as Record<string, { goal_recovery?: { revision?: string } }> | undefined;
+  return projects?.[slug]?.goal_recovery?.revision ?? null;
+}
+
+export async function clearOnboardingGoalWarning(tenantId: string, slug: string, revision: string): Promise<void> {
   const db = sql();
   await db`
     UPDATE tenant_onboarding
-    SET payload = jsonb_set(payload, ARRAY['projects', ${slug}::text, 'goal_recovery', 'goalsNotSaved'],
-                            'false'::jsonb, false)
+    SET payload = payload #- ARRAY['projects', ${slug}::text, 'goal_recovery']
     WHERE tenant_id = ${tenantId}
-      AND payload->'projects'->${slug}->'goal_recovery'->>'goalsNotSaved' = 'true'
+      AND payload->'projects'->${slug}->'goal_recovery'->>'revision' = ${revision}
   `;
 }

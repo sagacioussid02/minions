@@ -100,7 +100,7 @@ export default async function Home({
   const upcoming = await loadUpcoming(sql(), tenant, nowDate, 7);
   // project-direction A3: each project's page (what changed). Best-effort.
   const projects = await projectRefs(tenant.tenant_id).catch(() => []);
-  const onboardingRecovery = await loadOnboardingRecovery(sql(), tenant.tenant_id).catch(() => null);
+  const onboardingRecovery = await loadOnboardingRecovery(sql(), tenant.tenant_id, tenant.founder).catch(() => null);
   const nextRituals = (upcoming?.items ?? [])
     .filter((i) => i.kind === "ritual" && i.at !== null)
     .slice(0, 2)

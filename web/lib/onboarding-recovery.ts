@@ -8,15 +8,17 @@ type Row = {
   goals: { vision?: string; targets?: string; goals?: string[] } | null;
 };
 
-export function setupStatus(status: string | null, generated: boolean): string {
+export function setupStatus(status: string | null, generated: boolean, founder = false): string {
   if (generated) return "First analysis recorded";
   if (status === "running") return "First analysis is running";
   if (status === "pending") return "First analysis is queued";
   if (status === "dead" || status === "succeeded") return "First analysis ended without a dossier";
-  return "First analysis not yet queued; awaiting scheduler recovery";
+  return founder
+    ? "First analysis not queued; contact the platform operator to restart it"
+    : "First analysis not yet queued; the scheduler checks eligible new projects after one hour";
 }
 
-export async function loadOnboardingRecovery(db: ReturnType<typeof sql>, tenantId: string) {
+export async function loadOnboardingRecovery(db: ReturnType<typeof sql>, tenantId: string, founder = false) {
   const rows = (await db`
     SELECT p.project AS slug,
            COALESCE(p.manifest_json->>'name', p.project) AS name,
@@ -44,7 +46,7 @@ export async function loadOnboardingRecovery(db: ReturnType<typeof sql>, tenantI
   return rows.map((row) => ({
     slug: row.slug,
     name: row.name,
-    analysis: setupStatus(row.status, row.generated),
+    analysis: setupStatus(row.status, row.generated, founder),
     unsavedGoals: row.goals
       ? [row.goals.vision, row.goals.targets, ...(row.goals.goals ?? [])].filter(Boolean).join("\n")
       : null,

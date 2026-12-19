@@ -98,6 +98,12 @@ export async function POST(req: NextRequest) {
   }
 
   const goalsNotSaved: string[] = [];
+  const statusNotSaved = new Set<string>();
+  function recordCheckpointFailure(project: string, err: unknown) {
+    const name = nameBySlug.get(project) ?? project;
+    statusNotSaved.add(name);
+    console.error(`[onboard] could not persist the setup status for ${name}`, err);
+  }
   for (const a of answers) {
     const name = nameBySlug.get(a.project);
     if (!name) continue; // not this tenant's project — skip silently
@@ -120,7 +126,8 @@ export async function POST(req: NextRequest) {
       await saveProjectAnswers(tenant.tenant_id, a.project, "goal_recovery", {
         goalsNotSaved: !saved?.ok,
         draft: saved?.ok ? null : form,
-      });
+        revision: crypto.randomUUID(),
+      }).catch((err) => recordCheckpointFailure(a.project, err));
     }
     if (!answered(a)) continue;
 
@@ -162,7 +169,8 @@ export async function POST(req: NextRequest) {
     if (adding && !asked.has(project)) continue;
     // Persist the intent to analyse before enqueueing. HQ derives actual job
     // state from the queue, including recovery by the scheduler after a failed insert.
-    await saveProjectAnswers(tenant.tenant_id, project, "completion", {});
+    await saveProjectAnswers(tenant.tenant_id, project, "completion", {})
+      .catch((err) => recordCheckpointFailure(project, err));
     if (analysed.has(nameBySlug.get(project) ?? project)) continue;
     try {
       await enqueueJob(db, {
@@ -186,18 +194,15 @@ export async function POST(req: NextRequest) {
     await wakeWorker();
   }
 
-  if (failed > 0) {
-    return NextResponse.json({
-      ok: true,
-      jobs: { queued, failed },
-      ...(goalsNotSaved.length ? { goals_not_saved: goalsNotSaved } : {}),
-      warning:
-        "Onboarding is complete, but the crew's first look at your code could not be fully queued. It will be retried automatically.",
-    });
-  }
   return NextResponse.json({
     ok: true,
     jobs: { queued, failed },
     ...(goalsNotSaved.length ? { goals_not_saved: goalsNotSaved } : {}),
+    ...(statusNotSaved.size ? { setup_status_not_saved: [...statusNotSaved] } : {}),
+    ...(failed > 0 ? {
+      warning: tenant.founder
+        ? "First analysis could not be queued. Contact the platform operator to restart it."
+        : "First analysis could not be queued. The scheduler checks eligible new projects after the one-hour grace period.",
+    } : {}),
   });
 }
