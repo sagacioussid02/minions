@@ -98,6 +98,10 @@ Event = Literal[
     "site_down",
     "site_recovered",
     "deploy_check_failed",
+    # Site Sentry incidents (#532): a sustained failure opened an incident
+    # (work filed, crew dispatched) or the incident resolved itself.
+    "site_incident_opened",
+    "site_incident_resolved",
     # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
     "incident_opened",
     "incident_resolved",
