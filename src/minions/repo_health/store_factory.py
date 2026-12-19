@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
+from minions.db.identity import log_store_fallback
 from minions.repo_health.store import CloneHealthStore, CloneHealthStoreLike
 
 
@@ -17,9 +18,11 @@ def make_clone_health_store(json_path: Path) -> CloneHealthStoreLike:
 
         return PostgresCloneHealthStore()
     if backend == "json":
+        log_store_fallback("clone_health", backend="json", reason="explicit_json")
         return CloneHealthStore(json_path)
     if has_database_url():
         from minions.repo_health.store_postgres import PostgresCloneHealthStore
 
         return PostgresCloneHealthStore()
+    log_store_fallback("clone_health", backend="json", reason="no_database_url")
     return CloneHealthStore(json_path)
