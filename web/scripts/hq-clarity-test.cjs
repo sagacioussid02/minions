@@ -116,6 +116,9 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: true }) };
   const sql = async (strings, ...values) => {
     const q = strings.join("?");
+    // #534: the open-PR set is two projections of GitHub's lifecycle —
+    // engineer runs and dossier drafts. This fixture has no dossier PR.
+    if (q.includes("FROM dossier_drafts")) return [];
     assert.match(q, /er\.pr_state = 'open'/);
     assert.ok(values.includes("tenant-a"));
     return [{
@@ -123,6 +126,8 @@ test("the open-PR list is the same set the counter counts, with what blocks each
       completed_at: new Date("2026-12-02T12:39:39Z"),
       payload: { branch_name: "minions/eng/x", review_status: "changes_requested", ci_conclusion: "failure", merge_blocked_reason: "CI failing" },
       decision_summary: "Add guided onboarding",
+      project_repo: "acme-labs/demo-site",
+      kind: "implementation", decision_id: null, decision_status: null, dossier_blocked: null,
     }];
   };
   const queries = load("lib/queries.ts", {
@@ -138,5 +143,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     title: "Add guided onboarding", branch: "minions/eng/x", openedAt: "2026-12-02T12:39:39.000Z",
     reviewStatus: "changes_requested", ci: "failure", blockedReason: "CI failing",
     unverifiedReason: null,
+    // #534: an engineer PR is an implementation PR with no owner-approval fact.
+    kind: "implementation", approvalState: null, decisionId: null,
   });
 });
