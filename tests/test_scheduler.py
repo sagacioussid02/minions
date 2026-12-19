@@ -17,6 +17,7 @@ from minions.jobs import Job, JobKind, JobStatus, ritual_key
 from minions.jobs.fake import FakeJobStore
 from minions.models.manifest import Manifest
 from minions.scheduled.scheduler import (
+    DOSSIER_WAITING_REASON,
     SCHEDULER_SOURCE,
     ProjectInput,
     SchedulerInputs,
@@ -234,6 +235,102 @@ def test_after_approval_the_next_planning_is_one_interval_later() -> None:
         NOW,
     )
 
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == approved + H
+
+
+# ---- dossier gate (#533) -------------------------------------------------------
+
+
+def test_first_planning_waits_on_the_dossier_decision() -> None:
+    store = FakeJobStore()
+    created = NOW - timedelta(hours=2)
+    report = materialize_jobs(
+        store, _inputs(_project(created_at=created, dossier_pending=True)), NOW
+    )
+    # No planning job is queued at the weekly slot while the ask is open.
+    assert _active(store, JobKind.WEEKLY_PLANNING) == []
+    blocked = [o for o in report.outcomes if o.action == "blocked"]
+    assert blocked[0].reason == DOSSIER_WAITING_REASON
+    # Scrum is not gated by the dossier.
+    assert len(_active(store, JobKind.SCRUM)) == 1
+
+
+def test_first_planning_is_scheduled_from_the_dossier_decision() -> None:
+    store = FakeJobStore()
+    created = NOW - timedelta(hours=2)
+    decided = NOW - timedelta(minutes=30)
+    materialize_jobs(
+        store,
+        _inputs(_project(created_at=created, dossier_resolved_at=decided)),
+        NOW,
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    # Due at the decision (clamped to now), not at creation + one week.
+    assert planning.run_at == NOW
+    assert planning.run_at != created + timedelta(hours=168)
+
+
+def test_first_planning_after_a_decision_is_not_pushed_out_by_a_skipped_run() -> None:
+    # The analysis queues a planning job as it stores the draft; the worker
+    # skips it while the ask is open. That finished job must not become the
+    # cadence anchor for the first real planning run.
+    store = FakeJobStore()
+    created = NOW - timedelta(hours=2)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=created))
+    _finish(store, JobKind.WEEKLY_PLANNING, created + timedelta(minutes=5))
+    decided = NOW - timedelta(minutes=30)
+    materialize_jobs(
+        store,
+        _inputs(_project(created_at=created, dossier_resolved_at=decided)),
+        NOW,
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == NOW
+
+
+def test_a_dossier_refresh_never_regates_an_established_project() -> None:
+    store = FakeJobStore()
+    planned = NOW - timedelta(minutes=30)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=planned))
+    _finish(store, JobKind.WEEKLY_PLANNING, planned)
+
+    report = materialize_jobs(
+        store,
+        _inputs(
+            _project(
+                planning_cadence_hours=1,
+                ever_proposed=True,
+                dossier_pending=True,
+                dossier_resolved_at=NOW - timedelta(days=3),
+            )
+        ),
+        NOW,
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == planned + H
+    assert not [o for o in report.outcomes if o.action == "blocked"]
+
+
+def test_the_dossier_anchor_does_not_move_recurring_planning() -> None:
+    store = FakeJobStore()
+    planned = NOW - timedelta(hours=5)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=planned))
+    _finish(store, JobKind.WEEKLY_PLANNING, planned)
+    approved = NOW - timedelta(minutes=10)
+
+    materialize_jobs(
+        store,
+        _inputs(
+            _project(
+                planning_cadence_hours=1,
+                ever_proposed=True,
+                last_proposal_resolved_at=approved,
+                dossier_resolved_at=NOW - timedelta(minutes=1),
+            )
+        ),
+        NOW,
+    )
     (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
     assert planning.run_at == approved + H
 
