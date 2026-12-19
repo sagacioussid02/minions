@@ -39,6 +39,7 @@ from minions.notify.base import Notifier
 from minions.onboarding import build_profile
 from minions.onboarding.profile import ProjectProfile
 from minions.questions.outcomes import planning_notes
+from minions.repo_health.store import in_cooldown
 from minions.runs.api import activate, resolve_tenant, start_run
 from minions.settings.derive import load_settings
 from minions.settings.permit import ActionContext, Permit, may
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from minions.direction.store import DirectionStoreLike
     from minions.dossiers.store_factory import DossierStoreLike
     from minions.github.client import GitHubClient
+    from minions.repo_health.store import CloneHealthStoreLike
     from minions.runs.store import RunStoreLike
 
 
@@ -257,6 +259,7 @@ def run_weekly_planning(
     settings_store: Any = None,
     sprint_audit_store: Any = None,
     settle_goal: Callable[[Manifest, int], Any] | None = None,
+    clone_health_store: CloneHealthStoreLike | None = None,
 ) -> WeeklyPlanningReport:
     """Run the planning crew for every active project, fan out to approvals.
 
@@ -324,6 +327,37 @@ def run_weekly_planning(
                     continue
                 within_budget = True
 
+            # #518: a project whose repo cannot be read backs off instead of
+            # retrying the clone (and re-recording the identical failure)
+            # every sweep. In cooldown the project simply stays in its
+            # repo-unreadable blocked state — no clone attempt, no new
+            # Activity entry. A store outage must not stop planning, so a
+            # failed read is treated as "no state".
+            health_tenant = resolve_tenant(manifest.tenant_id) or ""
+            health_state = None
+            if clone_health_store is not None and not dry_run:
+                try:
+                    health_state = clone_health_store.get(health_tenant, manifest.name)
+                except Exception:  # noqa: BLE001 — a store outage is not a planning outage
+                    logger.warning("clone-health read failed for %s", manifest.name, exc_info=True)
+                    health_state = None
+                if in_cooldown(health_state, datetime.now(tz=UTC)):
+                    assert health_state is not None  # in_cooldown implies a state
+                    outcomes.append(
+                        PlanningOutcome(
+                            project=name,
+                            status="skipped",
+                            error=(
+                                "repo still unreadable — planning is backing off "
+                                f"after {health_state.failures} failed clone "
+                                "attempt(s); next attempt after "
+                                f"{health_state.next_attempt_at.isoformat()}: "
+                                f"{health_state.last_error}"
+                            ),
+                        )
+                    )
+                    continue
+
             gh = None
             if open_github_client is not None and manifest.source.kind == "github":
                 gh = open_github_client(manifest)
@@ -337,21 +371,43 @@ def run_weekly_planning(
             if profile is None and not dry_run:
                 # #415: a plan written without the repo's facts is a guess, and the
                 # owner cannot tell. Say the repo could not be read and plan nothing.
-                with suppress(Exception):
-                    append(
-                        ActivityEntry(
-                            timestamp=datetime.now(tz=UTC),
-                            event="sprint_skipped",
-                            run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
-                            crew="weekly_planning",
-                            project=manifest.name,
-                            decision_id="",
-                            agents=("product_owner",),
-                            tenant_id=manifest.tenant_id,
-                            extra={"reason": "repo_unreadable", "detail": profile_error},
-                        ),
-                        path=activity_log_path,
-                    )
+                # #518: record that failure once per distinct error — identical
+                # repeats only advance the clone-health counter and cooldown.
+                record_event = True
+                backoff_note = ""
+                if clone_health_store is not None:
+                    try:
+                        new_state, record_event = clone_health_store.record_failure(
+                            health_tenant,
+                            manifest.name,
+                            profile_error,
+                            now=datetime.now(tz=UTC),
+                        )
+                        backoff_note = (
+                            f" (clone failure #{new_state.failures}; next attempt "
+                            f"after {new_state.next_attempt_at.isoformat()})"
+                        )
+                    except Exception:  # noqa: BLE001 — the loud failure still stands
+                        logger.warning(
+                            "clone-health write failed for %s", manifest.name, exc_info=True
+                        )
+                        record_event = True
+                if record_event:
+                    with suppress(Exception):
+                        append(
+                            ActivityEntry(
+                                timestamp=datetime.now(tz=UTC),
+                                event="sprint_skipped",
+                                run_id=f"sprint-planning-{name}-{uuid.uuid4().hex}",
+                                crew="weekly_planning",
+                                project=manifest.name,
+                                decision_id="",
+                                agents=("product_owner",),
+                                tenant_id=manifest.tenant_id,
+                                extra={"reason": "repo_unreadable", "detail": profile_error},
+                            ),
+                            path=activity_log_path,
+                        )
                 outcomes.append(
                     PlanningOutcome(
                         project=name,
@@ -359,11 +415,15 @@ def run_weekly_planning(
                         error=(
                             "could not read the repo, so no sprint was planned "
                             f"(planning without its files and issues would be a guess): "
-                            f"{profile_error or 'no profile'}"
+                            f"{profile_error or 'no profile'}{backoff_note}"
                         ),
                     )
                 )
                 continue
+            if profile is not None and clone_health_store is not None and health_state is not None:
+                # #518: the repo read fine again — the blocked state is over.
+                with suppress(Exception):
+                    clone_health_store.clear(health_tenant, manifest.name)
 
             # Launch projects are classified once, before the first plan
             # (always-busy-crew task 4). A no-op for everyone else.

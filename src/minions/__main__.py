@@ -367,6 +367,7 @@ QUESTIONS_PATH = REPO_ROOT / "data" / "local" / "questions.json"
 AGILE_PATH = REPO_ROOT / "data" / "local" / "agile.json"
 INTERVIEWS_PATH = REPO_ROOT / "data" / "local" / "interviews.json"
 SPRINTS_PATH = REPO_ROOT / "data" / "local" / "sprints.json"
+CLONE_HEALTH_PATH = REPO_ROOT / "data" / "local" / "clone_health.json"
 TASKS_PATH = REPO_ROOT / "data" / "local" / "tasks.json"
 AGENT_MEMORY_PATH = REPO_ROOT / "data" / "local" / "agent_memory.json"
 AGENT_LEARNING_PATH = REPO_ROOT / "data" / "local" / "agent_learning.json"
@@ -2179,6 +2180,7 @@ def cron_weekly(
 
     from minions.config.portfolio import load_portfolio_config
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.repo_health.store_factory import make_clone_health_store
 
     report = run_weekly_planning(
         projects_dir=PROJECTS_DIR,
@@ -2204,6 +2206,7 @@ def cron_weekly(
         engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
         question_outcomes=_question_outcomes,
         settle_goal=_goal_settler(live=not dry_run),
+        clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
     )
     rprint(
         f"\n[bold]Weekly planning sweep[/bold] — "
@@ -2272,6 +2275,7 @@ def bootstrap_tenant(
     from minions.db.connection import connect, tenant_scope
     from minions.dossiers.store_factory import make_dossier_store
     from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_scrum, run_weekly_planning
 
     _apply_pending_migrations()
@@ -2338,6 +2342,7 @@ def bootstrap_tenant(
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
             settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
         )
         rprint(
             f"\n[bold]Tenant bootstrap[/bold] {tenant_id} — "
@@ -2466,6 +2471,7 @@ def worker(
     from minions.jobs.store_factory import is_durable, make_job_store
     from minions.models.manifest import load_active_manifests
     from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_execute_approved, run_scrum, run_weekly_planning
     from minions.scheduled.scheduler import load_scheduler_inputs, materialize_jobs
     from minions.scheduled.site_sentry import SiteSentryOutcome
@@ -2536,6 +2542,7 @@ def worker(
             question_outcomes=_question_outcomes,
             source_job_id=source_job_id,
             settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
         )
 
     def _scrum(projects: list[str]) -> object:
