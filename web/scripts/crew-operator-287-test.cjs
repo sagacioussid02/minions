@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #287 (parts A + C): one Crew design for everyone, and the platform
 // operator's workflows on their own founder-only Operator page. The
@@ -151,7 +152,7 @@ test("the founder's nav has one Operator entry, active on every /admin page", ()
 
 test("Home's questions tile points each viewer at their inbox", () => {
   // Only the pure helper is exercised; its module's other imports are inert.
-  const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {} });
+  const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {}, "./time-format": load("lib/time-format.ts") });
   assert.equal(needs.questionsInboxHref(true), "/admin#questions");
   assert.equal(needs.questionsInboxHref(false), "/hq/decisions#questions");
   const home = fs.readFileSync(path.join(__dirname, "..", "app/hq/page.tsx"), "utf8");
@@ -161,6 +162,7 @@ test("Home's questions tile points each viewer at their inbox", () => {
 test("the inbox shows an empty state on the Operator page, and hides elsewhere", () => {
   const inbox = (data) =>
     load("components/crew/QuestionsInbox.tsx", {
+    "@/lib/time-format": load("lib/time-format.ts"),
     "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", {
       "./schemas": load("lib/schemas.ts"),
     }),

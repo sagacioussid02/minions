@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Coming up on Home (openspec coming-up, task 2): the card, its states, the
 // calendar placeholder, and where it sits next to Activity.
@@ -23,8 +24,8 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const cron = load("lib/cron-schedule.ts");
-const up = load("lib/upcoming.ts", { "./cron-schedule": cron });
+const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
+const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts") });
 const card = load("components/home/ComingUp.tsx", { "@/lib/cron-schedule": cron, "@/lib/upcoming": up, react: React });
 
 const NOW = new Date("2026-12-16T12:00:00Z");
@@ -36,7 +37,7 @@ const item = (over) => ({
 });
 const html = (result) => renderToStaticMarkup(React.createElement(card.ComingUp, { result, now: NOW }));
 
-test("rows show who acts, the time in UTC and what follows", () => {
+test("rows show who acts, the time in the viewer's local zone and what follows", () => {
   const out = html({
     items: [
       item({ id: "a", kind: "deadline", who: "owner", title: "The crew decides without you: Which?", at: at(40), next: "The crew decides; you can override it" }),
@@ -47,7 +48,7 @@ test("rows show who acts, the time in UTC and what follows", () => {
   assert.match(out, /data-upcoming-who="owner"/);
   assert.match(out, />You</);
   assert.match(out, />Crew</);
-  assert.match(out, /17:00 UTC \(in 5h\)/);
+  assert.match(out, /10:00 AM MST \(in 5h\)/);
   assert.match(out, /Then: Standup notes in Meetings/);
   assert.match(out, /href="\/hq\/meetings"/);
   assert.match(out, /title="From the job queue"/);
@@ -57,7 +58,7 @@ test("an overdue row says Late and carries its lateness in the title, not a futu
   const out = html({ items: [item({ kind: "overdue", title: "Standup was due 3h ago and hasn't run", at: at(-3) })], later: 0 });
   assert.match(out, />Late</);
   assert.match(out, /due 3h ago and hasn&#x27;t run/);
-  assert.ok(!/UTC \(/.test(out.replace(/next \d+ days · UTC/, "")));
+  assert.ok(!/UTC/.test(out), "no UTC times anywhere on the card");
 });
 
 test("a recurring check shows its interval and next run on one line", () => {
