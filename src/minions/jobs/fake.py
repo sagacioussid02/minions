@@ -13,6 +13,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from minions.db.identity import stamp_run
 from minions.jobs.models import (
     LOST_WORKER_ERROR,
     STALE_AFTER,
@@ -66,6 +67,8 @@ class FakeJobStore:
                     if existing.dedupe_key == job.dedupe_key and existing.is_active:
                         return existing.model_copy()
             stored = job.model_copy(deep=True)
+            # Writer provenance, same as PostgresJobStore.enqueue (PR 1, D3).
+            stamp_run(stored, backend="memory")
             self._jobs[stored.id] = stored
             return stored.model_copy()
 
