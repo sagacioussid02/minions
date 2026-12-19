@@ -845,6 +845,9 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'meeting_run_id' AS meeting_run_id
     FROM questions
     WHERE tenant_id = ${tid}
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
       AND (
         status IN ('open', 'escalated', 'asked')
         -- Dropped in the last two weeks: answering one reopens it.

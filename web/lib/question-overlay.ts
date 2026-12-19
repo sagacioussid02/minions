@@ -88,6 +88,9 @@ export async function loadWaiting(db: Sql, tenantId: string): Promise<WaitingQue
     SELECT id::text AS id, project, status, payload FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('asked', 'escalated')
       AND payload->>'answer' IS NULL
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
     ORDER BY created_at
     LIMIT 50
   `) as Array<{ id: string; project: string; status: string; payload: Payload | string }>;

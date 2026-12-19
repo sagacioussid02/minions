@@ -465,6 +465,9 @@ export async function loadUpcoming(
       db`
         SELECT id::text AS id, project, status, payload FROM questions
         WHERE tenant_id = ${tid} AND status IN ('open', 'asked', 'escalated')
+          AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+            AND payload->>'escalated_at' IS NULL
+            AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
       ` as Promise<Array<{ id: string; project: string; status: string; payload: Record<string, unknown> | null }>>,
       db`
         SELECT id::text AS id, project, created_at, sprint_number, payload FROM decisions
