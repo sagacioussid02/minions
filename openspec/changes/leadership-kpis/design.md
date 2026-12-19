@@ -27,10 +27,16 @@ Each is over the trailing 14 days, from the sources named.
 
 Under 3 samples the value is null. A project with no CI gets null for the CI keys with the
 reason. The PE's defaults are the first four; the PE (or the owner) can add, drop or set a
-target. Task 2 checks each source is stored before using it; one that is not stays null.
+target. Workflow runs and issues are read live from GitHub; reviews and merges come from stored
+records. Task 2 checks each source (and, for GitHub, the install's read permission); one it
+can't read stays null with the reason.
 
 Computed once a day by the scrum pass. A failure is a machinery failure on its run record
 and never stops the scrum.
+
+**Freshness.** The pass depends on the scrum firing, so each project stores when its KPIs were
+last computed, whether or not any value changed. The panel and `progress_against_plan` show
+that time, and mark the values stale when it is more than 36 hours old.
 
 ## D3. The PE's queue
 

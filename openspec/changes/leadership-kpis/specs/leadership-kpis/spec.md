@@ -17,6 +17,10 @@
 - **WHEN** a project has no data for a KPI
 - **THEN** it shows "not measured" with the reason, never a zero
 
+#### Scenario: The daily pass stops running
+- **WHEN** KPIs were last computed more than 36 hours ago
+- **THEN** the panel shows that time and marks the values stale
+
 ### Requirement: Architecture suggestions are separate from planning
 
 #### Scenario: A grounded suggestion
