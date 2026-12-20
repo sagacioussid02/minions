@@ -1,3 +1,5 @@
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
+import { tenantRitualStates } from "@/lib/job-queries";
 import Link from "next/link";
 import { CrewQuestions } from "@/components/decisions/CrewQuestions";
 import { sql } from "@/lib/db";
@@ -14,7 +16,12 @@ export const metadata = { title: "Decisions" };
  */
 export default async function DecisionsPage() {
   const tenant = await getCurrentTenant();
-  const approvals = await listPendingApprovals(sql(), tenant.tenant_id);
+  const db = sql();
+  const [approvals, planning] = await Promise.all([
+    listPendingApprovals(db, tenant.tenant_id),
+    tenant.founder ? [] : tenantRitualStates(db, tenant.tenant_id, "weekly_planning").catch(() => []),
+  ]);
+  const briefProjects = planning.filter((s) => s.state === "launch_brief").map((s) => s.project);
 
   return (
     <main className="relative mx-auto w-full max-w-5xl px-6 py-6">
@@ -26,6 +33,7 @@ export default async function DecisionsPage() {
           </p>
         </div>
 
+        <LaunchBriefNotice projects={briefProjects} />
         <Approvals items={approvals} />
 
         {tenant.founder ? (

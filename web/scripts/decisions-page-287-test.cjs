@@ -77,9 +77,11 @@ test("escalations are split out from ordinary questions", () => {
   assert.deepEqual(questions.map((q) => q.id), ["a", "c"]);
 });
 
-function page(tenant, approvals) {
+function page(tenant, approvals, planning = []) {
   return load("app/hq/decisions/page.tsx", {
     "next/link": link,
+    "@/components/home/LaunchBriefNotice": load("components/home/LaunchBriefNotice.tsx", { "next/link": link }),
+    "@/lib/job-queries": { tenantRitualStates: async () => planning },
     "@/components/decisions/CrewQuestions": { CrewQuestions: marker("crew-questions") },
     "@/lib/db": { sql: () => async () => [] },
     "@/lib/decisions-inbox": { ...inbox, listPendingApprovals: async () => approvals },
@@ -126,6 +128,15 @@ test("the founder's questions stay on the Operator page", async () => {
   const html = renderToStaticMarkup(await page({ tenant_id: TID, founder: true }, []).default());
   assert.doesNotMatch(html, /crew-questions/);
   assert.match(html, /href="\/admin#questions"/);
+});
+
+test("Decisions links a brief request separately from sprint approvals", async () => {
+  const html = renderToStaticMarkup(await page({ tenant_id: TID, founder: false }, [], [
+    { project: "trail", state: "launch_brief" },
+  ]).default());
+  assert.match(html, /First sprint planning needs a launch brief for trail/);
+  assert.match(html, /href="\/hq#launch-setup"/);
+  assert.match(html, /Nothing waiting on your approval\./);
 });
 
 function crewQuestions(data) {
