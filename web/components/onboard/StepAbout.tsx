@@ -61,6 +61,7 @@ export function StepAbout({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [completionWarning, setCompletionWarning] = useState<string | null>(null);
   function update(i: number, patch: Partial<Answers>) {
     setAnswers((a) => a.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   }
@@ -69,6 +70,10 @@ export function StepAbout({
     [a.vision, ...a.targets.split("\n"), ...a.goals].some((t) => (t ?? "").trim() && hasDate(t)),
   );
 
+  function goToProject() {
+    router.push(flow.after("about"));
+    router.refresh();
+  }
   async function finish() {
     setBusy(true);
     setError(null);
@@ -79,8 +84,19 @@ export function StepAbout({
         body: JSON.stringify({ answers, flow: flow.kind }),
       });
       if (res.ok) {
-        router.push(flow.after("about"));
-        router.refresh();
+        const body = (await res.json().catch(() => ({}))) as {
+          setup_status_not_saved?: string[];
+          goals_not_saved?: string[];
+          warning?: string;
+        };
+        if (body.setup_status_not_saved?.length) {
+          const details = [`Setup status could not be saved for: ${body.setup_status_not_saved.join(", ")}.`];
+          if (body.goals_not_saved?.length) details.push(`Goals were not saved for: ${body.goals_not_saved.join(", ")}. Copy your goals before continuing, then save them in the project’s Your goals editor.`);
+          if (body.warning) details.push(body.warning);
+          setCompletionWarning(details.join(" "));
+        } else {
+          goToProject();
+        }
         return;
       }
       const body = (await res.json().catch(() => ({}))) as { message?: string };
@@ -193,14 +209,15 @@ export function StepAbout({
       </div>
       {dated && <p className="mb-3 text-sm text-[var(--state-danger)]">{WORDS.intent.no_dates}</p>}
       {error && <p className="mb-3 text-sm text-[var(--state-danger)]">{error}</p>}
+      {completionWarning && <p role="status" className="mb-3 text-sm">{completionWarning}</p>}
       <div className="flex justify-end">
         <button
           type="button"
-          onClick={finish}
-          disabled={busy || dated}
+          onClick={completionWarning ? goToProject : finish}
+          disabled={busy || (dated && !completionWarning)}
           className="rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
         >
-          {busy ? "Finishing…" : "Finish"}
+          {busy ? "Finishing…" : completionWarning ? "Continue to HQ" : "Finish"}
         </button>
       </div>
     </OnboardShell>

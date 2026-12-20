@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { sql } from "@/lib/db";
 import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
+import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
+import { DOSSIER_DECISION_LINE } from "@/lib/launch-state";
 import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
@@ -107,7 +109,7 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
           <p className="mt-1 text-xs text-[var(--text-muted)]" data-decision-status={d.status}>
             {d.status}
             {d.type ? ` · ${d.type}` : ""}
-            {d.risk ? ` · ${d.risk} risk` : ""} · {created.slice(0, 16).replace("T", " ")} UTC
+            {d.risk ? ` · ${d.risk} risk` : ""} · <LocalTime iso={created} variant="datetime" />
           </p>
           {d.resolved_reason && (
             <p className="mt-2 text-sm text-[var(--text-muted)]">{d.resolved_reason}</p>
@@ -143,6 +145,9 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
               Approving merges it as it stands now. If anyone pushes to it first, nothing merges and
               you are asked again. Declining closes it; the crew still uses the dossier.
             </p>
+            {d.status === "pending" && (
+              <p className="text-xs text-[var(--text-muted)]">{DOSSIER_DECISION_LINE}</p>
+            )}
             {d.dossier_blocked && (
               <p className="text-sm text-[var(--text-primary)]">Not merged: {d.dossier_blocked}</p>
             )}

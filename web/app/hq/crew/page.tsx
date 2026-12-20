@@ -1,9 +1,10 @@
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
 import { CrewBoard } from "@/components/crew/CrewBoard";
 import { loadCrewDashboard } from "@/lib/crew-dashboard";
 import { JobsPanel } from "@/components/crew/JobsPanel";
 import { describeScheduleFor, CRON_SCHEDULES } from "@/lib/cron-schedule";
 import { sql } from "@/lib/db";
-import { describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-queries";
+import { describeRitualState, describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-queries";
 import { getCurrentTenant } from "@/lib/tenant";
 import { DeclareWarRoomForm } from "@/components/war-room/DeclareWarRoomForm";
 import { ParkingLot } from "@/components/war-room/ParkingLot";
@@ -22,6 +23,8 @@ export default async function CrewPage() {
   const db = sql();
   let meetings: { label: string; when: string }[];
   let jobs;
+  let briefProjects: string[] = [];
+  let planningWait: Record<string, string> = {};
   if (tenant.founder) {
     meetings = [
       { label: "Sprint planning", when: describeScheduleFor(CRON_SCHEDULES.weekly, true) },
@@ -39,6 +42,11 @@ export default async function CrewPage() {
       { label: "Scrum", when: describeRitualStates(scrum) },
     ];
     jobs = recent;
+    briefProjects = planning.filter((state) => state.state === "launch_brief").map((state) => state.project);
+    planningWait = Object.fromEntries(
+      planning.filter((state) => state.state === "analysis" || state.state === "waiting" || state.state === "launch_brief")
+        .map((state) => [state.project, describeRitualState(state)]),
+    );
   }
   // #178: offer to declare a war room while none is live.
   // After one ends, its parking lot lists the P2 work set aside (chunk 4).
@@ -65,7 +73,8 @@ export default async function CrewPage() {
           {warRoomTargets && warRoomTargets.length > 0 && <DeclareWarRoomForm projects={warRoomTargets} />}
           {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />
-          <JobsPanel jobs={jobs} />
+          <LaunchBriefNotice projects={briefProjects} />
+          <JobsPanel jobs={jobs} planningWait={planningWait} />
         </div>
       </main>
     </div>

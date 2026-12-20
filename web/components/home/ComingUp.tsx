@@ -146,7 +146,7 @@ export function ComingUp({
           <h2 className="mt-0.5 text-base font-semibold tracking-tight text-[var(--text-primary)]">Coming up</h2>
         </div>
         <span className="chrome-sans text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-          next {days} days · UTC
+          next {days} days · your local time
         </span>
       </div>
 

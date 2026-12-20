@@ -146,6 +146,21 @@ direction_app = typer.Typer(
 app.add_typer(direction_app, name="direction")
 
 
+@app.callback()
+def _startup(ctx: typer.Context) -> None:
+    """Startup assertion, OBSERVE MODE (One Source of Truth PR 1, D3).
+
+    Every CLI entry point — every ``cron`` subcommand, the worker, the
+    tenant commands the workflows invoke — verifies this process's writer
+    identity (fleet, deployment commit, database + branch) and logs it
+    before doing any work. It never raises and never refuses: enforcement
+    is a later PR, gated on the evidence this logging collects.
+    """
+    from minions.db.identity import observe_startup_identity
+
+    observe_startup_identity(f"cli:{ctx.invoked_subcommand or 'root'}")
+
+
 @direction_app.command("draft")
 def direction_draft(
     project: str = typer.Option(..., "--project", "-p"),
@@ -367,6 +382,8 @@ QUESTIONS_PATH = REPO_ROOT / "data" / "local" / "questions.json"
 AGILE_PATH = REPO_ROOT / "data" / "local" / "agile.json"
 INTERVIEWS_PATH = REPO_ROOT / "data" / "local" / "interviews.json"
 SPRINTS_PATH = REPO_ROOT / "data" / "local" / "sprints.json"
+CLONE_HEALTH_PATH = REPO_ROOT / "data" / "local" / "clone_health.json"
+SITE_INCIDENTS_PATH = REPO_ROOT / "data" / "local" / "site_incidents.json"
 TASKS_PATH = REPO_ROOT / "data" / "local" / "tasks.json"
 AGENT_MEMORY_PATH = REPO_ROOT / "data" / "local" / "agent_memory.json"
 AGENT_LEARNING_PATH = REPO_ROOT / "data" / "local" / "agent_learning.json"
@@ -390,6 +407,30 @@ def _store() -> DecisionStoreLike:
     from minions.approval.store_factory import make_decision_store
 
     return make_decision_store(DECISION_STORE_PATH)
+
+
+def _site_incident_deps(*, decision_tenant_id: str | None, send: Any) -> Any:
+    """Wire the site-incident lifecycle (#532) to the live stores.
+
+    ``decision_tenant_id`` is the tenant stamped on the filed Decision
+    (None for founder projects); ``send`` is the owner's email channel
+    for the caller's context (tenant mail in the worker, the operator
+    notifier in the founder cron — for founder projects they are the
+    same person).
+    """
+    from minions.activity import append as append_activity
+    from minions.sentry.incident_store_factory import make_site_incident_store
+    from minions.sentry.incidents import IncidentDeps
+    from minions.tasks.store_factory import make_task_store
+
+    return IncidentDeps(
+        store=make_site_incident_store(SITE_INCIDENTS_PATH),
+        decision_store=_store(),
+        task_store=make_task_store(TASKS_PATH),
+        send=send,
+        record=append_activity,
+        decision_tenant_id=decision_tenant_id,
+    )
 
 
 def _sprint_audit_store() -> object | None:
@@ -2179,6 +2220,7 @@ def cron_weekly(
 
     from minions.config.portfolio import load_portfolio_config
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.repo_health.store_factory import make_clone_health_store
 
     report = run_weekly_planning(
         projects_dir=PROJECTS_DIR,
@@ -2204,6 +2246,7 @@ def cron_weekly(
         engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
         question_outcomes=_question_outcomes,
         settle_goal=_goal_settler(live=not dry_run),
+        clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
     )
     rprint(
         f"\n[bold]Weekly planning sweep[/bold] — "
@@ -2272,6 +2315,7 @@ def bootstrap_tenant(
     from minions.db.connection import connect, tenant_scope
     from minions.dossiers.store_factory import make_dossier_store
     from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_scrum, run_weekly_planning
 
     _apply_pending_migrations()
@@ -2338,6 +2382,7 @@ def bootstrap_tenant(
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
             question_outcomes=_question_outcomes,
             settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
         )
         rprint(
             f"\n[bold]Tenant bootstrap[/bold] {tenant_id} — "
@@ -2466,6 +2511,7 @@ def worker(
     from minions.jobs.store_factory import is_durable, make_job_store
     from minions.models.manifest import load_active_manifests
     from minions.questions.store_factory import make_question_store
+    from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_execute_approved, run_scrum, run_weekly_planning
     from minions.scheduled.scheduler import load_scheduler_inputs, materialize_jobs
     from minions.scheduled.site_sentry import SiteSentryOutcome
@@ -2474,6 +2520,7 @@ def worker(
         JobFailedError,
         WorkerDeps,
         in_flight_sprint,
+        initial_analysis_pending,
         make_dossier_analysis_handler,
         make_execute_handler,
         make_initiative_handler,
@@ -2536,6 +2583,7 @@ def worker(
             question_outcomes=_question_outcomes,
             source_job_id=source_job_id,
             settle_goal=_goal_settler(live=True),
+            clone_health_store=make_clone_health_store(CLONE_HEALTH_PATH),
         )
 
     def _scrum(projects: list[str]) -> object:
@@ -2588,6 +2636,7 @@ def worker(
             find_deployment=find_deployment_via_app,
             record_url=record_deployment_url,
             on_probe=_site_alert,
+            on_incident=_site_incident,
         )
 
     def _initiative(tenant_id: UUID, project: str) -> str:
@@ -2678,6 +2727,23 @@ def worker(
             save=save_alert_state,
             send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
             record=append_activity,
+        )
+
+    def _site_incident(
+        tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
+    ) -> str | None:
+        from minions.sentry.incidents import sync_site_incident
+
+        return sync_site_incident(
+            str(tenant_id),
+            project,
+            url,
+            outcome,
+            now,
+            deps=_site_incident_deps(
+                decision_tenant_id=str(tenant_id),
+                send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            ),
         )
 
     def _sync(tenant_id: object) -> object:
@@ -3066,6 +3132,9 @@ def worker(
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
                 in_flight=in_flight_sprint,
+                initial_analysis_pending=lambda tenant_id, project: initial_analysis_pending(
+                    store, tenant_id, project
+                ),
                 lock=tenant_planning_lock,
             ),
             JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
@@ -4199,20 +4268,39 @@ def cron_site_sentry(
     post-deploy verify, and appends one site_health_samples row per probe.
     The operator console's Sentry page reads the latest sample per
     (project, check_path) plus 24h uptime/latency rollups. No LLM, no
-    GitHub writes, no Decisions. Use --scope to split health probes (run
-    often) from the renewal radar (run daily).
+    GitHub writes. A sustained failure becomes a site incident (#532):
+    the incident lifecycle files the crew's Decision + Task. Use
+    --scope to split health probes (run often) from the renewal radar
+    (run daily).
     """
+    from datetime import datetime
+
     from minions.scheduled.site_sentry import run_site_sentry
 
     if scope not in ("all", "health", "renewals"):
         rprint(f"[red]Invalid --scope {scope!r}[/red] (expected all|health|renewals)")
         raise typer.Exit(2)
 
+    def _founder_incident_sync(
+        tenant_id: str, proj: str, url: str, outcome: Any, now: datetime
+    ) -> str | None:
+        from minions.sentry.incidents import sync_site_incident
+
+        return sync_site_incident(
+            tenant_id,
+            proj,
+            url,
+            outcome,
+            now,
+            deps=_site_incident_deps(decision_tenant_id=None, send=_alert_operator),
+        )
+
     report = run_site_sentry(
         projects_dir=PROJECTS_DIR,
         dry_run=dry_run,
         projects=[project] if project else None,
         scope=scope,
+        incident_sync=_founder_incident_sync,
     )
     persisted = "persisted" if report.persisted else "[dim]not persisted (dry-run/no-db)[/dim]"
     rprint(
@@ -4232,6 +4320,8 @@ def cron_site_sentry(
             else (o.reason or o.status)
         )
         rprint(f"  {icon} {o.project} — {detail}")
+    for note in report.incident_notes:
+        rprint(f"  [red]▲[/red] {note}")
     for r in report.renewals:
         if r.severity == "ok":
             continue
@@ -5050,6 +5140,41 @@ def cron_assign_backlog_tasks() -> None:
         line = f"  {tag} {o.project} ({o.task_id[:8]})"
         if o.new_owner_agent_id:
             line += f" → {o.new_owner_agent_id}"
+        rprint(line)
+
+
+@cron_app.command("blocker-escalation")
+def cron_blocker_escalation() -> None:
+    """Escalate Tasks blocked past a day to the owner (#519).
+
+    A blocked Task files one owner question when its age crosses 24h,
+    re-escalates at growing intervals once the previous question has
+    closed, and withdraws its escalation when the block clears.
+    Machinery-blocked tasks are skipped — the operator was already told.
+    """
+    from minions.questions.store_factory import make_question_store
+    from minions.scheduled import run_blocker_escalation
+    from minions.tasks.store_factory import make_task_store
+
+    report = run_blocker_escalation(
+        task_store=make_task_store(TASKS_PATH),
+        questions_store=make_question_store(QUESTIONS_PATH),
+    )
+    rprint(
+        f"\n[bold]Blocker escalation[/bold] — "
+        f"escalated {report.escalated}, resolved {report.resolved}"
+    )
+    for o in report.outcomes:
+        tag = {
+            "escalated": "[red]![/red]",
+            "resolved": "[green]✓[/green]",
+            "already_escalated": "[dim]·[/dim]",
+            "waiting": "[dim]·[/dim]",
+            "machinery": "[dim]·[/dim]",
+        }[o.status]
+        line = f"  {tag} {o.project} ({o.task_id[:8]}) {o.status}"
+        if o.level:
+            line += f" — level {o.level}"
         rprint(line)
 
 

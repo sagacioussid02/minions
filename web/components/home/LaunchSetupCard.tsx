@@ -48,7 +48,7 @@ function Project({ row }: { row: SetupRow }) {
         <div className="font-medium text-[var(--text-primary)]">{row.name}</div>
         <div className="text-xs text-[var(--text-muted)]">
           {needs.pending
-            ? "The crew has not looked at this repo yet. It does that before the first plan."
+            ? "No launch stage has been recorded yet."
             : `${STAGE_LABEL[row.stage ?? "unknown"]}${row.stage_source === "owner" ? " (you chose this)" : ""}`}
         </div>
       </div>
@@ -148,7 +148,7 @@ export function LaunchSetupCard({ rows }: { rows: SetupRow[] }) {
   const shown = rows.filter(needsAttention);
   if (shown.length === 0) return null;
   return (
-    <section aria-label="Launch setup" className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4">
+    <section id="launch-setup" aria-label="Launch setup" className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4">
       <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">Set up your launch</h2>
       <p className="mt-0.5 mb-3 text-xs text-[var(--text-muted)]">
         The crew checks each new repo once, before its first plan, and shows what it found.

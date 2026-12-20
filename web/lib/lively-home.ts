@@ -9,6 +9,7 @@
  * detail page shows, because it is computed from the same rows (#347
  * acceptance: one source of truth).
  */
+import { WAITING_QUESTION_STATUSES } from "./decisions-inbox";
 import { checkCounts } from "./sentry";
 import type {
   ActivityEvent,
@@ -132,6 +133,13 @@ export type PresenceEntry = {
   lastEventAt: string | null;
   lastEvent: string | null;
   errored: boolean;
+  /**
+   * How many further seat instances of this same person were folded into
+   * this entry by groupPresenceByPerson (0 for an ungrouped entry). The
+   * card renders it as "+N more" so the owner can see the person is
+   * active in more than one place without a second card.
+   */
+  alsoCount: number;
 };
 
 const STATUS_RANK: Record<AgentState["status"], number> = {
@@ -167,12 +175,58 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
       lastEventAt: a.last_event_at,
       lastEvent: a.last_event,
       errored: a.errored,
+      alsoCount: 0,
     }))
     .sort(
       (x, y) =>
         STATUS_RANK[x.status] - STATUS_RANK[y.status] ||
         (y.lastEventAt ?? "").localeCompare(x.lastEventAt ?? ""),
     );
+}
+
+/**
+ * One card per PERSON (#520): presenceStrip yields one entry per seat
+ * instance — (project, role) — but a person is not a seat. The same
+ * named engineer serving two projects arrived as two "Vera — Engineer"
+ * cards with her state split across them, and the strip's counts counted
+ * instances ("Show all 80 crew" for far fewer people).
+ *
+ * Identity key: the data names people per role — the agent_names
+ * registry resolves an agent id to a person's name, with the shared
+ * bench (role@shared) covering projects that never named their own seat
+ * — so a person is (display name, role). Entries whose name is only the
+ * agent-id fallback (no display name recorded) cannot be shown to be
+ * the same person as anything else, so they never group. Distinct seat
+ * holders stay distinct: multi-seat names carry their suffix ("Sasha
+ * #2"), so they key apart naturally. The known limit of the key: two
+ * genuinely different people given the same name for the same role in
+ * different projects would fold into one card — the registry is the
+ * owner's own naming, and that collision is theirs to rename away.
+ *
+ * The input is presenceStrip's busiest-first order, so the first
+ * instance of a person is the primary and the rest fold into it. That
+ * order IS the activity precedence (STATUS_RANK, ties broken by most
+ * recent activity): running > blocked > reviewing > assigned >
+ * available — a live working status ("Reviewing PR #79") beats an
+ * assignment note, which beats last-active, which beats idle. The
+ * primary keeps its own agentId (the card's link/avatar), status,
+ * detail and run; the folded instances surface only as alsoCount.
+ */
+export function groupPresenceByPerson(entries: PresenceEntry[]): PresenceEntry[] {
+  const byPerson = new Map<string, PresenceEntry>();
+  const people: PresenceEntry[] = [];
+  for (const e of entries) {
+    const key = e.name !== e.agentId ? `person:${e.name}|${e.role}` : `agent:${e.agentId}`;
+    const primary = byPerson.get(key);
+    if (!primary) {
+      const copy = { ...e, alsoCount: 0 };
+      byPerson.set(key, copy);
+      people.push(copy);
+    } else {
+      primary.alsoCount += 1;
+    }
+  }
+  return people;
 }
 
 /** What an idle agent last did. Anything unlisted is only "Last active". */
@@ -372,12 +426,12 @@ export function crewInterlocutor(agents: AgentState[]): AgentState | null {
   return (first && agents.find((a) => a.id === first.agentId)) || agents[0];
 }
 
-/** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
-export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
-  "open",
-  "escalated",
-  "asked",
-]);
+/**
+ * The canonical waiting-status set lives in decisions-inbox.ts (with the
+ * split every question surface must use); re-exported here so existing
+ * importers keep working.
+ */
+export { WAITING_QUESTION_STATUSES };
 
 /**
  * How many questions are waiting on the owner, from the /api/questions

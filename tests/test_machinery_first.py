@@ -171,6 +171,7 @@ QUESTION_SITES = {
     "direction/session.py": "the crew asks the owner about the direction (product)",
     "goals/settle.py": "the PO asks the owner to confirm the next sprint's goal (product)",
     "engineer/peer.py": "a reviewer asks the PE a design question (work); the PE answers",
+    "scheduled/blocker_escalation.py": "a blocker aged past a day (work); machinery blocks are skipped",
     "scheduled/execute_approved.py": "a guardrail blocked the plan (policy); machinery is requeued",
     "scheduled/pr_owner_sweep.py": "CI, conflict or review rounds ran out (work)",
     "scheduled/pr_review_loop.py": "review rounds ran out (work)",

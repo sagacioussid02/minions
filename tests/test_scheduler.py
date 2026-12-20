@@ -17,6 +17,7 @@ from minions.jobs import Job, JobKind, JobStatus, ritual_key
 from minions.jobs.fake import FakeJobStore
 from minions.models.manifest import Manifest
 from minions.scheduled.scheduler import (
+    ANALYSIS_WAITING_REASON,
     SCHEDULER_SOURCE,
     ProjectInput,
     SchedulerInputs,
@@ -236,6 +237,63 @@ def test_after_approval_the_next_planning_is_one_interval_later() -> None:
 
     (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
     assert planning.run_at == approved + H
+
+
+# ---- first planning follows analysis, not the dossier decision (#541) -------
+
+
+def test_first_planning_waits_on_active_initial_analysis() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(store, _inputs(_project()), NOW)
+    assert _active(store, JobKind.WEEKLY_PLANNING) == []
+    assert [o.reason for o in report.outcomes if o.action == "blocked"] == [ANALYSIS_WAITING_REASON]
+    assert len(_active(store, JobKind.SCRUM)) == 1
+
+
+def test_analysis_refresh_does_not_change_established_cadence() -> None:
+    store = FakeJobStore()
+    planned = NOW - timedelta(minutes=30)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=planned))
+    _finish(store, JobKind.WEEKLY_PLANNING, planned)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(
+        store, _inputs(_project(ever_proposed=True, planning_cadence_hours=1)), NOW
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == planned + H
+    assert not [o for o in report.outcomes if o.action == "blocked"]
+
+
+def test_first_planning_does_not_bypass_retry_backoff() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    planned = store.enqueue(
+        Job(
+            tenant_id=A,
+            project="p",
+            kind=JobKind.WEEKLY_PLANNING,
+            run_at=NOW,
+            payload={"source": SCHEDULER_SOURCE},
+        )
+    )
+    assert store.claim_due(worker_id="w", now=NOW)[0].id == planned.id
+    retry = store.fail(planned.id, "transient provider failure", now=NOW, worker_id="w")
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.id == retry.id and active.run_at == retry.run_at > NOW
+
+
+def test_first_planning_no_proposal_uses_cadence_after_attempt() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
+    _finish(store, JobKind.WEEKLY_PLANNING, NOW)
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.run_at == NOW + timedelta(days=7)
 
 
 # ---- onboarding (A12) ----------------------------------------------------------

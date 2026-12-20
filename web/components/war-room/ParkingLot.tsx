@@ -1,4 +1,5 @@
 import { parkedStatusLabel, type ParkingLot as ParkingLotData } from "@/lib/war-room";
+import { LocalTime } from "@/components/time/LocalTime";
 
 /**
  * The parking lot (#178 D6): the P2 work that waited while the war room was
@@ -6,13 +7,13 @@ import { parkedStatusLabel, type ParkingLot as ParkingLotData } from "@/lib/war-
  * cadence; this list is so the owner sees what was set aside.
  */
 export function ParkingLot({ lot }: { lot: ParkingLotData }) {
-  const ended = new Date(lot.ended_at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
   return (
     <section aria-label="Parking lot" data-parking-lot className="rounded-lg border border-[var(--line)] p-4">
       <h2 className="text-sm font-semibold text-[var(--text-primary)]">Parking lot</h2>
       <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-        Set aside during the war room on {lot.project} (“{lot.outcome}”, ended {ended}). These run now in the
-        normal cadence.
+        Set aside during the war room on {lot.project} (“{lot.outcome}”, ended{" "}
+        <LocalTime iso={lot.ended_at} variant="date" />
+        ). These run now in the normal cadence.
       </p>
       <ul className="mt-3 flex flex-col gap-1.5">
         {lot.items.map((item) => (

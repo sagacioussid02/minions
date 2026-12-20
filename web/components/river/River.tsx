@@ -18,7 +18,7 @@ import {
   runHeadline,
   runWhoLabel,
 } from "@/lib/stage-grouping";
-import { format } from "date-fns";
+import { LocalTime } from "@/components/time/LocalTime";
 
 type EventsResponse = { events: ActivityEvent[] };
 
@@ -204,7 +204,7 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
       ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"
       : "truncate text-[var(--text-primary)]";
   const links = deepLinks(event);
-  const ts = format(new Date(event.ts), "HH:mm:ss");
+  const ts = <LocalTime iso={event.ts} variant="time" seconds />;
   const evidence = eventEvidence(event);
   const text = describe(event);
   const cls = eventClass(event);
@@ -349,7 +349,7 @@ function RunRow({
 }) {
   const [open, setOpen] = useState(false);
   const tier = group.role ? tierFor(group.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
   const headline = runHeadline(group, { labelFor });
   const hasNew =
     highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
@@ -440,8 +440,8 @@ function RunsRow({
   const [open, setOpen] = useState(false);
   const first = group.groups[0];
   const tier = first.role ? tierFor(first.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
-  const latest = format(new Date(group.endTs), "HH:mm");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
+  const latest = <LocalTime iso={group.endTs} variant="time" />;
   const who = runWhoLabel(first, labelFor);
   const eventCount = group.groups.reduce((n, g) => n + g.events.length, 0);
   const hasNew =
@@ -521,8 +521,8 @@ function RitualRow({
   const [open, setOpen] = useState(false);
   const first = group.events[0];
   const tier = first.role ? tierFor(first.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
-  const from = format(new Date(group.startTs), "HH:mm");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
+  const from = <LocalTime iso={group.startTs} variant="time" />;
   const hasNew =
     highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
   // The newest row of a pair is the job's "done" row, which carries no

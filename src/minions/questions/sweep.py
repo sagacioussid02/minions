@@ -6,14 +6,17 @@ each live question it applies the first rule that fits:
 1. **Moot** → ``withdrawn`` with a reason: its PR merged or closed, its
    Decision was rejected or timed out, or an older live question in the
    same project asks the same thing.
-2. **Not yet asked** → the PO takes it and asks the owner. Escalated
+2. **The Principal Engineer's** (leadership-kpis D3) → never taken to the
+   owner. Unanswered at the decide deadline, it is withdrawn and the asker's
+   default stands. Owner-only topics and escalated questions are not held.
+3. **Not yet asked** → the PO takes it and asks the owner. Escalated
    questions are taken at once; ``open`` questions aimed at a role after
    24 hours. Owner-only topics (money, credentials, legal, protected paths)
    are ``high`` risk here, before any model, and stay with the owner.
-3. **Deadline passed** → a high-risk question the owner never answered is
+4. **Deadline passed** → a high-risk question the owner never answered is
    ``dropped`` and the owner told; any other is handed to the PO's judged
    meeting (``queue_judgment``, wired in chunk 2) once.
-4. **A reminder is due** (24 h, 72 h after the ask) → one nudge per step.
+5. **A reminder is due** (24 h, 72 h after the ask) → one nudge per step.
 
 Emails are batched: one per workspace per sweep, whatever the number of
 questions in it, so a backlog of 40 starts as one email, not 40. A
@@ -152,6 +155,17 @@ def owner_only_reason(q: QuestionRecord) -> str | None:
     return None
 
 
+def pe_held(q: QuestionRecord) -> bool:
+    """A design question that stays in the Principal Engineer's queue and off
+    the owner's (leadership-kpis D3). web/lib/pe-queue.ts says the same."""
+    return (
+        q.target_role == "principal_engineer"
+        and q.escalated_at is None
+        and q.authority not in ("cto", "owner")
+        and owner_only_reason(q) is None
+    )
+
+
 def _normalized(q: QuestionRecord) -> tuple[str, str, str, str]:
     text = re.sub(r"[^a-z0-9]+", " ", q.question.lower()).strip()
     return (q.project, text, q.related_pr_url or "", str(q.related_decision_id or ""))
@@ -241,6 +255,14 @@ def run_question_sweep(
                 report.withdrawn.append(str(q.id))
                 continue
             seen.setdefault(_normalized(q), q)
+
+            if pe_held(q):
+                if now >= q.created_at + clocks.decide_after:
+                    q.status = QuestionStatus.WITHDRAWN
+                    q.withdrawn_reason = "the Principal Engineer did not answer; the default stands"
+                    _commit(q, "question_withdrawn", tenant_id, now, save, record, report)
+                    report.withdrawn.append(str(q.id))
+                continue
 
             if q.asked_at is None:
                 waited = now - q.created_at

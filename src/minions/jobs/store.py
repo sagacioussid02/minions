@@ -84,6 +84,10 @@ class JobStore(Protocol):
         """running → pending at ``run_at``, refunding the attempt (A5)."""
         ...
 
+    def reschedule_untouched(self, expected: Job, run_at: datetime) -> bool:
+        """Move only the same unclaimed, untouched pending job snapshot."""
+        ...
+
     def reschedule(self, job_id: UUID, run_at: datetime) -> None:
         """Move a pending job's ``run_at`` (A6). Does nothing to other statuses."""
         ...

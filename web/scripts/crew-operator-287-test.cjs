@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #287 (parts A + C): one Crew design for everyone, and the platform
 // operator's workflows on their own founder-only Operator page. The
@@ -40,8 +41,9 @@ const navigation = { redirect: (to) => { throw new Redirect(to); }, usePathname:
 const FOUNDER = { tenant_id: "f-1", founder: true };
 const TENANT = { tenant_id: "t-1", founder: false };
 
-function crewPage(tenant, jobsSeen) {
+function crewPage(tenant, jobsSeen, planning = []) {
   return load("app/hq/crew/page.tsx", {
+    "@/components/home/LaunchBriefNotice": load("components/home/LaunchBriefNotice.tsx", { "next/link": link }),
     "@/components/crew/CrewBoard": { CrewBoard: marker("crew-board") },
     "@/components/crew/QuestionsInbox": { QuestionsInbox: marker("questions-inbox") },
     "@/components/crew/JobsPanel": { JobsPanel: marker("jobs-panel") },
@@ -50,7 +52,8 @@ function crewPage(tenant, jobsSeen) {
     "@/lib/db": { sql: () => async () => [] },
     "@/lib/job-queries": {
       describeRitualStates: () => "not queued yet",
-      tenantRitualStates: async () => [],
+      tenantRitualStates: async (_db, _tid, kind) => kind === 'weekly_planning' ? planning : [],
+      describeRitualState: () => "waiting for you to add a launch brief",
       recentJobs: async (_db, tid) => { jobsSeen.push(tid); return []; },
     },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
@@ -80,6 +83,16 @@ test("a tenant's Crew page is the same design; their questions are on Decisions 
   assert.match(html, /crew-board/);
   assert.match(html, /jobs-panel/);
   assert.deepEqual(seen, ["t-1"]);
+});
+
+test("Crew names a skipped first plan's owner action and links to the brief", async () => {
+  const state = [{ project: "trail", state: "launch_brief" }];
+  const html = renderToStaticMarkup(await crewPage(TENANT, [], state).default());
+  assert.match(html, /First sprint planning needs a launch brief for trail/);
+  assert.match(html, /href="\/hq#launch-setup"/);
+  assert.match(html, /waiting for you to add a launch brief/);
+  const founder = renderToStaticMarkup(await crewPage(FOUNDER, [], state).default());
+  assert.doesNotMatch(founder, /Add a launch brief/);
 });
 
 function operatorPage(tenant, incidents) {
@@ -151,7 +164,7 @@ test("the founder's nav has one Operator entry, active on every /admin page", ()
 
 test("Home's questions tile points each viewer at their inbox", () => {
   // Only the pure helper is exercised; its module's other imports are inert.
-  const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {} });
+  const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {}, "./time-format": load("lib/time-format.ts") });
   assert.equal(needs.questionsInboxHref(true), "/admin#questions");
   assert.equal(needs.questionsInboxHref(false), "/hq/decisions#questions");
   const home = fs.readFileSync(path.join(__dirname, "..", "app/hq/page.tsx"), "utf8");
@@ -161,6 +174,10 @@ test("Home's questions tile points each viewer at their inbox", () => {
 test("the inbox shows an empty state on the Operator page, and hides elsewhere", () => {
   const inbox = (data) =>
     load("components/crew/QuestionsInbox.tsx", {
+    "@/lib/time-format": load("lib/time-format.ts"),
+    "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", {
+      "./schemas": load("lib/schemas.ts"),
+    }),
     "@/lib/question-asker": load("lib/question-asker.ts", {
       "./generated/role-teams.json": { default: require("../lib/generated/role-teams.json") },
     }),

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from minions.approval.store import DecisionStore
-from minions.models.decision import DecisionStatus
+from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.scheduled import weekly_planning as wp
 from minions.settings.model import Permissions, ProjectSettings
@@ -39,6 +39,7 @@ def _run(
     settings: ProjectSettings | None,
     *,
     features: bool,
+    pending_dossier: bool = False,
 ) -> tuple[DecisionStore, _RecordingNotifier]:
     monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", FOUNDER)
     real = wp.run_planning_crew
@@ -54,6 +55,17 @@ def _run(
         for name in ("alpha", "beta"):
             store.save(FOUNDER, name, settings, by="owner", expected_version=0)
     decisions = DecisionStore(tmp_path / "decisions.json")
+    if pending_dossier:
+        decisions.save(
+            Decision(
+                project="alpha",
+                type=DecisionType.DOSSIER_MERGE,
+                summary="Merge the project dossier",
+                rationale="Verified analysis",
+                proposer_role="principal_engineer",
+                proposer_agent_id="pe@alpha",
+            )
+        )
     notifier = _RecordingNotifier()
     wp.run_weekly_planning(
         projects_dir=projects_dir, store=decisions, notifier=notifier,
@@ -101,3 +113,23 @@ def test_owner_approves_is_unchanged(
     decisions, notifier = _run(tmp_path, monkeypatch, fake_portfolio[0], settings, features=False)
     assert _statuses(decisions) == {DecisionStatus.PENDING}
     assert notifier.approval_requests and not notifier.resolutions
+
+
+def test_first_draft_stays_pending_even_within_policy_while_dossier_waits(
+    fake_portfolio: tuple[Path, Path],  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decisions, notifier = _run(
+        tmp_path, monkeypatch, fake_portfolio[0], WITHIN, features=False, pending_dossier=True
+    )
+    records = decisions.list_all()
+    (dossier,) = [d for d in records if d.type is DecisionType.DOSSIER_MERGE]
+    (alpha,) = [
+        d for d in records if d.project == "alpha" and d.type is not DecisionType.DOSSIER_MERGE
+    ]
+    (beta,) = [d for d in records if d.project == "beta"]
+    assert dossier.status is DecisionStatus.PENDING
+    assert alpha.status is DecisionStatus.PENDING
+    assert beta.status is DecisionStatus.APPROVED  # another project's policy is unchanged
+    assert len(notifier.approval_requests) == len(notifier.resolutions) == 1

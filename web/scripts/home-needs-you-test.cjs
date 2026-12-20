@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #243: Home leads with what needs the owner.
 const assert = require("node:assert/strict");
@@ -24,11 +25,12 @@ function load(file, imports = {}) {
 
 const json = (p) => ({ __esModule: true, default: require(p) });
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
-const incidents = load("lib/incidents.ts");
-const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents });
+const incidents = load("lib/incidents.ts", { "./time-format": load("lib/time-format.ts") });
+const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts") });
 const roles = load("lib/roles.ts");
 const errors = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": errors });
@@ -45,7 +47,7 @@ const NOW = new Date("2026-12-09T04:00:00Z");
 test("the next run comes from the earliest queued job", () => {
   assert.deepEqual(
     JSON.parse(JSON.stringify(needs.nextRunFromJob({ kind: "scrum", project: "demo-site", run_at: "2026-12-10T07:10:00Z" }, NOW))),
-    { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
+    { label: "Scrum · demo-site", when: "Thu 12:10 AM MST (in 1d 3h)" },
   );
   assert.equal(needs.nextRunFromJob({ kind: "pr_sync", project: null, run_at: "2026-12-09T03:55:00Z" }, NOW).when, "due now");
   assert.equal(needs.nextRunFromJob(null, NOW), null);
@@ -81,7 +83,7 @@ test("the strip shows approvals, the latest failure, the next run and spend", ()
           decision_id: null, decision_summary: null, crew: "job:scrum", run_id: "r",
           error: "boom", payload: { kind: "scrum", attempt: 3, max_attempts: 3 },
         },
-        nextRun: { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
+        nextRun: { label: "Scrum · demo-site", when: "Thu 12:10 AM MST (in 1d 3h)" },
       },
     }),
   );
@@ -90,7 +92,7 @@ test("the strip shows approvals, the latest failure, the next run and spend", ()
   assert.match(html, /href="#pending-decision"/);
   assert.match(html, /Scrum for demo-site FAILED, out of retries/);
   assert.match(html, /href="\/hq\/crew#jobs"/);
-  assert.match(html, /Thu 07:10 UTC/);
+  assert.match(html, /Thu 12:10 AM MST/);
 });
 
 test("an all-clear strip says so instead of rendering blanks", () => {

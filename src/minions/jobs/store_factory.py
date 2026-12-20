@@ -12,6 +12,7 @@ import logging
 import os
 
 from minions.db.connection import has_database_url
+from minions.db.identity import fallback_reason, log_store_fallback
 from minions.jobs.store import JobStore
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,7 @@ def make_job_store() -> JobStore:
         return PostgresJobStore()
     from minions.jobs.fake import FakeJobStore
 
+    log_store_fallback("jobs", backend="memory", reason=fallback_reason(backend))
     logger.warning("no database configured: using the in-memory job store (not durable)")
     return FakeJobStore()
 

@@ -24,7 +24,9 @@ function load(file, imports = {}) {
 }
 
 const sentry = load("lib/sentry.ts");
-const lively = load("lib/lively-home.ts", { "./sentry": sentry });
+const schemas = load("lib/schemas.ts");
+const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const lively = load("lib/lively-home.ts", { "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
 const lanes = load("lib/lanes.ts", { "./lively-home": lively });
 
 const NOW = new Date("2026-12-15T12:00:00.000Z");

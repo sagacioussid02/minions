@@ -20,6 +20,8 @@
  */
 
 import { CRON_SCHEDULES, nextCronTick, runsFor, type MinionsCron } from "./cron-schedule";
+import { formatLocalDateTime } from "./time-format";
+import { tenantRitualStates, type RitualState } from "./job-queries";
 
 export type UpcomingItem = {
   id: string;
@@ -74,6 +76,7 @@ export type PrSyncInput = { open: number; never_checked: number; oldest_checked_
 export type UpcomingInput = {
   founder: boolean;
   jobs: JobInput[];
+  planning?: RitualState[];
   questions: QuestionInput[];
   decisions: DecisionInput[];
   consents: ConsentInput[];
@@ -104,6 +107,7 @@ export const PR_SYNC_STALE_MS = { founder: 4.5 * 24 * HOUR, tenant: 6 * HOUR };
 
 /** One-off crew runs: what they are and what follows. */
 const RITUAL: Record<string, { title: string; next: string | null; href: string | null }> = {
+  dossier_analysis: { title: "Initial repo analysis", next: null, href: "/hq/crew#jobs" },
   weekly_planning: { title: "Sprint planning", next: "A sprint proposal for you to approve", href: "/hq/sprint" },
   scrum: { title: "Standup", next: "Standup notes in Meetings", href: "/hq/meetings" },
   execute_approved: { title: "Engineer starts approved work", next: "A pull request", href: "/hq/sprint" },
@@ -169,7 +173,18 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
 
   // Crew runs from the queue (tenants; the founder's live in the cron schedule).
   const checks = new Map<string, UpcomingItem>();
-  for (const j of input.jobs) {
+  // Use the same planning projection as Crew instead of presenting stale
+  // weekly slots which the scheduler/worker cannot actually execute.
+  const jobs = input.planning === undefined ? input.jobs : [
+    ...input.jobs.filter((j) => j.kind !== "weekly_planning"),
+    ...input.planning.flatMap((s): JobInput[] =>
+      s.state === "scheduled" || s.state === "running"
+        ? [{ kind: "weekly_planning", project: s.project, run_at: s.runAt,
+             status: s.state === "scheduled" ? "pending" : "running" }]
+        : [],
+    ),
+  ];
+  for (const j of jobs) {
     if (j.status !== "pending" && j.status !== "running") continue;
     const at = ms(j.run_at);
     if (!Number.isFinite(at)) continue;
@@ -311,7 +326,7 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
         at: (check ?? new Date(proceed)).toISOString(),
         who: "owner",
         next: "The crew starts it",
-        source: `default-yes after ${new Date(proceed).toISOString().slice(0, 16)} UTC, at the next daily check`,
+        source: `default-yes after ${formatLocalDateTime(proceed)}, at the next daily check`,
         href: "/hq/decisions",
       });
       continue;
@@ -456,14 +471,18 @@ export async function loadUpcoming(
 ): Promise<UpcomingResult | null> {
   const tid = tenant.tenant_id;
   try {
-    const [jobs, questions, decisions, projects, missed, sync] = await Promise.all([
+    const [jobs, questions, decisions, projects, missed, sync, planning] = await Promise.all([
       db`
         SELECT kind, project, run_at, status FROM jobs
         WHERE tenant_id = ${tid}::uuid AND status IN ('pending', 'running')
+          AND kind <> 'weekly_planning'
       ` as Promise<Array<{ kind: string; project: string | null; run_at: unknown; status: string }>>,
       db`
         SELECT id::text AS id, project, status, payload FROM questions
         WHERE tenant_id = ${tid} AND status IN ('open', 'asked', 'escalated')
+          AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+            AND payload->>'escalated_at' IS NULL
+            AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
       ` as Promise<Array<{ id: string; project: string; status: string; payload: Record<string, unknown> | null }>>,
       db`
         SELECT id::text AS id, project, created_at, sprint_number, payload FROM decisions
@@ -509,12 +528,14 @@ export async function loadUpcoming(
           AND payload->>'merge_blocked_reason' IS NULL
           AND payload->>'human_handoff_posted_at' IS NULL
       ` as Promise<Array<{ open: number; never_checked: number; oldest: unknown }>>,
+      tenantRitualStates(db, tid, "weekly_planning"),
     ]);
     const str = (p: Record<string, unknown> | null, k: string) =>
       p && typeof p[k] === "string" && p[k] ? (p[k] as string) : null;
     return buildUpcoming(
       {
         founder: tenant.founder,
+        planning,
         jobs: jobs.map((j) => ({ ...j, run_at: iso(j.run_at) ?? "" })),
         questions: questions.map((q) => ({
           id: q.id,

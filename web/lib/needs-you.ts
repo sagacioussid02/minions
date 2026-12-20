@@ -4,6 +4,7 @@
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
+import { formatLocalDate } from "./time-format";
 import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
 
@@ -51,7 +52,7 @@ export type EmailFailing = {
  * outlives the failure window must not go quiet.
  */
 export function emailFailingLine(e: EmailFailing): string {
-  const when = new Date(e.at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const when = formatLocalDate(e.at);
   return (
     `Emails aren't reaching you: the email about “${e.summary}” (${when}) failed to send. ` +
     "Proposals and questions still wait for you here, on Decisions."
@@ -196,6 +197,9 @@ export async function loadNeedsYou(
              FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
     FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
   `.catch(() => [])) as Array<{
     total: number;
     next_decide: Date | string | null;
@@ -253,11 +257,7 @@ export async function loadNeedsYou(
 }
 
 function day(isoDate: string): string {
-  return new Date(isoDate).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
+  return formatLocalDate(isoDate, { weekday: true });
 }
 
 /** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */

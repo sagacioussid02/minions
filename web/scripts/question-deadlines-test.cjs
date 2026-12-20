@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Question deadlines (openspec question-deadlines D1, D2): the inbox says
 // what happens if the owner stays silent, and the feed reads the sweep's moves.
@@ -25,6 +26,10 @@ function load(file, imports = {}) {
 
 const stub = new Proxy({}, { get: () => () => ({}) });
 const inbox = load("components/crew/QuestionsInbox.tsx", {
+    "@/lib/time-format": load("lib/time-format.ts"),
+    "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", {
+      "./schemas": load("lib/schemas.ts"),
+    }),
     "@/lib/question-asker": load("lib/question-asker.ts", {
       "./generated/role-teams.json": { default: require("../lib/generated/role-teams.json") },
     }),

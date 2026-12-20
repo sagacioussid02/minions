@@ -8,6 +8,7 @@ import type { WorkLine } from "@/lib/agent-work";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { Avatar } from "@/components/Avatar";
 import { presenceLine, presenceStrip } from "@/lib/lively-home";
+import { LocalTime } from "@/components/time/LocalTime";
 
 const TIER_BADGE: Record<string, string> = {
   executive: "border-amber-400/40 text-amber-200",
@@ -75,7 +76,7 @@ export function RosterDetail({
                 {presence.run && presence.status === "running" && !presence.errored && (
                   <span className="text-[var(--text-muted)]">
                     {" "}
-                    · since {new Date(presence.run.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    · since <LocalTime iso={presence.run.startedAt} variant="time" />
                   </span>
                 )}
               </p>
@@ -129,7 +130,7 @@ export function RosterDetail({
               {agent.live_run.decision_summary ?? "(working on current task)"}
             </div>
             <div className="mt-1 text-[10px] text-[var(--text-muted)]">
-              started {new Date(agent.live_run.started_at).toLocaleString()} ·
+              started <LocalTime iso={agent.live_run.started_at} variant="datetime" /> ·
               run {agent.live_run.run_id.slice(0, 8)}
             </div>
           </div>
@@ -193,7 +194,7 @@ export function RosterDetail({
           )}
           {profile.stats.last_active_at && (
             <div className="mt-4 text-[10px] text-[var(--text-muted)]">
-              last active {new Date(profile.stats.last_active_at).toLocaleString()}
+              last active <LocalTime iso={profile.stats.last_active_at} variant="datetime" />
             </div>
           )}
         </section>
@@ -258,10 +259,7 @@ export function RosterDetail({
                 className="flex items-start gap-3 text-xs"
               >
                 <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                  {new Date(e.ts).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
+                  <LocalTime iso={e.ts} variant="time" />
                 </span>
                 <span className="text-[var(--text-primary)]">
                   {e.sentence}

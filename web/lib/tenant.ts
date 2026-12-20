@@ -46,7 +46,13 @@ export async function getTenantByClerkId(
   const rows = (await db`
     SELECT tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd,
            project_cap, trial_expires_at, trial_extensions_used
-    FROM tenants WHERE clerk_user_id = ${clerkUserId} LIMIT 1
+    FROM tenants WHERE clerk_user_id = ${clerkUserId}
+    -- Deterministic if duplicate rows ever exist (e.g. one written by the
+    -- Python provisioning mirror before the unique constraint): a bare
+    -- LIMIT 1 may return a different tenant row per execution, which
+    -- renders as two alternating HQ states. Always the same row wins.
+    ORDER BY tenant_id ASC
+    LIMIT 1
   `) as Tenant[];
   return rows[0] ?? null;
 }

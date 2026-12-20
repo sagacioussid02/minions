@@ -3,6 +3,8 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isWaitingQuestion } from "@/lib/decisions-inbox";
+import { formatLocalDate } from "@/lib/time-format";
 import { askerOf } from "@/lib/question-asker";
 import { type Question } from "@/lib/schemas";
 
@@ -18,7 +20,12 @@ async function fetchQuestions(): Promise<{ questions: Question[] }> {
  */
 export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = {}) {
   const q = useQuery({ queryKey: ["questions"], queryFn: fetchQuestions, refetchInterval: 15000 });
-  const open = q.data?.questions ?? [];
+  // /api/questions also carries recently settled rows (answering one
+  // reopens it); only the waiting set counts as "waiting on you" — the
+  // same WAITING_QUESTION_STATUSES Home and Decisions use.
+  const all = q.data?.questions ?? [];
+  const open = all.filter(isWaitingQuestion);
+  const settled = all.filter((item) => !isWaitingQuestion(item));
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
@@ -53,6 +60,20 @@ export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = 
           </li>
         ))}
       </ul>
+      {settled.length > 0 && (
+        <>
+          <h3 className="mb-3 mt-5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+            Recently settled — answering reopens
+          </h3>
+          <ul className="flex flex-col gap-4">
+            {settled.map((item) => (
+              <li key={item.id}>
+                <AnswerForm q={item} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </section>
   );
 }
@@ -157,7 +178,7 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   }
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
-  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const day = formatLocalDate(at, { weekday: true });
   const late = at.getTime() <= now.getTime();
   if (q.direction_id) {
     return late

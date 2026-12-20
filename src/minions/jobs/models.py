@@ -102,6 +102,13 @@ class Job(BaseModel):
     heartbeat_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
     finished_at: datetime | None = None
+    # Writer stamps (One Source of Truth PR 1, design D3; migration 0052):
+    # which fleet queued this job, from which deployment commit, into
+    # which database. Filled by the stores at enqueue; None on rows queued
+    # before the stamps existed.
+    writer_fleet: str | None = None
+    writer_commit: str | None = None
+    writer_db: str | None = None
 
     @property
     def is_active(self) -> bool:

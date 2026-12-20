@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Coming up (openspec coming-up, task 1): sources, the enforcer rule, overdue,
 // collapsed checks, ordering, the horizon, and the tenant-scoped read.
@@ -21,8 +22,11 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const cron = load("lib/cron-schedule.ts");
-const up = load("lib/upcoming.ts", { "./cron-schedule": cron });
+const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
+const up = load("lib/upcoming.ts", {
+  "./cron-schedule": cron, "./time-format": load("lib/time-format.ts"),
+  "./job-queries": load("lib/job-queries.ts", { "./cron-schedule": cron, "./error-presentation": {} }),
+});
 
 const NOW = new Date("2026-12-16T12:00:00Z"); // a Wednesday
 const H = 3600000;
@@ -194,7 +198,7 @@ test("every read is scoped to the tenant", async () => {
   const { db, calls } = fakeDb([[], [], [], [], [], []]);
   const r = await up.loadUpcoming(db, { tenant_id: "t1", founder: false }, NOW);
   assert.equal(r.items.length, 0);
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 7);
   for (const c of calls) {
     assert.match(c.text, /tenant_id = \?/);
     assert.ok(c.values.includes("t1"));
@@ -273,4 +277,10 @@ test("the reminder and timeout numbers match the Python that enforces them", () 
   assert.deepEqual(Array.from(up.QUESTION_NUDGES_HOURS), hours);
   const service = fs.readFileSync(path.join(__dirname, "../../src/minions/approval/service.py"), "utf8");
   assert.equal(Number(/DEFAULT_TIMEOUT_HOURS\s*(?::\s*\w+)?\s*=\s*(\d+)/.exec(service)[1]), up.PROPOSAL_TIMEOUT_HOURS);
+});
+
+test("Coming up suppresses a stale first planning slot while Crew reports initial analysis", () => {
+  const jobs = [{ kind: "weekly_planning", project: "demo", run_at: at(5), status: "pending" }];
+  assert.ok(!kinds(build({ jobs, planning: [{ project: "demo", state: "analysis" }] })).includes("ritual"));
+  assert.ok(kinds(build({ jobs, planning: [{ project: "demo", state: "scheduled", runAt: at(5) }] })).includes("ritual"));
 });

@@ -24,7 +24,13 @@ function load(file, imports = {}) {
 }
 
 const sentry = load("lib/sentry.ts");
-const lively = load("lib/lively-home.ts", { "./sentry": sentry });
+const schemas = load("lib/schemas.ts");
+const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const lively = load("lib/lively-home.ts", {
+  "./sentry": sentry,
+  "./schemas": schemas,
+  "./decisions-inbox": decisionsInbox,
+});
 
 const NOW = new Date("2026-12-14T18:00:00.000Z");
 const ev = (id, event, hoursAgo) => ({
@@ -182,6 +188,105 @@ test("the strip starts with this workspace's crew; idle shared agents wait behin
   );
   assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine"]);
   assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
+});
+
+test("crew strip groups by person: one card per person across projects (#520)", () => {
+  // The founder-tenant defect, verbatim shape: Vera the Engineer is
+  // reviewing on one project and assigned on another — two seat
+  // instances, one person, and the reviewing card must win.
+  const entries = lively.groupPresenceByPerson(
+    lively.presenceStrip([
+      agent({
+        id: "engineer@beta",
+        display_name: "Vera",
+        project: "beta",
+        status: "assigned",
+        detail: "blocker open 76h — lend engineer@AaaG to close it",
+        last_event_at: "2026-12-14T16:00:00.000Z",
+      }),
+      agent({
+        id: "engineer@AaaG",
+        display_name: "Vera",
+        project: "AaaG",
+        status: "reviewing",
+        detail: "PR #79",
+        last_event_at: "2026-12-14T17:00:00.000Z",
+      }),
+      agent({ id: "manager@p", display_name: "Noor", role: "manager", status: "available" }),
+    ]),
+  );
+  assert.equal(entries.length, 2);
+  const vera = entries.find((e) => e.name === "Vera");
+  assert.equal(vera.agentId, "engineer@AaaG");
+  assert.equal(vera.status, "reviewing");
+  assert.equal(vera.alsoCount, 1);
+  assert.equal(lively.presenceLine(vera, NOW.getTime()), "Reviewing PR #79");
+  assert.equal(entries.find((e) => e.name === "Noor").alsoCount, 0);
+});
+
+test("person grouping precedence: running beats assigned beats last-active (#520)", () => {
+  const run = { started_at: "2026-12-14T17:30:00.000Z", crew: "execute", decision_summary: "Fix CI" };
+  const grouped = lively.groupPresenceByPerson(
+    lively.presenceStrip([
+      // Assigned instance is the most recently active — status rank
+      // still puts the live run first.
+      agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "assigned", detail: "do x", last_event_at: "2026-12-14T17:59:00.000Z" }),
+      agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "running", live_run: run, last_event_at: "2026-12-14T17:30:00.000Z" }),
+      agent({ id: "engineer@c", display_name: "Vera", project: "c", status: "available", last_event_at: "2026-12-14T17:45:00.000Z" }),
+    ]),
+  );
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].agentId, "engineer@b");
+  assert.equal(grouped[0].status, "running");
+  assert.equal(grouped[0].alsoCount, 2);
+
+  const assignedFirst = lively.groupPresenceByPerson(
+    lively.presenceStrip([
+      agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "available", last_event_at: "2026-12-14T17:59:00.000Z" }),
+      agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x", last_event_at: "2026-12-14T17:00:00.000Z" }),
+    ]),
+  );
+  assert.equal(assignedFirst[0].status, "assigned");
+  assert.equal(assignedFirst[0].alsoCount, 1);
+});
+
+test("person grouping never merges distinct people (#520)", () => {
+  const grouped = lively.groupPresenceByPerson(
+    lively.presenceStrip([
+      agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "available" }),
+      // Same name, different role: a different person.
+      agent({ id: "qa_engineer@a", display_name: "Vera", role: "qa_engineer", project: "a", status: "available" }),
+      // Same role, different name: a different person.
+      agent({ id: "engineer@b", display_name: "Ivy", project: "b", status: "available" }),
+      // Multi-seat holders carry suffixed names: distinct people.
+      agent({ id: "engineer@c#2", display_name: "Sasha #2", project: "c", status: "available" }),
+      agent({ id: "engineer@c", display_name: "Sasha", project: "c", status: "available" }),
+      // No recorded name (name falls back to the agent id): unprovable
+      // identity, never grouped.
+      agent({ id: "engineer@d", display_name: null, project: "d", status: "available" }),
+      agent({ id: "engineer@e", display_name: null, project: "e", status: "available" }),
+    ]),
+  );
+  assert.equal(grouped.length, 7);
+  assert.ok(grouped.every((e) => e.alsoCount === 0));
+});
+
+test("crew counts count people after grouping (#520)", () => {
+  const { crew, others } = lively.splitPresence(
+    lively.groupPresenceByPerson(
+      lively.presenceStrip([
+        agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", detail: "PR #79" }),
+        agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x" }),
+        agent({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", status: "available" }),
+        agent({ id: "legal@shared", display_name: "Lex", role: "legal", project: null, status: "available", last_event_at: null, last_event: null }),
+      ]),
+    ),
+  );
+  // 4 seat instances, 3 people total: 2 in crew (Vera counted once)
+  // + 1 idle shared person behind the toggle — the strip's
+  // "Show all N crew" and "+N" read these lengths.
+  assert.equal(crew.length, 2);
+  assert.equal(others.length, 1);
 });
 
 test("roster split: never-active seats are dormant, anyone with a record is active (Phase 3)", () => {

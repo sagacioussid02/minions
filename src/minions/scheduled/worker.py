@@ -409,6 +409,7 @@ def make_planning_handler(
     pending_proposal: Callable[[UUID, str], int | None],
     already_planned: Callable[[UUID], bool],
     in_flight: Callable[[UUID, str], int | None] | None = None,
+    initial_analysis_pending: Callable[[UUID, str], bool] | None = None,
     lock: Callable[[UUID], AbstractContextManager[bool]] | None = None,
 ) -> Handler:
     """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport.
@@ -438,6 +439,14 @@ def make_planning_handler(
             from minions.scheduled.scheduler import describe_pending
 
             return f"skipped: proposal pending ({describe_pending(sprint)})"
+        if initial_analysis_pending is not None and initial_analysis_pending(
+            job.tenant_id, job.project
+        ):
+            # A stale recurring slot may be claimed before the initial analysis
+            # ends. Defer it rather than spending an attempt or running early.
+            from minions.scheduled.scheduler import ANALYSIS_WAITING_REASON
+
+            raise JobDeferredError(ANALYSIS_WAITING_REASON)
         busy = in_flight(job.tenant_id, job.project) if in_flight is not None else None
         if busy is not None:
             # #229: planning now would re-propose the work still executing.
@@ -718,6 +727,39 @@ def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
         )
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else None
+
+
+def initial_analysis_pending(store: JobStore, tenant_id: UUID, project: str) -> bool:
+    """Gate only on an active first analysis, never on a dossier PR decision."""
+    from minions.db.connection import connect
+    from minions.scheduled.scheduler import EVER_PROPOSED_SQL, finished_initial_analysis
+
+    if (
+        store.next_due(tenant_id, JobKind.DOSSIER_ANALYSIS, project) is None
+        or finished_initial_analysis(store, tenant_id, project) is not None
+    ):
+        return False
+    with connect() as conn, conn.cursor() as cur:
+        name = _display_name(cur, tenant_id, project)
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM decisions WHERE tenant_id = %s AND project = %s AND "
+            + EVER_PROPOSED_SQL
+            + ")",
+            (str(tenant_id), name),
+        )
+        row = cur.fetchone()
+    return not bool(row and row[0])
+
+
+def _display_name(cur: Any, tenant_id: UUID, project: str) -> str:
+    """The manifest display name decisions record for a job's project slug."""
+    cur.execute(
+        "SELECT COALESCE(manifest_json->>'name', project) FROM tenant_projects "
+        "WHERE tenant_id = %s AND project = %s",
+        (str(tenant_id), project),
+    )
+    row = cur.fetchone()
+    return str(row[0]) if row else project
 
 
 def in_flight_sprint(tenant_id: UUID, project: str) -> int | None:
