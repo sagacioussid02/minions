@@ -114,6 +114,7 @@ function CheckRow({ check }: { check: SiteHealthCheck }) {
       </td>
       <td className="px-2 py-1.5">
         <StatusPill check={check} />
+        <IncidentBadge check={check} />
       </td>
       <td className="px-2 py-1.5 font-mono text-xs tabular-nums">
         {check.latency_ms != null ? `${check.latency_ms} ms` : "—"}
@@ -257,6 +258,35 @@ function StatusPill({ check }: { check: SiteHealthCheck }) {
       {check.status_code != null && ` · ${check.status_code}`}
     </span>
   );
+}
+
+/** The check's site incident (#532): what the crew is doing about it.
+ * Open shows for as long as the incident does; resolved shows for a
+ * day, as proof the loop closed, then gets out of the way. */
+function IncidentBadge({ check }: { check: SiteHealthCheck }) {
+  const incident = check.incident;
+  if (!incident) return null;
+  if (incident.state === "open") {
+    return (
+      <span
+        className="mt-1 block w-fit rounded bg-[var(--state-danger)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-danger)]"
+        title={`Incident opened ${_ago(incident.opened_at)} — the crew has the fix`}
+      >
+        incident open · crew dispatched
+      </span>
+    );
+  }
+  if (incident.resolved_at && Date.now() - new Date(incident.resolved_at).getTime() < 86_400_000) {
+    return (
+      <span
+        className="mt-1 block w-fit rounded bg-[var(--state-success)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-success)]"
+        title={`Incident resolved ${_ago(incident.resolved_at)}`}
+      >
+        incident resolved
+      </span>
+    );
+  }
+  return null;
 }
 
 function _ago(iso: string): string {

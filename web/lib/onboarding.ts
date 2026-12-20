@@ -166,7 +166,7 @@ export async function saveOnboardingStep(
 export async function saveProjectAnswers(
   tenantId: string,
   slug: string,
-  step: WizardStep,
+  step: WizardStep | "completion" | "goal_recovery",
   answers: Record<string, unknown>,
 ): Promise<void> {
   const db = sql();
@@ -188,5 +188,22 @@ export async function saveProjectAnswers(
              )
       ),
       updated_at = NOW()
+  `;
+}
+
+/** Capture the exact draft this manual save can resolve. */
+export async function onboardingGoalWarningRevision(tenantId: string, slug: string): Promise<string | null> {
+  const { payload } = await getOnboarding(tenantId);
+  const projects = payload.projects as Record<string, { goal_recovery?: { revision?: string } }> | undefined;
+  return projects?.[slug]?.goal_recovery?.revision ?? null;
+}
+
+export async function clearOnboardingGoalWarning(tenantId: string, slug: string, revision: string): Promise<void> {
+  const db = sql();
+  await db`
+    UPDATE tenant_onboarding
+    SET payload = payload #- ARRAY['projects', ${slug}::text, 'goal_recovery']
+    WHERE tenant_id = ${tenantId}
+      AND payload->'projects'->${slug}->'goal_recovery'->>'revision' = ${revision}
   `;
 }

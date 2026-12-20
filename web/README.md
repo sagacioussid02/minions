@@ -21,7 +21,25 @@ for runs made before cost recording was enabled.
 One-off crew requests are unavailable until their worker is implemented; use
 project guidance for planning direction.
 
-## Getting started
+## Try the sample console
+
+From `web/`, with no `.env.local` or exported Minions settings:
+
+```bash
+pnpm install
+pnpm dev                          # → http://localhost:3000/demo
+```
+
+Open [`/demo`](http://localhost:3000/demo) directly. You don't need Clerk,
+a database, a GitHub App, or an LLM key for the sample console. Without
+Clerk keys, other application routes are unavailable. Sample data is on
+by default when no database is configured and can be forced on or off
+with `MINIONS_DEMO_MODE=1` or `MINIONS_DEMO_MODE=0`.
+
+While the credential-free server is running, verify it with
+`node scripts/check-demo.mjs 3000` (or add `off` when demo mode is disabled).
+
+## Set up the live console
 
 ```bash
 pnpm install
@@ -34,8 +52,6 @@ Fill in `web/.env.local` (every variable is documented in [`.env.example`](.env.
 - `MINIONS_DATABASE_URL` — a [Neon](https://neon.tech) Postgres URL; the **same** database the Python crews write to. There is no separate web database.
 - `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` + `CLERK_SECRET_KEY` — from a [Clerk](https://dashboard.clerk.com) application with **GitHub as the only enabled sign-in method**.
 - The GitHub App used for repo access is configured once by the founder/operator in-app at `/admin/github-app` (one-click manifest flow, stored in Postgres) — no env vars needed outside local dev.
-
-No database configured? The app still runs: `/demo` serves the sample-data console so you can look around with zero setup.
 
 - **Empty DB?** Everything renders with clean empty states — fine for UI work.
 - **Want live data?** Run the orchestrator (`minions plan demo --no-dry-run`, the cron jobs, etc.) against the same database and the meetings/roster/board come alive.

@@ -2207,6 +2207,21 @@ export type OpenPr = {
   blockedReason: string | null;
   /** #169: why this reference isn't a PR on the project's repo, or null. */
   unverifiedReason: string | null;
+  /**
+   * #534: what opened the PR. A dossier PR is opened by the dossier flow
+   * and merges only on the owner's own decision — never through the crew
+   * review policy that governs implementation PRs.
+   */
+  kind: "implementation" | "dossier";
+  /**
+   * #534: for a dossier PR, the state of the owner's dossier_merge
+   * decision — the approval fact Minions owns (GitHub owns the PR's
+   * open/merged state). Null for implementation PRs, and for a dossier
+   * PR whose ask is no longer live.
+   */
+  approvalState: "waiting" | "approved" | "declined" | null;
+  /** #534: the dossier_merge decision the owner answers, if one is linked. */
+  decisionId: string | null;
 };
 
 type OpenPrRow = {
@@ -2216,20 +2231,37 @@ type OpenPrRow = {
   payload: Record<string, unknown> | null;
   decision_summary: string | null;
   project_repo: string | null;
+  kind: string;
+  decision_id: string | null;
+  decision_status: string | null;
+  dossier_blocked: string | null;
 };
 
 /**
  * The tenant's open-PR rows with each project's manifest repo (#169), the
  * one source for both the Open PRs list and the headline counter.
+ *
+ * "Open" is GitHub's lifecycle fact, projected by two syncs (#534): the
+ * PR sync keeps `pr_state` on engineer runs, and the dossier sync keeps
+ * `status` on dossier drafts. The dossier PR is opened by the dossier
+ * flow itself, so it has no engineer run — reading engineer runs alone
+ * defined it out of the set and HQ reported zero open PRs while it sat
+ * open on GitHub awaiting the owner. A draft at `pr_open` with a PR URL
+ * is an open PR; its linked dossier_merge decision rides along as the
+ * approval fact, never as a filter on GitHub's state.
  */
 async function openPrRows(
   s: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>,
   tid: string,
 ): Promise<OpenPrRow[]> {
-  return (await s`
+  const engineerRows = (await s`
     SELECT er.project, er.pr_url, er.completed_at, er.payload,
            d.payload->>'summary' AS decision_summary,
-           tp.repo AS project_repo
+           tp.repo AS project_repo,
+           'implementation' AS kind,
+           NULL::text AS decision_id,
+           NULL::text AS decision_status,
+           NULL::text AS dossier_blocked
     FROM engineer_runs er
     LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
     LEFT JOIN LATERAL (
@@ -2242,6 +2274,43 @@ async function openPrRows(
     WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
     ORDER BY er.completed_at DESC NULLS LAST
   `) as OpenPrRow[];
+  const dossierRows = (await s`
+    SELECT dd.project, dd.pr_url,
+           COALESCE(dec.created_at, dd.generated_at) AS completed_at,
+           NULL::jsonb AS payload,
+           NULL::text AS decision_summary,
+           tp.repo AS project_repo,
+           'dossier' AS kind,
+           dec.id::text AS decision_id,
+           dec.status AS decision_status,
+           dec.payload->>'dossier_merge_blocked' AS dossier_blocked
+    FROM dossier_drafts dd
+    LEFT JOIN LATERAL (
+      SELECT d.id, d.status, d.created_at, d.payload
+      FROM decisions d
+      WHERE d.tenant_id = ${tid}
+        AND d.project = dd.project
+        AND d.type = 'dossier_merge'
+        AND d.payload->>'dossier_draft_id' = dd.id::text
+      ORDER BY d.created_at DESC
+      LIMIT 1
+    ) dec ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      FROM tenant_projects t
+      WHERE t.tenant_id = ${tid}
+        AND COALESCE(t.manifest_json->>'name', t.project) = dd.project
+      LIMIT 1
+    ) tp ON TRUE
+    WHERE dd.tenant_id = ${tid} AND dd.status = 'pr_open' AND dd.pr_url IS NOT NULL
+      AND COALESCE(dd.payload->>'crew_version', 'discoverer/v1') <> 'onboarding-qa/v1'
+    ORDER BY completed_at DESC NULLS LAST
+  `) as OpenPrRow[];
+  const time = (r: OpenPrRow) => {
+    const t = r.completed_at ? new Date(r.completed_at).getTime() : NaN;
+    return Number.isNaN(t) ? 0 : t;
+  };
+  return [...engineerRows, ...dossierRows].sort((a, b) => time(b) - time(a));
 }
 
 function prVerificationOf(r: OpenPrRow): PrVerification {
@@ -2269,14 +2338,27 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
       // The PR's own title, kept on the run record by pr_sync. The
       // decision summary is only the fallback for never-synced runs —
       // as the primary it titled every PR of a sprint with the
-      // proposal's summary ("Sprint 0 proposal for …").
+      // proposal's summary ("Sprint 0 proposal for …"). A dossier row
+      // carries neither a synced title nor a summary (#534): its title
+      // stays null and the page says "Not synced yet" rather than
+      // substituting some other fact for the title.
       title: str("pr_title") ?? r.decision_summary,
       branch: str("branch_name"),
       openedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
       reviewStatus: str("review_status"),
       ci: str("ci_conclusion"),
-      blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason"),
+      blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason") ?? r.dossier_blocked,
       unverifiedReason: check.verified ? null : check.reason,
+      kind: r.kind === "dossier" ? "dossier" : "implementation",
+      approvalState:
+        r.kind === "dossier" && r.decision_status === "pending"
+          ? "waiting"
+          : r.kind === "dossier" && r.decision_status === "approved"
+            ? "approved"
+            : r.kind === "dossier" && r.decision_status === "rejected"
+              ? "declined"
+              : null,
+      decisionId: r.kind === "dossier" ? r.decision_id : null,
     };
   });
 }
@@ -2969,6 +3051,8 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     samples_24h: number;
   }>;
 
+  const incidents = await listSiteIncidents(tid);
+
   const byProject = new Map<
     string,
     {
@@ -3007,6 +3091,7 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       p99_ms_24h: r.p99_ms_24h,
       uptime_24h: r.uptime_24h,
       samples_24h: r.samples_24h,
+      incident: incidents.get(`${r.project}|${r.check_path}`) ?? null,
     });
   }
 
@@ -3028,6 +3113,51 @@ export async function listSiteHealth(): Promise<SiteHealth> {
   // check with no sample joins its project as unverified, never invisible.
   const declared = await listDeclaredChecks(tid);
   return mergeDeclaredChecks({ projects, renewals }, declared);
+}
+
+/**
+ * The tenant's site incidents (#532), keyed `project|check_path`.
+ *
+ * Read separately from the samples query and allowed to fail quietly:
+ * the table lands with migration 0050, and a Sentry page that renders
+ * without incident badges beats one that errors before the migration
+ * is applied. Only open and resolved cycles surface — "tracking" rows
+ * (a single failed probe) are not incidents yet.
+ */
+async function listSiteIncidents(
+  tid: string,
+): Promise<Map<string, NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>>> {
+  const out = new Map<
+    string,
+    NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>
+  >();
+  try {
+    const s = sql();
+    const rows = (await s`
+      SELECT project, check_path, status, opened_at, resolved_at, decision_id
+      FROM site_incidents
+      WHERE tenant_id = ${tid} AND status IN ('open', 'resolved')
+    `) as Array<{
+      project: string;
+      check_path: string;
+      status: "open" | "resolved";
+      opened_at: Date | string | null;
+      resolved_at: Date | string | null;
+      decision_id: string | null;
+    }>;
+    for (const r of rows) {
+      if (!r.opened_at) continue;
+      out.set(`${r.project}|${r.check_path}`, {
+        state: r.status,
+        opened_at: _iso(r.opened_at),
+        resolved_at: r.resolved_at ? _iso(r.resolved_at) : null,
+        decision_id: r.decision_id,
+      });
+    }
+  } catch {
+    // No incident table yet (or unreadable): the page renders as before.
+  }
+  return out;
 }
 
 /** Each tenant project's declared Sentry checks, read from its manifest. */

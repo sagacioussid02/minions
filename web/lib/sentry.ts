@@ -223,6 +223,7 @@ function unverifiedCheck(dc: DeclaredCheck): SiteHealthCheck {
     p99_ms_24h: 0,
     uptime_24h: 1,
     samples_24h: 0,
+    incident: null,
   };
 }
 
