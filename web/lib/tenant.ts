@@ -15,6 +15,7 @@ import { cache } from "react";
 import { auth } from "@clerk/nextjs/server";
 import { cookies } from "next/headers";
 import { sql } from "./db";
+import { writerStamp } from "./writer-stamp";
 import { PREVIEW_COOKIE_NAME, resolvePreviewTenant } from "./preview";
 
 const FOUNDER_PROJECT_CAP = 9999; // founder is cap-exempt
@@ -64,11 +65,14 @@ async function createTenant(clerkUserId: string): Promise<Tenant> {
 
   if (isFounder) {
     const tid = founderTenantId() ?? crypto.randomUUID();
+    const stamp = writerStamp();
     const rows = (await db`
       INSERT INTO tenants
-        (tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd, project_cap, trial_expires_at)
+        (tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd, project_cap, trial_expires_at,
+         writer_fleet, writer_commit, writer_db)
       VALUES
-        (${tid}, ${clerkUserId}, 'pro', true, ${FOUNDER_COST_CAP_USD}, ${FOUNDER_PROJECT_CAP}, NULL)
+        (${tid}, ${clerkUserId}, 'pro', true, ${FOUNDER_COST_CAP_USD}, ${FOUNDER_PROJECT_CAP}, NULL,
+         ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
       ON CONFLICT (clerk_user_id) DO NOTHING
       RETURNING tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd,
                 project_cap, trial_expires_at, trial_extensions_used
@@ -81,11 +85,14 @@ async function createTenant(clerkUserId: string): Promise<Tenant> {
   // (see sandboxBudgetUsd in tenant-projects.ts / budget.evaluate() on the
   // Python side), not a clock. project_cap=1: one project, one genuine
   // end-to-end story.
+  const stamp = writerStamp();
   const rows = (await db`
     INSERT INTO tenants
-      (tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd, project_cap, trial_expires_at)
+      (tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd, project_cap, trial_expires_at,
+       writer_fleet, writer_commit, writer_db)
     VALUES
-      (gen_random_uuid(), ${clerkUserId}, 'free', false, 1.0, 1, NULL)
+      (gen_random_uuid(), ${clerkUserId}, 'free', false, 1.0, 1, NULL,
+       ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
     ON CONFLICT (clerk_user_id) DO NOTHING
     RETURNING tenant_id, clerk_user_id, plan, founder, cost_cap_daily_usd,
               project_cap, trial_expires_at, trial_extensions_used

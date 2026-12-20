@@ -91,6 +91,13 @@ class DossierDraft(BaseModel):
     pr_url: str | None = None
     pr_number: int | None = None
     merged_at: datetime | None = None
+    # One Source of Truth PR 5 task 1: the dossier PR's lifecycle as last
+    # reconciled against GitHub itself ("open" | "merged" | "closed" |
+    # "nonexistent"), or None until the GitHub reconciliation pass has
+    # read it. The local status above is Minions' projection; this field
+    # is the evidence it was projected from, so an external close/reopen
+    # is distinguishable from a decision-driven status change.
+    gh_pr_state: str | None = None
 
     markdown: str
     sections_present: list[DossierSection] = Field(default_factory=list)

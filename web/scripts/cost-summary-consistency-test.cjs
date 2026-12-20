@@ -73,7 +73,18 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   assert.equal(calls.length, 1);
   assert.match(calls[0].text, /FROM cost_log/);
   assert.match(calls[0].text, /FROM tenant_projects/);
-  assert.ok(calls[0].values.every((value) => value === "tenant-a"));
+  // One snapshot, one tenant: every bound value is the tenant id, the
+  // as-of (null = now), or one of the canonical window bounds the
+  // snapshot computes once (PR 5 task 5) — never another tenant.
+  assert.ok(
+    calls[0].values.every(
+      (value) =>
+        value === "tenant-a" ||
+        value === null ||
+        (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)),
+    ),
+  );
+  assert.ok(calls[0].values.includes("tenant-a"));
   assert.equal(summary.week_to_date_usd, 0.02);
   assert.equal(summary.sandbox_limits[0].recorded_spend_usd, 0.02);
   assert.equal(summary.week_cap_usd, 25);

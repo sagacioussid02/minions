@@ -118,6 +118,7 @@ function loadTenant({ sessionClerkId, cookieValue }) {
       }),
     },
     "./db": { sql },
+    "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) },
     "./preview": preview,
   });
 }

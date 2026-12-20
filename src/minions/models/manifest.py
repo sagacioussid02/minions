@@ -441,6 +441,19 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
         logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
+    # PR 5 task 7: once the founder's projects are backfilled into
+    # tenant_projects, the DB rows are the same projects' truth and win
+    # over the YAML copies. No-op until the backfill runs; the YAML
+    # fallback itself is removed at a separately gated step.
+    import os
+
+    from minions.founder_projects import prefer_founder_db_rows
+
+    manifests = prefer_founder_db_rows(
+        manifests,
+        founder_tenant_id=(os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None,
+    )
+
     attach_founder_teams(manifests)
     return manifests
 

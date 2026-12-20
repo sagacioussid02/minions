@@ -67,6 +67,27 @@ class QuestionRecord(BaseModel):
     # Optional link back to the work-unit that triggered the question.
     related_decision_id: UUID | None = None
     related_pr_url: str | None = None
+    # One Source of Truth PR 5 task 4 (#550 revision model): the payload
+    # stores REFERENCES, not copied facts. The PR reference is the pair
+    # (repo, number) parsed from the URL at filing; displays resolve the
+    # PR's current state/title from the engineer-run record at read
+    # time, never from a copy frozen into this record.
+    related_pr_repo: str | None = None
+    related_pr_number: int | None = None
+    # The three records of a question's facts (task 4):
+    #   filed_snapshot — the facts as filed (risk, references, question
+    #     text), frozen at submit; never rewritten.
+    #   approval_revision — the facts as they stood when the question was
+    #     settled (answered/decided), captured once at settle time and
+    #     never mutated by later syncs or displays. Execution binds to
+    #     this revision.
+    #   (The current live view is NOT stored — it is resolved at read.)
+    filed_snapshot: dict | None = None
+    approval_revision: dict | None = None
+    # Set by the execution guard when an approval-time fact has changed
+    # since the approval revision was captured: execution is blocked
+    # and the question is re-asked with this reason recorded.
+    approval_stale_reason: str | None = None
 
     status: QuestionStatus = QuestionStatus.OPEN
     answer: str | None = None

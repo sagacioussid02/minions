@@ -362,3 +362,196 @@ def test_sync_record_stores_real_pr_title(tmp_path: Path) -> None:
     after = store.get("dec-1")
     assert after is not None
     assert after.pr_title == "feat: add formatMoney helper with tests"
+
+
+# ---- PR 5 task 1: existence reconciliation ---------------------------------
+
+
+def _pr_json(**overrides):
+    body = {
+        "number": 1,
+        "title": "real title",
+        "body": "",
+        "state": "open",
+        "head": {"ref": "x", "sha": "abc123"},
+        "base": {"ref": "main"},
+        "draft": False,
+        "html_url": "https://github.com/o/r/pull/1",
+        "merged": False,
+        "merged_at": None,
+        "updated_at": "2026-12-01T00:00:00Z",
+    }
+    body.update(overrides)
+    return body
+
+
+def test_sync_record_404_is_terminal_nonexistent(tmp_path: Path) -> None:
+    """A GitHub 404 is not a transient error: the PR does not exist, the
+    record becomes 'nonexistent', and later syncs never retry it."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    outcome = sync_record(rec, github=_client(handler), store=store)
+    assert outcome.error is None
+    assert outcome.after == "nonexistent"
+    after = store.get("dec-1")
+    assert after is not None
+    assert after.pr_state == "nonexistent"
+    assert after.sync_error is not None and "404" in after.sync_error
+    assert after.last_synced_at is not None
+
+
+def test_seed_a_phantom_never_survives_sync(tmp_path: Path) -> None:
+    """Acceptance probe (PR 5 task 1): a fabricated engineer_runs row
+    claiming an open PR that does not exist on GitHub must not remain an
+    open PR anywhere after sync — it lands in the terminal nonexistent
+    state and drops out of the open set permanently."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    _saved_record(
+        store,
+        decision_id="phantom-1",
+        pr_url="https://github.com/o/r/pull/9999",
+        pr_number=9999,
+    )
+    rec = store.get("phantom-1")
+    assert rec is not None
+    store.update(rec.model_copy(update={"pr_state": "open"}))
+
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    manifests = {"p": _make_manifest()}
+    report = sync_pr_status(
+        store=store, open_github_client=lambda m: _client(handler), manifests=manifests
+    )
+    assert report.errors == 0
+    after = store.get("phantom-1")
+    assert after is not None and after.pr_state == "nonexistent"
+
+    # Second pass: terminal — GitHub is not even asked again.
+    calls.clear()
+    sync_pr_status(store=store, open_github_client=lambda m: _client(handler), manifests=manifests)
+    assert calls == []
+
+
+def test_sync_skips_url_repo_mismatch_without_fetching(tmp_path: Path) -> None:
+    """The row's pr_url names another repo: sync must not look the number
+    up in the manifest's repo (it could 'confirm' a different project's
+    PR). The mismatch becomes the row's sync_error."""
+    store = EngineerRunStore(tmp_path / "runs.json")
+    _saved_record(
+        store,
+        decision_id="wrong-repo",
+        pr_url="https://github.com/other/project/pull/1",
+        pr_number=1,
+    )
+    fetched: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        fetched.append(req.url.path)
+        return httpx.Response(200, json=_pr_json())
+
+    report = sync_pr_status(
+        store=store,
+        open_github_client=lambda m: _client(handler),
+        manifests={"p": _make_manifest()},
+    )
+    assert fetched == []
+    assert report.errors == 1
+    after = store.get("wrong-repo")
+    assert after is not None
+    assert after.pr_state is None  # untouched — never synced
+    assert after.sync_error is not None and "other/project" in after.sync_error
+
+
+def test_sync_ignores_stale_result_older_than_recorded(tmp_path: Path) -> None:
+    """Versioned sync: a result whose GitHub updated_at predates the one
+    already applied must not resurrect the older state."""
+    from datetime import UTC, datetime
+
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+    store.update(
+        rec.model_copy(
+            update={
+                "pr_state": "merged",
+                "pr_github_updated_at": datetime(2026, 12, 10, tzinfo=UTC),
+            }
+        )
+    )
+    rec = store.get("dec-1")
+    assert rec is not None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        # An out-of-order older read claiming the PR is still open.
+        return httpx.Response(200, json=_pr_json(updated_at="2026-12-01T00:00:00Z"))
+
+    outcome = sync_record(rec, github=_client(handler), store=store)
+    assert outcome.after == "merged"
+    after = store.get("dec-1")
+    assert after is not None and after.pr_state == "merged"
+
+
+def test_sync_captures_github_review_and_check_state(tmp_path: Path) -> None:
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/o/r/pulls/1":
+            return httpx.Response(200, json=_pr_json())
+        if req.url.path == "/repos/o/r/pulls/1/reviews":
+            return httpx.Response(
+                200,
+                json=[
+                    {"state": "APPROVED", "user": {"login": "rev1"}},
+                    {"state": "CHANGES_REQUESTED", "user": {"login": "rev2"}},
+                ],
+            )
+        if req.url.path == "/repos/o/r/commits/abc123/check-runs":
+            return httpx.Response(
+                200,
+                json={
+                    "check_runs": [
+                        {"status": "completed", "conclusion": "success"},
+                        {"status": "completed", "conclusion": "failure"},
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    sync_record(rec, github=_client(handler), store=store)
+    after = store.get("dec-1")
+    assert after is not None
+    assert after.gh_review_state == "changes_requested"
+    assert after.gh_check_conclusion == "failure"
+    assert after.pr_github_updated_at is not None
+
+
+def test_pr_sync_staleness_bound() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from minions.sync import PR_SYNC_FRESHNESS_BOUND, pr_sync_is_stale
+
+    store_rec = _saved_record(EngineerRunStore(Path("/tmp/unused-runs.json")))
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    never = store_rec.model_copy(update={"pr_state": "open", "last_synced_at": None})
+    assert pr_sync_is_stale(never, now=now) is True
+    fresh = store_rec.model_copy(
+        update={"pr_state": "open", "last_synced_at": now - timedelta(minutes=5)}
+    )
+    assert pr_sync_is_stale(fresh, now=now) is False
+    old = store_rec.model_copy(
+        update={
+            "pr_state": "open",
+            "last_synced_at": now - PR_SYNC_FRESHNESS_BOUND - timedelta(minutes=1),
+        }
+    )
+    assert pr_sync_is_stale(old, now=now) is True
+    merged = store_rec.model_copy(update={"pr_state": "merged", "last_synced_at": None})
+    assert pr_sync_is_stale(merged, now=now) is False

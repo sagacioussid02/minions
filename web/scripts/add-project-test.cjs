@@ -39,7 +39,7 @@ const recordingSql = async (strings, ...values) => {
   dbCalls.push({ strings, values });
   return [];
 };
-const tp = load("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql } });
+const tp = load("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql }, "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) }, });
 
 const goodManifest = () =>
   tp.buildManifest({

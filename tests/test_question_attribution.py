@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from minions.generated_stamp import unstamped
 from minions.models.question import QuestionRecord
 from minions.models.roles import ROLE_TITLES, TEAM_OF, Role, role_teams_document
 from minions.questions.attribution import asker_line
@@ -34,7 +35,9 @@ def test_the_web_copy_matches_the_role_registry() -> None:
     # Regenerate with:
     #   PYTHONPATH=src python -c "import json; from minions.models.roles import
     #   role_teams_document as d; print(json.dumps(d(), indent=2))" > web/lib/generated/role-teams.json
-    assert json.loads(GENERATED.read_text()) == role_teams_document()
+    data = json.loads(GENERATED.read_text())
+    assert data["_generated"]["generator"] == "minions.models.roles.role_teams_document"
+    assert unstamped(data) == role_teams_document()
 
 
 def test_a_crew_member_is_named_with_role_and_team() -> None:

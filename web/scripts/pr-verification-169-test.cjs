@@ -63,7 +63,8 @@ test("with no known repo the reference stays trusted, but a save-time flag alway
 // ---- the counter and the list, through the real queries ----------------------------
 
 function openRun(project, prUrl, payload = {}) {
-  return { project, pr_url: prUrl, completed_at: new Date("2026-12-10T12:00:00Z"), payload, decision_summary: "Sprint 1", project_repo: project === "demo-site" ? REPO : null };
+  // A real open PR run carries pr_sync's confirmation stamp (PR 5 task 1).
+  return { project, pr_url: prUrl, completed_at: new Date("2026-12-10T12:00:00Z"), payload: { last_synced_at: "2026-12-10T12:05:00Z", ...payload }, decision_summary: "Sprint 1", project_repo: project === "demo-site" ? REPO : null };
 }
 
 function queriesWith(rows) {

@@ -39,6 +39,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from minions.models.question import QuestionRecord, QuestionStatus, Risk
+from minions.questions.view import capture_approval_revision
 
 logger = logging.getLogger(__name__)
 
@@ -680,7 +681,7 @@ def hold_cto(
 
 def apply_result(
     q: QuestionRecord, result: MeetingResult, *, now: datetime, run_id: str,
-    owner_deadline: timedelta,
+    owner_deadline: timedelta, runs: object | None = None,
 ) -> None:  # fmt: skip
     """Write the meeting's outcome onto the question (D1 fields)."""
     q.meeting_run_id = run_id
@@ -710,6 +711,9 @@ def apply_result(
         q.answered_by = result.decided_by
         q.decided_by = result.decided_by
         q.answered_at = now
+        # PR 5 task 4: freeze the approval revision at decision time.
+        q.approval_stale_reason = None
+        capture_approval_revision(q, runs=runs)
         return
     # Back to the owner with a fresh clock: reminders at 24 h and 72 h, then
     # dropped (D5). The CTO already looked for a lower-risk step.
@@ -786,6 +790,9 @@ class JudgmentDeps:
     owner_deadline: timedelta = timedelta(hours=96)
     # The owner's past overrides in this project, newest first (D5b learning).
     corrections_for: Callable[[QuestionRecord], list[str]] = lambda _q: []
+    # PR 5 task 4: the engineer-run store, so a crew decision captures
+    # the approval revision against the PR's state at decision time.
+    runs_for: Callable[[QuestionRecord], object | None] = lambda _q: None
 
 
 class WaitForBudgetError(RuntimeError):
@@ -831,7 +838,14 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
                 q, result, state=state, call=deps.call,
                 worst_case_usd=deps.worst_case_usd, floor=floor,
             )  # fmt: skip
-    apply_result(q, result, now=now, run_id=run_id, owner_deadline=deps.owner_deadline)
+    apply_result(
+        q,
+        result,
+        now=now,
+        run_id=run_id,
+        owner_deadline=deps.owner_deadline,
+        runs=deps.runs_for(q),
+    )
     deps.save(q)
     if result.turns:
         try:

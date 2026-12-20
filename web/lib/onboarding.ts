@@ -14,6 +14,7 @@
  */
 
 import { sql } from "./db";
+import { writerStamp } from "./writer-stamp";
 
 export const ONBOARDING_STEPS = [
   "repos",
@@ -144,10 +145,15 @@ export async function saveOnboardingStep(
 ): Promise<void> {
   const db = sql();
   const ranks = JSON.stringify(SQL_RANKS);
+  const stamp = writerStamp();
   await db`
-    INSERT INTO tenant_onboarding (tenant_id, step, payload, updated_at)
-    VALUES (${tenantId}, ${step}, ${JSON.stringify(payload)}::jsonb, NOW())
+    INSERT INTO tenant_onboarding (tenant_id, step, payload, updated_at, writer_fleet, writer_commit, writer_db)
+    VALUES (${tenantId}, ${step}, ${JSON.stringify(payload)}::jsonb, NOW(),
+            ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
     ON CONFLICT (tenant_id) DO UPDATE SET
+      writer_fleet = EXCLUDED.writer_fleet,
+      writer_commit = EXCLUDED.writer_commit,
+      writer_db = EXCLUDED.writer_db,
       step = CASE
         WHEN COALESCE((${ranks}::jsonb ->> EXCLUDED.step)::int, 0)
              >= COALESCE((${ranks}::jsonb ->> tenant_onboarding.step)::int, 0)
@@ -171,12 +177,16 @@ export async function saveProjectAnswers(
 ): Promise<void> {
   const db = sql();
   const slice = JSON.stringify({ [step]: answers });
+  const stamp = writerStamp();
   await db`
-    INSERT INTO tenant_onboarding (tenant_id, step, payload, updated_at)
+    INSERT INTO tenant_onboarding (tenant_id, step, payload, updated_at, writer_fleet, writer_commit, writer_db)
     VALUES (${tenantId}, 'repos',
             jsonb_build_object('projects', jsonb_build_object(${slug}::text, ${slice}::jsonb)),
-            NOW())
+            NOW(), ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
     ON CONFLICT (tenant_id) DO UPDATE SET
+      writer_fleet = EXCLUDED.writer_fleet,
+      writer_commit = EXCLUDED.writer_commit,
+      writer_db = EXCLUDED.writer_db,
       payload = jsonb_set(
         tenant_onboarding.payload,
         '{projects}',

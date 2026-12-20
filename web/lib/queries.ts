@@ -763,9 +763,16 @@ export async function listRecentEvents(opts: {
 
 // ---------- Cost ----------
 
-const WEEKLY_CAP_USD = Number(process.env.MINIONS_WEEKLY_CAP_USD ?? "50");
-
-export async function tenantWeeklyBudget(tid: string): Promise<number> {
+/**
+ * The tenant's weekly budget: the sum of its projects' manifest budgets.
+ * PR 5 task 5 removed the weekly-cap fallbacks (an env override and a
+ * hardcoded $50): a budget is a manifest fact or it does not exist.
+ * Budget-less records render honest absence — "no budget set" — never
+ * an invented cap. New writes require the manifest budget (the Add
+ * Project validation); existing records without one keep rendering
+ * absence until a budget is set.
+ */
+export async function tenantWeeklyBudget(tid: string): Promise<number | null> {
   const s = sql();
   const rows = (await s`
     SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
@@ -773,7 +780,7 @@ export async function tenantWeeklyBudget(tid: string): Promise<number> {
     WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
   `) as Array<{ weekly_budget_usd: number }>;
   const budget = rows[0]?.weekly_budget_usd ?? 0;
-  return budget > 0 ? budget : WEEKLY_CAP_USD;
+  return budget > 0 ? budget : null;
 }
 
 export async function tenantSandboxLimits(
@@ -786,16 +793,16 @@ export async function tenantSandboxLimits(
 export async function costSummary(): Promise<CostSummary> {
   const tid = await getTenantId();
   const row = await tenantSpendSnapshot(tid);
-  // Spend totals and per-project limits share one DB snapshot. Keep the
-  // configured tenant budget in that same result, falling back only when none
-  // was stored at onboarding.
-  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : WEEKLY_CAP_USD;
+  // Spend totals and per-project limits share one DB snapshot, and the
+  // budget comes from that same snapshot — null when no manifest budget
+  // exists (honest absence, PR 5 task 5; no env/hardcoded fallback).
+  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : null;
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
     lifetime_usd: row.lifetime_usd,
     week_cap_usd: weekCap,
-    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
     sandbox_limits: row.sandbox_limits,
   };
 }
@@ -831,6 +838,21 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'direction_id' AS direction_id,
       payload->>'related_decision_id' AS related_decision_id,
       payload->>'related_pr_url' AS related_pr_url,
+      payload->>'related_pr_repo' AS related_pr_repo,
+      (payload->>'related_pr_number')::int AS related_pr_number,
+      -- PR 5 task 4: resolve the referenced PR's CURRENT state/title
+      -- from its owning record at read time (the question stores only
+      -- the reference). No matching run row -> both stay null and the
+      -- mapping flags the reference unavailable.
+      (SELECT er.pr_state FROM engineer_runs er
+        WHERE er.tenant_id = ${tid} AND er.pr_url = payload->>'related_pr_url'
+        ORDER BY er.completed_at DESC NULLS LAST LIMIT 1) AS related_pr_state,
+      (SELECT er.payload->>'pr_title' FROM engineer_runs er
+        WHERE er.tenant_id = ${tid} AND er.pr_url = payload->>'related_pr_url'
+        ORDER BY er.completed_at DESC NULLS LAST LIMIT 1) AS related_pr_title,
+      (SELECT d.status FROM decisions d
+        WHERE d.tenant_id = ${tid}
+          AND d.id::text = payload->>'related_decision_id' LIMIT 1) AS related_decision_status,
       status,
       created_at,
       (payload->>'escalated_at')::timestamptz AS escalated_at,
@@ -871,6 +893,11 @@ export async function listOpenQuestions(): Promise<Question[]> {
     direction_id: string | null;
     related_decision_id: string | null;
     related_pr_url: string | null;
+    related_pr_repo: string | null;
+    related_pr_number: number | null;
+    related_pr_state: string | null;
+    related_pr_title: string | null;
+    related_decision_status: string | null;
     status: "open" | "escalated" | "asked" | "dropped" | "decided";
     created_at: Date;
     escalated_at: Date | null;
@@ -899,6 +926,15 @@ export async function listOpenQuestions(): Promise<Question[]> {
     direction_id: r.direction_id,
     related_decision_id: r.related_decision_id,
     related_pr_url: r.related_pr_url,
+    related_pr_repo: r.related_pr_repo,
+    related_pr_number: r.related_pr_number,
+    related_pr_state: r.related_pr_state,
+    related_pr_title: r.related_pr_title,
+    related_decision_status: r.related_decision_status,
+    // A referenced PR with no owning run row is explicitly unavailable
+    // (removed or never recorded) — not silently blank.
+    related_reference_unavailable:
+      r.related_pr_url !== null && r.related_pr_state === null && r.related_pr_title === null,
     status: r.status,
     created_at: r.created_at.toISOString(),
     escalated_at: r.escalated_at ? r.escalated_at.toISOString() : null,
@@ -2208,6 +2244,34 @@ export type OpenPr = {
   /** #169: why this reference isn't a PR on the project's repo, or null. */
   unverifiedReason: string | null;
   /**
+   * PR 5 task 1: the sync's recorded error for this row (e.g. a pr_url
+   * naming another repo), or null when the last sync succeeded. Shown on
+   * the card so a stale state never looks current.
+   */
+  syncError: string | null;
+  /** PR 5 task 1: when the PR sync last confirmed this row against GitHub. */
+  lastSyncedAt: string | null;
+  /**
+   * PR 5 task 1: whether a sync has ever confirmed this row exists on
+   * GitHub. Unconfirmed rows render explicitly unverified and are
+   * excluded from the open-PR count. Dossier rows are confirmed by
+   * construction — the flow records the PR from GitHub's own creation
+   * response.
+   */
+  syncConfirmed: boolean;
+  /** PR 5 task 1: last sync is older than PR_SYNC_FRESHNESS_BOUND. */
+  syncStale: boolean;
+  /**
+   * PR 5 task 1: GitHub's own review state ("approved" |
+   * "changes_requested" | "commented"), or null when no decisive review
+   * exists / sync hasn't read it. Distinct from reviewStatus, which is
+   * the crew's local review workflow state. "No review yet" may only be
+   * rendered when syncConfirmed is true.
+   */
+  githubReview: string | null;
+  /** PR 5 task 1: GitHub's check conclusion for the PR head, or null. */
+  githubChecks: string | null;
+  /**
    * #534: what opened the PR. A dossier PR is opened by the dossier flow
    * and merges only on the owner's own decision — never through the crew
    * review policy that governs implementation PRs.
@@ -2235,7 +2299,20 @@ type OpenPrRow = {
   decision_id: string | null;
   decision_status: string | null;
   dossier_blocked: string | null;
+  /** PR 5 task 1: dossier rows carry GitHub's reconciled state here. */
+  gh_pr_state?: string | null;
 };
+
+/**
+ * The named freshness bound for PR sync (One Source of Truth PR 5
+ * task 1): the sync sweeps run at least hourly, so a record whose last
+ * successful sync is older than this is stale — shown as stale, never
+ * silently presented as current. Inside the bound a truthful stale
+ * state is acceptable; past it, exact equality with GitHub is
+ * required. Python mirror: `PR_SYNC_FRESHNESS_BOUND` in
+ * src/minions/sync.py.
+ */
+export const PR_SYNC_FRESHNESS_MS = 3 * 3_600_000;
 
 /**
  * The tenant's open-PR rows with each project's manifest repo (#169), the
@@ -2283,7 +2360,8 @@ async function openPrRows(
            'dossier' AS kind,
            dec.id::text AS decision_id,
            dec.status AS decision_status,
-           dec.payload->>'dossier_merge_blocked' AS dossier_blocked
+           dec.payload->>'dossier_merge_blocked' AS dossier_blocked,
+           dd.payload->>'gh_pr_state' AS gh_pr_state
     FROM dossier_drafts dd
     LEFT JOIN LATERAL (
       SELECT d.id, d.status, d.created_at, d.payload
@@ -2304,6 +2382,8 @@ async function openPrRows(
     ) tp ON TRUE
     WHERE dd.tenant_id = ${tid} AND dd.status = 'pr_open' AND dd.pr_url IS NOT NULL
       AND COALESCE(dd.payload->>'crew_version', 'discoverer/v1') <> 'onboarding-qa/v1'
+      -- PR 5 task 1: GitHub reconciliation marked this PR nonexistent.
+      AND COALESCE(dd.payload->>'gh_pr_state', 'open') <> 'nonexistent'
     ORDER BY completed_at DESC NULLS LAST
   `) as OpenPrRow[];
   const time = (r: OpenPrRow) => {
@@ -2331,22 +2411,35 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
     const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
     const m = /\/pull\/(\d+)/.exec(r.pr_url);
     const check = prVerificationOf(r);
+    // PR 5 task 1: sync evidence. The decision record's summary is the
+    // decision's own fact — the sync demoted the stored copy to a cache,
+    // and it is never a PR title (see below).
+    const lastSyncedAt = str("last_synced_at");
+    const syncConfirmed = r.kind === "dossier" ? true : lastSyncedAt !== null;
+    const syncStale =
+      !syncConfirmed ||
+      (lastSyncedAt !== null && Date.now() - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
     return {
       project: r.project,
       prUrl: r.pr_url,
       prNumber: m ? Number(m[1]) : null,
-      // The PR's own title, kept on the run record by pr_sync. The
-      // decision summary is only the fallback for never-synced runs —
-      // as the primary it titled every PR of a sprint with the
-      // proposal's summary ("Sprint 0 proposal for …"). A dossier row
-      // carries neither a synced title nor a summary (#534): its title
-      // stays null and the page says "Not synced yet" rather than
-      // substituting some other fact for the title.
-      title: str("pr_title") ?? r.decision_summary,
+      // The PR's own title, kept on the run record by pr_sync — and the
+      // ONLY title source (PR 5 task 1). The decision-summary fallback
+      // is removed: it titled PRs with a different fact (the proposal's
+      // summary) whenever sync hadn't run, which is how phantom rows
+      // acquired plausible titles. A null title renders "Not synced
+      // yet" — honest absence instead of a substituted fact.
+      title: str("pr_title"),
       branch: str("branch_name"),
       openedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
       reviewStatus: str("review_status"),
       ci: str("ci_conclusion"),
+      syncError: str("sync_error"),
+      lastSyncedAt,
+      syncConfirmed,
+      syncStale,
+      githubReview: str("gh_review_state"),
+      githubChecks: str("gh_check_conclusion"),
       blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason") ?? r.dossier_blocked,
       unverifiedReason: check.verified ? null : check.reason,
       kind: r.kind === "dossier" ? "dossier" : "implementation",
@@ -2368,8 +2461,17 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
 export async function headlineCounters(): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
-  // #169: only PRs that resolve to the project's own repo count as open PRs.
-  const openPrs = (await openPrRows(s, tid)).filter((r) => prVerificationOf(r).verified).length;
+  // #169: only PRs that resolve to the project's own repo count as open
+  // PRs. PR 5 task 1 adds the existence half: a row no sync has ever
+  // confirmed against GitHub is not counted either — it renders in the
+  // list explicitly unverified instead. (Dossier rows are confirmed by
+  // construction; see listOpenPrs.)
+  const openPrs = (await openPrRows(s, tid)).filter((r) => {
+    if (!prVerificationOf(r).verified) return false;
+    if (r.kind === "dossier") return true;
+    const synced = r.payload?.["last_synced_at"];
+    return typeof synced === "string" && synced.length > 0;
+  }).length;
   const rows = (await s`
     SELECT
       ${openPrs}::int AS open_prs,
@@ -2988,17 +3090,17 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       SELECT DISTINCT ON (project, check_path)
         project, check_path, ts, ok, status_code, latency_ms, error, cert_expires_at
       FROM site_health_samples
-      WHERE tenant_id = ${tid}
+      WHERE tenant_id = ${tid} AND quarantined_at IS NULL
       ORDER BY project, check_path, ts DESC
     ),
     last_ok AS (
       SELECT project, check_path, MAX(ts) AS last_ok_at
-      FROM site_health_samples WHERE tenant_id = ${tid} AND ok
+      FROM site_health_samples WHERE tenant_id = ${tid} AND ok AND quarantined_at IS NULL
       GROUP BY project, check_path
     ),
     last_failed AS (
       SELECT project, check_path, MAX(ts) AS last_failed_at
-      FROM site_health_samples WHERE tenant_id = ${tid} AND NOT ok
+      FROM site_health_samples WHERE tenant_id = ${tid} AND NOT ok AND quarantined_at IS NULL
       GROUP BY project, check_path
     ),
     last_24h AS (
@@ -3012,6 +3114,7 @@ export async function listSiteHealth(): Promise<SiteHealth> {
           / NULLIF(COUNT(*), 0))::float8 AS uptime_24h
       FROM site_health_samples
       WHERE tenant_id = ${tid} AND ts >= NOW() - INTERVAL '24 hours' AND latency_ms IS NOT NULL
+        AND quarantined_at IS NULL
       GROUP BY project, check_path
     )
     SELECT

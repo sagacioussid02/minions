@@ -32,7 +32,6 @@ the web layer pins via the matching env var).
 from __future__ import annotations
 
 import logging
-import os
 import socket
 import ssl
 from collections.abc import Callable
@@ -51,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 # Default tenant when MINIONS_FOUNDER_TENANT_ID is unset. Keeps local/dry
 # runs working; production pins the real founder id via env.
-_DEFAULT_TENANT_ID = "founder"
 
 # Renewal severity thresholds (days until due). Mirrored in the web layer.
 _RED_DAYS = 7
@@ -59,7 +57,11 @@ _AMBER_DAYS = 30
 
 
 def _tenant_id() -> str:
-    return os.environ.get("MINIONS_FOUNDER_TENANT_ID") or _DEFAULT_TENANT_ID
+    # PR 5 task 6: the stamp comes from the one shared helper
+    # (minions.sentry.stamp) — the tenant Sentry path uses the same one.
+    from minions.sentry.stamp import founder_tenant_id
+
+    return founder_tenant_id()
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +218,17 @@ def _configured_check_paths(manifest: Manifest) -> list[str]:
     return [c.path for c in checks]
 
 
-def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
+def probe_manifest(manifest: Manifest, *, fetch=None, read_cert: bool = True) -> SiteSentryOutcome:  # type: ignore[no-untyped-def]
+    """THE one probe path (PR 5 task 6): manifest → health-check samples.
+
+    Both Sentry paths run through here — the founder sweep (default
+    fetch) and the tenant Sentry (its SSRF-safe fetch). They differ only
+    in how the URL was sourced and which fetch is safe to use, never in
+    what a probe is or how a sample is shaped. ``read_cert=False`` (the
+    tenant path) takes cert expiry only from the safe fetch's own
+    handshakes — the raw-socket cert read is founder-only, so the tenant
+    path gains no new network surface by sharing this core.
+    """
     project = manifest.name
     cfg = manifest.deploy
     if not cfg.production_url:
@@ -230,10 +242,11 @@ def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
         deploy_target=cfg.target or "generic",
         production_url=cfg.production_url,
     )
-    run_health_checks(config=cfg, record=record)
+    run_health_checks(config=cfg, record=record, fetch=fetch)
 
-    # One cert-expiry read per project (same host across all path probes).
-    cert_expires_at = _cert_expiry(cfg.production_url)
+    # One cert-expiry read per project (same host across all path probes),
+    # unless a probe already captured its own handshake's expiry.
+    cert_expires_at = _cert_expiry(cfg.production_url) if read_cert else None
 
     # Keep only the configured-path probes (drop image-asset probes) and map
     # each back to its manifest check_path by position.
@@ -249,13 +262,27 @@ def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
                 status_code=r.actual_status,
                 latency_ms=r.latency_ms,
                 error=r.error,
-                cert_expires_at=cert_expires_at,
+                cert_expires_at=r.cert_not_after or cert_expires_at,
             )
         )
     return SiteSentryOutcome(project=project, status="probed", samples=samples)
 
 
+def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
+    return probe_manifest(manifest)
+
+
+#: The synthetic demo projects planted by scripts/seed_sentry_demo.py.
+#: Their samples are fixtures, not observations (PR 5 task 6).
+SYNTHETIC_DEMO_PROJECTS = ("Aurora", "Beacon", "Cinder")
+
+
 def _persist_samples(tenant_id: str, outcomes: list[SiteSentryOutcome], ts: datetime) -> None:
+    # PR 5 task 6: the stamp is normalized through the one shared helper,
+    # and every real probe write carries provenance 'probe'.
+    from minions.sentry.stamp import normalize_tenant_id
+
+    tenant_id = normalize_tenant_id(tenant_id)
     rows = [
         (
             tenant_id,
@@ -274,16 +301,46 @@ def _persist_samples(tenant_id: str, outcomes: list[SiteSentryOutcome], ts: date
     ]
     if not rows:
         return
+    # PR 5 task 10: site-health writes carry the writer stamp (migration 0055).
+    from minions.db.identity import writer_payload
+
+    stamp = writer_payload(backend="postgres")
+    stamped = [(*row, stamp["fleet"], stamp["commit"], stamp["db"]) for row in rows]
     with connect() as conn, conn.cursor() as cur:
         cur.executemany(
             """
             INSERT INTO site_health_samples
                 (tenant_id, project, check_path, ts, ok, status_code,
-                 latency_ms, error, cert_expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 latency_ms, error, cert_expires_at, provenance,
+                 writer_fleet, writer_commit, writer_db)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'probe', %s, %s, %s)
             """,
-            rows,
+            stamped,
         )
+
+
+def quarantine_synthetic_samples(tenant_id: str) -> int:
+    """Quarantine the demo-seed rows under a tenant (PR 5 task 6).
+
+    Identifies them by provenance signature — the seed script's project
+    names (Aurora / Beacon / Cinder) — marks them 'demo-seed' and
+    quarantined. Quarantined rows remain for audit; every read path
+    excludes them. Returns how many rows were quarantined. Idempotent.
+    Migration 0054 does the same identification for rows that predate
+    the provenance column; this covers rows seeded after it.
+    """
+    from minions.sentry.stamp import normalize_tenant_id
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE site_health_samples
+               SET provenance = 'demo-seed', quarantined_at = NOW()
+             WHERE tenant_id = %s AND project = ANY(%s) AND quarantined_at IS NULL
+            """,
+            (normalize_tenant_id(tenant_id), list(SYNTHETIC_DEMO_PROJECTS)),
+        )
+        return cur.rowcount
 
 
 def _persist_renewals(

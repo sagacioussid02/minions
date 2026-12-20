@@ -310,8 +310,8 @@ def main() -> int:
             """
             INSERT INTO site_health_samples
                 (tenant_id, project, check_path, ts, ok, status_code,
-                 latency_ms, error, cert_expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 latency_ms, error, cert_expires_at, provenance, quarantined_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'demo-seed', NOW())
             """,
             sample_rows,
         )

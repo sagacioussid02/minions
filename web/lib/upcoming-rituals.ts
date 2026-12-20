@@ -2,13 +2,17 @@
  * What the crew does next (#287): the upcoming planning and scrum rituals,
  * one row per project, from the data HQ already has — no new collection.
  *
- * Tenants: the job queue's pending `weekly_planning` / `scrum` rows (their
- * real run_at), via `tenantRitualStates` — the same rows the Crew banner
- * reads. When nothing is queued, the row says why (waiting on an approval,
- * a sprint still in flight). Founder: the org repo's drift-tested cron
- * schedule (#201); its rituals are not per-project jobs.
+ * Every tenant — the founder included (One Source of Truth PR 5
+ * task 3) — reads the job queue's pending `weekly_planning` / `scrum`
+ * rows (their real run_at), via `tenantRitualStates` — the same rows
+ * the Crew banner reads. When nothing is queued, the row says why
+ * (waiting on an approval, a sprint still in flight). The founder's
+ * former JSON-based display (the org repo's committed cron schedule)
+ * is gone: the founder is a tenant (design D7) and its rituals are
+ * jobs like everyone else's; a founder project with no queued job
+ * shows the honest "why" state instead of a schedule copied from a
+ * committed file.
  */
-import { CRON_SCHEDULES, describeScheduleFor, describeTime, nextCronTick } from "./cron-schedule";
 import { formatLocalDateTime } from "./time-format";
 import { describeRitualState, tenantRitualStates, type RitualKind, type RitualState } from "./job-queries";
 
@@ -59,35 +63,14 @@ export function upcomingFromStates(
   return rows.sort(order);
 }
 
-export function founderUpcoming(now: Date = new Date()): UpcomingRitual[] {
-  const rows: UpcomingRitual[] = (
-    [
-      ["weekly_planning", CRON_SCHEDULES.weekly],
-      ["scrum", CRON_SCHEDULES.scrum],
-    ] as const
-  ).map(([kind, schedule]) => {
-    const next = schedule.exprs
-      .map((e) => nextCronTick(e, now))
-      .filter((d): d is Date => d !== null)
-      .sort((a, b) => a.getTime() - b.getTime())[0];
-    return {
-      kind,
-      label: RITUAL_LABEL[kind],
-      project: null,
-      runAt: next ? next.toISOString() : null,
-      when: next ? describeTime(next, now) : describeScheduleFor(schedule, true, now),
-      state: "scheduled",
-    };
-  });
-  return rows.sort(order);
-}
-
 export async function loadUpcomingRituals(
   db: Sql,
   tenant: { tenant_id: string; founder: boolean },
   now: Date = new Date(),
 ): Promise<UpcomingRitual[]> {
-  if (tenant.founder) return founderUpcoming(now);
+  // PR 5 task 3: no founder special case — the founder tenant reads
+  // the jobs queue with its own tenant_id, like every other tenant.
+  void tenant.founder;
   const [planning, scrum] = await Promise.all([
     tenantRitualStates(db, tenant.tenant_id, "weekly_planning"),
     tenantRitualStates(db, tenant.tenant_id, "scrum"),

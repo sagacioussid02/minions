@@ -77,7 +77,9 @@ function CostGauge({ summary }: { summary: CostSummary }) {
           </div>
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
-          Weekly budget ${summary.week_cap_usd.toFixed(0)}.
+          {summary.week_cap_usd !== null
+            ? `Weekly budget $${summary.week_cap_usd.toFixed(0)}.`
+            : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
       </div>
@@ -126,7 +128,9 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             ${summary.week_to_date_usd.toFixed(2)}
           </div>
           <div className="text-sm text-[var(--text-muted)]">
-            of ${summary.week_cap_usd.toFixed(0)} weekly budget
+            {summary.week_cap_usd !== null
+              ? `of $${summary.week_cap_usd.toFixed(0)} weekly budget`
+              : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
             today ${summary.today_usd.toFixed(2)}

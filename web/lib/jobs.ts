@@ -12,6 +12,7 @@
  * character; web/scripts/jobs-enqueue-test.cjs pins both.
  */
 import { dispatchTenantWorkflow } from "./actions-dispatch";
+import { writerStamp } from "./writer-stamp";
 
 export type JobKind =
   | "weekly_planning"
@@ -81,13 +82,16 @@ export async function enqueueJob(
   input: EnqueueInput,
   attempt = 1,
 ): Promise<EnqueueResult> {
+  const stamp = writerStamp();
   const inserted = (await db`
-    INSERT INTO jobs (tenant_id, project, kind, dedupe_key, payload, run_at, max_attempts)
+    INSERT INTO jobs (tenant_id, project, kind, dedupe_key, payload, run_at, max_attempts,
+                      writer_fleet, writer_commit, writer_db)
     VALUES (
       ${input.tenantId}::uuid, ${input.project}, ${input.kind},
       ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb,
       NOW() + make_interval(secs => ${input.delaySeconds ?? 0}::int),
-      ${input.maxAttempts ?? 3}::int
+      ${input.maxAttempts ?? 3}::int,
+      ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db}
     )
     ON CONFLICT (dedupe_key)
       WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')

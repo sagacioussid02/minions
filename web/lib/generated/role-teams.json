@@ -106,5 +106,9 @@
   "ui_healthchecker": {
     "title": "UI Healthchecker",
     "team": "Specialists"
+  },
+  "_generated": {
+    "generator": "minions.models.roles.role_teams_document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
   }
 }

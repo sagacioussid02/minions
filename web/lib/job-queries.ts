@@ -2,9 +2,9 @@
  * HQ reads of the tenant job queue (epic #212, WS5). Contract:
  * openspec/changes/tenant-control-plane/design.md, C7.
  *
- * For tenants, "next planning / next scrum" comes from the queue, never from
- * the cron JSON: the scheduler keeps the next occurrence queued with its real
- * run_at. The founder keeps the JSON-based display (out of v1 scope).
+ * For every tenant, founder included (PR 5 task 3), "next planning /
+ * next scrum" comes from the queue, never from the cron JSON: the
+ * scheduler keeps the next occurrence queued with its real run_at.
  *
  * Every query filters by tenant_id; the web connects as the table owner with
  * no tenant GUC, so RLS doesn't do it for us.

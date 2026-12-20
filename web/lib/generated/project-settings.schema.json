@@ -247,6 +247,10 @@
       "type": "object"
     }
   },
+  "_generated": {
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4",
+    "generator": "minions.settings.model.json_schema"
+  },
   "additionalProperties": false,
   "properties": {
     "intent": {

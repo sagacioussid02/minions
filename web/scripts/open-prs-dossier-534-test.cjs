@@ -84,6 +84,9 @@ const engineerRow = {
     branch_name: "feat/format-money",
     review_status: "crew_approved",
     ci_conclusion: "success",
+    // Written by pr_sync on every confirmed pass (PR 5 task 1): a row
+    // carrying sync's fields carries its sync timestamp too.
+    last_synced_at: "2026-12-19T09:05:00Z",
   },
   decision_summary: "Sprint 0 proposal for demo",
   project_repo: "acme/demo",

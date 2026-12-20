@@ -875,6 +875,92 @@ class GitHubClient:
         )
         return _normalize_pull_request(r.json())
 
+    def get_pull_request_review_state(self, number: int) -> str | None:
+        """GitHub's actual review state for a PR (One Source of Truth PR 5).
+
+        GitHub owns review state; Minions owns approvals. Returns the
+        strongest standing review across reviewers — each reviewer's
+        *latest* decisive review is what counts, so a stale approval
+        superseded by the same reviewer's changes-requested (or the
+        reverse) resolves to the newer one:
+
+          * ``"changes_requested"`` — a reviewer's latest is CHANGES_REQUESTED
+          * ``"approved"`` — a reviewer's latest is APPROVED (and none above)
+          * ``"commented"`` — reviews exist but none are decisive
+          * ``None`` — no reviews at all (renders "No review yet" in HQ,
+            and only after a successful sync established that)
+
+        Raises GitHubError on transport/API failure; a 404 propagates so
+        callers can apply the terminal-nonexistent rule.
+        """
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls/{number}/reviews",
+            params={"per_page": 100},
+        )
+        items = r.json()
+        if not isinstance(items, list) or not items:
+            return None
+        latest_by_user: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            state = str(item.get("state") or "").upper()
+            if state in ("DISMISSED", "PENDING"):
+                continue
+            user = item.get("user") or {}
+            login = str(user.get("login") or "") if isinstance(user, dict) else ""
+            if state in ("APPROVED", "CHANGES_REQUESTED"):
+                latest_by_user[login] = state
+            elif login not in latest_by_user:
+                latest_by_user[login] = "COMMENTED"
+        states = set(latest_by_user.values())
+        if "CHANGES_REQUESTED" in states:
+            return "changes_requested"
+        if "APPROVED" in states:
+            return "approved"
+        return "commented"
+
+    def get_commit_check_conclusion(self, sha: str) -> str | None:
+        """GitHub's check state for a commit: the worst standing conclusion.
+
+        Returns ``"pending"`` while any check is queued/in progress,
+        otherwise the most severe completed conclusion (``"failure"`` /
+        ``"cancelled"`` / ``"timed_out"`` / ``"action_required"`` /
+        ``"neutral"`` / ``"skipped"`` / ``"success"``), or ``None`` when
+        the commit has no check runs at all. Best-effort by design: an API
+        failure returns ``None`` (unknown), never a fabricated state.
+        """
+        try:
+            r = self._request("GET", f"/repos/{self.repo}/commits/{sha}/check-runs")
+        except GitHubError:
+            return None
+        body = r.json()
+        runs = body.get("check_runs") if isinstance(body, dict) else None
+        if not isinstance(runs, list) or not runs:
+            return None
+        severity = [
+            "failure",
+            "timed_out",
+            "cancelled",
+            "action_required",
+            "neutral",
+            "skipped",
+            "success",
+        ]
+        worst: str | None = None
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if str(run.get("status") or "") != "completed":
+                return "pending"
+            conclusion = str(run.get("conclusion") or "")
+            if conclusion in severity and (
+                worst is None or severity.index(conclusion) < severity.index(worst)
+            ):
+                worst = conclusion
+        return worst
+
     def get_pr_merge_state(self, number: int) -> str | None:
         """Return GitHub's mergeability state for a PR when available.
 
@@ -1059,6 +1145,7 @@ def _normalize_pull_request(item: dict[str, Any]) -> PullRequest:
         merged=bool(item.get("merged", False)),
         merged_at=item.get("merged_at"),
         closed_at=item.get("closed_at"),
+        updated_at=item.get("updated_at"),
         mergeable_state=item.get("mergeable_state"),
         merge_commit_sha=item.get("merge_commit_sha"),
         node_id=item.get("node_id"),

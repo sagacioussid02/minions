@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from minions.generated_stamp import unstamped
 from minions.learning.reviews import document, measured
 from tests.test_engineer_guidance import review
 
@@ -42,4 +43,6 @@ def test_the_console_reads_the_same_rules() -> None:
     # Regenerate with:
     #   PYTHONPATH=src python -c "import json; from minions.learning.reviews import document as d;
     #   print(json.dumps(d(), indent=2, ensure_ascii=False))" > web/lib/generated/review-themes.json
-    assert json.loads(GENERATED.read_text()) == document()
+    data = json.loads(GENERATED.read_text())
+    assert data["_generated"]["generator"] == "minions.learning.reviews.document"
+    assert unstamped(data) == document()

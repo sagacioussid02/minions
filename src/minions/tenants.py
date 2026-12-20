@@ -96,6 +96,32 @@ def list_tenants() -> list[Tenant]:
     return [_row_to_tenant(row) for row in rows]
 
 
+def duplicate_tenant_groups(rows: list[Tenant]) -> dict[str, dict[str, Any]]:
+    """Duplicate clerk_user_id groups among tenant rows (PR 5 task 9).
+
+    Pure and read-only: returns ``{clerk_user_id: {"winner": tenant_id,
+    "losers": [tenant_id, ...]}}`` for every user with more than one
+    row. The winner is the earliest tenant_id — the #513 deterministic
+    rule both readers already use, and the disposition the gated
+    cleanup script (scripts/tenant_uniqueness_gate.sql) applies before
+    the UNIQUE constraint lands.
+    """
+    by_clerk: dict[str, list[str]] = {}
+    for row in rows:
+        by_clerk.setdefault(row.clerk_user_id, []).append(row.tenant_id)
+    out: dict[str, dict[str, Any]] = {}
+    for clerk_user_id, tenant_ids in by_clerk.items():
+        if len(tenant_ids) > 1:
+            ordered = sorted(tenant_ids)
+            out[clerk_user_id] = {"winner": ordered[0], "losers": ordered[1:]}
+    return out
+
+
+def find_duplicate_tenants() -> dict[str, dict[str, Any]]:
+    """Read-only duplicate report over the live tenants table."""
+    return duplicate_tenant_groups(list_tenants())
+
+
 def provision_tenant(*args: Any, **kwargs: Any) -> Tenant:
     """Forbidden. Python never provisions tenant rows (design §3).
 
