@@ -21,6 +21,7 @@ import { SprintPipeline } from "@/components/sprint/SprintPipeline";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import { WarRoomChip } from "@/components/war-room/WarRoomChip";
 import { milestoneChip, roadmapLine } from "@/lib/plan-milestones";
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
 import { launchHeaderFor } from "@/lib/launch-state";
 import { warRoomPriorityOf } from "@/lib/war-room";
 import {
@@ -187,6 +188,7 @@ export function SprintBoard({
   initialWindow = "last_30d",
   initialAgents = [],
   initialAudits = {},
+  launchBriefProjects = [],
 }: {
   initial: Board;
   initialProject?: string | null;
@@ -194,6 +196,7 @@ export function SprintBoard({
   initialAgents?: AgentState[];
   // sprint-audit: the latest verdict per sprint decision (read server-side).
   initialAudits?: Record<string, SprintAuditView>;
+  launchBriefProjects?: string[];
 }) {
   // The URL is the single source of truth for navigation state — so views are
   // shareable, survive the 5s refetch/refresh, and the browser Back button
@@ -371,6 +374,7 @@ export function SprintBoard({
     <SprintAuditsProvider audits={initialAudits}>
     <ViewerIsFounder.Provider value={board.viewer_is_founder}>
       <div className="flex flex-col gap-4">
+        <LaunchBriefNotice projects={tab ? launchBriefProjects.filter((project) => project === tab) : launchBriefProjects} />
         {/* Condensed control bar: project tabs on the left; window, filters and
             the view toggle share one wrapping row on the right so the board sits
             higher up the page. */}

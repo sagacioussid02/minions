@@ -166,3 +166,15 @@ test("a pending first proposal takes priority over a stale queued job", () => {
   const s = q.ritualStateFromRow(row({ pending_sprint: 1 }), "weekly_planning");
   assert.equal(s.state, "waiting");
 });
+
+test("missing launch brief supersedes the weekly slot without hiding a current attempt or proposal", () => {
+  const missing = { launch_brief_missing: true, never_proposed: true };
+  const state = q.ritualStateFromRow(row(missing), "weekly_planning");
+  assert.equal(state.state, "launch_brief");
+  assert.match(q.describeRitualState(state), /add a launch brief/);
+  assert.equal(q.ritualStateFromRow(row({ ...missing, status: "running" }), "weekly_planning").state, "running");
+  assert.equal(q.ritualStateFromRow(row({ ...missing, pending_sprint: 1 }), "weekly_planning").state, "waiting");
+  assert.equal(q.ritualStateFromRow(row({ ...missing, launch_brief_missing: false }), "weekly_planning").state, "scheduled");
+  assert.equal(q.ritualStateFromRow(row({ ...missing, never_proposed: false }), "weekly_planning").state, "scheduled");
+  assert.equal(q.ritualStateFromRow(row(missing), "scrum").state, "scheduled");
+});
