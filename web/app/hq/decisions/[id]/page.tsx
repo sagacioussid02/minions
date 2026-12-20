@@ -3,6 +3,7 @@ import { sql } from "@/lib/db";
 import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
 import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
+import { DOSSIER_DECISION_LINE } from "@/lib/launch-state";
 import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
@@ -144,6 +145,9 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
               Approving merges it as it stands now. If anyone pushes to it first, nothing merges and
               you are asked again. Declining closes it; the crew still uses the dossier.
             </p>
+            {d.status === "pending" && (
+              <p className="text-xs text-[var(--text-muted)]">{DOSSIER_DECISION_LINE}</p>
+            )}
             {d.dossier_blocked && (
               <p className="text-sm text-[var(--text-primary)]">Not merged: {d.dossier_blocked}</p>
             )}
