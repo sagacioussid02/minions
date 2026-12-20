@@ -2,11 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { currentUser } from "@clerk/nextjs/server";
 import { getCurrentTenant } from "@/lib/tenant";
 import { nextStep, saveOnboardingStep, saveProjectAnswers } from "@/lib/onboarding";
+import { getInstallation } from "@/lib/github-installations";
+import {
+  installUrl,
+  isGithubAppConfigured,
+  listInstallationRepos,
+} from "@/lib/github-app";
 import {
   buildManifest,
-  createProject,
+  createProjectValidated,
   exceedsProjectCap,
   listProjectConnections,
+  validateManifestShape,
 } from "@/lib/tenant-projects";
 
 type ProjectForm = {
@@ -36,6 +43,45 @@ export async function POST(req: NextRequest) {
     if (!p.name?.trim() || !p.repoFullName?.trim()) {
       return NextResponse.json({ error: "name and repo are required" }, { status: 400 });
     }
+  }
+
+  // Verify EVERY submitted repo against the tenant's GitHub App
+  // installation before anything is created (#535) — the same server-side
+  // check the Add Project route runs (#390), with the same error
+  // vocabulary. This route used to take the client's repoFullName on
+  // faith, which is how phantom projects (alpha/beta: repos that do not
+  // exist) got into the founder tenant. All-or-nothing: one unverified
+  // repo rejects the whole batch with nothing created, and every failure
+  // mode fails closed.
+  if (!(await isGithubAppConfigured())) {
+    return NextResponse.json({ error: "app_not_configured" }, { status: 503 });
+  }
+  const installation = await getInstallation(tenant.tenant_id);
+  if (!installation) {
+    return NextResponse.json(
+      { error: "app_not_installed", installUrl: await installUrl() },
+      { status: 409 },
+    );
+  }
+  let repos;
+  try {
+    repos = await listInstallationRepos(installation.installation_id);
+  } catch (err) {
+    console.error("[onboard/projects] could not list installation repos", err);
+    return NextResponse.json({ error: "verification_failed" }, { status: 502 });
+  }
+  const unverified = projects.find(
+    (p) => !repos.some((r) => r.full_name === p.repoFullName),
+  );
+  if (unverified) {
+    return NextResponse.json(
+      {
+        error: "repo_not_in_installation",
+        repo: unverified.repoFullName,
+        installUrl: await installUrl(),
+      },
+      { status: 403 },
+    );
   }
 
   // Defense-in-depth cap check (the wizard already caps repo selection).
@@ -72,25 +118,39 @@ export async function POST(req: NextRequest) {
   const isSandbox = tenant.plan === "free";
   const SANDBOX_LIFETIME_BUDGET_USD = 2.0;
 
-  for (const p of projects) {
-    const project = slug(p.name);
-    await createProject(
-      tenant.tenant_id,
-      project,
-      buildManifest({
-        name: p.name,
-        description: p.description ?? "",
-        repoFullName: p.repoFullName,
-        defaultBranch: p.defaultBranch || "main",
-        weeklyBudgetUsd: Number(p.weeklyBudgetUsd) || 25,
-        monthlyBudgetUsd: Number(p.monthlyBudgetUsd) || 100,
-        owner,
-        sandboxBudgetUsd: isSandbox ? SANDBOX_LIFETIME_BUDGET_USD : undefined,
-        brief: { goal: p.goal, poc_means: p.pocMeans },
-      }),
-    );
+  // Build and shape-validate every manifest BEFORE writing any of them,
+  // so a bad entry can never leave a partial batch behind; the writes
+  // themselves go through createProjectValidated (the #390 gate).
+  const entries = projects.map((p) => ({
+    form: p,
+    project: slug(p.name),
+    manifest: buildManifest({
+      name: p.name,
+      description: p.description ?? "",
+      repoFullName: p.repoFullName,
+      defaultBranch: p.defaultBranch || "main",
+      weeklyBudgetUsd: Number(p.weeklyBudgetUsd) || 25,
+      monthlyBudgetUsd: Number(p.monthlyBudgetUsd) || 100,
+      owner,
+      sandboxBudgetUsd: isSandbox ? SANDBOX_LIFETIME_BUDGET_USD : undefined,
+      brief: { goal: p.goal, poc_means: p.pocMeans },
+    }),
+  }));
+  for (const e of entries) {
+    const problem = validateManifestShape(e.manifest);
+    if (problem) {
+      return NextResponse.json(
+        { error: "invalid_manifest", detail: problem },
+        { status: 500 },
+      );
+    }
+  }
+
+  for (const e of entries) {
+    const project = e.project;
+    await createProjectValidated(tenant.tenant_id, project, e.manifest);
     // onboarding-v2 D2: kept per project so a return visit shows them.
-    await saveProjectAnswers(tenant.tenant_id, project, "projects", { ...p });
+    await saveProjectAnswers(tenant.tenant_id, project, "projects", { ...e.form });
   }
 
   await saveOnboardingStep(tenant.tenant_id, nextStep("projects"), {});
