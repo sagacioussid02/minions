@@ -216,12 +216,22 @@ function JobGroupLine({ g, now, blocked }: { g: JobGroup; now: Date; blocked?: s
  * job succeeds — a failure is never only in SQL. Once it has, the failure
  * stays listed as "Failed · recovered" with when it succeeded since, and
  * leaves the Failed count (#266).
+ *
+ * The list is the recent window (pinned dead ∪ latest runs); the header
+ * counts are the whole queue's, from jobQueueCounts, when the caller
+ * provides them (RCA-2 R6) — counting the window labelled window counts
+ * as totals, and they flapped between loads.
  */
 export function JobsPanel({
-  jobs, now = new Date(), planningWait = {},
-}: { jobs: JobRow[]; now?: Date; planningWait?: Record<string, string> }) {
+  jobs, now = new Date(), planningWait = {}, counts: queueCounts,
+}: {
+  jobs: JobRow[];
+  now?: Date;
+  planningWait?: Record<string, string>;
+  counts?: Record<string, number>;
+}) {
   const [filter, setFilter] = useState("all");
-  const counts = jobStatusCounts(jobs);
+  const counts = queueCounts ?? jobStatusCounts(jobs);
   const blocked = (j: JobRow) =>
     j.kind === "weekly_planning" && j.status === "pending" && j.project
       ? planningWait[j.project]
@@ -238,6 +248,9 @@ export function JobsPanel({
     <section id="jobs" aria-label="Jobs" className="flex scroll-mt-16 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Jobs</h2>
+        {/* RCA-2 R6: the list below is the recent window; the counts in
+            the filter header are the whole queue's. Say which is which. */}
+        <span className="text-[10px] text-[var(--text-muted)]">recent</span>
         <div className="ml-auto flex flex-wrap gap-1" role="group" aria-label="Filter jobs by status">
           {FILTERS.filter((f) => f.key === "all" || (counts[f.key] ?? 0) > 0).map((f) => (
             <button

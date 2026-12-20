@@ -124,6 +124,13 @@ export function describe(e: ActivityEvent): string {
             ? "FAILED, out of retries"
             : "FAILED"
           : "failed, will retry";
+      // RCA-2 R4: a failure a later run of the same job has succeeded past
+      // is history, not a current failure — the same #415 recovery rule
+      // Home's tile and the Jobs list apply. Say it recovered instead of
+      // leaving the River contradicting Home's "no failures".
+      if (e.recovered_at) {
+        return `${label}${where} ${verdict}${attempt} — recovered: a later run succeeded${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+      }
       return `${label}${where} ${verdict}${attempt}${e.error ? `: ${presentError(e.error).headline}` : ""}`;
     }
     case "llm_fallback": {
@@ -298,9 +305,11 @@ export function eventClass(e: ActivityEvent): EventClass | null {
     case "pr_opened":
     case "pr_merged":
       return "pr";
-    case "crew_failed":
     case "job_dead":
     case "job_retrying":
+      // RCA-2 R4: recovered job failures render as history, not incidents.
+      return e.recovered_at ? null : "failure";
+    case "crew_failed":
     case "ritual_missed":
     case "notification_failed":
     case "llm_fallback":

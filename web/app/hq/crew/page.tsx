@@ -4,7 +4,7 @@ import { loadCrewDashboard } from "@/lib/crew-dashboard";
 import { JobsPanel } from "@/components/crew/JobsPanel";
 import { describeScheduleFor, CRON_SCHEDULES } from "@/lib/cron-schedule";
 import { sql } from "@/lib/db";
-import { describeRitualState, describeRitualStates, recentJobs, tenantRitualStates } from "@/lib/job-queries";
+import { describeRitualState, describeRitualStates, jobQueueCounts, recentJobs, tenantRitualStates } from "@/lib/job-queries";
 import { getCurrentTenant } from "@/lib/tenant";
 import { DeclareWarRoomForm } from "@/components/war-room/DeclareWarRoomForm";
 import { ParkingLot } from "@/components/war-room/ParkingLot";
@@ -23,6 +23,9 @@ export default async function CrewPage() {
   const db = sql();
   let meetings: { label: string; when: string }[];
   let jobs;
+  // RCA-2 R6: the panel's header counts describe the whole queue (one
+  // aggregate read), while the list under them stays the recent window.
+  let jobCounts: Record<string, number> | undefined;
   let briefProjects: string[] = [];
   let planningWait: Record<string, string> = {};
   if (tenant.founder) {
@@ -30,18 +33,23 @@ export default async function CrewPage() {
       { label: "Sprint planning", when: describeScheduleFor(CRON_SCHEDULES.weekly, true) },
       { label: "Scrum", when: describeScheduleFor(CRON_SCHEDULES.scrum, true) },
     ];
-    jobs = await recentJobs(db, tenant.tenant_id);
+    [jobs, jobCounts] = await Promise.all([
+      recentJobs(db, tenant.tenant_id),
+      jobQueueCounts(db, tenant.tenant_id),
+    ]);
   } else {
-    const [planning, scrum, recent] = await Promise.all([
+    const [planning, scrum, recent, counts] = await Promise.all([
       tenantRitualStates(db, tenant.tenant_id, "weekly_planning"),
       tenantRitualStates(db, tenant.tenant_id, "scrum"),
       recentJobs(db, tenant.tenant_id),
+      jobQueueCounts(db, tenant.tenant_id),
     ]);
     meetings = [
       { label: "Sprint planning", when: describeRitualStates(planning) },
       { label: "Scrum", when: describeRitualStates(scrum) },
     ];
     jobs = recent;
+    jobCounts = counts;
     briefProjects = planning.filter((state) => state.state === "launch_brief").map((state) => state.project);
     planningWait = Object.fromEntries(
       planning.filter((state) => state.state === "analysis" || state.state === "waiting" || state.state === "launch_brief")
@@ -74,7 +82,7 @@ export default async function CrewPage() {
           {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />
           <LaunchBriefNotice projects={briefProjects} />
-          <JobsPanel jobs={jobs} planningWait={planningWait} />
+          <JobsPanel jobs={jobs} planningWait={planningWait} counts={jobCounts} />
         </div>
       </main>
     </div>
