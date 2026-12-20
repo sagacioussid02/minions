@@ -53,24 +53,43 @@ export default async function DecisionsPage() {
 }
 
 function Approvals({ items }: { items: ApprovalItem[] }) {
+  const dossiers = items.filter((item) => item.type === "dossier_merge");
+  const work = items.filter((item) => item.type !== "dossier_merge");
   return (
-    <section
-      id="approvals"
-      aria-label="Sprint approvals"
-      data-count={items.length}
-      className={`scroll-mt-16 rounded-xl border p-4 ${
-        items.length ? "border-[var(--state-warn)]/50" : "border-[var(--line)]"
-      }`}
-    >
+    <section id="approvals" aria-label="Approvals" data-count={items.length} className="scroll-mt-16 space-y-4">
+      {dossiers.length > 0 && (
+        <ApprovalGroup
+          heading="Dossier merge approvals"
+          detail="This only controls whether the dossier PR merges. The crew can draft a sprint while you decide."
+          items={dossiers}
+          action="Review dossier"
+        />
+      )}
+      <ApprovalGroup
+        heading="Sprint and work approvals"
+        detail="Proposed work needs its own approval before execution."
+        items={work}
+        action="Review & approve"
+      />
+    </section>
+  );
+}
+
+function ApprovalGroup({ heading, detail, items, action }: {
+  heading: string;
+  detail: string;
+  items: ApprovalItem[];
+  action: string;
+}) {
+  return (
+    <div className={`rounded-xl border p-4 ${items.length ? "border-[var(--state-warn)]/50" : "border-[var(--line)]"}`}>
       <h2 className="flex items-center gap-2 text-xs uppercase tracking-wider text-[var(--text-muted)]">
-        Sprint approvals
+        {heading}
         <span className="rounded bg-[var(--bg-surface)] px-1.5 font-mono text-[10px]">{items.length}</span>
       </h2>
-      <p className="mb-3 mt-1 text-xs text-[var(--text-muted)]">
-        Nothing runs until you approve. Review the plan on the Sprint board.
-      </p>
+      <p className="mb-3 mt-1 text-xs text-[var(--text-muted)]">{detail}</p>
       {items.length === 0 ? (
-        <p className="text-sm text-[var(--text-muted)]">Nothing waiting on your approval.</p>
+        <p className="text-sm text-[var(--text-muted)]">No work waiting on your approval.</p>
       ) : (
         <ul className="divide-y divide-[var(--line)]">
           {items.map((a) => (
@@ -88,12 +107,12 @@ function Approvals({ items }: { items: ApprovalItem[] }) {
                 href={approvalHref(a)}
                 className="shrink-0 rounded border border-[var(--accent)]/50 px-2 py-0.5 text-xs text-[var(--accent)] hover:bg-[var(--accent)]/10"
               >
-                Review &amp; approve
+                {action}
               </Link>
             </li>
           ))}
         </ul>
       )}
-    </section>
+    </div>
   );
 }
