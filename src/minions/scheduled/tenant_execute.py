@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from minions.db.connection import connect, tenant_scope
+from minions.db.enforcement import execution_allowed, execution_role
 from minions.scheduled.execute_approved import ExecuteApprovedReport
 
 
@@ -78,13 +79,26 @@ def run_tenant_execute_sweep(
     (or the PR webhook) catches up.
     """
     report = TenantSweepReport()
+    fenced = not execution_allowed()
     for tenant_id, projects in tenant_projects.items():
         outcome = TenantSweepOutcome(tenant_id=tenant_id)
         with tenant_scope(tenant_id):
-            try:
-                outcome.report = execute([f"{tenant_id}:{p}" for p in projects])
-            except Exception as e:  # noqa: BLE001 — isolate one tenant's failure
-                outcome.error = f"{type(e).__name__}: {e}"
+            if fenced:
+                # D4 handoff fence (One Source of Truth PR 4): this
+                # sweep is a second claimant for tenant work. An
+                # enqueue-only process must not execute approved
+                # decisions; PR sync (a projection, not a claimant)
+                # still runs below. Dark unless a deployment sets
+                # MINIONS_EXECUTION_ROLE=enqueue-only at the cutover gate.
+                outcome.error = (
+                    f"execution fenced: execution_role={execution_role()} "
+                    "(enqueue-only processes never execute tenant decisions)"
+                )
+            else:
+                try:
+                    outcome.report = execute([f"{tenant_id}:{p}" for p in projects])
+                except Exception as e:  # noqa: BLE001 — isolate one tenant's failure
+                    outcome.error = f"{type(e).__name__}: {e}"
             if sync_prs is not None:
                 try:
                     sync_prs(tenant_id)

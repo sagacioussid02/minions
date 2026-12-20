@@ -41,6 +41,7 @@ from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.api_surface import ApiSurfaceDiff
 from minions.github.client import GitHubClient, GitHubError
+from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.roles import Role
 from minions.observability import add_metadata, observe_crew
@@ -141,6 +142,10 @@ class EngineerResult(BaseModel):
     # rendered via ProfileAdjustment.describe(). Loud by design: they ride
     # on the run record instead of vanishing into a log line.
     preflight_adjustments: list[str] = Field(default_factory=list)
+    # D4 crash reconciliation (One Source of Truth PR 4): this result
+    # adopted the PR an earlier attempt opened before its outcome was
+    # recorded, instead of creating (or duplicating) one.
+    reconciled: bool = False
     # #290: false claims the deterministic check found in the docs and PR
     # body before the PR opened (after the engineer's one retry).
     claim_violations: list[str] = Field(default_factory=list)
@@ -1096,9 +1101,51 @@ def run_engineer_crew(
                 dry_run=dry_run,
             )
     else:
-        # Fresh-PR path — refuse to overwrite a stranded branch.
+        # Fresh-PR path. A branch with our deterministic name already
+        # existing means an earlier attempt got partway — classically,
+        # it opened the PR and died before recording it (D4, PR 4).
+        # Reconcile against GitHub before refusing: adopt the PR it
+        # finds; only a branch with no PR is truly stranded.
         try:
             github.get_branch_ref(branch_name)
+        except GitHubError as e:
+            if e.status_code != 404:
+                raise
+        else:
+            from minions.github.reconcile import adopt_existing_pull_request
+
+            try:
+                found = adopt_existing_pull_request(
+                    github,
+                    head=branch_name,
+                    operation=f"engineer decision {decision.id}",
+                )
+            except AmbiguousOutcomeError as held:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=f"held for a human: {held}",
+                    dry_run=dry_run,
+                )
+            if found is not None:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    pr_url=found.pr.html_url,
+                    pr_number=found.pr.number,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    review_comment=(
+                        "Reconciled with the PR an earlier attempt opened "
+                        "before its outcome was recorded (D4); nothing "
+                        "was re-created."
+                    ),
+                    reconciled=True,
+                    dry_run=dry_run,
+                )
             return EngineerResult(
                 decision_id=str(decision.id),
                 task_id=str(task.id) if task else None,
@@ -1108,9 +1155,6 @@ def run_engineer_crew(
                 skip_reason=f"branch {branch_name!r} already exists; resolve manually before retry",
                 dry_run=dry_run,
             )
-        except GitHubError as e:
-            if e.status_code != 404:
-                raise
 
     if dry_run:
         dry_summary = (
@@ -1283,16 +1327,32 @@ def _run_engineer_live_path(
                 + (f"**Source Task:** `{task.id}` — {task.title}\n" if task else "")
                 + f"**Proposer:** {decision.proposer_display_name or decision.proposer_agent_id}"
             )
-            pr = github.open_pull_request(
-                title=output.pr_title,
-                body=body,
+            # D4 (PR 4): reconcile the create against GitHub. If an
+            # earlier attempt's create landed while its response was
+            # lost, this adopts that PR instead of duplicating it; if
+            # the outcome cannot be proved, AmbiguousOutcomeError holds
+            # the operation for a human (handled below — the branch is
+            # NOT rolled back, it may carry the landed work).
+            from minions.github.reconcile import ensure_pull_request
+
+            reconciled_pr = ensure_pull_request(
+                github,
                 head=branch_name,
                 base=base_branch,
+                title=output.pr_title,
+                body=body,
                 draft=True,
+                operation=f"engineer decision {decision.id}",
             )
+            pr = reconciled_pr.pr
             pr_url = pr.html_url
             pr_number = pr.number
             _label_war_room_pr(github, pr_number, decision=decision, task=task)
+    except AmbiguousOutcomeError:
+        # The PR create's outcome is unprovable; the branch may carry
+        # the landed work. Never delete it — the operation is held for
+        # a human with the error's evidence.
+        raise
     except Exception:
         # Rollback policy differs by mode:
         #   * Fresh-PR: delete the branch we just created (stranded branch

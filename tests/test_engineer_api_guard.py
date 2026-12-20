@@ -424,6 +424,10 @@ def _ts_tally_handler(captured: dict[str, Any]) -> Callable[[httpx.Request], htt
             return httpx.Response(200, json={"encoding": "base64", "content": _b64(BASE_INDEX_TS)})
         if req.method == "GET" and path.startswith("/repos/org/repo/contents/"):
             return httpx.Response(404, json={"message": "Not Found"})
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation lookup (One Source of Truth PR 4): no PR
+            # exists for the branch yet.
+            return httpx.Response(200, json=[])
         if req.method == "POST" and path == "/repos/org/repo/pulls":
             body = json_lib.loads(req.content)
             captured["pr_body"] = body["body"]

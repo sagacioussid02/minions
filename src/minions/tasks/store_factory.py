@@ -8,7 +8,7 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
-from minions.db.identity import log_store_fallback
+from minions.db.enforcement import guard_store_fallback
 from minions.models.task import Task, TaskStatus
 
 
@@ -39,7 +39,7 @@ def make_task_store(json_path: Path) -> TaskStoreLike:
     if backend == "json":
         from minions.tasks.store import TaskStore
 
-        log_store_fallback("tasks", backend="json", reason="explicit_json")
+        guard_store_fallback("tasks", backend="json", reason="explicit_json")
         return TaskStore(json_path)
     if has_database_url():
         from minions.tasks.store_postgres import PostgresTaskStore
@@ -47,5 +47,5 @@ def make_task_store(json_path: Path) -> TaskStoreLike:
         return PostgresTaskStore()
     from minions.tasks.store import TaskStore
 
-    log_store_fallback("tasks", backend="json", reason="no_database_url")
+    guard_store_fallback("tasks", backend="json", reason="no_database_url")
     return TaskStore(json_path)

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minions.db.connection import has_database_url
-from minions.db.identity import log_store_fallback
+from minions.db.enforcement import guard_store_fallback
 from minions.sprints.store import SprintCounter
 
 
@@ -27,7 +27,7 @@ def make_sprint_counter_store(json_path: Path) -> SprintCounterStoreLike:
     if backend == "json":
         from minions.sprints.store import SprintCounterStore
 
-        log_store_fallback("sprint_counters", backend="json", reason="explicit_json")
+        guard_store_fallback("sprint_counters", backend="json", reason="explicit_json")
         return SprintCounterStore(json_path)
     if has_database_url():
         from minions.sprints.store_postgres import PostgresSprintCounterStore
@@ -35,5 +35,5 @@ def make_sprint_counter_store(json_path: Path) -> SprintCounterStoreLike:
         return PostgresSprintCounterStore()
     from minions.sprints.store import SprintCounterStore
 
-    log_store_fallback("sprint_counters", backend="json", reason="no_database_url")
+    guard_store_fallback("sprint_counters", backend="json", reason="no_database_url")
     return SprintCounterStore(json_path)

@@ -98,7 +98,16 @@ def merge_and_tell(
         if not merged:
             reason = "GitHub did not merge the PR"
     except GitHubError as e:
-        reason = str(e)[:300]
+        # D4 crash reconciliation (One Source of Truth PR 4): the merge
+        # may have landed while its response was lost. GitHub is the
+        # origin for PR facts — if it shows the PR merged, adopt that
+        # outcome instead of reporting a blocked merge that happened.
+        from minions.github.reconcile import adopted_merge
+
+        if adopted_merge(github, number=number):
+            merged = True
+        else:
+            reason = str(e)[:300]
     if reason is not None:
         rec.owner_must_merge = True
         rec.merge_blocked_reason = reason

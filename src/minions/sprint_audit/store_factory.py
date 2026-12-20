@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
-from minions.db.identity import fallback_reason, log_store_fallback
+from minions.db.enforcement import guard_store_fallback
+from minions.db.identity import fallback_reason
 from minions.sprint_audit.store import SprintAuditStore, SprintAuditStoreLike
 
 DEFAULT_JSON_PATH = Path(__file__).resolve().parents[3] / "data" / "local" / "sprint_audits.json"
@@ -18,5 +19,5 @@ def make_sprint_audit_store(json_path: Path = DEFAULT_JSON_PATH) -> SprintAuditS
         from minions.sprint_audit.store_postgres import PostgresSprintAuditStore
 
         return PostgresSprintAuditStore()
-    log_store_fallback("sprint_audit", backend="json", reason=fallback_reason(backend))
+    guard_store_fallback("sprint_audit", backend="json", reason=fallback_reason(backend))
     return SprintAuditStore(json_path)

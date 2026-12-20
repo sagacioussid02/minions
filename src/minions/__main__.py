@@ -148,17 +148,27 @@ app.add_typer(direction_app, name="direction")
 
 @app.callback()
 def _startup(ctx: typer.Context) -> None:
-    """Startup assertion, OBSERVE MODE (One Source of Truth PR 1, D3).
+    """Startup assertion (One Source of Truth PR 1 observe; PR 4 enforce).
 
     Every CLI entry point — every ``cron`` subcommand, the worker, the
     tenant commands the workflows invoke — verifies this process's writer
     identity (fleet, deployment commit, database + branch) and logs it
-    before doing any work. It never raises and never refuses: enforcement
-    is a later PR, gated on the evidence this logging collects.
+    before doing any work. The observe half never raises and never
+    refuses. The enforce half (PR 4) is dark unless the deployment sets
+    ``MINIONS_ENFORCE_SOURCE_OF_TRUTH=1`` — the flip the cutover gate
+    authorizes — and then an unverified identity refuses startup:
+    visible unavailability instead of an unverified writer.
     """
+    from minions.db.enforcement import StartupRefusedError, enforce_startup_identity
     from minions.db.identity import observe_startup_identity
 
-    observe_startup_identity(f"cli:{ctx.invoked_subcommand or 'root'}")
+    entry = f"cli:{ctx.invoked_subcommand or 'root'}"
+    observe_startup_identity(entry)
+    try:
+        enforce_startup_identity(entry)
+    except StartupRefusedError as e:
+        rprint(f"[red]Refusing to start: {e}[/red]")
+        raise typer.Exit(code=1) from e
 
 
 @direction_app.command("draft")

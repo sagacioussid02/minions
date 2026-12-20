@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
-from minions.db.identity import fallback_reason, log_store_fallback
+from minions.db.enforcement import guard_store_fallback
+from minions.db.identity import fallback_reason
 from minions.progress.store import SummaryStore, SummaryStoreLike
 
 DEFAULT_JSON_PATH = (
@@ -20,5 +21,5 @@ def make_summary_store(json_path: Path = DEFAULT_JSON_PATH) -> SummaryStoreLike:
         from minions.progress.store_postgres import PostgresSummaryStore
 
         return PostgresSummaryStore()
-    log_store_fallback("summaries", backend="json", reason=fallback_reason(backend))
+    guard_store_fallback("summaries", backend="json", reason=fallback_reason(backend))
     return SummaryStore(json_path)
