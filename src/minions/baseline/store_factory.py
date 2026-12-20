@@ -7,7 +7,8 @@ from pathlib import Path
 
 from minions.baseline.store import BaselineStore, BaselineStoreLike
 from minions.db.connection import has_database_url
-from minions.db.identity import fallback_reason, log_store_fallback
+from minions.db.enforcement import guard_store_fallback
+from minions.db.identity import fallback_reason
 
 DEFAULT_JSON_PATH = (
     Path(__file__).resolve().parents[3] / "data" / "local" / "project_baselines.json"
@@ -20,5 +21,5 @@ def make_baseline_store(json_path: Path = DEFAULT_JSON_PATH) -> BaselineStoreLik
         from minions.baseline.store_postgres import PostgresBaselineStore
 
         return PostgresBaselineStore()
-    log_store_fallback("baselines", backend="json", reason=fallback_reason(backend))
+    guard_store_fallback("baselines", backend="json", reason=fallback_reason(backend))
     return BaselineStore(json_path)

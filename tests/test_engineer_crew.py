@@ -255,6 +255,10 @@ def test_live_path_creates_branch_commits_files_opens_pr():
             assert body["branch"].startswith("minions/eng/")
             assert "content" in body  # base64
             return httpx.Response(201, json={"commit": {"sha": "newcommit"}})
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation lookup (One Source of Truth PR 4): no PR
+            # exists for the branch yet.
+            return httpx.Response(200, json=[])
         if req.method == "POST" and path == "/repos/org/repo/pulls":
             body = json_lib.loads(req.content)
             assert body["draft"] is True
@@ -333,6 +337,10 @@ def test_refuses_when_branch_already_exists():
             return httpx.Response(200, json={"object": {"sha": "basesha"}})
         if req.method == "GET" and path.startswith("/repos/org/repo/git/ref/heads/minions/"):
             return httpx.Response(200, json={"object": {"sha": "existing"}})  # branch EXISTS
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation (PR 4): the stranded branch has no PR, so
+            # the original manual-resolution skip stands.
+            return httpx.Response(200, json=[])
         return httpx.Response(500, json={"message": f"unexpected: {path}"})
 
     client = _client(handler)

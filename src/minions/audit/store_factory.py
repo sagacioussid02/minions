@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minions.db.connection import has_database_url
-from minions.db.identity import log_store_fallback
+from minions.db.enforcement import guard_store_fallback
 from minions.models.audit import AuditFinding
 
 
@@ -29,7 +29,7 @@ def make_audit_findings_store(json_path: Path) -> AuditFindingStoreLike:
     if backend == "json":
         from minions.audit.store import AuditFindingStore
 
-        log_store_fallback("audit_findings", backend="json", reason="explicit_json")
+        guard_store_fallback("audit_findings", backend="json", reason="explicit_json")
         return AuditFindingStore(json_path)
     if has_database_url():
         from minions.audit.store_postgres import PostgresAuditFindingStore
@@ -37,5 +37,5 @@ def make_audit_findings_store(json_path: Path) -> AuditFindingStoreLike:
         return PostgresAuditFindingStore()
     from minions.audit.store import AuditFindingStore
 
-    log_store_fallback("audit_findings", backend="json", reason="no_database_url")
+    guard_store_fallback("audit_findings", backend="json", reason="no_database_url")
     return AuditFindingStore(json_path)

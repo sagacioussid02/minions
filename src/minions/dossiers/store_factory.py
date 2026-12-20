@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minions.db.connection import has_database_url
-from minions.db.identity import log_store_fallback
+from minions.db.enforcement import guard_store_fallback
 from minions.models.dossier import DossierDraft, DossierStatus
 
 
@@ -30,7 +30,7 @@ def make_dossier_store(json_path: Path) -> DossierStoreLike:
     if backend == "json":
         from minions.dossiers.store import DossierDraftStore
 
-        log_store_fallback("dossiers", backend="json", reason="explicit_json")
+        guard_store_fallback("dossiers", backend="json", reason="explicit_json")
         return DossierDraftStore(json_path)
     if has_database_url():
         from minions.dossiers.store_postgres import PostgresDossierDraftStore
@@ -38,5 +38,5 @@ def make_dossier_store(json_path: Path) -> DossierStoreLike:
         return PostgresDossierDraftStore()
     from minions.dossiers.store import DossierDraftStore
 
-    log_store_fallback("dossiers", backend="json", reason="no_database_url")
+    guard_store_fallback("dossiers", backend="json", reason="no_database_url")
     return DossierDraftStore(json_path)

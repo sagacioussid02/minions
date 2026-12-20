@@ -44,6 +44,7 @@ from uuid import UUID
 
 from minions.activity import ActivityEntry
 from minions.db.connection import tenant_scope
+from minions.db.enforcement import execution_allowed, execution_role
 from minions.jobs.models import Job, JobKind, JobLostError, JobStatus
 from minions.jobs.store import JobStore
 from minions.runs.api import RunHandle, activate, load_run, start_run
@@ -124,6 +125,9 @@ class WorkerReport:
     materialize_error: str | None = None
     reaped: int = 0
     stopped_for_time: bool = False
+    # One Source of Truth PR 4 (D4 handoff): this process is fenced to
+    # enqueue-only, so the pass produced queue rows but claimed nothing.
+    skipped_for_role: bool = False
 
     def count(self, status: str) -> int:
         return sum(1 for r in self.results if r.status == status)
@@ -145,6 +149,18 @@ def run_worker_once(
         except Exception as e:  # noqa: BLE001 — due jobs still run
             logger.exception("scheduler failed")
             report.materialize_error = f"{type(e).__name__}: {e}"
+
+    if not execution_allowed():
+        # D4 handoff fence (PR 4): an enqueue-only process preserves
+        # arrivals in the canonical queue (materialize above) but never
+        # claims, reaps, or executes. Dark by default — the role is set
+        # per deployment at the cutover gate, never by this code.
+        logger.warning(
+            "worker pass fenced: execution_role=%s — jobs materialized, none claimed",
+            execution_role(),
+        )
+        report.skipped_for_role = True
+        return report
 
     report.reaped = deps.store.reap_stale(now=deps.clock())
 

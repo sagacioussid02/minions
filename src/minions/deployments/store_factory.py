@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minions.db.connection import has_database_url
-from minions.db.identity import log_store_fallback
+from minions.db.enforcement import guard_store_fallback
 from minions.models.deployment import DeploymentRecord, DeploymentStatus
 
 
@@ -33,7 +33,7 @@ def make_deployment_store(json_path: Path) -> DeploymentStoreLike:
     if backend == "json":
         from minions.deployments.store import DeploymentStore
 
-        log_store_fallback("deployments", backend="json", reason="explicit_json")
+        guard_store_fallback("deployments", backend="json", reason="explicit_json")
         return DeploymentStore(json_path)
     if has_database_url():
         from minions.deployments.store_postgres import PostgresDeploymentStore
@@ -41,5 +41,5 @@ def make_deployment_store(json_path: Path) -> DeploymentStoreLike:
         return PostgresDeploymentStore()
     from minions.deployments.store import DeploymentStore
 
-    log_store_fallback("deployments", backend="json", reason="no_database_url")
+    guard_store_fallback("deployments", backend="json", reason="no_database_url")
     return DeploymentStore(json_path)

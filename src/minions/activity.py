@@ -55,17 +55,17 @@ def _use_postgres() -> bool:
     if backend == "postgres":
         return True
     if backend == "json":
-        from minions.db.identity import log_store_fallback
+        from minions.db.enforcement import guard_store_fallback
 
-        log_store_fallback("activity", backend="jsonl", reason="explicit_json")
+        guard_store_fallback("activity", backend="jsonl", reason="explicit_json")
         return False
     from minions.db.connection import has_database_url
 
     if has_database_url():
         return True
-    from minions.db.identity import log_store_fallback
+    from minions.db.enforcement import guard_store_fallback
 
-    log_store_fallback("activity", backend="jsonl", reason="no_database_url")
+    guard_store_fallback("activity", backend="jsonl", reason="no_database_url")
     return False
 
 
