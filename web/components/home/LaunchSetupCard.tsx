@@ -48,7 +48,7 @@ function Project({ row }: { row: SetupRow }) {
         <div className="font-medium text-[var(--text-primary)]">{row.name}</div>
         <div className="text-xs text-[var(--text-muted)]">
           {needs.pending
-            ? "The crew has not looked at this repo yet. It does that before the first plan."
+            ? "No launch stage has been recorded yet."
             : `${STAGE_LABEL[row.stage ?? "unknown"]}${row.stage_source === "owner" ? " (you chose this)" : ""}`}
         </div>
       </div>

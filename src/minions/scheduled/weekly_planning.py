@@ -32,7 +32,7 @@ from minions.crews.planning import (
 from minions.crews.security import attach_review as attach_security_review
 from minions.crews.security import should_review as should_security_review
 from minions.models.agile import AgileRitualRecord
-from minions.models.decision import Decision, DecisionStatus
+from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.models.question import QuestionRecord
 from minions.notify.base import Notifier
@@ -218,6 +218,26 @@ def _plan_permit(
         loaded.settings,
         "run_sprint_plan",
         ActionContext(plan_has_features=has_features, within_budget=within_budget),
+    )
+
+
+def _hold_first_draft_for_owner(store: DecisionStore, manifest: Manifest) -> bool:
+    """#541: an unanswered dossier lets the first plan draft, not auto-start."""
+    try:
+        rows = store.list_all()
+    except Exception:  # noqa: BLE001 - unknown approval state must not auto-start work
+        logger.warning(
+            "could not verify launch approval state for %s", manifest.name, exc_info=True
+        )
+        return True
+    project = [d for d in rows if d.project == manifest.name and d.tenant_id == manifest.tenant_id]
+    return any(
+        d.type is DecisionType.DOSSIER_MERGE and d.status is DecisionStatus.PENDING for d in project
+    ) and not any(
+        d.type is not DecisionType.DOSSIER_MERGE
+        and (d.sprint_number is not None or d.structured_plan is not None)
+        and "[DRY RUN]" not in d.summary
+        for d in project
     )
 
 
@@ -651,8 +671,9 @@ def run_weekly_planning(
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
             notify_error: str | None = None
             permit = _plan_permit(decision, manifest, settings_store, within_budget)
+            auto_approved = permit.allowed and not _hold_first_draft_for_owner(store, manifest)
             try:
-                if permit.allowed:
+                if auto_approved:
                     # The owner's settings let plans within policy run without
                     # approval: record it as approved, and tell the owner.
                     decision.status = DecisionStatus.PENDING
@@ -702,7 +723,7 @@ def run_weekly_planning(
                     drop_planned_goals(settings_store, plan_tenant, manifest.name, sprint_number)
             if plan_run is not None:
                 plan_run.note(
-                    ("approved within policy: " + permit.reason + "; " if permit.allowed else "")
+                    ("approved within policy: " + permit.reason + "; " if auto_approved else "")
                     + f"submitted proposal {decision.id}"
                     + (f"; {notify_error}" if notify_error else "")
                 )

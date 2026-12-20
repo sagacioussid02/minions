@@ -21,7 +21,7 @@ export type RitualState =
   | { project: string; state: "running"; runAt: string }
   | { project: string; state: "waiting"; sprint: number }
   | { project: string; state: "in_flight"; sprint: number }
-  | { project: string; state: "dossier" }
+  | { project: string; state: "analysis" }
   | { project: string; state: "none" };
 
 export type JobRow = {
@@ -87,17 +87,21 @@ export async function tenantRitualStates(
           )
       ) AS in_flight_sprint,
       EXISTS (
-        -- #533: the project's dossier ask is open. Decisions record the
-        -- manifest's display name, like the subqueries above.
-        SELECT 1 FROM decisions d
-        WHERE d.tenant_id = tp.tenant_id
-          AND d.project = COALESCE(tp.manifest_json->>'name', tp.project)
-          AND d.type = 'dossier_merge' AND d.status = 'pending'
-      ) AS dossier_pending,
+        SELECT 1 FROM jobs a
+        WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+          AND a.kind = 'dossier_analysis' AND a.status IN ('pending', 'running')
+      ) AND NOT COALESCE((
+        SELECT COALESCE(a.outcome, '') NOT LIKE 'dossier analysis dry_run:%'
+        FROM jobs a
+        WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+          AND a.kind = 'dossier_analysis' AND a.status IN ('succeeded', 'dead')
+        ORDER BY a.run_at DESC, a.created_at DESC
+        LIMIT 1
+      ), FALSE) AS analysis_pending,
       NOT EXISTS (
         -- #533: the project has never proposed a sprint (the scheduler's
         -- EVER_PROPOSED_SQL, mirrored so the two agree). Only a project
-        -- that has never proposed is gated by its dossier decision.
+        -- that has never proposed waits for initial analysis.
         SELECT 1 FROM decisions d
         WHERE d.tenant_id = tp.tenant_id
           AND d.project = COALESCE(tp.manifest_json->>'name', tp.project)
@@ -111,7 +115,7 @@ export async function tenantRitualStates(
       SELECT status, run_at FROM jobs
       WHERE jobs.tenant_id = tp.tenant_id AND jobs.project = tp.project
         AND jobs.kind = ${kind} AND jobs.status IN ('pending', 'running')
-      ORDER BY run_at
+      ORDER BY run_at, created_at
       LIMIT 1
     ) j ON TRUE
     WHERE tp.tenant_id = ${tenantId}::uuid
@@ -122,7 +126,7 @@ export async function tenantRitualStates(
     run_at: unknown;
     pending_sprint: number | null;
     in_flight_sprint: number | null;
-    dossier_pending: boolean | null;
+    analysis_pending: boolean | null;
     never_proposed: boolean | null;
   }>;
   return rows.map((r) => ritualStateFromRow(r, kind));
@@ -135,24 +139,21 @@ export function ritualStateFromRow(
     run_at: unknown;
     pending_sprint: number | null;
     in_flight_sprint?: number | null;
-    dossier_pending?: boolean | null;
+    analysis_pending?: boolean | null;
     never_proposed?: boolean | null;
   },
   kind: RitualKind,
 ): RitualState {
-  if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
-  // #533: while the dossier decision is open and the project has never
-  // proposed, the scheduler gates planning on it — a queued job's run_at
-  // (the weekly slot, or an early job the worker will skip) is not when
-  // planning starts, so the gate is the state, ahead of "scheduled".
-  if (kind === "weekly_planning" && r.dossier_pending && r.never_proposed) {
-    return { project: r.project, state: "dossier" };
+  // A stale planning occurrence cannot run ahead of the active initial analysis.
+  if (kind === "weekly_planning" && r.analysis_pending && r.never_proposed) {
+    return { project: r.project, state: "analysis" };
   }
-  if (r.status === "pending") return { project: r.project, state: "scheduled", runAt: toIso(r.run_at) };
-  // No active planning job while a proposal waits is the scheduler's rule (A11).
+  // A stale queue row must not hide a pending proposal (A11).
   if (kind === "weekly_planning" && r.pending_sprint !== null) {
     return { project: r.project, state: "waiting", sprint: Number(r.pending_sprint) };
   }
+  if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
+  if (r.status === "pending") return { project: r.project, state: "scheduled", runAt: toIso(r.run_at) };
   if (kind === "weekly_planning" && r.in_flight_sprint != null) {
     return { project: r.project, state: "in_flight", sprint: Number(r.in_flight_sprint) };
   }
@@ -171,9 +172,8 @@ export function describeRitualState(s: RitualState, now: Date = new Date()): str
       return `waiting on your approval of Sprint ${s.sprint}`;
     case "in_flight":
       return `waiting on Sprint ${s.sprint} to finish`;
-    case "dossier":
-      // The scheduler's DOSSIER_WAITING_REASON, word for word (#533).
-      return "waiting on your decision on the project dossier";
+    case "analysis":
+      return "waiting for the initial repo analysis to finish";
     case "none":
       return "not queued yet";
   }

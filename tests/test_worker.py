@@ -344,10 +344,7 @@ def test_planning_is_skipped_while_a_proposal_is_pending() -> None:
     assert calls == []
 
 
-def test_first_planning_is_skipped_while_the_dossier_decision_is_pending() -> None:
-    # #533: a planning job queued before the dossier ask existed (the
-    # analysis queues one as it stores the draft) must not plan over the
-    # owner's pending decision.
+def test_first_planning_defers_while_initial_analysis_is_active() -> None:
     calls: list[tuple[list[str], str]] = []
 
     def run(projects: list[str], source_job_id: str) -> Any:
@@ -358,25 +355,11 @@ def test_first_planning_is_skipped_while_the_dossier_decision_is_pending() -> No
         run_planning=run,
         pending_proposal=lambda t, p: None,
         already_planned=lambda job_id: False,
-        dossier_gate=lambda t, p: True,
+        initial_analysis_pending=lambda t, p: True,
     )
-    assert (
+    with pytest.raises(JobDeferredError, match="initial repo analysis"):
         handler(_job(JobKind.WEEKLY_PLANNING))
-        == "skipped: waiting on your decision on the project dossier"
-    )
     assert calls == []
-
-
-def test_planning_runs_when_the_dossier_gate_is_open() -> None:
-    gated = make_planning_handler(
-        run_planning=lambda projects, source_job_id: SimpleNamespace(
-            outcomes=[_outcome("submitted", decision_id="d1")]
-        ),
-        pending_proposal=lambda t, p: None,
-        already_planned=lambda job_id: False,
-        dossier_gate=lambda t, p: False,
-    )
-    assert gated(_job(JobKind.WEEKLY_PLANNING)) == "submitted proposal d1"
 
 
 def test_a_retry_does_not_plan_twice() -> None:

@@ -25,7 +25,7 @@ function load(file, imports = {}) {
 }
 
 const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
-const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts") });
+const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts"), "./job-queries": {} });
 const card = load("components/home/ComingUp.tsx", { "@/lib/cron-schedule": cron, "@/lib/upcoming": up, react: React });
 
 const NOW = new Date("2026-12-16T12:00:00Z");

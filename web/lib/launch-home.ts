@@ -53,7 +53,7 @@ export function launchLine(row: LaunchProgressRow): string {
     case "over":
       return `Launch finished: ${p.of} of ${p.of} sprints approved. The project is back on its normal cadence.`;
     case "planning":
-      return `Launch sprint 1 of ${p.of}: the first sprint is being planned.`;
+      return `Launch sprint 1 of ${p.of}: the first sprint has not been approved yet.`;
     case "running":
       return `Launch sprint ${p.sprint} of ${p.of}.`;
   }
