@@ -146,7 +146,8 @@ def queue_next(jobs: JobStore | None, tenant_id: UUID, project: str, now: dateti
                 created_at=now,
             )
         )
-        queued.append(job.kind.value)
+        if job.run_at <= now:
+            queued.append(job.kind.value)
     return queued
 
 

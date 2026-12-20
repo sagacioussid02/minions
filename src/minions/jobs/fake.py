@@ -166,6 +166,21 @@ class FakeJobStore:
             job.outcome = reason
             self._release(job)
 
+    def reschedule_untouched(self, expected: Job, run_at: datetime) -> bool:
+        with self._lock:
+            job = self._jobs.get(expected.id)
+            if (
+                job is None
+                or job.tenant_id != expected.tenant_id
+                or job.status != JobStatus.PENDING
+                or job.run_at != expected.run_at
+                or job.attempts != 0
+                or job.outcome is not None
+            ):
+                return False
+            job.run_at = run_at
+            return True
+
     def reschedule(self, job_id: UUID, run_at: datetime) -> None:
         with self._lock:
             job = self._jobs.get(job_id)

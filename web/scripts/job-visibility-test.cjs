@@ -251,3 +251,14 @@ test("the jobs panel badges an email failure and offers it as a filter", () => {
   assert.match(html, /Succeeded · email failed/);
   assert.match(html, /Email failed/);
 });
+
+test("a blocked first planning slot shows the analysis reason rather than a next-run date", () => {
+  const reason = "waiting for the initial repo analysis to finish";
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, {
+    jobs: [job({ status: "pending", attempts: 0, run_at: "2026-12-15T11:00:00.000Z" })],
+    planningWait: { "demo-site": reason },
+    now: NOW,
+  }));
+  assert.match(html, /waiting for the initial repo analysis to finish/);
+  assert.doesNotMatch(html, /Next run:|2026-12-15T11:00:00.000Z/);
+});

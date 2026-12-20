@@ -120,7 +120,7 @@ test("the page reads the same loader as Home over 14 days, shows the calendar pl
 
 test("the shared placeholder is still disabled, labelled and linkless", () => {
   const cron = load("lib/cron-schedule.ts", { "./time-format": load("lib/time-format.ts") });
-  const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts") });
+  const up = load("lib/upcoming.ts", { "./cron-schedule": cron, "./time-format": load("lib/time-format.ts"), "./job-queries": {} });
   const comp = load("components/home/ComingUp.tsx", { "@/lib/cron-schedule": cron, "@/lib/upcoming": up, react: React });
   const out = renderToStaticMarkup(React.createElement(comp.CalendarComingSoon));
   assert.match(out, /disabled=""/);

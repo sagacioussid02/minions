@@ -46,39 +46,39 @@ const row = (overrides = {}) => ({
 
 // ---- the ritual state: one gate, shared by Home and Crew (#533) -------------
 
-test("a gated first planning reads as the dossier gate, not the weekly slot", () => {
+test("a gated first planning reads as the analysis prerequisite, not the weekly slot", () => {
   const s = q.ritualStateFromRow(
-    row({ dossier_pending: true, never_proposed: true }),
+    row({ analysis_pending: true, never_proposed: true }),
     "weekly_planning",
   );
-  assert.deepEqual(plain(s), { project: "fresh-app", state: "dossier" });
-  assert.equal(q.describeRitualState(s), "waiting on your decision on the project dossier");
+  assert.deepEqual(plain(s), { project: "fresh-app", state: "analysis" });
+  assert.equal(q.describeRitualState(s), "waiting for the initial repo analysis to finish");
 });
 
-test("the dossier gate applies with no job queued, too", () => {
+test("the analysis prerequisite applies with no job queued, too", () => {
   const s = q.ritualStateFromRow(
-    row({ status: null, run_at: null, dossier_pending: true, never_proposed: true }),
+    row({ status: null, run_at: null, analysis_pending: true, never_proposed: true }),
     "weekly_planning",
   );
-  assert.equal(s.state, "dossier");
+  assert.equal(s.state, "analysis");
 });
 
 test("an established project with a dossier refresh pending stays on cadence", () => {
   const s = q.ritualStateFromRow(
-    row({ dossier_pending: true, never_proposed: false }),
+    row({ analysis_pending: true, never_proposed: false }),
     "weekly_planning",
   );
   assert.deepEqual(plain(s), { project: "fresh-app", state: "scheduled", runAt: RUN_AT });
 });
 
 test("scrum is never gated by the dossier", () => {
-  const s = q.ritualStateFromRow(row({ dossier_pending: true, never_proposed: true }), "scrum");
+  const s = q.ritualStateFromRow(row({ analysis_pending: true, never_proposed: true }), "scrum");
   assert.equal(s.state, "scheduled");
 });
 
 test("a running planning job still reads as running", () => {
   const s = q.ritualStateFromRow(
-    row({ status: "running", dossier_pending: true, never_proposed: true }),
+    row({ status: "running", analysis_pending: false, never_proposed: true }),
     "weekly_planning",
   );
   assert.equal(s.state, "running");
@@ -97,15 +97,14 @@ test("rows without the dossier fields keep the old states", () => {
   );
 });
 
-test("the web's dossier line is the scheduler's, word for word", () => {
+test("the web's analysis line is the scheduler's, word for word", () => {
   const scheduler = fs.readFileSync(
     path.join(__dirname, "..", "..", "src", "minions", "scheduled", "scheduler.py"),
     "utf8",
   );
-  const m = scheduler.match(/DOSSIER_WAITING_REASON = "([^"]+)"/);
-  assert.ok(m, "scheduler.py defines DOSSIER_WAITING_REASON");
-  assert.equal(q.describeRitualState({ project: "p", state: "dossier" }), m[1]);
-  assert.equal(launch.DOSSIER_WAITING_LINE, m[1]);
+  const m = scheduler.match(/ANALYSIS_WAITING_REASON = "([^"]+)"/);
+  assert.ok(m, "scheduler.py defines ANALYSIS_WAITING_REASON");
+  assert.equal(q.describeRitualState({ project: "p", state: "analysis" }), m[1]);
 });
 
 // ---- the Sprint board header: no placeholder sprint (#533) ------------------
@@ -117,23 +116,22 @@ const card = (overrides = {}) => ({
   ...overrides,
 });
 
-test("a pending dossier ask heads the board as setup, with the gate spelled out", () => {
+test("a pending dossier ask heads the board as setup, with the independent approval explained", () => {
   const h = launch.launchHeaderFor([card({ type: "dossier_merge" })]);
   assert.equal(h.label, "Setting up");
-  assert.match(h.line, /first sprint planning starts once you decide it/);
-  assert.match(h.line, /declining closes the pull request/);
+  assert.match(h.line, /without waiting/);
 });
 
-test("a decided dossier heads the board as setup, planning from the decision", () => {
+test("a decided dossier heads the board as setup without inventing a planning state", () => {
   const h = launch.launchHeaderFor([card({ type: "dossier_merge", decision_status: "approved" })]);
   assert.equal(h.label, "Setting up");
-  assert.match(h.line, /runs from that decision/);
+  assert.match(h.line, /Check Crew/);
 });
 
-test("no dossier yet heads the board as analysis under way", () => {
+test("no dossier yet heads the board without inventing an analysis state", () => {
   const h = launch.launchHeaderFor([card()]);
   assert.equal(h.label, "Setting up");
-  assert.match(h.line, /analysing the repo/);
+  assert.match(h.line, /No first sprint proposal yet/);
 });
 
 test("a numbered sprint keeps the regular header (launch header is null)", () => {
@@ -161,5 +159,10 @@ test("the dossier decision page states what the decision gates", () => {
     "utf8",
   );
   assert.match(page, /DOSSIER_DECISION_LINE/);
-  assert.match(launch.DOSSIER_DECISION_LINE, /Sprint planning waits on this decision/);
+  assert.match(launch.DOSSIER_DECISION_LINE, /Starting sprint work needs its own approval/);
+});
+
+test("a pending first proposal takes priority over a stale queued job", () => {
+  const s = q.ritualStateFromRow(row({ pending_sprint: 1 }), "weekly_planning");
+  assert.equal(s.state, "waiting");
 });
