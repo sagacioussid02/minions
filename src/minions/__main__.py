@@ -2255,6 +2255,7 @@ def cron_weekly(
     from minions.agile.store_factory import make_agile_store
     from minions.dossiers.store_factory import make_dossier_store
     from minions.scheduled import run_weekly_planning
+    from minions.sprints.store_lifecycle_factory import make_sprint_lifecycle_store
 
     api_key: str | None = None
     if not dry_run:
@@ -2287,6 +2288,7 @@ def cron_weekly(
         rotate=rotate,
         agile_store=make_agile_store(AGILE_PATH),
         sprints_path=SPRINTS_PATH,
+        sprint_lifecycle_store=make_sprint_lifecycle_store(),
         memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
         dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
         engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
@@ -2363,6 +2365,7 @@ def bootstrap_tenant(
     from minions.questions.store_factory import make_question_store
     from minions.repo_health.store_factory import make_clone_health_store
     from minions.scheduled import run_scrum, run_weekly_planning
+    from minions.sprints.store_lifecycle_factory import make_sprint_lifecycle_store
 
     _apply_pending_migrations()
 
@@ -2423,6 +2426,7 @@ def bootstrap_tenant(
             projects=[f"{tenant_id}:{p}" for p in projects],
             agile_store=make_agile_store(AGILE_PATH),
             sprints_path=SPRINTS_PATH,
+            sprint_lifecycle_store=make_sprint_lifecycle_store(),
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
@@ -2584,6 +2588,7 @@ def worker(
         tenant_execute_lock,
         tenant_planning_lock,
     )
+    from minions.sprints.store_lifecycle_factory import make_sprint_lifecycle_store
     from minions.sync import sync_pr_status
     from minions.tasks.store_factory import make_task_store
 
@@ -2623,6 +2628,7 @@ def worker(
             projects=projects,
             agile_store=make_agile_store(AGILE_PATH),
             sprints_path=SPRINTS_PATH,
+            sprint_lifecycle_store=make_sprint_lifecycle_store(),
             memory_store=make_agent_memory_store(AGENT_MEMORY_PATH),
             dossier_store=make_dossier_store(DOSSIER_DRAFTS_PATH),
             engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),

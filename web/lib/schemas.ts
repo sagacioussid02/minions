@@ -129,6 +129,11 @@ export const ActivityEventSchema = z.object({
   run_id: z.string().nullable(),
   error: z.string().nullable(),
   payload: z.record(z.string(), z.unknown()).nullable(),
+  // RCA-2 R4: for job_dead/job_retrying rows, when a later job of the same
+  // kind and project first succeeded (the #415 recovery rule) — the row is
+  // history, not a current failure. Absent on producers that don't compute
+  // it (lib/queries.ts listRecentEvents does).
+  recovered_at: z.string().datetime().nullable().optional(),
 });
 export type ActivityEvent = z.infer<typeof ActivityEventSchema>;
 

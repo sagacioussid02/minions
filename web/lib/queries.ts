@@ -166,6 +166,12 @@ export async function listAgentProfiles(): Promise<AgentProfile[]> {
  * combinations seen in activity_log over the past 30 days*. This matches the
  * Python roster without needing to mirror the YAML over here. Agents that
  * never produced an event simply do not appear yet.
+ *
+ * RCA-2 R7: the synthesis is restricted to projects registered in
+ * tenant_projects for the tenant. History rows alone used to be enough to
+ * conjure a project pod (the alpha/beta/Demo ghosts); deleting those rows
+ * only suppressed the symptom. A project with history but no registry row
+ * no longer appears — registration is what makes a project.
  */
 export async function listActiveAgents(): Promise<AgentState[]> {
   const s = sql();
@@ -177,11 +183,21 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // jsonb payload->'agents' (an array of role strings). Union the three sources
   // and pick the freshest event per (project, role).
   const rows = (await s`
-    WITH all_events AS (
+    WITH registered_projects AS (
+      -- RCA-2 R7: the registry keys a project can be known by — the
+      -- tenant_projects slug and its manifest display name (history rows
+      -- were written against either). NULL project = shared bench, kept.
+      SELECT project AS key FROM tenant_projects WHERE tenant_id = ${tid}
+      UNION
+      SELECT manifest_json->>'name' AS key FROM tenant_projects
+      WHERE tenant_id = ${tid} AND manifest_json->>'name' IS NOT NULL
+    ),
+    all_events AS (
       SELECT project, role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT
         al.project,
@@ -198,17 +214,20 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       WHERE al.ts > NOW() - INTERVAL '30 days'
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
+        AND (al.project IS NULL OR al.project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
       FROM cost_log -- presence, not spend (see lib/runs.ts)
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
       UNION ALL
       -- team-presets: Site Sentry's checks are the UI Healthchecker seat's work.
       SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
     ),
     recent AS (
       SELECT
@@ -349,6 +368,11 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     -- Engineer-run PR this agent owns, actively in review ("reviewing" tier).
     -- awaiting_operator_merge_approval and later states are deliberately
     -- excluded — that reads as "blocked on operator", not "in review".
+    -- review_status is written only by the review loop, which stops
+    -- candidating a record once sync reconciles pr_state; a PR merged
+    -- outside the loop would otherwise leave its reviewer "reviewing"
+    -- forever (RCA-2 R1). Defer to the reconciled pr_state: only a PR
+    -- sync has not closed out (NULL or 'open') can be in review.
     LEFT JOIN LATERAL (
       SELECT er.decision_id, (er.payload->>'pr_number')::int AS pr_number, er.pr_url
       FROM engineer_runs er
@@ -356,6 +380,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         AND er.payload->>'owner_agent_id' = (r.role || '@' || COALESCE(r.project, 'shared'))
         AND er.payload->>'review_status' IN
           ('assigned', 'reviewing', 'changes_requested', 'creator_responded')
+        AND (er.pr_state IS NULL OR er.pr_state = 'open')
       ORDER BY er.completed_at DESC
       LIMIT 1
     ) reviewing ON TRUE
@@ -398,11 +423,19 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   const teams = await loadTeams(tid);
 
   const recentEventRows = (await s`
-    WITH agent_events AS (
+    WITH registered_projects AS (
+      -- RCA-2 R7: same registry restriction as the presence query above.
+      SELECT project AS key FROM tenant_projects WHERE tenant_id = ${tid}
+      UNION
+      SELECT manifest_json->>'name' AS key FROM tenant_projects
+      WHERE tenant_id = ${tid} AND manifest_json->>'name' IS NOT NULL
+    ),
+    agent_events AS (
       SELECT project, role, ts, event, decision_id, error, payload, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT
         al.project,
@@ -420,11 +453,13 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       WHERE al.ts > NOW() - INTERVAL '30 days'
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
+        AND (al.project IS NULL OR al.project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, payload, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
     ),
     ranked AS (
       SELECT
@@ -488,23 +523,13 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // Postgres + add SHARED_* roles, then union with the activity-derived data.
 
   // Tenant project manifests define pods even before their first activity.
-  // Founder projects may instead live in YAML, so retain their activity-based
-  // discovery as well.
-  const projectRows = (tenant.founder
-    ? await s`
-        SELECT DISTINCT project FROM (
-          SELECT COALESCE(manifest_json->>'name', project) AS project
-          FROM tenant_projects WHERE tenant_id = ${tid}
-          UNION ALL
-          SELECT project FROM decisions WHERE tenant_id = ${tid}
-          UNION ALL
-          SELECT project FROM activity_log WHERE tenant_id = ${tid}
-          UNION ALL
-          SELECT project FROM cost_log WHERE tenant_id = ${tid} -- presence, not spend (see lib/runs.ts)
-        ) all_projects
-        WHERE project IS NOT NULL AND project NOT IN ('p', '')
-      `
-    : await s`
+  // RCA-2 R7: the founder is a tenant like any other (decision D7) — the
+  // founder's projects come from tenant_projects too (PR 5 task 7 backfill
+  // registers the YAML portfolio there). The old founder branch unioned
+  // decisions/activity/cost history back in, which is exactly how history
+  // ghosts (alpha/beta/Demo) reappeared as pods after their rows were
+  // cleaned up by hand.
+  const projectRows = (await s`
         SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
         FROM tenant_projects WHERE tenant_id = ${tid}
       `) as Array<{ project: string | null }>;
@@ -552,7 +577,10 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // (e.g. the `pr_followup` synthetic agent the PR-followup sweep emits).
   // Their seats default to 1.
   for (const r of seated) {
-    if (!tenant.founder && r.project && !projects.includes(r.project)) continue;
+    // RCA-2 R7: unregistered projects never surface, founder included —
+    // the presence query already restricts rows to the registry, and this
+    // is the same rule at the merge step.
+    if (r.project && !projects.includes(r.project)) continue;
     const key = `${r.role}@${r.project ?? "shared"}`;
     if (configured.some((c) => `${c.role}@${c.project ?? "shared"}` === key)) {
       continue;
@@ -721,7 +749,22 @@ export async function listRecentEvents(opts: {
       al.crew,
       al.run_id,
       al.error,
-      al.payload
+      al.payload,
+      -- RCA-2 R4: the #415 recovery rule, shared with Home's needs-you
+      -- tile (lib/needs-you.ts) and the Jobs list's recovered_at
+      -- (lib/job-queries.ts): a job failure a later job of the same kind
+      -- and project has succeeded past is history, not a current failure.
+      -- Carrying the first such success's finish time lets the River
+      -- render the row as recovered instead of contradicting Home.
+      CASE WHEN al.event IN ('job_dead', 'job_retrying')
+            AND al.payload->>'kind' IS NOT NULL THEN (
+        SELECT MIN(s.finished_at) FROM jobs s
+        WHERE s.tenant_id = ${tid}
+          AND s.kind = al.payload->>'kind'
+          AND s.project IS NOT DISTINCT FROM al.project
+          AND s.status = 'succeeded'
+          AND s.finished_at > al.ts
+      ) END AS recovered_at
     FROM activity_log al
     LEFT JOIN decisions d ON d.id::text = al.decision_id AND d.tenant_id = ${tid}
     WHERE al.tenant_id = ${tid}
@@ -744,6 +787,7 @@ export async function listRecentEvents(opts: {
     run_id: string | null;
     error: string | null;
     payload: Record<string, unknown> | null;
+    recovered_at: Date | null;
   }>;
 
   return rows.map((r) => ({
@@ -758,6 +802,7 @@ export async function listRecentEvents(opts: {
     run_id: r.run_id,
     error: r.error,
     payload: r.payload,
+    recovered_at: r.recovered_at ? r.recovered_at.toISOString() : null,
   }));
 }
 

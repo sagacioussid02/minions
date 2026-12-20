@@ -278,6 +278,7 @@ def run_weekly_planning(
     run_store: RunStoreLike | None = None,
     settings_store: Any = None,
     sprint_audit_store: Any = None,
+    sprint_lifecycle_store: Any = None,
     settle_goal: Callable[[Manifest, int], Any] | None = None,
     clone_health_store: CloneHealthStoreLike | None = None,
 ) -> WeeklyPlanningReport:
@@ -773,6 +774,40 @@ def run_weekly_planning(
                     ),
                     path=activity_log_path,
                 )
+            # R8 shadow wiring: mirror this planning-path transition into
+            # SprintLifecycle (shadow only — the legacy counter + decision
+            # above remain the live behavior) and emit the structured
+            # shadow-comparison record as an activity entry an operator
+            # can read. Best-effort: a shadow failure never fails planning.
+            if sprint_lifecycle_store is not None and not dry_run:
+                try:
+                    from minions.sprints.planning_shadow import record_planning_shadow
+
+                    shadow_record = record_planning_shadow(
+                        sprint_store=sprint_lifecycle_store,
+                        decision_store=store,
+                        manifest=manifest,
+                        decision=decision,
+                        engineer_runs_store=engineer_runs_store,
+                    )
+                    append(
+                        ActivityEntry(
+                            timestamp=datetime.now(tz=UTC),
+                            event="sprint_shadow_compared",
+                            run_id=f"sprint-shadow-{decision.id}",
+                            crew="weekly_planning",
+                            project=manifest.name,
+                            decision_id=str(decision.id),
+                            agents=("manager",),
+                            tenant_id=manifest.tenant_id,
+                            extra=shadow_record.to_dict(),
+                        ),
+                        path=activity_log_path,
+                    )
+                except Exception:  # noqa: BLE001 — shadow is an observer, not a gate
+                    logger.warning(
+                        "sprint shadow comparison failed for %s", manifest.name, exc_info=True
+                    )
             outcomes.append(
                 PlanningOutcome(
                     project=name,

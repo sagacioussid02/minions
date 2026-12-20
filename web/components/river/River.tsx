@@ -194,8 +194,8 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
   // failed (epic #212).
   const missedRitual =
     event.event === "ritual_missed" ||
-    event.event === "job_dead" ||
-    event.event === "job_retrying" ||
+    // RCA-2 R4: a recovered job failure is history — no incident styling.
+    ((event.event === "job_dead" || event.event === "job_retrying") && !event.recovered_at) ||
     event.event === "llm_fallback" ||
     event.event === "llm_fallback_unconfigured" ||
     event.event === "notification_failed";
