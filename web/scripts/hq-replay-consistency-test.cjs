@@ -194,11 +194,11 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   };
   const sql = async (strings) => {
     const query = strings.join("?");
-    if (query.includes("WITH all_events")) {
+    if (query.includes("all_events AS")) {
       liveQuery = query;
       return [row];
     }
-    if (query.includes("WITH agent_events")) return [];
+    if (query.includes("agent_events AS")) return [];
     return [{ project: "demo-site" }];
   };
   const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });

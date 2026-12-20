@@ -55,6 +55,8 @@ function crewPage(tenant, jobsSeen, planning = []) {
       tenantRitualStates: async (_db, _tid, kind) => kind === 'weekly_planning' ? planning : [],
       describeRitualState: () => "waiting for you to add a launch brief",
       recentJobs: async (_db, tid) => { jobsSeen.push(tid); return []; },
+      // RCA-2 R6: the page also reads the whole-queue header counts.
+      jobQueueCounts: async () => ({ all: 0 }),
     },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
     "@/components/war-room/DeclareWarRoomForm": { DeclareWarRoomForm: marker("declare-war-room") },

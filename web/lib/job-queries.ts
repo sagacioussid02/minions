@@ -393,6 +393,55 @@ export function jobStatusCounts(jobs: JobRow[]): Record<string, number> {
 }
 
 /**
+ * Header counts over the tenant's WHOLE queue (RCA-2 R6), keyed like
+ * jobStatusCounts. The panel's list is a stitched window (pinned dead ∪
+ * latest 20) read by two statements at two instants; counting that
+ * window labelled window counts as queue totals, and the counts flapped
+ * between loads of an unchanged queue. One aggregate statement = every
+ * count taken at the same instant, over every job in the queue. The
+ * population matches recentJobs' (succeeded site checks stay out, as
+ * they do from the list), and each row is keyed by the same rule
+ * jobStatusKey applies (retrying / recovered / email_failed split out).
+ */
+export async function jobQueueCounts(
+  db: Sql,
+  tenantId: string,
+): Promise<Record<string, number>> {
+  const emailPattern = `%${EMAIL_FAILED_MARKER}%`;
+  const rows = (await db`
+    WITH keyed AS (
+      SELECT
+        CASE
+          WHEN j.status = 'pending' AND j.last_error IS NOT NULL THEN 'retrying'
+          WHEN j.status = 'dead' AND rec.first_success IS NOT NULL THEN 'recovered'
+          WHEN j.status = 'succeeded' AND COALESCE(j.outcome, '') LIKE ${emailPattern} THEN 'email_failed'
+          ELSE j.status
+        END AS key
+      FROM jobs j
+      LEFT JOIN LATERAL (
+        -- The #266 recovery fact, as recentJobs computes it per row.
+        SELECT MIN(s.finished_at) AS first_success
+        FROM jobs s
+        WHERE s.tenant_id = j.tenant_id
+          AND s.kind = j.kind
+          AND s.project IS NOT DISTINCT FROM j.project
+          AND s.status = 'succeeded'
+          AND s.finished_at > j.finished_at
+      ) rec ON j.status = 'dead'
+      WHERE j.tenant_id = ${tenantId}::uuid
+        AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
+    )
+    SELECT key, COUNT(*)::int AS n FROM keyed GROUP BY key
+  `) as Array<{ key: string; n: number }>;
+  const counts: Record<string, number> = { all: 0 };
+  for (const r of rows) {
+    counts[r.key] = Number(r.n);
+    counts.all = (counts.all ?? 0) + Number(r.n);
+  }
+  return counts;
+}
+
+/**
  * The note shown under a job: its outcome, or its error presented for
  * humans (#244) — `text` is the headline, `detail` the raw error for an
  * expandable view, `truncated` says the headline is a rewrite/shortening
