@@ -11,9 +11,9 @@ import roleTeams from "./generated/role-teams.json";
 type RoleEntry = { title: string; team: string };
 // The generated file carries a `_generated` provenance stamp (PR 5
 // task 8) alongside the role entries; it is not a role.
-const ROLES: Record<string, RoleEntry> = Object.fromEntries(
+const ROLES = Object.fromEntries(
   Object.entries(roleTeams).filter(([key]) => key !== "_generated"),
-);
+) as Record<string, RoleEntry>;
 
 export const SYSTEM_PROCESS_LABELS: Record<string, string> = {
   pr_review_loop: "PR review",
