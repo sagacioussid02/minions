@@ -65,7 +65,8 @@ test("reads are tenant scoped and keyed by sprint decision", async () => {
 
 test("the board and the project page show the verdict from the same rows", () => {
   const page = read("app/hq/sprint/page.tsx");
-  assert.match(page, /loadSprintAudits\(sql\(\), await getTenantId\(\), project\)/);
+  assert.match(page, /const tenantId = tenant\.tenant_id/);
+  assert.match(page, /loadSprintAudits\(sql\(\), tenantId, project\)/);
   assert.match(page, /initialAudits=\{audits\}/);
   const board = read("components/sprint/SprintBoard.tsx");
   assert.match(board, /<SprintAuditsProvider audits=\{initialAudits\}>/);

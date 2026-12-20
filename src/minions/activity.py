@@ -55,10 +55,18 @@ def _use_postgres() -> bool:
     if backend == "postgres":
         return True
     if backend == "json":
+        from minions.db.identity import log_store_fallback
+
+        log_store_fallback("activity", backend="jsonl", reason="explicit_json")
         return False
     from minions.db.connection import has_database_url
 
-    return has_database_url()
+    if has_database_url():
+        return True
+    from minions.db.identity import log_store_fallback
+
+    log_store_fallback("activity", backend="jsonl", reason="no_database_url")
+    return False
 
 
 # A crew_started event "expires" after this many seconds without a
@@ -98,6 +106,10 @@ Event = Literal[
     "site_down",
     "site_recovered",
     "deploy_check_failed",
+    # Site Sentry incidents (#532): a sustained failure opened an incident
+    # (work filed, crew dispatched) or the incident resolved itself.
+    "site_incident_opened",
+    "site_incident_resolved",
     # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
     "incident_opened",
     "incident_resolved",

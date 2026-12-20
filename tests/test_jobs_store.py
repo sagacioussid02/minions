@@ -323,6 +323,19 @@ def test_reschedule_moves_only_pending_jobs(store: Any) -> None:
     assert store.next_due(A, JobKind.WEEKLY_PLANNING, "b").run_at == T0 - timedelta(hours=2)
 
 
+def test_promote_matches_the_original_unclaimed_job_and_preserves_defer(store: Any) -> None:
+    pending = store.enqueue(_job())
+    assert store.reschedule_untouched(pending, T0 - timedelta(minutes=1))
+    assert not store.reschedule_untouched(pending, T0)
+    running = _claim_one(store)
+    assert running.id == pending.id
+    assert not store.reschedule_untouched(running, T0)
+    store.defer(running.id, T0, reason="wait", worker_id=running.claimed_by)
+    current = store.next_due(A, JobKind.WEEKLY_PLANNING, pending.project)
+    assert current is not None and current.attempts == 0
+    assert not store.reschedule_untouched(current, T0 - timedelta(minutes=1))
+
+
 def test_reads_are_filtered_by_tenant_kind_and_project(store: Any) -> None:
     store.enqueue(_job(tenant_id=A, project="p1"))
     store.enqueue(_job(tenant_id=A, project="p2", run_at=T0 - timedelta(hours=1)))

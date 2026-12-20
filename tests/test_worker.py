@@ -344,6 +344,24 @@ def test_planning_is_skipped_while_a_proposal_is_pending() -> None:
     assert calls == []
 
 
+def test_first_planning_defers_while_initial_analysis_is_active() -> None:
+    calls: list[tuple[list[str], str]] = []
+
+    def run(projects: list[str], source_job_id: str) -> Any:
+        calls.append((projects, source_job_id))
+        return SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")])
+
+    handler = make_planning_handler(
+        run_planning=run,
+        pending_proposal=lambda t, p: None,
+        already_planned=lambda job_id: False,
+        initial_analysis_pending=lambda t, p: True,
+    )
+    with pytest.raises(JobDeferredError, match="initial repo analysis"):
+        handler(_job(JobKind.WEEKLY_PLANNING))
+    assert calls == []
+
+
 def test_a_retry_does_not_plan_twice() -> None:
     handler, calls = _planning(planned=True)
     assert "already planned" in (handler(_job(JobKind.WEEKLY_PLANNING)) or "")

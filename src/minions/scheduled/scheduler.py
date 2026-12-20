@@ -17,6 +17,9 @@ enqueues follow-ups (A3).
 * **No planning while a sprint proposal is pending** (A11), **or while an
   approved sprint is still in flight** (#229): its execution or its PR isn't
   finished, and planning again would re-propose the same work.
+* **First planning follows analysis** (#541), not the dossier PR decision.
+  An active initial analysis gates planning. Once it ends, the crew can draft
+  from a verified dossier or use the existing repo-profile fallback on failure.
 * **Jobs this scheduler did not create are left alone.** Onboarding's
   run-now jobs share the ritual dedupe key, so the scheduler sees them as
   the active occurrence and adds nothing (A12). Only ``source=scheduler``
@@ -116,6 +119,10 @@ class ProjectInput:
     # dossier-at-onboarding D1: False when the project has no dossier draft
     # in any state. Defaults to True so a project is never analysed by accident.
     has_dossier: bool = True
+    # #533: the project has proposed a sprint at least once (pending or
+    # resolved). False means the next planning run is the first one, which
+    # is the one the dossier decision gates.
+    ever_proposed: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,19 @@ PENDING_PROPOSAL_SQL = """
 """
 PENDING_SPRINT_NUMBER_SQL = "COALESCE(sprint_number, NULLIF(payload->>'sprint_number', '')::int, 0)"
 
+# #533: what makes a decision a sprint proposal, for "has this project ever
+# proposed" — the pending definition (A11/#328) without the status filter,
+# so a resolved proposal counts too. Dossier asks carry none of these.
+EVER_PROPOSED_SQL = """
+    (sprint_number IS NOT NULL
+     OR payload->>'sprint_number' IS NOT NULL
+     OR structured_plan IS NOT NULL)
+    AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+"""
+
+ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
+_OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
+
 
 def describe_pending(sprint: int) -> str:
     return f"Sprint {sprint}" if sprint else "a sprint proposal"
@@ -215,12 +235,31 @@ def _is_ours(job: Job) -> bool:
     return job.payload.get("source") == SCHEDULER_SOURCE
 
 
+def finished_initial_analysis(store: JobStore, tenant_id: UUID, project: str) -> Job | None:
+    job = store.last_finished(tenant_id, JobKind.DOSSIER_ANALYSIS, project)
+    if job is None or (job.outcome or "").startswith("dossier analysis dry_run:"):
+        return None
+    return job
+
+
 def _ritual_due(store: JobStore, p: ProjectInput, kind: JobKind, cadence: timedelta) -> datetime:
     """When the next occurrence is due, before clamping to now."""
     last = store.last_finished(p.tenant_id, kind, p.project)
     due = (last.run_at if last is not None else p.created_at) + cadence
     if kind == JobKind.WEEKLY_PLANNING and p.last_proposal_resolved_at is not None:
         due = max(due, p.last_proposal_resolved_at + cadence)
+    if kind == JobKind.WEEKLY_PLANNING and not p.ever_proposed:
+        analysis = finished_initial_analysis(store, p.tenant_id, p.project)
+        if analysis is not None:
+            ready_at = analysis.finished_at or analysis.run_at
+            # A real planning pass (even one which produced no proposal) uses
+            # the ordinary cadence. A pass skipped by #540 did no planning.
+            if (
+                last is None
+                or last.outcome == _OLD_DOSSIER_SKIP
+                or (last.finished_at or last.run_at) < ready_at
+            ):
+                return ready_at
     return due
 
 
@@ -259,8 +298,8 @@ def _ensure(
             and active.status == JobStatus.PENDING
             and active.run_at > now
             and active.run_at != run_at
+            and store.reschedule_untouched(active, run_at)
         ):
-            store.reschedule(active.id, run_at)
             report.outcomes.append(
                 MaterializeOutcome(
                     tenant_id=tenant_id,
@@ -313,6 +352,13 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         blocker = planning_blocker(p)
+        if (
+            blocker is None
+            and not p.ever_proposed
+            and store.next_due(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project) is not None
+            and finished_initial_analysis(store, p.tenant_id, p.project) is None
+        ):
+            blocker = ANALYSIS_WAITING_REASON
         if blocker is not None:
             report.outcomes.append(
                 MaterializeOutcome(
@@ -612,6 +658,14 @@ def load_scheduler_inputs() -> SchedulerInputs:
             """
         )
         resolved = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+        cur.execute(
+            f"""
+            SELECT DISTINCT tenant_id, project
+            FROM decisions
+            WHERE {EVER_PROPOSED_SQL}
+            """
+        )
+        ever_proposed = {(r[0], r[1]) for r in cur.fetchall()}
         cur.execute(IN_FLIGHT_SPRINTS_SQL)
         in_flight = {(r[0], r[1]): int(r[2]) for r in cur.fetchall()}
         cur.execute(
@@ -728,6 +782,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 summary_through_at=summary_through.get((tenant_id, name)),
                 has_dossier=(tenant_id, name) in with_dossier,
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
+                ever_proposed=(tenant_id, name) in ever_proposed,
             )
         )
         if tenant_id not in tenant_ids:

@@ -21,6 +21,8 @@ import { SprintPipeline } from "@/components/sprint/SprintPipeline";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import { WarRoomChip } from "@/components/war-room/WarRoomChip";
 import { milestoneChip, roadmapLine } from "@/lib/plan-milestones";
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
+import { launchHeaderFor } from "@/lib/launch-state";
 import { warRoomPriorityOf } from "@/lib/war-room";
 import {
   type AgentState,
@@ -186,6 +188,7 @@ export function SprintBoard({
   initialWindow = "last_30d",
   initialAgents = [],
   initialAudits = {},
+  launchBriefProjects = [],
 }: {
   initial: Board;
   initialProject?: string | null;
@@ -193,6 +196,7 @@ export function SprintBoard({
   initialAgents?: AgentState[];
   // sprint-audit: the latest verdict per sprint decision (read server-side).
   initialAudits?: Record<string, SprintAuditView>;
+  launchBriefProjects?: string[];
 }) {
   // The URL is the single source of truth for navigation state — so views are
   // shareable, survive the 5s refetch/refresh, and the browser Back button
@@ -370,6 +374,7 @@ export function SprintBoard({
     <SprintAuditsProvider audits={initialAudits}>
     <ViewerIsFounder.Provider value={board.viewer_is_founder}>
       <div className="flex flex-col gap-4">
+        <LaunchBriefNotice projects={tab ? launchBriefProjects.filter((project) => project === tab) : launchBriefProjects} />
         {/* Condensed control bar: project tabs on the left; window, filters and
             the view toggle share one wrapping row on the right so the board sits
             higher up the page. */}
@@ -649,6 +654,9 @@ function SprintHeaderStrip({
         // card happens to come first. Mixing them showed one sprint's number
         // over another sprint's goal (#199).
         const goal = latestSprintGoal(projectCards, sprint);
+        // #533: no numbered sprint yet means the project is still launching;
+        // the header tells that story instead of a placeholder "Sprint ?".
+        const launch = sprint === undefined ? launchHeaderFor(projectCards) : null;
         const isActive = activeProject === project;
         return (
           <div
@@ -669,11 +677,11 @@ function SprintHeaderStrip({
                 {project}
               </span>
               <span className="ml-auto text-xs text-[var(--text-muted)]">
-                Sprint {sprint ?? "?"}
+                {sprint !== undefined ? `Sprint ${sprint}` : (launch?.label ?? "Setting up")}
               </span>
             </button>
             <div className="mt-1 line-clamp-2 text-xs text-[var(--text-muted)]">
-              {goal ?? "No structured sprint goal recorded yet."}
+              {goal ?? launch?.line ?? "No structured sprint goal recorded yet."}
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
               <Pill label={`${tasks.length} tasks`} tone="muted" />

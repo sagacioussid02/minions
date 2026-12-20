@@ -17,9 +17,12 @@ The operator console's Sentry page reads the latest sample per
 (project, check_path), 24h uptime/latency rollups, cert expiry, and the
 renewal reminders straight off those tables.
 
-No LLM. No GitHub writes. No Decisions. Cost: a handful of HTTP/TLS
-requests per project per tick. Failures are caught per-project so one
-down site never aborts the sweep.
+No LLM. No GitHub writes. Cost: a handful of HTTP/TLS requests per
+project per tick. Failures are caught per-project so one down site
+never aborts the sweep. When the caller wires ``incident_sync`` (#532),
+a sustained failure also becomes a site incident — the incident module
+files the crew's Decision + Task; this sweep only hands it the probe
+evidence.
 
 Multi-tenancy: rows are written under a single tenant resolved from
 ``MINIONS_FOUNDER_TENANT_ID`` (the founder's own portfolio — the same id
@@ -32,6 +35,7 @@ import logging
 import os
 import socket
 import ssl
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -184,6 +188,9 @@ class SiteSentryReport(BaseModel):
     persisted: bool
     outcomes: list[SiteSentryOutcome] = Field(default_factory=list)
     renewals: list[RenewalStatus] = Field(default_factory=list)
+    # #532: one note per incident lifecycle event this sweep (opened /
+    # resolved / escalated), "project: note". Empty when no sync was wired.
+    incident_notes: list[str] = Field(default_factory=list)
 
     @property
     def projects_probed(self) -> int:
@@ -311,12 +318,18 @@ def _persist_renewals(
                 )
 
 
+# #532: steps the site-incident lifecycle for one probed project.
+# (tenant_id, project, url, outcome, now) -> a note for the report, or None.
+IncidentSync = Callable[[str, str, str, "SiteSentryOutcome", datetime], str | None]
+
+
 def run_site_sentry(
     *,
     projects_dir: Path,
     dry_run: bool = True,
     projects: list[str] | None = None,
     scope: str = "all",
+    incident_sync: IncidentSync | None = None,
 ) -> SiteSentryReport:
     """Probe production URLs + mirror renewals; persist unless ``dry_run``.
 
@@ -374,6 +387,26 @@ def run_site_sentry(
         else:
             logger.warning("site-sentry: no database URL resolved — nothing persisted")
 
+    # #532: a sustained failure becomes an incident with crew work filed.
+    # Runs after the samples land so the incident never runs ahead of the
+    # evidence the console shows; a failing sync never breaks the sweep.
+    incident_notes: list[str] = []
+    if incident_sync is not None and not dry_run and do_health:
+        for outcome in outcomes:
+            if outcome.status != "probed" or not outcome.samples:
+                continue
+            manifest = manifests.get(outcome.project)
+            url = manifest.deploy.production_url if manifest else None
+            if not url:
+                continue
+            try:
+                note = incident_sync(tenant_id, outcome.project, url, outcome, started)
+            except Exception:  # noqa: BLE001 — one project's incident must not abort the sweep
+                logger.exception("site-sentry incident sync failed for %s", outcome.project)
+                continue
+            if note:
+                incident_notes.append(f"{outcome.project}: {note}")
+
     return SiteSentryReport(
         started_at=started.isoformat(),
         finished_at=datetime.now(tz=UTC).isoformat(),
@@ -381,4 +414,5 @@ def run_site_sentry(
         persisted=persisted,
         outcomes=outcomes,
         renewals=renewals,
+        incident_notes=incident_notes,
     )
