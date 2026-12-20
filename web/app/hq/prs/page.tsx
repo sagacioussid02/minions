@@ -8,8 +8,10 @@ export default async function OpenPrsPage() {
   const prs = await listOpenPrs();
   const now = Date.now();
   // #169: the heading counts what the sidebar counts — PRs on the
-  // project's own repo. Unverified references are still listed, marked.
-  const verified = prs.filter((pr) => pr.unverifiedReason === null).length;
+  // project's own repo. PR 5 task 1 adds the existence half: rows no
+  // sync has confirmed against GitHub don't count either. Unverified
+  // references are still listed, marked.
+  const verified = prs.filter((pr) => pr.unverifiedReason === null && pr.syncConfirmed).length;
   const unverified = prs.length - verified;
 
   return (
@@ -98,7 +100,33 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
         {pr.reviewStatus && <span>review: {pr.reviewStatus}</span>}
         {pr.ci && <span>CI: {pr.ci}</span>}
         {pr.branch && <span className="font-mono">{pr.branch}</span>}
+        {/* PR 5 task 1: GitHub's own review/check state, distinct from
+            the crew's local review workflow above. "No review yet" is
+            only truthful once a sync has actually read GitHub. */}
+        {pr.syncConfirmed &&
+          (pr.githubReview ? (
+            <span>GitHub review: {pr.githubReview.replace("_", " ")}</span>
+          ) : (
+            <span>No review yet</span>
+          ))}
+        {pr.githubChecks && <span>GitHub checks: {pr.githubChecks}</span>}
+        {pr.lastSyncedAt && <span>last synced: {age(pr.lastSyncedAt, now)}</span>}
       </div>
+      {!pr.syncConfirmed && (
+        <div className="mt-2 text-xs text-[var(--state-warn)]">
+          Not confirmed by sync — no sync has verified this PR exists on GitHub, so it
+          isn&apos;t counted as an open PR.
+        </div>
+      )}
+      {pr.syncConfirmed && pr.syncStale && (
+        <div className="mt-2 text-xs text-[var(--state-warn)]">
+          Sync is stale — this state is older than the freshness bound and may no longer
+          match GitHub.
+        </div>
+      )}
+      {pr.syncError && (
+        <div className="mt-2 text-xs text-[var(--state-warn)]">Sync: {pr.syncError}</div>
+      )}
       {unverified && (
         <div className="mt-2 text-xs text-[var(--state-warn)]">
           This reference {pr.unverifiedReason}. It isn&apos;t counted as an open PR.{" "}

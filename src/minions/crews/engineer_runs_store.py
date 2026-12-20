@@ -91,6 +91,18 @@ class EngineerRunRecord(BaseModel):
     # did (#233). HQ shows it on the card so a stale PR state never looks
     # current.
     sync_error: str | None = None
+    # One Source of Truth PR 5 task 1: GitHub's own review/check state for
+    # the PR, refreshed by the same sync that refreshes pr_state (GitHub
+    # owns review state; Minions owns approvals — the crew-local
+    # review_status below is the crew's workflow state, not GitHub's).
+    # None until a sync successfully reads them; HQ renders "No review
+    # yet" only from a synced gh_review_state, never from absence.
+    gh_review_state: str | None = None  # "approved" | "changes_requested" | "commented"
+    gh_check_conclusion: str | None = None  # worst check-run conclusion, or "pending"
+    # GitHub's updated_at for the PR as of the last applied sync result —
+    # the result's version. A sync result older than this is stale and
+    # must not overwrite the recorded state (out-of-order protection).
+    pr_github_updated_at: datetime | None = None
 
     # Populated by the PR follow-up sweep.
     ci_conclusion: str | None = (

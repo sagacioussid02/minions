@@ -85,14 +85,20 @@ test("the tenant loader reads the queue's pending planning and scrum rows", asyn
   assert.ok(rows.every((r) => r.runAt === "2026-12-14T23:53:00.000Z"));
 });
 
-test("the founder's upcoming rituals come from the drift-tested cron schedule", async () => {
-  const rows = await up.loadUpcomingRituals(async () => assert.fail("no queue reads for the founder"), { tenant_id: "f", founder: true }, NOW);
-  assert.deepEqual(plain(rows.map((r) => r.label).sort()), ["Scrum", "Sprint planning"]);
-  for (const r of rows) {
-    assert.equal(r.project, null);
-    assert.ok(r.runAt && new Date(r.runAt) > NOW, `${r.label} has a future run time`);
-    assert.match(r.when, /MST \(in /);
-  }
+test("the founder's upcoming rituals come from the jobs queue like every tenant's (PR 5 task 3)", async () => {
+  // The JSON-based founder display is removed: the founder tenant reads
+  // the queue with its own tenant_id, exactly like a tenant.
+  const kinds = [];
+  const db = async (strings, ...values) => {
+    const text = strings.join("?");
+    assert.match(text, /jobs\.status IN \('pending', 'running'\)/);
+    kinds.push(values[0]);
+    return [{ project: "demo-site", status: "pending", run_at: new Date("2026-12-14T23:53:00Z"), pending_sprint: null, in_flight_sprint: null }];
+  };
+  const rows = await up.loadUpcomingRituals(db, { tenant_id: "f", founder: true }, NOW);
+  assert.deepEqual(plain(kinds.sort()), ["scrum", "weekly_planning"]);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((r) => r.project === "demo-site"));
 });
 
 test("the upcoming list renders kind, project and time; an empty one says why", () => {

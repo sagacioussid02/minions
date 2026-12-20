@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from minions.generated_stamp import unstamped
 from minions.settings.model import (
     TRACKED_PATHS,
     Consent,
@@ -129,10 +130,12 @@ def test_every_merge_choice_has_words() -> None:
 #   open('web/lib/generated/project-settings.schema.json','w').write(json.dumps(json_schema(), indent=2, sort_keys=True)+'\n');
 #   open('web/lib/generated/project-settings-wording.json','w').write(json.dumps(w(), indent=2)+'\n')"
 def test_generated_schema_matches_the_model() -> None:
-    assert json.loads((GENERATED / "project-settings.schema.json").read_text()) == json_schema()
+    data = json.loads((GENERATED / "project-settings.schema.json").read_text())
+    assert data["_generated"]["generator"] == "minions.settings.model.json_schema"
+    assert unstamped(data) == json_schema()
 
 
 def test_generated_wording_matches() -> None:
-    assert (
-        json.loads((GENERATED / "project-settings-wording.json").read_text()) == wording_document()
-    )
+    data = json.loads((GENERATED / "project-settings-wording.json").read_text())
+    assert data["_generated"]["generator"] == "minions.settings.wording.wording_document"
+    assert unstamped(data) == wording_document()

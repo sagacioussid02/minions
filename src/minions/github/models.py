@@ -41,6 +41,10 @@ class PullRequest(BaseModel):
     merged: bool = False
     merged_at: str | None = None  # ISO 8601 string from GitHub
     closed_at: str | None = None
+    # GitHub's own last-modified stamp for the PR. PR sync (One Source of
+    # Truth PR 5 task 1) uses it as the sync result's version: a result
+    # older than the one already recorded must not overwrite newer state.
+    updated_at: str | None = None
     mergeable_state: str | None = None
     # The merge commit on the base branch once merged, and GitHub's node id
     # (needed to open a revert PR).

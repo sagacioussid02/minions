@@ -159,16 +159,34 @@ def _startup(ctx: typer.Context) -> None:
     authorizes — and then an unverified identity refuses startup:
     visible unavailability instead of an unverified writer.
     """
-    from minions.db.enforcement import StartupRefusedError, enforce_startup_identity
-    from minions.db.identity import observe_startup_identity
+    from minions.db.enforcement import (
+        StartupRefusedError,
+        emit_enforcement_alert,
+        enforce_startup_identity,
+    )
+    from minions.db.identity import observe_startup_identity, writer_stamp
 
     entry = f"cli:{ctx.invoked_subcommand or 'root'}"
-    observe_startup_identity(entry)
     try:
+        observe_startup_identity(entry)
         enforce_startup_identity(entry)
     except StartupRefusedError as e:
         rprint(f"[red]Refusing to start: {e}[/red]")
         raise typer.Exit(code=1) from e
+    except Exception as e:  # noqa: BLE001 — a failed startup still leaves a receipt
+        # PR 5 task 10: a startup that fails emits its receipt out-of-band
+        # via the PR 4 alert channel (stderr + webhook, never Postgres —
+        # the database may be exactly what's broken), then still fails.
+        stamp = writer_stamp()
+        emit_enforcement_alert(
+            "startup_failed",
+            entry=entry,
+            fleet=stamp.fleet,
+            commit=stamp.commit[:12],
+            db=stamp.db_label,
+            error=f"{type(e).__name__}: {e}"[:300],
+        )
+        raise
 
 
 @direction_app.command("draft")
@@ -1259,6 +1277,24 @@ def dossier_sync() -> None:
         engineer_runs_store=runs,
         learning_store=learning,
     )
+    # PR 5 task 1: reconcile dossier PRs against GitHub itself (external
+    # close/reopen/404), the half PR 2 reserved. Best effort — a GitHub
+    # outage leaves the local projection standing.
+    try:
+        from minions.dossiers.sync import SyncReport, sync_dossier_prs_with_github
+        from minions.models.manifest import load_active_manifests
+
+        founder_manifests = {
+            m.name: m for m in load_active_manifests(PROJECTS_DIR).values() if m.tenant_id is None
+        }
+        gh_report = sync_dossier_prs_with_github(
+            dossier_store=drafts,
+            manifests=founder_manifests,
+            open_github_client=lambda m: _open_github_client(m, required=False),
+        )
+        report = SyncReport(transitions=[*report.transitions, *gh_report.transitions])
+    except Exception as e:  # noqa: BLE001 — GitHub reconciliation never sinks the sync
+        rprint(f"[yellow]dossier GitHub reconciliation skipped: {e}[/yellow]")
     rprint(
         f"\n[bold]Dossier sync[/bold] — "
         f"merged {report.merged}, rejected {report.rejected}, "
@@ -3296,7 +3332,27 @@ def _question_outcomes(manifest: Manifest) -> list[Any]:
     tenant = manifest.tenant_id or os.environ.get("MINIONS_FOUNDER_TENANT_ID")
     if not tenant or not has_database_url():
         return []
-    return read_outcomes(str(tenant), manifest.name)
+    outcomes = read_outcomes(str(tenant), manifest.name)
+    # PR 5 task 4 execution guard: a settled question whose approval-time
+    # facts changed (e.g. its PR merged after the crew decided) is
+    # re-asked, never planned on. Guard failures are loud, never silent.
+    try:
+        from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+        from minions.questions import make_question_store
+        from minions.questions.service import guard_settled_questions
+
+        outcomes = guard_settled_questions(
+            outcomes,
+            store=make_question_store(QUESTIONS_PATH),
+            runs=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            decisions=_store(),
+        )
+    except Exception as e:  # noqa: BLE001 — planning continues, but never silently
+        rprint(
+            f"[yellow]question approval guard failed for {manifest.name}: {e!r} "
+            "— settled questions were NOT re-checked this pass[/yellow]"
+        )
+    return outcomes
 
 
 _CORRECTION_SOURCE = "question_override"
@@ -3394,6 +3450,7 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
         send=lambda subject, body: _question_send(tid, subject, body),
         record_turns=transcript_recorder(tid),
         corrections_for=_question_corrections,
+        runs_for=lambda q: make_engineer_runs_store(ENGINEER_RUNS_PATH),
     )
     return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
 

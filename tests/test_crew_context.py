@@ -14,6 +14,7 @@ from minions.crew_context.lines import CREW_WORDS
 from minions.crew_context.model import SECTION_ORDER, render
 from minions.crew_context.rules import ESCALATION, document
 from minions.direction.model import DirectionRecord, ProjectDirection
+from minions.generated_stamp import unstamped
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_manifest
 from minions.models.sprint_plan import StructuredSprintPlan
@@ -176,7 +177,9 @@ def test_the_web_copy_matches() -> None:
     # Regenerate with:
     #   PYTHONPATH=src python -c "import json; from minions.crew_context.rules import document as d;
     #   print(json.dumps(d(), indent=2))" > web/lib/generated/crew-context.json
-    assert json.loads(GENERATED.read_text()) == document()
+    data = json.loads(GENERATED.read_text())
+    assert data["_generated"]["generator"] == "minions.crew_context.rules.document"
+    assert unstamped(data) == document()
 
 
 def test_the_crew_wording_covers_every_setting_value() -> None:

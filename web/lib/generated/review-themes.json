@@ -35,5 +35,9 @@
       "theme": "security",
       "line": "Validate input and keep secrets and permissions tight."
     }
-  ]
+  ],
+  "_generated": {
+    "generator": "minions.learning.reviews.document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
+  }
 }

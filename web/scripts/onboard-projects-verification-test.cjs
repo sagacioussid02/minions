@@ -34,7 +34,7 @@ function setup({
     sqlCalls.push({ text: strings.join("?"), values });
     return [];
   };
-  const tp = compile("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql } });
+  const tp = compile("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql }, "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) }, });
 
   const answers = [];
   const steps = [];

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from minions.generated_stamp import unstamped
 from minions.models.roles import Role
 from minions.settings.model import ProjectSettings, TeamSettings, diff
 from minions.team.presets import LEADERSHIP_ROLES, SEATS
@@ -147,4 +148,6 @@ def test_the_web_copy_matches_the_seat_model() -> None:
     # Regenerate with:
     #   PYTHONPATH=src python -c "import json; from minions.team.seats import team_document as d;
     #   print(json.dumps(d(), indent=2))" > web/lib/generated/team-presets.json
-    assert json.loads(GENERATED.read_text()) == team_document()
+    data = json.loads(GENERATED.read_text())
+    assert data["_generated"]["generator"] == "minions.team.seats.team_document"
+    assert unstamped(data) == team_document()

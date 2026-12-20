@@ -126,11 +126,18 @@ export async function spendByDecision(tid: string, decisionIds: string[]): Promi
 /** Today's spend per (project, role), keyed `${project ?? ""}|${role}`. */
 export async function roleSpendToday(tid: string): Promise<Map<string, number>> {
   const s = sql();
+  const { dayStart } = spendWindowBounds(new Date());
   const rows = (await s`
-    SELECT project, role, SUM(cost_usd)::float8 AS cost_usd
-    FROM cost_log
-    WHERE ts >= DATE_TRUNC('day', NOW()) AND tenant_id = ${tid}
-    GROUP BY project, role
+    SELECT c.project, c.role, SUM(c.cost_usd)::float8 AS cost_usd
+    FROM cost_log c
+    WHERE c.ts >= ${dayStart.toISOString()}::timestamptz AND c.tenant_id = ${tid}
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
+    GROUP BY c.project, c.role
   `) as Array<{ project: string | null; role: string | null; cost_usd: number }>;
   const out = new Map<string, number>();
   for (const r of rows) out.set(roleKey(r.project, r.role), num(r.cost_usd));
@@ -142,24 +149,63 @@ export function roleKey(project: string | null | undefined, role: string | null 
 }
 
 /**
+ * THE canonical ledger definition (One Source of Truth PR 5 task 5) —
+ * the one spend definition every surface uses, mirrored from
+ * src/minions/cost.py:
+ *   * Reporting timezone UTC; day = UTC calendar day; week = Monday
+ *     00:00 UTC to the next Monday. Bounds are computed once, here, in
+ *     JS and bound as parameters — never re-derived per query with
+ *     database-session timezones (one cause of the same tenant's
+ *     lifetimes reading as three different value sets in one day).
+ *   * Totals sum EFFECTIVE entries only: an estimate superseded by a
+ *     final (payload supersedes -> entry_id) is excluded — the final
+ *     replaces it, never both; corrections are new entries carrying a
+ *     signed delta and count at face value.
+ *   * Totals reconcile pre-rounding; rounding happens at display only.
+ * The SQL predicate for "effective" is inlined in each query below
+ * (the Neon template tag binds values, not fragments).
+ */
+export function spendWindowBounds(asOf: Date): { dayStart: Date; weekStart: Date } {
+  const dayStart = new Date(
+    Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate()),
+  );
+  const weekStart = new Date(dayStart);
+  weekStart.setUTCDate(dayStart.getUTCDate() - ((dayStart.getUTCDay() + 6) % 7));
+  return { dayStart, weekStart };
+}
+
+/**
  * The tenant's spend totals, weekly budget and sandbox limits in one
  * snapshot, so the week total and the per-project figures beside it can never
- * come from different moments.
+ * come from different moments. With `asOf`, the same definition evaluated
+ * at a past moment (Replay) — the as-of path is this function, not a
+ * second implementation (PR 5 task 5).
  */
-export async function tenantSpendSnapshot(tid: string): Promise<TenantSpendSnapshot> {
+export async function tenantSpendSnapshot(
+  tid: string,
+  asOf: Date | null = null,
+): Promise<TenantSpendSnapshot> {
   const s = sql();
+  const { dayStart, weekStart } = spendWindowBounds(asOf ?? new Date());
   const rows = (await s`
     WITH cost_totals AS (
       SELECT
-        COALESCE(SUM(cost_usd) FILTER (
-          WHERE ts >= DATE_TRUNC('day', NOW())
+        COALESCE(SUM(c.cost_usd) FILTER (
+          WHERE c.ts >= ${dayStart.toISOString()}::timestamptz
         ), 0)::float8 AS today_usd,
-        COALESCE(SUM(cost_usd) FILTER (
-          WHERE ts >= DATE_TRUNC('week', NOW())
+        COALESCE(SUM(c.cost_usd) FILTER (
+          WHERE c.ts >= ${weekStart.toISOString()}::timestamptz
         ), 0)::float8 AS week_to_date_usd,
-        COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
-      FROM cost_log
-      WHERE tenant_id = ${tid}
+        COALESCE(SUM(c.cost_usd), 0)::float8 AS lifetime_usd
+      FROM cost_log c
+      WHERE c.tenant_id = ${tid}
+        AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
     ),
     weekly_budget AS (
       SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS budget_usd
@@ -179,6 +225,13 @@ export async function tenantSpendSnapshot(tid: string): Promise<TenantSpendSnaps
       LEFT JOIN cost_log c
         ON c.tenant_id = ${tid}
         AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
+        AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
       WHERE tp.tenant_id = ${tid}
         AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
       GROUP BY tp.project, tp.manifest_json
@@ -225,6 +278,13 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
       ON c.tenant_id = ${tid}
       AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
       AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+      -- Canonical ledger (PR 5 task 5): superseded estimates never count.
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
     WHERE tp.tenant_id = ${tid}
       AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
     GROUP BY tp.project, tp.manifest_json

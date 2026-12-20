@@ -6,6 +6,7 @@
 
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
+import { writerStamp } from "./writer-stamp";
 
 /**
  * Approve a pending decision owned by the caller's tenant. Returns false
@@ -19,16 +20,14 @@ export async function approveDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'approved',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"approved"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "approved via operator console"}::text)
-      )
+    SET status = 'approved', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"approved"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "approved via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'
@@ -49,16 +48,14 @@ export async function rejectDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'rejected',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"rejected"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "rejected via operator console"}::text)
-      )
+    SET status = 'rejected', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"rejected"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "rejected via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'

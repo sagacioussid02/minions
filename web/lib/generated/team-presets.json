@@ -125,5 +125,9 @@
     "manager": "principal_engineer",
     "security": "principal_engineer",
     "ui_healthchecker": null
+  },
+  "_generated": {
+    "generator": "minions.team.seats.team_document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
   }
 }

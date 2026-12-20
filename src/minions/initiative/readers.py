@@ -33,6 +33,8 @@ def health_samples_reader(tenant_id: str, project: str) -> Callable[[], list[Hea
                 "SELECT id::text, check_path, ts, ok, status_code, error "
                 "FROM site_health_samples "
                 "WHERE tenant_id = %s AND project = %s AND ts > NOW() - %s "
+                # PR 5 task 6: quarantined (demo-seed) rows are not observations.
+                "AND quarantined_at IS NULL "
                 "ORDER BY ts",
                 (tenant_id, project, HEALTH_LOOKBACK),
             )

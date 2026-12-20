@@ -39,7 +39,7 @@ const recordingSql = async (strings, ...values) => {
   dbCalls.push({ text: strings.join("?"), values });
   return [];
 };
-const onboarding = load("lib/onboarding.ts", { "./db": { sql: () => recordingSql } });
+const onboarding = load("lib/onboarding.ts", { "./db": { sql: () => recordingSql }, "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) }, });
 
 test("the steps in order, each with its fixed rank", () => {
   assert.deepEqual(
@@ -118,8 +118,12 @@ test("saveOnboardingStep writes a monotonic upsert ranked by the same table", as
   assert.equal(values[0], "tenant-1");
   assert.equal(values[1], "repos");
   assert.equal(values[2], JSON.stringify({ installation_id: 42 }));
+  // The write carries the writer stamp (PR 5 task 10).
+  assert.equal(values[3], "web");
+  assert.equal(typeof values[4], "string");
+  assert.equal(typeof values[5], "string");
   // The rank table the SQL reads is SQL_RANKS, legacy names included.
-  assert.equal(values[3], JSON.stringify(onboarding.SQL_RANKS));
+  assert.equal(values[6], JSON.stringify(onboarding.SQL_RANKS));
 });
 
 test("saveProjectAnswers writes one project's slice and leaves the others", async () => {

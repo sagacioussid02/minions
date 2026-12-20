@@ -21,7 +21,8 @@ import {
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { getCurrentTenant, getTenantId } from "./tenant";
-import { loadTeams, tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
+import { loadTeams } from "./queries";
+import { tenantSpendSnapshot } from "./runs";
 import { configuredAgentRoster } from "./roster";
 import { rowsOnSeats } from "./team";
 
@@ -342,26 +343,20 @@ export async function activityTimeRange(): Promise<{
 }
 
 export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
-  const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
-    SELECT
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd,
-      COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
-    FROM cost_log
-    WHERE tenant_id = ${tid}
-      AND ts <= ${asOf}::timestamptz
-  `) as Array<{ today_usd: number; week_to_date_usd: number; lifetime_usd: number }>;
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
-  const weekCap = await tenantWeeklyBudget(tid);
-  const sandboxLimits = await tenantSandboxLimits(tid, asOf);
+  // PR 5 task 5: the as-of path IS the canonical snapshot evaluated at
+  // the cutoff — one spend definition for Home and Replay, so the two
+  // agree for the same tenant/window/as-of by construction. (This
+  // replaced a second SQL implementation with its own week window and
+  // its own budget fallback.)
+  const row = await tenantSpendSnapshot(tid, asOf);
+  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : null;
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
     lifetime_usd: row.lifetime_usd,
     week_cap_usd: weekCap,
-    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
-    sandbox_limits: sandboxLimits,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
+    sandbox_limits: row.sandbox_limits,
   };
 }

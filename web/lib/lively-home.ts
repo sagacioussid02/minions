@@ -41,7 +41,7 @@ export type AwayDigest = {
   /** Site checks actually verified, of the declared total (#309 headline). */
   health: { verified: number; failing: number; unverified: number; total: number };
   /** Spend this week against the cap, from costSummary(). */
-  spend: { weekUsd: number; capUsd: number; fraction: number };
+  spend: { weekUsd: number; capUsd: number | null; fraction: number | null };
   /** Id of the newest event at or before the watermark, for the feed divider. */
   watermarkEventId: number | null;
 };
@@ -114,7 +114,7 @@ export function digestSince(
     spend: {
       weekUsd: cost.week_to_date_usd,
       capUsd: cost.week_cap_usd,
-      fraction: cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0,
+      fraction: cost.week_cap_usd ? cost.week_to_date_usd / cost.week_cap_usd : null,
     },
     watermarkEventId,
   };

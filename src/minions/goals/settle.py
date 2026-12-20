@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from minions.direction.model import has_date
 from minions.models.question import LIVE_STATUSES, QuestionRecord, QuestionStatus
+from minions.questions.view import capture_approval_revision
 from minions.settings.model import Intent
 
 GoalSource = Literal["owner", "confirmed", "unconfirmed"]
@@ -324,6 +325,9 @@ def goal_for_planning(
     q.status = QuestionStatus.DECIDED
     q.decision = goal
     q.decided_by = "crew"
+    # PR 5 task 4: freeze the approval revision at settle time.
+    q.approval_stale_reason = None
+    capture_approval_revision(q)
     q.decision_rationale = "Not confirmed: chosen by the CTO, PO and PE"
     q.meeting_run_id = run_id
     q.meeting_at = now

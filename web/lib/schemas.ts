@@ -138,8 +138,10 @@ export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
   lifetime_usd: z.number(),
-  week_cap_usd: z.number(),
-  fraction_of_week_cap: z.number(),
+  // PR 5 task 5: null = no manifest budget set (honest absence; the
+  // env/hardcoded weekly-cap fallbacks are gone).
+  week_cap_usd: z.number().nullable(),
+  fraction_of_week_cap: z.number().nullable(),
   sandbox_limits: z.array(z.object({
     project: z.string(),
     limit_usd: z.number(),
@@ -168,6 +170,17 @@ export const QuestionSchema = z.object({
   direction_id: z.string().nullable().optional(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
+  // PR 5 task 4: the reference (repo + number) stored on the question,
+  // and the CURRENT live view resolved at read from the owning records
+  // — never a fact copied into the question's payload. When the
+  // reference can't be resolved, related_reference_unavailable says so
+  // explicitly instead of the display falling back to a stale copy.
+  related_pr_repo: z.string().nullable().optional(),
+  related_pr_number: z.number().nullable().optional(),
+  related_pr_state: z.string().nullable().optional(),
+  related_pr_title: z.string().nullable().optional(),
+  related_decision_status: z.string().nullable().optional(),
+  related_reference_unavailable: z.boolean().optional(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
