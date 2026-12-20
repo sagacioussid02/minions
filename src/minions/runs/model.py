@@ -80,6 +80,13 @@ class Run(BaseModel):
     failure: Failure | None = None
     attempts: int = Field(default=0, ge=0)
     heartbeat_at: datetime | None = None
+    # Writer stamps (One Source of Truth PR 1, design D3): which fleet wrote
+    # this record, from which deployment commit, into which database. The
+    # stores fill them on first save (migration 0051); None on records
+    # written before the stamps existed.
+    writer_fleet: str | None = None
+    writer_commit: str | None = None
+    writer_db: str | None = None
     created_at: datetime = Field(default_factory=_now)
     started_at: datetime | None = None
     finished_at: datetime | None = None

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 
 from minions.db.connection import has_database_url
+from minions.db.identity import log_store_fallback
 from minions.models.transcript import CrewTranscriptMessage
 
 
@@ -26,6 +27,7 @@ def make_transcript_store(json_path: Path) -> TranscriptStoreLike:
     if backend == "json":
         from minions.transcripts.store import TranscriptStore
 
+        log_store_fallback("transcripts", backend="json", reason="explicit_json")
         return TranscriptStore(json_path)
     if has_database_url():
         from minions.transcripts.store_postgres import PostgresTranscriptStore
@@ -33,4 +35,5 @@ def make_transcript_store(json_path: Path) -> TranscriptStoreLike:
         return PostgresTranscriptStore()
     from minions.transcripts.store import TranscriptStore
 
+    log_store_fallback("transcripts", backend="json", reason="no_database_url")
     return TranscriptStore(json_path)

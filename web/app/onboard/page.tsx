@@ -120,7 +120,8 @@ export default async function OnboardPage({
       />
     );
   }
-  const repos = await listInstallationRepos(installationId).catch(() => []);
+  // A failed lookup is not evidence that this installation has no repos.
+  const repos = await listInstallationRepos(installationId).catch(() => "unavailable" as const);
   const selected = ((payload.repos as PickedRepo[] | undefined) ?? []).map((r) => r.full_name);
   return (
     <StepRepos
