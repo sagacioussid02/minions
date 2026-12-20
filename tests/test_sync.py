@@ -443,7 +443,10 @@ def test_seed_a_phantom_never_survives_sync(tmp_path: Path) -> None:
 def test_sync_skips_url_repo_mismatch_without_fetching(tmp_path: Path) -> None:
     """The row's pr_url names another repo: sync must not look the number
     up in the manifest's repo (it could 'confirm' a different project's
-    PR). The mismatch becomes the row's sync_error."""
+    PR). The mismatch becomes the row's sync_error — and, being a stable
+    fact about the row, it is terminal like a 404 (RCA-2 R3): the row
+    takes the nonexistent state and is never retried, instead of
+    erroring on every pass (and failing the tenant's pr_sync job)."""
     store = EngineerRunStore(tmp_path / "runs.json")
     _saved_record(
         store,
@@ -463,11 +466,24 @@ def test_sync_skips_url_repo_mismatch_without_fetching(tmp_path: Path) -> None:
         manifests={"p": _make_manifest()},
     )
     assert fetched == []
-    assert report.errors == 1
+    assert report.errors == 0  # resolved terminally — not an error outcome
+    assert report.outcomes[0].after == "nonexistent"
     after = store.get("wrong-repo")
     assert after is not None
-    assert after.pr_state is None  # untouched — never synced
+    assert after.pr_state == "nonexistent"
     assert after.sync_error is not None and "other/project" in after.sync_error
+    assert after.last_synced_at is not None
+
+    # Second pass: terminal — the row is skipped entirely, no outcome,
+    # no error, no fetch.
+    report2 = sync_pr_status(
+        store=store,
+        open_github_client=lambda m: _client(handler),
+        manifests={"p": _make_manifest()},
+    )
+    assert report2.outcomes == []
+    assert report2.errors == 0
+    assert fetched == []
 
 
 def test_sync_ignores_stale_result_older_than_recorded(tmp_path: Path) -> None:

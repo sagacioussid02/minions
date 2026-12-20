@@ -46,6 +46,25 @@ def get_log_path() -> Path:
     return _log_path_override or DEFAULT_LOG_PATH
 
 
+def _guard_exception_fallback() -> None:
+    """Route a Postgres *failure's* JSONL diversion through the guard (R5).
+
+    The selection-time fallback in :func:`_use_postgres` already goes
+    through ``guard_store_fallback``; the exception paths in ``append`` /
+    ``read_events`` / ``read_log`` did not — a transient DB error silently
+    diverted activity writes and reads to a per-process JSONL file even
+    with enforcement on, a fallback that would have survived the PR 4
+    flip. Routing it through the guard makes enforcement fail loud
+    (:class:`StoreUnavailableError`) instead; in observe mode the guard
+    only logs and the diversion proceeds as before. The guard's reason
+    vocabulary has one store-unavailable value; the actual exception is
+    preserved in the caller's debug log line.
+    """
+    from minions.db.enforcement import guard_store_fallback
+
+    guard_store_fallback("activity", backend="jsonl", reason="no_database_url")
+
+
 def _use_postgres() -> bool:
     if _force_jsonl:
         return False
@@ -210,6 +229,7 @@ def append(entry: ActivityEntry, *, path: Path | None = None) -> None:
             _pg_append(entry)
             return
         except Exception as e:  # noqa: BLE001 — observability never crashes work
+            _guard_exception_fallback()
             logger.debug("activity.append pg failed, falling back to JSONL: %s", e)
     p = _log_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +275,7 @@ def read_events(
         try:
             return _pg_read_events(wanted, project=project, tenant_id=tenant_id)
         except Exception as e:  # noqa: BLE001
+            _guard_exception_fallback()
             logger.debug("activity.read_events pg failed, falling back to JSONL: %s", e)
     return [
         e
@@ -270,6 +291,7 @@ def read_log(path: Path | None = None) -> list[ActivityEntry]:
         try:
             return _pg_read_log()
         except Exception as e:  # noqa: BLE001
+            _guard_exception_fallback()
             logger.debug("activity.read_log pg failed, falling back to JSONL: %s", e)
     p = _log_path(path)
     if not p.exists():

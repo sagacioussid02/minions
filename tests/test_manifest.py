@@ -146,3 +146,29 @@ def test_load_active_manifests_tolerates_tenant_load_failure(
 
     manifests = load_active_manifests(REPO_ROOT / "projects")
     assert "Demo" in manifests
+
+
+def test_load_active_manifests_reraises_tenant_failure_under_enforcement(
+    monkeypatch: "pytest.MonkeyPatch",
+) -> None:
+    """Enforcement on: the tenant-load swallow becomes a silent-divergence
+    channel (RCA-2 R3) — every tenant manifest vanishes and downstream
+    sweeps report 'manifest not found' instead of the real cause. The
+    failure must re-raise; observe mode (previous test) still tolerates."""
+    import minions.config.portfolio_per_tenant as tenant_mod
+    from minions.db.enforcement import reset_enforcement
+
+    def _raise():
+        raise RuntimeError("no db configured")
+
+    monkeypatch.setattr(tenant_mod, "load_tenant_manifests", _raise)
+    monkeypatch.setenv("MINIONS_ENFORCE_SOURCE_OF_TRUTH", "1")
+    reset_enforcement()
+    try:
+        with pytest.raises(RuntimeError, match="no db configured"):
+            load_active_manifests(REPO_ROOT / "projects")
+    finally:
+        # Remove the env var BEFORE the last cache reset, or the next
+        # enforcement_enabled() call re-caches True and poisons later tests.
+        monkeypatch.delenv("MINIONS_ENFORCE_SOURCE_OF_TRUTH", raising=False)
+        reset_enforcement()
