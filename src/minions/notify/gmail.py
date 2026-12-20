@@ -37,12 +37,46 @@ from minions.models.decision import Decision
 
 logger = logging.getLogger(__name__)
 
+_HINTS = {
+    "login": (
+        ". Check the App Password was generated for the sending address "
+        "(MINIONS_OWNER_EMAIL or the portfolio owner)."
+    ),
+}
+
+
+def _auth_reply(e: smtplib.SMTPAuthenticationError) -> str:
+    """Gmail's reply code and first line, e.g. ``535 5.7.8 Username and
+    Password not accepted``. It never contains the credentials."""
+    raw = e.smtp_error
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    first = text.splitlines()[0].strip() if text.strip() else ""
+    first = first.removesuffix(". For more information, go to").rstrip(" .,")
+    return f"{e.smtp_code} {first}".strip()
+
+
+class _DroppedConnectionError(Exception):
+    """The SMTP connection dropped before the server accepted the message.
+
+    Carries the step that was in flight (``connect`` or ``login``). Only
+    raised for drops at those steps: the server provably never took the
+    message, so retrying on the other submission port cannot send a
+    duplicate. A drop at ``send`` is NOT wrapped — the server may have
+    accepted the message before the connection died.
+    """
+
+    def __init__(self, stage: str, error: BaseException) -> None:
+        super().__init__(stage, error)
+        self.stage = stage
+        self.error = error
+
 
 class GmailNotifier:
     """Sends approval and resolution emails via Gmail SMTP."""
 
     SMTP_HOST = "smtp.gmail.com"
-    SMTP_PORT = 465  # SSL
+    SMTP_PORT = 465  # implicit TLS
+    SMTP_SUBMISSION_PORT = 587  # STARTTLS — tried when 465 drops pre-acceptance
 
     def __init__(
         self,
@@ -104,15 +138,92 @@ class GmailNotifier:
             self._smtp_send(msg)
             return
         try:
-            with smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT) as server:
-                server.login(self.smtp_user, self.smtp_password)
+            self._deliver(msg, implicit_tls=True)
+        except _DroppedConnectionError as first:
+            # A real drop before acceptance (network, middlebox): the other
+            # Gmail submission port is a different path, so retry there once.
+            # It cannot deliver twice. (The #312 drops "at login" on both
+            # ports were Gmail's 535 masked by smtplib; see ``_login``.)
+            try:
+                self._deliver(msg, implicit_tls=False)
+            except _DroppedConnectionError as second:
+                raise RuntimeError(
+                    f"Gmail SMTP failed at {first.stage} "
+                    f"({type(first.error).__name__}: {first.error}) — and the retry "
+                    f"on port {self.SMTP_SUBMISSION_PORT} was also dropped at "
+                    f"{second.stage} ({type(second.error).__name__}: {second.error})"
+                    f"{_HINTS.get(first.stage, '')}"
+                ) from first.error
+
+    def _deliver(self, msg: MIMEMultipart, *, implicit_tls: bool) -> None:
+        """One delivery attempt on one submission port.
+
+        Raises ``_DroppedConnectionError`` when the connection dies at connect or
+        login (message provably not accepted); every other failure is a
+        ``RuntimeError`` naming the step, as before.
+        """
+        stage = "connect"
+        session: smtplib.SMTP  # SMTP_SSL is a subclass
+        try:
+            if implicit_tls:
+                session = smtplib.SMTP_SSL(self.SMTP_HOST, self.SMTP_PORT, timeout=30)
+            else:
+                session = smtplib.SMTP(self.SMTP_HOST, self.SMTP_SUBMISSION_PORT, timeout=30)
+            with session as server:
+                if not implicit_tls:
+                    server.starttls()
+                    server.ehlo()
+                stage = "login"
+                self._login(server)
+                stage = "send"
                 server.send_message(msg)
         except smtplib.SMTPAuthenticationError as e:
             raise RuntimeError(
-                "Gmail SMTP auth failed — check that the App Password is correct and "
-                "2FA is enabled on the account. Generate a new one at "
+                f"Gmail SMTP auth failed: Gmail rejected the sign-in ({_auth_reply(e)}). "
+                "The App Password in MINIONS_SECRET_GMAIL_APP_PASSWORD must belong to the "
+                "sending address (MINIONS_OWNER_EMAIL or the portfolio owner), with "
+                "2-Step Verification on. Generate a new one for that account at "
                 "https://myaccount.google.com/apppasswords."
             ) from e
+        except smtplib.SMTPServerDisconnected as e:
+            if stage in ("connect", "login"):
+                raise _DroppedConnectionError(stage, e) from e
+            raise RuntimeError(
+                f"Gmail SMTP failed at {stage} ({type(e).__name__}: {e}){_HINTS.get(stage, '')}"
+            ) from e
+        except (smtplib.SMTPException, OSError) as e:
+            # A socket-level failure (reset, TLS handshake killed by a
+            # middlebox) before acceptance is the same dropped-connection
+            # family as SMTPServerDisconnected. An SMTP reply (a refusal with
+            # a code) is not — the other port would get the same answer.
+            if isinstance(e, OSError) and stage in ("connect", "login"):
+                raise _DroppedConnectionError(stage, e) from e
+            # Name the step, so a dropped connection says whether Gmail refused
+            # the account (login) or the message (send). Never the password.
+            raise RuntimeError(
+                f"Gmail SMTP failed at {stage} ({type(e).__name__}: {e}){_HINTS.get(stage, '')}"
+            ) from e
+
+    def _login(self, server: smtplib.SMTP) -> None:
+        """Sign in with one auth mechanism, so a refusal is reported as one.
+
+        #312: Gmail answers bad credentials with ``535 5.7.8 Username and
+        Password not accepted`` and then closes the connection. ``smtplib``'s
+        ``login()`` takes a 535 as "try the next mechanism" (PLAIN, then
+        LOGIN), sends it down the closed socket and raises
+        ``SMTPServerDisconnected`` — so a wrong App Password read as a
+        network drop on both ports. Offering only one mechanism lets the 535
+        surface as ``SMTPAuthenticationError``.
+        """
+        server.ehlo_or_helo_if_needed()
+        features = getattr(server, "esmtp_features", None)
+        if isinstance(features, dict):
+            advertised = str(features.get("auth", "")).upper().split()
+            for mechanism in ("PLAIN", "LOGIN"):
+                if mechanism in advertised:
+                    features["auth"] = mechanism
+                    break
+        server.login(self.smtp_user, self.smtp_password)
 
     def _compose_approval(
         self, decision: Decision, approve_token: str, reject_token: str

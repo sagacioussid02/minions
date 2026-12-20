@@ -181,7 +181,10 @@ def _run_llm(
         portfolio=portfolio,
         cadence="v0_frugal",
     )
-    auditor = make_crewai_agent(auditor_min, api_key=api_key)
+    from minions.crew_context.runtime import for_run
+
+    with for_run(decision.project):  # the auditor is shared; it reads this project's context
+        auditor = make_crewai_agent(auditor_min, api_key=api_key)
 
     diff_block = _render_diff(files)
     description = textwrap.dedent(
