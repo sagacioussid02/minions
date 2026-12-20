@@ -52,6 +52,9 @@ Fetch = Callable[[str, float], SafeResponse]
 Persist = Callable[[str, list[SiteSentryOutcome], datetime], None]
 # After each probe: update the alert (D5). Returns a note for the outcome line.
 OnProbe = Callable[[UUID, str, str, SiteSentryOutcome, datetime], str | None]
+# After each probe: step the site-incident lifecycle (#532) — a sustained
+# failure files crew work, a sustained recovery resolves it. Same shape.
+OnIncident = OnProbe
 
 
 class ManifestNotLoadedError(Exception):
@@ -84,6 +87,7 @@ def run_tenant_site_sentry(
     fetch: Fetch | None = None,
     persist: Persist = _persist_samples,
     on_probe: OnProbe | None = None,
+    on_incident: OnIncident | None = None,
     now: datetime | None = None,
 ) -> str:
     """Run one tick for ``project`` (the ``tenant_projects`` slug). Returns
@@ -140,6 +144,10 @@ def run_tenant_site_sentry(
         alert = on_probe(tenant_id, project, url, outcome, at)
         if alert:
             notes.append(alert)
+    if on_incident is not None and outcome.samples:
+        incident = on_incident(tenant_id, project, url, outcome, at)
+        if incident:
+            notes.append(incident)
     return "; ".join(notes)
 
 

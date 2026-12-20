@@ -650,6 +650,17 @@ export type HeadlineCounters = z.infer<typeof HeadlineCountersSchema>;
 
 // ---------- Site Sentry ----------
 
+// A check's site incident (#532): Site Sentry files crew work when a
+// check fails twice in a row and resolves it when the check passes
+// twice in a row. null when the check has no incident on record.
+export const SiteIncidentSchema = z.object({
+  state: z.enum(["open", "resolved"]),
+  opened_at: z.string(),
+  resolved_at: z.string().nullable(),
+  decision_id: z.string().nullable(),
+});
+export type SiteIncident = z.infer<typeof SiteIncidentSchema>;
+
 export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
   // Display label from the manifest declaration ("Guest auth"); null → path.
@@ -669,6 +680,7 @@ export const SiteHealthCheckSchema = z.object({
   p99_ms_24h: z.number(),
   uptime_24h: z.number(),
   samples_24h: z.number(),
+  incident: SiteIncidentSchema.nullable(),
 });
 export type SiteHealthCheck = z.infer<typeof SiteHealthCheckSchema>;
 

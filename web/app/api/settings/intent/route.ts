@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { clearOnboardingGoalWarning, onboardingGoalWarningRevision } from "@/lib/onboarding";
 import { sql } from "@/lib/db";
 import { formFromIntent, saveIntent, type IntentForm } from "@/lib/intent";
 import { resolveProject } from "@/lib/project-page";
@@ -53,12 +54,21 @@ export async function POST(req: NextRequest) {
     }
     const project = await resolveProject(tenant.tenant_id, body.project);
     if (!project) return NextResponse.json({ error: "not found" }, { status: 404 });
+    const revision = await onboardingGoalWarningRevision(tenant.tenant_id, project.slug)
+      .catch((err) => {
+        console.error("[intent] could not read onboarding warning", err);
+        return null;
+      });
     const saved = await saveIntent(sql(), tenant.tenant_id, project.name, form as IntentForm, {
       by: tenant.clerk_user_id,
       founder: tenant.founder,
       expectedVersion: body.version as number,
     });
     if (!saved.ok) return NextResponse.json({ error: "invalid", message: saved.message }, { status: saved.status });
+    // Goal writes are already committed. Clearing a stale display warning
+    // must not turn a successful save into an apparent failure.
+    if (revision) await clearOnboardingGoalWarning(tenant.tenant_id, project.slug, revision)
+      .catch((err) => console.error("[intent] could not clear onboarding warning", err));
     return NextResponse.json({ ok: true, version: saved.version });
   } catch (err) {
     console.error("[/api/settings/intent POST]", err);
