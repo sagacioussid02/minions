@@ -7,11 +7,13 @@ from typing import Any
 from uuid import UUID
 
 from minions.db.connection import connect
+from minions.db.identity import stamp_run
 from minions.runs.model import Run, RunEvent
 
 _COLS = (
     "id, tenant_id, project, kind, parent_id, subject, title, actor, state, waiting_on, "
-    "failure, attempts, heartbeat_at, created_at, started_at, finished_at, updated_at"
+    "failure, attempts, heartbeat_at, created_at, started_at, finished_at, updated_at, "
+    "writer_fleet, writer_commit, writer_db"
 )
 
 
@@ -27,6 +29,7 @@ def _row(r: tuple[Any, ...]) -> Run:
             "state": r[8], "waiting_on": _json(r[9]), "failure": _json(r[10]),
             "attempts": r[11], "heartbeat_at": r[12], "created_at": r[13],
             "started_at": r[14], "finished_at": r[15], "updated_at": r[16],
+            "writer_fleet": r[17], "writer_commit": r[18], "writer_db": r[19],
         }
     )  # fmt: skip
 
@@ -37,11 +40,15 @@ def _dump(model: Any) -> str | None:
 
 class PostgresRunStore:
     def save(self, run: Run) -> None:
+        # Writer stamps (PR 1, D3): filled once, on first save — the ON
+        # CONFLICT update below deliberately leaves them untouched, so a
+        # later process updating the run never rewrites who created it.
+        stamp_run(run, backend="postgres")
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"INSERT INTO runs ({_COLS}) VALUES "
                 "(%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s::jsonb, "
-                "%s, %s, %s, %s, %s, %s) "
+                "%s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (id) DO UPDATE SET "
                 "state = EXCLUDED.state, waiting_on = EXCLUDED.waiting_on, "
                 "failure = EXCLUDED.failure, attempts = EXCLUDED.attempts, "
@@ -54,7 +61,7 @@ class PostgresRunStore:
                     json.dumps(run.subject), run.title, run.actor, run.state,
                     _dump(run.waiting_on), _dump(run.failure), run.attempts,
                     run.heartbeat_at, run.created_at, run.started_at, run.finished_at,
-                    run.updated_at,
+                    run.updated_at, run.writer_fleet, run.writer_commit, run.writer_db,
                 ),
             )  # fmt: skip
 

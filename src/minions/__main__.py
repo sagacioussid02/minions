@@ -146,6 +146,21 @@ direction_app = typer.Typer(
 app.add_typer(direction_app, name="direction")
 
 
+@app.callback()
+def _startup(ctx: typer.Context) -> None:
+    """Startup assertion, OBSERVE MODE (One Source of Truth PR 1, D3).
+
+    Every CLI entry point — every ``cron`` subcommand, the worker, the
+    tenant commands the workflows invoke — verifies this process's writer
+    identity (fleet, deployment commit, database + branch) and logs it
+    before doing any work. It never raises and never refuses: enforcement
+    is a later PR, gated on the evidence this logging collects.
+    """
+    from minions.db.identity import observe_startup_identity
+
+    observe_startup_identity(f"cli:{ctx.invoked_subcommand or 'root'}")
+
+
 @direction_app.command("draft")
 def direction_draft(
     project: str = typer.Option(..., "--project", "-p"),
@@ -2504,6 +2519,7 @@ def worker(
     from minions.scheduled.worker import (
         JobFailedError,
         WorkerDeps,
+        dossier_gate,
         in_flight_sprint,
         make_dossier_analysis_handler,
         make_execute_handler,
@@ -3116,6 +3132,7 @@ def worker(
                 pending_proposal=pending_sprint_proposal,
                 already_planned=planned_by_job,
                 in_flight=in_flight_sprint,
+                dossier_gate=dossier_gate,
                 lock=tenant_planning_lock,
             ),
             JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),

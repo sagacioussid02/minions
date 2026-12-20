@@ -409,6 +409,7 @@ def make_planning_handler(
     pending_proposal: Callable[[UUID, str], int | None],
     already_planned: Callable[[UUID], bool],
     in_flight: Callable[[UUID, str], int | None] | None = None,
+    dossier_gate: Callable[[UUID, str], bool] | None = None,
     lock: Callable[[UUID], AbstractContextManager[bool]] | None = None,
 ) -> Handler:
     """``run_planning(projects, source_job_id)`` returns a WeeklyPlanningReport.
@@ -438,6 +439,14 @@ def make_planning_handler(
             from minions.scheduled.scheduler import describe_pending
 
             return f"skipped: proposal pending ({describe_pending(sprint)})"
+        if dossier_gate is not None and dossier_gate(job.tenant_id, job.project):
+            # #533: a job queued before the dossier ask existed (the analysis
+            # queues planning as it stores the draft) must not plan over the
+            # owner's pending decision — the scheduler's gate, enforced at
+            # execution time with the same words.
+            from minions.scheduled.scheduler import DOSSIER_WAITING_REASON
+
+            return f"skipped: {DOSSIER_WAITING_REASON}"
         busy = in_flight(job.tenant_id, job.project) if in_flight is not None else None
         if busy is not None:
             # #229: planning now would re-propose the work still executing.
@@ -718,6 +727,53 @@ def pending_sprint_proposal(tenant_id: UUID, project: str) -> int | None:
         )
         row = cur.fetchone()
     return int(row[0]) if row and row[0] is not None else None
+
+
+def dossier_gate(tenant_id: UUID, project: str) -> bool:
+    """Whether the project's first planning waits on its dossier decision (#533).
+
+    True while a ``dossier_merge`` decision is pending and the project has
+    never proposed a sprint. Uses the scheduler's definitions, so the two
+    always agree. ``project`` is the tenant_projects slug (what jobs carry);
+    decisions record the manifest's display name, which can differ, so it is
+    resolved first.
+    """
+    from minions.db.connection import connect
+    from minions.scheduled.scheduler import EVER_PROPOSED_SQL
+
+    with connect() as conn, conn.cursor() as cur:
+        name = _display_name(cur, tenant_id, project)
+        cur.execute(
+            """
+            SELECT
+                EXISTS (
+                    SELECT 1 FROM decisions
+                    WHERE tenant_id = %s AND project = %s
+                      AND type = 'dossier_merge' AND status = 'pending'
+                ),
+                EXISTS (
+                    SELECT 1 FROM decisions
+                    WHERE tenant_id = %s AND project = %s
+                      AND """
+            + EVER_PROPOSED_SQL
+            + """
+                )
+            """,
+            (str(tenant_id), name, str(tenant_id), name),
+        )
+        row = cur.fetchone()
+    return bool(row and row[0] and not row[1])
+
+
+def _display_name(cur: Any, tenant_id: UUID, project: str) -> str:
+    """The manifest display name decisions record for a job's project slug."""
+    cur.execute(
+        "SELECT COALESCE(manifest_json->>'name', project) FROM tenant_projects "
+        "WHERE tenant_id = %s AND project = %s",
+        (str(tenant_id), project),
+    )
+    row = cur.fetchone()
+    return str(row[0]) if row else project
 
 
 def in_flight_sprint(tenant_id: UUID, project: str) -> int | None:

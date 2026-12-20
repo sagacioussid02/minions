@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { clerkKeysPresent } from "@/lib/clerk-config";
 import {
   DEMO_ACTIVITY,
   DEMO_APPROVAL,
@@ -16,9 +17,8 @@ export const metadata: Metadata = {
     "A zero-signup, read-only demo of the minions operator console, rendered from sample data. No account, no database.",
 };
 
-// The demo is a public, static page: it reads no database, no tenant and
-// no session, so it must never be force-dynamic per-request work — but
-// the gate depends on env, so evaluate it at request time.
+// The demo reads no database, tenant or session. Evaluate the env gate at
+// request time so the same build can show or hide the sample data.
 export const dynamic = "force-dynamic";
 
 const STATUS_STYLE: Record<string, string> = {
@@ -29,6 +29,7 @@ const STATUS_STYLE: Record<string, string> = {
 };
 
 export default function DemoPage() {
+  const hasClerk = clerkKeysPresent();
   if (!demoModeEnabled()) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center px-6 text-center">
@@ -39,8 +40,8 @@ export default function DemoPage() {
           Demo mode is off
         </h1>
         <p className="mt-3 max-w-md text-sm leading-relaxed text-[var(--text-muted)]">
-          This deployment has a database configured, so the sample-data demo
-          is disabled. To try it locally, run the console with no{" "}
+          The sample-data demo is disabled on this deployment. To try it
+          locally, run the console with no{" "}
           <code className="font-mono text-[var(--text-primary)]">
             MINIONS_DATABASE_URL
           </code>{" "}
@@ -50,12 +51,14 @@ export default function DemoPage() {
           </code>
           .
         </p>
-        <Link
-          href="/"
-          className="mt-8 rounded-md border border-[var(--line)] px-4 py-2 text-sm font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]/40"
-        >
-          Back to home
-        </Link>
+        {hasClerk && (
+          <Link
+            href="/"
+            className="mt-8 rounded-md border border-[var(--line)] px-4 py-2 text-sm font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]/40"
+          >
+            Back to home
+          </Link>
+        )}
       </div>
     );
   }
@@ -72,12 +75,14 @@ export default function DemoPage() {
             Demo · sample data
           </span>
         </div>
-        <Link
-          href="/sign-up"
-          className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
-        >
-          Sign up for the real thing
-        </Link>
+        {hasClerk && (
+          <Link
+            href="/sign-up"
+            className="rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+          >
+            Sign up for the real thing
+          </Link>
+        )}
       </header>
 
       <main className="mx-auto flex w-full max-w-[1100px] flex-1 flex-col gap-6 px-6 py-6">
