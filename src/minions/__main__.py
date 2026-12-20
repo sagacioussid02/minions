@@ -383,6 +383,7 @@ AGILE_PATH = REPO_ROOT / "data" / "local" / "agile.json"
 INTERVIEWS_PATH = REPO_ROOT / "data" / "local" / "interviews.json"
 SPRINTS_PATH = REPO_ROOT / "data" / "local" / "sprints.json"
 CLONE_HEALTH_PATH = REPO_ROOT / "data" / "local" / "clone_health.json"
+SITE_INCIDENTS_PATH = REPO_ROOT / "data" / "local" / "site_incidents.json"
 TASKS_PATH = REPO_ROOT / "data" / "local" / "tasks.json"
 AGENT_MEMORY_PATH = REPO_ROOT / "data" / "local" / "agent_memory.json"
 AGENT_LEARNING_PATH = REPO_ROOT / "data" / "local" / "agent_learning.json"
@@ -406,6 +407,30 @@ def _store() -> DecisionStoreLike:
     from minions.approval.store_factory import make_decision_store
 
     return make_decision_store(DECISION_STORE_PATH)
+
+
+def _site_incident_deps(*, decision_tenant_id: str | None, send: Any) -> Any:
+    """Wire the site-incident lifecycle (#532) to the live stores.
+
+    ``decision_tenant_id`` is the tenant stamped on the filed Decision
+    (None for founder projects); ``send`` is the owner's email channel
+    for the caller's context (tenant mail in the worker, the operator
+    notifier in the founder cron — for founder projects they are the
+    same person).
+    """
+    from minions.activity import append as append_activity
+    from minions.sentry.incident_store_factory import make_site_incident_store
+    from minions.sentry.incidents import IncidentDeps
+    from minions.tasks.store_factory import make_task_store
+
+    return IncidentDeps(
+        store=make_site_incident_store(SITE_INCIDENTS_PATH),
+        decision_store=_store(),
+        task_store=make_task_store(TASKS_PATH),
+        send=send,
+        record=append_activity,
+        decision_tenant_id=decision_tenant_id,
+    )
 
 
 def _sprint_audit_store() -> object | None:
@@ -2611,6 +2636,7 @@ def worker(
             find_deployment=find_deployment_via_app,
             record_url=record_deployment_url,
             on_probe=_site_alert,
+            on_incident=_site_incident,
         )
 
     def _initiative(tenant_id: UUID, project: str) -> str:
@@ -2701,6 +2727,23 @@ def worker(
             save=save_alert_state,
             send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
             record=append_activity,
+        )
+
+    def _site_incident(
+        tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
+    ) -> str | None:
+        from minions.sentry.incidents import sync_site_incident
+
+        return sync_site_incident(
+            str(tenant_id),
+            project,
+            url,
+            outcome,
+            now,
+            deps=_site_incident_deps(
+                decision_tenant_id=str(tenant_id),
+                send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
+            ),
         )
 
     def _sync(tenant_id: object) -> object:
@@ -4223,20 +4266,39 @@ def cron_site_sentry(
     post-deploy verify, and appends one site_health_samples row per probe.
     The operator console's Sentry page reads the latest sample per
     (project, check_path) plus 24h uptime/latency rollups. No LLM, no
-    GitHub writes, no Decisions. Use --scope to split health probes (run
-    often) from the renewal radar (run daily).
+    GitHub writes. A sustained failure becomes a site incident (#532):
+    the incident lifecycle files the crew's Decision + Task. Use
+    --scope to split health probes (run often) from the renewal radar
+    (run daily).
     """
+    from datetime import datetime
+
     from minions.scheduled.site_sentry import run_site_sentry
 
     if scope not in ("all", "health", "renewals"):
         rprint(f"[red]Invalid --scope {scope!r}[/red] (expected all|health|renewals)")
         raise typer.Exit(2)
 
+    def _founder_incident_sync(
+        tenant_id: str, proj: str, url: str, outcome: Any, now: datetime
+    ) -> str | None:
+        from minions.sentry.incidents import sync_site_incident
+
+        return sync_site_incident(
+            tenant_id,
+            proj,
+            url,
+            outcome,
+            now,
+            deps=_site_incident_deps(decision_tenant_id=None, send=_alert_operator),
+        )
+
     report = run_site_sentry(
         projects_dir=PROJECTS_DIR,
         dry_run=dry_run,
         projects=[project] if project else None,
         scope=scope,
+        incident_sync=_founder_incident_sync,
     )
     persisted = "persisted" if report.persisted else "[dim]not persisted (dry-run/no-db)[/dim]"
     rprint(
@@ -4256,6 +4318,8 @@ def cron_site_sentry(
             else (o.reason or o.status)
         )
         rprint(f"  {icon} {o.project} — {detail}")
+    for note in report.incident_notes:
+        rprint(f"  [red]▲[/red] {note}")
     for r in report.renewals:
         if r.severity == "ok":
             continue

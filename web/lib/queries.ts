@@ -3051,6 +3051,8 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     samples_24h: number;
   }>;
 
+  const incidents = await listSiteIncidents(tid);
+
   const byProject = new Map<
     string,
     {
@@ -3089,6 +3091,7 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       p99_ms_24h: r.p99_ms_24h,
       uptime_24h: r.uptime_24h,
       samples_24h: r.samples_24h,
+      incident: incidents.get(`${r.project}|${r.check_path}`) ?? null,
     });
   }
 
@@ -3110,6 +3113,51 @@ export async function listSiteHealth(): Promise<SiteHealth> {
   // check with no sample joins its project as unverified, never invisible.
   const declared = await listDeclaredChecks(tid);
   return mergeDeclaredChecks({ projects, renewals }, declared);
+}
+
+/**
+ * The tenant's site incidents (#532), keyed `project|check_path`.
+ *
+ * Read separately from the samples query and allowed to fail quietly:
+ * the table lands with migration 0050, and a Sentry page that renders
+ * without incident badges beats one that errors before the migration
+ * is applied. Only open and resolved cycles surface — "tracking" rows
+ * (a single failed probe) are not incidents yet.
+ */
+async function listSiteIncidents(
+  tid: string,
+): Promise<Map<string, NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>>> {
+  const out = new Map<
+    string,
+    NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>
+  >();
+  try {
+    const s = sql();
+    const rows = (await s`
+      SELECT project, check_path, status, opened_at, resolved_at, decision_id
+      FROM site_incidents
+      WHERE tenant_id = ${tid} AND status IN ('open', 'resolved')
+    `) as Array<{
+      project: string;
+      check_path: string;
+      status: "open" | "resolved";
+      opened_at: Date | string | null;
+      resolved_at: Date | string | null;
+      decision_id: string | null;
+    }>;
+    for (const r of rows) {
+      if (!r.opened_at) continue;
+      out.set(`${r.project}|${r.check_path}`, {
+        state: r.status,
+        opened_at: _iso(r.opened_at),
+        resolved_at: r.resolved_at ? _iso(r.resolved_at) : null,
+        decision_id: r.decision_id,
+      });
+    }
+  } catch {
+    // No incident table yet (or unreadable): the page renders as before.
+  }
+  return out;
 }
 
 /** Each tenant project's declared Sentry checks, read from its manifest. */
