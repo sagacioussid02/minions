@@ -14,6 +14,7 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.identity import log_store_fallback
 from minions.models.decision import Decision, DecisionStatus
 
 
@@ -40,6 +41,7 @@ def make_decision_store(json_path: Path) -> DecisionStoreLike:
     if backend == "json":
         from minions.approval.store import DecisionStore
 
+        log_store_fallback("decisions", backend="json", reason="explicit_json")
         return DecisionStore(json_path)
     if has_database_url():
         from minions.approval.store_postgres import PostgresDecisionStore
@@ -47,4 +49,5 @@ def make_decision_store(json_path: Path) -> DecisionStoreLike:
         return PostgresDecisionStore()
     from minions.approval.store import DecisionStore
 
+    log_store_fallback("decisions", backend="json", reason="no_database_url")
     return DecisionStore(json_path)

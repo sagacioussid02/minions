@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from minions.db.connection import has_database_url
+from minions.db.identity import fallback_reason, log_store_fallback
 from minions.lanes.store import LaneSweepStore, LaneSweepStoreLike
 
 DEFAULT_JSON_PATH = Path(__file__).resolve().parents[3] / "data" / "local" / "lane_sweeps.json"
@@ -17,4 +18,5 @@ def make_lane_sweep_store(json_path: Path = DEFAULT_JSON_PATH) -> LaneSweepStore
         from minions.lanes.store_postgres import PostgresLaneSweepStore
 
         return PostgresLaneSweepStore()
+    log_store_fallback("lane_sweeps", backend="json", reason=fallback_reason(backend))
     return LaneSweepStore(json_path)

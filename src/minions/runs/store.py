@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
 
+from minions.db.identity import stamp_run
 from minions.runs.model import LIVE, Run, RunEvent
 
 
@@ -52,6 +53,9 @@ class RunStore:
         return [Run.model_validate(r) for r in self._load()["runs"]]
 
     def save(self, run: Run) -> None:
+        # Writer stamps (PR 1, D3): writer_db honestly reads "json" — this
+        # run was written to a file, not to the database.
+        stamp_run(run, backend="json")
         data = self._load()
         rows = [r for r in data["runs"] if r["id"] != str(run.id)]
         rows.append(run.model_dump(mode="json"))
