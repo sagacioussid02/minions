@@ -22,6 +22,7 @@ export type RitualState =
   | { project: string; state: "waiting"; sprint: number }
   | { project: string; state: "in_flight"; sprint: number }
   | { project: string; state: "analysis" }
+  | { project: string; state: "launch_brief" }
   | { project: string; state: "none" };
 
 export type JobRow = {
@@ -109,7 +110,22 @@ export async function tenantRitualStates(
                OR d.payload->>'sprint_number' IS NOT NULL
                OR d.structured_plan IS NOT NULL)
           AND COALESCE(d.payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
-      ) AS never_proposed
+         ) AS never_proposed,
+      CASE WHEN ${kind}::text = 'weekly_planning' THEN
+      (tp.manifest_json->>'stage' = 'fresh'
+        AND tp.manifest_json->>'launch_eligible' = 'true'
+        AND BTRIM(COALESCE(tp.manifest_json #>> '{launch_brief,goal}', '')) = ''
+        AND BTRIM(COALESCE(tp.manifest_json #>> '{launch_brief,poc_means}', '')) = ''
+        AND (
+          SELECT a.status = 'succeeded'
+            AND a.outcome = 'skipped: fresh project needs a launch brief before the crew can plan'
+          FROM jobs a
+          WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+            AND a.kind = 'weekly_planning' AND a.status IN ('succeeded', 'dead')
+          ORDER BY a.finished_at DESC NULLS LAST, a.created_at DESC, a.id DESC
+          LIMIT 1
+        )
+      ) ELSE FALSE END AS launch_brief_missing
     FROM tenant_projects tp
     LEFT JOIN LATERAL (
       SELECT status, run_at FROM jobs
@@ -128,6 +144,7 @@ export async function tenantRitualStates(
     in_flight_sprint: number | null;
     analysis_pending: boolean | null;
     never_proposed: boolean | null;
+    launch_brief_missing: boolean | null;
   }>;
   return rows.map((r) => ritualStateFromRow(r, kind));
 }
@@ -141,6 +158,7 @@ export function ritualStateFromRow(
     in_flight_sprint?: number | null;
     analysis_pending?: boolean | null;
     never_proposed?: boolean | null;
+    launch_brief_missing?: boolean | null;
   },
   kind: RitualKind,
 ): RitualState {
@@ -153,6 +171,9 @@ export function ritualStateFromRow(
     return { project: r.project, state: "waiting", sprint: Number(r.pending_sprint) };
   }
   if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
+  if (kind === "weekly_planning" && r.never_proposed && r.launch_brief_missing) {
+    return { project: r.project, state: "launch_brief" };
+  }
   if (r.status === "pending") return { project: r.project, state: "scheduled", runAt: toIso(r.run_at) };
   if (kind === "weekly_planning" && r.in_flight_sprint != null) {
     return { project: r.project, state: "in_flight", sprint: Number(r.in_flight_sprint) };
@@ -174,6 +195,8 @@ export function describeRitualState(s: RitualState, now: Date = new Date()): str
       return `waiting on Sprint ${s.sprint} to finish`;
     case "analysis":
       return "waiting for the initial repo analysis to finish";
+    case "launch_brief":
+      return "waiting for you to add a launch brief";
     case "none":
       return "not queued yet";
   }

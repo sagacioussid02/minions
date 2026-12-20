@@ -1,3 +1,4 @@
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
 import { CrewBoard } from "@/components/crew/CrewBoard";
 import { loadCrewDashboard } from "@/lib/crew-dashboard";
 import { JobsPanel } from "@/components/crew/JobsPanel";
@@ -22,6 +23,7 @@ export default async function CrewPage() {
   const db = sql();
   let meetings: { label: string; when: string }[];
   let jobs;
+  let briefProjects: string[] = [];
   let planningWait: Record<string, string> = {};
   if (tenant.founder) {
     meetings = [
@@ -40,8 +42,9 @@ export default async function CrewPage() {
       { label: "Scrum", when: describeRitualStates(scrum) },
     ];
     jobs = recent;
+    briefProjects = planning.filter((state) => state.state === "launch_brief").map((state) => state.project);
     planningWait = Object.fromEntries(
-      planning.filter((state) => state.state === "analysis" || state.state === "waiting")
+      planning.filter((state) => state.state === "analysis" || state.state === "waiting" || state.state === "launch_brief")
         .map((state) => [state.project, describeRitualState(state)]),
     );
   }
@@ -70,6 +73,7 @@ export default async function CrewPage() {
           {warRoomTargets && warRoomTargets.length > 0 && <DeclareWarRoomForm projects={warRoomTargets} />}
           {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />
+          <LaunchBriefNotice projects={briefProjects} />
           <JobsPanel jobs={jobs} planningWait={planningWait} />
         </div>
       </main>
