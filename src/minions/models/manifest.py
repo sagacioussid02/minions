@@ -424,7 +424,11 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     `_deferred/`). Sorted by file name for deterministic ordering. Tenant
     manifests are merged in on a best-effort basis — a DB error (e.g. no
     MINIONS_DATABASE_URL in local/CI dev) never blocks the founder's own
-    portfolio from loading.
+    portfolio from loading — *unless* enforcement is on
+    (``MINIONS_ENFORCE_SOURCE_OF_TRUTH=1``): then a tenant-load failure
+    re-raises instead of silently dropping every tenant manifest, which
+    downstream sweeps would otherwise misreport as "manifest not found"
+    for every tenant project (RCA-2 R3).
     """
     manifests: dict[str, Manifest] = {}
     for yaml_path in sorted(projects_dir.glob("*.yaml")):
@@ -439,6 +443,15 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     try:
         manifests.update(load_tenant_manifests())
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
+        # Enforcement (PR 4) turns this swallow into a silent-divergence
+        # channel: the tenant manifests vanish and every tenant record is
+        # later reported "manifest not found" instead of failing loud at
+        # the real cause. Fail loud when enforcement is on; observe mode
+        # keeps the best-effort load (dark-safe).
+        from minions.db.enforcement import enforcement_enabled
+
+        if enforcement_enabled():
+            raise
         logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
     # PR 5 task 7: once the founder's projects are backfilled into

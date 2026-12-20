@@ -21,7 +21,12 @@ lifecycle authority, and existence is part of lifecycle:
   * Sync verifies the row's own ``pr_url`` names the manifest's repo
     before looking the number up in it (#169's rule, enforced at sync
     time, not only at save time): a mismatched row is never synced from
-    the wrong repo; the mismatch is its ``sync_error``.
+    the wrong repo; the mismatch is its ``sync_error``. The mismatch is
+    a stable fact about the row — neither the URL nor the manifest's
+    repo changes between passes — so it is terminal like a 404
+    (RCA-2 R3): the row becomes ``"nonexistent"`` and is never retried,
+    instead of erroring (and failing the tenant's pr_sync job, #233)
+    on every pass forever.
   * Sync results are **versioned** by GitHub's ``updated_at`` for the PR:
     a result older than the one already recorded is stale and never
     overwrites newer state (an older close/reopen arriving after a newer
@@ -380,16 +385,27 @@ def sync_pr_status(
         # reference itself is wrong — syncing it against the manifest's
         # repo could "confirm" a different project's PR with the same
         # number. The mismatch becomes the row's sync_error (surfaced in
-        # HQ), and no fetch happens.
+        # HQ), and no fetch happens. It is also terminal, like the 404
+        # rule (RCA-2 R3): the URL and the manifest's repo are both
+        # stable, so a retry can never succeed — the row takes the
+        # nonexistent state and leaves the open set, rather than
+        # erroring (and failing the tenant's pr_sync job) on every pass.
         mismatch = pr_url_mismatch(record.pr_url, manifest.source.repo)
         if mismatch is not None:
+            updated = record.model_copy(
+                update={
+                    "pr_state": PR_STATE_NONEXISTENT,
+                    "last_synced_at": now or datetime.now(tz=UTC),
+                    "sync_error": mismatch,
+                }
+            )
+            store.update(updated)
             outcomes.append(
                 SyncOutcome(
                     decision_id=record.decision_id,
                     project=record.project,
                     before=record.pr_state,
-                    after=record.pr_state,
-                    error=mismatch,
+                    after=PR_STATE_NONEXISTENT,
                 )
             )
             continue
