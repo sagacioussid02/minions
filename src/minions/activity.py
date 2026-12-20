@@ -82,6 +82,10 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    # R8 shadow wiring: one live shadow comparison (legacy derivation vs
+    # SprintLifecycle view, divergences classified) per planning-path
+    # sprint transition. Operator's feed only; no reader consumes it.
+    "sprint_shadow_compared",
     # #299: every proposed item contradicted the repo's facts, so no sprint.
     "sprint_skipped",
     "ritual_missed",
