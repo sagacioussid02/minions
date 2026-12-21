@@ -552,6 +552,11 @@ def make_execute_handler(
                 + " | ".join(f"{o.project}: {o.reason or ''}" for o in blocked)
                 + ")"
             )
+        # D5: the skip count never stands alone — the reason-code
+        # breakdown rides at the end of the summary.
+        skip_breakdown = getattr(report, "skip_breakdown", None)
+        if callable(skip_breakdown):
+            summary += skip_breakdown()
         return summary
 
     return handle

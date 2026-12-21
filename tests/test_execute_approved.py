@@ -789,3 +789,127 @@ def test_the_same_blocked_decision_is_not_escalated_twice(tmp_path: Path) -> Non
 
     _escalate_blocked_run(questions, d, None, "again")
     assert len(questions.list_by_status(QuestionStatus.ESCALATED)) == 1
+
+
+# ---- crew-ships-end-to-end D5: every skip names its reason -------------------
+
+
+def test_skip_exits_carry_stable_reason_codes(tmp_path: Path) -> None:
+    from minions.incidents.diagnosis import PLATFORM_PROJECT
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    store.save(_decision("Demo", summary="[DRY RUN] Sprint proposal for Demo"))
+    store.save(_decision(PLATFORM_PROJECT))
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_success_runner(),
+    )
+    by_project = {o.project: o for o in report.outcomes}
+    assert by_project["Demo"].reason_code == "dry_run_decision"
+    assert by_project[PLATFORM_PROJECT].reason_code == "platform_incident_elsewhere"
+    # The summary can no longer aggregate to a bare "skipped N".
+    assert report.skips_by_reason() == {
+        "dry_run_decision": 1,
+        "platform_incident_elsewhere": 1,
+    }
+    assert "dry_run_decision ×1" in report.skip_breakdown()
+    # The platform skip (a pre-run skip) is recorded on the decision record.
+    platform = store.get(by_project[PLATFORM_PROJECT].decision_id)
+    assert platform is not None
+    extra = platform.__pydantic_extra__ or {}
+    assert extra["last_dispatch_skip"]["code"] == "platform_incident_elsewhere"
+
+
+def test_run_already_exists_skip_names_the_existing_run(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    runs.save(
+        EngineerResult(decision_id=str(d.id), pr_url="https://x/pr/3", dry_run=False),
+        project="Demo",
+    )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_success_runner(),
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "run_already_exists"
+    assert str(d.id) in (outcome.reason_detail or "")
+    assert "https://x/pr/3" in (outcome.reason_detail or "")
+    after = store.get(d.id)
+    assert after is not None
+    extra = after.__pydantic_extra__ or {}
+    assert extra["last_dispatch_skip"]["code"] == "run_already_exists"
+
+
+def test_tasks_not_queued_skip_names_states_and_stamps_tasks(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _decision("Demo", summary="Sprint proposal for Demo")
+    store.save(decision)
+    blocked = _task(decision, "Wire the export")
+    blocked.status = "blocked"
+    blocked.payload["blocked_reason"] = "engineer produced no allowed file changes"
+    tasks.save(blocked)
+    in_flight = _task(decision, "Write the README")
+    in_flight.status = "in_progress"
+    tasks.save(in_flight)
+
+    def runner(decision: Decision, *_a: Any, **_k: Any) -> EngineerResult:
+        raise AssertionError("runner must not run when no task is queued")
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "tasks_not_queued"
+    detail = outcome.reason_detail or ""
+    assert "Wire the export: blocked" in detail
+    assert "engineer produced no allowed file changes" in detail
+    assert "Write the README: in_progress" in detail
+    # The pre-run skip is recorded on the task records HQ reads.
+    for task_id in (blocked.id, in_flight.id):
+        after = tasks.get(task_id)
+        assert after is not None
+        assert after.payload["last_dispatch_skip"]["code"] == "tasks_not_queued"
+
+
+def test_engineer_skip_outcome_carries_the_classified_code(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_blocked_runner,
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "guardrail_claims"
+    assert report.skips_by_reason() == {"guardrail_claims": 1}

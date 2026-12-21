@@ -27,6 +27,18 @@ from minions.budget import BudgetBreachError
 from minions.crews.engineer import EngineerOutput, EngineerResult, run_engineer_crew
 from minions.crews.engineer_runs_store import EngineerRunStore
 from minions.crews.flow_control import distinct_open_pr_count
+from minions.crews.skip_reasons import (
+    DOSSIER_MERGE_ELSEWHERE,
+    DRY_RUN_DECISION,
+    OPEN_PR_CAP,
+    PLATFORM_INCIDENT_ELSEWHERE,
+    RUN_ALREADY_EXISTS,
+    SOURCE_NOT_GITHUB,
+    TASKS_NOT_QUEUED,
+    WAR_ROOM_PARKED,
+    WAVE_GATE_WAITING,
+    classify_engineer_skip,
+)
 from minions.dossiers.refresh import (
     build_dossier_engineer_output,
     draft_id_from_decision,
@@ -65,6 +77,12 @@ class ExecuteOutcome(BaseModel):
     status: Literal["executed", "skipped", "throttled", "error"]
     pr_url: str | None = None
     reason: str | None = None
+    # crew-ships-end-to-end D5: every skip exit names a stable reason
+    # code (crews/skip_reasons.py) plus the concrete detail (the task
+    # states, the existing run, the blocking question) — a sweep summary
+    # can no longer aggregate to a bare "skipped N".
+    reason_code: str | None = None
+    reason_detail: str | None = None
     # #410: the engineer crew ran and stopped on a guardrail (claim check,
     # preflight, ...): the task is blocked and no PR was opened. Different
     # from a benign skip ("already has a run"), which is not a failure.
@@ -100,6 +118,22 @@ class ExecuteApprovedReport(BaseModel):
     @property
     def blocked_count(self) -> int:
         return sum(1 for o in self.outcomes if o.blocked)
+
+    def skips_by_reason(self) -> dict[str, int]:
+        """Skipped outcomes counted by stable reason code (D5)."""
+        counts: dict[str, int] = {}
+        for o in self.outcomes:
+            if o.status == "skipped":
+                code = o.reason_code or "unspecified"
+                counts[code] = counts.get(code, 0) + 1
+        return counts
+
+    def skip_breakdown(self) -> str:
+        """`` [code ×n, …]`` for summary lines, or "" when nothing skipped."""
+        counts = self.skips_by_reason()
+        if not counts:
+            return ""
+        return " [" + ", ".join(f"{code} ×{n}" for code, n in sorted(counts.items())) + "]"
 
     def counts_by_project(self) -> dict[str, dict[str, int]]:
         """Per-project executed/skipped/throttled/error/blocked counts (#423).
@@ -390,6 +424,89 @@ def _escalate_blocked_run(
         return
 
 
+def _blocking_question_ids(
+    questions_store: QuestionStoreLike | None, decision: Decision
+) -> list[str]:
+    """Ids of still-open questions blocking this decision, if any."""
+    if questions_store is None:
+        return []
+    from minions.models.question import QuestionStatus
+    from minions.questions.ask import blocks_decision, blocks_of
+
+    ids: list[str] = []
+    try:
+        for status in (QuestionStatus.OPEN, QuestionStatus.ASKED, QuestionStatus.ESCALATED):
+            for q in questions_store.list_by_status(status):
+                if q.related_decision_id == decision.id or blocks_of(q) == blocks_decision(
+                    decision.id
+                ):
+                    ids.append(str(q.id))
+    except Exception:  # noqa: BLE001 — the detail is best-effort; the code stands
+        return ids
+    return ids
+
+
+def _tasks_skip_detail(
+    tasks: list[Task],
+    *,
+    questions_store: QuestionStoreLike | None,
+    decision: Decision,
+) -> str:
+    """The concrete detail for a task-level skip: each task's state, its
+    recorded blocked reason when it has one, and any blocking question."""
+    parts: list[str] = []
+    for t in tasks:
+        segment = f"{t.title}: {t.status}"
+        blocked_reason = t.payload.get("blocked_reason") if t.payload else None
+        if blocked_reason:
+            segment += f" — {blocked_reason}"
+        parts.append(segment)
+    detail = "; ".join(parts) if parts else "no tasks recorded"
+    question_ids = _blocking_question_ids(questions_store, decision)
+    if question_ids:
+        detail += f"; blocked by question(s): {', '.join(question_ids)}"
+    return detail
+
+
+def _record_dispatch_skip(
+    *,
+    decision: Decision,
+    code: str,
+    detail: str,
+    tasks: list[Task],
+    task_store: TaskStoreLike | None,
+    decision_store: DecisionStore | None,
+) -> None:
+    """Persist a pre-run skip on the record it skipped (D5).
+
+    Some skips fire before any run record exists; kept only on the
+    sweep's outcome they would leave HQ with nothing real to show.
+    With tasks, the stamp lands on each task record; without, on the
+    Decision's extra fields (the machinery-attempts precedent). Never
+    raises — the outcome already carries the code.
+    """
+    from datetime import UTC, datetime
+
+    stamp = {"code": code, "reason": detail, "at": datetime.now(tz=UTC).isoformat()}
+    try:
+        if tasks and task_store is not None:
+            for t in tasks:
+                current = task_store.get(t.id) or t
+                current.payload["last_dispatch_skip"] = stamp
+                task_store.save(current)
+            return
+        if decision_store is not None:
+            persisted = decision_store.get(decision.id)
+            if persisted is not None:
+                extra = (
+                    persisted.__pydantic_extra__ if persisted.__pydantic_extra__ is not None else {}
+                )
+                persisted.__pydantic_extra__ = {**extra, "last_dispatch_skip": stamp}
+                decision_store.save(persisted)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not record dispatch skip for %s", decision.id, exc_info=True)
+
+
 def run_execute_approved(
     *,
     projects_dir: Path,
@@ -488,33 +605,58 @@ def run_execute_approved(
                     project=decision.project,
                     status="skipped",
                     reason="dry-run decision (no real plan)",
+                    reason_code=DRY_RUN_DECISION,
                 )
             )
             continue
 
         if decision.type == DecisionType.DOSSIER_MERGE:
             # dossier-at-onboarding D5: the PR review sweep merges it.
+            detail = "the PR review sweep merges dossier decisions"
             outcomes.append(
                 ExecuteOutcome(
                     decision_id=str(decision.id),
                     project=decision.project,
                     status="skipped",
                     reason="dossier merge (the PR review sweep merges it)",
+                    reason_code=DOSSIER_MERGE_ELSEWHERE,
+                    reason_detail=detail,
                 )
             )
+            if not dry_run:
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=DOSSIER_MERGE_ELSEWHERE,
+                    detail=detail,
+                    tasks=[],
+                    task_store=task_store,
+                    decision_store=store,
+                )
             continue
 
         if decision.project == PLATFORM_PROJECT:
             # Incident fixes for the platform itself run in the worker's
             # incident step (self-healing-ops D6), behind their own test gate.
+            detail = "the worker's incident step runs platform incident fixes"
             outcomes.append(
                 ExecuteOutcome(
                     decision_id=str(decision.id),
                     project=decision.project,
                     status="skipped",
                     reason="platform incident fix (the worker's incident step runs it)",
+                    reason_code=PLATFORM_INCIDENT_ELSEWHERE,
+                    reason_detail=detail,
                 )
             )
+            if not dry_run:
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=PLATFORM_INCIDENT_ELSEWHERE,
+                    detail=detail,
+                    tasks=[],
+                    task_store=task_store,
+                    decision_store=store,
+                )
             continue
 
         picks: list[Task | None] = [None]
@@ -537,14 +679,26 @@ def run_execute_approved(
             if wave_gate is not None:
                 # Launch sprint: one wave at a time, parallel only on disjoint files.
                 if not wave_gate.claims:
+                    detail = wave_gate.reason or "waiting on the current wave"
                     outcomes.append(
                         ExecuteOutcome(
                             decision_id=str(decision.id),
                             project=decision.project,
                             status="skipped",
-                            reason=wave_gate.reason or "waiting on the current wave",
+                            reason=detail,
+                            reason_code=WAVE_GATE_WAITING,
+                            reason_detail=detail,
                         )
                     )
+                    if not dry_run:
+                        _record_dispatch_skip(
+                            decision=decision,
+                            code=WAVE_GATE_WAITING,
+                            detail=detail,
+                            tasks=tasks,
+                            task_store=task_store,
+                            decision_store=store,
+                        )
                     continue
                 picks = list(wave_gate.claims)
             elif queued:
@@ -557,36 +711,84 @@ def run_execute_approved(
                 )
                 claims, parked = pick_tasks(queued, room)
                 if not claims:
+                    detail = f"{len(parked)} P2 task(s) parked until the war room ends"
                     outcomes.append(
                         ExecuteOutcome(
                             decision_id=str(decision.id),
                             project=decision.project,
                             status="skipped",
-                            reason=(f"{len(parked)} P2 task(s) parked until the war room ends"),
+                            reason=detail,
+                            reason_code=WAR_ROOM_PARKED,
+                            reason_detail=detail,
                         )
                     )
+                    if not dry_run:
+                        _record_dispatch_skip(
+                            decision=decision,
+                            code=WAR_ROOM_PARKED,
+                            detail=detail,
+                            tasks=parked,
+                            task_store=task_store,
+                            decision_store=store,
+                        )
                     continue
                 picks = list(claims)
             elif has_tasks:
+                detail = _tasks_skip_detail(
+                    tasks, questions_store=questions_store, decision=decision
+                )
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
                         project=decision.project,
                         status="skipped",
                         reason="refined tasks already claimed or complete",
+                        reason_code=TASKS_NOT_QUEUED,
+                        reason_detail=detail,
                     )
                 )
+                if not dry_run:
+                    _record_dispatch_skip(
+                        decision=decision,
+                        code=TASKS_NOT_QUEUED,
+                        detail=detail,
+                        tasks=tasks,
+                        task_store=task_store,
+                        decision_store=store,
+                    )
                 continue
 
-        if not has_tasks and engineer_runs_store.get(str(decision.id)) is not None:
+        existing_run = None if has_tasks else engineer_runs_store.get(str(decision.id))
+        if existing_run is not None:
+            detail = (
+                f"existing run for decision {existing_run.decision_id}, "
+                f"completed {existing_run.completed_at.isoformat()}"
+                + (f", PR {existing_run.pr_url}" if existing_run.pr_url else "")
+                + (
+                    f", skipped: {existing_run.skip_reason}"
+                    if existing_run.skipped and existing_run.skip_reason
+                    else ""
+                )
+            )
             outcomes.append(
                 ExecuteOutcome(
                     decision_id=str(decision.id),
                     project=decision.project,
                     status="skipped",
                     reason="engineer run already exists",
+                    reason_code=RUN_ALREADY_EXISTS,
+                    reason_detail=detail,
                 )
             )
+            if not dry_run:
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=RUN_ALREADY_EXISTS,
+                    detail=detail,
+                    tasks=[],
+                    task_store=task_store,
+                    decision_store=store,
+                )
             continue
 
         manifest = manifests_by_key.get((decision.tenant_id, decision.project))
@@ -634,19 +836,35 @@ def run_execute_approved(
                                 f"open_pr_cap={cap_value} reached "
                                 f"({open_prs} open) — merge or close existing PRs first"
                             ),
+                            reason_code=OPEN_PR_CAP,
+                            reason_detail=f"{open_prs} open PRs at cap {cap_value}",
                         )
                     )
                     continue
 
             if manifest.source.kind != "github" or not manifest.source.repo:
+                detail = f"project source.kind={manifest.source.kind}" + (
+                    "" if manifest.source.repo else ", no repo configured"
+                )
                 outcomes.append(
                     ExecuteOutcome(
                         decision_id=str(decision.id),
                         project=decision.project,
                         status="skipped",
                         reason=f"project source.kind={manifest.source.kind} not supported by engineer crew",
+                        reason_code=SOURCE_NOT_GITHUB,
+                        reason_detail=detail,
                     )
                 )
+                if not dry_run:
+                    _record_dispatch_skip(
+                        decision=decision,
+                        code=SOURCE_NOT_GITHUB,
+                        detail=detail,
+                        tasks=[task] if task is not None else [],
+                        task_store=task_store,
+                        decision_store=store,
+                    )
                 continue
 
             github = open_github_client(manifest)
@@ -824,6 +1042,8 @@ def run_execute_approved(
                         project=decision.project,
                         status="skipped",
                         reason=result.skip_reason or "engineer crew skipped",
+                        reason_code=classify_engineer_skip(result),
+                        reason_detail=diagnostic,
                         blocked=True,
                         diagnostic=diagnostic,
                     )

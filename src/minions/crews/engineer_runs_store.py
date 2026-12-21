@@ -20,6 +20,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from minions.crews.engineer import EngineerResult
+from minions.crews.skip_reasons import classify_engineer_skip
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,9 @@ class EngineerRunRecord(BaseModel):
     operator_comment_posted: bool = False
     skipped: bool = False
     skip_reason: str | None = None
+    # crew-ships-end-to-end D5: the stable code for skip_reason
+    # (crews/skip_reasons.py), so HQ and the sweeps count by code.
+    skip_reason_code: str | None = None
     dry_run: bool = False
 
     # Populated by sync_pr_status — None until the first sync, then either
@@ -111,6 +115,17 @@ class EngineerRunRecord(BaseModel):
     ci_last_checked_at: datetime | None = None
     followup_attempts: int = 0
     last_followup_at: datetime | None = None
+
+    # crew-ships-end-to-end D4: repair-episode skip accounting, written
+    # by the owner sweep via crews/skip_reasons.py. Skips count by stable
+    # reason code; the episode's total + elapsed clocks persist across
+    # non-skip attempts and clear only on resolution or explicit reset.
+    last_skip_reason_code: str | None = None
+    consecutive_identical_skips: int = 0
+    skip_episode_total_attempts: int = 0
+    skip_episode_first_at: datetime | None = None
+    skip_episode_escalated_codes: list[str] = Field(default_factory=list)
+    skip_episode_reason_history: list[str] = Field(default_factory=list)
 
     # #428: preflight profile adjustments in play for this run (steps
     # dropped as inapplicable to the project), rendered one per line.
@@ -246,6 +261,9 @@ class EngineerRunStore:
             operator_comment_posted=result.operator_comment_posted,
             skipped=result.skipped,
             skip_reason=result.skip_reason,
+            skip_reason_code=(
+                classify_engineer_skip(result) if result.skipped else result.skip_reason_code
+            ),
             dry_run=result.dry_run,
             owner_agent_id=owner,
             pr_url_unverified=check_pr_url(result, project=project, repo=repo),

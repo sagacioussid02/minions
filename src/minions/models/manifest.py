@@ -211,6 +211,15 @@ class FlowControl(BaseModel):
     # budget on infinite retries.
     max_retries_per_pr: int = 3
 
+    # crew-ships-end-to-end D4: the same cap, applied to SKIPS counted by
+    # stable reason code. Consecutive identical-code skips escalate at
+    # max_retries_per_pr; these two ceilings bound the whole repair
+    # episode even when the reasons alternate, so alternation is not an
+    # escape hatch. Defaults: 3x the retry cap for the episode total, one
+    # week for the episode age.
+    max_skip_attempts_per_episode: int = 9
+    max_skip_episode_hours: int = 168
+
 
 class InitiativeConfig(BaseModel):
     """Crew initiative knobs (openspec crew-initiative, design §1 and §8).
