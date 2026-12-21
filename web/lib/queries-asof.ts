@@ -37,7 +37,7 @@ const MEANINGFUL_EVENTS = [
   "engineer_run_completed",
 ];
 
-export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
+export async function listActiveAgentsAt(asOf: Date | string): Promise<AgentState[]> {
   const s = sql();
   const tenant = await getCurrentTenant();
   const tid = tenant.tenant_id;
@@ -138,7 +138,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     errored_recently: boolean | null;
   }>;
 
-  const asOfMs = asOf.getTime();
+  const asOfMs = typeof asOf === "string" ? Date.parse(asOf) : asOf.getTime();
   const observed = rowsOnSeats(rows, teams).map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
     // A terminal event decides the status before the recency rule: a run
@@ -209,7 +209,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
 }
 
 export async function listRecentEventsAt(
-  asOf: Date,
+  asOf: Date | string,
   limit = 200,
 ): Promise<ActivityEvent[]> {
   const s = sql();
@@ -263,7 +263,7 @@ export async function listRecentEventsAt(
   }));
 }
 
-export async function getHeroEventAt(asOf: Date): Promise<HeroEvent> {
+export async function getHeroEventAt(asOf: Date | string): Promise<HeroEvent> {
   const s = sql();
   const tid = await getTenantId();
   let rows = (await s`
@@ -327,18 +327,24 @@ export async function getHeroEventAt(asOf: Date): Promise<HeroEvent> {
 export async function activityTimeRange(): Promise<{
   earliest: string;
   latest: string;
+  latestCutoff: string;
 }> {
   const s = sql();
   const tid = await getTenantId();
   const rows = (await s`
-    SELECT MIN(ts) AS earliest, MAX(ts) AS latest FROM activity_log
+    SELECT MIN(ts) AS earliest,
+      TO_CHAR(MAX(ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest_cutoff
+    FROM activity_log
     WHERE tenant_id = ${tid}
-  `) as Array<{ earliest: Date | null; latest: Date | null }>;
-  const r = rows[0] ?? { earliest: null, latest: null };
+  `) as Array<{ earliest: Date | null; latest_cutoff: string | null }>;
+  const r = rows[0] ?? { earliest: null, latest_cutoff: null };
   const now = new Date();
+  // The slider uses milliseconds; keep PostgreSQL's full precision for SQL cutoffs.
+  const latestCutoff = r.latest_cutoff ?? now.toISOString();
   return {
     earliest: (r.earliest ?? new Date(now.getTime() - 7 * 24 * 3_600_000)).toISOString(),
-    latest: (r.latest ?? now).toISOString(),
+    latest: new Date(latestCutoff).toISOString(),
+    latestCutoff,
   };
 }
 
