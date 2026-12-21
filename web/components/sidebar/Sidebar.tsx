@@ -82,6 +82,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
+        <SpendDetailLink />
       </div>
     );
   }
@@ -141,6 +142,17 @@ function CostGauge({ summary }: { summary: CostSummary }) {
         Recorded spend is estimated and may be incomplete.
       </div>
       <SandboxLimits summary={summary} />
+      <SpendDetailLink />
+    </div>
+  );
+}
+
+function SpendDetailLink() {
+  return (
+    <div className="mt-2 text-xs">
+      <Link href="/hq/spend" className="text-[var(--accent)] hover:underline">
+        Run-level spend detail →
+      </Link>
     </div>
   );
 }

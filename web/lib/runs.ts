@@ -83,7 +83,12 @@ export function foldProjectSpend(
   return { total_usd: total, unattributed_usd: unattributed, runs };
 }
 
-/** A project's lifetime spend, grouped by run, with the Unattributed remainder. */
+/**
+ * A project's lifetime spend, grouped by run, with the Unattributed
+ * remainder. Effective entries only — the canonical ledger predicate
+ * tenantSpendSnapshot uses — so these lines sum to the snapshot's
+ * per-project line (a superseded estimate must not count here either).
+ */
 export async function projectSpend(tid: string, project: string): Promise<ProjectSpend> {
   const s = sql();
   const rows = (await s`
@@ -92,9 +97,168 @@ export async function projectSpend(tid: string, project: string): Promise<Projec
     FROM cost_log c
     LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = c.run_id
     WHERE c.tenant_id = ${tid}::uuid AND c.project = ${project}
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
     GROUP BY c.run_id, r.title, r.kind, r.state
   `) as Array<{ run_id: string | null; title: string | null; kind: string | null; state: string | null; cost_usd: number }>;
   return foldProjectSpend(rows);
+}
+
+export type TenantRunSpendLine = {
+  run_id: string;
+  title: string | null;
+  kind: string | null;
+  state: string | null;
+  at: string | null;
+  cost_usd: number;
+  pr_number: number | null;
+  pr_url: string | null;
+  pr_state: string | null;
+};
+
+export type TenantRunSpendGroup = {
+  project: string | null;
+  total_usd: number;
+  unattributed_usd: number;
+  runs: TenantRunSpendLine[];
+};
+
+export type TenantRunSpend = {
+  total_usd: number;
+  groups: TenantRunSpendGroup[];
+};
+
+/**
+ * Fold tenant-wide per-run cost rows into project groups. Rows with no
+ * run are the group's Unattributed remainder; rows with no project form
+ * the tenant-level Unattributed group, sorted last. Runs sort cost-desc
+ * inside a group ("most expensive first").
+ */
+export function foldTenantRunSpend(
+  rows: Array<{
+    project: string | null;
+    run_id: string | null;
+    title?: string | null;
+    kind?: string | null;
+    state?: string | null;
+    at?: unknown;
+    cost_usd: unknown;
+    pr_number?: number | null;
+    pr_url?: string | null;
+    pr_state?: string | null;
+  }>,
+): TenantRunSpend {
+  const byProject = new Map<string | null, TenantRunSpendGroup>();
+  let total = 0;
+  for (const r of rows) {
+    const cost = num(r.cost_usd);
+    total += cost;
+    const key = r.project ?? null;
+    let g = byProject.get(key);
+    if (!g) {
+      g = { project: key, total_usd: 0, unattributed_usd: 0, runs: [] };
+      byProject.set(key, g);
+    }
+    g.total_usd += cost;
+    if (r.run_id === null || r.run_id === undefined) {
+      g.unattributed_usd += cost;
+    } else {
+      g.runs.push({
+        run_id: String(r.run_id),
+        title: r.title ?? null,
+        kind: r.kind ?? null,
+        state: r.state ?? null,
+        at: iso(r.at),
+        cost_usd: cost,
+        pr_number: r.pr_number ?? null,
+        pr_url: r.pr_url ?? null,
+        pr_state: r.pr_state ?? null,
+      });
+    }
+  }
+  const groups = [...byProject.values()];
+  for (const g of groups) g.runs.sort((a, b) => b.cost_usd - a.cost_usd);
+  groups.sort((a, b) => {
+    if (a.project === null) return 1;
+    if (b.project === null) return -1;
+    return b.total_usd - a.total_usd;
+  });
+  return { total_usd: total, groups };
+}
+
+/**
+ * Every project's per-run spend for the tenant in one read — the
+ * drill-down behind tenantSpendSnapshot (spend detail, #563). Same
+ * ledger definition: effective entries only, direct per-run sums (no
+ * descendant roll-up — runSpend's tree sum would double-count here),
+ * so each project's lines plus its unattributed rows equal the
+ * snapshot's per-project line and all groups equal the lifetime total.
+ * A run's PR outcome resolves from its own subject, else its child PR
+ * run's subject, else engineer_runs via the subject's decision_id;
+ * the PR's state is engineer_runs' latest row for that URL.
+ */
+export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
+  const s = sql();
+  const rows = (await s`
+    WITH grouped AS (
+      SELECT
+        c.project AS project,
+        c.run_id::text AS run_id,
+        r.title, r.kind, r.state,
+        COALESCE(r.created_at, MAX(c.ts)) AS at,
+        SUM(c.cost_usd)::float8 AS cost_usd,
+        COALESCE(
+          r.subject->>'pr_url',
+          (SELECT ch.subject->>'pr_url' FROM runs ch
+            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
+            ORDER BY ch.created_at LIMIT 1),
+          er.pr_url
+        ) AS pr_url,
+        COALESCE(
+          (r.subject->>'pr_number')::int,
+          (SELECT (ch.subject->>'pr_number')::int FROM runs ch
+            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
+            ORDER BY ch.created_at LIMIT 1),
+          (er.payload->>'pr_number')::int
+        ) AS pr_number
+      FROM cost_log c
+      LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = c.run_id
+      LEFT JOIN engineer_runs er
+        ON er.tenant_id = ${tid} AND er.decision_id = r.subject->>'decision_id'
+      WHERE c.tenant_id = ${tid}
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
+      GROUP BY c.project, c.run_id, r.id, r.title, r.kind, r.state,
+               r.created_at, r.subject, er.pr_url, er.payload
+    )
+    SELECT g.project, g.run_id, g.title, g.kind, g.state, g.at, g.cost_usd,
+           g.pr_url, g.pr_number,
+           (SELECT er2.pr_state FROM engineer_runs er2
+             WHERE er2.tenant_id = ${tid} AND er2.pr_url = g.pr_url
+             ORDER BY er2.completed_at DESC NULLS LAST LIMIT 1) AS pr_state
+    FROM grouped g
+    ORDER BY g.cost_usd DESC
+  `) as Array<{
+    project: string | null;
+    run_id: string | null;
+    title: string | null;
+    kind: string | null;
+    state: string | null;
+    at: unknown;
+    cost_usd: number;
+    pr_number: number | null;
+    pr_url: string | null;
+    pr_state: string | null;
+  }>;
+  return foldTenantRunSpend(rows);
 }
 
 /** What one run cost, its own rows plus its descendants'. */

@@ -161,3 +161,64 @@ test("a presence read never sums money", () => {
     }
   }
 });
+
+// Spend detail (#563): the run-level drill-down reads the same ledger as
+// the snapshot, so its groups must reconcile with the snapshot's lines —
+// per project, and in total — with the snapshot's Unattributed remainder
+// landing in the null-project group.
+const TENANT_ROWS = [
+  { project: "hello-minions", run_id: "r-h1", title: "Sprint task: pricing page", kind: "sprint_task", state: "succeeded", at: "2026-12-19T10:00:00.000Z", cost_usd: 2.5, pr_number: 79, pr_url: "https://github.com/acme/site/pull/79", pr_state: "merged" },
+  { project: "hello-minions", run_id: "r-h2", title: "Plan sprint 4", kind: "plan", state: "succeeded", at: "2026-12-19T09:00:00.000Z", cost_usd: 0.52, pr_number: null, pr_url: null, pr_state: null },
+  { project: "ts-tally", run_id: "r-t1", title: "PR #3 in ts-tally", kind: "pr", state: "waiting", at: "2026-12-18T09:00:00.000Z", cost_usd: 1.32, pr_number: 3, pr_url: "https://github.com/acme/ts/pull/3", pr_state: "open" },
+  { project: "go-tally", run_id: "r-g1", title: "Nightly job", kind: "job", state: "failed", at: "2026-12-18T08:00:00.000Z", cost_usd: 0.5, pr_number: null, pr_url: null, pr_state: null },
+  { project: "go-tally", run_id: null, title: null, kind: null, state: null, at: null, cost_usd: 0.07, pr_number: null, pr_url: null, pr_state: null },
+  { project: null, run_id: null, title: null, kind: null, state: null, at: null, cost_usd: 0.14, pr_number: null, pr_url: null, pr_state: null },
+];
+
+test("tenant run spend groups reconcile with the snapshot lines", async () => {
+  const runs = loadRuns(async (strings) => {
+    const text = strings.join("?");
+    return text.includes("sandbox_limits") ? [SNAPSHOT_ROW] : TENANT_ROWS;
+  });
+  const snap = await runs.tenantSpendSnapshot("tenant-a");
+  const detail = await runs.tenantRunSpend("tenant-a");
+  assert.ok(Math.abs(detail.total_usd - snap.lifetime_usd) < 1e-9);
+  for (const line of snap.sandbox_limits) {
+    const g = detail.groups.find((x) => x.project === line.project);
+    assert.ok(g, `group for ${line.project}`);
+    assert.ok(Math.abs(g.total_usd - line.recorded_spend_usd) < 1e-9, line.project);
+    const parts = g.runs.reduce((a, r) => a + r.cost_usd, 0) + g.unattributed_usd;
+    assert.ok(Math.abs(parts - g.total_usd) < 1e-9, `${line.project} parts`);
+  }
+  const unattributed = detail.groups[detail.groups.length - 1];
+  assert.equal(unattributed.project, null);
+  assert.ok(Math.abs(unattributed.total_usd - snap.unattributed_usd) < 1e-9);
+  const hello = detail.groups.find((x) => x.project === "hello-minions");
+  assert.deepEqual([...hello.runs.map((r) => r.cost_usd)], [2.5, 0.52]);
+  assert.equal(hello.runs[0].pr_state, "merged");
+  assert.equal(hello.runs[0].pr_number, 79);
+  const go = detail.groups.find((x) => x.project === "go-tally");
+  assert.ok(Math.abs(go.unattributed_usd - 0.07) < 1e-9);
+});
+
+test("tenant run spend with no rows reads zero, not a guess", async () => {
+  const runs = loadRuns(async () => []);
+  const detail = await runs.tenantRunSpend("tenant-a");
+  assert.equal(detail.total_usd, 0);
+  assert.equal(detail.groups.length, 0);
+});
+
+// The per-run aggregations must apply the canonical effective-entry
+// predicate: an estimate superseded by a final never counts, here or in
+// the snapshot — otherwise the drill-down sums above the card's lines.
+test("per-run spend queries exclude superseded estimates", async () => {
+  const texts = [];
+  const runs = loadRuns(async (strings) => {
+    texts.push(strings.join("?"));
+    return [];
+  });
+  await runs.projectSpend("tenant-a", "demo-site");
+  await runs.tenantRunSpend("tenant-a");
+  assert.equal(texts.length, 2);
+  for (const t of texts) assert.match(t, /supersedes/);
+});
