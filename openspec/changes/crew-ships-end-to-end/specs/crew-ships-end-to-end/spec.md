@@ -5,9 +5,9 @@
 ### Requirement: Consent comes from the saved project settings and fails closed
 
 Consent for live actions SHALL come from the project's saved settings, never from a
-manifest-stamped record. A project SHALL be eligible only when a readable saved record
-carries consent that is present, unexpired, and not paused, AND the project is the one
-entry on the pilot allowlist. Any other consent state (unreadable store, missing,
+manifest stamp. A project SHALL be eligible only when a readable saved record
+carries present, unexpired, unpaused consent, AND the project is the pilot
+allowlist's one entry (`MINIONS_PILOT_ALLOWLIST`). Any other consent state (unreadable store, missing,
 expired, paused, revoked) SHALL count as not consented for every live action, with the
 state read — or the read failure — recorded on the run record.
 
@@ -124,6 +124,13 @@ eligibility, only "would_merge" is recorded.
 - **THEN** the merged outcome is adopted from GitHub's state, the reservation stays
   consumed, and the run chain records the adopted outcome
 
+#### Scenario: First read after a lost response still shows the PR open
+- **WHEN** a merge attempt was persisted before the request was sent, its response is
+  lost, the first GitHub read still shows the PR open, and a later read shows it merged
+- **THEN** the merged outcome is adopted and the reserved slot stays charged from the
+  attempt until that proof — no contender acquires it in between — and the open first
+  read is not treated as proof the merge failed
+
 #### Scenario: Two workers compete for the last daily slot
 - **WHEN** two workers each hold a gate-passing PR and one daily slot remains for the
   project
@@ -202,7 +209,8 @@ Repairs of a crew PR SHALL run under one active lease per (repo, PR), shared by 
 decision and the owner sweep's in-place repair, bound to the triggering review and the
 reviewed head. A head change SHALL NOT free the PR for a second repair while the lease
 is active; a dispatcher finding it held SHALL stand down and record the holder. Before
-pushing, the holder SHALL revalidate the lease and the PR's current head.
+pushing, the holder SHALL revalidate the lease and the PR's current head. The lease
+SHALL carry a TTL the holder heartbeats while it works.
 
 #### Scenario: Reviewer requests changes on a tenant PR
 - **WHEN** a reviewer requests changes on a crew PR in the tenant fleet
@@ -230,6 +238,13 @@ pushing, the holder SHALL revalidate the lease and the PR's current head.
   head its repair is based on
 - **THEN** the repair stops and re-evaluates instead of pushing onto the stale base
 
+#### Scenario: Lease holder crashes mid-repair
+- **WHEN** a repair lease's holder stops heartbeating and the lease's TTL lapses
+  mid-repair
+- **THEN** the lease may be taken over only after the taker re-reads the PR's current
+  head and binds the new lease to the head it read; the takeover is recorded, and no
+  second repair runs before the takeover
+
 #### Scenario: The ts-tally PR #3 case
 - **WHEN** the tenant sweep runs over ts-tally, whose PR #3 carries a changes-requested
   review and whose sprint decision already has its one engineer run
@@ -239,8 +254,9 @@ pushing, the holder SHALL revalidate the lease and the PR's current head.
 ### Requirement: The fix loop is capped by the existing review-round limits
 
 Each fix decision SHALL count as a review round on the PR record toward
-`MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr`. At the cap, no further fix
-decision SHALL be dispatched; the PR SHALL escalate to the owner with the round history.
+`MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr` (3). At whichever cap is
+reached first, no further fix decision SHALL be dispatched; the PR SHALL escalate to
+the owner with the round history.
 
 #### Scenario: The fix loop reaches its round cap
 - **WHEN** a third changes-requested review arrives on a PR that has already consumed

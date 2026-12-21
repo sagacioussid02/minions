@@ -16,7 +16,10 @@ here requires it, and this change's acceptance (task 11) does not measure it.
   lease, merge-commit receipts, episode/clock split, task 8↔9 dependency), and again
   after the autopilot's review (fix-loop round cap, founder derivation exception +
   consent-interface fix, `permissions.merge`, named census findings, concrete D4
-  ceilings).
+  ceilings), and again after the follow-up reviews of that revision (repair-lease
+  TTL/heartbeat with crash takeover, first-cap-reached ends the fix loop, the
+  allowlist named as `MINIONS_PILOT_ALLOWLIST`, task 4 as a task 10 prerequisite,
+  D2 write-ahead with the settling-read lost-response test).
 - [ ] **1. Structured skip reasons, including pre-run skips (R4, backend).** Every
   `execute_approved` and sweep skip exit records a stable reason code + detail (blocking
   question id, task state, existing run id). Skips that fire before a run record exists are
@@ -42,18 +45,25 @@ here requires it, and this change's acceptance (task 11) does not measure it.
   changes-requested review on a crew PR files a fix decision against the PR's existing
   branch (distinct decision record linked to the PR; outcome posted on the PR). Introduce
   the repair lease — one active lease per (repo, PR), bound to the triggering review and
-  the reviewed head — and take it from both this path and `pr_owner_sweep`'s in-place
+  the reviewed head, carrying a TTL the holder heartbeats — and take it from both this
+  path and `pr_owner_sweep`'s in-place
   repair: the second dispatcher stands down and records the lease holder, and a head
   change during an active lease starts no second repair. The lease holder revalidates
   the lease and the PR's current head before pushing; a head that moved under it stops
-  the repair for re-evaluation. Each fix decision counts as a review round toward
-  `MAX_REVIEW_ROUNDS_PER_PR` (2) / `max_retries_per_pr`; at the cap the PR escalates to
-  the owner. A repair that would materially change scope or raise risk parks the PR for
+  the repair for re-evaluation. A lease whose holder is gone (heartbeat stale, TTL
+  lapsed) may be taken over only after the taker re-reads the PR's current head and
+  binds the new lease to the head it read, with the takeover recorded. Each fix decision
+  counts as a review round toward
+  `MAX_REVIEW_ROUNDS_PER_PR` (2) / `max_retries_per_pr` (3) — whichever cap is reached
+  first ends the loop; at the cap the PR escalates to the owner. A repair that would
+  materially change scope or raise risk parks the PR for
   re-approval instead of pushing; a pushed new head requires fresh review + CI before
   merge. Tests: the ts-tally #3 shape dispatches; sweep and fix decision racing the same
   PR produce exactly one repair; a head change mid-repair starts no second repair; a
   scope-exceeding fix parks; a second request during an active lease files nothing; a
-  third changes-requested review escalates to the owner instead of dispatching.
+  third changes-requested review escalates to the owner instead of dispatching; a lease
+  holder crashing mid-repair loses the lease at TTL expiry, and the takeover re-reads
+  the head before any second repair runs.
 - [ ] **5. Consent from saved settings, fail closed (blocker B1).** First, the interface:
   `settings_consent` today returns only a state string and `load_settings` swallows store
   read errors into the derived fallback (`settings/derive.py:101-128`) — change the
@@ -80,12 +90,18 @@ here requires it, and this change's acceptance (task 11) does not measure it.
   released on abort/refusal; TTL expiry releases only an *untouched* reservation — once
   a merge is attempted the slot stays charged until GitHub proves the outcome) → mark
   ready → recheck required CI + approval at the head SHA → merge pinned to the reviewed
-  SHA (existing `act.py` pin kept; lost-response adoption extended across the pair).
+  SHA (existing `act.py` pin kept; the merge attempt is persisted **before** the merge
+  request is sent — write-ahead — and lost-response adoption is extended across the
+  pair).
   Pause, freeze, and kill are re-read before each GitHub write. Eligibility includes the
   saved record's `permissions.merge` posture (`may(settings, "merge_pr")` at `crew_low` /
   `crew_low_medium` for the PR's risk). The after-the-fact `_merges_today` count no longer
   decides the cap. Failure-injection tests: crash between ready and merge; lost merge
-  response; two workers racing the last slot; **lost response + TTL expiry + a second
+  response — including the settling read: the first post-timeout GitHub read still shows
+  the PR open and a later read shows it merged, the slot charged throughout and a
+  contender unable to acquire it in between (an open read right after a timeout is not
+  proof the merge failed); two workers racing the last slot; **lost response + TTL
+  expiry + a second
   contender for the last slot, combined**; consent revoked between ready and merge; ready
   triggering a new required check that fails the recheck. Ships dark: posture still
   shadow/off everywhere.
@@ -120,13 +136,17 @@ here requires it, and this change's acceptance (task 11) does not measure it.
   blocking gap task — named, scoped, and filed as an issue — and founder live posture
   waits on it. Tenant pilot does not wait on this task.
 - [ ] **10. Pilot enablement — one disposable project (R1 rollout; gated).** Requires
-  tasks 5, 6, and 7 merged, including task 5's merge-path census proven in isolation and
-  its pre-flip posture census showing only the pilot would be live. Config only:
+  tasks 4, 5, 6, and 7 merged — including task 4's repair lease and its repair-race
+  tests (task 11's live repair depends on them), task 5's merge-path census proven in
+  isolation, and its pre-flip posture census showing only the pilot would be live.
+  Config only:
   `MINIONS_AUTONOMY=on` on the tenant fleet's workflows; an explicit owner opt-in
   saved-settings record on ONE disposable tenant project (not hello-minions / ts-tally /
   go-tally) whose record also carries the merge permission — `permissions.merge` at
-  `crew_low_medium` (`may(..., "merge_pr")`), since consent alone never merges; and a
-  one-project pilot allowlist naming exactly that project, in addition to its consent.
+  `crew_low_medium` (`may(..., "merge_pr")`), since consent alone never merges; and the
+  pilot allowlist set to exactly that project, in addition to its consent — the repo
+  Variable `MINIONS_PILOT_ALLOWLIST` on `sagacioussid02/minions`, wired into the tenant
+  workflows' env in `_cron-shared.yml` (design D1).
   No other project goes live. No code. (Sidd/autopilot lands the workflow env change —
   Muse's push path cannot write `.github/workflows/`.)
 - [ ] **11. Acceptance run (R7).** On the pilot project: (a) one real unit of work travels

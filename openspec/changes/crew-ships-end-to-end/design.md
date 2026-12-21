@@ -72,10 +72,18 @@ derived settings and the freeze record). The operative rules:
   tenant project whose owner opt-in is an explicit saved-settings record created for the
   pilot. No other project goes live in this change.
 - **Pilot allowlist.** Consent alone never makes a project live in this change: the
-  pilot runs under an explicit allowlist naming exactly one project (fleet
-  configuration, one entry), in addition to that project's saved-settings consent. A
-  consented project that is not on the allowlist stays shadow. Widening the allowlist
-  is a follow-up decision, not a config tweak inside this change.
+  pilot runs under an explicit allowlist naming exactly one project, in addition to
+  that project's saved-settings consent. The allowlist has a concrete home:
+  **`MINIONS_PILOT_ALLOWLIST`**, a repo Variable on `sagacioussid02/minions` wired
+  into the tenant workflows' env in `.github/workflows/_cron-shared.yml` — the Dec 20
+  pattern used for the identity/enforcement vars — and read by the worker from the
+  process environment on the same channel as `MINIONS_AUTONOMY` (beside
+  `autonomy_mode` in `autonomy/gates.py`). Its value is exactly one project name;
+  unset, empty, or multi-entry reads as *no* project live (fail closed). The pre-flip
+  posture census reads the same variable, and naming it here is what keeps task 10
+  config-only. A consented project that is not on the allowlist stays shadow.
+  Widening the allowlist is a follow-up decision, not a config tweak inside this
+  change.
 - **Stop states are rechecked before each GitHub write.** Pause, freeze, revocation,
   and `MINIONS_AUTONOMY` are re-read immediately before every live GitHub write (each
   step of the D2 protocol, each repair push under D3) — not only when a run starts. A
@@ -136,8 +144,11 @@ the merge action is a protocol, in this order:
    released, reason recorded, PR left for the owner.
 4. **Merge, pinned.** The merge call keeps its existing protection: it pins the reviewed
    head SHA (`github.merge_pull_request(..., sha=sha)`, `act.py:93-97`), so a head that
-   moved between review and merge refuses instead of merging unreviewed code. A completed
-   merge consumes the reservation; an abort or a refused merge releases it.
+   moved between review and merge refuses instead of merging unreviewed code. The attempt
+   is **written ahead**: before the merge request is sent, the worker persists the
+   attempt record (reservation, PR, reviewed SHA), so recovery can always distinguish
+   an attempted merge from an unattempted one. A completed merge consumes the
+   reservation; an abort or a refused merge releases it.
 
 Reservation semantics: a reservation is held by one worker for one PR, is consumed by a
 completed merge, and is released on abort/refusal. A bounded TTL releases a reservation
@@ -160,8 +171,13 @@ Failure modes, each a required test in the implementation task:
 - **Lost merge response.** The merge lands but the response is lost. The existing
   reconciliation (`adopted_merge`, `act.py:100-110`) already adopts GitHub's state for
   exactly this case; the protocol extends the same treatment across the pair: on recovery,
-  GitHub's PR state is the truth, the reservation stays consumed, and the run chain records
-  the adopted outcome.
+  GitHub's PR state is the truth — but it is read until it settles. The first read after
+  the timeout can still show the PR **open** while the merge is landing, and an open PR
+  immediately after a timeout is **not** proof the merge failed. Recovery keeps
+  re-reading; the reservation stays charged the whole time, no contender can take the
+  slot in between, and only a proven outcome settles the reservation — merged →
+  consumed, proven unmerged → released. Once the outcome is proven, the run chain
+  records the adopted outcome.
 - **Two workers, one slot.** Covered above: one reservation wins; the other PR is left
   for the owner with the cap named.
 - **Lost response + expiry + contender, together.** Worker A attempts the merge, the
@@ -203,6 +219,13 @@ The contract that keeps the two dispatchers from colliding:
   lease is active starts no second repair; it waits for the active one. The lease is
   released when the repair completes, is abandoned at a D4 ceiling, or the PR merges or
   closes.
+- **The lease expires; a dead holder locks nothing.** Like the D2 reservations, the
+  lease carries a TTL that the holder heartbeats while it works. The release conditions
+  above are the normal exits; if the holder dies mid-repair (heartbeat stale, TTL
+  lapsed), the lease may be taken over — but only after the taker re-reads the PR's
+  current head (the revalidate-before-push rule, applied to takeover) and binds the new
+  lease to the head it actually read. The takeover is recorded on the PR. A lease with
+  a live heartbeat is never taken over.
 - **Revalidate before pushing.** Before each push, the lease holder revalidates both
   that it still holds the lease *and* that the PR's current head is still the head the
   repair is based on. If the head moved under it (someone else pushed), the repair stops
@@ -217,9 +240,10 @@ The contract that keeps the two dispatchers from colliding:
   the same reviewed-SHA discipline the merge pin (D2) enforces mechanically.
 - **The fix loop is capped.** Re-dispatch fixes the dead end; it does not make the loop
   unbounded. Each fix decision counts as a review round on the PR record toward the
-  existing caps — `MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr`. At the cap,
-  no further fix decision is dispatched: the PR escalates to the owner with the round
-  history instead of cycling again.
+  existing caps — `MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr` (3).
+  **Whichever cap is reached first ends the loop.** At the cap, no further fix decision
+  is dispatched: the PR escalates to the owner with the round history instead of cycling
+  again.
 
 One active lease per PR also preserves the original loop guards: at most one fix run per
 PR at a time, fix decisions are distinct auditable records (so the one-run-per-decision
