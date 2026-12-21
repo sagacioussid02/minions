@@ -107,17 +107,6 @@ jobs:
           MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
           # Crew initiative kill switch (#337): set the repo variable to "off".
           MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
-        run: |
-          echo "Running: minions ${{ inputs.command }}"
-          {
-            echo "## minions \`${{ inputs.command }}\`"
-            echo ""
-            echo "_Started $(date -u +%Y-%m-%dT%H:%M:%SZ)_"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          set -o pipefail
-          minions ${{ inputs.command }} 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
           MINIONS_EXPECTED_DB_IDENTITY: ${{ vars.MINIONS_EXPECTED_DB_IDENTITY }}
           MINIONS_ENFORCE_SOURCE_OF_TRUTH: ${{ vars.MINIONS_ENFORCE_SOURCE_OF_TRUTH }}
           MINIONS_EXECUTION_ROLE: ${{ vars.MINIONS_EXECUTION_ROLE }}
