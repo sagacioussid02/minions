@@ -84,11 +84,20 @@ def run_scrum(
                 and d.tenant_id == manifest.tenant_id
                 and d.created_at >= period_start
             ]
-            runs = [
+            # Two slices of the same store. `runs` is the ritual's 2-day
+            # activity window — decisions and blockers are period-scoped by
+            # design. `all_runs` is the unwindowed set: the PR-state line
+            # and open_pr_count state *current* PR state, so they must be
+            # built from every run for the project, the same basis flow
+            # control's distinct_open_pr_count uses (RCA #3 S2 — a windowed
+            # slice here made a project with open PRs last touched >2 days
+            # ago report "PRs open: none").
+            all_runs = [
                 r
                 for r in engineer_runs_store.list_by_project(lookup_name)
-                if r.tenant_id == manifest.tenant_id and r.completed_at >= period_start
+                if r.tenant_id == manifest.tenant_id
             ]
+            runs = [r for r in all_runs if r.completed_at >= period_start]
             questions = (
                 [q for q in questions_store.list_all() if q.project == lookup_name]
                 if questions_store is not None
@@ -116,7 +125,7 @@ def run_scrum(
             blockers = [b.text for b in items]
             next_actions = _next_actions(decisions, items)
             summary = _summary(
-                lookup_name, decisions, runs, open_questions, blockers, next_actions,
+                lookup_name, decisions, all_runs, open_questions, blockers, next_actions,
                 waiting_on_operator=len(waiting_on_operator),
             )  # fmt: skip
             record = AgileRitualRecord(
@@ -141,7 +150,9 @@ def run_scrum(
                     "blockers_preview": [b[:180] for b in blockers[:3]],
                     "next_actions_preview": [a[:180] for a in next_actions[:3]],
                     "decisions_count": len(decisions),
-                    "open_pr_count": sum(1 for r in runs if (r.pr_state or "open") == "open"),
+                    # Current state, not period activity: count over the
+                    # unwindowed set, like the summary's PR line (RCA #3 S2).
+                    "open_pr_count": sum(1 for r in all_runs if (r.pr_state or "open") == "open"),
                     # #393: structured question counts, so no surface has to
                     # parse a number back out of the summary prose.
                     "questions_waiting_count": len(waiting_on_operator),
@@ -353,14 +364,16 @@ def _next_actions(decisions: list[Any], items: list[_Blocker]) -> list[str]:
 
 
 def _summary(
-    project, decisions, runs, open_questions, blockers, next_actions, *, waiting_on_operator: int
+    project, decisions, pr_runs, open_questions, blockers, next_actions, *, waiting_on_operator: int
 ) -> str:
     # Name the PRs (#258): a bare "1 merged PR(s)" next to a held PR read as
     # that PR having merged (#255).
     # Label the question slices (#393): the PO persona once cited the bare
     # live total ("18 open questions") to an operator whose inbox was empty.
+    # pr_runs is the project's UNWINDOWED run set: the PR line states current
+    # PR state, so it must not be the scrum's 2-day activity slice (RCA #3 S2).
     return (
-        f"{project} scrum: {len(decisions)} recent Decision(s), {pr_state_line(runs)}, "
+        f"{project} scrum: {len(decisions)} recent Decision(s), {pr_state_line(pr_runs)}, "
         f"{waiting_on_operator} question(s) waiting on the operator; "
         f"{len(open_questions)} live across the crew. "
         f"Blockers: {len(blockers)}. Next: {next_actions[0]}"
