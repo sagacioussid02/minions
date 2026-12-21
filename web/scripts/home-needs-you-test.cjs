@@ -103,7 +103,7 @@ test("an all-clear strip says so instead of rendering blanks", () => {
     }),
   );
   assert.match(html, /Nothing waiting on you/);
-  assert.match(html, /No failures in the last 48 hours/);
+  assert.match(html, /No unrecovered failures in the last 48 hours/);
   assert.match(html, /Nothing scheduled right now/);
 });
 
@@ -246,7 +246,7 @@ test("a failure settled by the owner's decision is mentioned, not hidden as 'no 
   );
   assert.match(html, /No open failures/);
   assert.match(html, /2 owner-email failures were logged/);
-  assert.doesNotMatch(html, /No failures in the last 48 hours/);
+  assert.doesNotMatch(html, /No unrecovered failures in the last 48 hours/);
   const one = renderToStaticMarkup(
     React.createElement(strip.NeedsYouStrip, {
       data: { ...data, settledFailures: 1 },

@@ -143,6 +143,9 @@ export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
   lifetime_usd: z.number(),
+  // RCA-3 S1: spend no per-project line covers, shown as its own
+  // "Unattributed" line so the displayed parts sum to lifetime_usd.
+  unattributed_usd: z.number(),
   // PR 5 task 5: null = no manifest budget set (honest absence; the
   // env/hardcoded weekly-cap fallbacks are gone).
   week_cap_usd: z.number().nullable(),

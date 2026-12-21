@@ -355,6 +355,7 @@ export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
     lifetime_usd: row.lifetime_usd,
+    unattributed_usd: row.unattributed_usd,
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
     sandbox_limits: row.sandbox_limits,
