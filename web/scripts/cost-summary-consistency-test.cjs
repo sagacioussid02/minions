@@ -43,6 +43,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   const row = {
     today_usd: 0.02,
     week_to_date_usd: 0.02,
+    lifetime_usd: 0.05,
     weekly_budget_usd: 25,
     sandbox_limits: [
       { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },
@@ -88,7 +89,12 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   assert.equal(summary.week_to_date_usd, 0.02);
   assert.equal(summary.sandbox_limits[0].recorded_spend_usd, 0.02);
   assert.equal(summary.week_cap_usd, 25);
-  // #166: spend logged with no project counts against the sandbox limit, so
-  // the "lifetime" figure can never be smaller than the week's total.
-  assert.match(calls[0].text, /OR c\.project IS NULL/);
+  // RCA-3 S1: the display aggregation partitions the lifetime total — the
+  // $0.03 the one project line doesn't cover surfaces as unattributed_usd
+  // (its own "Unattributed" line), so the displayed parts sum to the
+  // displayed total. The #166 counts-against-the-limit semantics live in
+  // the Python budget guard, not in this display join.
+  assert.equal(summary.lifetime_usd, 0.05);
+  assert.equal(summary.unattributed_usd, 0.03);
+  assert.doesNotMatch(calls[0].text, /OR c\.project IS NULL/);
 });

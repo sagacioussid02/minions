@@ -43,6 +43,13 @@ export type SandboxSpend = Array<{
 export type TenantSpendSnapshot = SpendTotals & {
   weekly_budget_usd: number;
   sandbox_limits: SandboxSpend;
+  /**
+   * Spend no sandbox line covers — NULL-project rows and spend under a
+   * name with no sandbox-listed project. Derived as lifetime minus the
+   * per-project lines so the displayed parts always sum to the displayed
+   * lifetime total (RCA-3 S1); rendered as its own "Unattributed" line.
+   */
+  unattributed_usd: number;
 };
 
 const num = (v: unknown): number => {
@@ -219,12 +226,15 @@ export async function tenantSpendSnapshot(
         (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
         COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
       FROM tenant_projects tp
-      -- Spend logged with no project counts against the limit too, as the
-      -- Python budget guard counts it (#166); otherwise the week total could
-      -- exceed the "lifetime" figure shown beside it.
+      -- Display buckets must partition the lifetime total (RCA-3 S1): a
+      -- project's line counts only its own rows. Spend logged with no
+      -- project is NOT folded in here — it surfaces as the snapshot's
+      -- unattributed_usd instead. (Cap enforcement keeps the #166
+      -- counts-against-the-limit semantics in the Python budget guard;
+      -- this join is presentation only.)
       LEFT JOIN cost_log c
         ON c.tenant_id = ${tid}
-        AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
+        AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
         AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
         AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
           SELECT 1 FROM cost_log f
@@ -254,18 +264,34 @@ export async function tenantSpendSnapshot(
     FROM cost_totals totals
     CROSS JOIN weekly_budget budget
   `) as TenantSpendSnapshot[];
-  return (
-    rows[0] ?? {
-      today_usd: 0,
-      week_to_date_usd: 0,
-      lifetime_usd: 0,
-      weekly_budget_usd: 0,
-      sandbox_limits: [],
-    }
+  const snapshot = rows[0] ?? {
+    today_usd: 0,
+    week_to_date_usd: 0,
+    lifetime_usd: 0,
+    weekly_budget_usd: 0,
+    sandbox_limits: [],
+  };
+  // The remainder the per-project lines don't cover, shown as its own
+  // "Unattributed" line so the displayed parts sum to the displayed
+  // lifetime total (RCA-3 S1). Rounded to cents, never negative.
+  const attributed = snapshot.sandbox_limits.reduce(
+    (sum, line) => sum + num(line.recorded_spend_usd),
+    0,
   );
+  const remainder = num(snapshot.lifetime_usd) - attributed;
+  return {
+    ...snapshot,
+    unattributed_usd: remainder > 0 ? Math.round(remainder * 100) / 100 : 0,
+  };
 }
 
-/** Sandbox limits and recorded spend, optionally as of a moment (replay). */
+/**
+ * Sandbox limits and recorded spend, optionally as of a moment (replay).
+ * Display aggregation (RCA-3 S1): each project's line counts only its own
+ * rows — NULL-project spend is not folded into every line (the Python cap
+ * guard keeps the #166 semantics); tenantSpendSnapshot surfaces the
+ * remainder as unattributed_usd.
+ */
 export async function sandboxSpend(tid: string, asOf: Date | null = null): Promise<SandboxSpend> {
   const s = sql();
   return (await s`
@@ -276,7 +302,7 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
     FROM tenant_projects tp
     LEFT JOIN cost_log c
       ON c.tenant_id = ${tid}
-      AND (c.project = COALESCE(tp.manifest_json->>'name', tp.project) OR c.project IS NULL)
+      AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
       AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
       -- Canonical ledger (PR 5 task 5): superseded estimates never count.
       AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (

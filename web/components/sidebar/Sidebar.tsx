@@ -146,7 +146,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
 }
 
 function SandboxLimits({ summary }: { summary: CostSummary }) {
-  if (summary.sandbox_limits.length === 0) return null;
+  if (summary.sandbox_limits.length === 0 && summary.unattributed_usd <= 0) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -155,6 +155,11 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
+      {summary.unattributed_usd > 0 && (
+        <div>
+          Unattributed: ${summary.unattributed_usd.toFixed(2)} recorded.
+        </div>
+      )}
     </div>
   );
 }
