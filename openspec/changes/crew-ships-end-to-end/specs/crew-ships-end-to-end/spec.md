@@ -4,12 +4,12 @@
 
 ### Requirement: Consent comes from the saved project settings and fails closed
 
-Consent for live actions SHALL come from the project's saved settings — the record the
-worker reads via `settings_consent` — never from a manifest-stamped record. A project
-SHALL be eligible only when a readable saved record carries consent that is present,
-unexpired, and not paused. Any other state (unreadable store, missing, expired, paused,
-revoked) SHALL count as not consented for every live action, with the state read — or the
-read failure — recorded on the run record.
+Consent for live actions SHALL come from the project's saved settings, never from a
+manifest-stamped record. A project SHALL be eligible only when a readable saved record
+carries consent that is present, unexpired, and not paused, AND the project is the one
+entry on the pilot allowlist. Any other consent state (unreadable store, missing,
+expired, paused, revoked) SHALL count as not consented for every live action, with the
+state read — or the read failure — recorded on the run record.
 
 #### Scenario: Owner opts the pilot project in
 - **WHEN** the owner saves an explicit consent record in the disposable pilot project's
@@ -21,6 +21,11 @@ read failure — recorded on the run record.
 - **THEN** no live action is taken, the project is treated as shadow, and the read failure
   is recorded on the run record
 
+#### Scenario: Consent without the allowlist is not enough
+- **WHEN** a project carries live consent in its saved settings but is not the pilot
+  allowlist's one entry
+- **THEN** the project remains shadow: verdicts are computed, no live action is taken
+
 #### Scenario: Derived consent alone is not an opt-in
 - **WHEN** a project has no saved settings record, so consent would derive from the
   manifest alone
@@ -29,6 +34,12 @@ read failure — recorded on the run record.
 #### Scenario: Consent revoked mid-pilot
 - **WHEN** the owner pauses or revokes consent in a project's saved settings
 - **THEN** live merging stops from the next evaluation, while shadow verdicts continue
+
+#### Scenario: Revocation lands between the two writes
+- **WHEN** consent is revoked (or the kill switch set, or autonomy frozen) after a PR is
+  marked ready but before the merge write
+- **THEN** the stop state is re-read before the merge write and the merge does not
+  happen; the PR is left ready for the owner with the stop named
 
 #### Scenario: The same consent governs conflict handling
 - **WHEN** consent is paused or revoked for a project
@@ -39,10 +50,10 @@ read failure — recorded on the run record.
 
 Before any project goes live, every code path that can merge a PR SHALL be enumerated (a
 merge-path census covering at least the autonomy act path, conflict-resolution merges,
-and the dossier-PR merge path), and for each path it SHALL be proven — by test or by a
-recorded pilot observation — that paused or revoked consent and the fleet kill switch
-(`MINIONS_AUTONOMY=off`) each stop merges on that path. A merge path that cannot be
-stopped by both SHALL block the pilot until it can.
+and the dossier-PR merge path), and for each path it SHALL be proven — by test, in
+isolation, before the pilot enables — that paused or revoked consent and the fleet kill
+switch (`MINIONS_AUTONOMY=off`) each stop merges on that path. A merge path that cannot
+be stopped by both SHALL block the pilot until it can.
 
 #### Scenario: Kill switch during the pilot
 - **WHEN** `MINIONS_AUTONOMY=off` is set while the pilot project is live
@@ -52,6 +63,28 @@ stopped by both SHALL block the pilot until it can.
 - **WHEN** the merge-path census finds a merge caller that consent pause and the kill
   switch do not gate
 - **THEN** the pilot does not enable live merge until that path is gated or removed
+
+#### Scenario: The review-loop merge path is named and decided
+- **WHEN** the census reaches the review-loop merge (`scheduled/pr_review_loop.py`,
+  merging today under `allow_merge` and the settings permit, with no `MINIONS_AUTONOMY`
+  gate and no `sha=` pin)
+- **THEN** the census records the decision for that path: it is put behind the fleet
+  kill switch and the reviewed-SHA pin, re-reading consent and freeze like every other
+  crew path — or it does not merge at all; the pilot does not enable while it merges
+  outside the kill switch
+
+#### Scenario: Owner-approved dossier merges gate differently
+- **WHEN** the census reaches the dossier merge path (an owner-approved ask, already
+  SHA-pinned and freeze-checked)
+- **THEN** it is classified owner-approved: gated by the kill switch and the freeze,
+  NOT by crew consent — and its stop-proof covers exactly those two
+
+#### Scenario: Pre-flip posture census shows one live project
+- **WHEN** the pre-flip census lists every project's effective posture (saved or
+  derived), founder projects included
+- **THEN** exactly one project — the pilot — reads as live under the new rules; any
+  other project reading as live (for example a founder manifest deriving active consent)
+  blocks enablement until explained and closed
 
 ### Requirement: A consented project's crew PR merges itself through the two-write protocol
 
@@ -103,6 +136,30 @@ eligibility, only "would_merge" is recorded.
 - **THEN** a further gate-passing PR is left for the owner with the cap named as the
   reason
 
+#### Scenario: TTL releases only an untouched reservation
+- **WHEN** a reservation's TTL lapses before any merge was attempted under it
+- **THEN** the slot is released and can be reserved by another worker
+
+#### Scenario: Attempted merge, lost response, expiry, and a contender
+- **WHEN** a worker attempts a merge and the response is lost, the reservation's TTL
+  passes, and a second worker contends for the last daily slot
+- **THEN** the slot stays charged to the first worker until GitHub's state proves the
+  merge outcome; only then is it consumed (merged) or freed (proven unmerged), and the
+  second worker proceeds only after that proof
+
+### Requirement: Consent alone never merges — the merge permission decides
+
+Eligibility SHALL include the saved record's `permissions.merge` posture permitting the
+merge: `may(settings, "merge_pr")` at `crew_low` / `crew_low_medium` for the PR's risk.
+A project whose consent is live but whose merge posture does not permit the merge SHALL
+NOT self-merge.
+
+#### Scenario: Consent without merge permission does not merge
+- **WHEN** a project's saved consent is live but its `permissions.merge` posture is
+  `owner_only` (or does not permit the PR's risk under `may(settings, "merge_pr")`)
+- **THEN** the PR is left for the owner with the merge permission named; consent alone
+  never merges
+
 ### Requirement: Protected paths always park for a human
 
 A crew PR that touches a protected path — auth, payments, CI configuration, dependencies,
@@ -139,36 +196,57 @@ freeze record); only the owner lifts a freeze. The fleet kill switch
 - **THEN** the project's autonomy is frozen with the reason recorded, no further PR
   self-merges there, and the owner is the one who lifts the freeze
 
-### Requirement: One repair claim per repo, PR, and reviewed head
+### Requirement: One active repair lease per PR, bound to the triggering review and head
 
-Repairs of a crew PR SHALL be dispatched under a single claim keyed by (repo, PR, head
-SHA), shared by the fix decision and the owner sweep's in-place repair. At most one claim
-per key SHALL be active; a dispatcher finding it held SHALL stand down and record the
-holder. The fix decision SHALL be a separate record linked to the PR, run against the PR's
-existing branch, its outcome posted on the PR; the original decision's existing run SHALL
-NOT make it terminal; a new head releases the old claim.
+Repairs of a crew PR SHALL run under one active lease per (repo, PR), shared by the fix
+decision and the owner sweep's in-place repair, bound to the triggering review and the
+reviewed head. A head change SHALL NOT free the PR for a second repair while the lease
+is active; a dispatcher finding it held SHALL stand down and record the holder. Before
+pushing, the holder SHALL revalidate the lease and the PR's current head.
 
 #### Scenario: Reviewer requests changes on a tenant PR
 - **WHEN** a reviewer requests changes on a crew PR in the tenant fleet
-- **THEN** a fix decision referencing the PR is filed, the repair claim for the reviewed
-  head is taken, an engineer run executes against the PR's existing branch, and its
-  outcome is posted on the PR
+- **THEN** a fix decision referencing the PR is filed, the repair lease is taken bound
+  to that review and the reviewed head, an engineer run executes against the PR's
+  existing branch, and its outcome is posted on the PR
 
 #### Scenario: Both dispatchers reach the same PR
-- **WHEN** the owner sweep and the fix decision both attempt a repair of the same PR at
-  the same head
-- **THEN** exactly one repair runs under the claim, and the other records that the repair
-  is already claimed
+- **WHEN** the owner sweep and the fix decision both attempt a repair of the same PR
+- **THEN** exactly one repair runs under the lease, and the other records that the
+  repair is already leased
 
 #### Scenario: A second request while a repair is running
-- **WHEN** changes are requested again while a repair claim for that PR is still active
+- **WHEN** changes are requested again while a repair lease for that PR is still active
 - **THEN** no second repair is dispatched; the new review waits for the active repair
+
+#### Scenario: The head changes while a repair is running
+- **WHEN** a crew PR's head changes (a push lands) while a repair lease for that PR is
+  active under the old head
+- **THEN** no second repair is dispatched for the new head; the active lease still owns
+  the PR's repair
+
+#### Scenario: The head moved under the lease holder
+- **WHEN** the lease holder is about to push but the PR's current head is no longer the
+  head its repair is based on
+- **THEN** the repair stops and re-evaluates instead of pushing onto the stale base
 
 #### Scenario: The ts-tally PR #3 case
 - **WHEN** the tenant sweep runs over ts-tally, whose PR #3 carries a changes-requested
   review and whose sprint decision already has its one engineer run
 - **THEN** the sweep dispatches the fix decision instead of skipping with "engineer run
   already exists"
+
+### Requirement: The fix loop is capped by the existing review-round limits
+
+Each fix decision SHALL count as a review round on the PR record toward
+`MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr`. At the cap, no further fix
+decision SHALL be dispatched; the PR SHALL escalate to the owner with the round history.
+
+#### Scenario: The fix loop reaches its round cap
+- **WHEN** a third changes-requested review arrives on a PR that has already consumed
+  its review rounds (`MAX_REVIEW_ROUNDS_PER_PR` = 2) in fix decisions
+- **THEN** no further fix decision is dispatched; the PR escalates to the owner with
+  the round history
 
 ### Requirement: A repair is authorized only for the reviewed scope and risk
 
@@ -197,27 +275,17 @@ NOT carry to that head (see the new-head scenario below).
 - **THEN** the PR is treated as unreviewed at that head: it needs a fresh review and fresh
   CI before the merge protocol will merge it
 
-### Requirement: The repair loop escalates permanent refusals — deduped, and capped in elapsed time
+### Requirement: The repair loop escalates permanent refusals, deduped by episode
 
 Skips in the PR owner sweep SHALL be counted by stable reason code. Consecutive skips with
 the identical code count toward `max_retries_per_pr`; at the cap the sweep SHALL
-escalate to the owner and stop retrying that PR.
-
-Escalations SHALL be deduped to one per
-(project, PR, reason code) episode. Episode total attempts and elapsed time SHALL be
-capped too — either ceiling escalates with the full reason history, even if reasons
-alternated. Counters SHALL persist on the run record across sweeps.
+escalate to the owner and stop retrying that PR. Escalations SHALL be deduped to one per
+(project, PR, reason code) episode.
 
 #### Scenario: The grounding refusal repeats
 - **WHEN** the engineer skips a PR with the reason code for "every proposed file exceeds
   the grounding limit" on `max_retries_per_pr` consecutive sweeps
 - **THEN** the sweep escalates to the owner with that reason and files no further retry
-
-#### Scenario: Reasons alternate
-- **WHEN** a PR is skipped for one reason code, then a different one, then the first
-  again, repeatedly over days
-- **THEN** the consecutive counter never fires on its own, but the episode's total attempts
-  or elapsed time reaches its ceiling and the sweep escalates with the reason history
 
 #### Scenario: Escalation does not repeat within an episode
 - **WHEN** a PR has already escalated for a reason code in its current episode and is
@@ -226,12 +294,30 @@ alternated. Counters SHALL persist on the run record across sweeps.
 
 #### Scenario: A differing code resets only the consecutive counter
 - **WHEN** a PR is skipped with a different reason code than the previous sweep
-- **THEN** the consecutive-identical counter resets, while the episode's total attempts and
+- **THEN** the consecutive-identical counter resets, while the total attempts and
   elapsed clock keep running
 
-#### Scenario: A real attempt resets the episode
-- **WHEN** a non-skip engineer attempt occurs on an escalated PR
-- **THEN** the episode closes; a later stuck sequence can escalate again as a new episode
+### Requirement: Retry clocks persist across attempts and are capped by flow_control ceilings
+
+A non-skip attempt SHALL close the episode but SHALL NOT reset the total-attempt or
+elapsed clocks; those clocks SHALL reset only on resolution or an explicit owner reset.
+Total attempts and elapsed time SHALL be capped by the manifest `flow_control` values
+`skip_total_attempts_cap` (default 9) and `skip_elapsed_cap_hours` (default 168); either
+ceiling SHALL escalate with the full reason history, even if reasons alternated. Counters
+SHALL persist on the run record across sweeps.
+
+#### Scenario: Reasons alternate
+- **WHEN** a PR is skipped for one reason code, then a different one, then the first
+  again, repeatedly over days
+- **THEN** the consecutive counter never fires on its own, but the total attempts or
+  elapsed time reaches its `flow_control` ceiling and the sweep escalates with the
+  reason history
+
+#### Scenario: A real attempt closes the episode but not the clocks
+- **WHEN** a non-skip engineer attempt occurs on an escalated PR and does not resolve it
+- **THEN** the episode closes (a later stuck sequence can escalate again as a new
+  episode), while the total-attempt and elapsed clocks keep running toward their
+  ceilings; only resolution or an explicit owner reset clears them
 
 ### Requirement: Every skip names its reason, and blocked shows as blocked
 
@@ -294,22 +380,22 @@ project gets a live merge posture.
 ### Requirement: Acceptance is a closed loop with a deployment receipt, not merged code
 
 Acceptance requires the loop to close on the pilot with zero human merge clicks, plus a
-deployment receipt tying the exact merge SHA to its deployed build, verified against it.
-
-One changes-requested cycle SHALL complete via the repair-claim requirement. A health
-verdict from the latest head, or a URL probe without a SHA match, SHALL NOT satisfy the
-receipt. Any run with a human-performed step is a recovery test, not a pass. Both runs
-SHALL be recorded in the close-out.
+deployment receipt tying the PR's merge commit to its deployed build; the reviewed head
+SHALL be recorded separately from the merge commit, and the receipt SHALL match the
+merge commit. A health verdict from the latest head, or a URL probe without a SHA
+match, SHALL NOT satisfy the receipt. Any run with a human-performed step is a recovery
+test, not a pass.
 
 #### Scenario: The pilot loop closes
 - **WHEN** the acceptance run executes on the pilot project
 - **THEN** the unit of work merges with no human merge click, and the close-out contains a
-  receipt whose merge SHA equals the PR's merged SHA and whose deployed build is the
-  deployment of that SHA, verified healthy
+  receipt recording the reviewed head and the merge commit as separate fields, whose
+  deployed build is the deployment of the merge commit, verified healthy
 
 #### Scenario: Verification points at the wrong release
 - **WHEN** deployment verification reports healthy but the deployed build's commit is not
-  the merge SHA of the acceptance PR (for example, the branch head moved after the merge)
+  the merge commit of the acceptance PR (for example, the branch head moved after the
+  merge, or the build is the reviewed head's rather than the squash merge commit's)
 - **THEN** the receipt is not issued and the acceptance run is not counted as passed
 
 #### Scenario: The owner lends a hand
@@ -317,7 +403,15 @@ SHALL be recorded in the close-out.
 - **THEN** the run is recorded in the close-out as a recovery test, and acceptance still
   requires a fully autonomous run with a receipt
 
-#### Scenario: The changes-requested cycle closes
-- **WHEN** the acceptance run drives a changes-requested crew PR through re-dispatch
-- **THEN** the fix lands on the same PR under the repair claim, the PR reaches merge (or an
-  explicit owner decision recorded on it), and the cycle is visible end to end on the PR
+#### Scenario: The repair acceptance runs the real path on the pilot
+- **WHEN** the acceptance run drives a changes-requested cycle on a crew PR of the pilot
+  project itself
+- **THEN** the fix lands on the same PR under the repair lease, the new head gets a fresh
+  review and fresh CI, the crew merges it, and a receipt is issued for its merge commit —
+  the cycle is visible end to end on the PR
+
+#### Scenario: A shadow repair does not pass acceptance
+- **WHEN** the changes-requested cycle is exercised only in shadow posture, or closed by
+  an owner's decision on the PR
+- **THEN** it is recorded in the close-out as recovery evidence, and acceptance still
+  requires the live same-PR repair on the pilot

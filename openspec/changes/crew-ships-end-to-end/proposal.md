@@ -56,25 +56,74 @@ resequenced around them:
   and the failure modes — crash between the writes, lost merge response, two workers racing
   for the last slot — are specified with tests (D2).
 - **B3 — repair authorization.** The owner sweep already repairs in place
-  (`scheduled/pr_owner_sweep.py:351-363`); the fix decision and the sweep share one claim
-  per repo, PR, and reviewed head. A changes-requested review is not blanket approval:
-  material scope or risk changes re-approve, and a new head gets fresh review and fresh
-  checks (D3).
-- **B4 — deployment receipt.** Acceptance requires a receipt tying the exact merge SHA to
-  the deployed build. `post_deploy_verify`'s latest-head read plus URL-probe fallback can
+  (`scheduled/pr_owner_sweep.py:351-363`); the fix decision and the sweep share one
+  repair lease per PR (revised from a per-head claim in the Dot re-review — see below).
+  A changes-requested review is not blanket approval: material scope or risk changes
+  re-approve, and a new head gets fresh review and fresh checks (D3).
+- **B4 — deployment receipt.** Acceptance requires a receipt tying the PR's merge commit
+  to the deployed build. `post_deploy_verify`'s latest-head read plus URL-probe fallback can
   report health for the wrong release and is explicitly insufficient; an owner handoff is
   a recovery test, not a pass (D8).
 - **Should-fixes.** Skips count by stable reason code, escalations dedupe, elapsed retries
   are capped even when reasons alternate, and pre-run skips are recorded on the job or task
   (D4–D5). The founder budget floor must be justified by measuring a full cycle including
   repair, and the YAML → backfill → worker load path must be verified, not assumed
-  (D6).
+  (D6; the founder execution proof itself is D7).
 
 Sequencing follows the review: skip visibility and bounded retries land first; live merge
 stays **off** until B1–B4 are resolved in their tasks; the pilot then enables exactly one
 disposable project. The paid-beta bar stays separate from this change's acceptance: a fresh
 tenant shipping useful work and starting Sprint 2 while Sprint 1 still needs the owner is a
 beta milestone, neither required nor blocked by this change.
+
+## Follow-up revisions (Dec 21, 2026 — Dot re-review + autopilot review of `119bebc`)
+
+Two further reviews of the revised spec landed the same day; this revision folds in both.
+All are tightenings of the contracts above, verified against main @ `7bfc70b` where they
+cite code:
+
+- **Pilot allowlist + per-write rechecks (Dot).** The pilot requires an explicit
+  one-project allowlist *in addition to* saved consent, and pause/freeze/kill are
+  rechecked before **each** GitHub write, not only at run start. The merge-path census
+  must be proven in isolation before the pilot enables (D1).
+- **Reservation expiry (Dot).** The D2 slot TTL releases only an *untouched* reservation;
+  once a merge is attempted the slot stays charged until GitHub proves the outcome. The
+  combined test — lost response + expiry + second contender — is required (D2).
+- **Repair lease (Dot).** The per-head claim becomes **one active lease per PR**, bound
+  to the triggering review and the reviewed head, revalidated (lease + current head)
+  before pushing — a head change mid-repair no longer opens the door to a second repair
+  (D3).
+- **Live repair acceptance (Dot).** The acceptance repair runs on the disposable pilot
+  through the real autonomous path (fresh review, CI, crew merge); shadow repairs and
+  owner decisions are recovery evidence, not a pass. The receipt records the reviewed
+  head separately from GitHub's merge commit and matches the **merge commit** (D8).
+- **D4 single reading (Dot, adopted as the only text by the autopilot review).** A
+  non-skip attempt closes the retry *episode*; the total and elapsed *clocks* persist
+  across attempts and close only on resolution or an explicit reset. The ceilings get
+  concrete config: `flow_control.skip_total_attempts_cap` (9) and
+  `flow_control.skip_elapsed_cap_hours` (168) (D4).
+- **Task 8 ↔ 9 dependency (Dot).** The budget measurement depends on the founder
+  execution path task 9 proves; task 8 therefore carries a separately approved bounded
+  measurement run, and its floor is provisional until task 9 lands (D6–D7).
+- **Fix-loop cap (autopilot).** Each fix decision counts as a review round toward
+  `MAX_REVIEW_ROUNDS_PER_PR` (2) / `max_retries_per_pr`; at the cap the PR escalates to
+  the owner — a third changes-requested review escalates instead of dispatching (D3).
+- **Founder derivation exception + consent interface (autopilot).** "Derived is never
+  looser" does **not** hold for founder manifests: with `tenant_id is None` they derive
+  active consent + `crew_low_medium` unconditionally (`settings/derive.py:62-75`), and
+  `settings_consent` / `load_settings` cannot today distinguish saved / derived /
+  unreadable (`derive.py:101-128`). The spec says so, and task 5 changes the interface
+  (D1). The pilot gate also gains a pre-flip census of every project's *effective*
+  posture, showing only the pilot would be live.
+- **`permissions.merge` (autopilot).** Eligibility names the merge permission, not just
+  consent: `may(settings, "merge_pr")` at `crew_low` / `crew_low_medium` for the PR's
+  risk, recorded in task 10's opt-in record. Consent alone never merges (D1–D2).
+- **Named census findings (autopilot).** The census decides two paths on paper: the
+  review-loop merge (`scheduled/pr_review_loop.py:1146` — merges today under
+  `allow_merge` + settings permit, with no `MINIONS_AUTONOMY` gate and no SHA pin) goes
+  behind the kill switch + SHA pin or stops merging; the dossier merge
+  (~`pr_review_loop.py:1372`, owner-approved) is gated by kill switch + freeze only,
+  **not** crew consent (D1).
 
 ## What changes
 
@@ -83,11 +132,15 @@ beta milestone, neither required nor blocked by this change.
   at or below the project's threshold, no protected paths) is marked ready and merged by
   the crew through the two-write protocol (D2). Protected paths — auth, payments, CI, deps,
   infra, migrations, secrets — still park for a human; that guardrail does not relax. The
-  pilot is one disposable tenant project with an explicit owner opt-in.
+  pilot is one disposable tenant project with an explicit owner opt-in, a
+  `permissions.merge` posture that permits the merge (`crew_low` / `crew_low_medium` via
+  `may(..., "merge_pr")` — consent alone never merges), and the one entry on the pilot
+  allowlist.
 - **Re-dispatch (R2).** A changes-requested review on a crew PR files a fix decision
-  against the PR's existing branch, under the one-claim rule shared with the owner sweep
+  against the PR's existing branch, under the one-lease rule shared with the owner sweep
   (D3). "Engineer run already exists" is no longer terminal for that case. One active
-  repair claim per PR head; the outcome posts back on the PR.
+  repair lease per PR, capped by the existing review-round limits; the outcome posts back
+  on the PR.
 - **Repair-loop escalation (R3).** Skips count toward the retry budget by stable reason
   code — consecutive identical codes exactly as non-skip attempts do — escalations dedupe
   per episode, and an elapsed/total ceiling escalates even when reasons alternate. At the
@@ -104,8 +157,9 @@ beta milestone, neither required nor blocked by this change.
   picks up an approved founder decision from the backfilled rows — or names the gap as a
   blocking task.
 - **Acceptance (R7).** The change is done when the loop closes on the pilot with zero
-  human merge clicks — including one full changes-requested cycle — and the deployment
-  step produces a receipt tying the exact merge SHA to the deployed build (D8). An owner
+  human merge clicks — including one full changes-requested cycle run live on the pilot
+  itself — and the deployment step produces a receipt tying the PR's merge commit
+  (recorded separately from the reviewed head) to the deployed build (D8). An owner
   handoff during the run is recorded as a recovery test, not a pass. Scenarios in the spec.
 
 ## Out of scope

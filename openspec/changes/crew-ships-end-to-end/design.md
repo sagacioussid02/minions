@@ -31,8 +31,19 @@ The review-loop worker does not read consent from the manifest. Its `_consent` c
 (`src/minions/__main__.py:2944-2951`), which reads the project's **saved settings**
 (`permissions.consent`), falling back to manifest-derived settings when no saved record
 exists or the store cannot be read (`src/minions/settings/derive.py:101-128`). The derived
-fallback is conservative by construction ("derived settings are never looser"), but it is
-not an owner's explicit opt-in — so this change does **not** stamp a second consent record
+fallback is conservative by construction ("derived settings are never looser") — **with
+one exception that matters: founder manifests.** A manifest with `tenant_id is None`
+derives *active* consent and a `crew_low_medium` merge posture unconditionally
+(`derive.py:62-75`), so for founder projects "derived" is not conservative at all. That is
+exactly why the operative rules below require a *saved* record for live actions and why
+the pilot allowlist (below) exists; the spec states this exception explicitly rather
+than leaning on the "never looser" slogan. Two interface facts shape task 5:
+`settings_consent` returns only a state string, and `load_settings` swallows store read
+errors into the derived fallback (`derive.py:107-116`) — so today a caller cannot
+distinguish *saved* from *derived* from *unreadable*. Task 5 changes that interface so
+the three states are distinct return values, and fail-closed is a property of the code,
+not of caller discipline. Derived consent, wherever it comes from, is not an owner's
+explicit opt-in — so this change does **not** stamp a second consent record
 on the manifest (the manifest's `autonomy_*` fields stay what they are: inputs to the
 derived settings and the freeze record). The operative rules:
 
@@ -54,18 +65,52 @@ derived settings and the freeze record). The operative rules:
   (`off` / shadow / `on`) is the master switch: `off` stops everything, everywhere,
   immediately. A project is live only when the fleet allows it *and* its saved-settings
   consent is live *and* it is not frozen (the freeze record the code reads is the
-  manifest's `autonomy_frozen_at`, `__main__.py:3131`). Otherwise the project is shadow:
+  manifest's `autonomy_frozen_at`, `__main__.py:3131`) *and* — during the pilot — it is
+  the one entry on the pilot allowlist (below). Otherwise the project is shadow:
   verdicts computed and recorded, humans merge.
 - **Pilot = one disposable project.** Enablement starts with exactly one disposable
   tenant project whose owner opt-in is an explicit saved-settings record created for the
   pilot. No other project goes live in this change.
+- **Pilot allowlist.** Consent alone never makes a project live in this change: the
+  pilot runs under an explicit allowlist naming exactly one project (fleet
+  configuration, one entry), in addition to that project's saved-settings consent. A
+  consented project that is not on the allowlist stays shadow. Widening the allowlist
+  is a follow-up decision, not a config tweak inside this change.
+- **Stop states are rechecked before each GitHub write.** Pause, freeze, revocation,
+  and `MINIONS_AUTONOMY` are re-read immediately before every live GitHub write (each
+  step of the D2 protocol, each repair push under D3) — not only when a run starts. A
+  stop state landing mid-run aborts the next write, with the reason recorded.
 - **Pause and kill are proven per merge path, not asserted.** The implementation task
-  includes a merge-path census: enumerate every code path that can merge a PR (the
-  autonomy act path, conflict-resolution merges via `handle_conflicts`, the dossier-PR
-  merge path, and any other caller of the GitHub merge call the census finds), and for
+  includes a merge-path census: enumerate every code path that can merge a PR, and for
   each one a test or a recorded pilot observation showing that (a) paused/revoked consent
-  and (b) `MINIONS_AUTONOMY=off` each stop it. A path the census finds that cannot be
-  stopped is a blocking defect for the pilot, not a footnote.
+  and (b) `MINIONS_AUTONOMY=off` each stop it. The census and its stop-proofs are
+  completed **in isolation** (tests and shadow observation, no live project) and recorded
+  as a standalone deliverable *before* the pilot task enables anything; the pilot is
+  gated on it. A path the census finds that cannot be stopped is a blocking defect for
+  the pilot, not a footnote.
+- **The census already has two named findings** (verified against main @ `7bfc70b`), and
+  the spec decides both now rather than leaving them to discovery:
+  - **The review-loop merge** (`src/minions/scheduled/pr_review_loop.py:1146`) merges
+    *today* when its caller passes `allow_merge=True`: it is gated by the settings
+    permit (`_merge_permit` → `may(settings, "merge_pr")`) but **not** by
+    `MINIONS_AUTONOMY`, and it merges **without** the `sha=` pin. Decision: before the
+    pilot, this path is put behind the fleet kill switch and the reviewed-SHA pin, and
+    it re-reads consent/freeze like every other crew path — or it does not merge at all.
+    A live path outside the kill switch is precisely what the census exists to catch;
+    this one is caught on paper first.
+  - **The dossier merge** (`pr_review_loop.py:1372`) is a different class: it executes
+    an *owner-approved* ask (the owner was asked, named the PR/head/file, and approved),
+    already pins `sha=head_sha`, and already honors the freeze. It is gated by the kill
+    switch and the freeze — **not** by crew consent, which would be category error: the
+    owner is the approver, not the crew. The census classifies every path it finds as
+    *crew* (consent + kill + freeze) or *owner-approved* (kill + freeze), and each class
+    gets its own stop-proof.
+- **Pre-flip posture census.** Before the pilot enables, the census deliverable also
+  lists **every project's effective posture** — saved or derived, per project, founder
+  included — showing that exactly one project (the pilot) would be live under the new
+  rules. Given the founder derivation exception above, this listing is evidence, not a
+  formality: if any other project would read as live, the pilot does not enable until
+  that is explained and closed.
 
 Why per project and not a global flip: the blast radius of a bad self-merge is one
 project's repo, the freeze record is already per project, and the beta's first users are
@@ -95,10 +140,15 @@ the merge action is a protocol, in this order:
    merge consumes the reservation; an abort or a refused merge releases it.
 
 Reservation semantics: a reservation is held by one worker for one PR, is consumed by a
-completed merge, is released on abort/refusal, and expires after a bounded TTL so a crash
-cannot leak the day's slots. Two workers competing for the last slot: exactly one wins
-the reservation; the loser leaves its PR for the owner with the cap named as the reason —
-it does not mark ready speculatively (unchanged from the original design on that point).
+completed merge, and is released on abort/refusal. A bounded TTL releases a reservation
+**only while it is untouched** — no merge yet attempted — so a crash before the merge
+write cannot leak the day's slots. Once a merge has been attempted, the slot stays
+charged until GitHub's state proves the outcome: merged → consumed; proven unmerged →
+released. An attempted-but-unproven reservation never expires back into the pool, and no
+second worker can take the slot while the outcome is unproven. Two workers competing for
+the last slot: exactly one wins the reservation; the loser leaves its PR for the owner
+with the cap named as the reason — it does not mark ready speculatively (unchanged from
+the original design on that point).
 
 Failure modes, each a required test in the implementation task:
 
@@ -114,11 +164,19 @@ Failure modes, each a required test in the implementation task:
   the adopted outcome.
 - **Two workers, one slot.** Covered above: one reservation wins; the other PR is left
   for the owner with the cap named.
+- **Lost response + expiry + contender, together.** Worker A attempts the merge, the
+  response is lost, the TTL passes, and worker B contends for the last slot. B does not
+  get the slot: A's reservation stays charged until GitHub proves A's outcome, and only
+  then is the slot consumed or freed for B. This combined case is a required test, not
+  three separate ones.
+- **Revocation between the writes.** Consent is revoked (or the kill switch set) after
+  mark-ready, before merge: the pre-write recheck (D1) sees the stop state and the merge
+  write never happens; the reservation is released and the PR left ready for the owner.
 
 In shadow mode none of this runs: verdicts are recorded, PRs stay drafts, humans merge —
 exactly as today.
 
-## D3. One repair claim per repo, PR, and reviewed head (R2, blocker B3)
+## D3. One active repair lease per PR, bound to the review and the head (R2, blocker B3)
 
 There are two repair dispatchers, and the design must reconcile them instead of adding a
 third. The **owner sweep already repairs in place**: for a changes-requested PR it calls
@@ -132,13 +190,23 @@ the fix belong on one PR; ts-tally #3 is the live instance).
 
 The contract that keeps the two dispatchers from colliding:
 
-- **One claim.** A repair claim is keyed (repo, PR number, reviewed head SHA). The fix
-  decision and the owner sweep take the *same* claim; whoever holds it owns the repair for
-  that head, and the other dispatcher stands down and records "repair already claimed by
-  <path>" instead of dispatching a second engineer onto the same branch.
-- **A claim is per head.** When a fix pushes a new head, the old claim is released. Work
-  on the new head needs a new claim — and, per the authorization rule below, fresh review
-  and fresh checks.
+- **One lease per PR.** A repair lease is keyed (repo, PR number) — *not* per head. The
+  fix decision and the owner sweep take the *same* lease; whoever holds it owns the PR's
+  repair, and the other dispatcher stands down and records "repair already leased by
+  <path>" instead of dispatching a second engineer onto the same branch. A per-head key
+  is not enough: if the head changes while the old worker is still running, a per-head
+  claim would let a second repair start on the new head — the lease is per PR precisely
+  so that cannot happen. A head change therefore never frees the PR for a second repair
+  while a lease is active.
+- **Bound to the trigger.** The lease records the triggering review and the reviewed
+  head SHA it was granted for. A further changes-requested review arriving while the
+  lease is active starts no second repair; it waits for the active one. The lease is
+  released when the repair completes, is abandoned at a D4 ceiling, or the PR merges or
+  closes.
+- **Revalidate before pushing.** Before each push, the lease holder revalidates both
+  that it still holds the lease *and* that the PR's current head is still the head the
+  repair is based on. If the head moved under it (someone else pushed), the repair stops
+  and re-evaluates instead of pushing onto a stale base.
 - **A review request is not blanket approval.** A changes-requested review authorizes
   repairing what the review asked for, at the reviewed scope and risk. If the fix would
   materially change scope (files or areas outside the reviewed change) or raise the PR's
@@ -147,8 +215,13 @@ The contract that keeps the two dispatchers from colliding:
 - **New head, fresh gates.** The original approval never carries to a new head: after a
   fix pushes, the PR needs a fresh review and fresh CI at the new head before any merge —
   the same reviewed-SHA discipline the merge pin (D2) enforces mechanically.
+- **The fix loop is capped.** Re-dispatch fixes the dead end; it does not make the loop
+  unbounded. Each fix decision counts as a review round on the PR record toward the
+  existing caps — `MAX_REVIEW_ROUNDS_PER_PR` (2) and `max_retries_per_pr`. At the cap,
+  no further fix decision is dispatched: the PR escalates to the owner with the round
+  history instead of cycling again.
 
-One active claim per PR also preserves the original loop guards: at most one fix run per
+One active lease per PR also preserves the original loop guards: at most one fix run per
 PR at a time, fix decisions are distinct auditable records (so the one-run-per-decision
 rule does not terminal them), and outcomes post back on the PR.
 
@@ -168,18 +241,25 @@ The revised contract (owner review, D4–D5):
   `consecutive_identical_skips` beside `followup_attempts`. A skip whose code equals the
   previous sweep's increments the consecutive counter; at `max_retries_per_pr` the sweep
   takes the *existing* escalation path and stops retrying that PR.
-- **Escalations dedupe.** One escalation per (project, PR, reason-code) *episode*. An
-  episode closes when a non-skip attempt occurs or the repair claim changes head (D3);
-  only a new episode can escalate again. The owner gets one question per stuck PR per
-  episode, not one per sweep.
+- **Escalations dedupe — one reading, stated once.** One escalation per (project, PR,
+  reason-code) *episode*. A non-skip attempt **closes the episode**: a later stuck
+  sequence is a new episode and can escalate again, and the owner gets one question per
+  stuck PR per episode, not one per sweep. But closing the episode does **not** reset
+  the clocks: the total-attempt and elapsed counters (below) run across attempts and
+  episodes alike, and they reset only on **resolution** (the repair completes, or the PR
+  merges or closes) or on an **explicit reset** by the owner. Episode and clocks are
+  different things with different closing rules; any text elsewhere that merges them is
+  superseded by this bullet.
 - **Elapsed retries are capped even when reasons alternate.** Alternation must not be an
   escape hatch: beside the consecutive-identical counter, the record tracks total skip
-  attempts and the first-skip timestamp for the PR's current repair episode. When either
-  the total-attempt ceiling or the elapsed ceiling is reached — regardless of how the
-  reasons alternated — the sweep escalates with the full reason history and stops. A
-  different reason, and any non-skip attempt, still reset the *consecutive* counter (so
-  transient variety doesn't fire the identical-skip escalation early) — they do not reset
-  the episode's total or elapsed clocks.
+  attempts and the first-skip timestamp for the PR. When either ceiling is reached —
+  regardless of how the reasons alternated — the sweep escalates with the full reason
+  history and stops. The ceilings are configuration, not constants: the manifest's
+  `flow_control.skip_total_attempts_cap` (default **9**) and
+  `flow_control.skip_elapsed_cap_hours` (default **168**, seven days), beside the
+  existing consecutive cap `max_retries_per_pr` (3). A different reason, and any non-skip
+  attempt, still reset only the *consecutive* counter (so transient variety doesn't fire
+  the identical-skip escalation early) — never the total or elapsed clocks.
 - Retry state lives on the engineer run record (where `followup_attempts` already
   persists), so it survives sweep restarts by construction.
 
@@ -240,7 +320,7 @@ the sweep executes from. The spec makes the proof a validation scenario and the 
 found, a blocking task — founder live posture (D1) is gated on it, the tenant pilot is
 not.
 
-## D8. Acceptance requires a deployment receipt for the exact merge SHA (R7, blocker B4)
+## D8. Acceptance requires a deployment receipt for the PR's merge commit (R7, blocker B4)
 
 `post_deploy_verify` today verifies *a* release, not necessarily *the* release this
 change merged: it resolves "the most-recent merged-to-main commit sha" from the default
@@ -251,14 +331,15 @@ that moved after the merge, and the verdict can attach to the wrong release.
 
 The acceptance contract is therefore a **receipt**, not a health verdict:
 
-- The receipt records: the PR, the **exact merge SHA** (from the merge event / the merged
-  PR record — the SHA the D2 protocol pinned and merged), the deployed build identifier
-  for that SHA (the deployment whose commit is the merge SHA, e.g. the Vercel deployment
+- The receipt records: the PR, the **reviewed head SHA** and GitHub's resulting **merge
+  commit SHA** as separate fields — for squash and rebase merges the merge commit is a
+  new SHA that is not the reviewed head — the deployed build identifier for the merge
+  commit (the deployment whose commit is that merge commit, e.g. the Vercel deployment
   id/commit ref), the verification result against that build, and timestamps.
-- Verification resolves the deployment *for the merge SHA*. URL probes may supplement the
-  receipt (the build is up and answering) but never substitute for the SHA match; an
-  "already verified healthy" record counts only when its SHA *is* the merge SHA being
-  verified.
+- Verification resolves the deployment *for the merge commit*. The receipt matches the
+  merge commit, never the reviewed head. URL probes may supplement the receipt (the build
+  is up and answering) but never substitute for the SHA match; an "already verified
+  healthy" record counts only when its SHA *is* the merge commit being verified.
 - **An owner handoff is a recovery test, not a pass.** If a human merges, deploys, or
   verifies any step of the acceptance run by hand, that run is recorded as a recovery
   test — valuable evidence the recovery path works, explicitly not a pass for the
@@ -268,10 +349,17 @@ The acceptance contract is therefore a **receipt**, not a health verdict:
 ## Sequencing and gates
 
 - **Order:** skip visibility (D5) and bounded retries (D4) land first — they are useful
-  under today's shadow posture and make every later step observable. The repair claim
+  under today's shadow posture and make every later step observable. The repair lease
   (D3), consent (D1), two-write merge (D2), and receipt (D8) contracts land next, still
   with live merge **off**. Only then does the pilot task enable live merge, on the one
   disposable project.
+- **Founder order:** the budget task (D6) depends on the execution path the proof task
+  (D7) verifies. Rather than renumbering, task 8 carries a **separately approved bounded
+  measurement run**: the owner approves one founder cycle (named project, spend-capped)
+  executed for measurement and costed from the spend records, and the floor it produces
+  is *provisional* until task 9 proves the production path — if task 9 finds the path
+  differs or is gapped, the measurement is re-run through the proven path before the
+  floor is called final.
 - **Live-merge gate:** no project goes live until the tasks implementing B1–B4 are merged
   and the pilot's opt-in record exists. `MINIONS_AUTONOMY` stays unset/off for live
   purposes until the pilot task.
@@ -297,10 +385,10 @@ The acceptance contract is therefore a **receipt**, not a health verdict:
 - **The two-write merge wedges a PR.** The protocol's recovery rules (D2) make every
   intermediate state resumable or owner-handed, with GitHub's PR state as the truth and
   the reservation expiring on a TTL.
-- **Two repair dispatchers double-dispatch.** The one-claim rule (D3) makes the fix
-  decision and the owner sweep mutually exclusive per (repo, PR, head), with the stand-down
-  recorded rather than silent.
-- **Runaway retries / fix loops.** One active repair claim per PR (D3); fix decisions are
+- **Two repair dispatchers double-dispatch.** The one-lease rule (D3) makes the fix
+  decision and the owner sweep mutually exclusive per PR — including across head
+  changes — with the stand-down recorded rather than silent.
+- **Runaway retries / fix loops.** One active repair lease per PR (D3); fix decisions are
   distinct auditable records, not silent re-runs; identical-skip escalation plus the
   elapsed/total ceilings (D4) convert an infinite silent retry into one owner question per
   episode; the open-PR cap in `execute_approved` still throttles new work while old PRs
