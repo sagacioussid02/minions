@@ -3814,7 +3814,7 @@ def execute_approved_tenant(
             continue
         rprint(
             f"\n[bold]Tenant execute-approved[/bold] {outcome.tenant_id} — "
-            f"executed {report.executed}, skipped {report.skipped}, "
+            f"executed {report.executed}, skipped {report.skipped}{report.skip_breakdown()}, "
             f"throttled {report.throttled}, errored {report.errored}"
         )
         for o in report.outcomes:
@@ -4462,7 +4462,8 @@ def cron_pr_owner_sweep(
     )
     rprint(
         f"\n[bold]PR owner sweep[/bold] — retried {report.retried}, "
-        f"escalated {report.escalated}, errored {report.errored}"
+        f"escalated {report.escalated}, errored {report.errored}, "
+        f"skipped {report.skipped}{report.skip_breakdown()}"
     )
     for o in report.outcomes:
         icon = {
@@ -4539,7 +4540,7 @@ def cron_execute_approved(
 
     rprint(
         f"\n[bold]Execute-approved sweep[/bold] — "
-        f"executed {report.executed}, skipped {report.skipped}, "
+        f"executed {report.executed}, skipped {report.skipped}{report.skip_breakdown()}, "
         f"throttled {report.throttled}, errored {report.errored}"
         + ("  [yellow](capped)[/yellow]" if report.capped else "")
     )

@@ -125,6 +125,10 @@ class EngineerResult(BaseModel):
     operator_comment_posted: bool = False  # §3.4 PR notifier comment
     skipped: bool = False
     skip_reason: str | None = None
+    # crew-ships-end-to-end D5: the stable code for skip_reason, set at
+    # the skip site (crews/skip_reasons.py). Counting is by code, never
+    # by prose; None only for results built outside run_engineer_crew.
+    skip_reason_code: str | None = None
     dry_run: bool = False
     # Preflight surface (Phase 4 of engineer-preflight-execution). Populated
     # when preflight ran; None for dry-runs, in-place fixes, and projects
@@ -853,6 +857,7 @@ def run_engineer_crew(
             decision_id=str(decision.id),
             skipped=True,
             skip_reason=f"decision status is {decision.status.value}, must be APPROVED",
+            skip_reason_code="decision_not_approved",
             dry_run=dry_run,
         )
 
@@ -915,6 +920,7 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=allowlist_skip,
+                skip_reason_code="guardrail_allowlist",
                 dry_run=False,
             )
     if not allowed_files:
@@ -923,6 +929,7 @@ def run_engineer_crew(
             task_id=str(task.id) if task else None,
             files_rejected=rejected,
             skipped=True,
+            skip_reason_code="no_allowed_changes",
             skip_reason=(
                 "engineer produced no allowed file changes"
                 + (
@@ -959,6 +966,7 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=claim_skip,
+                skip_reason_code="guardrail_claims",
                 claim_violations=claims or [],
                 dry_run=False,
             )
@@ -1004,6 +1012,7 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=preflight_skip,
+                skip_reason_code="preflight_failed",
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
@@ -1046,6 +1055,7 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=api_skip,
+                skip_reason_code="guardrail_public_api",
                 api_violations=api_violations,
                 dry_run=False,
                 preflight_attempted=bool(preflight_state["attempted"]),
@@ -1083,6 +1093,7 @@ def run_engineer_crew(
                     branch_name=branch_name,
                     skipped=True,
                     skip_reason=f"in-place target branch {branch_name!r} no longer exists",
+                    skip_reason_code="target_branch_missing",
                     dry_run=dry_run,
                 )
             raise
@@ -1098,6 +1109,7 @@ def run_engineer_crew(
                     f"branch {branch_name!r} has operator-authored commits; "
                     "in-place fix declines to overwrite"
                 ),
+                skip_reason_code="branch_has_operator_commits",
                 dry_run=dry_run,
             )
     else:
@@ -1128,6 +1140,7 @@ def run_engineer_crew(
                     files_rejected=rejected,
                     skipped=True,
                     skip_reason=f"held for a human: {held}",
+                    skip_reason_code="held_for_human",
                     dry_run=dry_run,
                 )
             if found is not None:
@@ -1153,6 +1166,7 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=f"branch {branch_name!r} already exists; resolve manually before retry",
+                skip_reason_code="branch_already_exists",
                 dry_run=dry_run,
             )
 
