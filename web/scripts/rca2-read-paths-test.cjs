@@ -1,0 +1,198 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// RCA-2 (minions-hq-rca-2.md) read-path fixes R1, R4, R6, R7:
+//  R1 — presence's "reviewing" tier defers to the reconciled pr_state, so a
+//       PR merged outside the review loop no longer freezes its reviewer.
+//  R4 — the Activity River shares the #415 recovery rule with Home: a job
+//       failure a later run succeeded past renders as recovered history.
+//  R6 — Jobs header counts come from one aggregate over the whole queue;
+//       the list under them is labelled the recent window.
+//  R7 — listActiveAgents derives its project set from tenant_projects
+//       only; history rows alone no longer conjure project pods.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+const React = require("react");
+const { renderToStaticMarkup } = require("react-dom/server");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    Date,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+const json = (p) => ({ __esModule: true, default: require(p) });
+const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
+  "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
+  "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
+});
+const ep = load("lib/error-presentation.ts");
+const q = load("lib/job-queries.ts", { "./cron-schedule": cron, "./error-presentation": ep });
+const panel = load("components/crew/JobsPanel.tsx", {
+  "@/lib/job-queries": q,
+  "@/lib/error-presentation": ep,
+});
+const roles = load("lib/roles.ts");
+const renderer = load("lib/activity-renderer.ts", {
+  "./roles": roles,
+  "./error-presentation": ep,
+});
+
+const queriesSrc = fs.readFileSync(path.join(__dirname, "..", "lib/queries.ts"), "utf8");
+const agentsBody = queriesSrc.slice(
+  queriesSrc.indexOf("export async function listActiveAgents"),
+  queriesSrc.indexOf("function liveRunFromRow"),
+);
+
+// ---------- R1 ----------
+
+test("R1: the reviewing join defers to the reconciled pr_state", () => {
+  const reviewing = agentsBody.slice(agentsBody.indexOf(") reviewing ON TRUE") - 900, agentsBody.indexOf(") reviewing ON TRUE"));
+  assert.match(reviewing, /review_status' IN/);
+  assert.match(reviewing, /er\.pr_state IS NULL OR er\.pr_state = 'open'/,
+    "a run whose PR sync has closed out (merged/closed/nonexistent) must not read as reviewing");
+});
+
+// ---------- R7 ----------
+
+test("R7: presence synthesis is restricted to registered projects", () => {
+  assert.match(agentsBody, /registered_projects AS \(/);
+  assert.match(agentsBody, /SELECT project AS key FROM tenant_projects/);
+  assert.match(agentsBody, /manifest_json->>'name' AS key/);
+  const restrictions = agentsBody.match(/IN \(SELECT key FROM registered_projects\)/g) ?? [];
+  assert.ok(restrictions.length >= 7, `expected the registry restriction on every history source, got ${restrictions.length}`);
+});
+
+test("R7: the pod scaffold reads tenant_projects only — no history union, founder included", () => {
+  const scaffold = agentsBody.slice(agentsBody.indexOf("Scaffold the full configured roster"));
+  assert.match(scaffold, /FROM tenant_projects WHERE tenant_id = \$\{tid\}/);
+  assert.doesNotMatch(scaffold, /SELECT project FROM (decisions|activity_log|cost_log)/,
+    "history tables must not re-enter the project set");
+  assert.doesNotMatch(scaffold, /tenant\.founder\s*\?/, "the founder no longer gets a history-based branch");
+  const mergeFilter = agentsBody.slice(agentsBody.indexOf("Surface any activity-derived agents"));
+  assert.match(mergeFilter, /if \(r\.project && !projects\.includes\(r\.project\)\) continue;/);
+});
+
+// ---------- R4 ----------
+
+const ev = (over = {}) => ({
+  id: 1,
+  ts: "2026-12-20T10:00:00.000Z",
+  event: "job_dead",
+  project: "demo-site",
+  role: null,
+  decision_id: null,
+  decision_summary: null,
+  crew: null,
+  run_id: null,
+  error: "pr_sync failed: Connection unexpectedly closed",
+  payload: { kind: "pr_sync", attempt: 3, max_attempts: 3 },
+  ...over,
+});
+const RECOVERED_AT = "2026-12-20T11:05:00.000Z";
+
+test("R4: a recovered job failure renders as history in the River", () => {
+  const line = renderer.describe(ev({ recovered_at: RECOVERED_AT }));
+  assert.match(line, /FAILED/);
+  assert.match(line, /recovered: a later run succeeded/);
+  assert.equal(renderer.eventClass(ev({ recovered_at: RECOVERED_AT })), null,
+    "a recovered failure is not an incident");
+});
+
+test("R4: an unrecovered job failure still renders as a failure", () => {
+  const line = renderer.describe(ev());
+  assert.match(line, /FAILED, out of retries/);
+  assert.doesNotMatch(line, /recovered: a later run succeeded/);
+  assert.equal(renderer.eventClass(ev()), "failure");
+});
+
+test("R4: a recovered retrying failure renders as history too", () => {
+  const retrying = ev({ event: "job_retrying", payload: { kind: "pr_sync", attempt: 1, max_attempts: 3 }, recovered_at: RECOVERED_AT });
+  assert.match(renderer.describe(retrying), /recovered: a later run succeeded/);
+  assert.equal(renderer.eventClass(retrying), null);
+});
+
+test("R4: listRecentEvents computes recovered_at with the shared #415 rule", () => {
+  const body = queriesSrc.slice(
+    queriesSrc.indexOf("export async function listRecentEvents"),
+    queriesSrc.indexOf("// ---------- Cost ----------"),
+  );
+  assert.match(body, /AS recovered_at/);
+  assert.match(body, /al\.event IN \('job_dead', 'job_retrying'\)/);
+  assert.match(body, /s\.kind = al\.payload->>'kind'/);
+  assert.match(body, /s\.project IS NOT DISTINCT FROM al\.project/);
+  assert.match(body, /s\.status = 'succeeded'/);
+  assert.match(body, /s\.finished_at > al\.ts/);
+  assert.match(body, /recovered_at: r\.recovered_at \? r\.recovered_at\.toISOString\(\) : null/);
+});
+
+// ---------- R6 ----------
+
+test("R6: jobQueueCounts is one aggregate statement over the whole queue", async () => {
+  const seen = [];
+  const db = async (strings) => {
+    seen.push(strings.join("?"));
+    return [
+      { key: "succeeded", n: 40 },
+      { key: "dead", n: 2 },
+      { key: "recovered", n: 5 },
+      { key: "pending", n: 3 },
+      { key: "retrying", n: 1 },
+    ];
+  };
+  const counts = await q.jobQueueCounts(db, "00000000-0000-0000-0000-000000000000");
+  assert.equal(seen.length, 1, "one statement = every count at the same instant");
+  assert.match(seen[0], /WITH keyed AS/);
+  assert.match(seen[0], /GROUP BY key/);
+  assert.match(seen[0], /first_success/, "dead rows are keyed by the #266 recovery fact");
+  assert.match(seen[0], /site_sentry/, "the population matches the list's (succeeded site checks out)");
+  assert.equal(counts.all, 51);
+  assert.equal(counts.succeeded, 40);
+  assert.equal(counts.dead, 2, "the Failed count is current failures only");
+  assert.equal(counts.recovered, 5);
+  assert.equal(counts.pending, 3);
+  assert.equal(counts.retrying, 1);
+});
+
+const NOW = new Date("2026-12-20T22:00:00Z");
+function succeededJob(overrides = {}) {
+  return {
+    id: "s1", kind: "pr_sync", project: "demo-site", status: "succeeded",
+    run_at: "2026-12-20T18:45:00.000Z", attempts: 1, max_attempts: 3, outcome: "synced: 0 changed",
+    last_error: null, created_at: "2026-12-20T18:45:00.000Z", finished_at: "2026-12-20T18:45:00.000Z",
+    pinned: false, recovered_at: null, ...overrides,
+  };
+}
+
+test("R6: the panel header shows the queue counts, and the list is labelled recent", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(panel.JobsPanel, {
+      jobs: [succeededJob()],
+      now: NOW,
+      counts: { all: 99, succeeded: 42, dead: 3 },
+    }),
+  );
+  assert.match(html, /All 99/, "the header counts the whole queue, not the one-row window");
+  assert.match(html, /Succeeded 42/);
+  assert.match(html, /Failed 3/);
+  assert.match(html, />recent</, "the list itself is labelled recent");
+});
+
+test("R6: without queue counts the panel falls back to counting the list", () => {
+  const html = renderToStaticMarkup(
+    React.createElement(panel.JobsPanel, { jobs: [succeededJob()], now: NOW }),
+  );
+  assert.match(html, /All 1/);
+  assert.match(html, /Succeeded 1/);
+});

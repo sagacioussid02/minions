@@ -8,13 +8,23 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect
-from minions.models.question import QuestionRecord, QuestionStatus
+from minions.models.question import QuestionRecord, QuestionStatus, freeze_question_text
 
 
 class PostgresQuestionStore:
     """Backed by the ``questions`` table. Drop-in for ``QuestionStore``."""
 
     def save(self, question: QuestionRecord) -> None:
+        with connect() as conn, conn.cursor() as cur:
+            # #423: a notified question's text is frozen on every save.
+            cur.execute(
+                "SELECT payload FROM questions WHERE id = %s",
+                (str(question.id),),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                raw = row[0] if isinstance(row[0], dict) else json.loads(row[0])
+                question = freeze_question_text(QuestionRecord.model_validate(raw), question)
         payload = question.model_dump(mode="json")
         with connect() as conn, conn.cursor() as cur:
             cur.execute(

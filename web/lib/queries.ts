@@ -11,7 +11,11 @@
  */
 
 import { sql } from "./db";
-import { getTenantId } from "./tenant";
+import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnapshot } from "./runs";
+import { verifyPrUrl, type PrVerification } from "./pr-verification";
+import { incidentBrief, type IncidentBrief } from "./incident-brief";
+import { getCurrentTenant, getTenantId } from "./tenant";
+import type { ReviewRow } from "./review-learning";
 import {
   type ActivityEvent,
   type AgileArtifact,
@@ -28,13 +32,12 @@ import {
 } from "./schemas";
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
-import {
-  AUDIT,
-  PER_PROJECT_ROLES,
-  SHARED_ENGINEERING_POOL,
-  SHARED_EXECUTIVE,
-  SHARED_SPECIALIST,
-} from "./roster";
+import { humanizeEventName } from "./error-presentation";
+import { configuredAgentRoster } from "./roster";
+import { normalizeTeam, type TeamSettings } from "./settings";
+import { rowsOnSeats, seatKey } from "./team";
+import { activityLines, type ActivityRow } from "./agent-activity";
+import { workLines, type WorkLine, type WorkRow } from "./agent-work";
 
 // ---------- Agents ----------
 
@@ -81,27 +84,120 @@ export async function getAgentProfile(agentId: string): Promise<AgentProfile | n
 }
 
 /**
+ * Each project's chosen team (team-presets D1), by project name. Projects
+ * with no saved team, or one that does not read, are absent: their crew is
+ * today's (D4).
+ */
+export async function loadTeams(tid: string): Promise<Record<string, TeamSettings>> {
+  const rows = (await sql()`
+    SELECT project, settings->'team' AS team FROM project_settings
+    WHERE tenant_id = ${tid}::uuid
+  `) as Array<{ project: string; team: unknown }>;
+  const out: Record<string, TeamSettings> = {};
+  for (const r of rows) {
+    const team = normalizeTeam(r.team);
+    if (team) out[r.project] = team;
+  }
+  return out;
+}
+
+/** Recent hellos (team-presets D6): which roster card said hello, and when. */
+export async function listCrewHellos(): Promise<Array<{ roster_key: string; at: string }>> {
+  const tid = await getTenantId();
+  const rows = (await sql()`
+    SELECT payload->>'roster_key' AS roster_key, ts FROM activity_log
+    WHERE tenant_id = ${tid} AND event = 'crew_hello' AND ts > NOW() - INTERVAL '30 days'
+    ORDER BY ts DESC
+    LIMIT 200
+  `) as Array<{ roster_key: string | null; ts: Date | string }>;
+  return rows
+    .filter((r) => r.roster_key)
+    .map((r) => ({
+      roster_key: String(r.roster_key),
+      at: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
+    }));
+}
+
+/** Every stored profile for this tenant — the roster's durable identities. */
+export async function listAgentProfiles(): Promise<AgentProfile[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const rows = (await s`
+    SELECT agent_id, role, display_name, persona, joined_sprint,
+           specialties, stats, updated_at
+    FROM agent_profiles
+    WHERE tenant_id = ${tid}
+    ORDER BY role, agent_id
+  `) as Array<{
+    agent_id: string;
+    role: string;
+    display_name: string | null;
+    persona: string;
+    joined_sprint: number | null;
+    specialties: unknown;
+    stats: Record<string, unknown> | null;
+    updated_at: Date | string;
+  }>;
+  return rows.map((r) => {
+    const stats = (r.stats ?? {}) as Record<string, unknown>;
+    return {
+      agent_id: r.agent_id,
+      role: r.role,
+      display_name: r.display_name,
+      persona: r.persona,
+      joined_sprint: r.joined_sprint,
+      specialties: Array.isArray(r.specialties) ? r.specialties.map(String) : [],
+      stats: {
+        prs_opened: Number(stats.prs_opened ?? 0),
+        prs_merged: Number(stats.prs_merged ?? 0),
+        reviews_received: Number(stats.reviews_received ?? 0),
+        blockers_hit: Number(stats.blockers_hit ?? 0),
+        last_active_at: stats.last_active_at ? String(stats.last_active_at) : null,
+      },
+      updated_at: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    };
+  });
+}
+
+/**
  * Derive live agent state from activity_log + cost_log.
  *
  * v0 trick: we synthesize an `agents` list from *distinct (project, role)
  * combinations seen in activity_log over the past 30 days*. This matches the
  * Python roster without needing to mirror the YAML over here. Agents that
  * never produced an event simply do not appear yet.
+ *
+ * RCA-2 R7: the synthesis is restricted to projects registered in
+ * tenant_projects for the tenant. History rows alone used to be enough to
+ * conjure a project pod (the alpha/beta/Demo ghosts); deleting those rows
+ * only suppressed the symptom. A project with history but no registry row
+ * no longer appears — registration is what makes a project.
  */
 export async function listActiveAgents(): Promise<AgentState[]> {
   const s = sql();
-  const tid = await getTenantId();
+  const tenant = await getCurrentTenant();
+  const tid = tenant.tenant_id;
   // The Python side writes role per-LLM-call into cost_log (most authoritative
   // for "who exists"), and per-event into activity_log.role when it has it. For
   // the many crew events where activity_log.role is null, derive role from
   // jsonb payload->'agents' (an array of role strings). Union the three sources
   // and pick the freshest event per (project, role).
   const rows = (await s`
-    WITH all_events AS (
-      SELECT project, role, ts, event, decision_id, error
+    WITH registered_projects AS (
+      -- RCA-2 R7: the registry keys a project can be known by — the
+      -- tenant_projects slug and its manifest display name (history rows
+      -- were written against either). NULL project = shared bench, kept.
+      SELECT project AS key FROM tenant_projects WHERE tenant_id = ${tid}
+      UNION
+      SELECT manifest_json->>'name' AS key FROM tenant_projects
+      WHERE tenant_id = ${tid} AND manifest_json->>'name' IS NOT NULL
+    ),
+    all_events AS (
+      SELECT project, role, ts, event, decision_id, error, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT
         al.project,
@@ -109,7 +205,8 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.error
+        al.error,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -117,27 +214,31 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       WHERE al.ts > NOW() - INTERVAL '30 days'
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
+        AND (al.project IS NULL OR al.project IN (SELECT key FROM registered_projects))
       UNION ALL
-      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error
-      FROM cost_log
+      SELECT project, role, ts, NULL::text AS event, decision_id, NULL::text AS error, id AS event_id
+      FROM cost_log -- presence, not spend (see lib/runs.ts)
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
+      UNION ALL
+      -- team-presets: Site Sentry's checks are the UI Healthchecker seat's work.
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, id AS event_id
+      FROM activity_log
+      WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
+        AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
     ),
     recent AS (
       SELECT
         project,
         role,
         MAX(ts) AS last_event_at,
-        (ARRAY_AGG(event ORDER BY ts DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
-        (ARRAY_AGG(decision_id ORDER BY ts DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
+        (ARRAY_AGG(event ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_event,
+        (ARRAY_AGG(error ORDER BY ts DESC, event_id DESC) FILTER (WHERE event IS NOT NULL))[1] AS last_error,
+        (ARRAY_AGG(decision_id ORDER BY ts DESC, event_id DESC) FILTER (WHERE decision_id IS NOT NULL))[1] AS last_decision_id,
         BOOL_OR(error IS NOT NULL AND ts > NOW() - INTERVAL '15 minutes') AS errored_recently
       FROM all_events
-      GROUP BY project, role
-    ),
-    cost_today AS (
-      SELECT project, role, SUM(cost_usd)::float8 AS cost_today_usd
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW()) AND tenant_id = ${tid}
       GROUP BY project, role
     ),
     -- Latest decision per (project, proposer_role) gives us a stable display
@@ -171,10 +272,12 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       r.role,
       r.last_event_at,
       r.last_event,
+      r.last_error,
       r.last_decision_id,
       r.errored_recently,
-      COALESCE(c.cost_today_usd, 0)::float8 AS cost_today_usd,
-      (r.last_event_at > NOW() - INTERVAL '90 seconds') AS in_flight,
+      0::float8 AS cost_today_usd,
+      (r.last_event_at > NOW() - INTERVAL '90 seconds'
+       AND COALESCE(r.last_event NOT IN ('crew_finished', 'crew_failed'), TRUE)) AS in_flight,
       -- Name resolution: the agent_names registry (this project, then the
       -- shared bench) is the source of truth; fall back to whatever name was
       -- stamped onto a Decision/Task only when the registry has no entry.
@@ -191,6 +294,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       -- the Python side — keep both in sync.
       CASE
         WHEN live.run_id IS NOT NULL THEN 'running'
+        WHEN r.last_event = 'crew_failed' THEN 'blocked'
         WHEN blocked.target_role IS NOT NULL THEN 'blocked'
         WHEN reviewing.decision_id IS NOT NULL THEN 'reviewing'
         WHEN assigned.reason IS NOT NULL THEN 'assigned'
@@ -198,6 +302,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       END AS status,
       CASE
         WHEN live.run_id IS NOT NULL THEN live.crew
+        WHEN r.last_event = 'crew_failed' THEN 'Last run failed'
         WHEN blocked.target_role IS NOT NULL THEN 'waiting on ' || blocked.target_role
         WHEN reviewing.decision_id IS NOT NULL THEN
           COALESCE('PR #' || reviewing.pr_number, reviewing.pr_url)
@@ -205,7 +310,6 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         ELSE NULL
       END AS detail
     FROM recent r
-    LEFT JOIN cost_today c USING (project, role)
     LEFT JOIN display_names dn USING (project, role)
     LEFT JOIN agent_names an_proj ON an_proj.role = r.role AND an_proj.project = r.project
     LEFT JOIN agent_names an_shared ON an_shared.role = r.role AND an_shared.project = 'shared'
@@ -255,7 +359,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     LEFT JOIN LATERAL (
       SELECT q.payload->>'target_role' AS target_role
       FROM questions q
-      WHERE q.status = 'open'
+      WHERE q.status IN ('open', 'asked')
         AND q.tenant_id = ${tid}
         AND q.payload->>'asker_agent_id' = (r.role || '@' || COALESCE(r.project, 'shared'))
       ORDER BY q.created_at DESC
@@ -264,6 +368,11 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     -- Engineer-run PR this agent owns, actively in review ("reviewing" tier).
     -- awaiting_operator_merge_approval and later states are deliberately
     -- excluded — that reads as "blocked on operator", not "in review".
+    -- review_status is written only by the review loop, which stops
+    -- candidating a record once sync reconciles pr_state; a PR merged
+    -- outside the loop would otherwise leave its reviewer "reviewing"
+    -- forever (RCA-2 R1). Defer to the reconciled pr_state: only a PR
+    -- sync has not closed out (NULL or 'open') can be in review.
     LEFT JOIN LATERAL (
       SELECT er.decision_id, (er.payload->>'pr_number')::int AS pr_number, er.pr_url
       FROM engineer_runs er
@@ -271,6 +380,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         AND er.payload->>'owner_agent_id' = (r.role || '@' || COALESCE(r.project, 'shared'))
         AND er.payload->>'review_status' IN
           ('assigned', 'reviewing', 'changes_requested', 'creator_responded')
+        AND (er.pr_state IS NULL OR er.pr_state = 'open')
       ORDER BY er.completed_at DESC
       LIMIT 1
     ) reviewing ON TRUE
@@ -290,6 +400,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     role: string;
     last_event_at: Date | null;
     last_event: string | null;
+    last_error: string | null;
     last_decision_id: string | null;
     errored_recently: boolean | null;
     cost_today_usd: number;
@@ -306,12 +417,25 @@ export async function listActiveAgents(): Promise<AgentState[]> {
     detail: string | null;
   }>;
 
+  const spentToday = await roleSpendToday(tid);
+  for (const r of rows) r.cost_today_usd = spentToday.get(roleKey(r.project, r.role)) ?? 0;
+  // team-presets: activity moves onto the seats that do the work now.
+  const teams = await loadTeams(tid);
+
   const recentEventRows = (await s`
-    WITH agent_events AS (
-      SELECT project, role, ts, event, decision_id, payload
+    WITH registered_projects AS (
+      -- RCA-2 R7: same registry restriction as the presence query above.
+      SELECT project AS key FROM tenant_projects WHERE tenant_id = ${tid}
+      UNION
+      SELECT manifest_json->>'name' AS key FROM tenant_projects
+      WHERE tenant_id = ${tid} AND manifest_json->>'name' IS NOT NULL
+    ),
+    agent_events AS (
+      SELECT project, role, ts, event, decision_id, error, payload, id AS event_id
       FROM activity_log
       WHERE ts > NOW() - INTERVAL '30 days' AND role IS NOT NULL
         AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
       UNION ALL
       SELECT
         al.project,
@@ -319,7 +443,9 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         al.ts,
         al.event,
         al.decision_id,
-        al.payload
+        al.error,
+        al.payload,
+        al.id AS event_id
       FROM activity_log al
       CROSS JOIN LATERAL jsonb_array_elements_text(
         COALESCE(al.payload->'agents', '[]'::jsonb)
@@ -327,6 +453,13 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       WHERE al.ts > NOW() - INTERVAL '30 days'
         AND al.payload ? 'agents'
         AND al.tenant_id = ${tid}
+        AND (al.project IS NULL OR al.project IN (SELECT key FROM registered_projects))
+      UNION ALL
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, payload, id AS event_id
+      FROM activity_log
+      WHERE ts > NOW() - INTERVAL '30 days' AND crew = 'site_sentry'
+        AND tenant_id = ${tid}
+        AND (project IS NULL OR project IN (SELECT key FROM registered_projects))
     ),
     ranked AS (
       SELECT
@@ -335,43 +468,53 @@ export async function listActiveAgents(): Promise<AgentState[]> {
         ts,
         event,
         decision_id,
+        error,
         payload,
-        ROW_NUMBER() OVER (PARTITION BY project, role ORDER BY ts DESC) AS rn
+        event_id,
+        ROW_NUMBER() OVER (PARTITION BY project, role ORDER BY ts DESC, event_id DESC) AS rn
       FROM agent_events
       WHERE event IS NOT NULL
     )
     SELECT
-      ranked.project, ranked.role, ranked.ts, ranked.event, ranked.decision_id, ranked.payload,
+      ranked.project, ranked.role, ranked.ts, ranked.event, ranked.decision_id, ranked.error, ranked.payload,
       (SELECT payload->>'summary' FROM decisions WHERE id::text = ranked.decision_id AND tenant_id = ${tid} LIMIT 1)
         AS decision_summary
     FROM ranked
-    WHERE rn <= 5
-    ORDER BY project NULLS FIRST, role, ts DESC
+    -- #335: room for a run of check-ins that fold into one line.
+    WHERE rn <= 20
+    ORDER BY project NULLS FIRST, role, ts DESC, event_id DESC
   `) as Array<{
     project: string | null;
     role: string;
     ts: Date;
     event: string;
     decision_id: string | null;
+    error: string | null;
     payload: Record<string, unknown> | null;
     decision_summary: string | null;
   }>;
 
-  const recentByKey = new Map<string, AgentState["recent_events"]>();
+  // #335: rows become "what · result" lines with a detail, and runs of
+  // check-ins fold into one line (lib/agent-activity.ts).
+  const rowsByKey = new Map<string, ActivityRow[]>();
   for (const event of recentEventRows) {
-    const key = `${event.role}@${event.project ?? "shared"}`;
-    const list = recentByKey.get(key) ?? [];
+    const key = seatKey(event.role, event.project, teams);
+    if (key === null) continue;
+    const list = rowsByKey.get(key) ?? [];
     list.push({
       ts: event.ts.toISOString(),
       event: event.event,
-      sentence: sentenceForAgentEvent(
-        event.role, event.project, event.event, event.decision_summary,
-      ),
       decision_id: event.decision_id,
       decision_summary: event.decision_summary,
-      pr_url: typeof event.payload?.["pr_url"] === "string" ? event.payload["pr_url"] : null,
+      error: event.error,
+      payload: event.payload,
     });
-    recentByKey.set(key, list);
+    rowsByKey.set(key, list);
+  }
+  const recentByKey = new Map<string, AgentState["recent_events"]>();
+  for (const [key, rows] of rowsByKey) {
+    rows.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+    recentByKey.set(key, activityLines(rows, 8));
   }
 
   // ---- Scaffold the full configured roster ----------------------------------
@@ -379,57 +522,28 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // just those that have already fired. Pull the active project list from
   // Postgres + add SHARED_* roles, then union with the activity-derived data.
 
-  // Distinct projects from activity_log + cost_log + decisions. Anything we
-  // have a manifest for would show up in at least one of these once cron has
-  // run a single dry-run; until then a freshly-cloned repo just shows
-  // SHARED_*.
+  // Tenant project manifests define pods even before their first activity.
+  // RCA-2 R7: the founder is a tenant like any other (decision D7) — the
+  // founder's projects come from tenant_projects too (PR 5 task 7 backfill
+  // registers the YAML portfolio there). The old founder branch unioned
+  // decisions/activity/cost history back in, which is exactly how history
+  // ghosts (alpha/beta/Demo) reappeared as pods after their rows were
+  // cleaned up by hand.
   const projectRows = (await s`
-    SELECT DISTINCT project FROM (
-      SELECT project FROM decisions WHERE tenant_id = ${tid}
-      UNION ALL
-      SELECT project FROM activity_log WHERE tenant_id = ${tid}
-      UNION ALL
-      SELECT project FROM cost_log WHERE tenant_id = ${tid}
-    ) all_projects
-    WHERE project IS NOT NULL
-      AND project NOT IN ('p', '')
-  `) as Array<{ project: string | null }>;
+        SELECT DISTINCT COALESCE(manifest_json->>'name', project) AS project
+        FROM tenant_projects WHERE tenant_id = ${tid}
+      `) as Array<{ project: string | null }>;
   const projects = projectRows
     .map((r) => r.project)
     .filter((p): p is string => Boolean(p))
     .sort();
 
-  // Build the (project, role, seats) cartesian for the configured roster.
-  const configured: Array<{
-    project: string | null;
-    role: string;
-    seats: number;
-  }> = [];
-  for (const project of projects) {
-    for (const { role, seats } of PER_PROJECT_ROLES) {
-      configured.push({ project, role, seats });
-    }
-  }
-  for (const role of SHARED_EXECUTIVE) {
-    configured.push({ project: null, role, seats: 1 });
-  }
-  for (const { role, seats } of SHARED_SPECIALIST) {
-    configured.push({ project: null, role, seats });
-  }
-  for (const { role, seatsPerProject } of SHARED_ENGINEERING_POOL) {
-    configured.push({
-      project: null,
-      role,
-      seats: Math.max(1, Math.ceil(seatsPerProject * projects.length)),
-    });
-  }
-  for (const role of AUDIT) {
-    configured.push({ project: null, role, seats: 1 });
-  }
+  const configured = configuredAgentRoster(projects, teams);
 
   // Lookup map for activity data keyed by `${role}@${project ?? "shared"}`.
   const activityByKey = new Map<string, (typeof rows)[number]>();
-  for (const r of rows) {
+  const seated = rowsOnSeats(rows, teams);
+  for (const r of seated) {
     activityByKey.set(`${r.role}@${r.project ?? "shared"}`, r);
   }
 
@@ -446,6 +560,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       seats,
       last_event_at: r?.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r?.last_event ?? null,
+      last_error: r?.last_event === "crew_failed" ? r.last_error : null,
       last_output: summarizeAgentOutput(r?.last_output ?? null, r?.last_event ?? null),
       last_decision_id: r?.last_decision_id ?? null,
       in_flight: Boolean(r?.in_flight) || liveRunFromRow(r) !== null,
@@ -461,7 +576,11 @@ export async function listActiveAgents(): Promise<AgentState[]> {
   // Surface any activity-derived agents that aren't in the static roster
   // (e.g. the `pr_followup` synthetic agent the PR-followup sweep emits).
   // Their seats default to 1.
-  for (const r of rows) {
+  for (const r of seated) {
+    // RCA-2 R7: unregistered projects never surface, founder included —
+    // the presence query already restricts rows to the registry, and this
+    // is the same rule at the merge step.
+    if (r.project && !projects.includes(r.project)) continue;
     const key = `${r.role}@${r.project ?? "shared"}`;
     if (configured.some((c) => `${c.role}@${c.project ?? "shared"}` === key)) {
       continue;
@@ -476,6 +595,7 @@ export async function listActiveAgents(): Promise<AgentState[]> {
       seats: 1,
       last_event_at: r.last_event_at ? r.last_event_at.toISOString() : null,
       last_event: r.last_event,
+      last_error: r.last_event === "crew_failed" ? r.last_error : null,
       last_output: summarizeAgentOutput(r.last_output, r.last_event),
       last_decision_id: r.last_decision_id,
       in_flight: Boolean(r.in_flight) || liveRunFromRow(r) !== null,
@@ -515,52 +635,13 @@ function liveRunFromRow(
 function summarizeAgentOutput(output: string | null, fallback: string | null): string | null {
   const text = (output ?? fallback ?? "").trim();
   if (!text) return null;
+  // No decision summary: the fallback is a raw activity event name
+  // (`crew_finished`) — never show the enum as prose (#244).
+  if (!output && /^[a-z][a-z0-9_]*$/.test(text)) {
+    return humanizeEventName(text).toLowerCase();
+  }
   const clean = text.replace(/\s+/g, " ");
   return clean.length > 96 ? `${clean.slice(0, 95)}…` : clean;
-}
-
-function sentenceForAgentEvent(
-  role: string,
-  project: string | null,
-  event: string,
-  decisionSummary: string | null,
-): string {
-  const who = project ? `${prettyAgentRole(role)} @ ${project}` : prettyAgentRole(role);
-  // Trim long summaries to keep the recent-activity list scannable.
-  const on = decisionSummary
-    ? ` on "${decisionSummary.length > 64 ? `${decisionSummary.slice(0, 63)}…` : decisionSummary}"`
-    : "";
-  switch (event) {
-    case "crew_started":
-      return `${who} started work${on}`;
-    case "crew_finished":
-      return `${who} finished${on}`;
-    case "crew_failed":
-      return `${who} failed${on}`;
-    case "crew_checkin":
-      return `${who} checked in as available`;
-    case "decision_submitted":
-      return `${who} proposed work${on}`;
-    case "decision_resolved":
-      return `${who} resolved${on || " a Decision"}`;
-    case "pr_opened":
-      return `${who} opened a PR${on}`;
-    case "pr_merged":
-      return `${who} merged a PR${on}`;
-    case "audit_finding_created":
-      return `${who} raised an audit finding`;
-    case "question_submitted":
-      return `${who} asked for input`;
-    default:
-      return `${who} · ${event.replaceAll("_", " ")}${on}`;
-  }
-}
-
-function prettyAgentRole(role: string): string {
-  return role
-    .split("_")
-    .map((part) => `${part.slice(0, 1).toUpperCase()}${part.slice(1)}`)
-    .join(" ");
 }
 
 // ---------- Work items (pipeline view) ----------
@@ -668,7 +749,22 @@ export async function listRecentEvents(opts: {
       al.crew,
       al.run_id,
       al.error,
-      al.payload
+      al.payload,
+      -- RCA-2 R4: the #415 recovery rule, shared with Home's needs-you
+      -- tile (lib/needs-you.ts) and the Jobs list's recovered_at
+      -- (lib/job-queries.ts): a job failure a later job of the same kind
+      -- and project has succeeded past is history, not a current failure.
+      -- Carrying the first such success's finish time lets the River
+      -- render the row as recovered instead of contradicting Home.
+      CASE WHEN al.event IN ('job_dead', 'job_retrying')
+            AND al.payload->>'kind' IS NOT NULL THEN (
+        SELECT MIN(s.finished_at) FROM jobs s
+        WHERE s.tenant_id = ${tid}
+          AND s.kind = al.payload->>'kind'
+          AND s.project IS NOT DISTINCT FROM al.project
+          AND s.status = 'succeeded'
+          AND s.finished_at > al.ts
+      ) END AS recovered_at
     FROM activity_log al
     LEFT JOIN decisions d ON d.id::text = al.decision_id AND d.tenant_id = ${tid}
     WHERE al.tenant_id = ${tid}
@@ -691,6 +787,7 @@ export async function listRecentEvents(opts: {
     run_id: string | null;
     error: string | null;
     payload: Record<string, unknown> | null;
+    recovered_at: Date | null;
   }>;
 
   return rows.map((r) => ({
@@ -705,47 +802,66 @@ export async function listRecentEvents(opts: {
     run_id: r.run_id,
     error: r.error,
     payload: r.payload,
+    recovered_at: r.recovered_at ? r.recovered_at.toISOString() : null,
   }));
 }
 
 // ---------- Cost ----------
 
-const WEEKLY_CAP_USD = Number(process.env.MINIONS_WEEKLY_CAP_USD ?? "50");
-
-export async function costSummary(): Promise<CostSummary> {
+/**
+ * The tenant's weekly budget: the sum of its projects' manifest budgets.
+ * PR 5 task 5 removed the weekly-cap fallbacks (an env override and a
+ * hardcoded $50): a budget is a manifest fact or it does not exist.
+ * Budget-less records render honest absence — "no budget set" — never
+ * an invented cap. New writes require the manifest budget (the Add
+ * Project validation); existing records without one keep rendering
+ * absence until a budget is set.
+ */
+export async function tenantWeeklyBudget(tid: string): Promise<number | null> {
   const s = sql();
-  const tid = await getTenantId();
   const rows = (await s`
-    SELECT
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', NOW()) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', NOW()) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd
-    FROM cost_log
-    WHERE ts >= DATE_TRUNC('week', NOW()) AND tenant_id = ${tid}
-  `) as Array<{ today_usd: number; week_to_date_usd: number }>;
-
-  // The cap a tenant sees must be the budget they set at onboarding (stored
-  // per project in tenant_projects.manifest_json, and enforced by Python's
-  // budget.evaluate()) — not a global env default (issue #170). The env var
-  // remains only as a fallback for tenants with no manifest budgets.
-  const capRows = (await s`
     SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
     FROM tenant_projects
     WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
   `) as Array<{ weekly_budget_usd: number }>;
-  const manifestCap = capRows[0]?.weekly_budget_usd ?? 0;
-  const weekCap = manifestCap > 0 ? manifestCap : WEEKLY_CAP_USD;
+  const budget = rows[0]?.weekly_budget_usd ?? 0;
+  return budget > 0 ? budget : null;
+}
 
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0 };
+export async function tenantSandboxLimits(
+  tid: string,
+  asOf: Date | null = null,
+): Promise<CostSummary["sandbox_limits"]> {
+  return sandboxSpend(tid, asOf);
+}
+
+export async function costSummary(): Promise<CostSummary> {
+  const tid = await getTenantId();
+  const row = await tenantSpendSnapshot(tid);
+  // Spend totals and per-project limits share one DB snapshot, and the
+  // budget comes from that same snapshot — null when no manifest budget
+  // exists (honest absence, PR 5 task 5; no env/hardcoded fallback).
+  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : null;
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
+    lifetime_usd: row.lifetime_usd,
+    unattributed_usd: row.unattributed_usd,
     week_cap_usd: weekCap,
-    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
+    sandbox_limits: row.sandbox_limits,
   };
 }
 
 // ---------- Questions ----------
 
+/**
+ * The /api/questions list: waiting questions PLUS recently settled ones
+ * (dropped / decided within 14 days — answering one reopens it, #287).
+ * Consumers must split by WAITING_QUESTION_STATUSES (lib/decisions-inbox)
+ * before counting or heading anything "waiting"; the raw list's length is
+ * not a waiting count.
+ */
 export async function listOpenQuestions(): Promise<Question[]> {
   const s = sql();
   const tid = await getTenantId();
@@ -755,16 +871,58 @@ export async function listOpenQuestions(): Promise<Question[]> {
       project,
       payload->>'asker_role' AS asker_role,
       payload->>'asker_agent_id' AS asker_agent_id,
+      (
+        SELECT ap.display_name FROM agent_profiles ap
+        WHERE ap.tenant_id = ${tid} AND ap.agent_id = questions.payload->>'asker_agent_id'
+        LIMIT 1
+      ) AS asker_display_name,
       target_role,
       payload->>'question' AS question,
       payload->>'context' AS context,
+      payload->>'why' AS why,
+      payload->>'default_answer' AS default_answer,
+      payload->>'direction_id' AS direction_id,
       payload->>'related_decision_id' AS related_decision_id,
       payload->>'related_pr_url' AS related_pr_url,
+      payload->>'related_pr_repo' AS related_pr_repo,
+      (payload->>'related_pr_number')::int AS related_pr_number,
+      -- PR 5 task 4: resolve the referenced PR's CURRENT state/title
+      -- from its owning record at read time (the question stores only
+      -- the reference). No matching run row -> both stay null and the
+      -- mapping flags the reference unavailable.
+      (SELECT er.pr_state FROM engineer_runs er
+        WHERE er.tenant_id = ${tid} AND er.pr_url = payload->>'related_pr_url'
+        ORDER BY er.completed_at DESC NULLS LAST LIMIT 1) AS related_pr_state,
+      (SELECT er.payload->>'pr_title' FROM engineer_runs er
+        WHERE er.tenant_id = ${tid} AND er.pr_url = payload->>'related_pr_url'
+        ORDER BY er.completed_at DESC NULLS LAST LIMIT 1) AS related_pr_title,
+      (SELECT d.status FROM decisions d
+        WHERE d.tenant_id = ${tid}
+          AND d.id::text = payload->>'related_decision_id' LIMIT 1) AS related_decision_status,
       status,
       created_at,
-      (payload->>'escalated_at')::timestamptz AS escalated_at
+      (payload->>'escalated_at')::timestamptz AS escalated_at,
+      (payload->>'decide_at')::timestamptz AS decide_at,
+      payload->>'risk' AS risk,
+      payload->>'authority' AS authority,
+      payload->>'dropped_reason' AS dropped_reason,
+      payload->>'decision' AS decision,
+      payload->>'decided_by' AS decided_by,
+      payload->>'recommendation' AS recommendation,
+      COALESCE((payload->>'nudges_sent')::int, 0) AS nudges_sent,
+      payload->>'meeting_run_id' AS meeting_run_id
     FROM questions
-    WHERE status IN ('open', 'escalated') AND tenant_id = ${tid}
+    WHERE tenant_id = ${tid}
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
+      AND (
+        status IN ('open', 'escalated', 'asked')
+        -- Dropped in the last two weeks: answering one reopens it.
+        OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
+        -- Decided by the crew in the last two weeks: answering one overrides it.
+        OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
+      )
     ORDER BY created_at DESC
     LIMIT 50
   `) as Array<{
@@ -772,14 +930,32 @@ export async function listOpenQuestions(): Promise<Question[]> {
     project: string;
     asker_role: string;
     asker_agent_id: string;
+    asker_display_name: string | null;
     target_role: string;
     question: string;
     context: string | null;
+    why: string | null;
+    default_answer: string | null;
+    direction_id: string | null;
     related_decision_id: string | null;
     related_pr_url: string | null;
-    status: "open" | "escalated";
+    related_pr_repo: string | null;
+    related_pr_number: number | null;
+    related_pr_state: string | null;
+    related_pr_title: string | null;
+    related_decision_status: string | null;
+    status: "open" | "escalated" | "asked" | "dropped" | "decided";
     created_at: Date;
     escalated_at: Date | null;
+    decide_at: Date | null;
+    risk: "low" | "medium" | "high" | null;
+    authority: "po" | "cto" | "owner" | null;
+    dropped_reason: string | null;
+    decision: string | null;
+    decided_by: string | null;
+    recommendation: string | null;
+    nudges_sent: number;
+    meeting_run_id: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -787,14 +963,36 @@ export async function listOpenQuestions(): Promise<Question[]> {
     project: r.project,
     asker_role: r.asker_role,
     asker_agent_id: r.asker_agent_id,
+    asker_display_name: r.asker_display_name,
     target_role: r.target_role,
     question: r.question,
     context: r.context,
+    why: r.why,
+    default_answer: r.default_answer,
+    direction_id: r.direction_id,
     related_decision_id: r.related_decision_id,
     related_pr_url: r.related_pr_url,
+    related_pr_repo: r.related_pr_repo,
+    related_pr_number: r.related_pr_number,
+    related_pr_state: r.related_pr_state,
+    related_pr_title: r.related_pr_title,
+    related_decision_status: r.related_decision_status,
+    // A referenced PR with no owning run row is explicitly unavailable
+    // (removed or never recorded) — not silently blank.
+    related_reference_unavailable:
+      r.related_pr_url !== null && r.related_pr_state === null && r.related_pr_title === null,
     status: r.status,
     created_at: r.created_at.toISOString(),
     escalated_at: r.escalated_at ? r.escalated_at.toISOString() : null,
+    decide_at: r.decide_at ? r.decide_at.toISOString() : null,
+    risk: r.risk,
+    authority: r.authority,
+    dropped_reason: r.dropped_reason,
+    decision: r.decision,
+    decided_by: r.decided_by,
+    recommendation: r.recommendation,
+    nudges_sent: Number(r.nudges_sent),
+    meeting_run_id: r.meeting_run_id,
   }));
 }
 
@@ -808,8 +1006,18 @@ const MEANINGFUL_EVENTS = [
   "audit_finding_created",
   "question_submitted",
   "question_escalated",
+  "question_dropped",
   "engineer_run_completed",
+  "incident_opened",
+  "incident_regressed",
+  "incident_resolved",
+  "crew_failed",
+  "scrum_created",
 ];
+
+/** How far back the hero looks. Older than this, the strip says nothing
+ * rather than presenting a months-old event as the latest news. */
+export const HERO_WINDOW_DAYS = 7;
 
 /** Most attention-worthy recent event for the page hero strip. */
 export async function getHeroEvent(): Promise<HeroEvent> {
@@ -820,6 +1028,7 @@ export async function getHeroEvent(): Promise<HeroEvent> {
     FROM activity_log
     WHERE tenant_id = ${tid}
       AND event = ANY(${MEANINGFUL_EVENTS})
+      AND ts > NOW() - make_interval(days => ${HERO_WINDOW_DAYS})
     ORDER BY ts DESC
     LIMIT 1
   `) as Array<{
@@ -841,6 +1050,7 @@ export async function getHeroEvent(): Promise<HeroEvent> {
       FROM activity_log
       WHERE tenant_id = ${tid}
         AND event = 'crew_finished'
+        AND ts > NOW() - make_interval(days => ${HERO_WINDOW_DAYS})
       ORDER BY ts DESC
       LIMIT 1
     `) as typeof rows;
@@ -873,7 +1083,59 @@ export async function getHeroEvent(): Promise<HeroEvent> {
     deep_link_href: links[0]?.href ?? null,
     deep_link_label: links[0]?.label ?? null,
     avatar_seed: `${roleForSeed}@${r.project ?? "shared"}`,
+    incident: await heroIncident(r.event, r.payload),
   };
+}
+
+/** The incident behind a hero event. Founder only; missing data just leaves
+ * the plain sentence. */
+async function heroIncident(
+  event: string,
+  payload: Record<string, unknown> | null,
+): Promise<IncidentBrief | undefined> {
+  const id = payload?.["incident_id"];
+  if (!event.startsWith("incident_") || typeof id !== "string") return undefined;
+  if (!(await getCurrentTenant()).founder) return undefined;
+  const s = sql();
+  // tenant-scoping: allow-global — founder-only, like /admin/incidents: the
+  // affected project names and latest error across tenants, never tenant ids.
+  const rows = (await s`
+    SELECT i.summary, i.severity, i.status, i.resolution, i.regression, i.first_seen,
+           i.last_seen, i.resolved_at, i.occurrences,
+           (SELECT left(x.sample_error, 600) FROM incident_impacts x
+             WHERE x.incident_id = i.id ORDER BY x.last_seen DESC LIMIT 1) AS sample,
+           (SELECT string_agg(DISTINCT NULLIF(x.project, ''), ', ') FROM incident_impacts x
+             WHERE x.incident_id = i.id) AS projects,
+           (SELECT string_agg(DISTINCT x.kind, ',') FROM incident_impacts x
+             WHERE x.incident_id = i.id) AS kinds,
+           d.state AS diagnosis_state, d.result->>'cause' AS cause,
+           f.state AS fix_state, f.pr_number AS fix_pr
+    FROM incidents i
+    LEFT JOIN incident_diagnoses d ON d.incident_id = i.id
+    LEFT JOIN incident_fixes f ON f.incident_id = i.id
+    WHERE i.id::text = ${id}
+  `) as Record<string, unknown>[];
+  const r = rows[0];
+  if (!r) return undefined;
+  const text = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return incidentBrief({
+    summary: String(r.summary),
+    sample: text(r.sample),
+    severity: String(r.severity),
+    status: String(r.status),
+    resolution: text(r.resolution),
+    regression: Boolean(r.regression),
+    firstSeen: new Date(r.first_seen as string),
+    lastSeen: new Date(r.last_seen as string),
+    resolvedAt: r.resolved_at ? new Date(r.resolved_at as string) : null,
+    occurrences: Number(r.occurrences),
+    projects: text(r.projects),
+    kinds: text(r.kinds),
+    diagnosisState: text(r.diagnosis_state),
+    cause: text(r.cause),
+    fixState: text(r.fix_state),
+    fixPr: r.fix_pr == null ? null : Number(r.fix_pr),
+  });
 }
 
 // ---------- Sprint Board ----------
@@ -889,6 +1151,11 @@ import {
   type AgentMemory,
   StructuredSprintPlanSchema,
 } from "./schemas";
+import {
+  mergeDeclaredChecks,
+  type DeclaredCheck,
+  type DeclaredProjectChecks,
+} from "./sentry";
 
 /**
  * Build the kanban view of the org.
@@ -954,7 +1221,11 @@ function storyColumnFromTasks(tasks: Task[], fallback: SprintColumn): SprintColu
 
 export async function listSprintBoard(
   project?: string,
-  window: SprintWindow = "this_week",
+  // Default is last_30d, not this_week: the board is a work queue, and a
+  // Monday-00:00-UTC week boundary must not hide pending approvals and
+  // in-flight stories created last week (first-user finding, Dec 6, 2026 —
+  // the default view emptied on Sunday evening US time).
+  window: SprintWindow = "last_30d",
 ): Promise<SprintBoard> {
   const s = sql();
   const tid = await getTenantId();
@@ -976,10 +1247,14 @@ export async function listSprintBoard(
       d.id::text AS decision_id,
       d.project,
       d.type,
+      d.status AS decision_status,
       d.risk,
       d.created_at,
       d.resolved_at,
+      NULLIF(d.payload->>'resolved_reason', '') AS resolved_reason,
       COALESCE(d.payload->>'summary', '(no summary)') AS summary,
+      d.payload->>'rationale' AS rationale,
+      d.payload->>'diff_or_plan' AS diff_or_plan,
       COALESCE((d.payload->>'sprint_number')::int, d.sprint_number) AS sprint_number,
       COALESCE(d.structured_plan, d.payload->'structured_plan') AS structured_plan,
       CASE
@@ -1006,13 +1281,19 @@ export async function listSprintBoard(
         ELSE false
       END AS expedited,
       d.payload->>'requested_by_role' AS requested_by_role,
+      d.payload->'engineer_dispatch'->>'status' AS dispatch_status,
+      d.payload->>'notification_error' AS notification_error,
+      d.payload->'engineer_dispatch'->>'at' AS dispatch_at,
       d.payload->>'proposer_role' AS proposer_role,
       d.payload->>'proposer_display_name' AS proposer_display_name,
       (d.payload ? 'security_review') AS has_security_review,
       (d.payload ? 'critique') AS has_devils_advocate,
       CASE
         WHEN d.status = 'pending' THEN 'awaiting_you'
-        WHEN d.status IN ('rejected', 'timed_out') THEN NULL
+        -- #260: a rejected or expired proposal is closed, not gone. It sits
+        -- in Done with a Rejected/Expired state, which the board lists only
+        -- under "Show unshipped", so the owner can see what they turned down.
+        WHEN d.status IN ('rejected', 'timed_out') THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'merged' THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'closed' THEN 'done'
         WHEN d.status = 'executed' AND er.payload->>'ci_conclusion' = 'failure' THEN 'in_progress'
@@ -1027,6 +1308,8 @@ export async function listSprintBoard(
       er.pr_state,
       (er.payload->>'pr_number')::int AS pr_number,
       er.payload->>'ci_conclusion' AS ci_conclusion,
+      er.payload->>'ci_last_checked_at' AS ci_checked_at,
+      er.payload->>'sync_error' AS sync_error,
       er.payload->>'review_status' AS explicit_review_status,
       er.payload->'reviewers' AS explicit_reviewers,
       -- Per-PR iteration counter. Org repo renamed followup_attempts to
@@ -1044,8 +1327,13 @@ export async function listSprintBoard(
       COALESCE((er.payload->>'operator_comment_posted')::boolean, false) AS operator_comment_posted,
       er.payload->>'merge_blocked_reason' AS merge_blocked_reason,
       er.payload->>'superseded_by_pr_url' AS superseded_by_pr_url,
+      er.payload->>'skip_reason' AS skip_reason,
       NULLIF(er.payload->>'superseded_at', '')::timestamptz AS superseded_at,
       NULLIF(er.payload->>'human_handoff_posted_at', '')::timestamptz AS human_handoff_posted_at,
+      ej.status AS exec_job_status,
+      ej.run_at AS exec_job_run_at,
+      ej.attempts AS exec_job_attempts,
+      ej.last_error AS exec_job_error,
       lc.crew AS live_crew_name,
       lc.started_at AS live_crew_started_at,
       lc.agents AS live_crew_agents,
@@ -1053,6 +1341,17 @@ export async function listSprintBoard(
       GREATEST(d.created_at, d.resolved_at, er.completed_at) AS stage_since
     FROM decisions d
     LEFT JOIN engineer_runs er ON er.decision_id = d.id::text AND er.tenant_id = ${tid}
+    LEFT JOIN LATERAL (
+      -- #227: the latest execute job this Decision's approval queued, so the
+      -- card can say what the engineer run is waiting on.
+      SELECT j.status, j.run_at, j.attempts, j.last_error
+      FROM jobs j
+      WHERE j.tenant_id = ${tid}
+        AND j.kind = 'execute_approved'
+        AND j.payload->>'decision_id' = d.id::text
+      ORDER BY j.created_at DESC
+      LIMIT 1
+    ) ej ON TRUE
     LEFT JOIN LATERAL (
       -- Most recent crew_started for this Decision with no matching
       -- crew_finished/crew_failed in the last 10 minutes. Mirrors the
@@ -1087,21 +1386,33 @@ export async function listSprintBoard(
         ${until}::timestamptz IS NULL
         OR GREATEST(d.created_at, d.resolved_at, er.completed_at) < ${until}
       )
-    ORDER BY GREATEST(d.created_at, d.resolved_at, er.completed_at) DESC NULLS LAST
+    -- #399: a total order. stage_since ties (two rows created in the same
+    -- second) otherwise come back in whatever order Postgres pleases, so
+    -- the board could present the same sprint's cards in a different
+    -- order — and a different one expanded — on consecutive reads.
+    ORDER BY GREATEST(d.created_at, d.resolved_at, er.completed_at) DESC NULLS LAST,
+      d.created_at DESC, d.id DESC
     LIMIT 200
   `) as Array<{
     decision_id: string;
     project: string;
     type: string;
+    decision_status: string;
     risk: "low" | "medium" | "high";
     created_at: Date;
     resolved_at: Date | null;
+    resolved_reason: string | null;
     summary: string;
+    rationale: string | null;
+    diff_or_plan: string | null;
     sprint_number: number | null;
     structured_plan: unknown;
     priority: "p1" | "p2" | "p3";
     expedited: boolean;
     requested_by_role: string | null;
+    dispatch_status: string | null;
+    notification_error: string | null;
+    dispatch_at: string | null;
     proposer_role: string | null;
     proposer_display_name: string | null;
     has_security_review: boolean;
@@ -1111,6 +1422,8 @@ export async function listSprintBoard(
     pr_state: string | null;
     pr_number: number | null;
     ci_conclusion: string | null;
+    ci_checked_at: string | null;
+    sync_error: string | null;
     explicit_review_status: string | null;
     explicit_reviewers: unknown;
     iteration_count: number;
@@ -1120,8 +1433,13 @@ export async function listSprintBoard(
     operator_comment_posted: boolean;
     merge_blocked_reason: string | null;
     superseded_by_pr_url: string | null;
+    skip_reason: string | null;
     superseded_at: Date | null;
     human_handoff_posted_at: Date | null;
+    exec_job_status: string | null;
+    exec_job_run_at: Date | null;
+    exec_job_attempts: number | null;
+    exec_job_error: string | null;
     live_crew_name: string | null;
     live_crew_started_at: Date | null;
     live_crew_agents: unknown;
@@ -1162,8 +1480,16 @@ export async function listSprintBoard(
       // subtasks are done). Decisions in pre-execution states keep their
       // decision-derived column; once subtasks exist they drive placement.
       const cardTasks = tasksByDecision.get(r.decision_id) ?? [];
+      const closedUnexecuted =
+        r.decision_status === "rejected" || r.decision_status === "timed_out";
       const column: SprintColumn =
-        decisionColumn === "awaiting_you" || cardTasks.length === 0
+        decisionColumn === "awaiting_you" ||
+        closedUnexecuted ||
+        cardTasks.length === 0 ||
+        // A terminal PR state is the card's one source of truth (#228):
+        // subtask status must not pull a merged/closed story out of Done.
+        r.pr_state === "merged" ||
+        r.pr_state === "closed"
           ? decisionColumn
           : storyColumnFromTasks(cardTasks, decisionColumn);
       const stalled =
@@ -1181,12 +1507,18 @@ export async function listSprintBoard(
         r.pr_number !== null;
       const proposerRole = r.proposer_role ?? "system";
       const review = sprintReviewState({
+        decision_status: r.decision_status,
+        resolved_reason: r.resolved_reason,
         column: r.column,
         ci_conclusion: r.ci_conclusion,
+        ci_checked_at: r.ci_checked_at,
         explicit_review_status: r.explicit_review_status,
         explicit_reviewers: r.explicit_reviewers,
         merge_blocked_reason: r.merge_blocked_reason,
         superseded_by_pr_url: r.superseded_by_pr_url,
+        pr_url: r.pr_url,
+        pr_number: r.pr_number,
+        skip_reason: r.skip_reason,
         superseded_at: r.superseded_at,
         human_handoff_posted_at: r.human_handoff_posted_at,
         iteration_count: r.iteration_count,
@@ -1198,6 +1530,10 @@ export async function listSprintBoard(
       return {
         decision_id: r.decision_id,
         project: r.project,
+        decision_status: r.decision_status,
+        resolved_at: r.resolved_at ? r.resolved_at.toISOString() : null,
+        resolved_reason: r.resolved_reason,
+        pr_state: r.pr_state,
         column,
         type: r.type,
         risk: r.risk,
@@ -1208,13 +1544,23 @@ export async function listSprintBoard(
         expedited: r.expedited,
         requested_by_role: r.requested_by_role,
         summary: r.summary,
+        rationale: r.rationale,
+        diff_or_plan: r.diff_or_plan,
         proposer_role: r.proposer_role,
         proposer_display_name: r.proposer_display_name,
         avatar_seed: `${proposerRole}@${r.project}`,
         pr_url: r.pr_url,
         pr_number: r.pr_number,
         ci_conclusion: r.ci_conclusion,
+        ci_checked_at: r.ci_checked_at,
+        sync_error: r.sync_error,
         age_minutes: Math.round(ageMin),
+        notification_error: r.column === "awaiting_you" ? r.notification_error : null,
+        engineer_dispatch:
+          (r.dispatch_status === "dispatched" || r.dispatch_status === "failed") && r.dispatch_at
+            ? { status: r.dispatch_status, at: r.dispatch_at }
+            : null,
+        proposed_at: r.created_at.toISOString(),
         stalled,
         has_security_review: r.has_security_review,
         has_devils_advocate: r.has_devils_advocate,
@@ -1233,10 +1579,19 @@ export async function listSprintBoard(
           ? r.human_handoff_posted_at.toISOString()
           : null,
         live_crew: liveCrew,
+        execution_job: r.exec_job_status
+          ? {
+              status: r.exec_job_status as "pending" | "running" | "succeeded" | "dead",
+              run_at: (r.exec_job_run_at ?? new Date()).toISOString(),
+              attempts: Number(r.exec_job_attempts ?? 0),
+              last_error: r.exec_job_error,
+            }
+          : null,
       };
     });
 
-  return { projects, cards };
+  const tenant = await getCurrentTenant();
+  return { projects, cards, viewer_is_founder: tenant.founder };
 }
 
 function parseStructuredPlan(raw: unknown): SprintCard["structured_plan"] {
@@ -1334,6 +1689,71 @@ export async function listTasksForProject(project: string, sprintNumber?: number
     LIMIT 200
   `) as Parameters<typeof rowToTask>[0][];
   return rows.map(rowToTask);
+}
+
+/**
+ * A crew member's own work (#335): engineer runs they own, decisions they
+ * proposed and open tasks assigned to them. Seats ("engineer@app#1") count
+ * as the member. A run with no recorded owner was the project's engineer
+ * (older Postgres saves dropped the owner).
+ */
+export async function listAgentWork(agentId: string): Promise<WorkLine[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const [runs, proposals, tasks] = await Promise.all([
+    s`
+      SELECT 'built' AS kind, r.completed_at AS at, r.project, r.decision_id,
+             d.payload->>'summary' AS summary, t.title AS task_title,
+             COALESCE(t.sprint_number, d.sprint_number) AS sprint_number,
+             t.estimated_effort, d.status, r.pr_url, r.payload AS run,
+             NULL::float8 AS cost_usd
+      FROM engineer_runs r
+      LEFT JOIN decisions d ON d.tenant_id = ${tid} AND d.id::text = r.decision_id
+      LEFT JOIN tasks t ON t.tenant_id = ${tid} AND t.id::text = r.payload->>'task_id'
+      WHERE r.tenant_id = ${tid}
+        AND COALESCE(r.payload->>'dry_run', 'false') <> 'true'
+        AND regexp_replace(
+              COALESCE(r.payload->>'owner_agent_id', 'engineer@' || r.project), '#[0-9]+$', ''
+            ) = ${agentId}
+      ORDER BY r.completed_at DESC
+      LIMIT 12
+    `,
+    s`
+      SELECT 'proposed' AS kind, d.created_at AS at, d.project, d.id::text AS decision_id,
+             d.payload->>'summary' AS summary, NULL::text AS task_title, d.sprint_number,
+             NULL::text AS estimated_effort, d.status, NULL::text AS pr_url, NULL::jsonb AS run,
+             NULL::float8 AS cost_usd
+      FROM decisions d
+      WHERE d.tenant_id = ${tid}
+        AND regexp_replace(d.payload->>'proposer_agent_id', '#[0-9]+$', '') = ${agentId}
+      ORDER BY d.created_at DESC
+      LIMIT 12
+    `,
+    s`
+      SELECT 'assigned' AS kind, t.updated_at AS at, t.project, t.decision_id::text AS decision_id,
+             NULL::text AS summary, t.title AS task_title, t.sprint_number,
+             t.estimated_effort, t.status, t.pr_url, NULL::jsonb AS run, NULL::float8 AS cost_usd
+      FROM tasks t
+      WHERE t.tenant_id = ${tid}
+        AND regexp_replace(t.owner_agent_id, '#[0-9]+$', '') = ${agentId}
+        AND t.status NOT IN ('done', 'cancelled')
+        AND NOT EXISTS (
+          SELECT 1 FROM engineer_runs r
+          WHERE r.tenant_id = ${tid} AND r.payload->>'task_id' = t.id::text
+        )
+      ORDER BY t.updated_at DESC
+      LIMIT 6
+    `,
+  ]);
+  const rows = [...runs, ...proposals, ...tasks] as Array<Omit<WorkRow, "at"> & { at: Date }>;
+  const builtIds = rows.filter((r) => r.kind === "built" && r.decision_id).map((r) => String(r.decision_id));
+  const spent = await spendByDecision(tid, builtIds);
+  for (const r of rows) {
+    if (r.kind === "built" && r.decision_id && spent.has(String(r.decision_id))) {
+      r.cost_usd = spent.get(String(r.decision_id)) ?? null;
+    }
+  }
+  return workLines(rows.map((r) => ({ ...r, at: r.at.toISOString() })));
 }
 
 export async function listAgentMemory(
@@ -1444,13 +1864,36 @@ function sprintWindowBounds(window: SprintWindow): {
   return { since: null, until: null };
 }
 
-function sprintReviewState(input: {
+/**
+ * A reviewer's chip once the PR is merged or closed. A merge or a close is
+ * not a review: only what the reviewer actually did is shown. A reviewer who
+ * never acted reads "not run", and one who asked for changes keeps saying so
+ * (a closed PR used to flip that to approved, and a merged one marked every
+ * reviewer approved, so QA read as passed with no QA ever run).
+ */
+export function settledReviewer(r: SprintReviewer, prState: "merged" | "closed"): SprintReviewer {
+  if (r.status === "approved" || r.status === "changes_requested" || r.status === "blocked") {
+    return r;
+  }
+  const verb = prState === "merged" ? "merged" : "closed";
+  return { ...r, status: "not_run", detail: `no review before the PR was ${verb}` };
+}
+
+export function sprintReviewState(input: {
+  decision_status?: string | null;
+  resolved_reason?: string | null;
   column: SprintColumn | null;
   ci_conclusion: string | null;
+  ci_checked_at?: string | null;
   explicit_review_status: string | null;
   explicit_reviewers: unknown;
   merge_blocked_reason: string | null;
   superseded_by_pr_url: string | null;
+  // #410: the run's own record of whether a PR exists. Undefined = the caller
+  // did not say, so the old behaviour holds.
+  pr_url?: string | null;
+  pr_number?: number | null;
+  skip_reason?: string | null;
   superseded_at: Date | null;
   human_handoff_posted_at: Date | null;
   iteration_count: number;
@@ -1464,24 +1907,70 @@ function sprintReviewState(input: {
   lastAction: string;
   reviewers: SprintReviewer[];
 } {
-  const explicit = explicitSprintReviewState({
-    rawStatus: input.explicit_review_status,
-    rawReviewers: input.explicit_reviewers,
-    mergeBlockedReason: input.merge_blocked_reason,
-    humanHandoffPostedAt: input.human_handoff_posted_at,
-  });
+  // #260: a proposal that was never approved has no PR and no review; its
+  // Decision's own resolution is the whole story.
+  if (input.decision_status === "rejected" || input.decision_status === "timed_out") {
+    const rejected = input.decision_status === "rejected";
+    const reason = input.resolved_reason?.trim();
+    // #389: the system closes a proposal the repo no longer supports; that is
+    // not an expiry, and its reason is the whole story.
+    const withdrawn = !rejected && /^withdrawn by the system/i.test(reason ?? "");
+    return {
+      status: rejected ? "rejected" : "timed_out",
+      label: rejected ? "Rejected" : withdrawn ? "Withdrawn" : "Expired",
+      lastAction: rejected
+        ? `Rejected by the owner${reason ? `: ${reason}` : "."}`
+        : withdrawn
+          ? `${reason}`
+          : `Expired before anyone approved it${reason ? ` (${reason})` : "."}`,
+      reviewers: [],
+    };
+  }
+
+  // Terminal PR states win over the stored review status (#228): the
+  // payload's review_status is written at review time and is not updated
+  // when the PR later merges or closes, so letting it take precedence
+  // showed an open-PR label next to "PR #N MERGED" on the same card.
+  // pr_state is the synced source of truth — when it is terminal, the
+  // merged/closed branches below derive the one label the card shows.
+  const explicit =
+    input.pr_state === "merged" || input.pr_state === "closed"
+      ? null
+      : explicitSprintReviewState({
+          rawStatus: input.explicit_review_status,
+          rawReviewers: input.explicit_reviewers,
+          mergeBlockedReason: input.merge_blocked_reason,
+          humanHandoffPostedAt: input.human_handoff_posted_at,
+        });
   if (explicit) return explicit;
 
+  // #410: "PR opened" must be backed by a PR. A run that exists with no PR url
+  // or number and no CI result is a run that opened nothing (a guardrail
+  // blocked it, or preflight failed), and the card says so.
+  const noPr =
+    input.pr_url === null &&
+    input.pr_number === null &&
+    input.ci_conclusion === null &&
+    input.pr_state === null &&
+    (input.column === "in_progress" || input.column === "review");
+  const noPrReason = input.skip_reason?.trim() || null;
   const creatorStatus =
     input.column === "approved" || input.column === "backlog" || input.column === "awaiting_you"
       ? "waiting"
-      : "approved";
+      : noPr
+        ? "blocked"
+        : "approved";
   const reviewers: SprintReviewer[] = [
     {
       role: "engineer",
       label: "Creator",
       status: creatorStatus,
-      detail: creatorStatus === "approved" ? "PR opened" : "waiting for pickup",
+      detail:
+        creatorStatus === "approved"
+          ? "PR opened"
+          : creatorStatus === "blocked"
+            ? "no PR was opened"
+            : "waiting for pickup",
     },
     {
       role: "ttl",
@@ -1492,29 +1981,47 @@ function sprintReviewState(input: {
     {
       role: "qa_engineer",
       label: "QA",
+      // #318: "none" means the repo has no CI workflows — there is no CI
+      // signal to wait for, so QA is not_run rather than waiting forever.
+      // A null conclusion on an open PR whose CI was already checked is
+      // its own explicit state ("no checks reported yet"): the repo has
+      // workflows, but this PR has produced no checks. Only an unchecked
+      // or actually-pending PR reads "waiting on CI".
       status: input.qa_review_posted_at
         ? "approved"
         : input.ci_conclusion === "failure"
           ? "changes_requested"
           : input.ci_conclusion === "success"
             ? "reviewing"
-            : "waiting",
+            : input.ci_conclusion === "none"
+              ? "not_run"
+              : "waiting",
       detail: input.qa_review_posted_at
         ? "QA comment posted"
         : input.ci_conclusion === "failure"
           ? "CI needs a fix"
           : input.ci_conclusion === "success"
             ? "reviewing green PR"
-            : "waiting on CI",
+            : input.ci_conclusion === "none"
+              ? "no CI configured"
+              : input.pr_state === "open" && input.ci_checked_at
+                ? "no checks reported yet"
+                : "waiting on CI",
     },
   ];
+
+  // A merged or closed PR shows the verdicts the crew review actually
+  // stored when there are any, so a TTL's "changes requested" survives the
+  // merge; the derived chips above are the fallback.
+  const stored = storedReviewers(input.explicit_reviewers);
+  const settled = stored.length > 0 ? stored : reviewers;
 
   if (input.pr_state === "merged") {
     return {
       status: "merged",
       label: "Merged",
       lastAction: "The PR has shipped.",
-      reviewers: reviewers.map((r) => ({ ...r, status: "approved" })),
+      reviewers: settled.map((r) => settledReviewer(r, "merged")),
     };
   }
 
@@ -1529,10 +2036,18 @@ function sprintReviewState(input: {
       lastAction: superseded
         ? `This PR was closed after a replacement path was queued${input.superseded_by_pr_url ? `: ${input.superseded_by_pr_url}` : "."}`
         : "This PR was closed without merging.",
-      reviewers: reviewers.map((r) => ({
-        ...r,
-        status: r.status === "changes_requested" ? "approved" : r.status,
-      })),
+      reviewers: settled.map((r) => settledReviewer(r, "closed")),
+    };
+  }
+
+  if (noPr) {
+    return {
+      status: "needs_operator",
+      label: "No PR opened",
+      lastAction: noPrReason
+        ? `The engineer run stopped and opened no PR: ${noPrReason}. Use the diagnostic in the run's skip reason above \u2014 it names the claim, path, or step to fix \u2014 or re-plan the task.`
+        : "The engineer run finished without opening a PR. Check Crew Jobs for the reason, then re-plan.",
+      reviewers,
     };
   }
 
@@ -1590,12 +2105,49 @@ function sprintReviewState(input: {
     };
   }
 
+  // #227: "Not in review" for both columns read as "my approval didn't work".
+  // Say which side of the owner's approval the card is on.
+  if (input.column === "awaiting_you") {
+    return {
+      status: "not_started",
+      label: "Awaiting your approval",
+      lastAction: "Waiting for you to approve or reject this proposal.",
+      reviewers,
+    };
+  }
+  if (input.column === "approved") {
+    return {
+      status: "not_started",
+      label: "Approved · queued",
+      lastAction: "Approved; the engineer run is queued.",
+      reviewers,
+    };
+  }
   return {
     status: "not_started",
     label: "Not in review",
     lastAction: "Waiting for the PR to reach crew review.",
     reviewers,
   };
+}
+
+/** The reviewer verdicts the crew review stored on the engineer run. */
+function storedReviewers(rawReviewers: unknown): SprintReviewer[] {
+  if (!Array.isArray(rawReviewers)) return [];
+  return rawReviewers
+    .map((r): SprintReviewer | null => {
+      if (!r || typeof r !== "object") return null;
+      const item = r as Record<string, unknown>;
+      const role = String(item.role ?? "reviewer");
+      const status = String(item.status ?? "assigned");
+      return {
+        role,
+        label: String(item.display_name ?? role),
+        status: mapReviewerStatus(status),
+        detail: String(item.summary ?? mapReviewerDetail(status)),
+      };
+    })
+    .filter((r): r is SprintReviewer => r !== null);
 }
 
 function explicitSprintReviewState(input: {
@@ -1612,21 +2164,7 @@ function explicitSprintReviewState(input: {
   const { rawStatus, rawReviewers, mergeBlockedReason, humanHandoffPostedAt } = input;
   if (!rawStatus || rawStatus === "not_started") return null;
 
-  const reviewers = Array.isArray(rawReviewers)
-    ? rawReviewers.map((r): SprintReviewer | null => {
-        if (!r || typeof r !== "object") return null;
-        const item = r as Record<string, unknown>;
-        const role = String(item.role ?? "reviewer");
-        const status = String(item.status ?? "assigned");
-        return {
-          role,
-          label: String(item.display_name ?? role),
-          status: mapReviewerStatus(status),
-          detail: String(item.summary ?? mapReviewerDetail(status)),
-        };
-      }).filter((r): r is SprintReviewer => r !== null)
-    : [];
-
+  const reviewers = storedReviewers(rawReviewers);
   const status = mapReviewStatus(rawStatus);
   return {
     status,
@@ -1737,14 +2275,252 @@ function mapReviewLastAction(
   }
 }
 
+// ---------- Open PRs (the "Open PRs" counter, listed) ----------
+
+export type OpenPr = {
+  project: string;
+  prUrl: string;
+  prNumber: number | null;
+  title: string | null;
+  branch: string | null;
+  openedAt: string | null;
+  reviewStatus: string | null;
+  ci: string | null;
+  blockedReason: string | null;
+  /** #169: why this reference isn't a PR on the project's repo, or null. */
+  unverifiedReason: string | null;
+  /**
+   * PR 5 task 1: the sync's recorded error for this row (e.g. a pr_url
+   * naming another repo), or null when the last sync succeeded. Shown on
+   * the card so a stale state never looks current.
+   */
+  syncError: string | null;
+  /** PR 5 task 1: when the PR sync last confirmed this row against GitHub. */
+  lastSyncedAt: string | null;
+  /**
+   * PR 5 task 1: whether a sync has ever confirmed this row exists on
+   * GitHub. Unconfirmed rows render explicitly unverified and are
+   * excluded from the open-PR count. Dossier rows are confirmed by
+   * construction — the flow records the PR from GitHub's own creation
+   * response.
+   */
+  syncConfirmed: boolean;
+  /** PR 5 task 1: last sync is older than PR_SYNC_FRESHNESS_BOUND. */
+  syncStale: boolean;
+  /**
+   * PR 5 task 1: GitHub's own review state ("approved" |
+   * "changes_requested" | "commented"), or null when no decisive review
+   * exists / sync hasn't read it. Distinct from reviewStatus, which is
+   * the crew's local review workflow state. "No review yet" may only be
+   * rendered when syncConfirmed is true.
+   */
+  githubReview: string | null;
+  /** PR 5 task 1: GitHub's check conclusion for the PR head, or null. */
+  githubChecks: string | null;
+  /**
+   * #534: what opened the PR. A dossier PR is opened by the dossier flow
+   * and merges only on the owner's own decision — never through the crew
+   * review policy that governs implementation PRs.
+   */
+  kind: "implementation" | "dossier";
+  /**
+   * #534: for a dossier PR, the state of the owner's dossier_merge
+   * decision — the approval fact Minions owns (GitHub owns the PR's
+   * open/merged state). Null for implementation PRs, and for a dossier
+   * PR whose ask is no longer live.
+   */
+  approvalState: "waiting" | "approved" | "declined" | null;
+  /** #534: the dossier_merge decision the owner answers, if one is linked. */
+  decisionId: string | null;
+};
+
+type OpenPrRow = {
+  project: string;
+  pr_url: string;
+  completed_at: Date | null;
+  payload: Record<string, unknown> | null;
+  decision_summary: string | null;
+  project_repo: string | null;
+  kind: string;
+  decision_id: string | null;
+  decision_status: string | null;
+  dossier_blocked: string | null;
+  /** PR 5 task 1: dossier rows carry GitHub's reconciled state here. */
+  gh_pr_state?: string | null;
+};
+
+/**
+ * The named freshness bound for PR sync (One Source of Truth PR 5
+ * task 1): the sync sweeps run at least hourly, so a record whose last
+ * successful sync is older than this is stale — shown as stale, never
+ * silently presented as current. Inside the bound a truthful stale
+ * state is acceptable; past it, exact equality with GitHub is
+ * required. Python mirror: `PR_SYNC_FRESHNESS_BOUND` in
+ * src/minions/sync.py.
+ */
+export const PR_SYNC_FRESHNESS_MS = 3 * 3_600_000;
+
+/**
+ * The tenant's open-PR rows with each project's manifest repo (#169), the
+ * one source for both the Open PRs list and the headline counter.
+ *
+ * "Open" is GitHub's lifecycle fact, projected by two syncs (#534): the
+ * PR sync keeps `pr_state` on engineer runs, and the dossier sync keeps
+ * `status` on dossier drafts. The dossier PR is opened by the dossier
+ * flow itself, so it has no engineer run — reading engineer runs alone
+ * defined it out of the set and HQ reported zero open PRs while it sat
+ * open on GitHub awaiting the owner. A draft at `pr_open` with a PR URL
+ * is an open PR; its linked dossier_merge decision rides along as the
+ * approval fact, never as a filter on GitHub's state.
+ */
+async function openPrRows(
+  s: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>,
+  tid: string,
+): Promise<OpenPrRow[]> {
+  const engineerRows = (await s`
+    SELECT er.project, er.pr_url, er.completed_at, er.payload,
+           d.payload->>'summary' AS decision_summary,
+           tp.repo AS project_repo,
+           'implementation' AS kind,
+           NULL::text AS decision_id,
+           NULL::text AS decision_status,
+           NULL::text AS dossier_blocked
+    FROM engineer_runs er
+    LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
+    LEFT JOIN LATERAL (
+      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      FROM tenant_projects t
+      WHERE t.tenant_id = ${tid}
+        AND COALESCE(t.manifest_json->>'name', t.project) = er.project
+      LIMIT 1
+    ) tp ON TRUE
+    WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
+    ORDER BY er.completed_at DESC NULLS LAST
+  `) as OpenPrRow[];
+  const dossierRows = (await s`
+    SELECT dd.project, dd.pr_url,
+           COALESCE(dec.created_at, dd.generated_at) AS completed_at,
+           NULL::jsonb AS payload,
+           NULL::text AS decision_summary,
+           tp.repo AS project_repo,
+           'dossier' AS kind,
+           dec.id::text AS decision_id,
+           dec.status AS decision_status,
+           dec.payload->>'dossier_merge_blocked' AS dossier_blocked,
+           dd.payload->>'gh_pr_state' AS gh_pr_state
+    FROM dossier_drafts dd
+    LEFT JOIN LATERAL (
+      SELECT d.id, d.status, d.created_at, d.payload
+      FROM decisions d
+      WHERE d.tenant_id = ${tid}
+        AND d.project = dd.project
+        AND d.type = 'dossier_merge'
+        AND d.payload->>'dossier_draft_id' = dd.id::text
+      ORDER BY d.created_at DESC
+      LIMIT 1
+    ) dec ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      FROM tenant_projects t
+      WHERE t.tenant_id = ${tid}
+        AND COALESCE(t.manifest_json->>'name', t.project) = dd.project
+      LIMIT 1
+    ) tp ON TRUE
+    WHERE dd.tenant_id = ${tid} AND dd.status = 'pr_open' AND dd.pr_url IS NOT NULL
+      AND COALESCE(dd.payload->>'crew_version', 'discoverer/v1') <> 'onboarding-qa/v1'
+      -- PR 5 task 1: GitHub reconciliation marked this PR nonexistent.
+      AND COALESCE(dd.payload->>'gh_pr_state', 'open') <> 'nonexistent'
+    ORDER BY completed_at DESC NULLS LAST
+  `) as OpenPrRow[];
+  const time = (r: OpenPrRow) => {
+    const t = r.completed_at ? new Date(r.completed_at).getTime() : NaN;
+    return Number.isNaN(t) ? 0 : t;
+  };
+  return [...engineerRows, ...dossierRows].sort((a, b) => time(b) - time(a));
+}
+
+function prVerificationOf(r: OpenPrRow): PrVerification {
+  const flag = r.payload?.["pr_url_unverified"];
+  return verifyPrUrl(r.pr_url, r.project_repo, typeof flag === "string" ? flag : null);
+}
+
+/**
+ * The same rows the headline's open_prs counts, newest first. Unverified
+ * references (#169) are listed, marked, and left out of the count.
+ */
+export async function listOpenPrs(): Promise<OpenPr[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const rows = await openPrRows(s, tid);
+  return rows.map((r) => {
+    const p = r.payload ?? {};
+    const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
+    const m = /\/pull\/(\d+)/.exec(r.pr_url);
+    const check = prVerificationOf(r);
+    // PR 5 task 1: sync evidence. The decision record's summary is the
+    // decision's own fact — the sync demoted the stored copy to a cache,
+    // and it is never a PR title (see below).
+    const lastSyncedAt = str("last_synced_at");
+    const syncConfirmed = r.kind === "dossier" ? true : lastSyncedAt !== null;
+    const syncStale =
+      !syncConfirmed ||
+      (lastSyncedAt !== null && Date.now() - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
+    return {
+      project: r.project,
+      prUrl: r.pr_url,
+      prNumber: m ? Number(m[1]) : null,
+      // The PR's own title, kept on the run record by pr_sync — and the
+      // ONLY title source (PR 5 task 1). The decision-summary fallback
+      // is removed: it titled PRs with a different fact (the proposal's
+      // summary) whenever sync hadn't run, which is how phantom rows
+      // acquired plausible titles. A null title renders "Not synced
+      // yet" — honest absence instead of a substituted fact.
+      title: str("pr_title"),
+      branch: str("branch_name"),
+      openedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
+      reviewStatus: str("review_status"),
+      ci: str("ci_conclusion"),
+      syncError: str("sync_error"),
+      lastSyncedAt,
+      syncConfirmed,
+      syncStale,
+      githubReview: str("gh_review_state"),
+      githubChecks: str("gh_check_conclusion"),
+      blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason") ?? r.dossier_blocked,
+      unverifiedReason: check.verified ? null : check.reason,
+      kind: r.kind === "dossier" ? "dossier" : "implementation",
+      approvalState:
+        r.kind === "dossier" && r.decision_status === "pending"
+          ? "waiting"
+          : r.kind === "dossier" && r.decision_status === "approved"
+            ? "approved"
+            : r.kind === "dossier" && r.decision_status === "rejected"
+              ? "declined"
+              : null,
+      decisionId: r.kind === "dossier" ? r.decision_id : null,
+    };
+  });
+}
+
 // ---------- Headline counters ----------
 
 export async function headlineCounters(): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
+  // #169: only PRs that resolve to the project's own repo count as open
+  // PRs. PR 5 task 1 adds the existence half: a row no sync has ever
+  // confirmed against GitHub is not counted either — it renders in the
+  // list explicitly unverified instead. (Dossier rows are confirmed by
+  // construction; see listOpenPrs.)
+  const openPrs = (await openPrRows(s, tid)).filter((r) => {
+    if (!prVerificationOf(r).verified) return false;
+    if (r.kind === "dossier") return true;
+    const synced = r.payload?.["last_synced_at"];
+    return typeof synced === "string" && synced.length > 0;
+  }).length;
   const rows = (await s`
     SELECT
-      (SELECT COUNT(*)::int FROM engineer_runs WHERE tenant_id = ${tid} AND pr_state = 'open') AS open_prs,
+      ${openPrs}::int AS open_prs,
       (SELECT COUNT(*)::int FROM decisions WHERE tenant_id = ${tid} AND status = 'pending'
         AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
       ) AS pending_approvals,
@@ -1755,7 +2531,15 @@ export async function headlineCounters(): Promise<HeadlineCounters> {
         WHERE tenant_id = ${tid}
           AND status = 'approved'
           AND payload->>'proposer_role' = 'pr_followup'
-      ) AS queued_fixes
+      ) AS queued_fixes,
+      -- The PR sync's own record of each merge. No activity event is
+      -- written when a PR merges, so the feed cannot be counted instead.
+      ARRAY(
+        SELECT MIN(payload->>'merged_at') FROM engineer_runs
+        WHERE tenant_id = ${tid} AND pr_state = 'merged' AND pr_url IS NOT NULL
+          AND (payload->>'merged_at')::timestamptz > NOW() - INTERVAL '30 days'
+        GROUP BY pr_url
+      ) AS merged_at
   `) as Array<HeadlineCounters>;
   return (
     rows[0] ?? {
@@ -1763,6 +2547,7 @@ export async function headlineCounters(): Promise<HeadlineCounters> {
       pending_approvals: 0,
       agents_active_5min: 0,
       queued_fixes: 0,
+      merged_at: [],
     }
   );
 }
@@ -1778,7 +2563,7 @@ export async function listAgilePanel(project?: string): Promise<AgilePanel> {
       UNION ALL
       SELECT project FROM activity_log WHERE tenant_id = ${tid}
       UNION ALL
-      SELECT project FROM cost_log WHERE tenant_id = ${tid}
+      SELECT project FROM cost_log WHERE tenant_id = ${tid} -- presence, not spend (see lib/runs.ts)
     ) all_projects
     WHERE project IS NOT NULL
       AND project NOT IN ('p', '')
@@ -2146,7 +2931,7 @@ export async function listMeetings(opts?: {
       -- most recent. Without this the LIMIT drops planning/discoverer/etc.
       (CASE WHEN rw.crew IN (
         'planning', 'discoverer', 'portfolio_review', 'monthly_portfolio_review',
-        'code_auditor', 'scrum', 'backlog_proposer'
+        'code_auditor', 'scrum', 'backlog_proposer', 'judgment'
       ) THEN 0 ELSE 1 END),
       CASE
         WHEN COALESCE(rl.finished_ok, false) OR COALESCE(rl.failed, false) THEN 1
@@ -2351,17 +3136,17 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       SELECT DISTINCT ON (project, check_path)
         project, check_path, ts, ok, status_code, latency_ms, error, cert_expires_at
       FROM site_health_samples
-      WHERE tenant_id = ${tid}
+      WHERE tenant_id = ${tid} AND quarantined_at IS NULL
       ORDER BY project, check_path, ts DESC
     ),
     last_ok AS (
       SELECT project, check_path, MAX(ts) AS last_ok_at
-      FROM site_health_samples WHERE tenant_id = ${tid} AND ok
+      FROM site_health_samples WHERE tenant_id = ${tid} AND ok AND quarantined_at IS NULL
       GROUP BY project, check_path
     ),
     last_failed AS (
       SELECT project, check_path, MAX(ts) AS last_failed_at
-      FROM site_health_samples WHERE tenant_id = ${tid} AND NOT ok
+      FROM site_health_samples WHERE tenant_id = ${tid} AND NOT ok AND quarantined_at IS NULL
       GROUP BY project, check_path
     ),
     last_24h AS (
@@ -2375,6 +3160,7 @@ export async function listSiteHealth(): Promise<SiteHealth> {
           / NULLIF(COUNT(*), 0))::float8 AS uptime_24h
       FROM site_health_samples
       WHERE tenant_id = ${tid} AND ts >= NOW() - INTERVAL '24 hours' AND latency_ms IS NOT NULL
+        AND quarantined_at IS NULL
       GROUP BY project, check_path
     )
     SELECT
@@ -2414,6 +3200,8 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     samples_24h: number;
   }>;
 
+  const incidents = await listSiteIncidents(tid);
+
   const byProject = new Map<
     string,
     {
@@ -2439,6 +3227,8 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     }
     bucket.checks.push({
       check_path: r.check_path,
+      name: null,
+      state: r.ok ? "verified" : "failing",
       ok: r.ok,
       status_code: r.status_code,
       latency_ms: r.latency_ms,
@@ -2450,6 +3240,7 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       p99_ms_24h: r.p99_ms_24h,
       uptime_24h: r.uptime_24h,
       samples_24h: r.samples_24h,
+      incident: incidents.get(`${r.project}|${r.check_path}`) ?? null,
     });
   }
 
@@ -2467,7 +3258,95 @@ export async function listSiteHealth(): Promise<SiteHealth> {
   });
 
   const renewals = await listRenewals(tid);
-  return { projects, renewals };
+  // #309: the manifest's declared checks are the denominator — a declared
+  // check with no sample joins its project as unverified, never invisible.
+  const declared = await listDeclaredChecks(tid);
+  return mergeDeclaredChecks({ projects, renewals }, declared);
+}
+
+/**
+ * The tenant's site incidents (#532), keyed `project|check_path`.
+ *
+ * Read separately from the samples query and allowed to fail quietly:
+ * the table lands with migration 0050, and a Sentry page that renders
+ * without incident badges beats one that errors before the migration
+ * is applied. Only open and resolved cycles surface — "tracking" rows
+ * (a single failed probe) are not incidents yet.
+ */
+async function listSiteIncidents(
+  tid: string,
+): Promise<Map<string, NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>>> {
+  const out = new Map<
+    string,
+    NonNullable<SiteHealth["projects"][number]["checks"][number]["incident"]>
+  >();
+  try {
+    const s = sql();
+    const rows = (await s`
+      SELECT project, check_path, status, opened_at, resolved_at, decision_id
+      FROM site_incidents
+      WHERE tenant_id = ${tid} AND status IN ('open', 'resolved')
+    `) as Array<{
+      project: string;
+      check_path: string;
+      status: "open" | "resolved";
+      opened_at: Date | string | null;
+      resolved_at: Date | string | null;
+      decision_id: string | null;
+    }>;
+    for (const r of rows) {
+      if (!r.opened_at) continue;
+      out.set(`${r.project}|${r.check_path}`, {
+        state: r.status,
+        opened_at: _iso(r.opened_at),
+        resolved_at: r.resolved_at ? _iso(r.resolved_at) : null,
+        decision_id: r.decision_id,
+      });
+    }
+  } catch {
+    // No incident table yet (or unreadable): the page renders as before.
+  }
+  return out;
+}
+
+/** Each tenant project's declared Sentry checks, read from its manifest. */
+async function listDeclaredChecks(tid: string): Promise<DeclaredProjectChecks[]> {
+  const s = sql();
+  const rows = (await s`
+    SELECT
+      COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+      (tp.manifest_json->'deploy'->>'production_url_source' = 'deployment'
+       AND tp.manifest_json->'deploy'->>'production_url' IS NOT NULL) AS monitored,
+      tp.manifest_json->'deploy'->'health_checks' AS health_checks
+    FROM tenant_projects tp
+    WHERE tp.tenant_id = ${tid}::uuid
+  `) as Array<{ project: string; monitored: boolean | null; health_checks: unknown }>;
+  return rows.map((r) => ({
+    project: r.project,
+    monitored: r.monitored === true,
+    checks: declaredChecksFrom(r.health_checks),
+  }));
+}
+
+function declaredChecksFrom(raw: unknown): DeclaredCheck[] {
+  const parsed = typeof raw === "string" ? safeJsonParse(raw) : raw;
+  if (!Array.isArray(parsed)) return [];
+  const out: DeclaredCheck[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const { path, name } = item as { path?: unknown; name?: unknown };
+    if (typeof path !== "string" || !path) continue;
+    out.push({ path, name: typeof name === "string" && name ? name : null });
+  }
+  return out;
+}
+
+function safeJsonParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 // Renewal severity thresholds mirror the Python collector (site_sentry.py).
@@ -2519,4 +3398,29 @@ async function listRenewals(tid: string): Promise<SiteHealth["renewals"]> {
 
 function _iso(v: Date | string): string {
   return v instanceof Date ? v.toISOString() : String(v);
+}
+
+/**
+ * An engineer's review learning (engineer-learning D3): the review records of
+ * each of the member's seats ("engineer@app", "engineer@app#1"), oldest
+ * first. The guidance and counts are computed by lib/review-learning.ts.
+ */
+export async function listSeatReviews(agentId: string): Promise<ReviewRow[]> {
+  const s = sql();
+  const tid = await getTenantId();
+  const rows = (await s`
+    SELECT agent_id, source_id, COALESCE(payload->'themes', '[]'::jsonb) AS themes, created_at
+    FROM agent_learning
+    WHERE tenant_id = ${tid}::uuid
+      AND source_type = 'review'
+      AND regexp_replace(agent_id, '#[0-9]+$', '') = ${agentId}
+    ORDER BY created_at ASC
+    LIMIT 500
+  `) as Array<{ agent_id: string; source_id: string; themes: unknown; created_at: Date }>;
+  return rows.map((r) => ({
+    agent_id: r.agent_id,
+    source_id: r.source_id,
+    themes: Array.isArray(r.themes) ? r.themes.filter((t): t is string => typeof t === "string") : [],
+    created_at: r.created_at.toISOString(),
+  }));
 }

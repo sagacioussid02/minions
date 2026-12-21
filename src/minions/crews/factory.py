@@ -25,6 +25,7 @@ def make_crewai_agent(
     api_key: str,
     max_tokens: int | None = None,
     memory_store: AgentMemoryStoreLike | None = None,
+    context: str | None = None,
 ) -> Agent:
     """Translate a MinionAgent config into a runnable CrewAI Agent.
 
@@ -37,11 +38,19 @@ def make_crewai_agent(
     for crews that emit large structured payloads (engineer crew → file
     contents; TTL review → long review markdown). The default is enough for
     short reviews / critiques.
+
+    ``context`` is the project's shared context (crew-context D4). Omitted, it
+    is looked up for the run's project; it replaces the team roster, whose
+    crew section it supersedes. Without one the agent runs as before.
     """
     memory = ""
     if memory_store is not None:
         memory = recent_work_preamble(memory_store.list_hot(agent.name, char_cap=5000))
-    team = team_roster_preamble(agent)
+    if context is None:
+        from minions.crew_context.runtime import for_agent
+
+        context = for_agent(agent)
+    team = context or team_roster_preamble(agent)
     backstory = "\n\n".join(
         part for part in [agent.backstory, team, memory, agent.system_prompt] if part
     )

@@ -1,0 +1,395 @@
+"""The dossier PR: open, then ask, then merge only on approval (dossier-at-onboarding D5; task 4)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from minions.approval.store import DecisionStore
+from minions.dossiers.analysis import AnalysisDeps, run_dossier_analysis
+from minions.dossiers.pr import BLOCKED_KEY, BRANCH, CLOSED_KEY, HEAD_SHA_KEY, open_and_ask
+from minions.dossiers.store import DossierDraftStore
+from minions.github.client import GitHubError
+from minions.models.decision import Decision, DecisionStatus, DecisionType
+from minions.models.dossier import DossierDraft, DossierStatus
+from minions.models.manifest import Manifest
+from minions.scheduled.pr_review_loop import sweep_dossier_prs
+from minions.scheduled.scheduler import (
+    ProjectInput,
+    SchedulerInputs,
+    TenantInput,
+    materialize_jobs,
+)
+
+TENANT = "aaaaaaaa-0000-0000-0000-000000000001"
+NOW = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+PATH = "PROJECT_DOSSIER.md"
+
+
+@dataclass
+class PR:
+    number: int
+    head_sha: str
+    html_url: str
+    state: str = "open"
+    merged: bool = False
+    draft: bool = False
+
+
+@dataclass
+class FakeGitHub:
+    """Just enough of the GitHub client for the dossier flow."""
+
+    branches: dict[str, str] = field(default_factory=lambda: {"main": "base0"})
+    files: dict[tuple[str, str], str] = field(default_factory=dict)
+    prs: list[PR] = field(default_factory=list)
+    pr_files: dict[int, list[str]] = field(default_factory=dict)
+    merged: list[tuple[int, str | None]] = field(default_factory=list)
+    comments: list[tuple[int, str]] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+    refuse_merge: bool = False
+    commits: int = 0
+
+    def find_pull_request_for_branch(self, *, branch: str) -> PR | None:
+        return self.prs[-1] if self.prs else None
+
+    def get_branch_ref(self, branch: str) -> Any:
+        if branch not in self.branches:
+            raise GitHubError("not found", status_code=404)
+        return type("Ref", (), {"name": branch, "sha": self.branches[branch]})()
+
+    def delete_branch(self, *, name: str) -> None:
+        self.deleted.append(name)
+        self.branches.pop(name, None)
+
+    def create_branch(self, *, name: str, base_sha: str) -> Any:
+        self.branches[name] = base_sha
+        return None
+
+    def get_file_sha(self, *, path: str, branch: str) -> str | None:
+        return "blob" if (branch, path) in self.files else None
+
+    def update_file(
+        self, *, branch: str, path: str, content: Any, message: str, sha: Any = None
+    ) -> str:
+        self.commits += 1
+        self.files[(branch, path)] = str(content)
+        head = f"head{self.commits}"
+        self.branches[branch] = head
+        for pr in self.prs:
+            if pr.state == "open":
+                pr.head_sha = head
+        return head
+
+    def open_pull_request(
+        self, *, title: str, body: str, head: str, base: str = "main", draft: bool = True
+    ) -> PR:
+        pr = PR(
+            len(self.prs) + 7,
+            self.branches[head],
+            f"https://github.test/pr/{len(self.prs) + 7}",
+            draft=draft,
+        )
+        self.prs.append(pr)
+        self.pr_files[pr.number] = [PATH]
+        return pr
+
+    def get_pull_request(self, number: int) -> PR:
+        return next(p for p in self.prs if p.number == number)
+
+    def list_pull_request_files(self, number: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+        return [{"filename": f} for f in self.pr_files[number]]
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        if self.refuse_merge:
+            raise GitHubError("Required status check is expected", status_code=405)
+        self.merged.append((number, sha))
+        self.get_pull_request(number).merged = True
+        self.get_pull_request(number).state = "closed"
+        return True
+
+    def comment_on_pull_request(self, *, number: int, body: str) -> None:
+        self.comments.append((number, body))
+
+    def close_pull_request(self, *, number: int) -> PR:
+        pr = self.get_pull_request(number)
+        pr.state = "closed"
+        return pr
+
+
+class Notifier:
+    def __init__(self) -> None:
+        self.asked: list[Decision] = []
+
+    def notify_approval_request(self, decision: Decision) -> None:
+        self.asked.append(decision)
+
+    def notify_decision_resolved(self, decision: Decision) -> None:
+        pass
+
+
+def _manifest(publish: bool = True) -> Manifest:
+    return Manifest.model_validate(
+        {
+            "name": "demo",
+            "description": "d",
+            "source": {"kind": "github", "repo": "acme/demo", "default_branch": "main"},
+            "weekly_budget_usd": 5,
+            "monthly_budget_usd": 20,
+            "owner": "owner@example.test",
+            "tenant_id": TENANT,
+            "dossier": {"publish": publish},
+        }
+    )
+
+
+def _draft(sha: str = "c0ffee00") -> DossierDraft:
+    return DossierDraft(project="demo", commit_sha=sha, markdown=f"# Purpose\nat {sha}\n")
+
+
+class World:
+    def __init__(self, tmp_path: Path) -> None:
+        self.gh = FakeGitHub()
+        self.decisions = DecisionStore(tmp_path / "decisions.json")
+        self.dossiers = DossierDraftStore(tmp_path / "dossiers.json")
+        self.notifier = Notifier()
+
+    def open(self, draft: DossierDraft | None = None) -> tuple[DossierDraft, Decision]:
+        draft = draft or _draft()
+        self.dossiers.save(draft)
+        updated, decision = open_and_ask(
+            draft, _manifest(), gh=self.gh, store=self.decisions, notifier=self.notifier
+        )
+        self.dossiers.save(updated)
+        return updated, decision
+
+    def sweep(self, *, frozen: bool = False) -> list[Any]:
+        return sweep_dossier_prs(
+            self.decisions.list_all(),
+            open_github=lambda _p: self.gh,
+            decision_store=self.decisions,
+            dossier_store=self.dossiers,
+            notifier=self.notifier,
+            frozen=lambda _p: frozen,
+            now=NOW,
+        )
+
+    def decide(self, decision: Decision, status: DecisionStatus) -> None:
+        self.decisions.update_status(decision.id, status)
+
+    def status(self, decision: Decision) -> DecisionStatus:
+        got = self.decisions.get(decision.id)
+        assert got is not None
+        return got.status
+
+    def draft_status(self, draft: DossierDraft) -> DossierStatus:
+        got = self.dossiers.get(str(draft.id))
+        assert got is not None
+        return got.status
+
+
+# ---- open, then ask ----------------------------------------------------------
+
+
+def test_a_verified_dossier_opens_one_ready_pr_then_asks(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    (pr,) = w.gh.prs
+    assert pr.draft is False
+    assert w.gh.files[(BRANCH, PATH)].startswith("# Purpose")
+    assert w.gh.branches[BRANCH] == pr.head_sha
+    assert draft.status == DossierStatus.PR_OPEN and draft.pr_number == pr.number
+    assert decision.type == DecisionType.DOSSIER_MERGE and decision.risk == "low"
+    assert decision.status == DecisionStatus.PENDING
+    assert (decision.model_extra or {})[HEAD_SHA_KEY] == pr.head_sha
+    assert w.notifier.asked == [decision]
+
+
+def test_only_one_dossier_pr_a_refresh_updates_it_and_asks_again(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    _, first = w.open()
+    _, second = w.open(_draft("feedface"))
+    assert len(w.gh.prs) == 1
+    assert w.status(first) == DecisionStatus.TIMED_OUT
+    assert w.status(second) == DecisionStatus.PENDING
+    assert (second.model_extra or {})[HEAD_SHA_KEY] == w.gh.prs[0].head_sha
+
+
+def test_a_closed_dossier_pr_leaves_a_branch_that_starts_afresh(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    w.open()
+    w.gh.prs[0].state = "closed"
+    w.open(_draft("feedface"))
+    assert w.gh.deleted == [BRANCH]
+    assert len(w.gh.prs) == 2
+
+
+# ---- the sweep ---------------------------------------------------------------
+
+
+def test_owner_approves_and_the_unchanged_pr_merges_on_its_head(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    (out,) = w.sweep()
+    assert out.action == "merged"
+    assert w.gh.merged == [(w.gh.prs[0].number, w.gh.prs[0].head_sha)]
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    assert w.draft_status(draft) == DossierStatus.MERGED
+
+
+def test_nothing_merges_while_the_owner_has_not_answered(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    w.open()
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert w.gh.merged == []
+
+
+def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.REJECTED)
+    (out,) = w.sweep()
+    assert out.action == "closed"
+    assert w.gh.prs[0].state == "closed" and w.gh.merged == []
+    assert "declined" in w.gh.comments[0][1]
+    assert w.draft_status(draft) == DossierStatus.KEPT
+    got = w.decisions.get(decision.id)
+    assert got is not None and (got.model_extra or {}).get(CLOSED_KEY)
+    # Done once: the next sweep leaves it alone.
+    assert w.sweep() == []
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_someone_pushed_so_nothing_merges_and_the_owner_is_asked_again(
+    tmp_path: Path, approved: bool
+) -> None:
+    w = World(tmp_path)
+    _, decision = w.open()
+    if approved:
+        w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.prs[0].head_sha = "someone-elses-commit"
+    (out,) = w.sweep()
+    assert out.action == "reasked"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    (again,) = [d for d in w.decisions.list_all() if d.status == DecisionStatus.PENDING]
+    assert (again.model_extra or {})[HEAD_SHA_KEY] == "someone-elses-commit"
+
+
+def test_a_pr_that_changes_more_than_the_dossier_never_merges(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.pr_files[w.gh.prs[0].number] = [PATH, "src/app.py"]
+    (out,) = w.sweep()
+    assert out.action == "blocked" and "src/app.py" in (out.reason or "")
+    assert w.gh.merged == []
+    got = w.decisions.get(decision.id)
+    assert got is not None and got.status == DecisionStatus.APPROVED
+    assert "src/app.py" in (got.model_extra or {})[BLOCKED_KEY]
+
+
+def test_a_merge_freeze_holds_the_merge(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    (out,) = w.sweep(frozen=True)
+    assert out.action == "waiting" and "frozen" in (out.reason or "")
+    assert w.gh.merged == []
+
+
+def test_branch_protection_refusing_the_merge_is_recorded_once(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.refuse_merge = True
+    (out,) = w.sweep()
+    assert out.action == "blocked" and "GitHub refused" in (out.reason or "")
+    got = w.decisions.get(decision.id)
+    assert got is not None and got.status == DecisionStatus.APPROVED
+
+
+def test_a_pr_merged_by_hand_ends_the_ask(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    assert w.draft_status(draft) == DossierStatus.MERGED
+
+
+# ---- the analysis opens the PR; the scheduler wakes the sweep -------------------
+
+
+def _analysis(tmp_path: Path, *, publish: bool, open_pr: Any) -> tuple[Any, list[DossierDraft]]:
+    saved: list[DossierDraft] = []
+
+    def save(d: DossierDraft) -> DossierDraft:
+        saved.append(d)
+        return d
+
+    deps = AnalysisDeps(
+        resolve_tree=lambda _m: tmp_path,
+        collect_readings=lambda _m, _r: type("R", (), {"commit_sha": "c0ffee00"})(),  # type: ignore[arg-type,return-value]
+        discover=lambda _m, _r: _draft(),
+        save_draft=save,
+        over_budget=lambda _m: None,
+        open_pr=open_pr,
+    )
+    out = run_dossier_analysis(
+        _manifest(publish=publish),
+        tenant_id=UUID(TENANT),
+        project="demo",
+        deps=deps,
+        final_attempt=False,
+    )
+    return out, saved
+
+
+def test_the_analysis_opens_the_pr_after_storing_the_draft(tmp_path: Path) -> None:
+    def open_pr(_m: Manifest, d: DossierDraft) -> DossierDraft:
+        return d.model_copy(update={"status": DossierStatus.PR_OPEN, "pr_number": 7})
+
+    out, saved = _analysis(tmp_path, publish=True, open_pr=open_pr)
+    assert out.status == "drafted" and "PR #7 open" in out.detail
+    assert [d.status for d in saved] == [DossierStatus.DRAFTED, DossierStatus.PR_OPEN]
+
+
+def test_a_private_dossier_opens_no_pr_and_a_pr_failure_keeps_the_draft(tmp_path: Path) -> None:
+    calls: list[str] = []
+    out, saved = _analysis(tmp_path, publish=False, open_pr=lambda _m, d: calls.append("x") or d)
+    assert calls == [] and len(saved) == 1
+
+    def broken(_m: Manifest, _d: DossierDraft) -> DossierDraft:
+        raise GitHubError("server error", status_code=502)
+
+    out, saved = _analysis(tmp_path, publish=True, open_pr=broken)
+    assert out.status == "drafted" and "could not be opened" in out.detail
+    assert [d.status for d in saved] == [DossierStatus.DRAFTED]
+
+
+def test_a_waiting_dossier_ask_wakes_the_pr_review_sweep() -> None:
+    from minions.jobs import JobKind
+    from minions.jobs.fake import FakeJobStore
+
+    store = FakeJobStore()
+    tid = UUID(TENANT)
+    project = ProjectInput(tenant_id=tid, project="demo", created_at=NOW - timedelta(days=3))
+    materialize_jobs(store, SchedulerInputs(projects=[project], tenants=[TenantInput(tid)]), NOW)
+    assert not [j for j in store.all() if j.kind == JobKind.PR_REVIEW]
+    materialize_jobs(
+        store,
+        SchedulerInputs(projects=[project], tenants=[TenantInput(tid, dossier_waiting=1)]),
+        NOW,
+    )
+    assert [j for j in store.all() if j.kind == JobKind.PR_REVIEW]

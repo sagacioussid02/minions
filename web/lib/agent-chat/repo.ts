@@ -297,6 +297,55 @@ export async function latestMergedDossierMarkdown(project: string): Promise<stri
   return rows[0]?.markdown ?? null;
 }
 
+export type OperatorQuestions = {
+  /** Unanswered questions addressed to the operator, live statuses only. */
+  waiting: number;
+  /** The oldest few waiting questions (text + asker), oldest first. */
+  questions: Array<{ question: string; askerRole: string }>;
+};
+
+/**
+ * Questions waiting on the operator, for persona chat context (#393).
+ *
+ * The slice is the operator inbox's own definition — target_role 'operator',
+ * no answer recorded, live status — read from the same questions table the
+ * inbox queries (cf. listOpenQuestions in lib/queries). Personas cite these
+ * figures only; the crew-wide live total in scrum summaries is a different
+ * slice and must never reach the operator as "waiting on you".
+ */
+export async function listWaitingOperatorQuestions(
+  project: string | null,
+  limit = 5,
+): Promise<OperatorQuestions | null> {
+  const s = sql();
+  const hasTable = (await s`
+    SELECT to_regclass('public.questions') IS NOT NULL AS ok
+  `) as Array<{ ok: boolean }>;
+  if (!hasTable[0]?.ok) return null;
+  const tid = await getTenantId();
+  const capped = Math.min(Math.max(limit, 1), 10);
+  const rows = (await s`
+    SELECT payload->>'question' AS question,
+           payload->>'asker_role' AS asker_role,
+           count(*) OVER ()::int AS total
+    FROM questions
+    WHERE tenant_id = ${tid}
+      AND target_role = 'operator'
+      AND status IN ('open', 'escalated', 'asked')
+      AND payload->>'answer' IS NULL
+      AND (${project}::text IS NULL OR project = ${project})
+    ORDER BY created_at ASC
+    LIMIT ${capped}
+  `) as Array<{ question: string | null; asker_role: string | null; total: number }>;
+  if (rows.length === 0) return { waiting: 0, questions: [] };
+  return {
+    waiting: Number(rows[0].total),
+    questions: rows
+      .filter((r) => r.question)
+      .map((r) => ({ question: r.question as string, askerRole: r.asker_role ?? "crew" })),
+  };
+}
+
 export async function lookupDisplayName(args: {
   project: string | null;
   role: string;

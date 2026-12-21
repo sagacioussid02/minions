@@ -11,7 +11,7 @@ import { roleShortLabel } from "@/lib/roles";
  *
  * Layout strategy: a thin SVG layer draws only the ellipse (the "table
  * surface"); every seat + chat bubble lives in an HTML overlay
- * positioned with percentage coords. This lets us use real dicebear
+ * positioned with percentage coords. This lets us use real agent
  * avatars per seat (via <Avatar>) instead of letter circles, and gives
  * chat bubbles the full HTML text-rendering toolbox.
  *

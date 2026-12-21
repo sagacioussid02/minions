@@ -1,0 +1,623 @@
+/**
+ * The one place spend is summed (run-records D5).
+ *
+ * Every page that shows money calls these functions, so two pages can never
+ * disagree about what something cost. `scripts/runs-spend-test.cjs` fails
+ * when a new `cost_log` read appears anywhere else.
+ *
+ * Spend is SUM(cost_usd). Since run-records, each cost row carries the run it
+ * was spent in; rows with no run are shown as an "Unattributed" line, which
+ * should trend to zero. Per-run spend plus unattributed always equals the
+ * project total (checked by `scripts/runs-spend-test.cjs`).
+ */
+
+import { sql } from "./db";
+import type { RunEventRow, RunRow } from "./run-view";
+
+export type RunSpendLine = {
+  run_id: string;
+  title: string | null;
+  kind: string | null;
+  state: string | null;
+  cost_usd: number;
+};
+
+export type ProjectSpend = {
+  total_usd: number;
+  unattributed_usd: number;
+  runs: RunSpendLine[];
+};
+
+export type SpendTotals = {
+  today_usd: number;
+  week_to_date_usd: number;
+  lifetime_usd: number;
+};
+
+export type SandboxSpend = Array<{
+  project: string;
+  limit_usd: number;
+  recorded_spend_usd: number;
+}>;
+
+export type TenantSpendSnapshot = SpendTotals & {
+  weekly_budget_usd: number;
+  sandbox_limits: SandboxSpend;
+  /**
+   * Spend no sandbox line covers — NULL-project rows and spend under a
+   * name with no sandbox-listed project. Derived as lifetime minus the
+   * per-project lines so the displayed parts always sum to the displayed
+   * lifetime total (RCA-3 S1); rendered as its own "Unattributed" line.
+   */
+  unattributed_usd: number;
+};
+
+const num = (v: unknown): number => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/** Fold per-run rows into a project's spend; the null-run row is Unattributed. */
+export function foldProjectSpend(
+  rows: Array<{ run_id: string | null; title?: string | null; kind?: string | null; state?: string | null; cost_usd: unknown }>,
+): ProjectSpend {
+  let total = 0;
+  let unattributed = 0;
+  const runs: RunSpendLine[] = [];
+  for (const r of rows) {
+    const cost = num(r.cost_usd);
+    total += cost;
+    if (r.run_id === null || r.run_id === undefined) {
+      unattributed += cost;
+    } else {
+      runs.push({
+        run_id: String(r.run_id),
+        title: r.title ?? null,
+        kind: r.kind ?? null,
+        state: r.state ?? null,
+        cost_usd: cost,
+      });
+    }
+  }
+  runs.sort((a, b) => b.cost_usd - a.cost_usd);
+  return { total_usd: total, unattributed_usd: unattributed, runs };
+}
+
+/**
+ * A project's lifetime spend, grouped by run, with the Unattributed
+ * remainder. Effective entries only — the canonical ledger predicate
+ * tenantSpendSnapshot uses — so these lines sum to the snapshot's
+ * per-project line (a superseded estimate must not count here either).
+ */
+export async function projectSpend(tid: string, project: string): Promise<ProjectSpend> {
+  const s = sql();
+  const rows = (await s`
+    SELECT c.run_id::text AS run_id, r.title, r.kind, r.state,
+           SUM(c.cost_usd)::float8 AS cost_usd
+    FROM cost_log c
+    LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = c.run_id
+    WHERE c.tenant_id = ${tid}::uuid AND c.project = ${project}
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
+    GROUP BY c.run_id, r.title, r.kind, r.state
+  `) as Array<{ run_id: string | null; title: string | null; kind: string | null; state: string | null; cost_usd: number }>;
+  return foldProjectSpend(rows);
+}
+
+export type TenantRunSpendLine = {
+  run_id: string;
+  title: string | null;
+  kind: string | null;
+  state: string | null;
+  at: string | null;
+  cost_usd: number;
+  pr_number: number | null;
+  pr_url: string | null;
+  pr_state: string | null;
+};
+
+export type TenantRunSpendGroup = {
+  project: string | null;
+  total_usd: number;
+  unattributed_usd: number;
+  runs: TenantRunSpendLine[];
+};
+
+export type TenantRunSpend = {
+  total_usd: number;
+  groups: TenantRunSpendGroup[];
+};
+
+/**
+ * Fold tenant-wide per-run cost rows into project groups. Rows with no
+ * run are the group's Unattributed remainder; rows with no project form
+ * the tenant-level Unattributed group, sorted last. Runs sort cost-desc
+ * inside a group ("most expensive first").
+ */
+export function foldTenantRunSpend(
+  rows: Array<{
+    project: string | null;
+    run_id: string | null;
+    title?: string | null;
+    kind?: string | null;
+    state?: string | null;
+    at?: unknown;
+    cost_usd: unknown;
+    pr_number?: number | null;
+    pr_url?: string | null;
+    pr_state?: string | null;
+  }>,
+): TenantRunSpend {
+  const byProject = new Map<string | null, TenantRunSpendGroup>();
+  let total = 0;
+  for (const r of rows) {
+    const cost = num(r.cost_usd);
+    total += cost;
+    const key = r.project ?? null;
+    let g = byProject.get(key);
+    if (!g) {
+      g = { project: key, total_usd: 0, unattributed_usd: 0, runs: [] };
+      byProject.set(key, g);
+    }
+    g.total_usd += cost;
+    if (r.run_id === null || r.run_id === undefined) {
+      g.unattributed_usd += cost;
+    } else {
+      g.runs.push({
+        run_id: String(r.run_id),
+        title: r.title ?? null,
+        kind: r.kind ?? null,
+        state: r.state ?? null,
+        at: iso(r.at),
+        cost_usd: cost,
+        pr_number: r.pr_number ?? null,
+        pr_url: r.pr_url ?? null,
+        pr_state: r.pr_state ?? null,
+      });
+    }
+  }
+  const groups = [...byProject.values()];
+  for (const g of groups) g.runs.sort((a, b) => b.cost_usd - a.cost_usd);
+  groups.sort((a, b) => {
+    if (a.project === null) return 1;
+    if (b.project === null) return -1;
+    return b.total_usd - a.total_usd;
+  });
+  return { total_usd: total, groups };
+}
+
+/**
+ * Every project's per-run spend for the tenant in one read — the
+ * drill-down behind tenantSpendSnapshot (spend detail, #563). Same
+ * ledger definition: effective entries only, direct per-run sums (no
+ * descendant roll-up — runSpend's tree sum would double-count here),
+ * so each project's lines plus its unattributed rows equal the
+ * snapshot's per-project line and all groups equal the lifetime total.
+ * A run's PR outcome resolves from its own subject, else its child PR
+ * run's subject, else engineer_runs via the subject's decision_id;
+ * the PR's state is engineer_runs' latest row for that URL.
+ */
+export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
+  const s = sql();
+  const rows = (await s`
+    WITH grouped AS (
+      SELECT
+        c.project AS project,
+        c.run_id::text AS run_id,
+        r.title, r.kind, r.state,
+        COALESCE(r.created_at, MAX(c.ts)) AS at,
+        SUM(c.cost_usd)::float8 AS cost_usd,
+        COALESCE(
+          r.subject->>'pr_url',
+          (SELECT ch.subject->>'pr_url' FROM runs ch
+            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
+            ORDER BY ch.created_at LIMIT 1),
+          er.pr_url
+        ) AS pr_url,
+        COALESCE(
+          (r.subject->>'pr_number')::int,
+          (SELECT (ch.subject->>'pr_number')::int FROM runs ch
+            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
+            ORDER BY ch.created_at LIMIT 1),
+          (er.payload->>'pr_number')::int
+        ) AS pr_number
+      FROM cost_log c
+      LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = c.run_id
+      LEFT JOIN engineer_runs er
+        ON er.tenant_id = ${tid} AND er.decision_id = r.subject->>'decision_id'
+      WHERE c.tenant_id = ${tid}
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
+      GROUP BY c.project, c.run_id, r.id, r.title, r.kind, r.state,
+               r.created_at, r.subject, er.pr_url, er.payload
+    )
+    SELECT g.project, g.run_id, g.title, g.kind, g.state, g.at, g.cost_usd,
+           g.pr_url, g.pr_number,
+           (SELECT er2.pr_state FROM engineer_runs er2
+             WHERE er2.tenant_id = ${tid} AND er2.pr_url = g.pr_url
+             ORDER BY er2.completed_at DESC NULLS LAST LIMIT 1) AS pr_state
+    FROM grouped g
+    ORDER BY g.cost_usd DESC
+  `) as Array<{
+    project: string | null;
+    run_id: string | null;
+    title: string | null;
+    kind: string | null;
+    state: string | null;
+    at: unknown;
+    cost_usd: number;
+    pr_number: number | null;
+    pr_url: string | null;
+    pr_state: string | null;
+  }>;
+  return foldTenantRunSpend(rows);
+}
+
+/** What one run cost, its own rows plus its descendants'. */
+export async function runSpend(tid: string, runId: string): Promise<number> {
+  const s = sql();
+  const rows = (await s`
+    WITH RECURSIVE tree AS (
+      SELECT id FROM runs WHERE tenant_id = ${tid}::uuid AND id = ${runId}::uuid
+      UNION ALL
+      SELECT r.id FROM runs r JOIN tree t ON r.parent_id = t.id
+      WHERE r.tenant_id = ${tid}::uuid
+    )
+    SELECT COALESCE(SUM(c.cost_usd), 0)::float8 AS cost_usd
+    FROM cost_log c
+    WHERE c.tenant_id = ${tid}::uuid AND c.run_id IN (SELECT id FROM tree)
+  `) as Array<{ cost_usd: number }>;
+  return num(rows[0]?.cost_usd);
+}
+
+/** Spend per decision, for lists of work that name the decision they did. */
+export async function spendByDecision(tid: string, decisionIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const ids = [...new Set(decisionIds.filter(Boolean))];
+  if (ids.length === 0) return out;
+  const s = sql();
+  const rows = (await s`
+    SELECT decision_id, SUM(cost_usd)::float8 AS cost_usd
+    FROM cost_log
+    WHERE tenant_id = ${tid} AND decision_id = ANY(${ids})
+    GROUP BY decision_id
+  `) as Array<{ decision_id: string; cost_usd: number }>;
+  for (const r of rows) out.set(String(r.decision_id), num(r.cost_usd));
+  return out;
+}
+
+/** Today's spend per (project, role), keyed `${project ?? ""}|${role}`. */
+export async function roleSpendToday(tid: string): Promise<Map<string, number>> {
+  const s = sql();
+  const { dayStart } = spendWindowBounds(new Date());
+  const rows = (await s`
+    SELECT c.project, c.role, SUM(c.cost_usd)::float8 AS cost_usd
+    FROM cost_log c
+    WHERE c.ts >= ${dayStart.toISOString()}::timestamptz AND c.tenant_id = ${tid}
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
+    GROUP BY c.project, c.role
+  `) as Array<{ project: string | null; role: string | null; cost_usd: number }>;
+  const out = new Map<string, number>();
+  for (const r of rows) out.set(roleKey(r.project, r.role), num(r.cost_usd));
+  return out;
+}
+
+export function roleKey(project: string | null | undefined, role: string | null | undefined): string {
+  return `${project ?? ""}|${role ?? ""}`;
+}
+
+/**
+ * THE canonical ledger definition (One Source of Truth PR 5 task 5) —
+ * the one spend definition every surface uses, mirrored from
+ * src/minions/cost.py:
+ *   * Reporting timezone UTC; day = UTC calendar day; week = Monday
+ *     00:00 UTC to the next Monday. Bounds are computed once, here, in
+ *     JS and bound as parameters — never re-derived per query with
+ *     database-session timezones (one cause of the same tenant's
+ *     lifetimes reading as three different value sets in one day).
+ *   * Totals sum EFFECTIVE entries only: an estimate superseded by a
+ *     final (payload supersedes -> entry_id) is excluded — the final
+ *     replaces it, never both; corrections are new entries carrying a
+ *     signed delta and count at face value.
+ *   * Totals reconcile pre-rounding; rounding happens at display only.
+ * The SQL predicate for "effective" is inlined in each query below
+ * (the Neon template tag binds values, not fragments).
+ */
+export function spendWindowBounds(asOf: Date): { dayStart: Date; weekStart: Date } {
+  const dayStart = new Date(
+    Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate()),
+  );
+  const weekStart = new Date(dayStart);
+  weekStart.setUTCDate(dayStart.getUTCDate() - ((dayStart.getUTCDay() + 6) % 7));
+  return { dayStart, weekStart };
+}
+
+/**
+ * The tenant's spend totals, weekly budget and sandbox limits in one
+ * snapshot, so the week total and the per-project figures beside it can never
+ * come from different moments. With `asOf`, the same definition evaluated
+ * at a past moment (Replay) — the as-of path is this function, not a
+ * second implementation (PR 5 task 5).
+ */
+export async function tenantSpendSnapshot(
+  tid: string,
+  asOf: Date | null = null,
+): Promise<TenantSpendSnapshot> {
+  const s = sql();
+  const { dayStart, weekStart } = spendWindowBounds(asOf ?? new Date());
+  const rows = (await s`
+    WITH cost_totals AS (
+      SELECT
+        COALESCE(SUM(c.cost_usd) FILTER (
+          WHERE c.ts >= ${dayStart.toISOString()}::timestamptz
+        ), 0)::float8 AS today_usd,
+        COALESCE(SUM(c.cost_usd) FILTER (
+          WHERE c.ts >= ${weekStart.toISOString()}::timestamptz
+        ), 0)::float8 AS week_to_date_usd,
+        COALESCE(SUM(c.cost_usd), 0)::float8 AS lifetime_usd
+      FROM cost_log c
+      WHERE c.tenant_id = ${tid}
+        AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
+    ),
+    weekly_budget AS (
+      SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS budget_usd
+      FROM tenant_projects
+      WHERE tenant_id = ${tid}
+        AND manifest_json->>'weekly_budget_usd' IS NOT NULL
+    ),
+    sandbox_limits AS (
+      SELECT
+        COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+        (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
+        COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
+      FROM tenant_projects tp
+      -- Display buckets must partition the lifetime total (RCA-3 S1): a
+      -- project's line counts only its own rows. Spend logged with no
+      -- project is NOT folded in here — it surfaces as the snapshot's
+      -- unattributed_usd instead. (Cap enforcement keeps the #166
+      -- counts-against-the-limit semantics in the Python budget guard;
+      -- this join is presentation only.)
+      LEFT JOIN cost_log c
+        ON c.tenant_id = ${tid}
+        AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+        AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+        AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+          SELECT 1 FROM cost_log f
+          WHERE f.tenant_id = c.tenant_id
+            AND f.payload->>'supersedes' = c.payload->>'entry_id'
+            AND COALESCE(f.payload->>'kind', 'final') = 'final'
+        ))
+      WHERE tp.tenant_id = ${tid}
+        AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+      GROUP BY tp.project, tp.manifest_json
+    )
+    SELECT
+      totals.today_usd,
+      totals.week_to_date_usd,
+      totals.lifetime_usd,
+      budget.budget_usd AS weekly_budget_usd,
+      COALESCE((
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'project', project,
+            'limit_usd', limit_usd,
+            'recorded_spend_usd', recorded_spend_usd
+          ) ORDER BY project
+        )
+        FROM sandbox_limits
+      ), '[]'::jsonb) AS sandbox_limits
+    FROM cost_totals totals
+    CROSS JOIN weekly_budget budget
+  `) as TenantSpendSnapshot[];
+  const snapshot = rows[0] ?? {
+    today_usd: 0,
+    week_to_date_usd: 0,
+    lifetime_usd: 0,
+    weekly_budget_usd: 0,
+    sandbox_limits: [],
+  };
+  // The remainder the per-project lines don't cover, shown as its own
+  // "Unattributed" line so the displayed parts sum to the displayed
+  // lifetime total (RCA-3 S1). Rounded to cents, never negative.
+  const attributed = snapshot.sandbox_limits.reduce(
+    (sum, line) => sum + num(line.recorded_spend_usd),
+    0,
+  );
+  const remainder = num(snapshot.lifetime_usd) - attributed;
+  return {
+    ...snapshot,
+    unattributed_usd: remainder > 0 ? Math.round(remainder * 100) / 100 : 0,
+  };
+}
+
+/**
+ * Sandbox limits and recorded spend, optionally as of a moment (replay).
+ * Display aggregation (RCA-3 S1): each project's line counts only its own
+ * rows — NULL-project spend is not folded into every line (the Python cap
+ * guard keeps the #166 semantics); tenantSpendSnapshot surfaces the
+ * remainder as unattributed_usd.
+ */
+export async function sandboxSpend(tid: string, asOf: Date | null = null): Promise<SandboxSpend> {
+  const s = sql();
+  return (await s`
+    SELECT
+      COALESCE(tp.manifest_json->>'name', tp.project) AS project,
+      (tp.manifest_json->>'sandbox_budget_usd')::float8 AS limit_usd,
+      COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
+    FROM tenant_projects tp
+    LEFT JOIN cost_log c
+      ON c.tenant_id = ${tid}
+      AND c.project = COALESCE(tp.manifest_json->>'name', tp.project)
+      AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
+      -- Canonical ledger (PR 5 task 5): superseded estimates never count.
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
+    WHERE tp.tenant_id = ${tid}
+      AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+    GROUP BY tp.project, tp.manifest_json
+  `) as SandboxSpend;
+}
+
+/** The tenant's agent-chat spend today. */
+export async function agentChatSpendToday(tid: string): Promise<number> {
+  const s = sql();
+  const rows = (await s`
+    SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
+    FROM cost_log
+    WHERE ts >= DATE_TRUNC('day', NOW())
+      AND tenant_id = ${tid}
+      AND payload->>'surface' = 'agent_chat'
+  `) as Array<{ total: number }>;
+  return num(rows[0]?.total);
+}
+
+/** Agent-chat spend today across every tenant, for the global cap. */
+export async function agentChatSpendTodayAllTenants(): Promise<number> {
+  const s = sql();
+  // tenant-scoping: allow-global — the global cap must sum every tenant.
+  const rows = (await s`
+    SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
+    FROM cost_log
+    WHERE ts >= DATE_TRUNC('day', NOW())
+      AND payload->>'surface' = 'agent_chat'
+  `) as Array<{ total: number }>;
+  return num(rows[0]?.total);
+}
+
+const iso = (v: unknown): string | null => {
+  if (v === null || v === undefined || v === "") return null;
+  const d = v instanceof Date ? v : new Date(String(v));
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+};
+
+/** Normalize a runs row (timestamps arrive as Date objects from the driver). */
+export function toRunRow(r: Record<string, unknown>): RunRow {
+  return {
+    id: String(r.id),
+    project: (r.project as string | null) ?? null,
+    kind: String(r.kind),
+    parent_id: r.parent_id ? String(r.parent_id) : null,
+    title: String(r.title ?? ""),
+    actor: (r.actor as string | null) ?? null,
+    state: r.state as RunRow["state"],
+    waiting_on: (r.waiting_on as RunRow["waiting_on"]) ?? null,
+    failure: (r.failure as RunRow["failure"]) ?? null,
+    attempts: Number(r.attempts ?? 1),
+    heartbeat_at: iso(r.heartbeat_at),
+    created_at: iso(r.created_at) ?? "",
+    started_at: iso(r.started_at),
+    finished_at: iso(r.finished_at),
+    updated_at: iso(r.updated_at) ?? "",
+    last_step: (r.last_step as string | null) ?? null,
+  };
+}
+
+export type NowAndWaiting = { live: RunRow[]; last_finished_at: string | null };
+
+/** A project's running, waiting and queued runs, and when the last one finished. */
+export async function nowAndWaiting(tid: string, project: string): Promise<NowAndWaiting> {
+  const s = sql();
+  const [live, last] = await Promise.all([
+    s`
+      SELECT r.*, (
+        SELECT e.step FROM run_events e
+        WHERE e.tenant_id = ${tid}::uuid AND e.run_id = r.id
+        ORDER BY e.at DESC, e.id DESC LIMIT 1
+      ) AS last_step
+      FROM runs r
+      WHERE r.tenant_id = ${tid}::uuid AND r.project = ${project}
+        AND r.state IN ('queued', 'running', 'waiting')
+      ORDER BY r.updated_at DESC
+      LIMIT 25
+    `,
+    s`
+      SELECT MAX(finished_at) AS at FROM runs
+      WHERE tenant_id = ${tid}::uuid AND project = ${project} AND finished_at IS NOT NULL
+    `,
+  ]);
+  const rows = live as Array<Record<string, unknown>>;
+  const lastRows = last as Array<{ at: unknown }>;
+  return { live: rows.map(toRunRow), last_finished_at: iso(lastRows[0]?.at) };
+}
+
+export type RunDetail = {
+  run: RunRow;
+  parents: RunRow[];
+  children: RunRow[];
+  events: RunEventRow[];
+  cost_usd: number;
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** One run with its parent chain (root first), children, events and cost. */
+export async function loadRun(tid: string, runId: string): Promise<RunDetail | null> {
+  if (!UUID_RE.test(runId)) return null;
+  const s = sql();
+  const found = (await s`
+    SELECT * FROM runs WHERE tenant_id = ${tid}::uuid AND id = ${runId}::uuid
+  `) as Array<Record<string, unknown>>;
+  if (found.length === 0) return null;
+  const [parents, children, events, cost] = await Promise.all([
+    s`
+      WITH RECURSIVE up AS (
+        SELECT p.*, 1 AS depth FROM runs p
+        JOIN runs c ON c.parent_id = p.id
+        WHERE c.tenant_id = ${tid}::uuid AND c.id = ${runId}::uuid AND p.tenant_id = ${tid}::uuid
+        UNION ALL
+        SELECT p.*, up.depth + 1 FROM runs p
+        JOIN up ON up.parent_id = p.id
+        WHERE p.tenant_id = ${tid}::uuid AND up.depth < 20
+      )
+      SELECT * FROM up ORDER BY depth DESC
+    `,
+    s`
+      SELECT * FROM runs
+      WHERE tenant_id = ${tid}::uuid AND parent_id = ${runId}::uuid
+      ORDER BY created_at
+    `,
+    s`
+      SELECT id, at, step, status, detail FROM run_events
+      WHERE tenant_id = ${tid}::uuid AND run_id = ${runId}::uuid
+      ORDER BY at, id
+      LIMIT 500
+    `,
+    runSpend(tid, runId),
+  ]);
+  return {
+    run: toRunRow(found[0]),
+    parents: (parents as Array<Record<string, unknown>>).map(toRunRow),
+    children: (children as Array<Record<string, unknown>>).map(toRunRow),
+    events: (events as Array<Record<string, unknown>>).map((e) => ({
+      id: Number(e.id),
+      at: iso(e.at) ?? "",
+      step: String(e.step),
+      status: e.status as RunEventRow["status"],
+      detail: (e.detail as Record<string, unknown>) ?? {},
+    })),
+    cost_usd: cost,
+  };
+}
