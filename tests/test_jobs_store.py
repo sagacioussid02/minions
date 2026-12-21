@@ -324,11 +324,14 @@ def test_reschedule_moves_only_pending_jobs(store: Any) -> None:
 
 
 def test_promote_matches_the_original_unclaimed_job_and_preserves_defer(store: Any) -> None:
-    pending = store.enqueue(_job())
-    assert store.reschedule_untouched(pending, T0 - timedelta(minutes=1))
-    assert not store.reschedule_untouched(pending, T0)
+    pending = store.enqueue(_job(payload={"source": "scheduler"}))
+    assert store.reschedule_untouched(
+        pending, T0 - timedelta(minutes=1), payload_updates={"first_plan_evidence_recheck": True}
+    )
+    assert not store.reschedule_untouched(pending, T0, payload_updates={"stale_write": True})
     running = _claim_one(store)
     assert running.id == pending.id
+    assert running.payload == {"source": "scheduler", "first_plan_evidence_recheck": True}
     assert not store.reschedule_untouched(running, T0)
     store.defer(running.id, T0, reason="wait", worker_id=running.claimed_by)
     current = store.next_due(A, JobKind.WEEKLY_PLANNING, pending.project)

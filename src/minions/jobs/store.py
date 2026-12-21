@@ -18,7 +18,7 @@ never overwrite the newer run's state.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from minions.jobs.models import STALE_AFTER, Job, JobKind
@@ -84,7 +84,9 @@ class JobStore(Protocol):
         """running → pending at ``run_at``, refunding the attempt (A5)."""
         ...
 
-    def reschedule_untouched(self, expected: Job, run_at: datetime) -> bool:
+    def reschedule_untouched(
+        self, expected: Job, run_at: datetime, *, payload_updates: dict[str, Any] | None = None
+    ) -> bool:
         """Move only the same unclaimed, untouched pending job snapshot."""
         ...
 

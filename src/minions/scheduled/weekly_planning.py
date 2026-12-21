@@ -221,6 +221,18 @@ def _plan_permit(
     )
 
 
+def _has_real_sprint_proposal(store: DecisionStore, manifest: Manifest) -> bool:
+    """Unknown history is not permission to draft or auto-approve a first plan."""
+    return any(
+        d.project == manifest.name
+        and d.tenant_id == manifest.tenant_id
+        and d.type is not DecisionType.DOSSIER_MERGE
+        and (d.sprint_number is not None or d.structured_plan is not None)
+        and "[DRY RUN]" not in d.summary
+        for d in store.list_all()
+    )
+
+
 def _hold_first_draft_for_owner(store: DecisionStore, manifest: Manifest) -> bool:
     """#541: an unanswered dossier lets the first plan draft, not auto-start."""
     try:
@@ -448,7 +460,16 @@ def run_weekly_planning(
 
             # Launch projects are classified once, before the first plan
             # (always-busy-crew task 4). A no-op for everyone else.
-            from minions.launch.onboard import brief_guidance, ensure_stage, needs_brief
+            from minions.launch.onboard import (
+                MISSING_BRIEF_CHECKED_REASON,
+                MISSING_BRIEF_REASON,
+                REPO_GROUNDED_GUIDANCE,
+                brief_guidance,
+                ensure_stage,
+                needs_brief,
+                repo_can_ground_first_plan,
+            )
+            from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 
             manifest = ensure_stage(manifest, gh=gh)
             if baseline_store is not None and profile is not None and not dry_run:
@@ -457,7 +478,13 @@ def run_weekly_planning(
                 from minions.baseline.capture import capture_from_profile
 
                 capture_from_profile(baseline_store, manifest, profile)
-            if needs_brief(manifest):
+            brief_missing = needs_brief(manifest)
+            sprint_delivery = reliable_sprint_delivery_enabled(manifest.tenant_id)
+            pilot_first_draft = sprint_delivery and not _has_real_sprint_proposal(store, manifest)
+            repo_grounded = (
+                brief_missing and pilot_first_draft and repo_can_ground_first_plan(profile)
+            )
+            if brief_missing and not repo_grounded:
                 # A fresh repo has nothing to ground a plan in but the owner's
                 # words. Ask, rather than invent the goal.
                 with suppress(Exception):
@@ -479,7 +506,9 @@ def run_weekly_planning(
                     PlanningOutcome(
                         project=name,
                         status="skipped",
-                        error="fresh project needs a launch brief before the crew can plan",
+                        error=MISSING_BRIEF_CHECKED_REASON
+                        if sprint_delivery
+                        else MISSING_BRIEF_REASON,
                         profile_summary=_summarize_profile(profile),
                     )
                 )
@@ -511,7 +540,7 @@ def run_weekly_planning(
                 if notes:
                     merged = "\n\n".join(x for x in (manifest.planning_guidance, notes) if x)
                     planning_manifest = manifest.model_copy(update={"planning_guidance": merged})
-            brief = brief_guidance(manifest)
+            brief = REPO_GROUNDED_GUIDANCE if repo_grounded else brief_guidance(manifest)
             launch = None
             if manifest.launch_eligible:
                 from minions.launch.mode import planning_directive, settings_for_manifest
@@ -519,7 +548,9 @@ def run_weekly_planning(
                 with suppress(Exception):
                     launch = settings_for_manifest(manifest, store.list_all())
                 if launch is not None:
-                    directive = planning_directive(launch, stage=manifest.stage)
+                    directive = planning_directive(
+                        launch, stage=None if repo_grounded else manifest.stage
+                    )
                     brief = "\n\n".join(x for x in (directive, brief) if x)
             if brief:
                 merged = "\n\n".join(x for x in (planning_manifest.planning_guidance, brief) if x)
@@ -570,7 +601,10 @@ def run_weekly_planning(
                         ),
                         ref_lookup=_ref_lookup(gh),
                         max_items=launch.max_plan_items if launch is not None else None,
-                        exempt_small=launch is not None and manifest.stage == "fresh",
+                        **({"grounded_first_draft": True} if repo_grounded else {}),
+                        exempt_small=launch is not None
+                        and manifest.stage == "fresh"
+                        and not repo_grounded,
                         # #328: premises are checked against what prior sprints
                         # came to and what the repo's files say.
                         plan_facts=PlanFacts(
@@ -585,6 +619,15 @@ def run_weekly_planning(
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
                         goal=goal,
+                    )
+                if repo_grounded and (
+                    decision.structured_plan is None or decision.structured_plan.features
+                ):
+                    raise PlanningNothingGroundedError(
+                        project=name,
+                        dropped=[
+                            "Without an owner brief, the first draft must contain only structured non-feature work."
+                        ],
                     )
                 decision.tenant_id = manifest.tenant_id
                 decision.source_job_id = source_job_id
@@ -613,6 +656,7 @@ def run_weekly_planning(
                             tenant_id=manifest.tenant_id,
                             extra={
                                 "sprint_number": sprint_number,
+                                **({"reason": "needs_launch_brief"} if repo_grounded else {}),
                                 # #488: the per-item verdicts are the record's
                                 # point — carry them whole (item + its named
                                 # contradiction) so the feed can list them
@@ -627,7 +671,11 @@ def run_weekly_planning(
                     PlanningOutcome(
                         project=name,
                         status="skipped",
-                        error="nothing grounded to plan: " + "; ".join(nothing.dropped)[:500],
+                        error=(
+                            MISSING_BRIEF_CHECKED_REASON
+                            if repo_grounded
+                            else "nothing grounded to plan: " + "; ".join(nothing.dropped)[:500]
+                        ),
                         profile_summary=_summarize_profile(profile),
                     )
                 )
@@ -672,7 +720,13 @@ def run_weekly_planning(
                     attach_security_review(decision, api_key=api_key, portfolio=portfolio)
             notify_error: str | None = None
             permit = _plan_permit(decision, manifest, settings_store, within_budget)
-            auto_approved = permit.allowed and not _hold_first_draft_for_owner(store, manifest)
+            # The pilot's first draft still waits for approval, even if the brief
+            # was saved and the tenant normally permits within-policy starts.
+            auto_approved = (
+                not pilot_first_draft
+                and permit.allowed
+                and not _hold_first_draft_for_owner(store, manifest)
+            )
             try:
                 if auto_approved:
                     # The owner's settings let plans within policy run without

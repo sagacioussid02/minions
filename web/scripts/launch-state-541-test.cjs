@@ -178,3 +178,22 @@ test("missing launch brief supersedes the weekly slot without hiding a current a
   assert.equal(q.ritualStateFromRow(row({ ...missing, never_proposed: false }), "weekly_planning").state, "scheduled");
   assert.equal(q.ritualStateFromRow(row(missing), "scrum").state, "scheduled");
 });
+
+test("the next-action query accepts both legacy and evidence-checked brief blockers", async () => {
+  const onboard = fs.readFileSync(
+    path.join(__dirname, "..", "..", "src", "minions", "launch", "onboard.py"),
+    "utf8",
+  );
+  const reason = onboard.match(/MISSING_BRIEF_REASON = "([^"]+)"/)?.[1];
+  const suffix = onboard.match(/MISSING_BRIEF_CHECKED_REASON = f"\{MISSING_BRIEF_REASON\}([^"]+)"/)?.[1];
+  assert.ok(reason && suffix, "the Python worker's reasons can be read");
+  let sql = "";
+  const db = async (parts) => {
+    sql = parts.join("?");
+    return [row({ never_proposed: true, launch_brief_missing: true })];
+  };
+  const states = await q.tenantRitualStates(db, "fixture-tenant", "weekly_planning");
+  assert.ok(sql.includes(`'skipped: ${reason}'`));
+  assert.ok(sql.includes(`'skipped: ${reason}${suffix}'`));
+  assert.equal(states[0].state, "launch_brief");
+});

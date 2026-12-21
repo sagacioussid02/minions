@@ -60,7 +60,13 @@ from minions.jobs.models import (
 )
 from minions.jobs.store import JobStore
 from minions.launch.mode import LaunchSettings, settings_for
+from minions.launch.onboard import (
+    MISSING_BRIEF_CHECKED_REASON,
+    MISSING_BRIEF_REASON,
+    has_saved_brief,
+)
 from minions.models.manifest import Manifest
+from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +129,7 @@ class ProjectInput:
     # resolved). False means the next planning run is the first one, which
     # is the one the dossier decision gates.
     ever_proposed: bool = False
+    launch_brief_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +193,7 @@ EVER_PROPOSED_SQL = """
 """
 
 ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
+_FIRST_PLAN_EVIDENCE_RECHECK = "first_plan_evidence_recheck"
 _OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
 
 
@@ -242,13 +250,28 @@ def finished_initial_analysis(store: JobStore, tenant_id: UUID, project: str) ->
     return job
 
 
-def _ritual_due(store: JobStore, p: ProjectInput, kind: JobKind, cadence: timedelta) -> datetime:
-    """When the next occurrence is due, before clamping to now."""
+def _ritual_due(
+    store: JobStore, p: ProjectInput, kind: JobKind, cadence: timedelta
+) -> tuple[datetime, dict[str, bool] | None]:
+    """When the next occurrence is due, plus any atomic queue payload stamp."""
     last = store.last_finished(p.tenant_id, kind, p.project)
     due = (last.run_at if last is not None else p.created_at) + cadence
     if kind == JobKind.WEEKLY_PLANNING and p.last_proposal_resolved_at is not None:
         due = max(due, p.last_proposal_resolved_at + cadence)
     if kind == JobKind.WEEKLY_PLANNING and not p.ever_proposed:
+        if (
+            last is not None
+            and last.status == JobStatus.SUCCEEDED
+            and reliable_sprint_delivery_enabled(p.tenant_id)
+        ):
+            legacy_skip = last.outcome == f"skipped: {MISSING_BRIEF_REASON}"
+            checked_skip = last.outcome == f"skipped: {MISSING_BRIEF_CHECKED_REASON}"
+            if p.launch_brief_ready and (legacy_skip or checked_skip):
+                return last.finished_at or last.run_at, None
+            if legacy_skip and not last.payload.get(_FIRST_PLAN_EVIDENCE_RECHECK):
+                # Stamp the actual queue row, so a mixed-version worker that
+                # repeats the old outcome cannot cause a fast retry loop.
+                return last.finished_at or last.run_at, {_FIRST_PLAN_EVIDENCE_RECHECK: True}
         analysis = finished_initial_analysis(store, p.tenant_id, p.project)
         if analysis is not None:
             ready_at = analysis.finished_at or analysis.run_at
@@ -259,8 +282,8 @@ def _ritual_due(store: JobStore, p: ProjectInput, kind: JobKind, cadence: timede
                 or last.outcome == _OLD_DOSSIER_SKIP
                 or (last.finished_at or last.run_at) < ready_at
             ):
-                return ready_at
-    return due
+                return ready_at, None
+    return due, None
 
 
 def _ensure(
@@ -274,6 +297,7 @@ def _ensure(
     due: datetime,
     now: datetime,
     max_attempts: int | None = None,
+    payload_updates: dict[str, bool] | None = None,
 ) -> None:
     """Keep exactly one active job for ``dedupe_key``, due at ``due`` (or now)."""
     active = store.next_due(tenant_id, kind, project)
@@ -298,7 +322,7 @@ def _ensure(
             and active.status == JobStatus.PENDING
             and active.run_at > now
             and active.run_at != run_at
-            and store.reschedule_untouched(active, run_at)
+            and store.reschedule_untouched(active, run_at, payload_updates=payload_updates)
         ):
             report.outcomes.append(
                 MaterializeOutcome(
@@ -327,7 +351,7 @@ def _ensure(
             kind=kind,
             run_at=run_at,
             dedupe_key=dedupe_key,
-            payload={"source": SCHEDULER_SOURCE},
+            payload={"source": SCHEDULER_SOURCE, **(payload_updates or {})},
             created_at=now,
             max_attempts=max_attempts if max_attempts is not None else DEFAULT_MAX_ATTEMPTS,
         )
@@ -371,6 +395,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             )
         else:
             cadence = timedelta(hours=effective_cadence(p)[0])
+            due, stamp = _ritual_due(store, p, JobKind.WEEKLY_PLANNING, cadence)
             _ensure(
                 store,
                 report,
@@ -378,11 +403,13 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 project=p.project,
                 kind=JobKind.WEEKLY_PLANNING,
                 dedupe_key=ritual_key(p.tenant_id, p.project, JobKind.WEEKLY_PLANNING),
-                due=_ritual_due(store, p, JobKind.WEEKLY_PLANNING, cadence),
+                due=due,
                 now=now,
+                payload_updates=stamp,
             )
 
         cadence = timedelta(hours=effective_cadence(p)[1])
+        due, _ = _ritual_due(store, p, JobKind.SCRUM, cadence)
         _ensure(
             store,
             report,
@@ -390,7 +417,7 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             project=p.project,
             kind=JobKind.SCRUM,
             dedupe_key=ritual_key(p.tenant_id, p.project, JobKind.SCRUM),
-            due=_ritual_due(store, p, JobKind.SCRUM, cadence),
+            due=due,
             now=now,
         )
 
@@ -783,6 +810,7 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 has_dossier=(tenant_id, name) in with_dossier,
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
                 ever_proposed=(tenant_id, name) in ever_proposed,
+                launch_brief_ready=has_saved_brief(raw),
             )
         )
         if tenant_id not in tenant_ids:

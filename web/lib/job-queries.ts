@@ -118,7 +118,10 @@ export async function tenantRitualStates(
         AND BTRIM(COALESCE(tp.manifest_json #>> '{launch_brief,poc_means}', '')) = ''
         AND (
           SELECT a.status = 'succeeded'
-            AND a.outcome = 'skipped: fresh project needs a launch brief before the crew can plan'
+            AND a.outcome IN (
+              'skipped: fresh project needs a launch brief before the crew can plan',
+              'skipped: fresh project needs a launch brief before the crew can plan (repository evidence checked)'
+            )
           FROM jobs a
           WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
             AND a.kind = 'weekly_planning' AND a.status IN ('succeeded', 'dead')
