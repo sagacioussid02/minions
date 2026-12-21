@@ -204,6 +204,7 @@ def run_planning_crew(
     plan_facts: PlanFacts | None = None,
     max_items: int | None = None,
     exempt_small: bool = False,
+    grounded_first_draft: bool = False,
     direction: DirectionRecord | None = None,
     last_audit: StoredAudit | None = None,
     audit_unavailable: bool = False,
@@ -356,7 +357,7 @@ def run_planning_crew(
         structured_plan = None
     # A fresh launch project has little documented because it has little code:
     # the owner's brief is the work, so the small-repo cap does not apply.
-    small = profile is not None and profile.is_small and not exempt_small
+    small = grounded_first_draft or (profile is not None and profile.is_small and not exempt_small)
     composition_violations = []
     if structured_plan is None:
         composition_violations.append("the sprint is not valid structured JSON")
@@ -366,6 +367,8 @@ def run_planning_crew(
             # #299 D4: a small repo's cap overrides the category floor, so
             # the floor can't force invented items back in.
             composition_violations.extend(structured_plan.validate_composition())
+        if grounded_first_draft and structured_plan.features:
+            composition_violations.append("omit features without an owner brief")
         if small:
             composition_violations.extend(_small_repo_rules(structured_plan))
         if profile is not None:
@@ -395,6 +398,7 @@ def run_planning_crew(
             mgr_min=mgr_min,
             prior_output=proposal_text,
             violations=composition_violations,
+            **({"grounded_first_draft": True} if grounded_first_draft else {}),
             profile=profile,
             guidance=manifest.planning_guidance,
             tenant_id=manifest.tenant_id,
@@ -411,6 +415,11 @@ def run_planning_crew(
             except ValueError as exc:
                 logger.warning("invalid sprint plan after retry for %s: %s", project, exc)
         if structured_plan is None or _plan_actionability_violations(structured_plan):
+            if grounded_first_draft:
+                raise PlanningNothingGroundedError(
+                    project=project,
+                    dropped=["No actionable structured plan without an owner brief."],
+                )
             raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
         if not small and (remaining := structured_plan.validate_composition()):
             logger.warning(
@@ -1007,6 +1016,7 @@ def _retry_manager_synthesis(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    grounded_first_draft: bool = False,
 ) -> str | None:
     """One-shot corrective Manager call when composition rules fail.
 
@@ -1020,11 +1030,16 @@ def _retry_manager_synthesis(
         mgr = make_crewai_agent(mgr_min, api_key=api_key)
         violation_lines = "\n".join(f"- {v}" for v in violations)
         profile_block = profile.to_planning_context() if profile is not None else "Unavailable"
+        category_rule = (
+            "Leave features empty; only propose repo-grounded maintenance."
+            if grounded_first_draft
+            else "Aim for at least one feature, one tech debt, one ops, one docs, "
+            "and one or two bugs, where grounded work exists."
+        )
         corrective = Task(
             description=textwrap.dedent(f"""\
                 Your previous sprint plan for '{project}' needs correction.
-                Aim for at least one feature, one tech debt, one ops, one docs,
-                and one or two bugs, where grounded work exists. Produce at
+                {category_rule} Produce at
                 least one actionable item grounded in the project profile,
                 operator guidance, or previous output. Prefer open issues and
                 do not invent work merely to fill a category. The profile's

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from minions.db.identity import stamp_run
@@ -166,7 +167,9 @@ class FakeJobStore:
             job.outcome = reason
             self._release(job)
 
-    def reschedule_untouched(self, expected: Job, run_at: datetime) -> bool:
+    def reschedule_untouched(
+        self, expected: Job, run_at: datetime, *, payload_updates: dict[str, Any] | None = None
+    ) -> bool:
         with self._lock:
             job = self._jobs.get(expected.id)
             if (
@@ -179,6 +182,8 @@ class FakeJobStore:
             ):
                 return False
             job.run_at = run_at
+            if payload_updates:
+                job.payload = {**job.payload, **payload_updates}
             return True
 
     def reschedule(self, job_id: UUID, run_at: datetime) -> None:

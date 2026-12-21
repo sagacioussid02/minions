@@ -151,3 +151,75 @@ def test_headline_tiebreak_running_over_approved_over_pending() -> None:
     assert view.last_closed is not None and view.last_closed.display_number == 1
     assert view.launch_count == 2  # s1 completed + s2 running; s3 pending never counts
     _ = s3
+
+
+@pytest.mark.parametrize(("tenant_id", "project"), [("t2", "p"), ("t1", "other")])
+def test_t1_early_replay_rejects_another_scope(tenant_id: str, project: str) -> None:
+    lifecycle = _lifecycle()
+    _draft(lifecycle)
+    with pytest.raises(SprintTransitionError, match="another sprint scope"):
+        lifecycle.create_draft(
+            tenant_id=tenant_id, project_key=project, idempotency_key="k1", plan={}
+        )
+
+
+@pytest.mark.parametrize(
+    ("actual_tenant", "actual_project"), [("t1", "p"), ("t2", "p"), ("t1", "q")]
+)
+def test_postgres_t1_rechecks_replay_under_lock(
+    monkeypatch: pytest.MonkeyPatch, actual_tenant: str, actual_project: str
+) -> None:
+    from contextlib import nullcontext
+
+    from minions.sprints import store_lifecycle_postgres as pg
+
+    existing = _draft(_lifecycle())
+    seen: list[str] = []
+
+    class Cursor:
+        row: tuple[object, ...] | None = None
+
+        def execute(self, statement: str, _params: tuple[object, ...]) -> None:
+            if "INSERT INTO sprint_sequences" in statement:
+                seen.append("seed")
+            elif "FOR UPDATE" in statement:
+                seen.append("lock")
+                self.row = (2,)
+            elif "FROM sprints WHERE idempotency_key" in statement:
+                assert seen[-1] == "lock"
+                seen.append("replay")
+                self.row = (existing.sprint_id, actual_tenant, actual_project)
+            else:
+                pytest.fail(f"replay must not check pending or allocate a number: {statement!r}")
+
+        def fetchone(self) -> tuple[object, ...] | None:
+            return self.row
+
+    class Connection:
+        def cursor(self):
+            return nullcontext(Cursor())
+
+        def rollback(self) -> None:
+            seen.append("rollback")
+
+    store = pg.PostgresSprintStore()
+    monkeypatch.setattr(pg, "connect", lambda: nullcontext(Connection()))
+    monkeypatch.setattr(pg, "writer_payload", lambda **_kwargs: {})
+    # The early lifecycle read missed the first writer before the lock.
+    monkeypatch.setattr(store, "get_by_idempotency_key", lambda _key: None)
+
+    def read_existing(sprint_id):
+        assert sprint_id == existing.sprint_id
+        seen.append("load")
+        return existing
+
+    monkeypatch.setattr(store, "get", read_existing)
+    lifecycle = SprintLifecycle(store)
+    args = dict(tenant_id="t1", project_key="p", idempotency_key="k1", plan={})
+    if (actual_tenant, actual_project) == ("t1", "p"):
+        assert lifecycle.create_draft(**args) == (existing, False)
+        assert seen == ["seed", "lock", "replay", "rollback", "load"]
+    else:
+        with pytest.raises(SprintTransitionError, match="another sprint scope"):
+            lifecycle.create_draft(**args)
+        assert seen == ["seed", "lock", "replay"]

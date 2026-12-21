@@ -30,8 +30,10 @@ receipt names.
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from threading import RLock
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -86,6 +88,11 @@ class Sprint:
     payload: dict[str, Any] = field(default_factory=dict)
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+def _assert_replay_scope(sprint: Sprint, tenant_id: str | None, project_key: str) -> None:
+    if (tenant_key(sprint.tenant_id), sprint.project_key) != (tenant_key(tenant_id), project_key):
+        raise SprintTransitionError("idempotency key belongs to another sprint scope")
 
 
 @dataclass
@@ -144,9 +151,16 @@ class SprintStore(Protocol):
 
     def list_for_project(self, tenant_id: str | None, project_key: str) -> list[Sprint]: ...
 
-    def save(self, sprint: Sprint) -> None: ...
-
-    def add_revision(self, revision: SprintRevision) -> None: ...
+    def persist_transition(
+        self,
+        sprint: Sprint,
+        receipt: SprintTransition,
+        *,
+        expected_at: datetime | None,
+        revisions: tuple[SprintRevision, ...] = (),
+    ) -> datetime:
+        """Commit the changed sprint, revisions, and receipt iff the read version still owns it."""
+        ...
 
     def get_revision(self, revision_id: UUID) -> SprintRevision | None: ...
 
@@ -162,6 +176,7 @@ class InMemorySprintStore:
     one-pending, atomic number allocation) for tests and local runs."""
 
     def __init__(self) -> None:
+        self._lock = RLock()
         self._sprints: dict[UUID, Sprint] = {}
         self._revisions: dict[UUID, SprintRevision] = {}
         self._transitions: list[SprintTransition] = []
@@ -181,7 +196,9 @@ class InMemorySprintStore:
     ) -> tuple[Sprint, bool]:
         existing_id = self._by_idempotency.get(idempotency_key)
         if existing_id is not None:
-            return self._sprints[existing_id], False
+            existing = self._sprints[existing_id]
+            _assert_replay_scope(existing, tenant_id, project_key)
+            return deepcopy(existing), False
         for other in self._sprints.values():
             if (
                 tenant_key(other.tenant_id) == tenant_key(tenant_id)
@@ -196,18 +213,18 @@ class InMemorySprintStore:
         number = self._sequences.get(key, first_number)
         self._sequences[key] = number + 1
         sprint.display_number = number
-        self._sprints[sprint.sprint_id] = sprint
+        self._sprints[sprint.sprint_id] = deepcopy(sprint)
         self._by_idempotency[idempotency_key] = sprint.sprint_id
-        self._revisions[revision.revision_id] = revision
+        self._revisions[revision.revision_id] = deepcopy(revision)
         self._transitions.append(receipt)
         return sprint, True
 
     def get(self, sprint_id: UUID) -> Sprint | None:
-        return self._sprints.get(sprint_id)
+        return deepcopy(self._sprints.get(sprint_id))
 
     def get_by_idempotency_key(self, key: str) -> Sprint | None:
         sid = self._by_idempotency.get(key)
-        return self._sprints.get(sid) if sid else None
+        return self.get(sid) if sid else None
 
     def seed_sequence(self, tenant_id: str | None, project_key: str, next_number: int) -> None:
         self._sequences[(tenant_key(tenant_id), project_key)] = next_number
@@ -218,20 +235,48 @@ class InMemorySprintStore:
             for s in self._sprints.values()
             if tenant_key(s.tenant_id) == tenant_key(tenant_id) and s.project_key == project_key
         ]
-        return sorted(rows, key=lambda s: s.display_number)
+        return deepcopy(sorted(rows, key=lambda s: s.display_number))
 
-    def save(self, sprint: Sprint) -> None:
-        self._sprints[sprint.sprint_id] = sprint
-
-    def add_revision(self, revision: SprintRevision) -> None:
-        self._revisions[revision.revision_id] = revision
+    def persist_transition(
+        self,
+        sprint: Sprint,
+        receipt: SprintTransition,
+        *,
+        expected_at: datetime | None,
+        revisions: tuple[SprintRevision, ...] = (),
+    ) -> datetime:
+        with self._lock:
+            row = self._sprints.get(sprint.sprint_id)
+            if (
+                row is None
+                or (row.tenant_id, row.project_key) != (sprint.tenant_id, sprint.project_key)
+                or row.updated_at != expected_at
+            ):
+                raise SprintTransitionError("sprint changed since read; reload before retrying")
+            if sprint.state == PENDING and any(
+                other.sprint_id != sprint.sprint_id
+                and (other.tenant_id, other.project_key) == (sprint.tenant_id, sprint.project_key)
+                and other.state == PENDING
+                for other in self._sprints.values()
+            ):
+                raise SprintTransitionError("project already has a pending sprint")
+            version = _now()
+            if expected_at is not None:
+                version = max(version, expected_at + timedelta(microseconds=1))
+            stored = deepcopy(sprint)
+            stored.updated_at = version
+            self._sprints[sprint.sprint_id] = stored
+            for revision in revisions:
+                self._revisions[revision.revision_id] = deepcopy(revision)
+            self._transitions.append(deepcopy(receipt))
+            return version
 
     def get_revision(self, revision_id: UUID) -> SprintRevision | None:
-        return self._revisions.get(revision_id)
+        return deepcopy(self._revisions.get(revision_id))
 
     def list_revisions(self, sprint_id: UUID) -> list[SprintRevision]:
         rows = [r for r in self._revisions.values() if r.sprint_id == sprint_id]
-        return sorted(rows, key=lambda r: r.revision_no)
+        return deepcopy(sorted(rows, key=lambda r: r.revision_no))
 
     def append_transition(self, receipt: SprintTransition) -> None:
         self._transitions.append(receipt)
@@ -266,22 +311,22 @@ class SprintLifecycle:
         to_state: str,
         reason: str | None = None,
         payload: dict[str, Any] | None = None,
+        revisions: tuple[SprintRevision, ...] = (),
     ) -> Sprint:
         from_state = sprint.state
         sprint.state = to_state
-        sprint.updated_at = _now()
-        self.store.save(sprint)
-        self.store.append_transition(
-            SprintTransition(
-                transition_id=uuid4(),
-                sprint_id=sprint.sprint_id,
-                transition=transition,
-                from_state=from_state,
-                to_state=to_state,
-                reason=reason,
-                payload=payload or {},
-                created_at=_now(),
-            )
+        receipt = SprintTransition(
+            transition_id=uuid4(),
+            sprint_id=sprint.sprint_id,
+            transition=transition,
+            from_state=from_state,
+            to_state=to_state,
+            reason=reason,
+            payload=payload or {},
+            created_at=_now(),
+        )
+        sprint.updated_at = self.store.persist_transition(
+            sprint, receipt, expected_at=sprint.updated_at, revisions=revisions
         )
         return sprint
 
@@ -319,6 +364,7 @@ class SprintLifecycle:
         """
         existing = self.store.get_by_idempotency_key(idempotency_key)
         if existing is not None:
+            _assert_replay_scope(existing, tenant_id, project_key)
             return existing, False
         sprint_id = uuid4()
         revision = SprintRevision(
@@ -391,7 +437,6 @@ class SprintLifecycle:
         )
         if current is not None:
             current.superseded_at = _now()
-            self.store.add_revision(current)
         new_revision = SprintRevision(
             revision_id=uuid4(),
             sprint_id=sprint_id,
@@ -400,33 +445,18 @@ class SprintLifecycle:
             risk=risk,
             created_at=_now(),
         )
-        self.store.add_revision(new_revision)
         was_approved = sprint.state in (APPROVED, RUNNING)
         sprint.current_revision_id = new_revision.revision_id
         if was_approved:
             sprint.approved_revision_id = None
-            return self._apply(
-                sprint,
-                transition="T5",
-                to_state=PENDING,
-                reason=reason,
-                payload={"revision_id": str(new_revision.revision_id)},
-            )
-        sprint.updated_at = _now()
-        self.store.save(sprint)
-        self.store.append_transition(
-            SprintTransition(
-                transition_id=uuid4(),
-                sprint_id=sprint_id,
-                transition="T2",
-                from_state=PENDING,
-                to_state=PENDING,
-                reason=reason,
-                payload={"revision_id": str(new_revision.revision_id)},
-                created_at=_now(),
-            )
+        return self._apply(
+            sprint,
+            transition="T5" if was_approved else "T2",
+            to_state=PENDING,
+            reason=reason,
+            payload={"revision_id": str(new_revision.revision_id)},
+            revisions=(new_revision,) if current is None else (current, new_revision),
         )
-        return sprint
 
     # -- T3 / T4 -------------------------------------------------------------
 
@@ -505,41 +535,25 @@ class SprintLifecycle:
             "link": link,
             "since": _now().isoformat(),
         }
-        sprint.updated_at = _now()
-        self.store.save(sprint)
-        self.store.append_transition(
-            SprintTransition(
-                transition_id=uuid4(),
-                sprint_id=sprint_id,
-                transition="T12",
-                from_state=sprint.state,
-                to_state=sprint.state,
-                reason=f"blocked: {action}",
-                payload={"blocked": sprint.blocked},
-                created_at=_now(),
-            )
+        return self._apply(
+            sprint,
+            transition="T12",
+            to_state=sprint.state,
+            reason=f"blocked: {action}",
+            payload={"blocked": sprint.blocked},
         )
-        return sprint
 
     def clear_blocked(self, sprint_id: UUID, *, reason: str | None = None) -> Sprint:
         """T12 — the blocker cleared; the underlying state is unchanged."""
         sprint = self._require(sprint_id)
         self._forbid_terminal(sprint, "clear_blocked")
         sprint.blocked = None
-        sprint.updated_at = _now()
-        self.store.save(sprint)
-        self.store.append_transition(
-            SprintTransition(
-                transition_id=uuid4(),
-                sprint_id=sprint_id,
-                transition="T12",
-                from_state=sprint.state,
-                to_state=sprint.state,
-                reason=reason or "blocker cleared",
-                created_at=_now(),
-            )
+        return self._apply(
+            sprint,
+            transition="T12",
+            to_state=sprint.state,
+            reason=reason or "blocker cleared",
         )
-        return sprint
 
     # -- T8 / T9 / T10: closure ------------------------------------------------
 

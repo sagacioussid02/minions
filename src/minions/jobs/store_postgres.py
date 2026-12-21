@@ -266,13 +266,21 @@ class PostgresJobStore:
             row = cur.fetchone()
         return _row_to_job(row) if row else None
 
-    def reschedule_untouched(self, expected: Job, run_at: datetime) -> bool:
+    def reschedule_untouched(
+        self, expected: Job, run_at: datetime, *, payload_updates: dict[str, Any] | None = None
+    ) -> bool:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                """UPDATE jobs SET run_at = %s
+                """UPDATE jobs SET run_at = %s, payload = payload || %s::jsonb
                    WHERE id = %s AND tenant_id = %s AND run_at = %s
                      AND status = 'pending' AND attempts = 0 AND outcome IS NULL""",
-                (run_at, str(expected.id), str(expected.tenant_id), expected.run_at),
+                (
+                    run_at,
+                    Jsonb(payload_updates or {}),
+                    str(expected.id),
+                    str(expected.tenant_id),
+                    expected.run_at,
+                ),
             )
             return cur.rowcount == 1
 

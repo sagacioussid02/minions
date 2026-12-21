@@ -91,18 +91,6 @@ class PostgresSprintStore:
         tkey = tenant_key(tenant_id)
         stamp = writer_payload(backend="postgres")
         with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT sprint_id FROM sprints WHERE idempotency_key = %s",
-                (idempotency_key,),
-            )
-            existing = cur.fetchone()
-            if existing is not None:
-                conn.rollback()
-                found = self.get(
-                    existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
-                )
-                assert found is not None
-                return found, False
             # Lock the project's sequence row for the allocation.
             cur.execute(
                 """
@@ -118,6 +106,23 @@ class PostgresSprintStore:
                 (tkey, project_key),
             )
             number = int(cur.fetchone()[0])
+            # Recheck with the project lock held: a concurrent attempt may
+            # have committed this key while we waited. Return its draft before
+            # enforcing the one-pending rule, without consuming a number.
+            cur.execute(
+                "SELECT sprint_id, tenant_id, project_key FROM sprints WHERE idempotency_key = %s",
+                (idempotency_key,),
+            )
+            existing = cur.fetchone()
+            if existing is not None:
+                if (existing[1], existing[2]) != (tkey, project_key):
+                    raise SprintTransitionError("idempotency key belongs to another sprint scope")
+                conn.rollback()
+                found = self.get(
+                    existing[0] if isinstance(existing[0], UUID) else UUID(str(existing[0]))
+                )
+                assert found is not None
+                return found, False
             cur.execute(
                 "SELECT 1 FROM sprints WHERE tenant_id = %s AND project_key = %s AND state = %s",
                 (tkey, project_key, PENDING),
@@ -174,8 +179,8 @@ class PostgresSprintStore:
                 " WHERE tenant_id = %s AND project_key = %s",
                 (number + 1, tkey, project_key),
             )
+            self._insert_transition(cur, receipt, stamp)
             conn.commit()
-        self.append_transition(receipt)
         return sprint, True
 
     def seed_sequence(self, tenant_id: str | None, project_key: str, next_number: int) -> None:
@@ -222,7 +227,14 @@ class PostgresSprintStore:
             cols = [c.strip() for c in _SPRINT_COLS.split(",")]
         return [_sprint_from_row(dict(zip(cols, r, strict=True))) for r in rows]
 
-    def save(self, sprint: Sprint) -> None:
+    def persist_transition(
+        self,
+        sprint: Sprint,
+        receipt: SprintTransition,
+        *,
+        expected_at: datetime | None,
+        revisions: tuple[SprintRevision, ...] = (),
+    ) -> datetime:
         stamp = writer_payload(backend="postgres")
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
@@ -233,8 +245,10 @@ class PostgresSprintStore:
                     report_id = %s, kpi_verdict = %s, payload = %s,
                     window_start = %s, window_end = %s,
                     writer_fleet = %s, writer_commit = %s, writer_db = %s,
-                    updated_at = NOW()
-                WHERE sprint_id = %s
+                    updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
+                WHERE sprint_id = %s AND tenant_id = %s AND project_key = %s
+                  AND updated_at IS NOT DISTINCT FROM %s::timestamptz
+                RETURNING updated_at
                 """,
                 (
                     sprint.state,
@@ -253,28 +267,37 @@ class PostgresSprintStore:
                     stamp["writer_commit"],
                     stamp["writer_db"],
                     str(sprint.sprint_id),
+                    tenant_key(sprint.tenant_id),
+                    sprint.project_key,
+                    expected_at,
                 ),
             )
+            row = cur.fetchone()
+            if row is None:
+                raise SprintTransitionError("sprint changed since read; reload before retrying")
+            for revision in revisions:
+                self._write_revision(cur, revision)
+            self._insert_transition(cur, receipt, stamp)
             conn.commit()
+            return row[0]
 
-    def add_revision(self, revision: SprintRevision) -> None:
-        with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO sprint_revisions (revision_id, sprint_id, revision_no, plan, risk, superseded_at)
-                VALUES (%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (revision_id) DO UPDATE SET superseded_at = EXCLUDED.superseded_at
-                """,
-                (
-                    str(revision.revision_id),
-                    str(revision.sprint_id),
-                    revision.revision_no,
-                    json.dumps(revision.plan),
-                    revision.risk,
-                    revision.superseded_at,
-                ),
-            )
-            conn.commit()
+    @staticmethod
+    def _write_revision(cur: Any, revision: SprintRevision) -> None:
+        cur.execute(
+            """
+            INSERT INTO sprint_revisions (revision_id, sprint_id, revision_no, plan, risk, superseded_at)
+            VALUES (%s,%s,%s,%s,%s,%s)
+            ON CONFLICT (revision_id) DO UPDATE SET superseded_at = EXCLUDED.superseded_at
+            """,
+            (
+                str(revision.revision_id),
+                str(revision.sprint_id),
+                revision.revision_no,
+                json.dumps(revision.plan),
+                revision.risk,
+                revision.superseded_at,
+            ),
+        )
 
     def get_revision(self, revision_id: UUID) -> SprintRevision | None:
         with connect() as conn, conn.cursor() as cur:
@@ -310,29 +333,33 @@ class PostgresSprintStore:
                 out.append(rev)
         return out
 
+    @staticmethod
+    def _insert_transition(cur: Any, receipt: SprintTransition, stamp: dict[str, Any]) -> None:
+        cur.execute(
+            """
+            INSERT INTO sprint_transitions
+                (transition_id, sprint_id, transition, from_state, to_state,
+                 reason, payload, writer_fleet, writer_commit, writer_db)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """,
+            (
+                str(receipt.transition_id),
+                str(receipt.sprint_id) if receipt.sprint_id.int != 0 else None,
+                receipt.transition,
+                receipt.from_state,
+                receipt.to_state,
+                receipt.reason,
+                json.dumps(receipt.payload),
+                stamp["writer_fleet"],
+                stamp["writer_commit"],
+                stamp["writer_db"],
+            ),
+        )
+
     def append_transition(self, receipt: SprintTransition) -> None:
         stamp = writer_payload(backend="postgres")
         with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO sprint_transitions
-                    (transition_id, sprint_id, transition, from_state, to_state,
-                     reason, payload, writer_fleet, writer_commit, writer_db)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                """,
-                (
-                    str(receipt.transition_id),
-                    str(receipt.sprint_id) if receipt.sprint_id.int != 0 else None,
-                    receipt.transition,
-                    receipt.from_state,
-                    receipt.to_state,
-                    receipt.reason,
-                    json.dumps(receipt.payload),
-                    stamp["writer_fleet"],
-                    stamp["writer_commit"],
-                    stamp["writer_db"],
-                ),
-            )
+            self._insert_transition(cur, receipt, stamp)
             conn.commit()
 
     def list_transitions(self, sprint_id: UUID) -> list[SprintTransition]:
