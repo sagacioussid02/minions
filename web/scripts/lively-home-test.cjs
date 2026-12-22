@@ -407,3 +407,45 @@ test("parity guard: the new Home keeps every surface it had (#347 constraint)", 
     assert.ok(shell.includes(`"${dest}"`), `nav must keep ${dest}`);
   }
 });
+
+
+test("#425 routine activity is visible even with no merges, findings or failures", () => {
+  const since = new Date(NOW.getTime() - 5 * 3600_000).toISOString();
+  const events = [ev(2, "sprint_skipped", 1), ev(1, "crew_finished", 2), ev(99, "crew_started", 6)];
+  const d = lively.digestSince(events, needsYou, [], cost, health, since, NOW);
+  assert.equal(d.prsMerged + d.findings + d.failures, 0);
+  assert.equal(d.newEventCount, 2);
+  assert.equal(d.cutoffIso, since);
+  assert.deepEqual(Array.from(lively.activitySince(events, d.cutoffIso), e => e.id), [2, 1]);
+});
+
+test("#425 all-new and first-visit feeds use the timestamp cutoff even without an older event", () => {
+  const events = [ev(3, "job_succeeded", 1), ev(2, "crew_finished", 2)];
+  const d = lively.digestSince(events, needsYou, [], cost, health, null, NOW);
+  assert.equal(d.watermarkEventId, null);
+  assert.equal(d.newEventCount, 2);
+  const cutoff = d.cutoffIso;
+  assert.equal(lively.activitySince([...events, ev(99, "crew_started", 24)], cutoff).length, 2);
+});
+
+test("#425 Home digest, feed count and row highlights share the bounded live events", () => {
+  const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const home = read("app/hq/page.tsx");
+  const digest = read("components/home/AwayDigest.tsx");
+  const feed = read("components/home/NewSinceVisit.tsx");
+  const river = read("components/river/River.tsx");
+  assert.match(home, /listRecentEvents\(\{ limit: 200, windowMinutes: 24 \* 60 \}\)/);
+  assert.match(home, /initial=\{awayEvents\} cutoffIso=\{digest.cutoffIso\}/);
+  assert.match(home, /sinceIso=\{digest.cutoffIso\}/);
+  for (const source of [digest, feed, river]) {
+    assert.match(source, /limit=200&window_minutes=1440/);
+  }
+  for (const source of [digest, feed]) {
+    assert.match(source, /queryKey: \["events", "live"\]/);
+  }
+  assert.match(digest, /digest.newEventCount/);
+  assert.match(digest, /selected highlights, not a total of all activity/);
+  assert.match(feed, /activitySince\(events, cutoffIso\)/);
+  assert.match(feed, /highlightIds=\{highlightIds\}/);
+  assert.doesNotMatch(river, /highlightAfterId/);
+});

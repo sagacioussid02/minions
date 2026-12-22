@@ -20,7 +20,7 @@ type EventsResp = { events: ActivityEvent[] };
 type QuestionsResp = { questions: Question[] };
 
 async function fetchAwayEvents(): Promise<EventsResp> {
-  const r = await fetch("/api/events?limit=500&window_minutes=1440", {
+  const r = await fetch("/api/events?limit=200&window_minutes=1440", {
     cache: "no-store",
   });
   if (!r.ok) throw new Error("events fetch failed");
@@ -59,7 +59,7 @@ async function fetchSiteView(): Promise<SiteView> {
  * Live, but not a second source of truth: the component re-runs the same
  * digestSince() over the same endpoints the Sidebar and the detail pages
  * poll (["cost"], ["headline"], ["questions"], ["site-view"] are shared
- * query keys), plus the 24h events window the server render used. The
+ * query keys), and the same bounded ["events", "live"] query as the River. The
  * needs-you count is rebuilt from headlineCounters' pending approvals and
  * the waiting-status questions — the same two sets loadNeedsYou counts.
  *
@@ -84,15 +84,16 @@ export function AwayDigest({
   initialHeadline: HeadlineCounters;
   initialQuestions: Question[];
   initialSite: SiteView;
-  /** The last-visit watermark the server read from the cookie, if any. */
+  /** Resolved server cutoff, including the first-visit fallback. */
   sinceIso: string | null;
   /** True when this browser had no stored watermark (24h fallback used). */
   firstVisit: boolean;
 }) {
   const events = useQuery({
-    queryKey: ["home-away-events"],
+    queryKey: ["events", "live"],
     queryFn: fetchAwayEvents,
     initialData: { events: initialEvents },
+    refetchInterval: 30_000,
   });
   const cost = useQuery({
     queryKey: ["cost"],
@@ -166,6 +167,12 @@ function DigestView({
             : "since your last visit on this device"}
         </span>
       </div>
+      <p className="mt-2 text-sm text-[var(--text-primary)]">
+        {digest.newEventCount} activity event{digest.newEventCount === 1 ? "" : "s"} in the recent feed during this period.
+        <span className="ml-1 text-xs text-[var(--text-muted)]">
+          The feed covers up to 200 events in the last 24 hours. Below are selected highlights, not a total of all activity.
+        </span>
+      </p>
       <div className="mt-3 grid grid-cols-2 gap-3 xl:grid-cols-4">
         <DigestTile
           href="/hq/prs"
