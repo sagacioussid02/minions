@@ -619,6 +619,7 @@ def run_weekly_planning(
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
                         goal=goal,
+                        architecture_note=_architecture_note(manifest),
                     )
                 if repo_grounded and (
                     decision.structured_plan is None or decision.structured_plan.features
@@ -920,3 +921,19 @@ def direction_in_use(
     except Exception:  # noqa: BLE001
         logger.warning("direction lookup failed for %s", manifest.name, exc_info=True)
         return None
+
+
+def _architecture_note(manifest: Manifest) -> str:
+    """Architecture suggestions the owner accepted, for the planning prompt
+    (leadership-kpis D4). Never blocks planning."""
+    try:
+        from datetime import UTC, datetime
+
+        from minions.questions import make_question_store
+        from minions.suggestions.run import accepted_note
+
+        path = Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+        return accepted_note(make_question_store(path), manifest.name, datetime.now(tz=UTC))
+    except Exception:  # noqa: BLE001
+        logger.warning("accepted architecture suggestions unavailable", exc_info=True)
+        return ""

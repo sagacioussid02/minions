@@ -209,6 +209,7 @@ def run_planning_crew(
     last_audit: StoredAudit | None = None,
     audit_unavailable: bool = False,
     goal: SettledGoal | None = None,
+    architecture_note: str = "",
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -251,6 +252,7 @@ def run_planning_crew(
     if note := audit_note(last_audit, unavailable=audit_unavailable):
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
+    direction_note += architecture_note
     project = manifest.name
     cadence = manifest.cadence_profile
 
