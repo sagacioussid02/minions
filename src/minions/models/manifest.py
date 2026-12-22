@@ -217,8 +217,8 @@ class FlowControl(BaseModel):
     # episode even when the reasons alternate, so alternation is not an
     # escape hatch. Defaults: 3x the retry cap for the episode total, one
     # week for the episode age.
-    max_skip_attempts_per_episode: int = 9
-    max_skip_episode_hours: int = 168
+    skip_total_attempts_cap: int = 9
+    skip_elapsed_cap_hours: int = 168
 
 
 class InitiativeConfig(BaseModel):
