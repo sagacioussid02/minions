@@ -11,8 +11,8 @@ that PR until the operator answers.
 Skips burn budget too (crew-ships-end-to-end D4): a skipped retry is
 counted by its stable reason code on the record's repair episode —
 consecutive identical codes escalate at ``max_retries_per_pr``, and the
-episode's total-attempt / elapsed ceilings (``max_skip_attempts_per_episode``
-/ ``max_skip_episode_hours``) escalate even when the reasons alternate.
+episode's total-attempt / elapsed ceilings (``skip_total_attempts_cap``
+/ ``skip_elapsed_cap_hours``) escalate even when the reasons alternate.
 A permanent refusal can no longer retry silently forever.
 
 This is the durable fix for the runaway-loop class of failures (see the
@@ -430,8 +430,8 @@ def _process_one(
                     code,
                     now=datetime.now(tz=UTC),
                     max_consecutive=cap,
-                    max_total_attempts=manifest.flow_control.max_skip_attempts_per_episode,
-                    max_elapsed=timedelta(hours=manifest.flow_control.max_skip_episode_hours),
+                    max_total_attempts=manifest.flow_control.skip_total_attempts_cap,
+                    max_elapsed=timedelta(hours=manifest.flow_control.skip_elapsed_cap_hours),
                 )
                 with suppress(Exception):
                     engineer_runs_store.update(record)
@@ -770,12 +770,12 @@ def _escalate_skip(
         ),
         "total_ceiling": (
             f"{escalation.total_attempts} total skips in this repair episode "
-            f"(max_skip_attempts_per_episode="
-            f"{manifest.flow_control.max_skip_attempts_per_episode})"
+            f"(skip_total_attempts_cap="
+            f"{manifest.flow_control.skip_total_attempts_cap})"
         ),
         "elapsed_ceiling": (
             f"a repair episode open since {escalation.first_at.isoformat()} "
-            f"(max_skip_episode_hours={manifest.flow_control.max_skip_episode_hours})"
+            f"(skip_elapsed_cap_hours={manifest.flow_control.skip_elapsed_cap_hours})"
         ),
     }[escalation.trigger]
     history = ", ".join(record.skip_episode_reason_history) or escalation.code
