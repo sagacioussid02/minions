@@ -20,9 +20,12 @@ import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import { Avatar } from "@/components/Avatar";
 import { formatDistanceToNowStrict } from "date-fns";
 import { eventPhrase } from "@/lib/vocabulary";
+import { WorkList } from "@/components/agents/WorkList";
+import type { WorkLine } from "@/lib/agent-work";
 
 type AgentsResponse = { agents: AgentState[] };
-type MemoryResponse = { memory: AgentMemory[] };
+type LearnedFact = { fact: string; kind: string; confidence: "high" | "medium" | "low" };
+type MemoryResponse = { memory: AgentMemory[]; learned?: LearnedFact[]; work?: WorkLine[] | null };
 
 const TREE_LEVELS = [
   {
@@ -134,7 +137,7 @@ export function Floor({
     queryFn: fetchAgents,
     initialData: { agents: initial },
     enabled: !referenceNow,
-    refetchInterval: referenceNow ? false : 3_000,
+    refetchInterval: referenceNow ? false : 30_000,
   });
 
   // Presence deltas patch status/detail/in_flight between the 3s polls above
@@ -837,8 +840,10 @@ function AgentInspector({
   const memory = useQuery({
     queryKey: ["agent-memory", agent.id, includeCold],
     queryFn: () => fetchMemory(agent.id, includeCold),
-    initialData: { memory: [] },
+    initialData: { memory: [], learned: [] },
   });
+  const learned = memory.data.learned ?? [];
+  const work = memory.data.work;
   const liveNowMs = useCurrentTime(refMs === null);
   const roleTierColor = `var(--color-role-${agent.role_tier})`;
   const displayName = agent.display_name?.trim() || prettyRole(agent.role);
@@ -861,7 +866,7 @@ function AgentInspector({
       onClick={onClose}
     >
       <section
-        className="w-full max-w-2xl rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--bg-elevated)] p-5 shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
         <header className="flex items-start justify-between gap-4">
@@ -971,11 +976,30 @@ function AgentInspector({
               {includeCold ? "Hot only" : "Load older sprints"}
             </button>
           </div>
+          {learned.length > 0 && (
+            <ul className="mt-3 space-y-2" aria-label="What this agent learned">
+              {learned.map((item, i) => (
+                <li key={`learned-${i}`} className="rounded-lg border-l-2 border-[var(--accent)] bg-white/70 px-3 py-2">
+                  <div className="text-sm leading-5">{item.fact.length > 220 ? `${item.fact.slice(0, 219)}…` : item.fact}</div>
+                  <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
+                    <span>learned</span>
+                    <span>{item.kind}</span>
+                    <span>{item.confidence} confidence</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
           {memory.data.memory.length > 0 ? (
             <ol className="mt-3 space-y-2">
               {memory.data.memory.slice(0, 6).map((record) => (
                 <li key={record.id} className="rounded-lg bg-white/70 px-3 py-2">
                   <div className="text-sm leading-5">{record.summary}</div>
+                  {record.details && (
+                    <div className="mt-0.5 text-xs leading-5 text-[var(--text-muted)]">
+                      {record.details.length > 160 ? `${record.details.slice(0, 159)}…` : record.details}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
                     <span>{record.tier}</span>
                     <span>{record.event}</span>
@@ -989,9 +1013,24 @@ function AgentInspector({
                 </li>
               ))}
             </ol>
-          ) : (
+          ) : learned.length > 0 ? null : (
             <div className="mt-3 rounded-lg border border-dashed border-[var(--line)] bg-white/60 px-3 py-4 text-sm text-[var(--text-muted)]">
               No durable memory recorded for this agent yet.
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5">
+          <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Work
+          </div>
+          {work ? (
+            <WorkList work={work} />
+          ) : (
+            <div className="text-sm text-[var(--text-muted)]">
+              {work === null || memory.isError
+                ? "Couldn't load this crew member's work."
+                : "Loading…"}
             </div>
           )}
         </div>
@@ -1014,6 +1053,11 @@ function AgentInspector({
                   />
                   <div className="min-w-0">
                     <div className="text-sm">{event.sentence}</div>
+                    {event.detail && (
+                      <div className="mt-0.5 text-xs leading-5 text-[var(--text-secondary,var(--text-muted))]">
+                        {event.detail}
+                      </div>
+                    )}
                     <div className="mt-0.5 flex flex-wrap gap-2 text-[11px] text-[var(--text-muted)]">
                       <span>{formatDistanceToNowStrict(new Date(event.ts), { addSuffix: true })}</span>
                       {event.pr_url && (
@@ -1026,7 +1070,13 @@ function AgentInspector({
                           PR
                         </a>
                       )}
-                      {event.decision_id && <span>Decision {event.decision_id.slice(0, 8)}</span>}
+                      {/* #335: the decision by what it is, not a bare id;
+                          the id stays in the tooltip for cross-checking. */}
+                      {event.decision_label && (
+                        <span title={`Decision ${event.decision_id ?? ""}`}>
+                          re: {event.decision_label}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </li>

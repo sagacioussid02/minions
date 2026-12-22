@@ -44,6 +44,54 @@ function validationHeadline(raw: string): string | null {
     : `The crew produced a ${model} record that failed validation — it ${reason}.`;
 }
 
+const EXHAUSTED_RE = /all LLM providers exhausted:\s*([\s\S]*)$/;
+// Each reason is "<step label>: <why>"; labels are config ids like
+// "anthropic-haiku". Split only where a new label starts, since a reason's
+// own text can contain "; ".
+const STEP_SPLIT_RE = /;\s+(?=[a-z][\w-]*: )/i;
+
+/** One cascade step's outcome in a few words (#284). */
+function stepOutcome(why: string): string {
+  const w = why.trim();
+  if (/^skipped, no key configured/i.test(w)) return "no key configured";
+  if (/^skipped/i.test(w)) return w;
+  if (/credit balance|insufficient.*credit|insufficient_quota|billing|\b402\b|payment required/i.test(w)) {
+    return "out of credits";
+  }
+  if (/invalid_api_key|invalid x-api-key|authentication|\b401\b|\b403\b/i.test(w)) return "key rejected";
+  if (/rate.?limit|\b429\b|overloaded|\b529\b/i.test(w)) return "rate-limited or overloaded";
+  if (/per-call cap/i.test(w)) return "over the per-call price cap";
+  if (/budget/i.test(w)) return "tenant budget reached";
+  if (/timeout|timed out|connection/i.test(w)) return "unreachable";
+  return truncateAtWord(w.split("\n")[0], 60);
+}
+
+/**
+ * #284: when the provider failover cascade is exhausted, name every step and
+ * why it didn't serve — "no fallback configured" and "the fallback also
+ * broke" read differently, without opening worker logs.
+ */
+function exhaustedHeadline(raw: string): string | null {
+  const m = EXHAUSTED_RE.exec(raw);
+  if (!m) return null;
+  const steps = m[1]
+    .split(STEP_SPLIT_RE)
+    .map((part) => {
+      const i = part.indexOf(":");
+      if (i <= 0) return null;
+      return { label: part.slice(0, i).trim(), outcome: stepOutcome(part.slice(i + 1)) };
+    })
+    .filter((s): s is { label: string; outcome: string } => s !== null);
+  if (steps.length === 0) return null;
+  const list = steps.map((s) => `${s.label}: ${s.outcome}`).join(" · ");
+  const noneConfigured = steps.slice(1).every((s) => s.outcome === "no key configured");
+  const lead =
+    steps.length > 1 && noneConfigured
+      ? "No AI provider could serve this run, and no fallback provider is configured"
+      : "No AI provider could serve this run";
+  return `${lead} — ${list}.`;
+}
+
 /**
  * Classify a raw error into a human headline. Known failure families
  * (validation dumps, provider auth/credit/rate-limit, database
@@ -53,6 +101,11 @@ function validationHeadline(raw: string): string | null {
 export function presentError(raw: string | null | undefined): PresentedError {
   const detail = (raw ?? "").trim();
   if (!detail) return { headline: "", detail: "", rewritten: false };
+
+  // Before the single-provider rules: an exhausted cascade contains the
+  // primary's credit/auth text, which would otherwise win and hide the rest.
+  const exhausted = exhaustedHeadline(detail);
+  if (exhausted) return { headline: exhausted, detail, rewritten: true };
 
   const validation = validationHeadline(detail);
   if (validation) return { headline: validation, detail, rewritten: true };
@@ -108,4 +161,38 @@ export const JOB_STATUS_LABEL: Record<"pending" | "running" | "succeeded" | "dea
 export function humanizeEventName(name: string): string {
   const words = name.replace(/_/g, " ").trim();
   return words ? words.charAt(0).toUpperCase() + words.slice(1) : name;
+}
+
+/** A failure in the owner's words, and what only the owner can do about it. */
+export type IncidentCause = { title: string; ownerFix: string | null; prevent: string | null };
+
+export function incidentCause(raw: string | null | undefined): IncidentCause {
+  const text = (raw ?? "").trim();
+  if (/credit balance|insufficient.*credit|insufficient_quota|payment required/i.test(text)) {
+    return {
+      title: "The AI provider ran out of credits",
+      ownerFix: "Add credits in your AI provider's billing page.",
+      prevent: "Turn on auto-reload in billing so it doesn't run dry again.",
+    };
+  }
+  if (/invalid_api_key|invalid x-api-key|AUTH_REJECTED|bad credentials|\b401\b/i.test(text)) {
+    return {
+      title: "A saved key or token was rejected",
+      ownerFix: "Replace the rejected key or token.",
+      prevent: "Note when it expires and replace it before then.",
+    };
+  }
+  if (/not found in tenant manifests/i.test(text)) {
+    return {
+      title: "A job ran for a project that isn't in the settings",
+      ownerFix: "Add the project again, or remove its scheduled jobs.",
+      prevent: null,
+    };
+  }
+  const headline = presentError(text).headline;
+  return {
+    title: headline ? truncateAtWord(headline, 120) : "Something kept failing",
+    ownerFix: null,
+    prevent: null,
+  };
 }

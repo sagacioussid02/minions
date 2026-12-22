@@ -4,6 +4,7 @@
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
+import { formatLocalDate } from "./time-format";
 import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
 
@@ -22,12 +23,49 @@ export type NeedsYou = {
   pending: PendingApproval[];
   pendingTotal: number;
   latestFailure: ActivityEvent | null;
+  /**
+   * #410: failed-owner-email events in the window that the latest-failure rule
+   * leaves out because the proposal has since been decided. Counted so the
+   * tile can say they happened instead of reading "No failures".
+   */
+  settledFailures?: number;
   nextRun: NextRun;
   /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
   platform: PlatformNote[];
   /** Questions waiting on the owner and their deadlines (question-deadlines D7). */
   questions: QuestionsWaiting;
+  /** The latest proposal's owner email failed: nobody was told (#226). */
+  emailFailing?: EmailFailing | null;
 };
+
+export type EmailFailing = {
+  summary: string;
+  /** When that proposal was filed (ISO). */
+  at: string;
+  /** The raw send error — the founder only: it names our own mail settings. */
+  detail: string | null;
+};
+
+/**
+ * Home's line while owner emails are failing. Shown until a proposal's email
+ * gets through, not for 48 hours like "Latest failure": a mail outage that
+ * outlives the failure window must not go quiet.
+ */
+export function emailFailingLine(e: EmailFailing): string {
+  const when = formatLocalDate(e.at);
+  return (
+    `Emails aren't reaching you: the email about “${e.summary}” (${when}) failed to send. ` +
+    "Proposals and questions still wait for you here, on Decisions."
+  );
+}
+
+/**
+ * Where "Questions for you" lives (#287): the platform operator answers on
+ * the Operator page; a tenant owner on the Decisions page.
+ */
+export function questionsInboxHref(isFounder: boolean): string {
+  return isFounder ? "/admin#questions" : "/hq/decisions#questions";
+}
 
 export type QuestionsWaiting = {
   total: number;
@@ -81,9 +119,53 @@ export async function loadNeedsYou(
     WHERE al.tenant_id = ${tenantId}::uuid
       AND al.event = ANY(${FAILURE_EVENTS as unknown as string[]})
       AND al.ts > NOW() - INTERVAL '48 hours'
+      -- #415: a job failure stops being the latest failure once a later job of
+      -- the same kind and project has succeeded (the Jobs panel already treats
+      -- it as recovered); a failure with no kind to match stays.
+      AND NOT (
+        al.event IN ('job_dead', 'job_retrying')
+        AND al.payload->>'kind' IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM jobs s
+          WHERE s.tenant_id = ${tenantId}::uuid
+            AND s.kind = al.payload->>'kind'
+            AND s.project IS NOT DISTINCT FROM al.project
+            AND s.status = 'succeeded'
+            AND s.finished_at > al.ts
+        )
+      )
+      -- #312: a proposal's failed email stops being news once the owner has
+      -- decided it (they found it in HQ). The email-failing line above the
+      -- tiles still says so while sends keep failing.
+      AND NOT (
+        al.event = 'notification_failed'
+        AND al.decision_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM decisions d
+          WHERE d.tenant_id = ${tenantId}::uuid
+            AND d.id::text = al.decision_id
+            AND d.status <> 'pending'
+        )
+      )
     ORDER BY al.ts DESC
     LIMIT 1
   `) as Array<Omit<ActivityEvent, "id" | "ts"> & { id: number | bigint; ts: Date | string }>;
+
+  const settledRows = (await db`
+    SELECT count(*)::int AS n
+    FROM activity_log al
+    WHERE al.tenant_id = ${tenantId}::uuid
+      AND al.event = 'notification_failed'
+      AND al.ts > NOW() - INTERVAL '48 hours'
+      AND al.decision_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM decisions d
+        WHERE d.tenant_id = ${tenantId}::uuid
+          AND d.id::text = al.decision_id
+          AND d.status <> 'pending'
+      )
+  `.catch(() => [])) as Array<{ n: number }>;
+  const settledFailures = Number(settledRows[0]?.n ?? 0);
 
   let nextRun: NextRun = null;
   if (isFounder) {
@@ -115,6 +197,9 @@ export async function loadNeedsYou(
              FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
     FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
   `.catch(() => [])) as Array<{
     total: number;
     next_decide: Date | string | null;
@@ -132,6 +217,26 @@ export async function loadNeedsYou(
       }
     : NO_QUESTIONS;
 
+  // The latest proposal says whether owner email is working right now: its
+  // notification_error is set only when its email failed (#226).
+  const latestProposal = (await db`
+    SELECT COALESCE(payload->>'summary', '(no summary)') AS summary, created_at,
+           payload->>'notification_error' AS notification_error
+    FROM decisions
+    WHERE tenant_id = ${tenantId}::uuid AND sprint_number IS NOT NULL
+      AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
+    ORDER BY created_at DESC
+    LIMIT 1
+  `.catch(() => [])) as Array<{ summary: string; created_at: Date | string; notification_error: string | null }>;
+  const lp = latestProposal[0];
+  const emailFailing: EmailFailing | null = lp?.notification_error
+    ? {
+        summary: lp.summary,
+        at: new Date(lp.created_at).toISOString(),
+        detail: isFounder ? lp.notification_error : null,
+      }
+    : null;
+
   const failure = failureRows[0];
   return {
     pending: pendingRows.slice(0, 3),
@@ -143,18 +248,16 @@ export async function loadNeedsYou(
           ts: failure.ts instanceof Date ? failure.ts.toISOString() : String(failure.ts),
         }
       : null,
+    settledFailures,
     nextRun,
     platform,
     questions,
+    emailFailing,
   };
 }
 
 function day(isoDate: string): string {
-  return new Date(isoDate).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
+  return formatLocalDate(isoDate, { weekday: true });
 }
 
 /** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */

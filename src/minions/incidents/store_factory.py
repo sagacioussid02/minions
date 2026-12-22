@@ -6,6 +6,8 @@ import logging
 import os
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
+from minions.db.identity import fallback_reason
 from minions.incidents.diagnosis_store import DiagnosisStore, InMemoryDiagnosisStore
 from minions.incidents.fix_store import FixStore, InMemoryFixStore
 from minions.incidents.lessons import LessonStore
@@ -20,6 +22,7 @@ def make_incident_store() -> IncidentStore:
         from minions.incidents.store_postgres import PostgresIncidentStore
 
         return PostgresIncidentStore()
+    guard_store_fallback("incidents", backend="memory", reason=fallback_reason(backend))
     logger.warning("no database configured: incidents are kept in memory only")
     return InMemoryIncidentStore()
 
@@ -30,6 +33,7 @@ def make_diagnosis_store() -> DiagnosisStore:
         from minions.incidents.diagnosis_store_postgres import PostgresDiagnosisStore
 
         return PostgresDiagnosisStore()
+    guard_store_fallback("incident_diagnoses", backend="memory", reason=fallback_reason(backend))
     return InMemoryDiagnosisStore()
 
 
@@ -39,6 +43,7 @@ def make_fix_store() -> FixStore:
         from minions.incidents.fix_store_postgres import PostgresFixStore
 
         return PostgresFixStore()
+    guard_store_fallback("incident_fixes", backend="memory", reason=fallback_reason(backend))
     return InMemoryFixStore()
 
 

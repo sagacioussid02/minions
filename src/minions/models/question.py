@@ -55,10 +55,39 @@ class QuestionRecord(BaseModel):
 
     question: str  # the actual question, one sentence preferred
     context: str | None = None  # optional longer-form context (logs, links)
+    # project-direction C3: why the asker needs it, and what the crew assumes
+    # if the owner does not answer by ``decide_at``. Optional; old rows have neither.
+    why: str | None = None
+    default_answer: str | None = None
+    # project-direction B3: the direction this question belongs to. Its deadline
+    # is handled by the direction meeting (the default becomes an assumption),
+    # never by the PO's judged meeting.
+    direction_id: str | None = None
 
     # Optional link back to the work-unit that triggered the question.
     related_decision_id: UUID | None = None
     related_pr_url: str | None = None
+    # One Source of Truth PR 5 task 4 (#550 revision model): the payload
+    # stores REFERENCES, not copied facts. The PR reference is the pair
+    # (repo, number) parsed from the URL at filing; displays resolve the
+    # PR's current state/title from the engineer-run record at read
+    # time, never from a copy frozen into this record.
+    related_pr_repo: str | None = None
+    related_pr_number: int | None = None
+    # The three records of a question's facts (task 4):
+    #   filed_snapshot — the facts as filed (risk, references, question
+    #     text), frozen at submit; never rewritten.
+    #   approval_revision — the facts as they stood when the question was
+    #     settled (answered/decided), captured once at settle time and
+    #     never mutated by later syncs or displays. Execution binds to
+    #     this revision.
+    #   (The current live view is NOT stored — it is resolved at read.)
+    filed_snapshot: dict | None = None
+    approval_revision: dict | None = None
+    # Set by the execution guard when an approval-time fact has changed
+    # since the approval revision was captured: execution is blocked
+    # and the question is re-asked with this reason recorded.
+    approval_stale_reason: str | None = None
 
     status: QuestionStatus = QuestionStatus.OPEN
     answer: str | None = None
@@ -87,6 +116,7 @@ class QuestionRecord(BaseModel):
     follow_ups: list[str] = Field(default_factory=list)
     meeting_at: datetime | None = None  # when the judged meeting ran
     meeting_cost_usd: float | None = None  # reserved worst case, for the daily cap
+    meeting_failure: str | None = None  # machinery failure detail (#424); the crew never decided
     # --- D5, D5b ---
     decided_by: str | None = None  # "product_owner" or "cto"
     recommendation: str | None = None  # the CTO's note to the owner when it won't decide
@@ -97,7 +127,56 @@ class QuestionRecord(BaseModel):
     learning_recorded_at: datetime | None = None  # its pattern/correction note was written
     withdrawn_reason: str | None = None
     dropped_reason: str | None = None
+    # War Room mode (#178 chunk 3): stamped by the war room sweep for a
+    # question on a war room's project. P1 when it blocks P0/P1 work (it is
+    # escalated to the owner at once), P2 otherwise.
+    war_room_priority: Literal["p0", "p1", "p2"] | None = None
+    war_room_id: str | None = None
+    # ten-sprint-plan D5: a question about one sprint's goal. Its default is
+    # the PO's draft; past its deadline the CTO, PO and PE settle it when
+    # planning needs it (never the PO judgment meeting).
+    kind: Literal["sprint_goal", "architecture"] | None = None
+    goal_sprint: int | None = None
+    war_room_escalated_at: datetime | None = None
+    # question-overlays D2: the work this question holds up, and only that
+    # ("pr:<url>", "decision:<id>", "sprint_goal:<n>", "direction:<id>",
+    # "nothing"). Older records: see ``questions.ask.blocks_of``.
+    blocks: str | None = None
 
     @property
     def live(self) -> bool:
         return self.status in LIVE_STATUSES
+
+    @property
+    def notified(self) -> bool:
+        """Whether the owner has been told this question's text (#423).
+
+        ``asked_at`` is stamped when the question sweep first emails the
+        owner; ``escalated_at`` when it is escalated to the operator.
+        Once either is set, the question's text is frozen (see
+        :func:`freeze_question_text`).
+        """
+        return self.asked_at is not None or self.escalated_at is not None
+
+
+def freeze_question_text(
+    existing: QuestionRecord | None, incoming: QuestionRecord
+) -> QuestionRecord:
+    """Freeze a notified question's text (#423, the #328/#400 principle).
+
+    If ``existing`` was already notified to the owner and ``incoming``
+    tries to change its ``question`` text, the notified text wins: the
+    new wording is appended to ``context`` as additional context instead
+    of silently replacing what the owner was asked. Anything else is
+    returned unchanged.
+    """
+    if existing is None or not existing.notified:
+        return incoming
+    if existing.question == incoming.question:
+        return incoming
+    note = (
+        "Additional context added after notification (the question text "
+        "is frozen as first notified, #423): " + incoming.question.strip()
+    )
+    context = f"{incoming.context}\n\n{note}" if incoming.context else note
+    return incoming.model_copy(update={"question": existing.question, "context": context})

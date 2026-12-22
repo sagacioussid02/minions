@@ -21,7 +21,18 @@ const EVENT_PHRASES: Record<string, string> = {
   job_retrying: "job failed, retrying",
   job_dead: "job failed",
   llm_fallback: "running on a fallback model",
+  llm_fallback_unconfigured: "has no fallback AI provider",
   notification_failed: "owner notification failed",
+  proposal_withdrawn: "withdrew a proposal that no longer held",
+  proposal_aged: "nudged you about a waiting proposal",
+  launch_sprint_closed: "closed a launch sprint",
+  launch_budget_warning: "reached 70% of the launch budget",
+  launch_budget_hold: "changed the launch spend hold",
+  launch_budget_raised: "changed the launch budget",
+  operator_cap_reached: "reached the operator daily cap",
+  autonomy_consent_changed: "changed the autonomy setting",
+  notifier_test: "sent a test notification",
+  crew_hello: "said hello",
 };
 
 /** A short human phrase for an activity event name. */

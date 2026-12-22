@@ -11,6 +11,8 @@ authors = [{ name = "Siddharth Shankar", email = "operator@example.com" }]
 dependencies = [
     "anthropic>=0.40.0",
     "crewai>=0.86.0",
+    # crewai >= 1.15.53 imports jinja2 without declaring it (Dec 18, 2026).
+    "jinja2>=3.1",
     "langgraph>=0.2.50",
     "langchain-anthropic>=1.4.6",
     "langfuse>=4.5.0",

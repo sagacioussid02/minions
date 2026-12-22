@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -31,6 +32,7 @@ function load(file, imports = {}, extra = "") {
 const schedules = require("../../src/minions/scheduled/ritual_schedules.json");
 const workflowSchedules = require("../../src/minions/scheduled/workflow_schedules.json");
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": {
     __esModule: true,
     default: schedules,
@@ -44,6 +46,7 @@ const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
+const evidence = load("lib/evidence.ts");
 const timestamp = new Date("2026-12-09T17:00:00Z");
 const event = {
   id: 1,
@@ -80,10 +83,12 @@ test("HQ activity feed renders a missed ritual as a highlighted incident", () =>
   assert.match(renderer.describe(event), /Scrum MISSED RUN/);
   assert.match(renderer.describe(event), /2026-12-09T14:00:00\+00:00/);
   const river = load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     "@tanstack/react-query": { useQuery: () => ({ data: { events: [] } }) },
     "@/lib/activity-renderer": renderer,
     "@/lib/roles": roles,
     "@/lib/stage-grouping": grouping,
+    "@/lib/evidence": evidence,
   }, "\nexports.testActivityRow = ActivityRow;");
   const html = renderToStaticMarkup(React.createElement(river.testActivityRow, { event }));
   assert.match(html, /MISSED RUN/);

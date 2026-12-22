@@ -1,3 +1,4 @@
+
 name: Minions cron (shared)
 
 # Reusable workflow called by daily.yml / weekly.yml / friday.yml.
@@ -65,7 +66,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -104,6 +105,11 @@ jobs:
           # LLM failover (#225): steps 2 and 4 of the provider cascade.
           MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
           MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew initiative kill switch (#337): set the repo variable to "off".
+          MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
+          MINIONS_EXPECTED_DB_IDENTITY: ${{ vars.MINIONS_EXPECTED_DB_IDENTITY }}
+          MINIONS_ENFORCE_SOURCE_OF_TRUTH: ${{ vars.MINIONS_ENFORCE_SOURCE_OF_TRUTH }}
+          MINIONS_EXECUTION_ROLE: ${{ vars.MINIONS_EXECUTION_ROLE }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {

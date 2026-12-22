@@ -9,6 +9,31 @@ The sprint board reads those fields:
   * ``pr_state == "merged"`` → 📦 Done
   * ``pr_state == "closed"`` (without merge) → 📦 Done (closed without merge)
   * otherwise → 🔍 PR open
+
+One Source of Truth PR 5 task 1 — existence reconciliation. GitHub is the
+lifecycle authority, and existence is part of lifecycle:
+
+  * A GitHub **404 is terminal**: the PR does not exist, so the run's
+    ``pr_state`` becomes ``"nonexistent"`` and is never retried. Before
+    this, a 404 was recorded as a transient ``sync_error`` and the row
+    claimed ``pr_state='open'`` forever — a phantom PR that could never
+    clear itself.
+  * Sync verifies the row's own ``pr_url`` names the manifest's repo
+    before looking the number up in it (#169's rule, enforced at sync
+    time, not only at save time): a mismatched row is never synced from
+    the wrong repo; the mismatch is its ``sync_error``. The mismatch is
+    a stable fact about the row — neither the URL nor the manifest's
+    repo changes between passes — so it is terminal like a 404
+    (RCA-2 R3): the row becomes ``"nonexistent"`` and is never retried,
+    instead of erroring (and failing the tenant's pr_sync job, #233)
+    on every pass forever.
+  * Sync results are **versioned** by GitHub's ``updated_at`` for the PR:
+    a result older than the one already recorded is stale and never
+    overwrites newer state (an older close/reopen arriving after a newer
+    one cannot resurrect it).
+  * The same pass refreshes GitHub's own review/check state onto the
+    record (``gh_review_state`` / ``gh_check_conclusion``) — GitHub owns
+    those facts; Minions owns approvals.
 """
 
 from __future__ import annotations
@@ -17,18 +42,49 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from minions.approval.store import DecisionStore
 from minions.crews.engineer_runs_store import EngineerRunRecord, EngineerRunStore
+from minions.github.client import GitHubError
 from minions.models.decision import DecisionStatus
+from minions.pr_url_check import pr_url_mismatch
 
 if TYPE_CHECKING:
     from minions.github.client import GitHubClient
     from minions.models.manifest import Manifest
 
 logger = logging.getLogger(__name__)
+
+#: Terminal ``pr_state`` for a PR GitHub says does not exist (404).
+PR_STATE_NONEXISTENT = "nonexistent"
+
+#: States sync never re-checks: merged is final on GitHub, and a 404'd PR
+#: does not come back (a new PR gets a new number).
+TERMINAL_PR_STATES = frozenset({"merged", PR_STATE_NONEXISTENT})
+
+#: The named freshness bound for PR sync (PR 5 task 1): the sync sweeps
+#: run at least hourly (scheduler safety net + PR-review loop), so a
+#: record whose last successful sync is older than this is *stale* — HQ
+#: must show it as stale, and past the bound exact equality with GitHub
+#: is required. Inside the bound a truthful stale state is acceptable.
+#: The web mirror is ``PR_SYNC_FRESHNESS_MS`` in web/lib/queries.ts.
+PR_SYNC_FRESHNESS_BOUND = timedelta(hours=3)
+
+
+def pr_sync_is_stale(record: EngineerRunRecord, *, now: datetime) -> bool:
+    """True when the record's PR facts are outside the freshness bound.
+
+    Never-synced records are stale by definition (their claimed state has
+    never been confirmed against GitHub); terminal records are exempt —
+    merged/nonexistent cannot change underneath us.
+    """
+    if record.pr_state in TERMINAL_PR_STATES:
+        return False
+    if record.last_synced_at is None:
+        return True
+    return now - record.last_synced_at > PR_SYNC_FRESHNESS_BOUND
 
 
 @dataclass(frozen=True)
@@ -89,6 +145,36 @@ def sync_record(
     now = now or datetime.now(tz=UTC)
     try:
         pr = github.get_pull_request(record.pr_number)
+    except GitHubError as e:
+        if e.status_code == 404:
+            # Terminal: GitHub says this PR does not exist. Record the
+            # nonexistent state (never retried) with the evidence, so HQ
+            # stops presenting the row as an open PR and the phantom can
+            # clear itself exactly once — here.
+            updated = record.model_copy(
+                update={
+                    "pr_state": PR_STATE_NONEXISTENT,
+                    "last_synced_at": now,
+                    "sync_error": (
+                        f"GitHub returned 404 for PR #{record.pr_number}: "
+                        "the pull request does not exist"
+                    ),
+                }
+            )
+            store.update(updated)
+            return SyncOutcome(
+                decision_id=record.decision_id,
+                project=record.project,
+                before=record.pr_state,
+                after=PR_STATE_NONEXISTENT,
+            )
+        return SyncOutcome(
+            decision_id=record.decision_id,
+            project=record.project,
+            before=record.pr_state,
+            after=record.pr_state,
+            error=str(e)[:200],
+        )
     except Exception as e:  # noqa: BLE001 — sync must not crash on transient errors
         return SyncOutcome(
             decision_id=record.decision_id,
@@ -96,6 +182,34 @@ def sync_record(
             before=record.pr_state,
             after=record.pr_state,
             error=str(e)[:200],
+        )
+
+    # Version guard: GitHub's updated_at versions this result. A result
+    # older than the one already applied is stale (out-of-order arrival)
+    # and must not resurrect a superseded state.
+    gh_updated_at: datetime | None = None
+    if pr.updated_at:
+        try:
+            gh_updated_at = datetime.fromisoformat(pr.updated_at.replace("Z", "+00:00"))
+        except ValueError:
+            gh_updated_at = None
+    if (
+        gh_updated_at is not None
+        and record.pr_github_updated_at is not None
+        and gh_updated_at < record.pr_github_updated_at
+    ):
+        logger.info(
+            "sync: ignoring stale result for %s PR #%s (result %s < recorded %s)",
+            record.project,
+            record.pr_number,
+            gh_updated_at,
+            record.pr_github_updated_at,
+        )
+        return SyncOutcome(
+            decision_id=record.decision_id,
+            project=record.project,
+            before=record.pr_state,
+            after=record.pr_state,
         )
 
     new_state = _pr_state_from_response(merged=pr.merged, state=pr.state)
@@ -106,12 +220,32 @@ def sync_record(
         except ValueError:
             merged_at = None
 
+    # GitHub's own review/check state rides along (best effort: a failed
+    # read leaves the previously synced values in place rather than
+    # failing the lifecycle sync or fabricating a state).
+    gh_review_state = record.gh_review_state
+    gh_check_conclusion = record.gh_check_conclusion
+    try:
+        gh_review_state = github.get_pull_request_review_state(record.pr_number)
+    except Exception:  # noqa: BLE001 — review state is enrichment, not lifecycle
+        logger.debug("sync: review-state read failed for PR #%s", record.pr_number)
+    if pr.head_sha:
+        conclusion = github.get_commit_check_conclusion(pr.head_sha)
+        if conclusion is not None:
+            gh_check_conclusion = conclusion
+
     updated = record.model_copy(
         update={
             "pr_state": new_state,
+            # The sync already fetched the PR — keep its real title on the
+            # record so HQ lists the PR's own title, not the decision's.
+            "pr_title": pr.title or record.pr_title,
             "merged_at": merged_at,
             "last_synced_at": now,
             "sync_error": None,
+            "gh_review_state": gh_review_state,
+            "gh_check_conclusion": gh_check_conclusion,
+            "pr_github_updated_at": gh_updated_at or record.pr_github_updated_at,
         }
     )
     store.update(updated)
@@ -231,7 +365,7 @@ def sync_pr_status(
     for record in store.list_all():
         if record.pr_url is None:
             continue
-        if record.pr_state == "merged":
+        if record.pr_state in TERMINAL_PR_STATES:
             continue  # terminal — no point re-checking
 
         manifest = by_tenant_and_name.get((record.tenant_id, record.project))
@@ -243,6 +377,35 @@ def sync_pr_status(
                     before=record.pr_state,
                     after=record.pr_state,
                     error=_manifest_missing(record.tenant_id, record.project, manifests),
+                )
+            )
+            continue
+        # Existence rule (PR 5 task 1): never look a PR number up in a
+        # repo the row's own URL doesn't name. A mismatch means the
+        # reference itself is wrong — syncing it against the manifest's
+        # repo could "confirm" a different project's PR with the same
+        # number. The mismatch becomes the row's sync_error (surfaced in
+        # HQ), and no fetch happens. It is also terminal, like the 404
+        # rule (RCA-2 R3): the URL and the manifest's repo are both
+        # stable, so a retry can never succeed — the row takes the
+        # nonexistent state and leaves the open set, rather than
+        # erroring (and failing the tenant's pr_sync job) on every pass.
+        mismatch = pr_url_mismatch(record.pr_url, manifest.source.repo)
+        if mismatch is not None:
+            updated = record.model_copy(
+                update={
+                    "pr_state": PR_STATE_NONEXISTENT,
+                    "last_synced_at": now or datetime.now(tz=UTC),
+                    "sync_error": mismatch,
+                }
+            )
+            store.update(updated)
+            outcomes.append(
+                SyncOutcome(
+                    decision_id=record.decision_id,
+                    project=record.project,
+                    before=record.pr_state,
+                    after=PR_STATE_NONEXISTENT,
                 )
             )
             continue

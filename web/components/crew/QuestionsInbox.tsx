@@ -3,6 +3,9 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isWaitingQuestion } from "@/lib/decisions-inbox";
+import { formatLocalDate } from "@/lib/time-format";
+import { askerOf } from "@/lib/question-asker";
 import { type Question } from "@/lib/schemas";
 
 async function fetchQuestions(): Promise<{ questions: Question[] }> {
@@ -11,14 +14,33 @@ async function fetchQuestions(): Promise<{ questions: Question[] }> {
   return r.json();
 }
 
-/** Questions the crew is blocked on, answerable in place. Hidden when there are none. */
-export function QuestionsInbox() {
+/**
+ * Questions the crew is blocked on, answerable in place. Hidden when there
+ * are none, unless `showEmpty` (the Operator page, where it is the point).
+ */
+export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = {}) {
   const q = useQuery({ queryKey: ["questions"], queryFn: fetchQuestions, refetchInterval: 15000 });
-  const open = q.data?.questions ?? [];
+  // /api/questions also carries recently settled rows (answering one
+  // reopens it); only the waiting set counts as "waiting on you" — the
+  // same WAITING_QUESTION_STATUSES Home and Decisions use.
+  const all = q.data?.questions ?? [];
+  const open = all.filter(isWaitingQuestion);
+  const settled = all.filter((item) => !isWaitingQuestion(item));
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
-  if (open.length === 0) return null;
+  if (open.length === 0) {
+    if (!showEmpty || q.isLoading) return null;
+    return (
+      <section
+        id="questions"
+        aria-label="Questions for you"
+        className="rounded-xl border border-[var(--line)] p-4 text-sm text-[var(--text-muted)]"
+      >
+        No questions waiting on you.
+      </section>
+    );
+  }
   return (
     <section
       id="questions"
@@ -38,11 +60,25 @@ export function QuestionsInbox() {
           </li>
         ))}
       </ul>
+      {settled.length > 0 && (
+        <>
+          <h3 className="mb-3 mt-5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+            Recently settled — answering reopens
+          </h3>
+          <ul className="flex flex-col gap-4">
+            {settled.map((item) => (
+              <li key={item.id}>
+                <AnswerForm q={item} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </section>
   );
 }
 
-function AnswerForm({ q }: { q: Question }) {
+export function AnswerForm({ q }: { q: Question }) {
   const qc = useQueryClient();
   const [answer, setAnswer] = useState("");
   const send = useMutation({
@@ -69,11 +105,15 @@ function AnswerForm({ q }: { q: Question }) {
         if (answer.trim()) send.mutate();
       }}
     >
-      <div className="text-xs text-[var(--text-muted)]">
-        {q.project} · {q.asker_role.replace(/_/g, " ")}
-      </div>
+      <AskerLine q={q} />
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
+      {q.why && <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">Why: {q.why}</p>}
+      {q.default_answer && (
+        <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
+          If you don&apos;t answer: {q.default_answer}
+        </p>
+      )}
       {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
       <QuestionMeta q={q} />
       {q.recommendation && q.status !== "decided" && (
@@ -106,6 +146,27 @@ function AnswerForm({ q }: { q: Question }) {
   );
 }
 
+/** Who is asking: a named crew member with role and team, or the system process. */
+export function AskerLine({ q }: { q: Question }) {
+  const asker = askerOf(q.asker_role, q.asker_display_name);
+  return (
+    <div className="text-xs text-[var(--text-muted)]">
+      {q.project} ·{" "}
+      {asker.kind === "crew" ? (
+        <>
+          {asker.name && <span className="font-medium text-[var(--text-primary)]">{asker.name}</span>}
+          {asker.name ? " · " : ""}
+          {asker.title}, {asker.team} asks
+        </>
+      ) : (
+        <>
+          <span className="font-medium text-[var(--text-primary)]">Raised by the system</span> · {asker.process}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** What happens if the owner stays silent (question-deadlines D1). Null before the PO asks. */
 export function questionClock(q: Question, now: Date = new Date()): string | null {
   if (q.status === "decided") {
@@ -117,8 +178,13 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   }
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
-  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const day = formatLocalDate(at, { weekday: true });
   const late = at.getTime() <= now.getTime();
+  if (q.direction_id) {
+    return late
+      ? "The crew is going ahead on its default; it is listed as an assumption in the direction."
+      : `On ${day} the crew goes ahead on its default unless you answer.`;
+  }
   if (q.authority === "owner") {
     return late
       ? "High risk: past its deadline, it is dropped on the next sweep unless you answer."

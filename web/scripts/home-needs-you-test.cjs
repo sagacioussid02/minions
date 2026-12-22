@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #243: Home leads with what needs the owner.
 const assert = require("node:assert/strict");
@@ -24,11 +25,12 @@ function load(file, imports = {}) {
 
 const json = (p) => ({ __esModule: true, default: require(p) });
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
-const incidents = load("lib/incidents.ts");
-const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents });
+const incidents = load("lib/incidents.ts", { "./time-format": load("lib/time-format.ts") });
+const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts") });
 const roles = load("lib/roles.ts");
 const errors = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": errors });
@@ -38,13 +40,14 @@ const strip = load("components/home/NeedsYouStrip.tsx", {
   "next/link": { __esModule: true, default: Link },
   "@/lib/activity-renderer": renderer,
   "@/lib/needs-you": needs,
+  "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", { "./schemas": load("lib/schemas.ts") }),
 });
 const NOW = new Date("2026-12-09T04:00:00Z");
 
 test("the next run comes from the earliest queued job", () => {
   assert.deepEqual(
     JSON.parse(JSON.stringify(needs.nextRunFromJob({ kind: "scrum", project: "demo-site", run_at: "2026-12-10T07:10:00Z" }, NOW))),
-    { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
+    { label: "Scrum · demo-site", when: "Thu 12:10 AM MST (in 1d 3h)" },
   );
   assert.equal(needs.nextRunFromJob({ kind: "pr_sync", project: null, run_at: "2026-12-09T03:55:00Z" }, NOW).when, "due now");
   assert.equal(needs.nextRunFromJob(null, NOW), null);
@@ -80,16 +83,16 @@ test("the strip shows approvals, the latest failure, the next run and spend", ()
           decision_id: null, decision_summary: null, crew: "job:scrum", run_id: "r",
           error: "boom", payload: { kind: "scrum", attempt: 3, max_attempts: 3 },
         },
-        nextRun: { label: "Scrum · demo-site", when: "Thu 07:10 UTC (in 1d 3h)" },
+        nextRun: { label: "Scrum · demo-site", when: "Thu 12:10 AM MST (in 1d 3h)" },
       },
-      cost: { week_to_date_usd: 1.25, week_cap_usd: 25 },
     }),
   );
-  assert.match(html, /Sprint 7 proposal for demo-site/);
+  // The summary lives on the pinned card; the strip only points at it.
+  assert.doesNotMatch(html, /Sprint 7 proposal for demo-site/);
+  assert.match(html, /href="#pending-decision"/);
   assert.match(html, /Scrum for demo-site FAILED, out of retries/);
   assert.match(html, /href="\/hq\/crew#jobs"/);
-  assert.match(html, /Thu 07:10 UTC/);
-  assert.match(html, /\$1\.25/);
+  assert.match(html, /Thu 12:10 AM MST/);
 });
 
 test("an all-clear strip says so instead of rendering blanks", () => {
@@ -100,15 +103,23 @@ test("an all-clear strip says so instead of rendering blanks", () => {
     }),
   );
   assert.match(html, /Nothing waiting on you/);
-  assert.match(html, /No failures in the last 48 hours/);
+  assert.match(html, /No unrecovered failures in the last 48 hours/);
   assert.match(html, /Nothing scheduled right now/);
 });
 
-test("Home leads with the strip, then activity; the crew roster folds away", () => {
+test("Home reads as one feed: digest, pinned decision, events, then the rest", () => {
   const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
-  const order = ["<NeedsYouStrip", 'id="activity"', "<details", "<Floor"].map((s) => home.indexOf(s));
+  const order = ["<AwayDigest", "<PendingDecisions", 'id="activity"', "{!alerting && needsStrip}", "<details", "<Floor"]
+    .map((s) => home.indexOf(s));
   assert.ok(order.every((i) => i > 0), "all sections present");
-  assert.deepEqual([...order].sort((a, b) => a - b), order, "strip, activity, then the folded roster");
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+});
+
+test("nothing in the feed is repeated in the sidebar", () => {
+  const sidebar = fs.readFileSync(path.join(__dirname, "../components/sidebar/Sidebar.tsx"), "utf8");
+  assert.doesNotMatch(sidebar, /GuidancePanel|QuestionsInbox/);
+  const card = fs.readFileSync(path.join(__dirname, "../components/home/InstructionsCard.tsx"), "utf8");
+  assert.doesNotMatch(card, /summary|plan_items/);
 });
 
 test("the guidance box grows with the instruction", () => {
@@ -147,8 +158,100 @@ test("the strip links waiting questions to the inbox", () => {
       cost: { week_to_date_usd: 0, week_cap_usd: 25 },
     }),
   );
-  assert.match(html, /href="\/hq\/crew#questions"/);
+  // #287 part D: a tenant owner answers on the Decisions page.
+  assert.match(html, /href="\/hq\/decisions#questions"/);
   assert.match(html, /2 questions/);
-  const inbox = fs.readFileSync(path.join(__dirname, "../components/crew/QuestionsInbox.tsx"), "utf8");
+  const inbox = fs.readFileSync(path.join(__dirname, "../components/decisions/CrewQuestions.tsx"), "utf8");
   assert.match(inbox, /id="questions"/);
+});
+
+test("Home says when owner emails are failing, until one gets through", () => {
+  const base = {
+    pending: [], pendingTotal: 0, latestFailure: null, nextRun: null,
+    questions: { total: 0, next: null, dropped: 0 },
+  };
+  const failing = { summary: "Sprint 8 proposal for demo-site", at: "2026-12-08T05:00:00Z", detail: null };
+  const tenantHtml = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, { data: { ...base, emailFailing: failing }, cost: { week_to_date_usd: 0, week_cap_usd: 25 } }),
+  );
+  assert.match(tenantHtml, /Emails aren(&#x27;|')t reaching you/);
+  assert.match(tenantHtml, /Sprint 8 proposal for demo-site/);
+  assert.match(tenantHtml, /href="\/hq\/decisions"/);
+  assert.doesNotMatch(tenantHtml, /SMTP/);
+
+  const founderHtml = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...base, emailFailing: { ...failing, detail: "SMTP login dropped on 465 and 587" } },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(founderHtml, /SMTP login dropped on 465 and 587/);
+
+  const clear = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, { data: { ...base, emailFailing: null }, cost: { week_to_date_usd: 0, week_cap_usd: 25 } }));
+  assert.doesNotMatch(clear, /Emails aren/);
+});
+
+test("a decided proposal's failed email is no longer the latest failure (#312)", async () => {
+  const seen = [];
+  const db = (strings, ...values) => {
+    seen.push({ text: strings.join("?"), values });
+    const p = Promise.resolve([]);
+    return p;
+  };
+  await needs.loadNeedsYou(db, "tenant-a", false, NOW);
+  const failure = seen.find((q) => /FROM activity_log al/.test(q.text));
+  assert.ok(failure, "the latest-failure query ran");
+  assert.match(failure.text, /al\.event = 'notification_failed'/);
+  assert.match(failure.text, /d\.status <> 'pending'/);
+  // The events, the job-recovery lookup (#415) and the decision lookup all stay
+  // inside the tenant.
+  assert.equal((failure.text.match(/tenant_id = \?::uuid/g) || []).length, 3);
+  assert.deepEqual(failure.values.filter((v) => v === "tenant-a").length, 3);
+});
+
+test("the pinned card shows the plan, its origin tags and both actions", () => {
+  const card = load("components/home/PendingDecisions.tsx", {
+    "next/link": { __esModule: true, default: Link },
+    "next/navigation": { useRouter: () => ({ refresh() {} }) },
+    "@tanstack/react-query": {
+      useQuery: ({ initialData }) => ({ data: initialData }),
+      useMutation: () => ({ isPending: false, isSuccess: false, isError: false, mutate() {} }),
+    },
+    "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", { "./schemas": load("lib/schemas.ts") }),
+  });
+  const item = {
+    decision_id: "d7", project: "demo-site", summary: "Sprint 7 proposal for demo-site",
+    sprint_number: 7, risk: "low", created_at: NOW.toISOString(),
+    plan_items: [{ title: "Add CI", origin: "instruction" }, { title: "Fix typo", origin: "crew" }],
+  };
+  const render = (items, total) =>
+    renderToStaticMarkup(
+      React.createElement(card.PendingDecisions, { items, total, initialHeadline: { pending_approvals: total } }),
+    );
+  const html = render([item], 2);
+  for (const text of ["Sprint 7 proposal", "your instruction", "crew found", "Approve", "Reject", "more waiting"]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.match(html, /id="pending-decision"/);
+  assert.equal(render([], 0), "");
+});
+
+test("a failure settled by the owner's decision is mentioned, not hidden as 'no failures' (#410)", () => {
+  const data = { pending: [], pendingTotal: 0, latestFailure: null, nextRun: null };
+  const html = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...data, settledFailures: 2 },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(html, /No open failures/);
+  assert.match(html, /2 owner-email failures were logged/);
+  assert.doesNotMatch(html, /No unrecovered failures in the last 48 hours/);
+  const one = renderToStaticMarkup(
+    React.createElement(strip.NeedsYouStrip, {
+      data: { ...data, settledFailures: 1 },
+      cost: { week_to_date_usd: 0, week_cap_usd: 25 },
+    }),
+  );
+  assert.match(one, /1 owner-email failure was logged/);
 });

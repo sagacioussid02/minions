@@ -13,7 +13,9 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 test("guessed console URLs redirect instead of 404ing (#235)", () => {
   assert.match(read("app/hq/pods/page.tsx"), /redirect\("\/hq#pods"\)/);
   assert.match(read("app/hq/activity/page.tsx"), /redirect\("\/hq"\)/);
-  assert.match(read("app/hq/projects/[slug]/page.tsx"), /redirect\("\/hq\/sprint"\)/);
+  // project-direction A3: the project page is real now; an unknown name gets
+  // a "No project found" page, not a 404.
+  assert.match(read("app/hq/projects/[slug]/page.tsx"), /No project found/);
   // Found by this audit: the stage transcript breadcrumb links /hq/stage.
   assert.match(read("app/hq/stage/page.tsx"), /redirect\("\/hq\/meetings"\)/);
 });

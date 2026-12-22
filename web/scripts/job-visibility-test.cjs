@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Epic #212, WS5: HQ shows tenant next runs and job history from the queue.
 const assert = require("node:assert/strict");
@@ -25,6 +26,7 @@ function load(file, imports = {}) {
 
 const json = (p) => ({ __esModule: true, default: require(p) });
 const cron = load("lib/cron-schedule.ts", {
+  "./time-format": load("lib/time-format.ts"),
   "../../src/minions/scheduled/ritual_schedules.json": json("../../src/minions/scheduled/ritual_schedules.json"),
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
@@ -49,7 +51,7 @@ function job(overrides = {}) {
 
 test("a pending job is the next run, with its real time", () => {
   const s = q.ritualStateFromRow({ project: "p", status: "pending", run_at: new Date("2026-12-09T14:00:00Z"), pending_sprint: null }, "scrum");
-  assert.equal(q.describeRitualState(s, NOW), "Wed 14:00 UTC (in 1d 2h)");
+  assert.equal(q.describeRitualState(s, NOW), "Wed 7:00 AM MST (in 1d 2h)");
 });
 
 test("a running job reads as running now", () => {
@@ -219,7 +221,7 @@ test("incidents render for the operator in plain words (#274)", () => {
   );
   assert.equal(
     renderer.describe({ ...base, event: "incident_resolved", payload: { summary, resolution: "stopped_occurring" } }),
-    `Incident resolved (stopped happening, no fix merged): ${summary}`,
+    `Stopped on its own: ${summary}`,
   );
 });
 
@@ -228,4 +230,35 @@ test("incidents render for the operator in plain words (#274)", () => {
 test("the tenant-scoping check covers the jobs table", () => {
   const check = fs.readFileSync(path.join(__dirname, "check-tenant-scoping.mjs"), "utf8");
   assert.match(check, /"jobs"/);
+});
+
+// ---- a proposal filed but its owner email failed ------------------------------
+
+test("a succeeded job whose owner email failed is not filed as plain success", () => {
+  const j = job({ outcome: "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed" });
+  assert.equal(q.emailFailed(j), true);
+  assert.equal(q.jobStatusKey(j), "email_failed");
+  const note = q.jobNote(j);
+  assert.equal(note.isError, true);
+  assert.match(note.text, /^submitted proposal d1, but the owner email failed: nobody was told/);
+  assert.equal(note.detail, "owner notification FAILED: Connection unexpectedly closed");
+  assert.equal(q.jobStatusKey(job({ outcome: "submitted proposal d1" })), "succeeded");
+});
+
+test("the jobs panel badges an email failure and offers it as a filter", () => {
+  const j = job({ outcome: "submitted proposal d1; owner notification FAILED: boom" });
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs: [j], now: NOW }));
+  assert.match(html, /Succeeded · email failed/);
+  assert.match(html, /Email failed/);
+});
+
+test("a blocked first planning slot shows the analysis reason rather than a next-run date", () => {
+  const reason = "waiting for the initial repo analysis to finish";
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, {
+    jobs: [job({ status: "pending", attempts: 0, run_at: "2026-12-15T11:00:00.000Z" })],
+    planningWait: { "demo-site": reason },
+    now: NOW,
+  }));
+  assert.match(html, /waiting for the initial repo analysis to finish/);
+  assert.doesNotMatch(html, /Next run:|2026-12-15T11:00:00.000Z/);
 });

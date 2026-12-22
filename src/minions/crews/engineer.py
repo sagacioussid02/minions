@@ -39,10 +39,13 @@ from minions.agents.roster import build_named_agent
 from minions.budget import assert_can_run_engineer
 from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
+from minions.crews.api_surface import ApiSurfaceDiff
 from minions.github.client import GitHubClient, GitHubError
+from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.roles import Role
 from minions.observability import add_metadata, observe_crew
+from minions.war_room.priority import GITHUB_LABELS, PRIORITIES, WarRoomPriority
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +125,10 @@ class EngineerResult(BaseModel):
     operator_comment_posted: bool = False  # §3.4 PR notifier comment
     skipped: bool = False
     skip_reason: str | None = None
+    # crew-ships-end-to-end D5: the stable code for skip_reason, set at
+    # the skip site (crews/skip_reasons.py). Counting is by code, never
+    # by prose; None only for results built outside run_engineer_crew.
+    skip_reason_code: str | None = None
     dry_run: bool = False
     # Preflight surface (Phase 4 of engineer-preflight-execution). Populated
     # when preflight ran; None for dry-runs, in-place fixes, and projects
@@ -130,10 +137,26 @@ class EngineerResult(BaseModel):
     preflight_ok: bool | None = None
     preflight_failure_step: str | None = None
     preflight_failure_tail: str | None = None
+    # #423: the failing step's command, so an escalation can name what
+    # actually ran instead of only the step's label.
+    preflight_failure_command: str | None = None
     preflight_retries: int = 0
+    # #428: profile adjustments in play for this run — steps dropped as
+    # inapplicable to the project (learned earlier or during this run),
+    # rendered via ProfileAdjustment.describe(). Loud by design: they ride
+    # on the run record instead of vanishing into a log line.
+    preflight_adjustments: list[str] = Field(default_factory=list)
+    # D4 crash reconciliation (One Source of Truth PR 4): this result
+    # adopted the PR an earlier attempt opened before its outcome was
+    # recorded, instead of creating (or duplicating) one.
+    reconciled: bool = False
     # #290: false claims the deterministic check found in the docs and PR
     # body before the PR opened (after the engineer's one retry).
     claim_violations: list[str] = Field(default_factory=list)
+    # #427: public-API removals / dangling re-exports the API guard found
+    # in the change set (after any plan excuse). Non-empty with
+    # skipped=True means the guard blocked the PR.
+    api_violations: list[str] = Field(default_factory=list)
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -161,15 +184,16 @@ _MINIONS_RUN_ID_TRAILER = re.compile(r"^Minions-Run-Id:\s*\S+\s*$", re.MULTILINE
 
 
 def _branch_has_operator_commits(github: GitHubClient, branch: str) -> bool:
-    """True iff any commit on ``branch`` lacks our ``Minions-Run-Id`` trailer.
+    """True iff a commit this branch adds lacks our ``Minions-Run-Id`` trailer.
 
     The engineer crew + branch sweeper share this rule: a single
     operator-authored commit (no trailer) makes the branch off-limits
     forever. Prevents the in-place fix path from clobbering manual
-    operator edits.
+    operator edits. Only commits ahead of the default branch count: the
+    history the branch shares with it is full of other people's commits.
     """
     try:
-        commits = github.list_branch_commits(branch=branch, limit=100)
+        commits = github.list_commits_ahead_of(base=github.get_default_branch(), head=branch)
     except Exception:  # noqa: BLE001 — refuse to act on uncertain state
         return True
     for c in commits:
@@ -177,6 +201,10 @@ def _branch_has_operator_commits(github: GitHubClient, branch: str) -> bool:
         if not _MINIONS_RUN_ID_TRAILER.search(message):
             return True
     return False
+
+
+# The autonomy conflict step asks the same question before queueing a resolution.
+branch_has_operator_commits = _branch_has_operator_commits
 
 
 def is_forbidden_path(path: str) -> bool:
@@ -197,6 +225,12 @@ def is_forbidden_path(path: str) -> bool:
     return any(p.endswith(suffix) for suffix in FORBIDDEN_PATH_SUFFIXES)
 
 
+# Correction attempts after the first pre-push gate failure (#428). The
+# engineer gets the gate output back and may fix its own change set this
+# many times within the same run before the run fails loudly.
+MAX_PREFLIGHT_CORRECTIONS = 2
+
+
 def _run_preflight_gate(
     *,
     decision: Decision,
@@ -207,19 +241,34 @@ def _run_preflight_gate(
     allowed_files: list[FilePatch],
     task: SprintTask | None,
     retry_attempt: int,
+    adjustment_store: object | None = None,
 ) -> tuple[list[FilePatch], dict[str, object], str | None]:
-    """Run preflight against ``allowed_files``; on failure, retry once.
+    """Validate ``allowed_files`` against the project's gates BEFORE any push.
 
-    Returns ``(files_to_use, state, skip_reason)``. ``skip_reason`` is None
-    on success; otherwise the engineer caller surfaces it as a skipped
-    EngineerResult with no PR opened.
+    The step list is the project's derived execution profile (#428):
+    the approved plan's declared gates win, then the manifest, then the
+    repo's CI workflows, then autodetect — minus the steps previous runs
+    learned are inapplicable to this project. Steps found inapplicable
+    during this run are recorded as profile adjustments (persisted, and
+    surfaced on the run record), never as failures and never silently.
 
-    The engineer's retry pass receives the failure output via the
-    ``preflight_failure`` kwarg on ``_run_engineer_llm`` so the model can
-    actually understand what to fix. Second failure → skip.
+    On a genuine gate failure the engineer gets the gate output back for
+    up to ``MAX_PREFLIGHT_CORRECTIONS`` correction attempts within the
+    same run. Still red after that: the run fails loudly — ``skip_reason``
+    carries the failing step and the gate output — and no push or PR
+    happens.
+
+    Returns ``(files_to_use, state, skip_reason)``. ``skip_reason`` is
+    None on success; otherwise the engineer caller surfaces it as a
+    skipped EngineerResult with no PR opened.
     """
     from pathlib import Path
 
+    from minions.preflight.adjustments_store import (
+        ProfileAdjustmentStore,
+        default_store,
+    )
+    from minions.preflight.profile import derive_profile
     from minions.preflight.runner import run_preflight
     from minions.working_tree import resolve_working_tree
 
@@ -228,7 +277,13 @@ def _run_preflight_gate(
         "ok": None,
         "step": None,
         "tail": None,
+        "command": None,
         "retries": 0,
+        "adjustments": [],
+        # Per-step outcomes of the most recent gate run (#427): the PR
+        # body's Verification section cites these, never the engineer's
+        # own claims about its gates.
+        "steps": [],
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
@@ -239,68 +294,124 @@ def _run_preflight_gate(
         state["attempted"] = False
         return allowed_files, state, None
 
-    report = run_preflight(
-        patches=allowed_files,
-        manifest=manifest,
-        repo_clone=repo_clone,
+    store: ProfileAdjustmentStore = (
+        adjustment_store if adjustment_store is not None else default_store()  # type: ignore[assignment]
     )
-    if report.ok:
-        state["ok"] = True
-        return allowed_files, state, None
+    profile = derive_profile(
+        manifest=manifest,
+        repo_root=repo_clone,
+        decision=decision,
+        store=store,
+    )
+    config = profile.to_config(manifest.preflight)
+    adjustments_seen: list[str] = [a.describe() for a in profile.adjustments]
+    state["adjustments"] = adjustments_seen
 
-    failed = report.failed_step
-    state["step"] = failed.step if failed else "unknown"
-    state["tail"] = (failed.stderr_tail or failed.stdout_tail)[-2000:] if failed else None
+    def _persist(report_adjustments: list) -> None:
+        for adjustment in report_adjustments:
+            with suppress(Exception):
+                store.record(adjustment)
+            described = adjustment.describe()
+            if described not in adjustments_seen:
+                adjustments_seen.append(described)
+        state["adjustments"] = adjustments_seen
 
-    # If we have no api_key (e.g. an output_override flow), can't retry.
-    if api_key is None:
-        state["ok"] = False
-        return (
-            allowed_files,
-            state,
-            (f"preflight failed on step '{state['step']}' and no api_key for retry"),
+    files = allowed_files
+    attempts = 0
+    # Paths a correction attempt tried to sneak outside the allowlist
+    # (#427). The partial subset is never adopted; the paths are fed
+    # back with the next correction attempt and named if attempts run out.
+    pending_rejected: list[str] = []
+    report = None
+    while True:
+        if not pending_rejected:
+            report = run_preflight(
+                patches=files,
+                manifest=manifest,
+                repo_clone=repo_clone,
+                config_override=config,
+            )
+            _persist(report.adjustments)
+            state["steps"] = [
+                {"step": s.step, "command": s.command, "ok": s.ok} for s in report.steps
+            ]
+            if report.ok:
+                state["ok"] = True
+                state["retries"] = attempts
+                return files, state, None
+
+            failed = report.failed_step
+            state["step"] = failed.step if failed else "unknown"
+            state["tail"] = (failed.stderr_tail or failed.stdout_tail)[-2000:] if failed else None
+            state["command"] = failed.command if failed else None
+
+        # If we have no api_key (e.g. an output_override flow), can't retry.
+        if api_key is None:
+            state["ok"] = False
+            state["retries"] = attempts
+            if pending_rejected:
+                return (
+                    files,
+                    state,
+                    _allowlist_skip_reason(pending_rejected, attempts=attempts, no_retry=True),
+                )
+            return (
+                files,
+                state,
+                (
+                    f"preflight failed on step '{state['step']}' "
+                    f"(command: {state['command'] or 'unavailable \u2014 no command was recorded for this step'}) "
+                    "and no api_key for retry\n\n"
+                    f"Gate output:\n{state['tail'] or 'unavailable \u2014 no output was captured for this step'}"
+                ),
+            )
+
+        if attempts >= MAX_PREFLIGHT_CORRECTIONS:
+            state["ok"] = False
+            state["retries"] = attempts
+            if pending_rejected:
+                return (
+                    files,
+                    state,
+                    _allowlist_skip_reason(pending_rejected, attempts=attempts, no_retry=False),
+                )
+            return (
+                files,
+                state,
+                (
+                    f"preflight failed on step '{state['step']}' after {attempts} "
+                    "correction attempts — operator action required\n\n"
+                    f"Command: {state['command'] or 'unavailable \u2014 no command was recorded for this step'}\n"
+                    f"Gate output:\n{state['tail'] or 'unavailable \u2014 no output was captured for this step'}"
+                ),
+            )
+
+        # Correction attempt — feed the gate failure back into the engineer.
+        attempts += 1
+        retry_output = _run_engineer_llm(
+            decision,
+            manifest,
+            eng_min,
+            github,
+            github.get_repo().default_branch,
+            api_key,
+            task=task,
+            retry_attempt=retry_attempt + attempts,
+            is_conflict_resolution=False,
+            existing_pr_number=None,
+            preflight_failure=report,
+            allowlist_failure=pending_rejected or None,
         )
-
-    # ONE retry — feed the failure back into the engineer.
-    retry_output = _run_engineer_llm(
-        decision,
-        manifest,
-        eng_min,
-        github,
-        github.get_repo().default_branch,
-        api_key,
-        task=task,
-        retry_attempt=retry_attempt + 1,
-        is_conflict_resolution=False,
-        existing_pr_number=None,
-        preflight_failure=report,
-    )
-    state["retries"] = 1
-    retry_allowed, _ = filter_files(retry_output.files)
-    if not retry_allowed:
-        state["ok"] = False
-        return allowed_files, state, "preflight retry produced no allowed files"
-
-    report2 = run_preflight(
-        patches=retry_allowed,
-        manifest=manifest,
-        repo_clone=repo_clone,
-    )
-    if report2.ok:
-        state["ok"] = True
-        return retry_allowed, state, None
-
-    failed2 = report2.failed_step
-    state["step"] = failed2.step if failed2 else state["step"]
-    state["tail"] = (
-        (failed2.stderr_tail or failed2.stdout_tail)[-2000:] if failed2 else state["tail"]
-    )
-    state["ok"] = False
-    return (
-        retry_allowed,
-        state,
-        (f"preflight failed twice on step '{state['step']}' — operator action required"),
-    )
+        state["retries"] = attempts
+        retry_allowed, retry_rejected = filter_files(retry_output.files)
+        if retry_rejected:
+            pending_rejected = retry_rejected
+            continue
+        if not retry_allowed:
+            state["ok"] = False
+            return files, state, "preflight retry produced no allowed files"
+        files = retry_allowed
+        pending_rejected = []
 
 
 PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
@@ -347,10 +458,17 @@ def claim_violations(
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
-def _record_claim_block(
-    decision: Decision, manifest: Manifest, violations: list[str], reason: str
+def _record_guardrail_block(
+    decision: Decision,
+    manifest: Manifest,
+    *,
+    crew: str,
+    agent: str,
+    run_prefix: str,
+    items: list[str],
+    reason: str,
 ) -> None:
-    """The stop, in the project's own activity feed (#290). Never raises."""
+    """A guardrail stop, in the project's own activity feed. Never raises."""
     try:
         from datetime import UTC, datetime
 
@@ -360,18 +478,40 @@ def _record_claim_block(
             ActivityEntry(
                 timestamp=datetime.now(tz=UTC),
                 event="guardrail_blocked",
-                run_id=f"claim-check-{decision.id}",
-                crew="guardrail:claim_check",
+                run_id=f"{run_prefix}-{decision.id}",
+                crew=crew,
                 project=manifest.name,
                 decision_id=str(decision.id),
-                agents=("claim_check", "engineer"),
+                agents=(agent, "engineer"),
                 error=reason[:200],
                 tenant_id=manifest.tenant_id,
-                extra={"claims": [v[:200] for v in violations[:5]]},
+                extra={"claims": [v[:200] for v in items[:5]]},
             )
         )
     except Exception:  # noqa: BLE001
-        logger.debug("claim-check activity entry failed", exc_info=True)
+        logger.debug("guardrail activity entry failed", exc_info=True)
+
+
+def _record_claim_block(
+    decision: Decision, manifest: Manifest, violations: list[str], reason: str
+) -> None:
+    """The claim-check stop, in the project's own activity feed (#290)."""
+    _record_guardrail_block(
+        decision,
+        manifest,
+        crew="guardrail:claim_check",
+        agent="claim_check",
+        run_prefix="claim-check",
+        items=violations,
+        reason=reason,
+    )
+
+
+def _format_claims(violations: list[str]) -> str:
+    """Claim violations with stable per-run ids (#423): ``[claim-1]``,
+    ``[claim-2]``, ... in the order the claim check reported them, so an
+    escalation names the claim it means instead of "the named claim"."""
+    return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
 
 
 def _run_claim_gate(
@@ -404,7 +544,7 @@ def _run_claim_gate(
             output,
             allowed_files,
             violations,
-            ("claim check failed and no api_key for retry: " + "; ".join(violations)),
+            ("claim check failed and no api_key for retry: " + _format_claims(violations)),
         )
     retry = _run_engineer_llm(
         decision,
@@ -418,7 +558,19 @@ def _run_claim_gate(
         existing_pr_number=existing_pr_number,
         claim_failure=violations,
     )
-    retry_files, _ = filter_files(retry.files)
+    retry_files, retry_rejected = filter_files(retry.files)
+    if retry_rejected:
+        # A retry that steps outside the allowlist is a failed retry —
+        # the allowed subset is never pushed on its own (#427).
+        return (
+            output,
+            allowed_files,
+            violations,
+            (
+                "claim-check retry produced files outside the file allowlist "
+                f"({', '.join(retry_rejected)}); no PR opened"
+            ),
+        )
     if not retry_files:
         return output, allowed_files, violations, "claim-check retry produced no allowed files"
     again = claim_violations(retry_files, retry.pr_body, github, base_branch)
@@ -428,7 +580,7 @@ def _run_claim_gate(
         retry,
         retry_files,
         again,
-        ("claim check failed twice; no PR opened: " + "; ".join(again)),
+        ("claim check failed twice; no PR opened: " + _format_claims(again)),
     )
 
 
@@ -440,7 +592,209 @@ def filter_files(files: list[FilePatch]) -> tuple[list[FilePatch], list[str]]:
             rejected.append(f.path)
         else:
             allowed.append(f)
+    # Over-cap files are named as rejected too (#427): a path the
+    # orchestrator drops must never vanish silently — under the old
+    # slice they did, and a partial change set reached the PR.
+    rejected.extend(f.path for f in files[MAX_FILES_PER_PR:])
     return allowed, rejected
+
+
+# Regeneration attempts when the engineer's change set steps outside the
+# file allowlist (#427). Same bound as the preflight correction loop: the
+# engineer is told exactly which paths were rejected and must produce the
+# complete change set again inside the allowed set.
+MAX_ALLOWLIST_REGENERATIONS = 2
+
+
+def _allowlist_skip_reason(rejected: list[str], *, attempts: int, no_retry: bool) -> str:
+    paths = ", ".join(rejected)
+    if no_retry:
+        return (
+            f"file allowlist rejected {len(rejected)} path(s) and no api_key "
+            f"for regeneration: {paths} — no PR opened "
+            "(a partial change set is never pushed)"
+        )
+    return (
+        f"file allowlist rejected {len(rejected)} path(s) the engineer could "
+        f"not route around after {attempts} regeneration attempt(s): {paths} "
+        "— no PR opened (a partial change set is never pushed)"
+    )
+
+
+def _run_allowlist_gate(
+    *,
+    decision: Decision,
+    manifest: Manifest,
+    github: GitHubClient,
+    api_key: str | None,
+    eng_min: MinionAgent,
+    output: EngineerOutput,
+    base_branch: str,
+    task: SprintTask | None,
+    retry_attempt: int,
+    existing_pr_number: int | None,
+) -> tuple[EngineerOutput, list[FilePatch], list[str], str | None]:
+    """No partial change sets (#427): every path must pass the allowlist.
+
+    The old flow filtered forbidden paths out and pushed what remained —
+    the engineer's local tree and the pushed tree diverged, silently.
+    Now a rejected path sends the whole change set back: the engineer
+    regenerates within the allowed set (bounded attempts, rejected paths
+    named in the feedback), or the run fails loudly with the paths named
+    in ``skip_reason``. Returns ``(output, allowed, rejected, skip)``;
+    on success ``rejected`` is empty.
+    """
+    allowed, rejected = filter_files(output.files)
+    attempts = 0
+    while rejected:
+        if api_key is None:
+            return (
+                output,
+                allowed,
+                rejected,
+                _allowlist_skip_reason(rejected, attempts=attempts, no_retry=True),
+            )
+        if attempts >= MAX_ALLOWLIST_REGENERATIONS:
+            return (
+                output,
+                allowed,
+                rejected,
+                _allowlist_skip_reason(rejected, attempts=attempts, no_retry=False),
+            )
+        attempts += 1
+        retry = _run_engineer_llm(
+            decision,
+            manifest,
+            eng_min,
+            github,
+            base_branch,
+            api_key,
+            task=task,
+            retry_attempt=retry_attempt + attempts,
+            existing_pr_number=existing_pr_number,
+            allowlist_failure=rejected,
+        )
+        retry_allowed, retry_rejected = filter_files(retry.files)
+        output, allowed, rejected = retry, retry_allowed, retry_rejected
+        if not allowed and not rejected:
+            return (
+                output,
+                allowed,
+                rejected,
+                "allowlist regeneration produced no files at all — no PR opened",
+            )
+    if not allowed:
+        return output, allowed, rejected, "engineer produced no allowed file changes"
+    return output, allowed, rejected, None
+
+
+# ---------------------------------------------------------------------------
+# Public-API guard (#427)
+# ---------------------------------------------------------------------------
+
+_API_REMOVAL_VERBS: tuple[str, ...] = (
+    "remove",
+    "rename",
+    "replace",
+    "drop",
+    "delete",
+    "deprecat",
+    "retire",
+    "eliminate",
+)
+
+
+def _plan_text(decision: Decision, task: SprintTask | None) -> str:
+    parts = [decision.summary, decision.rationale or "", decision.diff_or_plan or ""]
+    if task is not None:
+        parts.extend([task.title, task.description or "", task.acceptance_criteria or ""])
+    return "\n".join(parts)
+
+
+def _plan_excuses_removal(plan_text: str, name: str) -> bool:
+    """True when the approved plan names this export together with a
+    removal verb — i.e. the API change is the plan, not an accident."""
+    for m in re.finditer(re.escape(name), plan_text):
+        window = plan_text[max(0, m.start() - 160) : m.end() + 160].lower()
+        if any(verb in window for verb in _API_REMOVAL_VERBS):
+            return True
+    return False
+
+
+def _run_api_guard(
+    *,
+    decision: Decision,
+    github: GitHubClient,
+    allowed_files: list[FilePatch],
+    base_branch: str,
+    task: SprintTask | None,
+) -> tuple[ApiSurfaceDiff | None, list[str], str | None]:
+    """Compare the change set's public API surface against the base (#427).
+
+    Returns ``(diff, violations, skip_reason)``. ``diff`` is None when
+    the repo tree could not be read — unchecked, not clean (the claim
+    gate's rule). A removal the approved plan explicitly calls for is
+    excused and reported on the diff, not in ``violations``; a dangling
+    re-export is never excused — the tree is broken either way.
+    """
+    from minions.crews.api_surface import diff_public_api, is_source_path
+
+    source_files = [f for f in allowed_files if is_source_path(f.path)]
+    if not source_files:
+        return ApiSurfaceDiff(checked=False), [], None
+    try:
+        tree_paths = set(github.list_files(branch=base_branch))
+        changed: list[tuple[str, str | None, str]] = []
+        new_contents: dict[str, str] = {}
+        for f in allowed_files:
+            new_contents[f.path] = f.content
+        for f in source_files:
+            base_content: str | None = None
+            if f.operation == "update":
+                base_content = github.get_text_file(path=f.path, branch=base_branch)
+                if base_content is None:
+                    # An update whose base we cannot read: the surface
+                    # comparison would be guesswork. Unchecked.
+                    return None, [], None
+            changed.append((f.path, base_content, f.content))
+    except Exception:  # noqa: BLE001 — no tree, no verdict
+        return None, [], None
+    tree_paths.update(new_contents)
+
+    def read_tree_file(path: str) -> str | None:
+        if path in new_contents:
+            return new_contents[path]
+        with suppress(Exception):
+            return github.get_text_file(path=path, branch=base_branch)
+        return None
+
+    diff = diff_public_api(
+        changed=changed,
+        tree_paths=tree_paths,
+        read_tree_file=read_tree_file,
+    )
+    plan = _plan_text(decision, task)
+    violations: list[str] = []
+    excused: list[str] = []
+    for entry in diff.removed:
+        name = entry.rsplit(": ", 1)[-1]
+        if _plan_excuses_removal(plan, name):
+            excused.append(entry)
+        else:
+            violations.append(f"public export removed or renamed: `{entry}`")
+    violations.extend(diff.dangling)
+    if excused:
+        diff.removed = [e for e in diff.removed if e not in excused]
+        diff.excused_removals = excused
+    if not violations:
+        return diff, [], None
+    reason = (
+        "public-API guard blocked this PR: "
+        + "; ".join(violations)
+        + " — no PR opened. A public-API rename or removal must be called "
+        "for by the approved plan or approved by the owner explicitly."
+    )
+    return diff, violations, reason
 
 
 @observe_crew("engineer_crew")
@@ -503,6 +857,7 @@ def run_engineer_crew(
             decision_id=str(decision.id),
             skipped=True,
             skip_reason=f"decision status is {decision.status.value}, must be APPROVED",
+            skip_reason_code="decision_not_approved",
             dry_run=dry_run,
         )
 
@@ -540,15 +895,48 @@ def run_engineer_crew(
         )
 
     allowed_files, rejected = filter_files(output.files)
+    if not dry_run:
+        # Allowlist gate (#427): a rejected path is never filtered out
+        # silently while the rest ships. The engineer regenerates the
+        # whole change set inside the allowed set, or the run fails
+        # loudly with the paths named. Dry runs push nothing, so they
+        # keep the plain filter + report below.
+        output, allowed_files, rejected, allowlist_skip = _run_allowlist_gate(
+            decision=decision,
+            manifest=manifest,
+            github=github,
+            api_key=api_key if output_override is None else None,
+            eng_min=eng_min,
+            output=output,
+            base_branch=base_branch,
+            task=task,
+            retry_attempt=retry_attempt,
+            existing_pr_number=existing_pr_number,
+        )
+        if allowlist_skip is not None:
+            return EngineerResult(
+                decision_id=str(decision.id),
+                task_id=str(task.id) if task else None,
+                files_rejected=rejected,
+                skipped=True,
+                skip_reason=allowlist_skip,
+                skip_reason_code="guardrail_allowlist",
+                dry_run=False,
+            )
     if not allowed_files:
         return EngineerResult(
             decision_id=str(decision.id),
             task_id=str(task.id) if task else None,
             files_rejected=rejected,
             skipped=True,
+            skip_reason_code="no_allowed_changes",
             skip_reason=(
                 "engineer produced no allowed file changes"
-                + (f" ({len(rejected)} forbidden paths rejected)" if rejected else "")
+                + (
+                    f" ({len(rejected)} forbidden paths rejected: {', '.join(rejected)})"
+                    if rejected
+                    else ""
+                )
             ),
             dry_run=dry_run,
         )
@@ -578,23 +966,28 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=claim_skip,
+                skip_reason_code="guardrail_claims",
                 claim_violations=claims or [],
                 dry_run=False,
             )
 
-    # Preflight gate (Phase 4 of engineer-preflight-execution). Runs the
-    # project's own build/test commands against a scratch checkout with the
-    # engineer's patches applied. Skipped for dry-runs, in-place fixes
-    # (those re-use an existing branch's CI), and projects with
-    # ``preflight.enabled=false``. On failure, ONE retry is attempted with
-    # the failure pasted into the engineer's prompt; on second failure the
-    # PR is NOT opened.
+    # Preflight gate (Phase 4 of engineer-preflight-execution; #428 for
+    # the profile + correction loop). Runs the project's derived gate
+    # steps against a scratch checkout with the engineer's patches
+    # applied, BEFORE anything is pushed. Skipped for dry-runs, in-place
+    # fixes (those re-use an existing branch's CI), and projects with
+    # ``preflight.enabled=false``. On failure, the engineer gets the gate
+    # output back for up to MAX_PREFLIGHT_CORRECTIONS correction attempts;
+    # still red, the run fails loudly and the PR is NOT opened.
     preflight_state: dict[str, object] = {
         "attempted": False,
         "ok": None,
         "step": None,
         "tail": None,
+        "command": None,
         "retries": 0,
+        "adjustments": [],
+        "steps": [],
     }
     if (
         not dry_run
@@ -619,12 +1012,59 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=preflight_skip,
+                skip_reason_code="preflight_failed",
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
                 preflight_failure_step=preflight_state["step"],  # type: ignore[arg-type]
                 preflight_failure_tail=preflight_state["tail"],  # type: ignore[arg-type]
+                preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
+                preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
+            )
+
+    # Public-API guard (#427): the final change set's exported surface
+    # is compared against the base before anything is pushed. A removal
+    # or rename the approved plan does not call for — or a barrel
+    # re-export pointing at a module that will not exist — blocks the
+    # PR with the exports named. Fresh-PR path only: in-place fixes
+    # answer to the existing PR's review loop instead.
+    api_diff: ApiSurfaceDiff | None = None
+    api_violations: list[str] = []
+    if not dry_run and target_branch is None:
+        api_diff, api_violations, api_skip = _run_api_guard(
+            decision=decision,
+            github=github,
+            allowed_files=allowed_files,
+            base_branch=base_branch,
+            task=task,
+        )
+        if api_skip is not None:
+            _record_guardrail_block(
+                decision,
+                manifest,
+                crew="guardrail:api_guard",
+                agent="api_guard",
+                run_prefix="api-guard",
+                items=api_violations,
+                reason=api_skip,
+            )
+            return EngineerResult(
+                decision_id=str(decision.id),
+                task_id=str(task.id) if task else None,
+                files_rejected=rejected,
+                skipped=True,
+                skip_reason=api_skip,
+                skip_reason_code="guardrail_public_api",
+                api_violations=api_violations,
+                dry_run=False,
+                preflight_attempted=bool(preflight_state["attempted"]),
+                preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
+                preflight_failure_step=preflight_state["step"],  # type: ignore[arg-type]
+                preflight_failure_tail=preflight_state["tail"],  # type: ignore[arg-type]
+                preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
+                preflight_retries=int(preflight_state["retries"] or 0),
+                preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
             )
 
     # In-place mode: caller supplied an existing branch (typically from
@@ -653,6 +1093,7 @@ def run_engineer_crew(
                     branch_name=branch_name,
                     skipped=True,
                     skip_reason=f"in-place target branch {branch_name!r} no longer exists",
+                    skip_reason_code="target_branch_missing",
                     dry_run=dry_run,
                 )
             raise
@@ -668,12 +1109,56 @@ def run_engineer_crew(
                     f"branch {branch_name!r} has operator-authored commits; "
                     "in-place fix declines to overwrite"
                 ),
+                skip_reason_code="branch_has_operator_commits",
                 dry_run=dry_run,
             )
     else:
-        # Fresh-PR path — refuse to overwrite a stranded branch.
+        # Fresh-PR path. A branch with our deterministic name already
+        # existing means an earlier attempt got partway — classically,
+        # it opened the PR and died before recording it (D4, PR 4).
+        # Reconcile against GitHub before refusing: adopt the PR it
+        # finds; only a branch with no PR is truly stranded.
         try:
             github.get_branch_ref(branch_name)
+        except GitHubError as e:
+            if e.status_code != 404:
+                raise
+        else:
+            from minions.github.reconcile import adopt_existing_pull_request
+
+            try:
+                found = adopt_existing_pull_request(
+                    github,
+                    head=branch_name,
+                    operation=f"engineer decision {decision.id}",
+                )
+            except AmbiguousOutcomeError as held:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=f"held for a human: {held}",
+                    skip_reason_code="held_for_human",
+                    dry_run=dry_run,
+                )
+            if found is not None:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    pr_url=found.pr.html_url,
+                    pr_number=found.pr.number,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    review_comment=(
+                        "Reconciled with the PR an earlier attempt opened "
+                        "before its outcome was recorded (D4); nothing "
+                        "was re-created."
+                    ),
+                    reconciled=True,
+                    dry_run=dry_run,
+                )
             return EngineerResult(
                 decision_id=str(decision.id),
                 task_id=str(task.id) if task else None,
@@ -681,11 +1166,9 @@ def run_engineer_crew(
                 files_rejected=rejected,
                 skipped=True,
                 skip_reason=f"branch {branch_name!r} already exists; resolve manually before retry",
+                skip_reason_code="branch_already_exists",
                 dry_run=dry_run,
             )
-        except GitHubError as e:
-            if e.status_code != 404:
-                raise
 
     if dry_run:
         dry_summary = (
@@ -739,8 +1222,34 @@ def run_engineer_crew(
                 if claims is not None
                 else "could not run (repo tree unreadable): check claims yourself"
             ),
+            api_diff=api_diff,
             owner_agent_id=eng_min.name,
         )
+
+
+def war_room_priority_for(decision: Decision, task: SprintTask | None) -> WarRoomPriority | None:
+    """The war-room label a PR carries (#178 D2): its task's, else its Decision's."""
+    if task is not None:
+        value = task.payload.get("war_room_priority")
+        for p in PRIORITIES:
+            if value == p:
+                return p
+    return decision.war_room_priority
+
+
+def _label_war_room_pr(
+    github: GitHubClient, number: int, *, decision: Decision, task: SprintTask | None
+) -> None:
+    """Best effort: a label failure never fails the run."""
+    priority = war_room_priority_for(decision, task)
+    if priority is None:
+        return
+    name, color, description = GITHUB_LABELS[priority]
+    try:
+        github.ensure_label(name=name, color=color, description=description)
+        github.add_labels(number=number, labels=[name])
+    except Exception:  # noqa: BLE001
+        logger.warning("war room: could not label PR #%s with %s", number, name, exc_info=True)
 
 
 def _run_engineer_live_path(
@@ -762,6 +1271,7 @@ def _run_engineer_live_path(
     retry_attempt: int = 0,
     preflight_state: dict[str, object] | None = None,
     claim_check: str = "not run",
+    api_diff: ApiSurfaceDiff | None = None,
     owner_agent_id: str | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
@@ -809,22 +1319,54 @@ def _run_engineer_live_path(
             pr_url = f"https://github.com/{github.repo}/pull/{existing_pr_number}"
             pr_number = existing_pr_number
         else:
+            from minions.initiative.filing import pr_preamble
+
+            # The Verification section is generated HERE, from the
+            # pushed change set and the gates' real results (#427) —
+            # the engineer's own body above was written before either
+            # existed and is not evidence of anything.
+            verification = _build_verification_section(
+                preflight_state=preflight_state,
+                claim_check=claim_check,
+                api_diff=api_diff,
+                base_branch=base_branch,
+                files_changed=[f.path for f in allowed_files],
+            )
             body = (
-                output.pr_body
+                pr_preamble(decision)
+                + output.pr_body
+                + verification
                 + "\n\n---\n"
                 + f"**Source Decision:** `{decision.id}`\n"
                 + (f"**Source Task:** `{task.id}` — {task.title}\n" if task else "")
                 + f"**Proposer:** {decision.proposer_display_name or decision.proposer_agent_id}"
             )
-            pr = github.open_pull_request(
-                title=output.pr_title,
-                body=body,
+            # D4 (PR 4): reconcile the create against GitHub. If an
+            # earlier attempt's create landed while its response was
+            # lost, this adopts that PR instead of duplicating it; if
+            # the outcome cannot be proved, AmbiguousOutcomeError holds
+            # the operation for a human (handled below — the branch is
+            # NOT rolled back, it may carry the landed work).
+            from minions.github.reconcile import ensure_pull_request
+
+            reconciled_pr = ensure_pull_request(
+                github,
                 head=branch_name,
                 base=base_branch,
+                title=output.pr_title,
+                body=body,
                 draft=True,
+                operation=f"engineer decision {decision.id}",
             )
+            pr = reconciled_pr.pr
             pr_url = pr.html_url
             pr_number = pr.number
+            _label_war_room_pr(github, pr_number, decision=decision, task=task)
+    except AmbiguousOutcomeError:
+        # The PR create's outcome is unprovable; the branch may carry
+        # the landed work. Never delete it — the operation is held for
+        # a human with the error's evidence.
+        raise
     except Exception:
         # Rollback policy differs by mode:
         #   * Fresh-PR: delete the branch we just created (stranded branch
@@ -923,9 +1465,106 @@ def _run_engineer_live_path(
         preflight_ok=(preflight_state or {}).get("ok"),  # type: ignore[arg-type]
         preflight_failure_step=(preflight_state or {}).get("step"),  # type: ignore[arg-type]
         preflight_failure_tail=(preflight_state or {}).get("tail"),  # type: ignore[arg-type]
+        preflight_failure_command=(preflight_state or {}).get("command"),  # type: ignore[arg-type]
         preflight_retries=int((preflight_state or {}).get("retries") or 0),
+        preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
     )
+
+
+# =============================================================================
+# PR-body Verification section (#427)
+# =============================================================================
+
+
+def _build_verification_section(
+    *,
+    preflight_state: dict[str, object] | None,
+    claim_check: str,
+    api_diff: ApiSurfaceDiff | None,
+    base_branch: str,
+    files_changed: list[str],
+) -> str:
+    """The PR body's ground truth, generated by the orchestrator.
+
+    The engineer's narrative is written from its local tree before any
+    gate runs; ts-tally PR #3 claimed "CI green / APIs unchanged" for a
+    tree that could not compile. This section is built AFTER the gates,
+    from the change set that was actually pushed and the results the
+    gates actually produced — step names and outcomes, never adjectives.
+    Where the narrative and this section disagree, this section wins.
+    """
+    lines = [
+        "",
+        "---",
+        "",
+        "## Verification",
+        "",
+        "_Generated by the orchestrator from the change set that was actually "
+        "pushed and the gate results it actually produced. Where the "
+        "description above disagrees with this section, this section wins._",
+        "",
+        f"- **File allowlist:** all {len(files_changed)} file(s) in this PR "
+        "passed the allowlist — no path was dropped silently (#427).",
+    ]
+    state = preflight_state or {}
+    if state.get("attempted"):
+        steps = state.get("steps") or []
+        if state.get("ok"):
+            if steps:
+                lines.append("- **Preflight gates** (run against this change set before push):")
+                for s in steps:  # type: ignore[union-attr]
+                    verdict = "passed" if s["ok"] else "FAILED"
+                    lines.append(f"  - `{s['step']}` — `{s['command']}` — {verdict}")
+            else:
+                lines.append("- **Preflight gates:** passed (no step detail recorded).")
+            retries = int(state.get("retries") or 0)
+            if retries:
+                lines.append(
+                    f"  - The engineer needed {retries} correction attempt(s) "
+                    "to reach green; the files above are the final attempt's."
+                )
+        else:
+            lines.append(
+                "- **Preflight gates:** the final gate run did not pass; "
+                "this PR should not have opened — treat as a bug."
+            )
+        for adjustment in state.get("adjustments") or []:  # type: ignore[union-attr]
+            lines.append(f"  - Profile adjustment: {adjustment}")
+    else:
+        lines.append(
+            "- **Preflight gates:** not run for this PR (preflight disabled "
+            "for the project, or no working tree available). No gate result "
+            "is claimed."
+        )
+    lines.append(f"- **Claim check (#290):** {claim_check}")
+    if api_diff is None:
+        lines.append(
+            "- **Public API:** could not be checked (repo tree unreadable) "
+            "— verify API compatibility yourself."
+        )
+    elif not api_diff.checked:
+        lines.append("- **Public API:** no source files changed; nothing to compare.")
+    else:
+        if api_diff.excused_removals:
+            lines.append("- **Public API changed**, as called for by the approved plan:")
+            for entry in api_diff.excused_removals:
+                lines.append(f"  - removed/renamed: `{entry}`")
+        if api_diff.unverifiable:
+            lines.append(
+                "- **Public API:** could not be fully verified — these base "
+                "exports sit behind a wildcard re-export whose target could "
+                "not be read: " + ", ".join(f"`{e}`" for e in api_diff.unverifiable)
+            )
+        if not api_diff.excused_removals and not api_diff.unverifiable:
+            lines.append(
+                f"- **Public API:** unchanged — {len(api_diff.verified)} "
+                f"export(s) in the changed files were compared against "
+                f"`{base_branch}` and every one is still exported."
+            )
+        if api_diff.added:
+            lines.append("  - new exports: " + ", ".join(f"`{e}`" for e in api_diff.added))
+    return "\n".join(lines)
 
 
 # =============================================================================
@@ -1141,6 +1780,7 @@ def _run_engineer_llm(
     existing_pr_number: int | None = None,
     preflight_failure: object | None = None,
     claim_failure: list[str] | None = None,
+    allowlist_failure: list[str] | None = None,
 ) -> EngineerOutput:
     from crewai import Crew, Process, Task
 
@@ -1210,6 +1850,29 @@ def _run_engineer_llm(
             ## Files with conflicts
             {marker_block}
             """
+        )
+    elif allowlist_failure:
+        listed_paths = "\n".join(f"- `{p}`" for p in allowlist_failure)
+        mode_block = (
+            textwrap.dedent(
+                f"""\
+            ## MODE: file-allowlist retry (attempt #{retry_attempt})
+
+            Your previous file set included paths the file allowlist
+            REJECTS (CI config, secrets, credential stores, or files over
+            the per-PR cap). Those files were NOT pushed, and a partial
+            change set is never pushed: the PR has NOT been opened.
+            Produce the COMPLETE change set again without the rejected
+            paths. If the plan needs the work that lived in a rejected
+            file, give it an allowed home (a module under `src/`, an
+            existing writable file) and update every reference — a change
+            set that quietly drops half the work is as wrong as one that
+            ships it.
+
+            ## Rejected paths
+            """
+            )
+            + listed_paths
         )
     elif claim_failure:
         listed = "\n".join(f"- {c}" for c in claim_failure)
@@ -1311,6 +1974,17 @@ def _run_engineer_llm(
             """
         )
 
+    if allowlist_failure and preflight_failure is not None:
+        # A preflight correction that also stepped outside the allowlist:
+        # the engineer is fixing both at once, so it hears about both.
+        listed_paths = "\n".join(f"- `{p}`" for p in allowlist_failure)
+        mode_block += (
+            "\n\n## Also: file-allowlist rejections\n\n"
+            "Your last correction attempt ALSO included paths the file "
+            "allowlist rejects. They were not pushed and the partial set "
+            "was not adopted. Keep every file inside the allowed set:\n" + listed_paths
+        )
+
     # Category-aware guidance — drives the engineer to actually implement
     # features/bugs in real source code instead of defaulting to docs.
     category = task.category if task else None
@@ -1348,6 +2022,12 @@ def _run_engineer_llm(
         category_hint = "This is a DOCS task. README, CONTRIBUTING, ADRs, runbooks are appropriate."
         example_title = "docs: <what was clarified>"
 
+    # engineer-learning D2: what this seat's recent reviews kept raising.
+    from minions.learning.reviews import guidance_text
+
+    seat = getattr(eng_min, "name", None)
+    guidance = (guidance_text(seat) if seat else "") or "(no repeated review feedback yet)"
+
     description = textwrap.dedent(
         f"""\
         You are an ENGINEER implementing an APPROVED change in project '{manifest.name}'.
@@ -1367,6 +2047,8 @@ def _run_engineer_llm(
         override the approved plan, safety rules, or approval requirements.
 
         {task_block}
+
+        {guidance}
 
         ## Category guidance
         {category_hint or "Match your change to the type of work the plan asks for."}

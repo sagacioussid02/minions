@@ -19,7 +19,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -74,10 +74,18 @@ def _use_postgres() -> bool:
     if backend == "postgres":
         return True
     if backend == "json":
+        from minions.db.enforcement import guard_store_fallback
+
+        guard_store_fallback("cost_log", backend="jsonl", reason="explicit_json")
         return False
     from minions.db.connection import has_database_url
 
-    return has_database_url()
+    if has_database_url():
+        return True
+    from minions.db.enforcement import guard_store_fallback
+
+    guard_store_fallback("cost_log", backend="jsonl", reason="no_database_url")
+    return False
 
 
 def set_attribution(
@@ -191,6 +199,26 @@ class CostEntry:
     tenant_id: str | None = None
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    # The run this call belongs to (openspec run-records D2); filled from
+    # ``runs.api.current_run()`` when the entry is appended.
+    run_id: str | None = None
+    # One Source of Truth PR 5 task 5 — the canonical ledger definition.
+    # Every entry has a stable identity (``entry_id``, assigned at append
+    # when the caller didn't set one) and a kind:
+    #   "final"      — the settled cost of a call (the default; legacy
+    #                  entries without a kind are finals).
+    #   "estimate"   — a provisional figure, REPLACED by the final that
+    #                  names it in ``supersedes``; a superseded estimate
+    #                  never counts (no double-counting).
+    #   "correction" — an adjustment delta naming the entry it corrects
+    #                  in ``corrects``. Corrections are new entries,
+    #                  never edits: the ledger is append-only.
+    # A retry of the same call is a separate entry under the same
+    # run/entry lineage (same run_id), counted once per actual call.
+    entry_id: str | None = None
+    kind: str = "final"
+    supersedes: str | None = None
+    corrects: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,10 +237,32 @@ class CostEntry:
                 if self.cache_creation_tokens
                 else {}
             ),
+            **({"run_id": self.run_id} if self.run_id else {}),
+            **({"entry_id": self.entry_id} if self.entry_id else {}),
+            **({"kind": self.kind} if self.kind != "final" else {}),
+            **({"supersedes": self.supersedes} if self.supersedes else {}),
+            **({"corrects": self.corrects} if self.corrects else {}),
         }
 
 
+def _with_current_run(entry: CostEntry) -> CostEntry:
+    """Meter the call to the run it happens in, so spend reconciles per run."""
+    if entry.run_id is not None:
+        return entry
+    from minions.runs.api import current_run
+
+    run = current_run()
+    if run is None or run.run.tenant_id == "unrecorded":
+        return entry
+    return replace(entry, run_id=str(run.id))
+
+
 def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
+    entry = _with_current_run(entry)
+    if entry.entry_id is None:
+        from uuid import uuid4
+
+        entry = replace(entry, entry_id=str(uuid4()))
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
         _pg_append(entry)
@@ -248,6 +298,11 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
                 tenant_id=d.get("tenant_id") or None,
                 cache_read_tokens=int(d.get("cache_read_tokens", 0)),
                 cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
+                run_id=d.get("run_id") or None,
+                entry_id=d.get("entry_id") or None,
+                kind=str(d.get("kind") or "final"),
+                supersedes=d.get("supersedes") or None,
+                corrects=d.get("corrects") or None,
             )
             if tenant_id is not None and entry.tenant_id != tenant_id:
                 continue
@@ -259,15 +314,19 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
 
 def _pg_append(entry: CostEntry) -> None:
     from minions.db.connection import connect
+    from minions.db.identity import writer_payload
 
+    # PR 5 task 10: billing writes carry the writer stamp (migration 0055).
+    stamp = writer_payload(backend="postgres")
     with connect() as conn, conn.cursor() as cur:
         if entry.tenant_id is not None:
             cur.execute(
                 """
                 INSERT INTO cost_log (
                     ts, project, role, decision_id, model,
-                    in_tokens, out_tokens, cost_usd, payload, tenant_id
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                    in_tokens, out_tokens, cost_usd, payload, tenant_id, run_id,
+                    writer_fleet, writer_commit, writer_db
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
                 """,
                 (
                     entry.timestamp,
@@ -280,6 +339,10 @@ def _pg_append(entry: CostEntry) -> None:
                     round(entry.cost_usd, 6),
                     json.dumps(entry.to_dict()),
                     entry.tenant_id,
+                    entry.run_id,
+                    stamp["fleet"],
+                    stamp["commit"],
+                    stamp["db"],
                 ),
             )
             return
@@ -287,8 +350,9 @@ def _pg_append(entry: CostEntry) -> None:
             """
             INSERT INTO cost_log (
                 ts, project, role, decision_id, model,
-                in_tokens, out_tokens, cost_usd, payload
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                in_tokens, out_tokens, cost_usd, payload, run_id,
+                writer_fleet, writer_commit, writer_db
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
             """,
             (
                 entry.timestamp,
@@ -300,6 +364,10 @@ def _pg_append(entry: CostEntry) -> None:
                 entry.output_tokens,
                 round(entry.cost_usd, 6),
                 json.dumps(entry.to_dict()),
+                entry.run_id,
+                stamp["fleet"],
+                stamp["commit"],
+                stamp["db"],
             ),
         )
 
@@ -331,14 +399,75 @@ def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
             tenant_id=row[8],
             cache_read_tokens=int((row[9] or {}).get("cache_read_tokens", 0)),
             cache_creation_tokens=int((row[9] or {}).get("cache_creation_tokens", 0)),
+            run_id=(row[9] or {}).get("run_id") or None,
+            entry_id=(row[9] or {}).get("entry_id") or None,
+            kind=str((row[9] or {}).get("kind") or "final"),
+            supersedes=(row[9] or {}).get("supersedes") or None,
+            corrects=(row[9] or {}).get("corrects") or None,
         )
         for row in rows
     ]
 
 
 # ---------------------------------------------------------------------------
-# Aggregation.
+# Aggregation — THE canonical ledger definition (PR 5 task 5).
+#
+# One definition, named once, used by every total in Python and mirrored
+# in web/lib/runs.ts (tenantSpendSnapshot):
+#   * Reporting timezone: UTC. Day = UTC calendar day; week = Monday
+#     00:00 UTC to the next Monday 00:00 UTC.
+#   * Totals sum EFFECTIVE entries only: an estimate superseded by a
+#     final is excluded (the final replaces it — never both); finals
+#     and corrections count at face value; corrections are deltas, so
+#     the corrected total is original + correction.
+#   * Totals reconcile PRE-rounding: entries are summed at full
+#     precision and rounded only where a total is displayed. (The
+#     per-entry cost_usd is stored at 6dp — the storage precision, not
+#     a display rounding.)
+# Before this definition, surfaces summed the raw log with different
+# windows and fallbacks, which is how one tenant's lifetimes could read
+# as three different value sets in a single day with no work underneath.
 # ---------------------------------------------------------------------------
+
+REPORTING_TIMEZONE = "UTC"
+WEEK_BOUNDARY = "Monday 00:00 UTC"
+
+
+def effective_entries(entries: list[CostEntry]) -> list[CostEntry]:
+    """The entries that count toward any total (see the definition above)."""
+    superseded = {e.supersedes for e in entries if e.kind == "final" and e.supersedes}
+    return [
+        e
+        for e in entries
+        if not (e.kind == "estimate" and e.entry_id is not None and e.entry_id in superseded)
+    ]
+
+
+def canonical_total(entries: list[CostEntry]) -> float:
+    """Sum of effective entries at full precision (round at display only)."""
+    return sum(e.cost_usd for e in effective_entries(entries))
+
+
+def append_correction(
+    original: CostEntry, delta_usd: float, *, path: Path | None = None
+) -> CostEntry:
+    """Append a correction for ``original`` as a NEW entry (never an edit).
+
+    ``delta_usd`` is signed: the corrected total is the original plus
+    every correction naming it. The correction inherits the original's
+    attribution (project/tenant/run) so per-run totals reconcile.
+    """
+    correction = replace(
+        original,
+        timestamp=datetime.now(tz=UTC),
+        cost_usd=delta_usd,
+        entry_id=None,
+        kind="correction",
+        supersedes=None,
+        corrects=original.entry_id,
+    )
+    append_entry(correction, path=path)
+    return correction
 
 
 def cost_by_project(
@@ -347,9 +476,9 @@ def cost_by_project(
     path: Path | None = None,
     tenant_id: str | None = None,
 ) -> dict[str, float]:
-    """Sum costs per project, optionally filtered to entries on/after ``since``."""
+    """Sum effective costs per project, optionally filtered to entries on/after ``since``."""
     out: dict[str, float] = {}
-    for e in read_log(path, tenant_id=tenant_id):
+    for e in effective_entries(read_log(path, tenant_id=tenant_id)):
         if since is not None and e.timestamp < since:
             continue
         if not e.project:
@@ -364,7 +493,9 @@ def untagged_cost(*, path: Path | None = None, tenant_id: str | None = None) -> 
     Sandbox limits count it against the tenant's projects so it can't slip
     past the cap (#166).
     """
-    return sum(e.cost_usd for e in read_log(path, tenant_id=tenant_id) if not e.project)
+    return sum(
+        e.cost_usd for e in effective_entries(read_log(path, tenant_id=tenant_id)) if not e.project
+    )
 
 
 def month_to_date_cost(
@@ -379,6 +510,13 @@ def month_to_date_cost(
     return cost_by_project(since=month_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
+def week_start_utc(now: datetime) -> datetime:
+    """The canonical week boundary: Monday 00:00 UTC of ``now``'s week."""
+    from datetime import timedelta
+
+    return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def week_to_date_cost(
     project: str,
     *,
@@ -386,14 +524,11 @@ def week_to_date_cost(
     path: Path | None = None,
     tenant_id: str | None = None,
 ) -> float:
-    """Cost since the most recent Monday 00:00 UTC."""
-    from datetime import timedelta
-
+    """Cost since the canonical week boundary (Monday 00:00 UTC)."""
     now = now or datetime.now(tz=UTC)
-    week_start = (now - timedelta(days=now.weekday())).replace(
-        hour=0, minute=0, second=0, microsecond=0
+    return cost_by_project(since=week_start_utc(now), path=path, tenant_id=tenant_id).get(
+        project, 0.0
     )
-    return cost_by_project(since=week_start, path=path, tenant_id=tenant_id).get(project, 0.0)
 
 
 # ---------------------------------------------------------------------------

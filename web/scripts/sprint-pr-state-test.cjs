@@ -80,3 +80,59 @@ test("a merged PR with no stored review status reads Merged", () => {
   assert.equal(r.status, "merged");
   assert.equal(r.label, "Merged");
 });
+
+// A merge or a close is not a review: reviewer chips show only what each
+// reviewer actually did. A merged PR used to mark every reviewer approved
+// (so QA read "passed" with no QA run) and a closed PR flipped "changes
+// requested" to approved.
+const reviewers = [
+  { role: "creator", label: "Creator", status: "approved", detail: "self-review passed" },
+  { role: "ttl", label: "TTL", status: "changes_requested", detail: "missing tests" },
+  { role: "qa", label: "QA", status: "waiting", detail: "waiting for TTL" },
+];
+const byRole = (r) => Object.fromEntries(r.reviewers.map((x) => [x.role, x.status]));
+
+test("a merged PR does not mark unrun reviewers approved", () => {
+  const r = review({ pr_state: "merged", explicit_reviewers: reviewers });
+  const s = byRole(r);
+  assert.equal(s.qa, "not_run");
+  assert.equal(s.ttl, "changes_requested");
+  assert.equal(s.creator, "approved");
+  assert.match(r.reviewers.find((x) => x.role === "qa").detail, /no review before the PR was merged/);
+});
+
+test("a closed PR keeps changes requested and never reads approved", () => {
+  const r = review({ pr_state: "closed", explicit_reviewers: reviewers });
+  const s = byRole(r);
+  assert.equal(s.ttl, "changes_requested");
+  assert.equal(s.qa, "not_run");
+  assert.match(r.reviewers.find((x) => x.role === "qa").detail, /closed/);
+});
+
+// #318: a repo with no CI workflows can never produce the signal QA was
+// "waiting on CI" for. The QA chip must say so plainly and not block.
+test("a no-CI repo reads 'no CI configured' for QA, never 'waiting on CI' (#318)", () => {
+  const r = review({ column: "review", pr_state: "open", ci_conclusion: "none" });
+  const qa = r.reviewers.find((x) => x.role === "qa_engineer");
+  assert.equal(qa.status, "not_run");
+  assert.equal(qa.detail, "no CI configured");
+  assert.notEqual(r.status, "ci_running");
+});
+
+test("a CI repo with pending checks still reads 'waiting on CI' (#318)", () => {
+  const r = review({ column: "review", pr_state: "open", ci_conclusion: "pending" });
+  assert.equal(r.status, "ci_running");
+  const qa = r.reviewers.find((x) => x.role === "qa_engineer");
+  assert.equal(qa.detail, "waiting on CI");
+});
+
+test("a checked PR with zero checks on a CI repo is its own state (#318)", () => {
+  const r = review({
+    column: "review",
+    pr_state: "open",
+    ci_conclusion: null,
+    ci_checked_at: "2026-12-13T10:00:00.000Z",
+  });
+  const qa = r.reviewers.find((x) => x.role === "qa_engineer");
+  assert.equal(qa.detail, "no checks reported yet");
+});

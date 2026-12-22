@@ -17,9 +17,12 @@ The operator console's Sentry page reads the latest sample per
 (project, check_path), 24h uptime/latency rollups, cert expiry, and the
 renewal reminders straight off those tables.
 
-No LLM. No GitHub writes. No Decisions. Cost: a handful of HTTP/TLS
-requests per project per tick. Failures are caught per-project so one
-down site never aborts the sweep.
+No LLM. No GitHub writes. Cost: a handful of HTTP/TLS requests per
+project per tick. Failures are caught per-project so one down site
+never aborts the sweep. When the caller wires ``incident_sync`` (#532),
+a sustained failure also becomes a site incident — the incident module
+files the crew's Decision + Task; this sweep only hands it the probe
+evidence.
 
 Multi-tenancy: rows are written under a single tenant resolved from
 ``MINIONS_FOUNDER_TENANT_ID`` (the founder's own portfolio — the same id
@@ -29,9 +32,9 @@ the web layer pins via the matching env var).
 from __future__ import annotations
 
 import logging
-import os
 import socket
 import ssl
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -47,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 # Default tenant when MINIONS_FOUNDER_TENANT_ID is unset. Keeps local/dry
 # runs working; production pins the real founder id via env.
-_DEFAULT_TENANT_ID = "founder"
 
 # Renewal severity thresholds (days until due). Mirrored in the web layer.
 _RED_DAYS = 7
@@ -55,7 +57,11 @@ _AMBER_DAYS = 30
 
 
 def _tenant_id() -> str:
-    return os.environ.get("MINIONS_FOUNDER_TENANT_ID") or _DEFAULT_TENANT_ID
+    # PR 5 task 6: the stamp comes from the one shared helper
+    # (minions.sentry.stamp) — the tenant Sentry path uses the same one.
+    from minions.sentry.stamp import founder_tenant_id
+
+    return founder_tenant_id()
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +190,9 @@ class SiteSentryReport(BaseModel):
     persisted: bool
     outcomes: list[SiteSentryOutcome] = Field(default_factory=list)
     renewals: list[RenewalStatus] = Field(default_factory=list)
+    # #532: one note per incident lifecycle event this sweep (opened /
+    # resolved / escalated), "project: note". Empty when no sync was wired.
+    incident_notes: list[str] = Field(default_factory=list)
 
     @property
     def projects_probed(self) -> int:
@@ -209,7 +218,17 @@ def _configured_check_paths(manifest: Manifest) -> list[str]:
     return [c.path for c in checks]
 
 
-def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
+def probe_manifest(manifest: Manifest, *, fetch=None, read_cert: bool = True) -> SiteSentryOutcome:  # type: ignore[no-untyped-def]
+    """THE one probe path (PR 5 task 6): manifest → health-check samples.
+
+    Both Sentry paths run through here — the founder sweep (default
+    fetch) and the tenant Sentry (its SSRF-safe fetch). They differ only
+    in how the URL was sourced and which fetch is safe to use, never in
+    what a probe is or how a sample is shaped. ``read_cert=False`` (the
+    tenant path) takes cert expiry only from the safe fetch's own
+    handshakes — the raw-socket cert read is founder-only, so the tenant
+    path gains no new network surface by sharing this core.
+    """
     project = manifest.name
     cfg = manifest.deploy
     if not cfg.production_url:
@@ -223,10 +242,11 @@ def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
         deploy_target=cfg.target or "generic",
         production_url=cfg.production_url,
     )
-    run_health_checks(config=cfg, record=record)
+    run_health_checks(config=cfg, record=record, fetch=fetch)
 
-    # One cert-expiry read per project (same host across all path probes).
-    cert_expires_at = _cert_expiry(cfg.production_url)
+    # One cert-expiry read per project (same host across all path probes),
+    # unless a probe already captured its own handshake's expiry.
+    cert_expires_at = _cert_expiry(cfg.production_url) if read_cert else None
 
     # Keep only the configured-path probes (drop image-asset probes) and map
     # each back to its manifest check_path by position.
@@ -242,13 +262,27 @@ def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
                 status_code=r.actual_status,
                 latency_ms=r.latency_ms,
                 error=r.error,
-                cert_expires_at=cert_expires_at,
+                cert_expires_at=r.cert_not_after or cert_expires_at,
             )
         )
     return SiteSentryOutcome(project=project, status="probed", samples=samples)
 
 
+def _probe_project(manifest: Manifest) -> SiteSentryOutcome:
+    return probe_manifest(manifest)
+
+
+#: The synthetic demo projects planted by scripts/seed_sentry_demo.py.
+#: Their samples are fixtures, not observations (PR 5 task 6).
+SYNTHETIC_DEMO_PROJECTS = ("Aurora", "Beacon", "Cinder")
+
+
 def _persist_samples(tenant_id: str, outcomes: list[SiteSentryOutcome], ts: datetime) -> None:
+    # PR 5 task 6: the stamp is normalized through the one shared helper,
+    # and every real probe write carries provenance 'probe'.
+    from minions.sentry.stamp import normalize_tenant_id
+
+    tenant_id = normalize_tenant_id(tenant_id)
     rows = [
         (
             tenant_id,
@@ -267,16 +301,46 @@ def _persist_samples(tenant_id: str, outcomes: list[SiteSentryOutcome], ts: date
     ]
     if not rows:
         return
+    # PR 5 task 10: site-health writes carry the writer stamp (migration 0055).
+    from minions.db.identity import writer_payload
+
+    stamp = writer_payload(backend="postgres")
+    stamped = [(*row, stamp["fleet"], stamp["commit"], stamp["db"]) for row in rows]
     with connect() as conn, conn.cursor() as cur:
         cur.executemany(
             """
             INSERT INTO site_health_samples
                 (tenant_id, project, check_path, ts, ok, status_code,
-                 latency_ms, error, cert_expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 latency_ms, error, cert_expires_at, provenance,
+                 writer_fleet, writer_commit, writer_db)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'probe', %s, %s, %s)
             """,
-            rows,
+            stamped,
         )
+
+
+def quarantine_synthetic_samples(tenant_id: str) -> int:
+    """Quarantine the demo-seed rows under a tenant (PR 5 task 6).
+
+    Identifies them by provenance signature — the seed script's project
+    names (Aurora / Beacon / Cinder) — marks them 'demo-seed' and
+    quarantined. Quarantined rows remain for audit; every read path
+    excludes them. Returns how many rows were quarantined. Idempotent.
+    Migration 0054 does the same identification for rows that predate
+    the provenance column; this covers rows seeded after it.
+    """
+    from minions.sentry.stamp import normalize_tenant_id
+
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE site_health_samples
+               SET provenance = 'demo-seed', quarantined_at = NOW()
+             WHERE tenant_id = %s AND project = ANY(%s) AND quarantined_at IS NULL
+            """,
+            (normalize_tenant_id(tenant_id), list(SYNTHETIC_DEMO_PROJECTS)),
+        )
+        return cur.rowcount
 
 
 def _persist_renewals(
@@ -311,12 +375,18 @@ def _persist_renewals(
                 )
 
 
+# #532: steps the site-incident lifecycle for one probed project.
+# (tenant_id, project, url, outcome, now) -> a note for the report, or None.
+IncidentSync = Callable[[str, str, str, "SiteSentryOutcome", datetime], str | None]
+
+
 def run_site_sentry(
     *,
     projects_dir: Path,
     dry_run: bool = True,
     projects: list[str] | None = None,
     scope: str = "all",
+    incident_sync: IncidentSync | None = None,
 ) -> SiteSentryReport:
     """Probe production URLs + mirror renewals; persist unless ``dry_run``.
 
@@ -374,6 +444,26 @@ def run_site_sentry(
         else:
             logger.warning("site-sentry: no database URL resolved — nothing persisted")
 
+    # #532: a sustained failure becomes an incident with crew work filed.
+    # Runs after the samples land so the incident never runs ahead of the
+    # evidence the console shows; a failing sync never breaks the sweep.
+    incident_notes: list[str] = []
+    if incident_sync is not None and not dry_run and do_health:
+        for outcome in outcomes:
+            if outcome.status != "probed" or not outcome.samples:
+                continue
+            manifest = manifests.get(outcome.project)
+            url = manifest.deploy.production_url if manifest else None
+            if not url:
+                continue
+            try:
+                note = incident_sync(tenant_id, outcome.project, url, outcome, started)
+            except Exception:  # noqa: BLE001 — one project's incident must not abort the sweep
+                logger.exception("site-sentry incident sync failed for %s", outcome.project)
+                continue
+            if note:
+                incident_notes.append(f"{outcome.project}: {note}")
+
     return SiteSentryReport(
         started_at=started.isoformat(),
         finished_at=datetime.now(tz=UTC).isoformat(),
@@ -381,4 +471,5 @@ def run_site_sentry(
         persisted=persisted,
         outcomes=outcomes,
         renewals=renewals,
+        incident_notes=incident_notes,
     )

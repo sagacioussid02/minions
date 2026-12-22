@@ -21,8 +21,10 @@ import {
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { getCurrentTenant, getTenantId } from "./tenant";
-import { tenantSandboxLimits, tenantWeeklyBudget } from "./queries";
+import { loadTeams } from "./queries";
+import { tenantSpendSnapshot } from "./runs";
 import { configuredAgentRoster } from "./roster";
+import { rowsOnSeats } from "./team";
 
 const MEANINGFUL_EVENTS = [
   "pr_opened",
@@ -35,7 +37,7 @@ const MEANINGFUL_EVENTS = [
   "engineer_run_completed",
 ];
 
-export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
+export async function listActiveAgentsAt(asOf: Date | string): Promise<AgentState[]> {
   const s = sql();
   const tenant = await getCurrentTenant();
   const tid = tenant.tenant_id;
@@ -61,7 +63,9 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     .map((row) => row.project)
     .filter((project): project is string => Boolean(project))
     .sort();
-  const configured = configuredAgentRoster(projects);
+  // team-presets: the current teams (a team's history is in settings).
+  const teams = await loadTeams(tid);
+  const configured = configuredAgentRoster(projects, teams);
   const rows = (await s`
     WITH all_events AS (
       SELECT project, role, ts, event, decision_id, error, id AS event_id
@@ -94,6 +98,13 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
         AND ts <= ${asOf}::timestamptz
         AND ts > ${asOf}::timestamptz - INTERVAL '30 days'
         AND role IS NOT NULL
+      UNION ALL
+      SELECT project, 'ui_healthchecker' AS role, ts, event, decision_id, error, id AS event_id
+      FROM activity_log
+      WHERE tenant_id = ${tid}
+        AND ts <= ${asOf}::timestamptz
+        AND ts > ${asOf}::timestamptz - INTERVAL '30 days'
+        AND crew = 'site_sentry'
     ),
     recent AS (
       SELECT
@@ -127,8 +138,8 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
     errored_recently: boolean | null;
   }>;
 
-  const asOfMs = asOf.getTime();
-  const observed = rows.map((r) => {
+  const asOfMs = typeof asOf === "string" ? Date.parse(asOf) : asOf.getTime();
+  const observed = rowsOnSeats(rows, teams).map((r) => {
     const last = r.last_event_at ? r.last_event_at.getTime() : null;
     // A terminal event decides the status before the recency rule: a run
     // whose last event is crew_failed is not "running" just because it
@@ -198,7 +209,7 @@ export async function listActiveAgentsAt(asOf: Date): Promise<AgentState[]> {
 }
 
 export async function listRecentEventsAt(
-  asOf: Date,
+  asOf: Date | string,
   limit = 200,
 ): Promise<ActivityEvent[]> {
   const s = sql();
@@ -252,7 +263,7 @@ export async function listRecentEventsAt(
   }));
 }
 
-export async function getHeroEventAt(asOf: Date): Promise<HeroEvent> {
+export async function getHeroEventAt(asOf: Date | string): Promise<HeroEvent> {
   const s = sql();
   const tid = await getTenantId();
   let rows = (await s`
@@ -316,42 +327,43 @@ export async function getHeroEventAt(asOf: Date): Promise<HeroEvent> {
 export async function activityTimeRange(): Promise<{
   earliest: string;
   latest: string;
+  latestCutoff: string;
 }> {
   const s = sql();
   const tid = await getTenantId();
   const rows = (await s`
-    SELECT MIN(ts) AS earliest, MAX(ts) AS latest FROM activity_log
+    SELECT MIN(ts) AS earliest,
+      TO_CHAR(MAX(ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest_cutoff
+    FROM activity_log
     WHERE tenant_id = ${tid}
-  `) as Array<{ earliest: Date | null; latest: Date | null }>;
-  const r = rows[0] ?? { earliest: null, latest: null };
+  `) as Array<{ earliest: Date | null; latest_cutoff: string | null }>;
+  const r = rows[0] ?? { earliest: null, latest_cutoff: null };
   const now = new Date();
+  // The slider uses milliseconds; keep PostgreSQL's full precision for SQL cutoffs.
+  const latestCutoff = r.latest_cutoff ?? now.toISOString();
   return {
     earliest: (r.earliest ?? new Date(now.getTime() - 7 * 24 * 3_600_000)).toISOString(),
-    latest: (r.latest ?? now).toISOString(),
+    latest: new Date(latestCutoff).toISOString(),
+    latestCutoff,
   };
 }
 
 export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
-  const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
-    SELECT
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('day', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS today_usd,
-      COALESCE(SUM(CASE WHEN ts >= DATE_TRUNC('week', ${asOf}::timestamptz) THEN cost_usd ELSE 0 END), 0)::float8 AS week_to_date_usd,
-      COALESCE(SUM(cost_usd), 0)::float8 AS lifetime_usd
-    FROM cost_log
-    WHERE tenant_id = ${tid}
-      AND ts <= ${asOf}::timestamptz
-  `) as Array<{ today_usd: number; week_to_date_usd: number; lifetime_usd: number }>;
-  const row = rows[0] ?? { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
-  const weekCap = await tenantWeeklyBudget(tid);
-  const sandboxLimits = await tenantSandboxLimits(tid, asOf);
+  // PR 5 task 5: the as-of path IS the canonical snapshot evaluated at
+  // the cutoff — one spend definition for Home and Replay, so the two
+  // agree for the same tenant/window/as-of by construction. (This
+  // replaced a second SQL implementation with its own week window and
+  // its own budget fallback.)
+  const row = await tenantSpendSnapshot(tid, asOf);
+  const weekCap = row.weekly_budget_usd > 0 ? row.weekly_budget_usd : null;
   return {
     today_usd: row.today_usd,
     week_to_date_usd: row.week_to_date_usd,
     lifetime_usd: row.lifetime_usd,
+    unattributed_usd: row.unattributed_usd,
     week_cap_usd: weekCap,
-    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : 0,
-    sandbox_limits: sandboxLimits,
+    fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
+    sandbox_limits: row.sandbox_limits,
   };
 }

@@ -19,7 +19,8 @@ export const dynamic = "force-dynamic";
  * agent id, so idle agents don't re-send on every tick.
  */
 
-const POLL_MS = 3_000;
+// The query behind this is the heaviest in the app; see app/providers.tsx.
+const POLL_MS = 15_000;
 const HEARTBEAT_MS = 15_000;
 const MAX_DURATION_MS = 9 * 60_000; // close before Vercel's 10-min Edge cap
 const ENCODER = new TextEncoder();

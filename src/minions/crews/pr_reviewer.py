@@ -54,6 +54,7 @@ _ROLE_TO_CREW_ROLE: dict[str, Role] = {
     "ttl": Role.TTL,
     "qa_engineer": Role.QA_ENGINEER,
     "security_champion": Role.SECURITY_CHAMPION,
+    "peer_engineer": Role.ENGINEER,
 }
 
 
@@ -395,7 +396,7 @@ def _infrastructure_claims(
             f"`{src}` says `{branch}` is protected, but GitHub reports it has no branch protection"
         )
     m = _PIP_REQ_RE.search(line)
-    if m and not _path_exists(m.group(1).lstrip("./"), "", merged):
+    if m and not _path_exists(m.group(1).removeprefix("./"), "", merged):
         out.append(f"`{src}` tells readers to run `{m.group(0)}`, but {m.group(1)} does not exist")
     m2 = _PY_TOOL_RE.search(line)
     if m2 and "pyproject.toml" not in merged:
@@ -478,6 +479,10 @@ _ROLE_FRAMING: dict[str, str] = {
         "Security Champion. Care about: secret handling, auth changes, "
         "input validation, dependency risk."
     ),
+    "peer_engineer": (
+        "fellow engineer on this team (peer review). Care about: whether the code "
+        "does what the plan says, readability, duplication, and fit with the codebase."
+    ),
 }
 
 
@@ -544,8 +549,12 @@ def _prompt(
           "role": "{role}",
           "verdict": "approve" | "request_changes" | "comment",
           "summary": "<1-3 sentences naming specific files / concerns>",
-          "body":    "<markdown comment to post on the PR>"
+          "body":    "<markdown comment to post on the PR>",
+          "design_question": null | "<one design choice the Principal Engineer should settle>"
         }}
+        Set `design_question` only for a real design choice (structure, an
+        interface, an approach) that you cannot settle from the plan; it goes
+        to the Principal Engineer. Leave it null otherwise.
 
         ## Decision (intent)
         Project: {decision.project}

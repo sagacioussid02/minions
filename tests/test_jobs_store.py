@@ -28,7 +28,7 @@ from minions.jobs import (
     ritual_key,
 )
 from minions.jobs.fake import FakeJobStore
-from minions.jobs.models import backoff_for
+from minions.jobs.models import backoff_for, dossier_analysis_key
 from minions.jobs.redact import MAX_ERROR_CHARS, redact
 
 TEST_DB = os.environ.get("MINIONS_TEST_DATABASE_URL")
@@ -323,6 +323,22 @@ def test_reschedule_moves_only_pending_jobs(store: Any) -> None:
     assert store.next_due(A, JobKind.WEEKLY_PLANNING, "b").run_at == T0 - timedelta(hours=2)
 
 
+def test_promote_matches_the_original_unclaimed_job_and_preserves_defer(store: Any) -> None:
+    pending = store.enqueue(_job(payload={"source": "scheduler"}))
+    assert store.reschedule_untouched(
+        pending, T0 - timedelta(minutes=1), payload_updates={"first_plan_evidence_recheck": True}
+    )
+    assert not store.reschedule_untouched(pending, T0, payload_updates={"stale_write": True})
+    running = _claim_one(store)
+    assert running.id == pending.id
+    assert running.payload == {"source": "scheduler", "first_plan_evidence_recheck": True}
+    assert not store.reschedule_untouched(running, T0)
+    store.defer(running.id, T0, reason="wait", worker_id=running.claimed_by)
+    current = store.next_due(A, JobKind.WEEKLY_PLANNING, pending.project)
+    assert current is not None and current.attempts == 0
+    assert not store.reschedule_untouched(current, T0 - timedelta(minutes=1))
+
+
 def test_reads_are_filtered_by_tenant_kind_and_project(store: Any) -> None:
     store.enqueue(_job(tenant_id=A, project="p1"))
     store.enqueue(_job(tenant_id=A, project="p2", run_at=T0 - timedelta(hours=1)))
@@ -374,6 +390,11 @@ def test_dedupe_keys_are_pinned() -> None:
     assert execute_key(A, d) == f"{A}:execute_approved:{d}"
     assert execute_sweep_key(A) == f"{A}:execute_approved:sweep"
     assert pr_sync_key(A) == f"{A}:pr_sync"
+    assert dossier_analysis_key(A, "demo-site") == f"{A}:demo-site:dossier_analysis"
+    assert (
+        dossier_analysis_key(A, "demo-site", onboarding=True)
+        == f"{A}:demo-site:dossier_analysis:onboarding"
+    )
     with pytest.raises(ValueError, match="not a ritual kind"):
         ritual_key(A, "p", JobKind.PR_SYNC)
 

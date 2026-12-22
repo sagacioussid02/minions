@@ -24,6 +24,7 @@ function load(file, imports) {
     Date,
     process: { env: {} },
     require: (name) => {
+      if (name === "./runs" && !(name in imports) && imports["./db"]) return load("lib/runs.ts", { "./db": imports["./db"] });
       if (name in imports) return imports[name];
       return require(require.resolve(name, { paths: [modulesDir, __dirname] }));
     },
@@ -58,6 +59,9 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
     "@/lib/project-color": { registerProjects: () => {} },
     "@/lib/recency": {},
     "@/lib/pools": { computePoolCapacity: () => [] },
+    "@/lib/roster-capacity": { buildRosterCapacity: () => [] },
+    "@/lib/vocabulary": {},
+    "@/components/agents/WorkList": {},
     "@/lib/presence/use-presence-feed": { usePresenceFeed: () => ({ byId: new Map() }) },
     "@/components/floor/PoolCapacitySummary": { PoolCapacitySummary: () => null },
     "@/components/Avatar": { Avatar: () => null },
@@ -77,13 +81,17 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
 test("Replay activity uses an isolated snapshot query and never fetches live events", () => {
   const hooks = componentHooks();
   const river = load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     ...hooks.mocks,
     "@/lib/activity-renderer": {},
     "@/lib/roles": {},
     "@/lib/stage-grouping": {
       liveStartedEvents: () => [],
       groupByRun: () => [],
+      rollUpRituals: (groups) => groups,
+      rollUpRuns: (groups) => groups,
     },
+    "@/lib/evidence": { eventEvidence: () => null },
   }).River;
   const asOf = "2026-12-05T13:00:00.000Z";
   river({ initial: [], referenceNow: asOf });
@@ -117,15 +125,17 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     getTenantId: async () => "tenant-a",
     getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }),
   };
-  const roster = load("lib/roster.ts", {});
+  const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
+  const roster = load("lib/roster.ts", { "./team": team });
   const imports = {
     "./db": { sql: () => sql },
     "./schemas": {},
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./tenant": tenant,
-    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0 },
-    "./roster": roster,
+    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0, loadTeams: async () => ({}) },
+    "./team": team,
+    "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
   };
   const queries = load("lib/queries-asof.ts", imports);
   const result = await queries.listRecentEventsAt(asOf);
@@ -187,15 +197,17 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
   };
   const sql = async (strings) => {
     const query = strings.join("?");
-    if (query.includes("WITH all_events")) {
+    if (query.includes("all_events AS")) {
       liveQuery = query;
       return [row];
     }
-    if (query.includes("WITH agent_events")) return [];
+    if (query.includes("agent_events AS")) return [];
     return [{ project: "demo-site" }];
   };
-  const roster = load("lib/roster.ts", {});
+  const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
+  const roster = load("lib/roster.ts", { "./team": team });
   const live = load("lib/queries.ts", {
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts", {}),
     "./db": { sql: () => sql },
     "./tenant": {
       getTenantId: async () => "tenant-a",
@@ -204,10 +216,12 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": load("lib/error-presentation.ts", {}),
-    "./roster": roster,
+    "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
     "./schemas": {},
     "./meetings/rituals": {},
     "./sentry": load("lib/sentry.ts", {}),
+    "./settings": load("lib/settings.ts", {}),
+    "./team": team,
   });
   const manager = (await live.listActiveAgents()).find((agent) => agent.id === "manager@demo-site");
   assert.match(liveQuery, /WHEN r\.last_event = 'crew_failed' THEN 'blocked'/);
@@ -238,4 +252,40 @@ test("Crew dashboard uses canonical live agent status instead of inferred issue 
   const dashboard = await crew.loadCrewDashboard();
   assert.equal(dashboard.projects[0].agents[0].status, "blocked");
   assert.equal(dashboard.projects[0].agents[0].status_detail, "Last run failed");
+});
+
+test("Replay preserves the database cutoff for its default snapshot only", async () => {
+  const precise = "2026-12-05T13:00:00.123456Z";
+  const recorded = [];
+  const queries = load("lib/queries-asof.ts", {
+    "./db": { sql: () => async (parts, ...values) => {
+      assert.match(parts.join("?"), /TO_CHAR\(MAX\(ts\) AT TIME ZONE 'UTC'/);
+      assert.deepEqual(values, ["tenant-a"]);
+      return [{ earliest: new Date("2026-12-05T12:00:00Z"), latest_cutoff: precise }];
+    } },
+    "./schemas": {}, "./roles": {}, "./activity-renderer": {},
+    "./tenant": { getTenantId: async () => "tenant-a" },
+    "./queries": {}, "./runs": {}, "./roster": {}, "./team": {},
+  });
+  const range = await queries.activityTimeRange();
+  assert.equal(range.latestCutoff, precise);
+  assert.equal(range.latest, "2026-12-05T13:00:00.123Z");
+
+  const capture = (name, value) => { recorded.push([name, value]); return []; };
+  const replay = load("app/hq/replay/page.tsx", {
+    "@/components/floor/Floor": {}, "@/components/river/River": {},
+    "@/components/hero/HeroEvent": {}, "@/components/AmbientParticles": {},
+    "@/components/replay/TimeScrubber": {},
+    "react/jsx-runtime": { jsx: () => null, jsxs: () => null },
+    "@/lib/queries-asof": {
+      activityTimeRange: async () => range,
+      listActiveAgentsAt: (at) => capture("crew", at),
+      listRecentEventsAt: (at) => capture("activity", at),
+      getHeroEventAt: (at) => capture("hero", at),
+    },
+  }).default;
+  await replay({ searchParams: Promise.resolve({}) });
+  assert.deepEqual(recorded.splice(0), [["crew", precise], ["activity", precise], ["hero", precise]]);
+  await replay({ searchParams: Promise.resolve({ at: range.latest }) });
+  assert.deepEqual(recorded, ["crew", "activity", "hero"].map((name) => [name, new Date(range.latest)]));
 });

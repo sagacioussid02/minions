@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // self-healing-ops D8: the affected tenant is told plainly; nobody else is.
 const assert = require("node:assert/strict");
@@ -22,7 +23,8 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const inc = load("lib/incidents.ts");
+const timeFormat = load("lib/time-format.ts");
+const inc = load("lib/incidents.ts", { "./time-format": timeFormat });
 const NOW = new Date("2026-12-10T20:00:00Z");
 const TENANT_A = "0d1e5a7c-3b2f-4c8e-9a61-5f2d7b9e4c10";
 const TENANT_B = "7b2c9e14-6a3d-4f81-b0c2-9e5d1a7f3c28";
@@ -58,26 +60,26 @@ function fakeDb(impacts, incidents) {
 
 test("the affected tenant reads what's failing, since when, and that we're on it", () => {
   assert.deepEqual(plain(inc.platformNotes([row()], NOW)), [
-    { tone: "danger", text: "PR sync for demo-site has been failing since 04:36 UTC. We're on it." },
+    { tone: "danger", text: "PR sync for demo-site has been failing since Dec 9, 9:36 PM MST. We're on it." },
   ]);
 });
 
 test("one incident's kinds on one project read as one sentence", () => {
   const notes = inc.platformNotes([row(), row({ kind: "scrum", since: new Date("2026-12-10T05:01:00Z") })], NOW);
   assert.deepEqual(plain(notes), [
-    { tone: "danger", text: "PR sync and scrum for demo-site have been failing since 04:36 UTC. We're on it." },
+    { tone: "danger", text: "PR sync and scrum for demo-site have been failing since Dec 9, 9:36 PM MST. We're on it." },
   ]);
 });
 
 test("a project-less job and an earlier day read naturally", () => {
   const notes = inc.platformNotes([row({ project: null, since: new Date("2026-12-08T22:10:00Z") })], NOW);
-  assert.equal(notes[0].text, "PR sync has been failing since Dec 8, 22:10 UTC. We're on it.");
+  assert.equal(notes[0].text, "PR sync has been failing since Dec 8, 3:10 PM MST. We're on it.");
 });
 
 test("a resolved incident reads as fixed for 24 hours, then goes", () => {
   const resolved = row({ status: "resolved", resolved_at: new Date("2026-12-10T19:00:00Z") });
   assert.deepEqual(plain(inc.platformNotes([resolved], NOW)), [
-    { tone: "ok", text: "Fixed: PR sync for demo-site is working again (failing from 04:36 UTC to 19:40 UTC)." },
+    { tone: "ok", text: "Fixed: PR sync for demo-site is working again (failing from Dec 9, 9:36 PM MST to 12:40 PM MST)." },
   ]);
   const later = new Date("2026-12-11T19:30:00Z");
   assert.deepEqual(plain(inc.platformNotes([resolved], later)), []);
@@ -88,7 +90,7 @@ test("an open incident gone quiet says so instead of 'failing'", () => {
   assert.deepEqual(plain(inc.platformNotes([quiet], NOW)), [
     {
       tone: "watch",
-      text: "PR sync for demo-site failed from 04:36 UTC to 18:53 UTC and has had no failures since. We're keeping an eye on it.",
+      text: "PR sync for demo-site failed from Dec 9, 9:36 PM MST to 11:53 AM MST and has had no failures since. We're keeping an eye on it.",
     },
   ]);
 });
@@ -135,13 +137,14 @@ test("Home shows the note above the tiles, and nothing when there is none", () =
     "next/link": { __esModule: true, default: Link },
     "@/lib/activity-renderer": { describe: () => "" },
     "@/lib/needs-you": { failureHref: () => "#" },
+    "@/lib/decisions-inbox": { approvalHref: () => "#" },
   });
   const base = { pending: [], pendingTotal: 0, latestFailure: null, nextRun: null };
   const cost = { week_to_date_usd: 0, week_cap_usd: 25 };
   const notes = inc.platformNotes([row()], NOW);
   const html = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, { data: { ...base, platform: notes }, cost }));
   assert.match(html, /role="status"/);
-  assert.match(html, /PR sync for demo-site has been failing since 04:36 UTC\. We(&#x27;|')re on it\./);
+  assert.match(html, /PR sync for demo-site has been failing since Dec 9, 9:36 PM MST\. We(&#x27;|')re on it\./);
   assert.ok(html.indexOf('role="status"') < html.indexOf("Waiting on your approval"));
   const quiet = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, { data: { ...base, platform: [] }, cost }));
   assert.doesNotMatch(quiet, /role="status"/);

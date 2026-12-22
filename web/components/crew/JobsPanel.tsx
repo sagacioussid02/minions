@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { formatDistanceToNowStrict } from "date-fns";
+import { formatDistanceStrict } from "date-fns";
 import {
   groupJobs,
   jobNote,
   jobStatusCounts,
+  jobStatusKey,
   nextRun,
   type JobGroup,
   type JobRow,
@@ -18,6 +19,8 @@ const KIND_LABEL: Record<string, string> = {
   execute_approved: "Engineer run",
   pr_sync: "PR sync",
   site_sentry: "Site check",
+  po_judgment: "PO judgment",
+  war_room_replan: "War room re-plan",
 };
 
 const STATUS_STYLE: Record<JobRow["status"], string> = {
@@ -30,22 +33,55 @@ const STATUS_STYLE: Record<JobRow["status"], string> = {
 const FILTERS: Array<{ key: string; label: string }> = [
   { key: "all", label: "All" },
   { key: "dead", label: "Failed" },
+  { key: "recovered", label: "Recovered" },
   { key: "retrying", label: "Retrying" },
   { key: "running", label: "Running" },
   { key: "pending", label: "Pending" },
+  { key: "email_failed", label: "Email failed" },
   { key: "succeeded", label: "Succeeded" },
 ];
 
-/** Machine hook for tests/tooling: the raw status, with retrying split out. */
+/** Machine hook for tests/tooling: the raw status, with retrying and recovered split out. */
 export function statusKey(j: JobRow): string {
-  if (j.status === "pending" && j.last_error) return "retrying";
-  return j.status;
+  return jobStatusKey(j);
 }
 
 /** The one visible vocabulary (#244): a dead job reads "Failed" everywhere. */
 function statusLabel(j: JobRow): string {
   if (j.status === "pending" && j.last_error) return "Retrying";
+  if (j.status === "dead" && j.recovered_at) return "Failed · recovered";
+  if (statusKey(j) === "email_failed") return "Succeeded · email failed";
   return JOB_STATUS_LABEL[j.status];
+}
+
+function ago(iso: string, now: Date): string {
+  const when = new Date(iso);
+  return when.getTime() > now.getTime()
+    ? `in ${formatDistanceStrict(when, now)}`
+    : `${formatDistanceStrict(when, now)} ago`;
+}
+
+/**
+ * #266: a failure the job has since recovered from says so on its own row,
+ * so it can't be read as a live failure without opening the group.
+ */
+function RecoveredNote({ j, now }: { j: JobRow; now: Date }) {
+  if (!(j.status === "dead" && j.recovered_at)) return null;
+  return (
+    <span
+      data-job-recovered-at={j.recovered_at}
+      className="rounded bg-[var(--state-success)]/15 px-1.5 py-0.5 text-[10px] text-[var(--state-success)]"
+      title={j.recovered_at}
+    >
+      succeeded since · {ago(j.recovered_at, now)}
+    </span>
+  );
+}
+
+function noteClass(j: JobRow, isError: boolean): string {
+  if (!isError) return "text-[var(--text-muted)]";
+  // A recovered failure's error is history: keep it readable, not alarming.
+  return j.recovered_at ? "text-[var(--text-muted)]" : "text-[var(--state-danger)]";
 }
 
 function relative(j: JobRow, now: Date): { text: string; iso: string } {
@@ -55,8 +91,8 @@ function relative(j: JobRow, now: Date): { text: string; iso: string } {
   return {
     text:
       when.getTime() > now.getTime()
-        ? `in ${formatDistanceToNowStrict(when)}`
-        : `${formatDistanceToNowStrict(when)} ago`,
+        ? `in ${formatDistanceStrict(when, now)}`
+        : `${formatDistanceStrict(when, now)} ago`,
     iso: when.toISOString(),
   };
 }
@@ -65,9 +101,11 @@ function StatusBadge({ j }: { j: JobRow }) {
   return (
     <span
       className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider ${
-        statusKey(j) === "retrying"
+        statusKey(j) === "retrying" || statusKey(j) === "email_failed"
           ? "bg-[var(--state-warn)]/15 text-[var(--state-warn)]"
-          : STATUS_STYLE[j.status]
+          : statusKey(j) === "recovered"
+            ? "bg-[var(--bg-canvas)] text-[var(--text-muted)]"
+            : STATUS_STYLE[j.status]
       }`}
     >
       {statusLabel(j)}
@@ -75,7 +113,7 @@ function StatusBadge({ j }: { j: JobRow }) {
   );
 }
 
-function JobLine({ j, now }: { j: JobRow; now: Date }) {
+function JobLine({ j, now, blocked }: { j: JobRow; now: Date; blocked?: string }) {
   const note = jobNote(j);
   const when = relative(j, now);
   return (
@@ -89,8 +127,9 @@ function JobLine({ j, now }: { j: JobRow; now: Date }) {
         <StatusBadge j={j} />
         <span className="font-medium text-[var(--text-primary)]">{KIND_LABEL[j.kind] ?? j.kind}</span>
         {j.project && <span className="text-[var(--text-muted)]">{j.project}</span>}
-        <span className="ml-auto text-[var(--text-muted)]" title={when.iso}>
-          {when.text}
+        <RecoveredNote j={j} now={now} />
+        <span className="ml-auto text-[var(--text-muted)]" title={blocked ? undefined : when.iso}>
+          {blocked ?? (j.status === "dead" ? `failed ${when.text}` : when.text)}
         </span>
         <span className="text-[var(--text-muted)]">
           try {j.attempts}/{j.max_attempts}
@@ -98,7 +137,7 @@ function JobLine({ j, now }: { j: JobRow; now: Date }) {
       </div>
       {note &&
         (note.isError ? (
-          <details className="text-[var(--state-danger)]">
+          <details className={noteClass(j, true)}>
             <summary className="cursor-pointer whitespace-pre-wrap break-words">{note.text}</summary>
             {note.truncated && note.detail && (
               <pre className="mt-1 whitespace-pre-wrap break-words text-[10px]">{note.detail}</pre>
@@ -111,8 +150,8 @@ function JobLine({ j, now }: { j: JobRow; now: Date }) {
   );
 }
 
-function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
-  if (g.count === 1) return <JobLine j={g.latest} now={now} />;
+function JobGroupLine({ g, now, blocked }: { g: JobGroup; now: Date; blocked?: string }) {
+  if (g.count === 1) return <JobLine j={g.latest} now={now} blocked={blocked} />;
   const when = relative(g.latest, now);
   const note = jobNote(g.latest);
   return (
@@ -134,12 +173,13 @@ function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
             <span className="rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
               ×{g.count} runs
             </span>
+            <RecoveredNote j={g.latest} now={now} />
             <span className="ml-auto text-[var(--text-muted)]" title={when.iso}>
-              latest {when.text}
+              {g.status === "dead" ? `last failed ${when.text}` : `latest ${when.text}`}
             </span>
           </span>
           {note && (
-            <span className={note.isError ? "text-[var(--state-danger)]" : "text-[var(--text-muted)]"}>
+            <span className={noteClass(g.latest, note.isError)}>
               {note.text}
             </span>
           )}
@@ -159,7 +199,7 @@ function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
           })}
         </ul>
         {note?.isError && note.truncated && note.detail && (
-          <pre className="mt-1 whitespace-pre-wrap break-words text-[10px] text-[var(--state-danger)]">
+          <pre className={`mt-1 whitespace-pre-wrap break-words text-[10px] ${noteClass(g.latest, true)}`}>
             {note.detail}
           </pre>
         )}
@@ -172,13 +212,31 @@ function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
  * The tenant's job history (epic #212, WS5): what ran, what's next, and why
  * anything failed. Repeated runs of the same job with the same outcome
  * collapse into one counted group (#245), the next scheduled run is pinned
- * at the top, and a dead job stays visible until a later run of the same
- * job succeeds — a failure is never only in SQL.
+ * at the top, and a dead job stays pinned until a later run of the same
+ * job succeeds — a failure is never only in SQL. Once it has, the failure
+ * stays listed as "Failed · recovered" with when it succeeded since, and
+ * leaves the Failed count (#266).
+ *
+ * The list is the recent window (pinned dead ∪ latest runs); the header
+ * counts are the whole queue's, from jobQueueCounts, when the caller
+ * provides them (RCA-2 R6) — counting the window labelled window counts
+ * as totals, and they flapped between loads.
  */
-export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Date }) {
+export function JobsPanel({
+  jobs, now = new Date(), planningWait = {}, counts: queueCounts,
+}: {
+  jobs: JobRow[];
+  now?: Date;
+  planningWait?: Record<string, string>;
+  counts?: Record<string, number>;
+}) {
   const [filter, setFilter] = useState("all");
-  const counts = jobStatusCounts(jobs);
-  const upcoming = nextRun(jobs);
+  const counts = queueCounts ?? jobStatusCounts(jobs);
+  const blocked = (j: JobRow) =>
+    j.kind === "weekly_planning" && j.status === "pending" && j.project
+      ? planningWait[j.project]
+      : undefined;
+  const upcoming = nextRun(jobs.filter((j) => !blocked(j)));
   const showBanner = upcoming !== null && (filter === "all" || statusKey(upcoming) === filter);
   // The banner surfaces the next run at the top; its row stays in the
   // list too — a retrying next run carries an error that must remain
@@ -190,6 +248,9 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
     <section id="jobs" aria-label="Jobs" className="flex scroll-mt-16 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Jobs</h2>
+        {/* RCA-2 R6: the list below is the recent window; the counts in
+            the filter header are the whole queue's. Say which is which. */}
+        <span className="text-[10px] text-[var(--text-muted)]">recent</span>
         <div className="ml-auto flex flex-wrap gap-1" role="group" aria-label="Filter jobs by status">
           {FILTERS.filter((f) => f.key === "all" || (counts[f.key] ?? 0) > 0).map((f) => (
             <button
@@ -226,7 +287,7 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
           ) : (
             <ul className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
               {groups.map((g) => (
-                <JobGroupLine key={g.key} g={g} now={now} />
+                <JobGroupLine key={g.key} g={g} now={now} blocked={blocked(g.latest)} />
               ))}
             </ul>
           )}

@@ -6,14 +6,17 @@ each live question it applies the first rule that fits:
 1. **Moot** → ``withdrawn`` with a reason: its PR merged or closed, its
    Decision was rejected or timed out, or an older live question in the
    same project asks the same thing.
-2. **Not yet asked** → the PO takes it and asks the owner. Escalated
+2. **The Principal Engineer's** (leadership-kpis D3) → never taken to the
+   owner. Unanswered at the decide deadline, it is withdrawn and the asker's
+   default stands. Owner-only topics and escalated questions are not held.
+3. **Not yet asked** → the PO takes it and asks the owner. Escalated
    questions are taken at once; ``open`` questions aimed at a role after
    24 hours. Owner-only topics (money, credentials, legal, protected paths)
    are ``high`` risk here, before any model, and stay with the owner.
-3. **Deadline passed** → a high-risk question the owner never answered is
+4. **Deadline passed** → a high-risk question the owner never answered is
    ``dropped`` and the owner told; any other is handed to the PO's judged
    meeting (``queue_judgment``, wired in chunk 2) once.
-4. **A reminder is due** (24 h, 72 h after the ask) → one nudge per step.
+5. **A reminder is due** (24 h, 72 h after the ask) → one nudge per step.
 
 Emails are batched: one per workspace per sweep, whatever the number of
 questions in it, so a backlog of 40 starts as one email, not 40. A
@@ -34,6 +37,7 @@ from uuid import UUID
 
 from minions.activity import ActivityEntry, Event
 from minions.models.question import QuestionRecord, QuestionStatus
+from minions.questions.attribution import asker_line
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -151,6 +155,17 @@ def owner_only_reason(q: QuestionRecord) -> str | None:
     return None
 
 
+def pe_held(q: QuestionRecord) -> bool:
+    """A design question that stays in the Principal Engineer's queue and off
+    the owner's (leadership-kpis D3). web/lib/pe-queue.ts says the same."""
+    return (
+        q.target_role == "principal_engineer"
+        and q.escalated_at is None
+        and q.authority not in ("cto", "owner")
+        and owner_only_reason(q) is None
+    )
+
+
 def _normalized(q: QuestionRecord) -> tuple[str, str, str, str]:
     text = re.sub(r"[^a-z0-9]+", " ", q.question.lower()).strip()
     return (q.project, text, q.related_pr_url or "", str(q.related_decision_id or ""))
@@ -177,6 +192,11 @@ def _moot_reason(
     if first is not None:
         return f"same question as {str(first.id)[:8]}"
     return None
+
+
+# How long the owner has to answer a direction meeting's question before its
+# default becomes an assumption (project-direction B3).
+DIRECTION_ANSWER_WINDOW = timedelta(hours=72)
 
 
 @dataclass
@@ -236,16 +256,47 @@ def run_question_sweep(
                 continue
             seen.setdefault(_normalized(q), q)
 
+            if pe_held(q):
+                if now >= q.created_at + clocks.decide_after:
+                    q.status = QuestionStatus.WITHDRAWN
+                    q.withdrawn_reason = "the Principal Engineer did not answer; the default stands"
+                    _commit(q, "question_withdrawn", tenant_id, now, save, record, report)
+                    report.withdrawn.append(str(q.id))
+                continue
+
             if q.asked_at is None:
                 waited = now - q.created_at
-                if q.status is QuestionStatus.OPEN and waited < clocks.adopt_after:
+                # A direction meeting's questions are for the owner from the
+                # start: asked on the next sweep, not after a role had its day.
+                if (
+                    q.status is QuestionStatus.OPEN
+                    and q.direction_id is None
+                    and q.kind not in ("sprint_goal", "architecture")
+                    and waited < clocks.adopt_after
+                ):
                     continue
                 _adopt(q, now, clocks)
                 mail.asked.append(q)
                 pending.append((q, "question_asked"))
                 continue
 
+            if q.kind == "architecture":
+                # A suggestion blocks nothing: no reminders, no PO judgment. Unanswered
+                # by its deadline, the default ("not now") stands.
+                if q.decide_at is not None and now >= q.decide_at:
+                    q.status = QuestionStatus.WITHDRAWN
+                    q.withdrawn_reason = "no answer: not now"
+                    _commit(q, "question_withdrawn", tenant_id, now, save, record, report)
+                    report.withdrawn.append(str(q.id))
+                continue
+
             if q.decide_at is not None and now >= q.decide_at:
+                if q.direction_id is not None or q.kind == "sprint_goal":
+                    # The direction meeting takes its default as an assumption
+                    # when it revises; no PO judgment, no drop (project-direction B3).
+                    # A sprint goal is settled by the CTO, PO and PE when planning
+                    # needs it (ten-sprint-plan D5).
+                    continue
                 if q.authority == "owner":
                     q.status = QuestionStatus.DROPPED
                     q.dropped_reason = (
@@ -369,6 +420,28 @@ def _learn(
 
 def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
     """The PO takes the question and asks the owner (D1)."""
+    if q.direction_id is not None:
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.decide_at = now + DIRECTION_ANSWER_WINDOW
+        return
+    if q.kind == "architecture":
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "po"
+        q.decide_at = now + timedelta(days=7)
+        return
+    if q.kind == "sprint_goal":
+        # Asked at once; its deadline was set when it was filed (D5).
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "po"
+        if q.decide_at is None:
+            q.decide_at = now + DIRECTION_ANSWER_WINDOW
+        return
     reason = owner_only_reason(q)
     if reason is not None:
         q.risk, q.risk_reason, q.authority = "high", reason, "owner"
@@ -431,6 +504,17 @@ def _day(when: datetime) -> str:
 
 def _what_next(q: QuestionRecord) -> str:
     deadline = _day(q.decide_at) if q.decide_at else "soon"
+    if q.direction_id is not None:
+        return (
+            f"If you don't answer by {deadline}, the crew goes ahead on its default "
+            "and lists it as an assumption in the direction you approve."
+        )
+    if q.kind == "sprint_goal":
+        return (
+            f"If you don't answer by {deadline}, or the sprint is planned first, the CTO, "
+            "PO and PE choose the goal. That sprint then holds no high-risk work, and its "
+            "plan says the goal was not confirmed."
+        )
     if q.authority == "owner":
         return (
             f"High risk ({q.risk_reason}): no one on the crew decides this. "
@@ -443,7 +527,11 @@ def _what_next(q: QuestionRecord) -> str:
 
 
 def _block(q: QuestionRecord) -> list[str]:
-    lines = [f"[{q.project}] {q.question.strip()[:300]}"]
+    lines = [f"[{q.project}] {asker_line(q)}", f"  {q.question.strip()[:300]}"]
+    if q.why:
+        lines.append(f"  Why: {q.why.strip()[:300]}")
+    if q.default_answer:
+        lines.append(f"  If you don't answer: {q.default_answer.strip()[:300]}")
     if q.related_pr_url:
         lines.append(f"  PR: {q.related_pr_url}")
     if q.context:

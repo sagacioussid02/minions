@@ -5,16 +5,13 @@ import Link from "next/link";
 import {
   type CostSummary,
   type HeadlineCounters,
-  type Question,
 } from "@/lib/schemas";
-import { prettyRole } from "@/lib/roles";
 import { costGaugeState } from "@/lib/cost-gauge";
-import { GuidancePanel } from "@/components/crew/GuidancePanel";
+import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
-type QuestionsResp = { questions: Question[] };
 
 async function fetchCost(): Promise<CostResp> {
   const r = await fetch("/api/cost", { cache: "no-store" });
@@ -28,21 +25,13 @@ async function fetchHeadline(): Promise<HeadlineResp> {
   return r.json();
 }
 
-async function fetchQuestions(): Promise<QuestionsResp> {
-  const r = await fetch("/api/questions", { cache: "no-store" });
-  if (!r.ok) throw new Error("questions fetch failed");
-  return r.json();
-}
-
 export function Sidebar({
   initialCost,
   initialHeadline,
-  initialQuestions,
   initialSite,
 }: {
   initialCost: CostResp;
   initialHeadline: HeadlineResp;
-  initialQuestions: Question[];
   initialSite: SiteView;
 }) {
   const cost = useQuery({
@@ -55,19 +44,12 @@ export function Sidebar({
     queryFn: fetchHeadline,
     initialData: initialHeadline,
   });
-  const questions = useQuery({
-    queryKey: ["questions"],
-    queryFn: fetchQuestions,
-    initialData: { questions: initialQuestions },
-  });
 
   return (
     <aside className="flex w-80 shrink-0 flex-col gap-4 border-r border-[var(--line)] bg-[var(--bg-surface)] p-4">
       <CostGauge summary={cost.data} />
-      <GuidancePanel />
-      <Counters c={headline.data} />
       <SentryTile initial={initialSite} />
-      <QuestionsInbox qs={questions.data.questions} />
+      <Counters c={headline.data} />
     </aside>
   );
 }
@@ -95,9 +77,12 @@ function CostGauge({ summary }: { summary: CostSummary }) {
           </div>
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
-          Weekly budget ${summary.week_cap_usd.toFixed(0)}.
+          {summary.week_cap_usd !== null
+            ? `Weekly budget $${summary.week_cap_usd.toFixed(0)}.`
+            : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
+        <SpendDetailLink />
       </div>
     );
   }
@@ -144,7 +129,9 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             ${summary.week_to_date_usd.toFixed(2)}
           </div>
           <div className="text-sm text-[var(--text-muted)]">
-            of ${summary.week_cap_usd.toFixed(0)} weekly budget
+            {summary.week_cap_usd !== null
+              ? `of $${summary.week_cap_usd.toFixed(0)} weekly budget`
+              : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
             today ${summary.today_usd.toFixed(2)}
@@ -155,12 +142,23 @@ function CostGauge({ summary }: { summary: CostSummary }) {
         Recorded spend is estimated and may be incomplete.
       </div>
       <SandboxLimits summary={summary} />
+      <SpendDetailLink />
+    </div>
+  );
+}
+
+function SpendDetailLink() {
+  return (
+    <div className="mt-2 text-xs">
+      <Link href="/hq/spend" className="text-[var(--accent)] hover:underline">
+        Run-level spend detail →
+      </Link>
     </div>
   );
 }
 
 function SandboxLimits({ summary }: { summary: CostSummary }) {
-  if (summary.sandbox_limits.length === 0) return null;
+  if (summary.sandbox_limits.length === 0 && summary.unattributed_usd <= 0) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -169,6 +167,11 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
+      {summary.unattributed_usd > 0 && (
+        <div>
+          Unattributed: ${summary.unattributed_usd.toFixed(2)} recorded.
+        </div>
+      )}
     </div>
   );
 }
@@ -178,7 +181,7 @@ function Counters({ c }: { c: HeadlineCounters }) {
   // to see them"). Agents active has no list of its own; the floor shows them.
   const items: Array<[string, number, string]> = [
     ["Open PRs", c.open_prs, "/hq/prs"],
-    ["Pending approvals", c.pending_approvals, "/hq#needs-you"],
+    ["Pending approvals", c.pending_approvals, "/hq/decisions"],
     ["Agents active (5m)", c.agents_active_5min, "/hq/roster"],
     ["Queued fixes", c.queued_fixes, "/hq/prs"],
   ];
@@ -229,6 +232,14 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   const targets = view.targets ?? [];
   const tile = siteTile(view, targets);
   const { green, total } = siteCounts(view, targets);
+  // The compact rail footer (#347 Phase 4): when the freshest probe ran,
+  // from the samples themselves — the latest last_check_at across checks.
+  const lastChecked = view.projects
+    .flatMap((p) => p.checks)
+    .reduce<string | null>(
+      (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
+      null,
+    );
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
@@ -267,69 +278,16 @@ export function SentryTile({ initial }: { initial: SiteView }) {
           deployment.
         </p>
       )}
+      {total > 0 && lastChecked && (
+        <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
+          {green} of {total} verified · last checked <LocalTime iso={lastChecked} variant="time" />
+        </p>
+      )}
       {q.isError && (
         <p className="mt-1 text-[11px] text-[var(--text-muted)]">
           Couldn&apos;t refresh; showing the last known state.
         </p>
       )}
     </Link>
-  );
-}
-
-/**
- * Make a question card clickable: jump to the related PR when one exists,
- * otherwise to the project's sprint board so the operator lands on the
- * decision in context.
- */
-function QuestionLink({ q, children }: { q: Question; children: React.ReactNode }) {
-  const cls =
-    "block rounded-md border border-[var(--line)] p-2 transition-colors hover:border-[var(--accent)]/50 hover:bg-[var(--bg-surface)]";
-  if (q.related_pr_url) {
-    return (
-      <a href={q.related_pr_url} target="_blank" rel="noopener noreferrer" className={cls}>
-        {children}
-      </a>
-    );
-  }
-  return (
-    <Link href={`/hq/sprint?project=${encodeURIComponent(q.project)}`} className={cls}>
-      {children}
-    </Link>
-  );
-}
-
-function QuestionsInbox({ qs }: { qs: Question[] }) {
-  return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
-      <div className="mb-3 flex items-center gap-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
-        Questions for you
-        <span className="ml-auto rounded bg-[var(--bg-surface)] px-1.5 font-mono text-[10px]">
-          {qs.length}
-        </span>
-      </div>
-      {qs.length === 0 ? (
-        <p className="text-sm text-[var(--text-muted)]">No open questions.</p>
-      ) : (
-        <ul className="flex flex-col gap-2">
-          {qs.slice(0, 5).map((q) => (
-            <li key={q.id}>
-              <QuestionLink q={q}>
-                <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-                  <span>{q.project}</span>
-                  <span>·</span>
-                  <span>{prettyRole(q.asker_role)}</span>
-                  {q.status === "escalated" && (
-                    <span className="ml-auto rounded bg-[var(--state-warn)]/15 px-1 text-[var(--state-warn)]">
-                      escalated
-                    </span>
-                  )}
-                </div>
-                <div className="mt-1 line-clamp-2 text-sm">{q.question}</div>
-              </QuestionLink>
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
   );
 }

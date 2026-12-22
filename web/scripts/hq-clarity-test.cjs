@@ -19,12 +19,16 @@ function load(file, imports = {}) {
   const exports = {};
   vm.runInNewContext(compiled, {
     exports, Date, Number, String, JSON, console, process: { env: {} },
-    require: (name) => (name in imports ? imports[name] : require(name)),
+    require: (name) => {
+      if (name === "./runs" && !(name in imports) && imports["./db"]) return load("lib/runs.ts", { "./db": imports["./db"] });
+      return name in imports ? imports[name] : require(name);
+    },
   });
   return exports;
 }
 
 const roles = load("lib/roles.ts");
+const team = load("lib/team.ts", { "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") } });
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
 const INCIDENT = "214ee6c2-0016-4289-b045-64359ffb37b4";
@@ -43,7 +47,7 @@ test("a pointer summary shows the private detail in the operator's feed", () => 
     detail: "all LLM providers exhausted: anthropic: credit balance is too low",
   });
   const s = renderer.describe(e);
-  assert.match(s, /^INCIDENT \(HIGH\): all LLM providers exhausted/);
+  assert.equal(s, "INCIDENT (HIGH): The AI provider ran out of credits");
   assert.doesNotMatch(s, /details in incident/);
 });
 
@@ -112,24 +116,42 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: true }) };
   const sql = async (strings, ...values) => {
     const q = strings.join("?");
+    // #534: the open-PR set is two projections of GitHub's lifecycle —
+    // engineer runs and dossier drafts. This fixture has no dossier PR.
+    if (q.includes("FROM dossier_drafts")) return [];
     assert.match(q, /er\.pr_state = 'open'/);
     assert.ok(values.includes("tenant-a"));
     return [{
       project: "demo-site", pr_url: "https://github.com/acme-labs/demo-site/pull/121",
       completed_at: new Date("2026-12-02T12:39:39Z"),
-      payload: { branch_name: "minions/eng/x", review_status: "changes_requested", ci_conclusion: "failure", merge_blocked_reason: "CI failing" },
+      payload: { branch_name: "minions/eng/x", review_status: "changes_requested", ci_conclusion: "failure", merge_blocked_reason: "CI failing", last_synced_at: "2026-12-10T12:05:00Z", pr_title: "Add guided onboarding" },
       decision_summary: "Add guided onboarding",
+      project_repo: "acme-labs/demo-site",
+      kind: "implementation", decision_id: null, decision_status: null, dossier_blocked: null,
     }];
   };
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
-    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts"),
+    "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
+    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts", { "./team": team }), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
     "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./settings": load("lib/settings.ts"), "./team": team,
   });
   const [pr] = JSON.parse(JSON.stringify(await queries.listOpenPrs()));
   assert.deepEqual(pr, {
     project: "demo-site", prUrl: "https://github.com/acme-labs/demo-site/pull/121", prNumber: 121,
+    // PR 5 task 1: the title is the PR's own, from sync's pr_title — the
+    // decision_summary ("Add guided onboarding" here too) is no longer a
+    // title source.
     title: "Add guided onboarding", branch: "minions/eng/x", openedAt: "2026-12-02T12:39:39.000Z",
     reviewStatus: "changes_requested", ci: "failure", blockedReason: "CI failing",
+    unverifiedReason: null,
+    // PR 5 task 1: sync evidence rides along — confirmed by the sync
+    // stamp, stale against the freshness bound, no GitHub review/check
+    // state captured on this row.
+    syncError: null, lastSyncedAt: "2026-12-10T12:05:00Z", syncConfirmed: true, syncStale: true,
+    githubReview: null, githubChecks: null,
+    // #534: an engineer PR is an implementation PR with no owner-approval fact.
+    kind: "implementation", approvalState: null, decisionId: null,
   });
 });

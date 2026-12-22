@@ -43,6 +43,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   const row = {
     today_usd: 0.02,
     week_to_date_usd: 0.02,
+    lifetime_usd: 0.05,
     weekly_budget_usd: 25,
     sandbox_limits: [
       { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },
@@ -53,13 +54,17 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     return [row];
   };
   const queries = loadQueries({
+    "./incident-brief": {}, "./pr-verification": loadModule("lib/pr-verification.ts"),
     "./db": { sql: () => query },
+    "./runs": loadModule("lib/runs.ts", { "./db": { sql: () => query } }),
     "./tenant": { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({}) },
     "./schemas": {},
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": { humanizeEventName: (n) => n },
-    "./roster": { configuredAgentRoster: () => [] },
+    "./roster": { configuredAgentRoster: () => [] }, "./agent-activity": loadModule("lib/agent-activity.ts"), "./agent-work": loadModule("lib/agent-work.ts"),
+    "./settings": { normalizeTeam: () => null },
+    "./team": { rowsOnSeats: (rows) => rows, seatKey: (role, project) => `${role}@${project ?? "shared"}` },
     "./meetings/rituals": {},
     "./sentry": loadModule("lib/sentry.ts"),
   });
@@ -69,11 +74,27 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   assert.equal(calls.length, 1);
   assert.match(calls[0].text, /FROM cost_log/);
   assert.match(calls[0].text, /FROM tenant_projects/);
-  assert.ok(calls[0].values.every((value) => value === "tenant-a"));
+  // One snapshot, one tenant: every bound value is the tenant id, the
+  // as-of (null = now), or one of the canonical window bounds the
+  // snapshot computes once (PR 5 task 5) — never another tenant.
+  assert.ok(
+    calls[0].values.every(
+      (value) =>
+        value === "tenant-a" ||
+        value === null ||
+        (typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value)),
+    ),
+  );
+  assert.ok(calls[0].values.includes("tenant-a"));
   assert.equal(summary.week_to_date_usd, 0.02);
   assert.equal(summary.sandbox_limits[0].recorded_spend_usd, 0.02);
   assert.equal(summary.week_cap_usd, 25);
-  // #166: spend logged with no project counts against the sandbox limit, so
-  // the "lifetime" figure can never be smaller than the week's total.
-  assert.match(calls[0].text, /OR c\.project IS NULL/);
+  // RCA-3 S1: the display aggregation partitions the lifetime total — the
+  // $0.03 the one project line doesn't cover surfaces as unattributed_usd
+  // (its own "Unattributed" line), so the displayed parts sum to the
+  // displayed total. The #166 counts-against-the-limit semantics live in
+  // the Python budget guard, not in this display join.
+  assert.equal(summary.lifetime_usd, 0.05);
+  assert.equal(summary.unattributed_usd, 0.03);
+  assert.doesNotMatch(calls[0].text, /OR c\.project IS NULL/);
 });

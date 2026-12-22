@@ -74,8 +74,9 @@ def llm_for_role(
 def _with_failover(model_id: str, *, api_key: str, max_tokens: int, temperature: float) -> BaseLLM:
     """The tier's Anthropic LLM, wrapped in the provider failover cascade (#225).
 
-    Returns the plain LLM when failover is disabled or no fallback step has a
-    key configured, so behaviour without fallback keys is unchanged.
+    Returns the plain LLM when failover is disabled or the config offers this
+    tier no fallback step. Configured steps without a key are still named in
+    the exhausted error, so an outage shows what could not serve (#284).
     """
     from minions.llm_failover import build_failover_llm
 

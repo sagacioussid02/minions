@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { type AgentMemory, type Task } from "@/lib/schemas";
 import { prettyRole } from "@/lib/roles";
+import { blockedTaskCode, blockedTaskReason, blockedTaskSince } from "@/lib/task-blocked";
 
 type MemoryResponse = { memory: AgentMemory[] };
 
@@ -136,6 +137,25 @@ export function TaskDrawer({
             </>
           )}
         </section>
+
+        {task.status === "blocked" && (
+          <section className="mt-4 rounded-lg border border-[var(--state-danger)]/50 bg-[var(--state-danger)]/5 p-4">
+            <div className="text-xs font-semibold uppercase tracking-wider text-[var(--state-danger)]">
+              Blocked
+            </div>
+            <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-[var(--text-primary)]">
+              {blockedTaskReason(task) ?? "No reason was recorded for this block."}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2 text-xs text-[var(--text-muted)]">
+              {blockedTaskCode(task) && (
+                <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono">
+                  {blockedTaskCode(task)}
+                </span>
+              )}
+              {blockedTaskSince(task) && <span>since {blockedTaskSince(task)}</span>}
+            </div>
+          </section>
+        )}
 
         {discussion.length > 0 && (
           <details className="mt-4 rounded-lg border border-[var(--line)] bg-[var(--bg-surface)] p-4">

@@ -32,13 +32,16 @@ from minions.deployments.revert import (
 from minions.deployments.store_factory import DeploymentStoreLike
 from minions.deployments.verifier import run_health_checks
 from minions.models.deployment import (
+    DeploymentReceipt,
     DeploymentRecord,
     DeploymentStatus,
+    ResolvedDeployment,
 )
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.notify.base import Notifier
 
 if TYPE_CHECKING:
+    from minions.deployments.receipt import DeploymentReceiptStore
     from minions.github.client import GitHubClient
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,11 @@ class DeploymentOutcome(BaseModel):
     failed_probes: int = 0
     total_probes: int = 0
     reason: str | None = None
+    # Sweep verdicts are never acceptance-grade (D8): the sweep reads the
+    # latest head and may fall back to URL probes, so its "healthy" can
+    # attach to the wrong release. Only ``verify_deployment_receipt``,
+    # keyed to a specific merge commit, issues an acceptance receipt.
+    acceptance_grade: bool = False
 
 
 class DeploymentSweepReport(BaseModel):
@@ -291,6 +299,130 @@ def _run_one(
         failed_probes=record.failed_count,
         revert_decision_id=record.revert_decision_id,
     )
+
+
+def classify_run(
+    *,
+    human_steps: list[str] | tuple[str, ...] = (),
+    human_merged: bool = False,
+    human_deployed: bool = False,
+    human_verified: bool = False,
+) -> Literal["acceptance", "recovery_test"]:
+    """Close-out classification (D8): any human step = recovery test."""
+    steps = _human_steps(
+        human_steps=human_steps,
+        human_merged=human_merged,
+        human_deployed=human_deployed,
+        human_verified=human_verified,
+    )
+    return "recovery_test" if steps else "acceptance"
+
+
+def _human_steps(
+    *,
+    human_steps: list[str] | tuple[str, ...] = (),
+    human_merged: bool = False,
+    human_deployed: bool = False,
+    human_verified: bool = False,
+) -> list[str]:
+    steps = list(human_steps)
+    for flag, name in (
+        (human_merged, "merge"),
+        (human_deployed, "deploy"),
+        (human_verified, "verify"),
+    ):
+        if flag and name not in steps:
+            steps.append(name)
+    return steps
+
+
+def verify_deployment_receipt(
+    *,
+    project: str,
+    pr_number: int,
+    reviewed_head_sha: str,
+    merge_commit_sha: str,
+    deployment_store: DeploymentStoreLike | None = None,
+    receipt_store: DeploymentReceiptStore | None = None,
+    deployment: ResolvedDeployment | None = None,
+    deployment_lookup: Callable[[str], ResolvedDeployment | None] | None = None,
+    probe_healthy: bool = False,
+    human_steps: list[str] | tuple[str, ...] = (),
+    human_merged: bool = False,
+    human_deployed: bool = False,
+    human_verified: bool = False,
+    now: datetime | None = None,
+) -> DeploymentReceipt | None:
+    """Issue a deployment receipt for one specific merge, or return None.
+
+    The deployment is resolved *for the merge commit* — via the explicit
+    ``deployment``, via ``deployment_lookup(merge_commit_sha)``, or via an
+    already-verified ``DeploymentRecord`` whose SHA is the merge commit.
+    A receipt is issued only when all of these hold:
+
+    * a deployment was resolved (a URL probe alone, however healthy,
+      resolves no deployment — ``probe_healthy`` never substitutes);
+    * the deployment carries a build identifier;
+    * the deployment's commit is exactly ``merge_commit_sha`` — never
+      the reviewed head (the squash case) and never a later head that
+      moved after the merge;
+    * verification against that build is healthy.
+
+    On success the receipt is persisted to ``receipt_store`` when one
+    is given. A human-performed step does not block the receipt — it
+    reclassifies it: ``receipt.classification`` is ``recovery_test``
+    and ``receipt.is_acceptance_pass`` is False.
+    """
+    resolved = deployment
+    if resolved is None and deployment_lookup is not None:
+        resolved = deployment_lookup(merge_commit_sha)
+    if resolved is None and deployment_store is not None:
+        # An already-healthy record counts only when its SHA *is* the
+        # merge commit — find_by_sha is keyed by exactly that SHA, so a
+        # healthy record for a moved head or the reviewed head is never
+        # picked up here.
+        record = deployment_store.find_by_sha(project, merge_commit_sha)
+        if record is not None:
+            resolved = ResolvedDeployment(
+                build_id=record.target_deploy_id,
+                commit_sha=record.merge_sha,
+                healthy=record.status == DeploymentStatus.HEALTHY,
+                verification_result=record.status.value,
+            )
+    if resolved is None:
+        # Probe-only health (probe_healthy=True) reaches here with no
+        # resolved deployment and never produces a receipt on its own.
+        _ = probe_healthy
+        return None
+    if not resolved.build_id:
+        return None
+    if resolved.commit_sha != merge_commit_sha:
+        return None
+    if not resolved.healthy or resolved.verification_result != "healthy":
+        return None
+
+    issued = now or datetime.now(tz=UTC)
+    receipt = DeploymentReceipt(
+        project=project,
+        pr_number=pr_number,
+        reviewed_head_sha=reviewed_head_sha,
+        merge_commit_sha=merge_commit_sha,
+        deployed_build_id=resolved.build_id,
+        deployed_commit_sha=resolved.commit_sha,
+        verification_result=resolved.verification_result,
+        human_steps=_human_steps(
+            human_steps=human_steps,
+            human_merged=human_merged,
+            human_deployed=human_deployed,
+            human_verified=human_verified,
+        ),
+        issued_at=issued,
+        verified_at=issued,
+    )
+    if receipt_store is not None:
+        with suppress(Exception):
+            receipt_store.save(receipt)
+    return receipt
 
 
 def _poll_vercel(

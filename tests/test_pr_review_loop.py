@@ -13,9 +13,29 @@ from minions.github.client import GitHubError
 from minions.github.models import PullRequest
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.scheduled.pr_review_loop import run_pr_review_loop
+from minions.settings.model import Consent, Permissions, ProjectSettings
+from minions.settings.store import SettingsStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECTS_DIR = REPO_ROOT / "projects"
+FOUNDER_TENANT = "11111111-1111-1111-1111-111111111111"
+
+
+def _saved_settings(tmp_path: Path, monkeypatch: Any) -> SettingsStore:
+    """A saved crew-merge consent record for Demo (task 5: derived-only
+    settings no longer merge; a live merge needs a saved record)."""
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", FOUNDER_TENANT)
+    store = SettingsStore(tmp_path / "settings.json")
+    store.save(
+        FOUNDER_TENANT,
+        "Demo",
+        ProjectSettings(
+            permissions=Permissions(merge="crew_low_medium", consent=Consent.granted())
+        ),
+        by="owner",
+        expected_version=0,
+    )
+    return store
 
 
 class _FakeGH:
@@ -27,8 +47,18 @@ class _FakeGH:
         merge_result: bool = True,
         merge_state_for: dict[int, str | None] | None = None,
         merged_prs: set[int] | None = None,
+        files: list[dict[str, Any]] | None = None,
     ) -> None:
         self.ci_for = ci_for
+        # A small diff in one source directory plus its test: low risk.
+        self.files = (
+            files
+            if files is not None
+            else [
+                {"filename": "src/app.py", "additions": 4, "deletions": 1},
+                {"filename": "tests/test_app.py", "additions": 6, "deletions": 0},
+            ]
+        )
         self.comments: list[tuple[int, str]] = []
         self.merge_error = merge_error
         self.merge_result = merge_result
@@ -75,6 +105,9 @@ class _FakeGH:
 
     def comment_on_pull_request(self, *, number: int, body: str) -> None:
         self.comments.append((number, body))
+
+    def list_pull_request_files(self, *, number: int, **_: Any) -> list[dict[str, Any]]:
+        return self.files
 
     def merge_pull_request(self, *, number: int, **_: Any) -> bool:
         self.merge_calls.append(number)
@@ -125,7 +158,9 @@ def _save_record(store: EngineerRunStore, record: EngineerRunRecord) -> None:
     )
 
 
-def test_pr_review_loop_assigns_reviewers_and_posts_comments(tmp_path: Path) -> None:
+def test_pr_review_loop_assigns_reviewers_and_posts_comments(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
     decisions = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "runs.json")
     decision = _decision()
@@ -139,6 +174,7 @@ def test_pr_review_loop_assigns_reviewers_and_posts_comments(tmp_path: Path) -> 
         store=decisions,
         engineer_runs_store=runs,
         open_github_client=lambda _m: gh,
+        settings_store=_saved_settings(tmp_path, monkeypatch),
     )
 
     assert report.merged == 1
@@ -226,7 +262,7 @@ def test_pr_review_loop_does_not_file_new_decision_even_if_legacy_one_exists(
     assert [f.id for f in fixes] == [legacy.id]
 
 
-def test_pr_review_loop_does_not_double_comment(tmp_path: Path) -> None:
+def test_pr_review_loop_does_not_double_comment(tmp_path: Path, monkeypatch: Any) -> None:
     decisions = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "runs.json")
     decision = _decision()
@@ -234,18 +270,21 @@ def test_pr_review_loop_does_not_double_comment(tmp_path: Path) -> None:
     _save_record(runs, _run_record(str(decision.id), pr_number=11))
 
     gh = _FakeGH({11: ("success", None)})
+    settings_store = _saved_settings(tmp_path, monkeypatch)
 
     run_pr_review_loop(
         projects_dir=PROJECTS_DIR,
         store=decisions,
         engineer_runs_store=runs,
         open_github_client=lambda _m: gh,
+        settings_store=settings_store,
     )
     run_pr_review_loop(
         projects_dir=PROJECTS_DIR,
         store=decisions,
         engineer_runs_store=runs,
         open_github_client=lambda _m: gh,
+        settings_store=settings_store,
     )
 
     assert len(gh.comments) == 3
@@ -278,7 +317,7 @@ def test_pr_review_loop_adds_security_reviewer_for_high_risk(tmp_path: Path) -> 
 
 
 def test_pr_review_loop_hands_off_when_branch_protection_blocks_merge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: Any
 ) -> None:
     decisions = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "runs.json")
@@ -296,6 +335,7 @@ def test_pr_review_loop_hands_off_when_branch_protection_blocks_merge(
         store=decisions,
         engineer_runs_store=runs,
         open_github_client=lambda _m: gh,
+        settings_store=_saved_settings(tmp_path, monkeypatch),
     )
 
     assert report.handoff == 1

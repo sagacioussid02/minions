@@ -25,8 +25,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from minions.deployments.verifier import run_health_checks
-from minions.models.deployment import DeploymentRecord
 from minions.models.manifest import Manifest
 from minions.scheduled.site_sentry import ProbeSample, SiteSentryOutcome, _persist_samples
 from minions.sentry.safe_http import RefusedURLError, SafeResponse, check_url, safe_get
@@ -52,6 +50,9 @@ Fetch = Callable[[str, float], SafeResponse]
 Persist = Callable[[str, list[SiteSentryOutcome], datetime], None]
 # After each probe: update the alert (D5). Returns a note for the outcome line.
 OnProbe = Callable[[UUID, str, str, SiteSentryOutcome, datetime], str | None]
+# After each probe: step the site-incident lifecycle (#532) — a sustained
+# failure files crew work, a sustained recovery resolves it. Same shape.
+OnIncident = OnProbe
 
 
 class ManifestNotLoadedError(Exception):
@@ -84,6 +85,7 @@ def run_tenant_site_sentry(
     fetch: Fetch | None = None,
     persist: Persist = _persist_samples,
     on_probe: OnProbe | None = None,
+    on_incident: OnIncident | None = None,
     now: datetime | None = None,
 ) -> str:
     """Run one tick for ``project`` (the ``tenant_projects`` slug). Returns
@@ -140,34 +142,26 @@ def run_tenant_site_sentry(
         alert = on_probe(tenant_id, project, url, outcome, at)
         if alert:
             notes.append(alert)
+    if on_incident is not None and outcome.samples:
+        incident = on_incident(tenant_id, project, url, outcome, at)
+        if incident:
+            notes.append(incident)
     return "; ".join(notes)
 
 
 def probe(manifest: Manifest, url: str, *, fetch: Fetch) -> SiteSentryOutcome:
     """Probe ``url`` with the manifest's checks through ``fetch``. No image
-    scraping, and certificate expiry from each probe's own handshake."""
+    scraping, and certificate expiry from each probe's own handshake.
+
+    PR 5 task 6: this delegates to the one shared probe core
+    (``probe_manifest``); the tenant path contributes its SSRF-safe
+    fetch and ``read_cert=False`` — cert expiry comes only from the
+    safe fetch's handshakes, never a raw socket.
+    """
+    from minions.scheduled.site_sentry import probe_manifest
+
     cfg = manifest.deploy.model_copy(update={"production_url": url, "check_image_assets": False})
-    record = DeploymentRecord(
-        project=manifest.name,
-        merge_sha="synthetic",
-        deploy_target="generic",
-        production_url=url,
-    )
-    run_health_checks(config=cfg, record=record, fetch=fetch)
-    paths = [c.path for c in cfg.health_checks] or ["/"]
-    samples = [
-        ProbeSample(
-            check_path=paths[i] if i < len(paths) else r.url,
-            ok=r.ok,
-            status_code=r.actual_status,
-            latency_ms=r.latency_ms,
-            error=r.error,
-            cert_expires_at=r.cert_not_after,
-        )
-        for i, r in enumerate(record.health_check_results)
-        if r.kind == "path"
-    ]
-    return SiteSentryOutcome(project=manifest.name, status="probed", samples=samples)
+    return probe_manifest(manifest.model_copy(update={"deploy": cfg}), fetch=fetch, read_cert=False)
 
 
 def _safe_fetch(url: str, timeout: float) -> SafeResponse:

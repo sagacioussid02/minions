@@ -328,3 +328,43 @@ def test_clocks_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Clocks.from_env().decide_after == 49 * H
     monkeypatch.setenv("MINIONS_QUESTION_NUDGE_HOURS", "soon")
     assert Clocks.from_env().nudges == Clocks().nudges
+
+
+# ---- project-direction B3: a direction meeting's questions ----------------------
+
+
+def test_a_direction_question_is_asked_at_once_with_a_72_hour_window() -> None:
+    q = _q(
+        "Who is the first user?",
+        status=QuestionStatus.OPEN,
+        created_at=T0 - H,  # an hour old: a role's question would still wait a day
+        direction_id="dir-1",
+        why="The vision depends on it.",
+        default_answer="Solo developers.",
+    )
+    w = _World(q)
+    w.sweep(T0)
+    got = w.get(q)
+    assert got.status is QuestionStatus.ASKED
+    assert got.decide_at == T0 + 72 * H
+    (_, _, body) = w.emails[0]
+    assert "Product Owner, Project team asks" in body
+    assert "Why: The vision depends on it." in body
+    assert "If you don't answer: Solo developers." in body
+    assert "the crew goes ahead on its default" in body
+
+
+def test_a_direction_question_past_its_deadline_is_left_to_the_direction_meeting() -> None:
+    q = _q(
+        "Who is the first user?",
+        status=QuestionStatus.ASKED,
+        asked_at=T0 - 80 * H,
+        nudges_sent=2,
+        decide_at=T0 - H,
+        direction_id="dir-1",
+        default_answer="Solo developers.",
+    )
+    w = _World(q)
+    report = w.sweep(T0, judge=True)
+    assert w.queued == [] and report.dropped == []
+    assert w.get(q).status is QuestionStatus.ASKED

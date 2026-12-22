@@ -17,7 +17,7 @@ from uuid import UUID
 
 from minions.approval.store import DecisionStore
 from minions.crews import planning
-from minions.crews.planning import _sprint_context_block, run_planning_crew
+from minions.crews.planning import PriorSprint, _sprint_context_block, run_planning_crew
 from minions.jobs import Job, JobKind
 from minions.jobs.fake import FakeJobStore
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -129,7 +129,7 @@ def test_the_planner_is_told_not_to_repropose_recent_sprints() -> None:
         today=NOW.date(),
         recent_sprints=[(6, ["Add CONTRIBUTING.md", "Enable baseline CI"])],
     )
-    assert "Do not propose their items again" in block
+    assert "Do not propose again work that shipped or is in progress" in block
     assert "- Sprint 6: Add CONTRIBUTING.md; Enable baseline CI" in block
     assert "Sprint 7" in block
 
@@ -206,8 +206,49 @@ def test_recent_approved_sprints_lists_only_this_projects_approved_work(tmp_path
     store.save(_sprint(3, DecisionStatus.EXECUTED, ["Old"]))
     store.save(_sprint(2, DecisionStatus.EXECUTED, ["Older"]))
 
+    # No engineer runs recorded: approved, not built yet (#328).
     assert recent_approved_sprints(store, _manifest()) == [
-        (6, ["Add CONTRIBUTING.md", "Enable CI"]),
-        (5, ["Write README"]),
-        (3, ["Old"]),
+        PriorSprint(6, ["Add CONTRIBUTING.md", "Enable CI"], "not_started"),
+        PriorSprint(5, ["Write README"], "not_started"),
+        PriorSprint(3, ["Old"], "not_started"),
     ]
+
+
+def test_pilot_flag_does_not_disable_overlap_guard_without_reserved_scope(
+    monkeypatch: Any,
+) -> None:
+    """A pilot flag is not proof of independent work or available capacity."""
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY", "1")
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY_TENANTS", str(A))
+    inputs = SchedulerInputs(
+        projects=[
+            ProjectInput(
+                tenant_id=A,
+                project="p",
+                created_at=NOW - timedelta(days=3),
+                planning_cadence_hours=1,
+                in_flight_sprint=6,
+            )
+        ]
+    )
+    store = FakeJobStore()
+    stale_queued = store.enqueue(
+        Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW)
+    )
+
+    def unexpected_run(*_args: Any) -> None:
+        raise AssertionError("must not invoke the planner with unproved overlap scope")
+
+    for now in (NOW, NOW + timedelta(hours=1)):
+        # Rebuild dependencies with the same persistent state, as a restarted
+        # scheduler/worker would. The old slot cannot become a second proposal.
+        report = materialize_jobs(store, inputs, now)
+        assert [job.id for job in _active_planning(store)] == [stale_queued.id]
+        assert report.outcomes[0].reason == "waiting on Sprint 6 to finish (in flight)"
+        handler = make_planning_handler(
+            run_planning=unexpected_run,
+            pending_proposal=lambda t, p: None,
+            already_planned=lambda job_id: False,
+            in_flight=lambda t, p: 6,
+        )
+        assert handler(stale_queued) == "skipped: Sprint 6 still in flight"

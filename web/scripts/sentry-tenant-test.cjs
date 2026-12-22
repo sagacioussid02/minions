@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Epic #262, D6: the tenant's site in HQ, worst state first.
 const assert = require("node:assert/strict");
@@ -136,6 +137,7 @@ test("site counts: sampled sites count even without a tenant target", () => {
 
 const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
 const sidebar = load("components/sidebar/Sidebar.tsx", {
+  "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
   "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData, isError: false }) },
   "next/link": { __esModule: true, default: Link },
   "@/lib/sentry": sentry,
