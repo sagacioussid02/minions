@@ -31,10 +31,14 @@ target. Workflow runs and issues are read live from GitHub; reviews and merges c
 records. Task 2 checks each source (and, for GitHub, the install's read permission); one it
 can't read stays null with the reason.
 
-Computed once a day by the scrum pass. A failure is a machinery failure on its run record
-and never stops the scrum.
+Computed by the execute sweep, at most once every 20 hours per project (it has the GitHub
+clients and runs far more often than the scrum). Founder projects, which have no workspace id,
+are not computed. A failure of one KPI or project never stops another.
 
-**Freshness.** The pass depends on the scrum firing, so each project stores when its KPIs were
+`defect_rate` and `red_merges` have no stored source yet. They are in the catalogue and show
+"not measured" until one exists.
+
+**Freshness.** The pass depends on the sweep running, so each project stores when its KPIs were
 last computed, whether or not any value changed. The panel and `progress_against_plan` show
 that time, and mark the values stale when it is more than 36 hours old.
 
@@ -61,14 +65,17 @@ the default "not now". Accepted ones are planning input. Dry run unless
 
 ## D5. Outcome KPIs
 
-For each `intent` target the PO drafts one KPI (label, unit, direction), at most 5, stored
-as `outcome`. Where the target is countable from the repo (milestone items merged) it is
-computed. Otherwise the owner enters the value on the project page. A removed target
-deactivates its KPI and keeps its history.
+For each `intent` target there is one KPI, at most 5, stored as `outcome`: the target's own
+words as the label, "up" as the direction, no unit until the owner gives one. It is made
+without a model call, by the same sweep that computes the technical KPIs, so a new target
+shows within one sweep. Every outcome KPI is `owner_reported` for now: the owner enters a
+value and a unit on the project page, labelled "reported by you" with its day. Computing
+one from the repo (milestone items merged) is left for later. A removed target switches its
+KPI off and keeps its history; one the owner turned off stays off.
 
 ## D6. Progress
 
-`progress_against_plan(project) -> PlanProgress`, pure over: the direction in use and its
+`buildPlanProgress` (web/lib/plan-progress.ts), the `progress_against_plan` of this design,, pure over: the direction in use and its
 current milestone (or "no direction yet"), sprint number out of 10, the last sprint audit
 verdicts, KPI latest value and change over 14 days, pinned sprint goals, and the next
 queued rituals. The project page renders it, and the PO's answers are given it as context,

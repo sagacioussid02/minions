@@ -199,36 +199,15 @@ export function foldTenantRunSpend(
  * snapshot's per-project line and all groups equal the lifetime total.
  * A run's PR outcome resolves from its own subject, else its child PR
  * run's subject, else engineer_runs via the subject's decision_id;
- * the PR's state is engineer_runs' latest row for that URL.
+ * the PR's state is engineer_runs' latest row for that URL. Enrich only\n * after summing the ledger; ambiguous PR candidates don't get attributed.
  */
 export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
   const s = sql();
   const rows = (await s`
     WITH grouped AS (
-      SELECT
-        c.project AS project,
-        c.run_id::text AS run_id,
-        r.title, r.kind, r.state,
-        COALESCE(r.created_at, MAX(c.ts)) AS at,
-        SUM(c.cost_usd)::float8 AS cost_usd,
-        COALESCE(
-          r.subject->>'pr_url',
-          (SELECT ch.subject->>'pr_url' FROM runs ch
-            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
-            ORDER BY ch.created_at LIMIT 1),
-          er.pr_url
-        ) AS pr_url,
-        COALESCE(
-          (r.subject->>'pr_number')::int,
-          (SELECT (ch.subject->>'pr_number')::int FROM runs ch
-            WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
-            ORDER BY ch.created_at LIMIT 1),
-          (er.payload->>'pr_number')::int
-        ) AS pr_number
+      SELECT c.project, c.run_id, MAX(c.ts) AS last_charge_at,
+             SUM(c.cost_usd)::float8 AS cost_usd
       FROM cost_log c
-      LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = c.run_id
-      LEFT JOIN engineer_runs er
-        ON er.tenant_id = ${tid} AND er.decision_id = r.subject->>'decision_id'
       WHERE c.tenant_id = ${tid}
         AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
           SELECT 1 FROM cost_log f
@@ -236,15 +215,39 @@ export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
             AND f.payload->>'supersedes' = c.payload->>'entry_id'
             AND COALESCE(f.payload->>'kind', 'final') = 'final'
         ))
-      GROUP BY c.project, c.run_id, r.id, r.title, r.kind, r.state,
-               r.created_at, r.subject, er.pr_url, er.payload
+      GROUP BY c.project, c.run_id
     )
-    SELECT g.project, g.run_id, g.title, g.kind, g.state, g.at, g.cost_usd,
-           g.pr_url, g.pr_number,
+    SELECT g.project, g.run_id::text AS run_id, r.title, r.kind, r.state,
+           COALESCE(r.created_at, g.last_charge_at) AS at, g.cost_usd,
+           pr.pr_url, pr.pr_number,
            (SELECT er2.pr_state FROM engineer_runs er2
-             WHERE er2.tenant_id = ${tid} AND er2.pr_url = g.pr_url
-             ORDER BY er2.completed_at DESC NULLS LAST LIMIT 1) AS pr_state
+             WHERE er2.tenant_id = ${tid} AND er2.pr_url = pr.pr_url
+             ORDER BY er2.completed_at DESC NULLS LAST, er2.decision_id, er2.task_key
+             LIMIT 1) AS pr_state
     FROM grouped g
+    LEFT JOIN runs r ON r.tenant_id = ${tid}::uuid AND r.id = g.run_id
+    LEFT JOIN LATERAL (
+      SELECT MIN(ch.subject->>'pr_url') AS pr_url,
+             MIN((ch.subject->>'pr_number')::int) AS pr_number
+      FROM runs ch
+      WHERE ch.tenant_id = ${tid}::uuid AND ch.parent_id = r.id AND ch.kind = 'pr'
+        AND NULLIF(ch.subject->>'pr_url', '') IS NOT NULL
+      HAVING COUNT(*) = 1
+    ) child ON NULLIF(r.subject->>'pr_url', '') IS NULL
+    LEFT JOIN LATERAL (
+      SELECT MIN(er.pr_url) AS pr_url, MIN((er.payload->>'pr_number')::int) AS pr_number
+      FROM engineer_runs er
+      WHERE er.tenant_id = ${tid} AND er.decision_id = r.subject->>'decision_id'
+        AND (NULLIF(r.subject->>'task_id', '') IS NULL OR er.task_key = r.subject->>'task_id')
+      HAVING COUNT(*) = 1
+    ) engineer ON NULLIF(r.subject->>'pr_url', '') IS NULL AND child.pr_url IS NULL
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(NULLIF(r.subject->>'pr_url', ''), child.pr_url,
+                      NULLIF(engineer.pr_url, '')) AS pr_url,
+             CASE WHEN NULLIF(r.subject->>'pr_url', '') IS NOT NULL THEN (r.subject->>'pr_number')::int
+                  WHEN child.pr_url IS NOT NULL THEN child.pr_number
+                  WHEN NULLIF(engineer.pr_url, '') IS NOT NULL THEN engineer.pr_number END AS pr_number
+    ) pr
     ORDER BY g.cost_usd DESC
   `) as Array<{
     project: string | null;

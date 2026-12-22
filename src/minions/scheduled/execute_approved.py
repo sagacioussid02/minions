@@ -1140,6 +1140,12 @@ def run_execute_approved(
                 manifests_by_key=manifests_by_key,
                 open_github_client=open_github_client,
             )
+        with suppress(Exception):
+            _compute_kpis(
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                open_github_client=open_github_client,
+            )
 
     return ExecuteApprovedReport(
         started_at=started,
@@ -1329,6 +1335,69 @@ def _audit_sprints(
                 audit_store=make_sprint_audit_store(),
                 decision_store=store,
                 decision_pr=decision_pr,
+            )
+        )
+    finally:
+        for c in clients.values():
+            if c is not None:
+                with suppress(Exception):
+                    c.close()
+
+
+def _compute_kpis(
+    *,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> int:
+    """Compute each project's technical KPIs when due (leadership-kpis D2). Never raises."""
+    from datetime import UTC, datetime
+
+    from minions.kpis.run import compute_due
+    from minions.kpis.store_factory import make_kpi_store
+
+    clients: dict[tuple[str, str], GitHubClient | None] = {}
+    targets = {
+        (m.tenant_id, m.name): m
+        for m in manifests_by_key.values()
+        if m.tenant_id and m.source.kind == "github" and m.source.repo
+    }
+
+    def ci_runs_for(tenant_id: str, project: str) -> Callable[[], list[dict[str, Any]]]:
+        def read() -> list[dict[str, Any]]:
+            m = targets[(tenant_id, project)]
+            if (tenant_id, project) not in clients:
+                clients[(tenant_id, project)] = open_github_client(m)
+            gh = clients[(tenant_id, project)]
+            if gh is None:
+                raise RuntimeError("no GitHub client")
+            return gh.list_workflow_runs(branch=m.source.default_branch, per_page=100)
+
+        return read
+
+    def sync_outcomes(store: Any) -> None:
+        from minions.kpis.outcomes import sync_outcome_defs
+        from minions.settings.store_factory import make_settings_store
+
+        settings = make_settings_store()
+        for tenant_id, project in sorted(targets):
+            with suppress(Exception):
+                stored = settings.get(tenant_id, project)
+                if stored is not None:
+                    sync_outcome_defs(store, tenant_id, project, stored.settings.intent.targets)
+
+    try:
+        kpi_store = make_kpi_store()
+        sync_outcomes(kpi_store)
+        return len(
+            compute_due(
+                sorted(targets),
+                store=kpi_store,
+                ci_runs_for=ci_runs_for,
+                runs_for=lambda t, p: [
+                    r for r in engineer_runs_store.list_by_project(p) if r.tenant_id == t
+                ],
+                now=datetime.now(tz=UTC),
             )
         )
     finally:

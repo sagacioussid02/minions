@@ -173,6 +173,7 @@ QUESTION_SITES = {
     "engineer/peer.py": "a reviewer asks the PE a design question (work); the PE answers",
     "scheduled/blocker_escalation.py": "a blocker aged past a day (work); machinery blocks are skipped",
     "scheduled/execute_approved.py": "a guardrail blocked the plan (policy); machinery is requeued",
+    "scheduled/fix_decision.py": "the tenant fix loop's review rounds ran out (work)",
     "scheduled/pr_owner_sweep.py": "CI, conflict or review rounds ran out (work)",
     "scheduled/pr_review_loop.py": "review rounds ran out (work)",
     "scheduled/scrum.py": "a blocker raised to the PO (work)",

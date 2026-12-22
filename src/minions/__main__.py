@@ -82,6 +82,7 @@ cost_app = typer.Typer(
     help="Inspect per-project LLM cost (read from data/local/cost_log.jsonl).",
     no_args_is_help=True,
 )
+kpis_app = typer.Typer(help="A project's technical KPIs.", no_args_is_help=True)
 audit_app = typer.Typer(
     help="Inspect Audit & Challenge findings (Code/Process/Cost auditor + Devil's Advocate).",
     no_args_is_help=True,
@@ -118,6 +119,7 @@ app.add_typer(cron_app, name="cron")
 app.add_typer(cost_app, name="cost")
 app.add_typer(audit_app, name="audit")
 app.add_typer(db_app, name="db")
+app.add_typer(kpis_app, name="kpis")
 app.add_typer(questions_app, name="questions")
 app.add_typer(dossier_app, name="dossier")
 app.add_typer(backlog_app, name="backlog")
@@ -4437,6 +4439,7 @@ def cron_pr_owner_sweep(
     answers.
     """
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.crews.repair_lease import RepairLeaseStore
     from minions.questions.store_factory import make_question_store
     from minions.scheduled.pr_owner_sweep import run_pr_owner_sweep
 
@@ -4459,6 +4462,7 @@ def cron_pr_owner_sweep(
         dry_run=dry_run,
         cost_log_path=COST_LOG_PATH,
         max_dispatches_per_sweep=max_dispatches,
+        repair_lease_store=RepairLeaseStore(ENGINEER_RUNS_PATH.parent / "repair_leases.json"),
     )
     rprint(
         f"\n[bold]PR owner sweep[/bold] — retried {report.retried}, "
@@ -6082,3 +6086,49 @@ def settings_backfill(
         typer.echo("  note: MINIONS_FOUNDER_TENANT_ID is unset, so founder projects were skipped.")
     if report.errors:
         raise typer.Exit(1)
+
+
+@kpis_app.command("show")
+def kpis_show(
+    project: str = typer.Argument(...),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Workspace id; default the founder's."
+    ),
+) -> None:
+    """Show a project's KPIs: latest value, change over 14 days, and how fresh they are."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.kpis.model import is_stale
+    from minions.kpis.store_factory import make_kpi_store
+
+    tid = tenant or (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    if not tid:
+        typer.echo("No workspace: pass --tenant, or set MINIONS_FOUNDER_TENANT_ID.")
+        raise typer.Exit(1)
+    store = make_kpi_store()
+    now = datetime.now(tz=UTC)
+    defs = [d for d in store.defs(tid, project) if d.active]
+    if not defs:
+        typer.echo("No KPIs yet: they are computed once a day by the execute sweep.")
+        return
+    by_key: dict[str, list] = {}
+    for v in store.values_since(tid, project, (now - timedelta(days=14)).date()):
+        by_key.setdefault(v.key, []).append(v)
+    computed = store.computed_at(tid, project)
+    stale = is_stale(computed, now)
+    typer.echo(
+        f"Computed {computed:%Y-%m-%d %H:%M} UTC" + (" (STALE)" if stale else "")
+        if computed
+        else "Never computed (STALE)"
+    )
+    for d in defs:
+        rows = by_key.get(d.key, [])
+        last = rows[-1] if rows else None
+        if last is None or last.value is None:
+            line = f"not measured: {last.reason if last else 'no value yet'}"
+        else:
+            first = next((r.value for r in rows if r.value is not None), None)
+            change = "" if first is None or first == last.value else f" ({last.value - first:+.1f})"
+            line = f"{last.value:g} {d.unit}{change}, {last.samples} samples"
+        target = f"  target {d.target:g}" if d.target is not None else ""
+        typer.echo(f"{d.label}: {line}{target}")
