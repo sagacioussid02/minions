@@ -177,6 +177,7 @@ QUESTION_SITES = {
     "scheduled/pr_owner_sweep.py": "CI, conflict or review rounds ran out (work)",
     "scheduled/pr_review_loop.py": "review rounds ran out (work)",
     "scheduled/scrum.py": "a blocker raised to the PO (work)",
+    "suggestions/run.py": "the PE suggests an architecture change (product); it blocks nothing",
 }
 
 

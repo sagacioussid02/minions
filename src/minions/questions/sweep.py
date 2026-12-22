@@ -271,13 +271,23 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
-                    and q.kind != "sprint_goal"
+                    and q.kind not in ("sprint_goal", "architecture")
                     and waited < clocks.adopt_after
                 ):
                     continue
                 _adopt(q, now, clocks)
                 mail.asked.append(q)
                 pending.append((q, "question_asked"))
+                continue
+
+            if q.kind == "architecture":
+                # A suggestion blocks nothing: no reminders, no PO judgment. Unanswered
+                # by its deadline, the default ("not now") stands.
+                if q.decide_at is not None and now >= q.decide_at:
+                    q.status = QuestionStatus.WITHDRAWN
+                    q.withdrawn_reason = "no answer: not now"
+                    _commit(q, "question_withdrawn", tenant_id, now, save, record, report)
+                    report.withdrawn.append(str(q.id))
                 continue
 
             if q.decide_at is not None and now >= q.decide_at:
@@ -415,6 +425,13 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         q.asked_at = now
         q.nudges_sent = 0
         q.decide_at = now + DIRECTION_ANSWER_WINDOW
+        return
+    if q.kind == "architecture":
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "po"
+        q.decide_at = now + timedelta(days=7)
         return
     if q.kind == "sprint_goal":
         # Asked at once; its deadline was set when it was filed (D5).

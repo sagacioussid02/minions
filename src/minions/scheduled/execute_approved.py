@@ -1146,6 +1146,12 @@ def run_execute_approved(
                 manifests_by_key=manifests_by_key,
                 open_github_client=open_github_client,
             )
+        with suppress(Exception):
+            _pe_suggestions(
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                open_github_client=open_github_client,
+            )
 
     return ExecuteApprovedReport(
         started_at=started,
@@ -1405,6 +1411,84 @@ def _compute_kpis(
             if c is not None:
                 with suppress(Exception):
                     c.close()
+
+
+def _pe_suggestions(
+    *,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> int:
+    """The Principal Engineer's weekly architecture pass (leadership-kpis D4).
+    A dry run (nothing called, nothing written) unless MINIONS_PE_SUGGESTIONS=on.
+    Never raises."""
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    from minions.kpis.store_factory import make_kpi_store
+    from minions.questions import make_question_store
+    from minions.suggestions.llm import pe_call
+    from minions.suggestions.run import mode_on, run_pass
+    from minions.suggestions.store_factory import make_pass_store
+
+    targets = [
+        m for m in manifests_by_key.values()
+        if m.tenant_id and m.source.kind == "github" and m.source.repo
+    ]  # fmt: skip
+    if not targets:
+        return 0
+    if not mode_on():
+        logger.info(
+            "PE suggestions: dry run (%d projects); set MINIONS_PE_SUGGESTIONS=on", len(targets)
+        )
+        return 0
+    now = datetime.now(tz=UTC)
+    passes = make_pass_store()
+    kpis = make_kpi_store()
+    questions = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    done = 0
+    for m in sorted(targets, key=lambda x: (x.tenant_id or "", x.name)):
+        tenant_id = m.tenant_id or ""
+        try:
+            last = passes.last(tenant_id, m.name)
+            if last is not None and now - last.ran_at < timedelta(days=7):
+                continue  # not due: skip before any GitHub call
+            gh = open_github_client(m)
+            if gh is None:
+                continue
+            try:
+                head = gh.get_branch_ref(m.source.default_branch).sha
+                repo_paths = set(gh.get_tree_entries(head))
+            finally:
+                with suppress(Exception):
+                    gh.close()
+            since = now - timedelta(days=14)
+            recent = sorted({
+                p for r in engineer_runs_store.list_by_project(m.name)
+                if r.tenant_id == tenant_id and r.pr_state == "merged"
+                and r.merged_at is not None and r.merged_at >= since
+                for p in r.files_changed
+            })  # fmt: skip
+            labels = {d.key: d for d in kpis.defs(tenant_id, m.name) if d.active}
+            latest = {}
+            for v in kpis.values_since(tenant_id, m.name, since.date()):
+                latest[v.key] = v
+            kpi_lines = [
+                f"{labels[k].label}: {v.value:g} {labels[k].unit}"
+                for k, v in latest.items() if k in labels and v.value is not None
+            ]  # fmt: skip
+            run_pass(
+                tenant_id=tenant_id, project=m.name,
+                call=pe_call(tenant_id=tenant_id, project=m.name),
+                repo_paths=repo_paths, kpi_lines=kpi_lines, recent_paths=recent,
+                passes=passes, questions=questions, now=now,
+            )  # fmt: skip
+            done += 1
+        except Exception:  # noqa: BLE001 - one project must not stop the rest
+            logger.warning("PE suggestion pass for %s failed", m.name, exc_info=True)
+    return done
 
 
 def _approved_sort_key(decision: Decision) -> tuple[int, int, object]:

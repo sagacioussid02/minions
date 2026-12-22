@@ -12,4 +12,4 @@ One PR per task, each based on `main`. Commit titles start with
   targets and turn a KPI off.
 - [x] **4. Outcome KPIs.** PO drafts them from targets; owner-reported values.
 - [x] **5. Progress.** `progress_against_plan`, its panel, and the PO's context.
-- [ ] **6. Architecture suggestions.** The PE pass, grounding check, accept or dismiss.
+- [x] **6. Architecture suggestions.** The PE pass, grounding check, accept or dismiss.
