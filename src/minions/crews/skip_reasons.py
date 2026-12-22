@@ -64,6 +64,8 @@ HELD_FOR_HUMAN = "held_for_human"
 BRANCH_ALREADY_EXISTS = "branch_already_exists"
 
 # Owner-sweep skips.
+REPAIR_LEASED = "repair_leased"
+REPAIR_HEAD_MOVED = "repair_head_moved"
 SWEEP_CAP_REACHED = "sweep_cap_reached"
 PROJECT_NOT_ACTIVE = "project_not_active"
 AWAITING_OPERATOR = "awaiting_operator"
@@ -96,6 +98,8 @@ SkipReasonCode = Literal[
     "held_for_human",
     "branch_already_exists",
     "sweep_cap_reached",
+    "repair_leased",
+    "repair_head_moved",
     "project_not_active",
     "awaiting_operator",
     "conflict_unchanged",

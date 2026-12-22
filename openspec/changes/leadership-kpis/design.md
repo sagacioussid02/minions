@@ -31,10 +31,14 @@ target. Workflow runs and issues are read live from GitHub; reviews and merges c
 records. Task 2 checks each source (and, for GitHub, the install's read permission); one it
 can't read stays null with the reason.
 
-Computed once a day by the scrum pass. A failure is a machinery failure on its run record
-and never stops the scrum.
+Computed by the execute sweep, at most once every 20 hours per project (it has the GitHub
+clients and runs far more often than the scrum). Founder projects, which have no workspace id,
+are not computed. A failure of one KPI or project never stops another.
 
-**Freshness.** The pass depends on the scrum firing, so each project stores when its KPIs were
+`defect_rate` and `red_merges` have no stored source yet. They are in the catalogue and show
+"not measured" until one exists.
+
+**Freshness.** The pass depends on the sweep running, so each project stores when its KPIs were
 last computed, whether or not any value changed. The panel and `progress_against_plan` show
 that time, and mark the values stale when it is more than 36 hours old.
 

@@ -17,6 +17,8 @@ import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
 import { CrewContextPanel } from "@/components/project/CrewContextPanel";
 import { loadCrewContext } from "@/lib/crew-context";
+import { KpiPanel } from "@/components/project/KpiPanel";
+import { loadKpiPanel } from "@/lib/kpis";
 import { PeQueuePanel } from "@/components/project/PeQueuePanel";
 import { loadPeQueue } from "@/lib/pe-queue";
 
@@ -80,6 +82,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
     names,
   }).catch(() => null);
   const peQueue = await loadPeQueue(db, tenant.tenant_id, project.name).catch(() => []);
+  const kpis = await loadKpiPanel(db, tenant.tenant_id, project.name).catch(() => null);
   // The platform switch, when the web can see it (the same variable the worker reads).
   const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
@@ -127,6 +130,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
             data={teamPanel(project.name, settings.settings.team, profiles)}
           />
         )}
+        {kpis && <KpiPanel project={project.name} data={kpis} />}
         <PeQueuePanel questions={peQueue} />
         {dossier && <DossierPanel data={dossier} />}
         {crewContext && <CrewContextPanel sections={crewContext} />}
