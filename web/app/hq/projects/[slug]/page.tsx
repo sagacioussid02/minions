@@ -17,6 +17,11 @@ import { loadProjectPage, resolveProject } from "@/lib/project-page";
 import { getCurrentTenant } from "@/lib/tenant";
 import { CrewContextPanel } from "@/components/project/CrewContextPanel";
 import { loadCrewContext } from "@/lib/crew-context";
+import { KpiPanel } from "@/components/project/KpiPanel";
+import { PlanProgressPanel } from "@/components/project/PlanProgressPanel";
+import { loadPlanProgress } from "@/lib/plan-progress";
+import { loadKpiPanel, loadOutcomes } from "@/lib/kpis";
+import { OutcomePanel } from "@/components/project/OutcomePanel";
 import { PeQueuePanel } from "@/components/project/PeQueuePanel";
 import { loadPeQueue } from "@/lib/pe-queue";
 
@@ -80,6 +85,9 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
     names,
   }).catch(() => null);
   const peQueue = await loadPeQueue(db, tenant.tenant_id, project.name).catch(() => []);
+  const kpis = await loadKpiPanel(db, tenant.tenant_id, project.name).catch(() => null);
+  const outcomes = await loadOutcomes(db, tenant.tenant_id, project.name).catch(() => []);
+  const progress = await loadPlanProgress(db, tenant, project.name, settings?.settings.intent.sprint_goals ?? []).catch(() => null);
   // The platform switch, when the web can see it (the same variable the worker reads).
   const autonomyOff = (process.env.MINIONS_AUTONOMY ?? "").trim().toLowerCase() === "off";
   return (
@@ -110,6 +118,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
           inProgress={data.inProgress}
           numbers={data.numbers}
         />
+        {progress && <PlanProgressPanel progress={progress} />}
         {settings && (
           <IntentPanel
             project={project.name}
@@ -127,6 +136,8 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
             data={teamPanel(project.name, settings.settings.team, profiles)}
           />
         )}
+        {kpis && <KpiPanel project={project.name} data={kpis} />}
+        {outcomes.length > 0 && <OutcomePanel project={project.name} outcomes={outcomes} />}
         <PeQueuePanel questions={peQueue} />
         {dossier && <DossierPanel data={dossier} />}
         {crewContext && <CrewContextPanel sections={crewContext} />}

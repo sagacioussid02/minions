@@ -194,6 +194,7 @@ EVER_PROPOSED_SQL = """
 
 ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
 _FIRST_PLAN_EVIDENCE_RECHECK = "first_plan_evidence_recheck"
+_FIRST_PLAN_BRIEF_RECHECK = "first_plan_brief_recheck"
 _OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
 
 
@@ -267,7 +268,17 @@ def _ritual_due(
             legacy_skip = last.outcome == f"skipped: {MISSING_BRIEF_REASON}"
             checked_skip = last.outcome == f"skipped: {MISSING_BRIEF_CHECKED_REASON}"
             if p.launch_brief_ready and (legacy_skip or checked_skip):
-                return last.finished_at or last.run_at, None
+                if not last.payload.get(_FIRST_PLAN_BRIEF_RECHECK):
+                    # The scheduler can see a saved brief that a stale worker
+                    # cannot. Persist this separate retry allowance on its job,
+                    # even if the earlier repository evidence retry was used.
+                    return last.finished_at or last.run_at, {
+                        _FIRST_PLAN_BRIEF_RECHECK: True,
+                        _FIRST_PLAN_EVIDENCE_RECHECK: True,
+                    }
+                # A worker repeated the missing-brief result after the retry.
+                # Fall back to the ordinary cadence instead of looping.
+                return due, None
             if legacy_skip and not last.payload.get(_FIRST_PLAN_EVIDENCE_RECHECK):
                 # Stamp the actual queue row, so a mixed-version worker that
                 # repeats the old outcome cannot cause a fast retry loop.
