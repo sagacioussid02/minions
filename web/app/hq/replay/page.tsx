@@ -25,11 +25,12 @@ export default async function Replay({
   // Default to the latest moment we have data for, so a fresh load shows the
   // most recent meaningful state and the user can scrub backward.
   const asOf = at ? new Date(at) : new Date(range.latest);
+  const cutoff = at ? asOf : range.latestCutoff;
 
   const [agents, events, hero] = await Promise.all([
-    listActiveAgentsAt(asOf),
-    listRecentEventsAt(asOf, 200),
-    getHeroEventAt(asOf),
+    listActiveAgentsAt(cutoff),
+    listRecentEventsAt(cutoff, 200),
+    getHeroEventAt(cutoff),
   ]);
 
   return (
