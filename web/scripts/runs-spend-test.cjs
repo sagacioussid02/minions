@@ -222,3 +222,20 @@ test("per-run spend queries exclude superseded estimates", async () => {
   assert.equal(texts.length, 2);
   for (const t of texts) assert.match(t, /supersedes/);
 });
+
+test("tenant run spend sums each ledger row before one-row PR enrichment", async () => {
+  let query = "";
+  const runs = loadRuns(async (strings) => {
+    query = strings.join("?");
+    return [];
+  });
+  await runs.tenantRunSpend("tenant-a");
+  const [ledger, enrichment] = query.split(/\)\s*SELECT g\.project/);
+  assert.match(ledger, /SUM\(c\.cost_usd\)/);
+  assert.match(ledger, /GROUP BY c\.project, c\.run_id/);
+  assert.doesNotMatch(ledger, /\b(?:engineer_runs|JOIN runs)\b/);
+  assert.match(enrichment, /er\.tenant_id = \? AND er\.decision_id = r\.subject->>'decision_id'/);
+  assert.match(enrichment, /er\.task_key = r\.subject->>'task_id'/);
+  assert.match(enrichment, /HAVING COUNT\(\*\) = 1\s*\) engineer/);
+  assert.match(enrichment, /HAVING COUNT\(\*\) = 1\s*\) child/);
+});
