@@ -46,6 +46,7 @@ import {
   type SprintCrewMember,
 } from "@/lib/sprint-crew";
 import { decisionStatusLine, stripApprovalSection } from "@/lib/sprint-status";
+import { blockedTaskCode, blockedTaskReason } from "@/lib/task-blocked";
 import { proposalBodyFor } from "@/lib/proposal-body";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
@@ -993,6 +994,8 @@ function SubtaskCard({
 }) {
   const isUnassigned = task.status === "unassigned";
   const isBlocked = task.status === "blocked";
+  const blockedReason = blockedTaskReason(task);
+  const blockedCode = blockedTaskCode(task);
   const owner = task.owner_display_name;
   return (
     <div className={parent ? "border-l-2 border-[var(--line)] pl-2" : undefined}>
@@ -1026,6 +1029,16 @@ function SubtaskCard({
             {owner ? `👤 ${owner}` : isUnassigned ? "⏳ auto-assigned" : "—"}
           </span>
         </div>
+        {isBlocked && (
+          <div
+            className="mt-1 line-clamp-2 text-[10px] leading-snug text-[var(--state-danger)]"
+            title={blockedReason ?? undefined}
+          >
+            {blockedReason ??
+              "Blocked — no reason was recorded for this task."}
+            {blockedCode && <span className="font-mono"> ({blockedCode})</span>}
+          </div>
+        )}
       </button>
     </div>
   );
