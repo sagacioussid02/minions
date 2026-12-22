@@ -15,6 +15,7 @@ from minions.kpis.model import KpiDef, KpiValue
 class KpiStoreLike(Protocol):
     def ensure_defs(self, defs: list[KpiDef]) -> None: ...
     def defs(self, tenant_id: str, project: str) -> list[KpiDef]: ...
+    def set_active(self, tenant_id: str, project: str, key: str, active: bool) -> None: ...
     def save_values(self, values: list[KpiValue]) -> None: ...
     def values_since(self, tenant_id: str, project: str, since: date) -> list[KpiValue]: ...
     def mark_computed(self, tenant_id: str, project: str, at: datetime) -> None: ...
@@ -48,6 +49,13 @@ class KpiStore:
 
     def defs(self, tenant_id: str, project: str) -> list[KpiDef]:
         return [d for d in self._load().defs if d.tenant_id == tenant_id and d.project == project]
+
+    def set_active(self, tenant_id: str, project: str, key: str, active: bool) -> None:
+        f = self._load()
+        for d in f.defs:
+            if (d.tenant_id, d.project, d.key) == (tenant_id, project, key):
+                d.active = active
+        self._write(f)
 
     def save_values(self, values: list[KpiValue]) -> None:
         f = self._load()

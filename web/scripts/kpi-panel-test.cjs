@@ -49,3 +49,23 @@ test("the page and the API are wired", () => {
   const api = fs.readFileSync(path.join(__dirname, "..", "app/api/kpis/route.ts"), "utf8");
   assert.match(api, /WHERE tenant_id = \$\{tenant\.tenant_id\}::uuid AND project = \$\{project\} AND key = \$\{key\}/);
 });
+
+test("outcome KPIs: the latest report, the change since the one before, target met", () => {
+  const defs = [{ ...def("outcome:abc", "up", 100), unit: "users" }, def("outcome:none", "up")];
+  const o = k.buildOutcomes(defs, [val("outcome:abc", "2026-12-01", 60), val("outcome:abc", "2026-12-20", 120)]);
+  assert.deepEqual([o[0].value, o[0].reportedOn, o[0].change, o[0].onTarget], [120, "2026-12-20", 60, true]);
+  assert.deepEqual([o[1].value, o[1].reportedOn, o[1].onTarget], [null, null, null]);
+  assert.equal(k.formatValue(120, "users"), "120 users");
+  assert.equal(k.formatValue(7, ""), "7");
+});
+
+test("outcomes are loaded apart from technical KPIs, and the report route is wired", () => {
+  const lib = fs.readFileSync(path.join(__dirname, "..", "lib/kpis.ts"), "utf8");
+  assert.match(lib, /kind = 'technical'/);
+  assert.match(lib, /kind = 'outcome'/);
+  const route = fs.readFileSync(path.join(__dirname, "..", "app/api/kpis/report/route.ts"), "utf8");
+  assert.match(route, /WHERE tenant_id = \$\{tenant\.tenant_id\}::uuid AND project = \$\{project\} AND key = \$\{key\}/);
+  assert.match(route, /kind = 'outcome'/);
+  const page = fs.readFileSync(path.join(__dirname, "..", "app/hq/projects/[slug]/page.tsx"), "utf8");
+  assert.match(page, /<OutcomePanel project=\{project\.name\} outcomes=\{outcomes\}/);
+});

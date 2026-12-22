@@ -92,7 +92,7 @@ function round1(n: number): number {
 
 /** "75 %", "8.5 min". */
 export function formatValue(v: number, unit: string): string {
-  return unit === "%" ? `${v} %` : `${v} ${unit}`;
+  return unit === "%" ? `${v} %` : unit ? `${v} ${unit}` : String(v);
 }
 
 type Db = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -100,7 +100,8 @@ type Db = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unkno
 export async function loadKpiPanel(db: Db, tenantId: string, project: string, now = Date.now()): Promise<KpiPanelData | null> {
   const defs = (await db`
     SELECT key, label, unit, good, target, active, set_by FROM project_kpis
-    WHERE tenant_id = ${tenantId}::uuid AND project = ${project} ORDER BY created_at, key
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${project} AND kind = 'technical'
+    ORDER BY created_at, key
   `) as KpiDefRow[];
   if (defs.length === 0) return null;
   const values = (await db`
@@ -117,5 +118,61 @@ export async function loadKpiPanel(db: Db, tenantId: string, project: string, no
     values.map((v) => ({ ...v, value: v.value === null ? null : Number(v.value) })),
     at ? new Date(at).toISOString() : null,
     now,
+  );
+}
+
+// ---- Outcome KPIs (task 4): the owner's targets, with the values the owner reports ----
+
+export type OutcomeView = {
+  key: string;
+  label: string;
+  unit: string;
+  active: boolean;
+  target: number | null;
+  value: number | null;
+  /** The day the owner last reported a value (YYYY-MM-DD), or null. */
+  reportedOn: string | null;
+  /** Latest minus the previous report; null with fewer than two. */
+  change: number | null;
+  onTarget: boolean | null;
+};
+
+export function buildOutcomes(defs: KpiDefRow[], values: KpiValueRow[]): OutcomeView[] {
+  return defs.map((d) => {
+    const rows = values
+      .filter((v) => v.key === d.key && v.value !== null)
+      .sort((a, b) => a.day.localeCompare(b.day));
+    const last = rows[rows.length - 1] ?? null;
+    const prev = rows[rows.length - 2] ?? null;
+    const value = last ? (last.value as number) : null;
+    return {
+      key: d.key,
+      label: d.label,
+      unit: d.unit,
+      active: d.active,
+      target: d.target,
+      value,
+      reportedOn: last ? last.day : null,
+      change: value !== null && prev ? round1(value - (prev.value as number)) : null,
+      onTarget: value === null || d.target === null ? null : d.good === "up" ? value >= d.target : value <= d.target,
+    };
+  });
+}
+
+export async function loadOutcomes(db: Db, tenantId: string, project: string): Promise<OutcomeView[]> {
+  const defs = (await db`
+    SELECT key, label, unit, good, target, active, set_by FROM project_kpis
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${project} AND kind = 'outcome'
+    ORDER BY created_at, key
+  `) as KpiDefRow[];
+  if (defs.length === 0) return [];
+  const values = (await db`
+    SELECT key, day::text AS day, value, samples, reason FROM kpi_values
+    WHERE tenant_id = ${tenantId}::uuid AND project = ${project} AND key LIKE 'outcome:%'
+    ORDER BY key, day
+  `) as KpiValueRow[];
+  return buildOutcomes(
+    defs.map((d) => ({ ...d, target: d.target === null ? null : Number(d.target) })),
+    values.map((v) => ({ ...v, value: v.value === null ? null : Number(v.value) })),
   );
 }
