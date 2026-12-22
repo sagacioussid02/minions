@@ -1375,11 +1375,24 @@ def _compute_kpis(
 
         return read
 
+    def sync_outcomes(store: Any) -> None:
+        from minions.kpis.outcomes import sync_outcome_defs
+        from minions.settings.store_factory import make_settings_store
+
+        settings = make_settings_store()
+        for tenant_id, project in sorted(targets):
+            with suppress(Exception):
+                stored = settings.get(tenant_id, project)
+                if stored is not None:
+                    sync_outcome_defs(store, tenant_id, project, stored.settings.intent.targets)
+
     try:
+        kpi_store = make_kpi_store()
+        sync_outcomes(kpi_store)
         return len(
             compute_due(
                 sorted(targets),
-                store=make_kpi_store(),
+                store=kpi_store,
                 ci_runs_for=ci_runs_for,
                 runs_for=lambda t, p: [
                     r for r in engineer_runs_store.list_by_project(p) if r.tenant_id == t

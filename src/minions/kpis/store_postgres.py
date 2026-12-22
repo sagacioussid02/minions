@@ -40,6 +40,14 @@ class PostgresKpiStore:
             for r in rows
         ]  # fmt: skip
 
+    def set_active(self, tenant_id: str, project: str, key: str, active: bool) -> None:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE project_kpis SET active = %s "
+                "WHERE tenant_id = %s AND project = %s AND key = %s",
+                (active, tenant_id, project, key),
+            )
+
     def save_values(self, values: list[KpiValue]) -> None:
         if not values:
             return

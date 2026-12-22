@@ -65,10 +65,13 @@ the default "not now". Accepted ones are planning input. Dry run unless
 
 ## D5. Outcome KPIs
 
-For each `intent` target the PO drafts one KPI (label, unit, direction), at most 5, stored
-as `outcome`. Where the target is countable from the repo (milestone items merged) it is
-computed. Otherwise the owner enters the value on the project page. A removed target
-deactivates its KPI and keeps its history.
+For each `intent` target there is one KPI, at most 5, stored as `outcome`: the target's own
+words as the label, "up" as the direction, no unit until the owner gives one. It is made
+without a model call, by the same sweep that computes the technical KPIs, so a new target
+shows within one sweep. Every outcome KPI is `owner_reported` for now: the owner enters a
+value and a unit on the project page, labelled "reported by you" with its day. Computing
+one from the repo (milestone items merged) is left for later. A removed target switches its
+KPI off and keeps its history; one the owner turned off stays off.
 
 ## D6. Progress
 

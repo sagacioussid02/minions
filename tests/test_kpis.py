@@ -142,3 +142,46 @@ def test_defs_are_kept_not_reset_and_tenants_are_apart(tmp_path: Path) -> None:
     store.ensure_defs([d.model_copy(update={"target": None})] + default_defs("2" * 36, "demo"))
     assert [x.target for x in store.defs(T, "demo") if x.key == d.key] == [None]
     assert len(store.defs(T, "demo")) == 4 and len(store.defs("2" * 36, "demo")) == 4
+
+
+def test_outcome_kpis_follow_the_owners_targets(tmp_path: Path) -> None:
+    from minions.kpis.outcomes import outcome_key, sync_outcome_defs
+
+    store = KpiStore(tmp_path / "k.json")
+    assert sync_outcome_defs(store, T, "demo", ["100 signups", "Ship the beta"]) == (2, 0)
+    assert sync_outcome_defs(store, T, "demo", ["100  Signups", "Ship the beta"]) == (
+        0,
+        0,
+    )  # same words
+    defs = {d.key: d for d in store.defs(T, "demo")}
+    k1 = outcome_key("100 signups")
+    assert defs[k1].kind == "outcome" and defs[k1].source == "owner_reported" and defs[k1].active
+
+    # a removed target switches its KPI off and keeps it; it comes back with the target
+    assert sync_outcome_defs(store, T, "demo", ["Ship the beta"]) == (0, 1)
+    assert not {d.key: d for d in store.defs(T, "demo")}[k1].active
+    assert sync_outcome_defs(store, T, "demo", ["100 signups", "Ship the beta"]) == (0, 1)
+    assert {d.key: d for d in store.defs(T, "demo")}[k1].active
+
+
+def test_a_kpi_the_owner_turned_off_stays_off_and_outcomes_are_never_computed(
+    tmp_path: Path,
+) -> None:
+    from minions.kpis.outcomes import outcome_key, sync_outcome_defs
+
+    store = KpiStore(tmp_path / "k.json")
+    sync_outcome_defs(store, T, "demo", ["100 signups"])
+    k1 = outcome_key("100 signups")
+    d = next(x for x in store.defs(T, "demo") if x.key == k1)
+    # the web route marks an owner's edit with set_by = "owner"
+    store._write(
+        store._load().model_copy(
+            update={"defs": [d.model_copy(update={"active": False, "set_by": "owner"})]}
+        )
+    )
+    assert sync_outcome_defs(store, T, "demo", ["100 signups"]) == (0, 0)
+    assert not store.defs(T, "demo")[0].active
+
+    store.set_active(T, "demo", k1, True)
+    vals = compute_project(store.defs(T, "demo"), ci_runs=lambda: [], runs=[], now=NOW)
+    assert vals == []  # reported by the owner, never computed
