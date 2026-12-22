@@ -6,7 +6,7 @@ One PR per task, each based on `main`. Commit titles start with
 - [x] **0. Spec.**
 - [x] **1. The PE's queue.** Owner surfaces exclude PE questions; escalation returns them;
   project page panel; tests on both sides.
-- [ ] **2. Technical KPIs.** Migration, `kpis/` store and rules, daily computation,
+- [x] **2. Technical KPIs.** Migration, `kpis/` store and rules, daily computation,
   `minions kpis show <project>`.
 - [x] **3. KPIs on the project page.** Values, trend, "not measured" reasons; owner can set
   targets and turn a KPI off.

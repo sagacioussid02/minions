@@ -696,6 +696,8 @@ class GitHubClient:
                 "conclusion": str(run.get("conclusion") or ""),
                 "html_url": str(run.get("html_url") or ""),
                 "created_at": str(run.get("created_at") or ""),
+                "run_started_at": str(run.get("run_started_at") or ""),
+                "updated_at": str(run.get("updated_at") or ""),
             }
             for run in (r.json().get("workflow_runs") or [])
         ]
