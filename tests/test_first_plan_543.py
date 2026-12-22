@@ -148,3 +148,45 @@ def test_repo_grounded_first_planning_never_auto_approves(
         assert report.outcomes[0].status == "submitted", report
         assert [d.status for d in store.list_all()] == [DecisionStatus.PENDING]
         assert not notifier.resolutions
+
+
+@pytest.mark.parametrize("reason", [MISSING_BRIEF_REASON, MISSING_BRIEF_CHECKED_REASON])
+def test_saved_brief_worker_disagreement_cannot_loop(monkeypatch, reason: str) -> None:
+    """The scheduler sees the saved brief; a restarted worker still misses it."""
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY", "1")
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY_TENANTS", str(TENANT))
+    at = datetime(2026, 12, 19, tzinfo=UTC)
+    store = FakeJobStore()
+    project = ProjectInput(
+        tenant_id=TENANT, project="fresh", created_at=at, launch_brief_ready=False
+    )
+    job = store.enqueue(
+        Job(tenant_id=TENANT, project="fresh", kind=JobKind.WEEKLY_PLANNING, run_at=at)
+    )
+    store.claim_due(worker_id="old", now=at)
+    store.complete(job.id, f"skipped: {reason}", now=at, worker_id="old")
+    # The first normal recovery is allowed, including the legacy evidence-only path.
+    first_tick = at + timedelta(minutes=1)
+    materialize_jobs(store, SchedulerInputs(projects=[project]), first_tick)
+    upcoming = store.next_due(TENANT, JobKind.WEEKLY_PLANNING, "fresh")
+    assert upcoming is not None
+    if reason == MISSING_BRIEF_REASON:
+        assert upcoming.run_at == first_tick
+        store.claim_due(worker_id="old", now=first_tick, limit=100)
+        store.complete(upcoming.id, f"skipped: {reason}", now=first_tick, worker_id="old")
+        materialize_jobs(store, SchedulerInputs(projects=[project]), first_tick)
+        upcoming = store.next_due(TENANT, JobKind.WEEKLY_PLANNING, "fresh")
+        assert upcoming is not None
+    assert upcoming.run_at > first_tick
+    inputs = SchedulerInputs(projects=[replace(project, launch_brief_ready=True)])
+    tick = at + timedelta(minutes=2)
+    materialize_jobs(store, inputs, tick)
+    promoted = store.next_due(TENANT, JobKind.WEEKLY_PLANNING, "fresh")
+    assert promoted is not None and promoted.id == upcoming.id and promoted.run_at == tick
+    store.claim_due(worker_id="restart", now=tick, limit=100)
+    store.complete(promoted.id, f"skipped: {reason}", now=tick, worker_id="restart")
+    # No new immediate job on subsequent ticks after the saved-brief retry.
+    for minutes in (3, 4, 5):
+        materialize_jobs(store, inputs, at + timedelta(minutes=minutes))
+        retry = store.next_due(TENANT, JobKind.WEEKLY_PLANNING, "fresh")
+        assert retry is not None and retry.run_at == tick + timedelta(days=7)
