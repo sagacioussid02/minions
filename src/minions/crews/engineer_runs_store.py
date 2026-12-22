@@ -196,6 +196,10 @@ class EngineerRunRecord(BaseModel):
     # ``flow_control.max_retries_per_pr`` failed retries. Idempotent
     # gate: subsequent ticks see this and skip.
     escalated_question_id: str | None = None
+    # crew-ships-end-to-end D3: the dispatcher that most recently held
+    # (or was recorded holding) this PR's repair lease, so a stand-down
+    # names the holder on the record, not only in a sweep outcome.
+    repair_lease_holder: str | None = None
     # Cached classification of the last failure observed by the owner
     # sweep, used to phrase the next prompt + the operator handoff.
     last_failure_kind: str | None = None  # "ci_failure" | "merge_conflict" | None

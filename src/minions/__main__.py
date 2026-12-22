@@ -4437,6 +4437,7 @@ def cron_pr_owner_sweep(
     answers.
     """
     from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.crews.repair_lease import RepairLeaseStore
     from minions.questions.store_factory import make_question_store
     from minions.scheduled.pr_owner_sweep import run_pr_owner_sweep
 
@@ -4459,6 +4460,7 @@ def cron_pr_owner_sweep(
         dry_run=dry_run,
         cost_log_path=COST_LOG_PATH,
         max_dispatches_per_sweep=max_dispatches,
+        repair_lease_store=RepairLeaseStore(ENGINEER_RUNS_PATH.parent / "repair_leases.json"),
     )
     rprint(
         f"\n[bold]PR owner sweep[/bold] — retried {report.retried}, "

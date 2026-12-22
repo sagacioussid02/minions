@@ -42,10 +42,16 @@ from minions.budget import evaluate as evaluate_budget
 from minions.crews.branch_update import BranchUpdate, llm_resolver, update_branch_with_base
 from minions.crews.engineer import EngineerResult, run_engineer_crew
 from minions.crews.engineer_runs_store import EngineerRunRecord, EngineerRunStore
+from minions.crews.repair_lease import (
+    DEFAULT_REPAIR_LEASE_TTL_SECONDS,
+    RepairLeaseStore,
+)
 from minions.crews.skip_reasons import (
     AWAITING_OPERATOR,
     CONFLICT_UNCHANGED,
     PROJECT_NOT_ACTIVE,
+    REPAIR_HEAD_MOVED,
+    REPAIR_LEASED,
     RETRY_CAP_REACHED,
     SWEEP_CAP_REACHED,
     SkipEscalation,
@@ -196,6 +202,8 @@ def run_pr_owner_sweep(
     max_dispatches_per_sweep: int = 5,
     runner: EngineerRunner | None = None,
     branch_updater: BranchUpdater | None = None,
+    repair_lease_store: RepairLeaseStore | None = None,
+    repair_lease_ttl_seconds: int = DEFAULT_REPAIR_LEASE_TTL_SECONDS,
 ) -> OwnerSweepReport:
     """Re-dispatch the original owner against any actionable open PR.
 
@@ -253,6 +261,8 @@ def run_pr_owner_sweep(
             cost_log_path=cost_log_path,
             runner=runner,
             branch_updater=branch_updater,
+            repair_lease_store=repair_lease_store,
+            repair_lease_ttl_seconds=repair_lease_ttl_seconds,
         )
         outcomes.append(outcome)
         if outcome.status == "retried":
@@ -279,7 +289,19 @@ def _process_one(
     cost_log_path: Path | None,
     runner: EngineerRunner,
     branch_updater: BranchUpdater,
+    repair_lease_store: RepairLeaseStore | None = None,
+    repair_lease_ttl_seconds: int = DEFAULT_REPAIR_LEASE_TTL_SECONDS,
 ) -> OwnerSweepOutcome:
+    lease_token: str | None = None
+    lease_repo: str | None = None
+
+    def _release_lease() -> None:
+        if repair_lease_store is not None and lease_token is not None and lease_repo is not None:
+            with suppress(Exception):
+                repair_lease_store.release(
+                    lease_repo, record.pr_number or 0, holder_token=lease_token
+                )
+
     github = open_github_client(manifest)
     if github is None:
         return OwnerSweepOutcome(
@@ -397,6 +419,75 @@ def _process_one(
                     reason="dry-run — would re-dispatch owner",
                 )
 
+            # crew-ships-end-to-end D3: the in-place repair runs under
+            # the one repair lease per (repo, PR), shared with the
+            # tenant fix-decision path. A live holder means this sweep
+            # stands down and records the holder — no second repair,
+            # even if the PR's head has moved since the lease was taken.
+            if repair_lease_store is not None:
+                from uuid import uuid4
+
+                lease_repo = manifest.source.repo or record.project
+                current_head: str | None = None
+                with suppress(Exception):
+                    pr = github.get_pull_request(record.pr_number or 0)
+                    current_head = pr.head_sha
+                lease_token = f"pr_owner_sweep:{uuid4().hex}"
+                acquisition = repair_lease_store.acquire(
+                    repo=lease_repo,
+                    pr_number=record.pr_number or 0,
+                    holder="pr_owner_sweep",
+                    holder_token=lease_token,
+                    reviewed_head_sha=record.reviewed_head_sha,
+                    current_head_sha=current_head,
+                    ttl_seconds=repair_lease_ttl_seconds,
+                )
+                if not acquisition.acquired:
+                    holder = acquisition.held_by or "unknown"
+                    record.repair_lease_holder = holder
+                    with suppress(Exception):
+                        engineer_runs_store.update(record)
+                    lease_token = None
+                    return OwnerSweepOutcome(
+                        decision_id=record.decision_id,
+                        project=record.project,
+                        pr_url=record.pr_url,
+                        owner_agent_id=_resolve_owner(record, manifest),
+                        status="skipped",
+                        attempt=record.followup_attempts,
+                        failure_kind=failure,
+                        reason=f"repair already leased by {holder}",
+                        reason_code=REPAIR_LEASED,
+                    )
+                record.repair_lease_holder = "pr_owner_sweep"
+                # Revalidate before the repair runs: a review-response
+                # repair is based on the reviewed head; if the head has
+                # moved since, stop and re-evaluate instead of repairing
+                # a stale base.
+                if (
+                    failure == "review_changes_requested"
+                    and record.reviewed_head_sha
+                    and current_head
+                    and current_head != record.reviewed_head_sha
+                ):
+                    _release_lease()
+                    lease_token = None
+                    return OwnerSweepOutcome(
+                        decision_id=record.decision_id,
+                        project=record.project,
+                        pr_url=record.pr_url,
+                        owner_agent_id=_resolve_owner(record, manifest),
+                        status="skipped",
+                        attempt=record.followup_attempts,
+                        failure_kind=failure,
+                        reason=(
+                            "PR head moved since the review "
+                            f"({record.reviewed_head_sha} -> {current_head}); "
+                            "repair stopped for re-evaluation"
+                        ),
+                        reason_code=REPAIR_HEAD_MOVED,
+                    )
+
             try:
                 result = runner(
                     decision,
@@ -411,6 +502,7 @@ def _process_one(
                     is_review_response=(failure == "review_changes_requested"),
                 )
             except BudgetBreachError as e:
+                _release_lease()
                 return OwnerSweepOutcome(
                     decision_id=record.decision_id,
                     project=record.project,
@@ -451,6 +543,7 @@ def _process_one(
                         record.escalated_question_id = question_id
                         with suppress(Exception):
                             engineer_runs_store.update(record)
+                    _release_lease()
                     return OwnerSweepOutcome(
                         decision_id=record.decision_id,
                         project=record.project,
@@ -471,6 +564,7 @@ def _process_one(
                         number=record.pr_number or 0,
                         body=_retry_comment(record, failure, result, cap),
                     )
+                _release_lease()
                 return OwnerSweepOutcome(
                     decision_id=record.decision_id,
                     project=record.project,
@@ -500,6 +594,7 @@ def _process_one(
                     body=_retry_comment(record, failure, result, cap),
                 )
 
+            _release_lease()
             return OwnerSweepOutcome(
                 decision_id=record.decision_id,
                 project=record.project,
@@ -510,6 +605,7 @@ def _process_one(
                 failure_kind=failure,
             )
     except Exception as e:  # noqa: BLE001 — per-record isolation
+        _release_lease()
         return OwnerSweepOutcome(
             decision_id=record.decision_id,
             project=record.project,
