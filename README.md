@@ -137,7 +137,7 @@ The system is organized around **Decision Records flowing through an approval gr
 - **Approval pipeline.** Durable Decision store + a [LangGraph](https://www.langchain.com/langgraph) state machine (notify → interrupt → resolve) + HMAC-signed magic-link approvals.
 - **Dual-backend stores.** Every persistent object has a JSON backend (local dev) and a Neon Postgres backend (production), chosen by env. Same interface either way.
 - **Observability.** [Langfuse](https://langfuse.com) traces every crew run when configured; a true no-op when not.
-- **The console.** A Next.js 16 app that reads the activity log + transcripts and renders the org as a living, watchable place.
+- **The console.** A Next.js app that reads the activity log + transcripts and renders the org as a living, watchable place.
 
 📖 **Deep dive:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
 

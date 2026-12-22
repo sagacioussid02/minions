@@ -1,3 +1,4 @@
+import Link from "next/link";
 import type { CrewAgent, CrewDashboard, CrewProject } from "@/lib/crew-dashboard";
 import { prettyRole } from "@/lib/roles";
 import { RequestBox } from "@/components/requests/RequestsPanel";
@@ -28,7 +29,11 @@ export function CrewBoard({
 
       {data.projects.length === 0 && (
         <p className="text-sm text-[var(--text-muted)]">
-          No projects with a crew yet. Once a project has an approved charter it appears here.
+          Project-level crew details are not available here yet. View tenant-wide pod activity on{" "}
+          <Link href="/hq" className="text-[var(--accent)] hover:underline">
+            Home
+          </Link>
+          .
         </p>
       )}
       {data.projects.map((p) => (
@@ -120,7 +125,7 @@ function AgentCard({ a }: { a: CrewAgent }) {
         )}
       </p>
       <p className="mt-1 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-        {a.slots_used} slot{a.slots_used === 1 ? "" : "s"} this week
+        {a.status}{a.status_detail ? ` · ${a.status_detail}` : ""} · {a.slots_used} slot{a.slots_used === 1 ? "" : "s"} this week
       </p>
     </article>
   );

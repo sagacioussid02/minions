@@ -6,6 +6,7 @@
 
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
+import { writerStamp } from "./writer-stamp";
 
 /**
  * Approve a pending decision owned by the caller's tenant. Returns false
@@ -19,16 +20,14 @@ export async function approveDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'approved',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"approved"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "approved via operator console"}::text)
-      )
+    SET status = 'approved', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"approved"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "approved via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'
@@ -49,22 +48,49 @@ export async function rejectDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'rejected',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"rejected"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "rejected via operator console"}::text)
-      )
+    SET status = 'rejected', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"rejected"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "rejected via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'
     RETURNING id
   `) as Array<{ id: string }>;
   return rows.length > 0;
+}
+
+/**
+ * Record whether the engineer run for a just-approved tenant decision was
+ * dispatched (issue #197). A failed dispatch used to show a warning once
+ * and then nothing. The card now reads this state until the run happens,
+ * and the hourly tenant sweep picks the decision up either way. The
+ * Python Decision model keeps unknown payload keys, so later re-saves
+ * preserve it.
+ */
+export async function recordEngineerDispatch(
+  decisionId: string,
+  dispatched: boolean,
+): Promise<void> {
+  const s = sql();
+  const tid = await getTenantId();
+  await s`
+    UPDATE decisions
+    SET payload = jsonb_set(
+      payload,
+      '{engineer_dispatch}',
+      jsonb_build_object(
+        'status', ${dispatched ? "dispatched" : "failed"}::text,
+        'at', to_jsonb(NOW())
+      )
+    )
+    WHERE id = ${decisionId}::uuid
+      AND tenant_id = ${tid}
+  `;
 }
 
 /**

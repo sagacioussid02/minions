@@ -8,6 +8,8 @@ legacy `diff_or_plan` field.
 
 from __future__ import annotations
 
+import pytest
+
 from minions.crews.planning import _parse_structured_plan
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 
@@ -72,14 +74,10 @@ def test_parser_trims_trailing_prose() -> None:
     assert plan.features == []
 
 
-def test_parser_falls_back_when_invalid() -> None:
+def test_parser_rejects_unstructured_output() -> None:
     text = "totally not json, just some prose about a sprint"
-    plan = _parse_structured_plan(text, project="Demo")
-    # Fallback wraps the raw text as a single feature item; the sprint is
-    # never dropped just because parsing failed.
-    assert len(plan.features) == 1
-    assert "totally not json" in plan.features[0].acceptance_criteria
-    assert "Demo" in plan.goal
+    with pytest.raises(ValueError, match="invalid structured sprint plan"):
+        _parse_structured_plan(text, project="Demo")
 
 
 def test_structured_plan_round_trips_through_decision() -> None:
@@ -193,3 +191,42 @@ def test_validate_composition_flags_too_many_bugs() -> None:
     plan.bugs = [PlanItem(title=f"b{i}", estimated_effort="s") for i in range(3)]
     violations = plan.validate_composition()
     assert any("bug" in v for v in violations)
+
+
+def test_plan_item_origin_defaults_to_untagged() -> None:
+    # Plans written before the stamp parse with origin=None — the UI shows
+    # no tag for them rather than guessing (#347 Phase 2).
+    item = PlanItem(title="t")
+    assert item.origin is None
+
+
+def test_plan_item_origin_accepts_the_two_stamps() -> None:
+    assert PlanItem(title="t", origin="instruction").origin == "instruction"
+    assert PlanItem(title="t", origin="crew").origin == "crew"
+
+
+def test_plan_item_origin_normalises_case_and_whitespace() -> None:
+    assert PlanItem(title="t", origin=" Instruction ").origin == "instruction"
+    assert PlanItem(title="t", origin="CREW").origin == "crew"
+
+
+def test_plan_item_origin_drops_unrecognised_values() -> None:
+    # A bad stamp must never fail the plan — it just leaves the item
+    # untagged.
+    assert PlanItem(title="t", origin="operator").origin is None
+    assert PlanItem(title="t", origin="").origin is None
+
+
+def test_origin_round_trips_through_plan_json() -> None:
+    text = (
+        '{"goal": "g", "features": [{"title": "t", "origin": "instruction"}],'
+        ' "bugs": [{"title": "b", "origin": "crew"}],'
+        ' "ops": [{"title": "o"}]}'
+    )
+    plan = _parse_structured_plan(text, project="Demo")
+    assert plan.features[0].origin == "instruction"
+    assert plan.bugs[0].origin == "crew"
+    assert plan.ops[0].origin is None
+    dumped = plan.model_dump_json()
+    assert '"origin":"instruction"' in dumped
+    assert '"origin":"crew"' in dumped

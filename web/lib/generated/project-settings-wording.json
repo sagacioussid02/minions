@@ -1,0 +1,64 @@
+{
+  "merge": {
+    "owner_only": "I merge every pull request myself",
+    "crew_low": "The crew merges low-risk pull requests; I merge the rest",
+    "crew_low_medium": "The crew merges low- and medium-risk pull requests; I merge the rest"
+  },
+  "merge_high_risk": "High-risk pull requests always come to you.",
+  "sprint_plans": {
+    "owner_approves": "I approve every sprint plan",
+    "within_policy": "Run plans that stay within policy; I approve features"
+  },
+  "direction": {
+    "owner_approves": "I approve the project direction"
+  },
+  "consent": {
+    "none": "Not given. The crew reviews and reports, and never merges on its own.",
+    "active": "Given for 30 days. You are told about every merge.",
+    "expired": "Ran out. The crew is back to review-only until you renew it.",
+    "paused": "Paused. The crew still reviews and reports, and does not merge."
+  },
+  "not_set_up": "Not saved yet. These follow your project's current setup until you change one.",
+  "autonomy_off": "Autonomous merges are off across Minions right now; your setting applies when they are on.",
+  "risk": {
+    "low": "low risk",
+    "medium": "medium risk",
+    "high": "high risk"
+  },
+  "consent_days": 30,
+  "storage": {
+    "minions_default": "Stored in Minions' database, encrypted at rest by our database provider."
+  },
+  "storage_s3_unavailable": "Your own S3 location: not available yet.",
+  "intent": {
+    "vision": "Where you want the project to go",
+    "targets": "What would make it a success",
+    "sprint_goals": "Your goal for each of the next sprints",
+    "empty": "Nothing set. The crew works out goals from what the project does today and lists each guess as an assumption for you to check.",
+    "no_dates": "Name sprints, not dates."
+  },
+  "goal_source": {
+    "owner": "Set by you",
+    "confirmed": "Confirmed by you",
+    "unconfirmed": "Not confirmed: chosen by the CTO, PO and PE"
+  },
+  "team": {
+    "lean": "Lean",
+    "full": "Full",
+    "lean_blurb": "A small crew: two engineers, a principal engineer and a product owner.",
+    "full_blurb": "A bigger crew: three engineers and a manager, with a UI healthchecker.",
+    "adjusted": "adjusted",
+    "shared": "Shared across your projects",
+    "not_chosen": "Choose a team. Until you do, the project keeps its current crew.",
+    "cost": "More seats spend more of the project's budget each sprint.",
+    "former": "Former crew",
+    "engineers": "Engineers",
+    "manager": "Engineering Manager",
+    "security": "Security",
+    "ui_healthchecker": "UI Healthchecker"
+  },
+  "_generated": {
+    "generator": "minions.settings.wording.wording_document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
+  }
+}

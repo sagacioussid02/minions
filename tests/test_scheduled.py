@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from minions import activity
-from minions.activity import read_log, set_log_path
+from minions.activity import ActivityEntry, append, read_log, set_log_path
 from minions.agile.store import AgileStore
 from minions.approval.store import DecisionStore
 from minions.crews.engineer import EngineerResult
@@ -122,7 +124,10 @@ def test_crew_heartbeat_records_project_and_shared_checkins(
     set_log_path(activity_path)
 
     try:
-        report = run_crew_heartbeat(projects_dir=projects_dir)
+        report = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            now=datetime(2026, 12, 7, 8, tzinfo=UTC),
+        )
 
         assert report.errored == 0
         assert report.checked_in == 3
@@ -135,17 +140,98 @@ def test_crew_heartbeat_records_project_and_shared_checkins(
         assert "ceo" in by_scope["shared"].roles
         assert "code_auditor" in by_scope["shared"].roles
 
-        events = read_log(activity_path)
-        assert [event.event for event in events] == [
-            "crew_checkin",
-            "crew_checkin",
-            "crew_checkin",
-        ]
+        events = [event for event in read_log(activity_path) if event.event == "crew_checkin"]
+        assert len(events) == 3
         assert events[0].crew == "crew_heartbeat"
         assert "tech_team_lead" in events[0].agents
     finally:
         activity._log_path_override = None
         activity._force_jsonl = False
+
+
+def test_heartbeat_records_missed_scrum_once_after_grace_window(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path
+) -> None:
+    projects_dir, _ = fake_portfolio
+    activity_path = tmp_path / "activity.jsonl"
+    set_log_path(activity_path)
+    alpha_manifest_path = projects_dir / "alpha.yaml"
+    alpha_manifest_path.write_text(alpha_manifest_path.read_text() + "tenant_id: tenant-a\n")
+    now = datetime(2026, 12, 9, 15, 59, tzinfo=UTC)
+    scheduled_planning = datetime(2026, 12, 7, 9, 30, tzinfo=UTC)
+    planned_project = sorted(("alpha", "beta"))[scheduled_planning.isocalendar().week % 2]
+    append(
+        ActivityEntry(
+            timestamp=scheduled_planning,
+            event="sprint_planned",
+            run_id="planning-success",
+            crew="planning",
+            project=planned_project,
+            decision_id="decision-1",
+            agents=(),
+            tenant_id="tenant-a" if planned_project == "alpha" else None,
+        ),
+        path=activity_path,
+    )
+    append(
+        ActivityEntry(
+            timestamp=datetime(2026, 12, 9, 14, 30, tzinfo=UTC),
+            event="scrum_created",
+            run_id="other-tenant-scrum",
+            crew="scrum",
+            project="alpha",
+            decision_id="",
+            agents=(),
+            tenant_id="tenant-b",
+        ),
+        path=activity_path,
+    )
+
+    try:
+        before_grace = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now,
+        )
+        assert before_grace.missed == 0
+
+        after_grace = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now + timedelta(minutes=1),
+        )
+        assert after_grace.missed == 2
+        assert {ritual.ritual for ritual in after_grace.missed_rituals} == {"scrum"}
+        assert {ritual.project for ritual in after_grace.missed_rituals} == {"alpha", "beta"}
+
+        repeated = run_crew_heartbeat(
+            projects_dir=projects_dir,
+            activity_log_path=activity_path,
+            now=now + timedelta(minutes=2),
+        )
+        assert repeated.missed == 0
+
+        incidents = [
+            json.loads(line)
+            for line in activity_path.read_text().splitlines()
+            if json.loads(line)["event"] == "ritual_missed"
+        ]
+        assert len(incidents) == 2
+        assert all(item["ritual"] == "scrum" for item in incidents)
+        assert all(item["expected_at"] == "2026-12-09T14:00:00+00:00" for item in incidents)
+    finally:
+        activity._log_path_override = None
+        activity._force_jsonl = False
+
+
+def test_ritual_schedule_config_matches_workflow_crons() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    schedules = json.loads((repo_root / "src/minions/scheduled/ritual_schedules.json").read_text())
+
+    for ritual in schedules.values():
+        workflow = (repo_root / ritual["workflow"]).read_text()
+        pattern = rf"^\s*-\s*cron:\s*['\"]?{re.escape(ritual['cron'])}['\"]?\s*(?:#.*)?$"
+        assert re.search(pattern, workflow, re.MULTILINE)
 
 
 def test_weekly_planning_submits_one_decision_per_project(
@@ -247,7 +333,7 @@ def test_scrum_records_blockers_and_next_actions(
     alpha = next(o for o in report.outcomes if o.project == "alpha")
     assert alpha.status == "recorded"
     assert any("failing CI" in b for b in alpha.blockers)
-    assert any("awaiting operator approval" in b for b in alpha.blockers)
+    assert any("waiting for your approval" in b for b in alpha.blockers)
     ritual = agile.list_rituals("alpha")[0]
     assert ritual.ritual == "scrum"
     assert "alpha scrum" in ritual.summary
@@ -400,3 +486,193 @@ def test_friday_digest_does_not_send_when_send_false(
         send=False,
     )
     assert notifier.texts == []
+
+
+def test_a_failed_owner_notification_leaves_the_proposal_submitted_and_loud(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#226: the proposal was created, but the run (and the job) reported a
+    failure and went dead. Now it is submitted, with the notification failure
+    named in the outcome, stored on the Decision, and in the activity log."""
+    from minions import activity
+    from minions.approval import service
+
+    class DeadNotifier(_RecordingNotifier):
+        def notify_approval_request(self, decision: Decision) -> None:
+            raise ConnectionError("Connection unexpectedly closed")
+
+    monkeypatch.setattr(service, "NOTIFY_RETRY_DELAYS", ())
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    log = tmp_path / "activity.jsonl"
+    activity._log_path_override = log
+    activity._force_jsonl = True
+    try:
+        report = run_weekly_planning(
+            projects_dir=projects_dir, store=store, notifier=DeadNotifier(), dry_run=True
+        )
+    finally:
+        activity._log_path_override = None
+        activity._force_jsonl = False
+
+    assert report.submitted == 2
+    assert report.errored == 0
+    for outcome in report.outcomes:
+        assert outcome.error == "owner notification FAILED: Connection unexpectedly closed"
+    for decision in store.list_all():
+        assert decision.status is DecisionStatus.PENDING
+        assert decision.notification_error == "ConnectionError: Connection unexpectedly closed"
+    events = [json.loads(line)["event"] for line in log.read_text().splitlines()]
+    assert events.count("notification_failed") == 2
+
+
+# ---- #415: no repo profile, no plan ------------------------------------------
+
+
+def test_a_real_planning_run_fails_loudly_when_the_repo_cannot_be_read(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed: repository not found")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=store,
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+    )
+    assert report.submitted == 0
+    assert report.errored == 2
+    assert "could not read the repo" in (report.outcomes[0].error or "")
+    assert "clone failed" in (report.outcomes[0].error or "")
+    assert store.list_all() == []
+
+
+def test_a_dry_run_still_plans_without_a_profile(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+    )
+    assert report.submitted == 2
+
+
+# ---- project-direction A1: the first profile is the baseline -----------------
+
+
+def test_a_real_planning_run_records_the_baseline_before_the_crew_runs(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+    from minions.scheduled import weekly_planning as wp
+    from tests.test_plan_grounding import _profile
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    monkeypatch.setattr(wp, "build_profile", lambda *_a, **_k: _profile(has_tests=True))
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        baseline_store=baselines,
+    )
+    for name in ("alpha", "beta"):
+        b = baselines.get("founder", name)
+        assert b is not None and b.source == "onboarding" and b.facts.has_tests is True
+
+
+def test_a_dry_run_writes_no_baseline(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+        baseline_store=baselines,
+    )
+    assert not (tmp_path / "baselines.json").exists()
+
+
+# ---- run-records task 4: a plan is a run -------------------------------------
+
+
+def test_a_real_plan_is_a_run_that_succeeds_when_submitted(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+    real = wp.run_planning_crew
+    monkeypatch.setattr(wp, "run_planning_crew", lambda m, **kw: real(m, **{**kw, "dry_run": True}))
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert len(plans) == report.submitted
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.state == "succeeded" for r in plans)
+
+
+def test_a_crashed_plan_is_a_machinery_failure(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.failure is not None and r.failure.kind == "machinery" for r in plans)

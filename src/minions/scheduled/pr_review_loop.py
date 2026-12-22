@@ -14,6 +14,7 @@ comment.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from minions.approval.store import DecisionStore
+from minions.autonomy.gates import autonomy_mode
 from minions.crews.engineer_runs_store import (
     EngineerRunRecord,
     EngineerRunStore,
@@ -32,10 +34,18 @@ from minions.crews.engineer_runs_store import (
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
+from minions.runs.api import resolve_tenant
+from minions.settings.derive import consent_read_of, load_settings
+from minions.settings.model import TeamSettings
+from minions.settings.permit import ActionContext, Permit, may
 
 if TYPE_CHECKING:
+    from minions.engineer.peer import DesignAnswerer
     from minions.github.client import GitHubClient
     from minions.questions.store_factory import QuestionStoreLike
+
+
+logger = logging.getLogger(__name__)
 
 
 OutcomeStatus = Literal[
@@ -106,6 +116,8 @@ class StructuredReview(BaseModel):
     verdict: ReviewerVerdict
     summary: str
     body: str
+    # engineer-loop D2: a design choice the Principal Engineer should settle.
+    design_question: str | None = None
 
 
 ReviewBuilder = Callable[
@@ -140,6 +152,7 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
 
         pr_files = _LLM_CONTEXT.get((record.decision_id, "files"), [])
         prior_comments = _LLM_CONTEXT.get((record.decision_id, "comments"), [])
+        repo_files = _LLM_CONTEXT.get((record.decision_id, "repo_files"))
         return run_pr_review(
             role=reviewer.role,
             decision=decision,
@@ -149,6 +162,7 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
             prior_comments=prior_comments,
             ci_conclusion=ci_conclusion,
             ci_details_url=details_url,
+            repo_files=repo_files,
             api_key=api_key,
         )
 
@@ -164,28 +178,54 @@ def _is_open(record: EngineerRunRecord) -> bool:
     return record.pr_state in (None, "open") and record.pr_number is not None
 
 
-def _default_reviewers(decision: Decision) -> list[PRReviewerAssignment]:
-    reviewers = [
-        PRReviewerAssignment(
-            role="ttl",
-            agent_id=f"ttl@{decision.project}",
-            display_name="Tech Team Lead",
-        ),
-        PRReviewerAssignment(
-            role="qa_engineer",
-            agent_id=f"qa_engineer@{decision.project}",
-            display_name="QA Engineer",
-        ),
-    ]
-    if decision.risk in {"medium", "high"} or decision.security_review is not None:
-        reviewers.append(
-            PRReviewerAssignment(
-                role="security_champion",
-                agent_id=f"security_champion@{decision.project}",
-                display_name="Security Champion",
+def _default_reviewers(
+    decision: Decision,
+    team: TeamSettings | None = None,
+    *,
+    author: str | None = None,
+    mode: str = "off",
+) -> list[PRReviewerAssignment]:
+    """The crew reviewers for a PR. With a chosen team (team-presets D3) each
+    review pass is assigned to the seat that does it: the Principal Engineer
+    leads, QA is the shared seat, and a team with no Security seat has the
+    Principal Engineer do the security pass. The passes and the merge gate
+    are the same with any team."""
+    p = decision.project
+    if team is None:
+        lead = ("ttl", f"ttl@{p}", "Tech Team Lead")
+        qa = ("qa_engineer", f"qa_engineer@{p}", "QA Engineer")
+        sec = ("security_champion", f"security_champion@{p}", "Security Champion")
+    else:
+        lead = ("ttl", f"principal_engineer@{p}", "Principal Engineer")
+        qa = ("qa_engineer", "qa_engineer@org", "QA Engineer")
+        sec = (
+            ("security_champion", "security_champion@org", "Security")
+            if team.security
+            else (
+                "security_champion",
+                f"principal_engineer@{p}",
+                "Principal Engineer (security pass)",
             )
         )
-    return reviewers
+    passes = [lead, qa]
+    if decision.risk in {"medium", "high"} or decision.security_review is not None:
+        passes.append(sec)
+    out = [
+        PRReviewerAssignment(role=role, agent_id=agent_id, display_name=name)
+        for role, agent_id, name in passes
+    ]
+    if team is not None:
+        from minions.engineer.peer import peer_reviewer
+
+        peer = peer_reviewer(p, team.engineers, author, mode)
+        if peer is not None:
+            out.append(peer)
+    return out
+
+
+def _counted(record: EngineerRunRecord) -> list[PRReviewerAssignment]:
+    """The reviewers whose verdict counts toward the merge (not advisory)."""
+    return [r for r in record.reviewers if not r.advisory]
 
 
 def _assignment_comment(record: EngineerRunRecord) -> str:
@@ -203,7 +243,7 @@ def _creator_response_comment(
     *,
     fix_id: str | None,
 ) -> str:
-    blockers = [r for r in record.reviewers if r.status == "changes_requested"]
+    blockers = [r for r in _counted(record) if r.status == "changes_requested"]
     lines = [
         "🤖 **Creator response**",
         "",
@@ -235,6 +275,81 @@ def _human_handoff_comment(record: EngineerRunRecord, reason: str) -> str:
         "so it is ready for your review and merge.\n\n"
         f"**GitHub response:** {reason[:500]}"
     )
+
+
+def _left_for_owner_comment(reason: str) -> str:
+    return (
+        "🤖 **Left for you to merge**\n\n"
+        "The crew approved this PR and CI passed. Your project settings say this "
+        "one is yours to merge.\n\n"
+        f"**Why:** {reason[:500]}"
+    )
+
+
+def _effective_risk(decision: Decision, files: Any, extra_globs: list[str]) -> str:
+    """The planner's risk raised by the risk floor, as the merge gates compute it.
+    Unreadable files count as high."""
+    from minions.autonomy.risk import max_risk, risk_floor
+
+    if not isinstance(files, list):
+        return "high"
+    floor, _why = risk_floor(files, extra_globs=extra_globs)
+    return max_risk(str(decision.risk), floor)
+
+
+def _merge_permit(
+    *,
+    record: EngineerRunRecord,
+    decision: Decision,
+    manifest: Manifest,
+    github: Any,
+    settings_store: Any,
+    tenant_id: str | None,
+) -> Permit:
+    """May the crew merge this PR under the project's settings (project-settings D3)?
+
+    Task 5 (D1): the permit is read through the saved/derived/unreadable
+    interface and the read state lands on the run record. A live merge
+    requires a *saved* record — derived-only (founder manifests derive
+    active consent unconditionally) and unreadable both refuse here,
+    whatever ``may`` would say about the fallback settings — and a frozen
+    project refuses too."""
+    files = _LLM_CONTEXT.get((record.decision_id, "files"))
+    if files is None:
+        try:
+            files = github.list_pull_request_files(number=record.pr_number or 0)
+        except Exception:  # noqa: BLE001 - unreadable counts as high risk
+            files = None
+    risk = _effective_risk(decision, files, [])
+    loaded = load_settings(settings_store, resolve_tenant(tenant_id), manifest)
+    record.consent_read_state = consent_read_of(loaded).record_state
+    if manifest.autonomy_frozen_at is not None:
+        return Permit(
+            False,
+            f"Autonomy is frozen for this project: {manifest.autonomy_frozen_reason or 'frozen'}",
+            "autonomy.frozen",
+            "owner",
+        )
+    if loaded.source == "unreadable":
+        return Permit(
+            False,
+            "Merges come to you: the project's saved settings could not be read"
+            f" ({loaded.read_error or 'store error'})",
+            "permissions.consent",
+            "owner",
+        )
+    if loaded.source != "saved":
+        return Permit(
+            False,
+            "Merges come to you: consent must be saved in the project's settings"
+            " (derived settings are not an opt-in)",
+            "permissions.consent",
+            "owner",
+        )
+    permit = may(loaded.settings, "merge_pr", ActionContext(effective_risk=risk))
+    if loaded.note:
+        permit = Permit(permit.allowed, permit.reason + loaded.note, permit.setting, permit.needs)
+    return permit
 
 
 def _superseded_comment(record: EngineerRunRecord, followup: EngineerRunRecord) -> str:
@@ -351,10 +466,11 @@ def _advance_review_status(record: EngineerRunRecord) -> None:
     if not record.reviewers:
         record.review_status = "not_started"
         return
-    if any(r.status == "changes_requested" for r in record.reviewers):
+    counted = _counted(record)
+    if any(r.status == "changes_requested" for r in counted):
         record.review_status = "changes_requested"
         return
-    if all(r.status == "approved" for r in record.reviewers):
+    if all(r.status == "approved" for r in counted):
         record.review_status = "crew_approved"
         if record.crew_approved_at is None:
             record.crew_approved_at = datetime.now(tz=UTC)
@@ -370,7 +486,7 @@ def _fix_decision_summary(record: EngineerRunRecord) -> str:
 def _fix_decision_plan(record: EngineerRunRecord) -> str:
     feedback = [
         f"- {r.display_name}: {r.summary or 'requested changes'}"
-        for r in record.reviewers
+        for r in _counted(record)
         if r.status == "changes_requested"
     ]
     if not feedback:
@@ -644,19 +760,27 @@ def _escalate_review_round(
     """File ONE Question Record + post a handoff comment when the review-round
     cap is exceeded. Modeled on ``pr_owner_sweep._escalate``.
     """
-    from minions.models.question import QuestionRecord, QuestionStatus
 
     feedback_lines = [
         f"- {r.display_name} ({r.role}): {r.summary or '(no summary)'}"
-        for r in record.reviewers
+        for r in _counted(record)
         if r.status == "changes_requested"
     ] or ["- (no per-reviewer summaries available)"]
 
-    question = QuestionRecord(
+    from minions.questions.ask import ask, blocks_decision, blocks_pr
+
+    question = ask(
         project=record.project,
         asker_role="pr_review_loop",
-        asker_agent_id=f"pr_review_loop@{record.project}",
-        target_role="operator",
+        why=(
+            "The crew's reviewers and the engineer have not converged; another automatic "
+            "round is unlikely to help."
+        ),
+        default=(
+            "Nothing merges. The PR stays open, the Product Owner decides at the deadline "
+            "what to do with it, and you're told."
+        ),
+        blocks=(blocks_pr(record.pr_url) if record.pr_url else blocks_decision(record.decision_id)),
         question=(
             f"PR {record.pr_url} — crew reviewers still requesting changes "
             f"after {MAX_REVIEW_ROUNDS_PER_PR} engineer-response rounds. "
@@ -674,9 +798,7 @@ def _escalate_review_round(
         ),
         related_decision_id=record.decision_id,
         related_pr_url=record.pr_url,
-        status=QuestionStatus.ESCALATED,
-        escalated_at=datetime.now(tz=UTC),
-        escalation_reason="review_round cap exceeded",
+        escalate="review_round cap exceeded",
     )
     if dry_run or questions_store is None:
         return str(question.id)
@@ -707,6 +829,11 @@ def run_pr_review_loop(
     review_builder: ReviewBuilder | None = None,
     api_key: str | None = None,
     questions_store: QuestionStoreLike | None = None,
+    allow_merge: bool = True,
+    tenant_id: str | None = None,
+    settings_store: Any = None,
+    design_answerer: DesignAnswerer | None = None,
+    learning_store: Any = None,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -714,15 +841,35 @@ def run_pr_review_loop(
     supplied, reviewers run LLM-driven via ``crews.pr_reviewer.run_pr_review``
     — they actually read the diff + prior comments. Without ``api_key``,
     the legacy deterministic stub is used (kept for tests + dry-runs).
+
+    ``allow_merge=False`` reviews and never merges (the tenant review job: the
+    autonomy gates decide, in shadow mode first).
+
+    ``tenant_id`` scopes the sweep: only PRs of that tenant's projects are
+    looked at, and a project is found by ``(tenant_id, name)``, never by name
+    alone (tenant manifests are keyed ``"<tenant_id>:<project>"``, and two
+    tenants can pick the same project name). The default, None, is the
+    founder's own portfolio, so the founder cron never touches a tenant's PRs.
     """
 
     started = datetime.now(tz=UTC).isoformat()
-    manifests = load_active_manifests(projects_dir)
+    manifests = {(m.tenant_id, m.name): m for m in load_active_manifests(projects_dir).values()}
     outcomes: list[PRReviewLoopOutcome] = []
+    held = held_scopes(questions_store)
+    from minions.engineer.loop import engineer_loop_mode
+
+    loop_mode = engineer_loop_mode()
     build_review = review_builder or _make_llm_review_builder(api_key)
+    answerer = design_answerer
+    if answerer is None and api_key is not None:
+        from minions.engineer.peer import llm_answerer
+
+        answerer = llm_answerer(api_key)
 
     for record in engineer_runs_store.list_all():
         if not _is_open(record) or record.dry_run or record.skipped:
+            continue
+        if record.tenant_id != tenant_id:
             continue
 
         decision = store.get(record.decision_id)
@@ -738,7 +885,7 @@ def run_pr_review_loop(
             )
             continue
 
-        manifest = manifests.get(record.project)
+        manifest = manifests.get((tenant_id, record.project))
         if manifest is None or manifest.source.kind != "github" or not manifest.source.repo:
             continue
 
@@ -814,13 +961,46 @@ def run_pr_review_loop(
                     )
                     continue
 
+                head_sha: str | None = None
+                with suppress(Exception):
+                    head_sha = github.get_pull_request(record.pr_number or 0).head_sha
+                if (
+                    head_sha
+                    and record.reviewed_head_sha
+                    and record.reviewed_head_sha != head_sha
+                    and not dry_run
+                ):
+                    # The branch moved after approval: that approval covered
+                    # other code. Review again from the start.
+                    record.reviewers = []
+                    record.review_status = "not_started"
+                    record.crew_approved_at = None
+                    record.reviewed_head_sha = None
+                    record.merge_attempted_at = None
+
+                if loop_mode != "off" and head_sha:
+                    # engineer-loop D1: verify the pushed code once per head.
+                    from minions.engineer.loop import verify_and_post
+
+                    try:
+                        verify_and_post(
+                            github, record, decision, head_sha=head_sha, dry_run=dry_run
+                        )
+                    except Exception:  # noqa: BLE001 - unverified, never crashes the sweep
+                        logger.warning("verification failed for %s", record.pr_url, exc_info=True)
+
                 ci_conclusion, details_url = github.get_pr_check_status(record.pr_number or 0)
                 record.ci_conclusion = ci_conclusion
                 record.ci_last_checked_at = datetime.now(tz=UTC)
 
                 assigned_now = False
                 if not record.reviewers:
-                    record.reviewers = _default_reviewers(decision)
+                    record.reviewers = _default_reviewers(
+                        decision,
+                        manifest.crew_team,
+                        author=record.owner_agent_id,
+                        mode=loop_mode,
+                    )
                     record.review_status = "assigned"
                     record.review_started_at = datetime.now(tz=UTC)
                     assigned_now = True
@@ -841,6 +1021,13 @@ def run_pr_review_loop(
                 with suppress(Exception):
                     _LLM_CONTEXT[(record.decision_id, "comments")] = github.list_issue_comments(
                         number=record.pr_number or 0
+                    )
+                # Repo ground truth for the reviewer's claim check (#234).
+                # Best-effort like the rest: on failure the reviewer gets
+                # repo_files=None and the claim check is skipped.
+                with suppress(Exception):
+                    _LLM_CONTEXT[(record.decision_id, "repo_files")] = github.list_files(
+                        branch=github.get_default_branch()
                     )
 
                 comments_posted = 0
@@ -864,8 +1051,58 @@ def run_pr_review_loop(
                     )
                     reviewer.comment_posted_at = datetime.now(tz=UTC)
                     comments_posted += 1
+                    if learning_store is not None and not dry_run:
+                        # engineer-learning D1: the author's seat learns from it.
+                        from minions.learning.reviews import capture_review
+
+                        try:
+                            capture_review(
+                                learning_store,
+                                record=record,
+                                reviewer=reviewer,
+                                verdict=review.verdict,
+                                summary=review.summary,
+                            )
+                        except Exception:  # noqa: BLE001 - learning never breaks the review
+                            logger.warning("could not capture the review", exc_info=True)
+                    if review.design_question and questions_store is not None and not dry_run:
+                        from minions.engineer.peer import file_design_question
+
+                        try:
+                            asked = file_design_question(
+                                questions_store,
+                                record=record,
+                                reviewer=reviewer,
+                                question=review.design_question,
+                                mode=loop_mode,
+                            )
+                            held.add(asked.blocks or "nothing")
+                        except Exception:  # noqa: BLE001 - the review stands without it
+                            logger.warning("could not file design question", exc_info=True)
+
+                if (
+                    record.design_question_ids
+                    and answerer is not None
+                    and questions_store is not None
+                    and not dry_run
+                ):
+                    # engineer-loop D2: the PE's pass answers open design questions.
+                    from minions.engineer.peer import answer_comment, answer_design_questions
+
+                    settled = answer_design_questions(
+                        questions_store, record=record, decision=decision, answerer=answerer
+                    )
+                    for q in settled:
+                        with suppress(Exception):
+                            github.comment_on_pull_request(
+                                number=record.pr_number or 0, body=answer_comment(q)
+                            )
+                    if settled:
+                        held = held_scopes(questions_store)
 
                 _advance_review_status(record)
+                if record.review_status == "crew_approved" and record.reviewed_head_sha is None:
+                    record.reviewed_head_sha = head_sha
 
                 fix_decision_id: str | None = None  # legacy field; always None post-PR-2
                 outcome_status: OutcomeStatus = "assigned" if assigned_now else "reviewed"
@@ -906,17 +1143,56 @@ def run_pr_review_loop(
                         )
                         outcome_status = "handoff"
 
+                permit: Permit | None = None
+                # Task 5 census finding (a): this merge sits behind the fleet
+                # kill switch like every other crew path (see below).
+                kill_off = autonomy_mode() == "off"
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
+                    and not record.owner_must_merge
                     and ci_conclusion == "success"
+                    and allow_merge
+                    # question-overlays D2: a live question about this PR or
+                    # its plan holds its merge until it is settled.
+                    and not _held(held, record)
+                    # engineer-loop D1/D5: the pushed code must verify (on mode).
+                    and not _verification_blocks(record, head_sha, loop_mode)
                 ):
                     record.merge_attempted_at = datetime.now(tz=UTC)
-                    if not dry_run:
+                    permit = _merge_permit(
+                        record=record, decision=decision, manifest=manifest, github=github,
+                        settings_store=settings_store, tenant_id=tenant_id,
+                    )  # fmt: skip
+                    if kill_off:
+                        permit = Permit(
+                            False,
+                            "Merges come to you: the autonomy kill switch is off"
+                            " (MINIONS_AUTONOMY=off)",
+                            "autonomy.kill_switch",
+                            "owner",
+                        )
+                    if not permit.allowed:
+                        # The settings say the owner merges this one: hand it over.
+                        record.owner_must_merge = True
+                        record.merge_blocked_reason = permit.reason
+                        record.merge_refused_by = permit.setting
+                        if not dry_run and record.human_handoff_posted_at is None:
+                            github.comment_on_pull_request(
+                                number=record.pr_number or 0,
+                                body=_left_for_owner_comment(permit.reason),
+                            )
+                            record.human_handoff_posted_at = datetime.now(tz=UTC)
+                        outcome_status = "handoff"
+                    elif not dry_run:
                         try:
+                            # Pinned to the head the crew reviewed (task 5
+                            # census finding (a)): a head that moved since
+                            # review refuses instead of merging unreviewed code.
                             merged = github.merge_pull_request(
                                 number=record.pr_number or 0,
                                 commit_title=f"Merge PR #{record.pr_number}: {decision.summary}",
+                                sha=head_sha or record.reviewed_head_sha,
                             )
                         except GitHubError as e:
                             record.review_status = "merge_blocked"
@@ -942,6 +1218,11 @@ def run_pr_review_loop(
                                 outcome_status = "handoff"
                     else:
                         outcome_status = "reviewed"
+
+                _record_requirements(
+                    record, head_sha=head_sha, mode=loop_mode, permit=permit,
+                    held=_held(held, record),
+                )  # fmt: skip
 
                 if not dry_run:
                     engineer_runs_store.update(record)
@@ -974,3 +1255,377 @@ def run_pr_review_loop(
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
     )
+
+
+def held_scopes(questions_store: QuestionStoreLike | None) -> set[str]:
+    """What live questions hold up (question-overlays D2). An unreadable
+    store holds nothing: a question never stalls work it does not name."""
+    if questions_store is None:
+        return set()
+    from minions.models.question import LIVE_STATUSES
+    from minions.questions.ask import NOTHING, blocks_of
+
+    try:
+        live = [q for s in LIVE_STATUSES for q in questions_store.list_by_status(s)]
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read live questions; holding nothing", exc_info=True)
+        return set()
+    return {b for b in (blocks_of(q) for q in live) if b != NOTHING}
+
+
+def _verification_blocks(record: EngineerRunRecord, head_sha: str | None, mode: str) -> bool:
+    """True when the merge must wait for the self-verification. In shadow
+    mode it never waits; what it would have blocked is recorded instead."""
+    if mode == "off":
+        return False
+    current = bool(head_sha) and record.verified_head_sha == head_sha
+    if current and record.verification_ok:
+        record.shadow_would_block = None
+        return False
+    reason = (
+        "self-verification: " + "; ".join(record.verification_contradictions[:3])
+        if current
+        else "self-verification has not run on the pushed head"
+    )
+    if mode == "shadow":
+        record.shadow_would_block = reason
+        return False
+    record.merge_blocked_reason = reason
+    return True
+
+
+def _record_requirements(
+    record: EngineerRunRecord,
+    *,
+    head_sha: str | None,
+    mode: str,
+    permit: Permit | None,
+    held: bool,
+) -> None:
+    """engineer-loop D3: what the PR needs to merge and what it waits on, on
+    the run record. In shadow, what the new gates would block."""
+    from minions.engineer import requirements as req
+
+    reqs = req.merge_requirements(
+        record,
+        head_sha=head_sha,
+        mode=mode,
+        permit=(permit.allowed, permit.reason) if permit is not None else None,
+    )
+    record.requirements = [r.as_dict() for r in reqs]
+    merged = record.review_status == "merged" or record.pr_state == "merged"
+    record.waiting_on = None if merged else req.waiting_on(reqs, held=held)
+    if mode == "shadow":
+        record.shadow_would_block = req.shadow_would_block(reqs)
+
+
+def _held(held: set[str], record: EngineerRunRecord) -> bool:
+    from minions.questions.ask import blocks_decision, blocks_pr
+
+    return bool(
+        (record.pr_url and blocks_pr(record.pr_url) in held)
+        or blocks_decision(record.decision_id) in held
+    )
+
+
+# ---- the dossier rule (dossier-at-onboarding D5) ------------------------------------
+#
+# The dossier PR is the crew's write-up of the project, and the owner decides
+# whether it merges. This rule lives in the review-loop sweep so the set of
+# modules that call ``merge_pull_request`` does not grow. The owner's approval
+# stands in for the crew review and the risk gate; three checks still hold
+# at merge time, and a project's merge freeze and the client's branch refusal
+# still apply:
+#
+# 1. the decision is approved;
+# 2. the PR is open and its head is the one the owner was asked about;
+# 3. the PR changes exactly the dossier file.
+#
+# Task 5 census classification: *owner-approved* — gated by the fleet kill
+# switch (``MINIONS_AUTONOMY=off``) and the freeze, NOT by crew consent
+# (the owner is the approver, not the crew). See docs/merge-path-census.md.
+
+DossierAction = Literal["merged", "closed", "reasked", "waiting", "blocked", "gone"]
+
+
+class DossierSweepOutcome(BaseModel):
+    decision_id: str
+    project: str
+    action: DossierAction
+    reason: str | None = None
+
+
+def _dossier_extra(decision: Decision) -> dict[str, Any]:
+    return dict(getattr(decision, "model_extra", None) or {})
+
+
+def _save_extra(store: Any, decision: Decision, **changes: Any) -> None:
+    extra = _dossier_extra(decision)
+    extra.update(changes)
+    decision.__pydantic_extra__ = extra
+    store.save(decision)
+
+
+def _set_draft(dossier_store: Any, draft_id: str | None, **update: Any) -> None:
+    if not draft_id or dossier_store is None:
+        return
+    draft = dossier_store.get(draft_id)
+    if draft is not None:
+        dossier_store.save(draft.model_copy(update=update))
+
+
+def merge_dossier_pr(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    dossier_store: Any,
+    frozen: bool,
+    kill_switch_off: bool = False,
+    now: datetime | None = None,
+) -> DossierSweepOutcome:
+    """Merge an approved dossier PR when all three checks hold (D5 step 3).
+
+    Owner-approved class (task 5 census): the kill switch and the freeze
+    gate this merge; crew consent does not."""
+    from minions.dossiers.pr import BLOCKED_KEY, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
+        return DossierSweepOutcome(
+            decision_id=str(decision.id), project=decision.project, action=action, reason=reason
+        )
+
+    number, head_sha, path = pinned(decision)
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if decision.status != DecisionStatus.APPROVED:
+        return out("waiting", "not approved")
+    if number is None or not head_sha or not path:
+        return out("blocked", "the ask does not name a PR, head and file")
+    pr = github.get_pull_request(number)
+    if pr.merged:
+        _set_draft(dossier_store, draft_id, status=DossierStatus.MERGED)
+        decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
+        return out("gone", "already merged")
+    if pr.state != "open":
+        decision_store.update_status(
+            decision.id, DecisionStatus.TIMED_OUT, reason="the dossier PR was closed"
+        )
+        return out("gone", "the PR was closed")
+    if pr.head_sha != head_sha:
+        return out("reasked", "the PR's head changed after the owner was asked")
+    files = {f.get("filename") for f in github.list_pull_request_files(number, per_page=100)}
+    if files != {path}:
+        reason = f"the PR changes more than {path}: {', '.join(sorted(str(f) for f in files))}"
+        if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
+            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+        return out("blocked", reason)
+    if kill_switch_off:
+        return out("waiting", "the autonomy kill switch is off (MINIONS_AUTONOMY=off)")
+    if frozen:
+        return out("waiting", "agent merges are frozen for this project")
+    try:
+        merged = github.merge_pull_request(
+            number=number,
+            commit_title=f"dossier: {path} (#{number})",
+            sha=head_sha,
+        )
+    except GitHubError as e:
+        # Branch protection or a moved head: the owner merges by hand.
+        reason = f"GitHub refused the merge: {e}"[:300]
+        if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
+            _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
+        return out("blocked", reason)
+    if not merged:
+        return out("blocked", "GitHub did not merge it")
+    _set_draft(
+        dossier_store,
+        draft_id,
+        status=DossierStatus.MERGED,
+        merged_at=now or datetime.now(tz=UTC),
+    )
+    decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
+    return out("merged")
+
+
+def close_declined_dossier_pr(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    dossier_store: Any,
+    now: datetime | None = None,
+) -> DossierSweepOutcome:
+    """D5 step 4: the owner declined. Close the PR with a comment; the crew
+    keeps using the dossier."""
+    from minions.dossiers.pr import CLOSED_KEY, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    number, _, _ = pinned(decision)
+    if number is not None:
+        pr = github.get_pull_request(number)
+        if pr.state == "open":
+            github.comment_on_pull_request(
+                number=number,
+                body=(
+                    "The owner declined this dossier, so it is closed without merging. "
+                    "Minions keeps it and the crew still uses it."
+                ),
+            )
+            github.close_pull_request(number=number)
+    _set_draft(dossier_store, _dossier_extra(decision).get(DRAFT_ID_KEY), status=DossierStatus.KEPT)
+    _save_extra(decision_store, decision, **{CLOSED_KEY: (now or datetime.now(tz=UTC)).isoformat()})
+    return DossierSweepOutcome(
+        decision_id=str(decision.id), project=decision.project, action="closed"
+    )
+
+
+def reask_dossier(
+    decision: Decision,
+    *,
+    github: Any,
+    decision_store: Any,
+    notifier: Any,
+) -> DossierSweepOutcome:
+    """D5 step 5: someone pushed to the PR. Withdraw this ask and ask again
+    about the new head; the merge checks run on that one."""
+    from minions.dossiers.pr import ask_to_merge, pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY, TARGET_PATH_KEY
+
+    number, _, path = pinned(decision)
+    assert number is not None
+    pr = github.get_pull_request(number)
+    extra = _dossier_extra(decision)
+    ask_to_merge(
+        project=decision.project,
+        tenant_id=decision.tenant_id,
+        draft_id=str(extra.get(DRAFT_ID_KEY) or ""),
+        path=str(path or extra.get(TARGET_PATH_KEY) or ""),
+        pr_number=number,
+        pr_url=pr.html_url,
+        head_sha=str(pr.head_sha or ""),
+        store=decision_store,
+        notifier=notifier,
+    )
+    return DossierSweepOutcome(
+        decision_id=str(decision.id),
+        project=decision.project,
+        action="reasked",
+        reason="the PR's head changed; the owner is asked about the new head",
+    )
+
+
+def sweep_dossier_prs(
+    decisions: list[Decision],
+    *,
+    open_github: Callable[[str], Any],
+    decision_store: Any,
+    dossier_store: Any,
+    notifier: Any,
+    frozen: Callable[[str], bool],
+    kill_switch_off: bool | None = None,
+    now: datetime | None = None,
+) -> list[DossierSweepOutcome]:
+    """Every dossier ask, one pass: merge the approved, close the declined,
+    re-ask where the head moved. One project's failure never stops another.
+
+    ``kill_switch_off`` defaults to the fleet switch (``MINIONS_AUTONOMY``);
+    when off, approved dossier PRs wait instead of merging (owner-approved
+    class, task 5 census)."""
+    from minions.dossiers.pr import CLOSED_KEY, is_dossier_merge, pinned
+
+    if kill_switch_off is None:
+        kill_switch_off = autonomy_mode() == "off"
+
+    out: list[DossierSweepOutcome] = []
+    for d in decisions:
+        if not is_dossier_merge(d):
+            continue
+        declined = d.status == DecisionStatus.REJECTED and not _dossier_extra(d).get(CLOSED_KEY)
+        if d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED) and not declined:
+            continue
+        gh = open_github(d.project)
+        if gh is None:
+            out.append(
+                DossierSweepOutcome(
+                    decision_id=str(d.id),
+                    project=d.project,
+                    action="waiting",
+                    reason="no GitHub access",
+                )
+            )
+            continue
+        try:
+            if declined:
+                out.append(
+                    close_declined_dossier_pr(
+                        d,
+                        github=gh,
+                        decision_store=decision_store,
+                        dossier_store=dossier_store,
+                        now=now,
+                    )
+                )
+                continue
+            number, head_sha, _ = pinned(d)
+            if number is not None and head_sha:
+                pr = gh.get_pull_request(number)
+                if d.status == DecisionStatus.PENDING and (pr.merged or pr.state != "open"):
+                    # Someone merged or closed it by hand: nothing left to ask.
+                    from minions.dossiers.refresh import DRAFT_ID_KEY
+                    from minions.models.dossier import DossierStatus
+
+                    if pr.merged:
+                        _set_draft(
+                            dossier_store,
+                            _dossier_extra(d).get(DRAFT_ID_KEY),
+                            status=DossierStatus.MERGED,
+                        )
+                    decision_store.update_status(
+                        d.id,
+                        DecisionStatus.TIMED_OUT,
+                        reason="the dossier PR was merged by hand"
+                        if pr.merged
+                        else "the dossier PR was closed",
+                    )
+                    out.append(
+                        DossierSweepOutcome(decision_id=str(d.id), project=d.project, action="gone")
+                    )
+                    continue
+                if pr.state == "open" and not pr.merged and pr.head_sha != head_sha:
+                    out.append(
+                        reask_dossier(
+                            d, github=gh, decision_store=decision_store, notifier=notifier
+                        )
+                    )
+                    continue
+            if d.status == DecisionStatus.APPROVED:
+                out.append(
+                    merge_dossier_pr(
+                        d,
+                        github=gh,
+                        decision_store=decision_store,
+                        dossier_store=dossier_store,
+                        frozen=frozen(d.project),
+                        kill_switch_off=kill_switch_off,
+                        now=now,
+                    )
+                )
+            else:
+                out.append(
+                    DossierSweepOutcome(
+                        decision_id=str(d.id), project=d.project, action="waiting", reason="asked"
+                    )
+                )
+        except Exception as e:  # noqa: BLE001 - one project's failure is its own
+            out.append(
+                DossierSweepOutcome(
+                    decision_id=str(d.id),
+                    project=d.project,
+                    action="blocked",
+                    reason=f"{type(e).__name__}: {e}"[:300],
+                )
+            )
+    return out

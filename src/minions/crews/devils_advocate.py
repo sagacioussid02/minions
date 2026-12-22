@@ -70,6 +70,7 @@ def attach_critique(
         project=decision.project,
         decision_id=str(decision.id),
         role="devils_advocate",
+        tenant_id=decision.tenant_id,
     )
     try:
         with crew_run(
@@ -77,6 +78,7 @@ def attach_critique(
             project=decision.project,
             agents=["devils_advocate"],
             decision_id=str(decision.id),
+            tenant_id=decision.tenant_id,
         ):
             result = critique(
                 decision,
@@ -139,7 +141,10 @@ def critique(
         portfolio=portfolio,
         cadence="v0_frugal",
     )
-    da = make_crewai_agent(da_min, api_key=api_key)
+    from minions.crew_context.runtime import for_run
+
+    with for_run(decision.project):  # a shared seat; it reads this project's context
+        da = make_crewai_agent(da_min, api_key=api_key)
 
     description = textwrap.dedent(
         f"""\

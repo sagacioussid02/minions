@@ -36,8 +36,9 @@ from typing import TYPE_CHECKING
 from minions.activity import crew_run
 from minions.agents.roster import build_named_agent
 from minions.cost import clear_attribution, set_attribution
+from minions.dossiers.agreements import WorkingAgreement
 from minions.models.dossier import (
-    REQUIRED_SECTION_ORDER,
+    REQUIRED_SECTION_ORDER_V2,
     DossierDraft,
     DossierSection,
 )
@@ -49,7 +50,44 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-CREW_VERSION = "discoverer/v1"
+CREW_VERSION = "discoverer/v2"
+CREW_VERSION_V1 = "discoverer/v1"
+
+# The headers each version requires, in order (dossier-at-onboarding D2).
+V1_HEADERS: tuple[tuple[str, DossierSection], ...] = (
+    ("# Architecture", DossierSection.ARCHITECTURE),
+    ("# Data model & flows", DossierSection.DATA),
+    ("# Infra & deploy topology", DossierSection.INFRA),
+    ("# Security posture", DossierSection.SECURITY),
+    ("# Hot spots", DossierSection.HOT_SPOTS),
+    ("# Tech-debt register", DossierSection.TECH_DEBT),
+    ("# Recent incidents", DossierSection.INCIDENTS),
+    ("# Open questions", DossierSection.QUESTIONS),
+)
+V2_HEADERS: tuple[tuple[str, DossierSection], ...] = (
+    ("# Purpose", DossierSection.PURPOSE),
+    ("# Functional requirements", DossierSection.FUNCTIONAL),
+    ("# Non-functional requirements", DossierSection.NON_FUNCTIONAL),
+    ("# Build & run", DossierSection.BUILD),
+    ("# Infra & deploy topology", DossierSection.INFRA),
+    ("# Branching & working agreements", DossierSection.BRANCHING),
+    ("# Architecture", DossierSection.ARCHITECTURE),
+    ("# Data model & flows", DossierSection.DATA),
+    ("# Security posture", DossierSection.SECURITY),
+    ("# Hot spots", DossierSection.HOT_SPOTS),
+    ("# Tech-debt register", DossierSection.TECH_DEBT),
+    ("# Recent incidents", DossierSection.INCIDENTS),
+    ("# Open questions", DossierSection.QUESTIONS),
+)
+BRANCHING_HEADER = "# Branching & working agreements"
+PURPOSE_HEADER = "# Purpose"
+
+# Citations that are not file lines (D4): checked against the working
+# agreements read at analysis time, or the owner's onboarding answers.
+_SOURCE_CITATION = re.compile(
+    r"`(branch-protection:[^`\s]+|commits:[^`\s]+->[^`\s]+|github:default-branch|owner:onboarding)`"
+)
+OWNER_CITATION = "owner:onboarding"
 
 # Matches ``path/to/file.ext:42`` or ``path/to/file.ext:42-71`` inside
 # backticks. Used by the verifier to find every claim that must check out
@@ -83,6 +121,10 @@ class RepoReadings:
     recent_commits: str  # `git log` excerpt, last ~30 commits
     high_churn_files: str  # files most touched in last 90d
     todo_top_files: str  # files with the most TODO/FIXME/XXX hits
+    # dossier-at-onboarding D3: read deterministically, restated in the
+    # branching section; and the owner's own onboarding answers (Purpose only).
+    agreements: tuple[WorkingAgreement, ...] = ()
+    owner_answers: str = ""
 
 
 def collect_repo_readings(manifest: Manifest, root: Path) -> RepoReadings:
@@ -120,8 +162,29 @@ class VerifierResult:
     citations_failed: int
 
 
-def verify_dossier(markdown: str, *, root: Path, commit_sha: str) -> VerifierResult:
-    """Validate every ``path:line`` citation in the produced dossier.
+def dossier_version(markdown: str) -> str:
+    """The ``crew:`` the dossier was written by; v1 when it does not say."""
+    if markdown.startswith("---\n"):
+        end = markdown.find("\n---\n", 4)
+        for line in markdown[4 : max(end, 4)].splitlines():
+            if line.startswith("crew:"):
+                return line.split(":", 1)[1].strip()
+    return CREW_VERSION_V1
+
+
+def headers_for(version: str) -> tuple[tuple[str, DossierSection], ...]:
+    return V2_HEADERS if version == CREW_VERSION else V1_HEADERS
+
+
+def verify_dossier(
+    markdown: str,
+    *,
+    root: Path,
+    commit_sha: str,
+    agreements: tuple[WorkingAgreement, ...] = (),
+    owner_answers: str = "",
+) -> VerifierResult:
+    """Validate every citation in the produced dossier.
 
     Rules (failures abort the crew run before any persistence):
 
@@ -134,18 +197,30 @@ def verify_dossier(markdown: str, *, root: Path, commit_sha: str) -> VerifierRes
     * Every cited path must exist at ``commit_sha`` (``git cat-file -e``).
     * Every cited line range must be within the file's line count at
       ``commit_sha``.
-    * The required sections must appear in the required order.
+    * The required sections, for the dossier's own ``crew:`` version, must
+      appear in the required order.
+
+    v2 (dossier-at-onboarding D3, D4) adds:
+
+    * ``branch-protection:``, ``commits:`` and ``github:default-branch``
+      citations must match a working agreement read at analysis time;
+      ``owner:onboarding`` needs the owner's answers and is allowed only in
+      the Purpose section.
+    * Every claim in the branching section cites a working agreement, and a
+      claim citing an inferred one says "(inferred)".
     """
     log_lines: list[str] = []
     body = _strip_frontmatter(markdown)
+    version = dossier_version(markdown)
 
-    section_check = _check_section_order(body)
+    section_check = _check_section_order(body, version)
     if section_check:
         log_lines.append(f"section_order: {section_check}")
         return VerifierResult(False, "\n".join(log_lines), 0, 0)
 
     citations = list(_CITATION_PATTERN.finditer(body))
-    if not citations:
+    sources = list(_SOURCE_CITATION.finditer(body)) if version == CREW_VERSION else []
+    if not citations and not sources:
         log_lines.append("no path:line citations found in dossier body")
         return VerifierResult(False, "\n".join(log_lines), 0, 0)
 
@@ -158,28 +233,75 @@ def verify_dossier(markdown: str, *, root: Path, commit_sha: str) -> VerifierRes
             failed += 1
             log_lines.append(f"`{path}:{start}` -> {problem}")
 
+    if version == CREW_VERSION:
+        problems = _check_v2(body, agreements, owner_answers)
+        failed += len(problems)
+        log_lines.extend(problems)
+
+    total = len(citations) + len(sources)
     if failed:
-        log_lines.insert(0, f"{failed}/{len(citations)} citations failed")
-        return VerifierResult(False, "\n".join(log_lines), len(citations), failed)
+        log_lines.insert(0, f"{failed}/{total} citations failed")
+        return VerifierResult(False, "\n".join(log_lines), total, failed)
 
-    log_lines.append(f"all {len(citations)} citations resolved at {commit_sha[:8]}")
-    return VerifierResult(True, "\n".join(log_lines), len(citations), 0)
+    log_lines.append(f"all {total} citations resolved at {commit_sha[:8]}")
+    return VerifierResult(True, "\n".join(log_lines), total, 0)
 
 
-def _check_section_order(body: str) -> str | None:
+def _section_bodies(body: str, version: str) -> dict[str, str]:
+    """``{header: text}`` for the version's headers present in ``body``."""
+    marks = sorted(
+        (idx, header) for header, _ in headers_for(version) if (idx := body.find(header)) >= 0
+    )
+    out: dict[str, str] = {}
+    for i, (idx, header) in enumerate(marks):
+        nxt = marks[i + 1][0] if i + 1 < len(marks) else len(body)
+        out[header] = body[idx + len(header) : nxt]
+    return out
+
+
+def _evidence_of(line: str) -> list[str]:
+    """Every citation in ``line``, normalised to agreement evidence form."""
+    out = [m.group(1) for m in _SOURCE_CITATION.finditer(line)]
+    for m in _CITATION_PATTERN.finditer(line):
+        end = m.group(3) or m.group(2)
+        out.append(f"{m.group(1)}:{m.group(2)}-{end}")
+    return out
+
+
+def _check_v2(body: str, agreements: tuple[WorkingAgreement, ...], owner_answers: str) -> list[str]:
+    problems: list[str] = []
+    known = {a.evidence: a for a in agreements}
+    sections = _section_bodies(body, CREW_VERSION)
+
+    for m in _SOURCE_CITATION.finditer(body):
+        cite = m.group(1)
+        if cite == OWNER_CITATION:
+            if not owner_answers.strip():
+                problems.append(f"`{cite}` -> the owner gave no onboarding answers")
+        elif cite not in known:
+            problems.append(f"`{cite}` -> no working agreement says so")
+    # Only the Purpose section may cite the owner.
+    tag = f"`{OWNER_CITATION}`"
+    outside = body.count(tag) - sections.get(PURPOSE_HEADER, "").count(tag)
+    if outside > 0:
+        problems.append(f"{tag} -> only the Purpose section may cite the owner")
+
+    for raw in sections.get(BRANCHING_HEADER, "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cited = [known[e] for e in _evidence_of(line) if e in known]
+        if not cited:
+            problems.append(f"branching claim with no matching agreement: {line[:120]!r}")
+        elif any(a.kind == "inferred" for a in cited) and "(inferred)" not in line:
+            problems.append(f"inferred agreement not marked (inferred): {line[:120]!r}")
+    return problems
+
+
+def _check_section_order(body: str, version: str = CREW_VERSION_V1) -> str | None:
     """Return a problem description if required sections are missing/out of order."""
-    expected_headers = [
-        ("# Architecture", DossierSection.ARCHITECTURE),
-        ("# Data model & flows", DossierSection.DATA),
-        ("# Infra & deploy topology", DossierSection.INFRA),
-        ("# Security posture", DossierSection.SECURITY),
-        ("# Hot spots", DossierSection.HOT_SPOTS),
-        ("# Tech-debt register", DossierSection.TECH_DEBT),
-        ("# Recent incidents", DossierSection.INCIDENTS),
-        ("# Open questions", DossierSection.QUESTIONS),
-    ]
     cursor = 0
-    for header, section in expected_headers:
+    for header, section in headers_for(version):
         idx = body.find(header, cursor)
         if idx < 0:
             return f"missing or out-of-order section: '{header}' ({section.value})"
@@ -255,38 +377,29 @@ def run_discoverer(
         )
         return None
 
+    def verify(md: str) -> VerifierResult:
+        return verify_dossier(
+            md,
+            root=readings.root,
+            commit_sha=readings.commit_sha,
+            agreements=readings.agreements,
+            owner_answers=readings.owner_answers,
+        )
+
     if output_override is not None:
         markdown = output_override
+        verifier = verify(markdown)
     else:
         if api_key is None:
             raise ValueError("api_key required when dry_run=False and no override")
-        set_attribution(
-            project=manifest.name,
-            decision_id=None,
-            role="team_architect",  # primary author; cost shows up under architect
-        )
-        try:
-            with crew_run(
-                crew="discoverer",
-                project=manifest.name,
-                agents=[
-                    "team_architect",
-                    "cloud_devops",
-                    "security_champion",
-                    "principal",
-                ],
-                decision_id=None,
-            ) as run_id:
-                markdown = _llm_produce_markdown(
-                    manifest,
-                    readings,
-                    api_key,
-                    run_id=run_id,
-                )
-        finally:
-            clear_attribution()
+        markdown = _produce(manifest, readings, api_key, feedback=None)
+        verifier = verify(markdown)
+        if not verifier.ok:
+            # D1: the discoverer's own retry, told what the verifier rejected.
+            logger.info("dossier verifier failed for %s; retrying once", manifest.name)
+            markdown = _produce(manifest, readings, api_key, feedback=verifier.log)
+            verifier = verify(markdown)
 
-    verifier = verify_dossier(markdown, root=readings.root, commit_sha=readings.commit_sha)
     sections_present = _sections_in_markdown(markdown)
 
     draft = DossierDraft(
@@ -295,7 +408,7 @@ def run_discoverer(
         markdown=markdown,
         sections_present=sections_present,
         verifier_log=verifier.log,
-        crew_version=CREW_VERSION,
+        crew_version=dossier_version(markdown),
         generated_at=datetime.now(UTC),
     )
 
@@ -311,6 +424,36 @@ def run_discoverer(
         raise DossierVerificationError(verifier.log, draft=draft)
 
     return draft
+
+
+def _produce(
+    manifest: Manifest, readings: RepoReadings, api_key: str, *, feedback: str | None
+) -> str:
+    """One crew run, with cost attribution and a run id for transcripts."""
+    set_attribution(
+        project=manifest.name,
+        decision_id=None,
+        role="team_architect",  # primary author; cost shows up under architect
+        tenant_id=manifest.tenant_id,
+    )
+    try:
+        with crew_run(
+            crew="discoverer",
+            project=manifest.name,
+            agents=[
+                "team_architect",
+                "cloud_devops",
+                "security_champion",
+                "principal",
+            ],
+            decision_id=None,
+            tenant_id=manifest.tenant_id,
+        ) as run_id:
+            return _llm_produce_markdown(
+                manifest, readings, api_key, run_id=run_id, feedback=feedback
+            )
+    finally:
+        clear_attribution()
 
 
 class DossierVerificationError(RuntimeError):
@@ -332,6 +475,7 @@ def _llm_produce_markdown(
     api_key: str,
     *,
     run_id: str | None = None,
+    feedback: str | None = None,
 ) -> str:
     from crewai import Crew, Process, Task
 
@@ -382,11 +526,31 @@ def _llm_produce_markdown(
 
     context = _render_readings_for_prompt(readings)
 
+    product_task = Task(
+        description=_prompt(
+            "TEAM_ARCHITECT",
+            sections=(
+                PURPOSE_HEADER,
+                "# Functional requirements",
+                "# Non-functional requirements",
+            ),
+            context=context,
+            owner_answers=readings.owner_answers,
+            feedback=feedback,
+        ),
+        agent=architect,
+        expected_output=(
+            "Three markdown sections (# Purpose, # Functional requirements, "
+            "# Non-functional requirements). Every claim cites a file, or "
+            "`owner:onboarding` in # Purpose only."
+        ),
+    )
     arch_task = Task(
         description=_prompt(
             "TEAM_ARCHITECT",
             sections=("# Architecture", "# Data model & flows"),
             context=context,
+            feedback=feedback,
         ),
         agent=architect,
         expected_output=(
@@ -397,17 +561,21 @@ def _llm_produce_markdown(
     devops_task = Task(
         description=_prompt(
             "CLOUD_DEVOPS",
-            sections=("# Infra & deploy topology",),
+            sections=("# Build & run", "# Infra & deploy topology"),
             context=context,
+            feedback=feedback,
         ),
         agent=devops,
-        expected_output="One markdown section (# Infra & deploy topology) with cited claims.",
+        expected_output=(
+            "Two markdown sections (# Build & run, # Infra & deploy topology) with cited claims."
+        ),
     )
     security_task = Task(
         description=_prompt(
             "SECURITY_CHAMPION",
             sections=("# Security posture",),
             context=context,
+            feedback=feedback,
         ),
         agent=security,
         expected_output="One markdown section (# Security posture) with cited claims.",
@@ -422,6 +590,7 @@ def _llm_produce_markdown(
                 "# Open questions for operator",
             ),
             context=context,
+            feedback=feedback,
         ),
         agent=principal,
         expected_output=(
@@ -432,12 +601,13 @@ def _llm_produce_markdown(
 
     crew = Crew(
         agents=[architect, devops, security, principal],
-        tasks=[arch_task, devops_task, security_task, principal_task],
+        tasks=[product_task, devops_task, arch_task, security_task, principal_task],
         process=Process.sequential,
         verbose=False,
     )
     result = crew.kickoff()
 
+    product_md = _task_output(product_task) or ""
     arch_md = _task_output(arch_task) or str(result)
     devops_md = _task_output(devops_task) or ""
     security_md = _task_output(security_task) or ""
@@ -450,6 +620,7 @@ def _llm_produce_markdown(
 
         for seq, (agent_min, role_str, task) in enumerate(
             [
+                (architect_min, "team_architect", product_task),
                 (architect_min, "team_architect", arch_task),
                 (devops_min, "cloud_devops", devops_task),
                 (security_min, "security_champion", security_task),
@@ -469,6 +640,8 @@ def _llm_produce_markdown(
 
     return assemble_dossier(
         readings=readings,
+        product_md=product_md,
+        branching_md=render_branching_section(readings.agreements),
         architect_md=arch_md,
         devops_md=devops_md,
         security_md=security_md,
@@ -487,6 +660,16 @@ def _task_output(task: object) -> str | None:
     return str(out)
 
 
+def render_branching_section(agreements: tuple[WorkingAgreement, ...]) -> str:
+    """The branching section, written from the working agreements alone
+    (D3): it restates them, so it can never claim what was not read."""
+    lines = [BRANCHING_HEADER, ""]
+    if not agreements:
+        return ""
+    lines.extend(f"- {a.render_cited()}" for a in agreements)
+    return "\n".join(lines)
+
+
 def assemble_dossier(
     *,
     readings: RepoReadings,
@@ -494,49 +677,62 @@ def assemble_dossier(
     devops_md: str,
     security_md: str,
     principal_md: str,
+    product_md: str = "",
+    branching_md: str = "",
 ) -> str:
-    """Concatenate per-role markdown into the final dossier body with frontmatter."""
+    """Concatenate per-role markdown into the final dossier body with frontmatter,
+    in the v2 order: product, devops, branching, architect, security, principal."""
     frontmatter = (
         "---\n"
         f"generated_at: {datetime.now(UTC).isoformat()}\n"
         f"commit_sha: {readings.commit_sha}\n"
         f"crew: {CREW_VERSION}\n"
         f"sections_present: "
-        f"[{', '.join(s.value for s in REQUIRED_SECTION_ORDER)}]\n"
+        f"[{', '.join(s.value for s in REQUIRED_SECTION_ORDER_V2)}]\n"
         "---\n\n"
     )
     body = "\n\n".join(
-        s.strip() for s in (architect_md, devops_md, security_md, principal_md) if s and s.strip()
+        s.strip()
+        for s in (product_md, devops_md, branching_md, architect_md, security_md, principal_md)
+        if s and s.strip()
     )
     return frontmatter + body + "\n"
 
 
 def _sections_in_markdown(markdown: str) -> list[DossierSection]:
     body = _strip_frontmatter(markdown)
-    present: list[DossierSection] = []
-    if "# Architecture" in body:
-        present.append(DossierSection.ARCHITECTURE)
-    if "# Data model & flows" in body:
-        present.append(DossierSection.DATA)
-    if "# Infra & deploy topology" in body:
-        present.append(DossierSection.INFRA)
-    if "# Hot spots" in body:
-        present.append(DossierSection.HOT_SPOTS)
-    if "# Tech-debt register" in body:
-        present.append(DossierSection.TECH_DEBT)
-    if "# Security posture" in body:
-        present.append(DossierSection.SECURITY)
-    if "# Recent incidents" in body:
-        present.append(DossierSection.INCIDENTS)
-    if "# Open questions" in body:
-        present.append(DossierSection.QUESTIONS)
-    return present
+    order = headers_for(dossier_version(markdown))
+    return [section for header, section in order if header in body]
 
 
-def _prompt(role: str, *, sections: tuple[str, ...], context: str) -> str:
+def _prompt(
+    role: str,
+    *,
+    sections: tuple[str, ...],
+    context: str,
+    owner_answers: str = "",
+    feedback: str | None = None,
+) -> str:
     section_list = "\n".join(f"  - {s}" for s in sections)
-    return textwrap.dedent(
-        f"""\
+    owner = ""
+    if owner_answers.strip():
+        owner = (
+            "\n## The owner's own words (from onboarding)\n\n"
+            "In # Purpose only, you may cite these as `owner:onboarding`.\n\n"
+            + owner_answers.strip()
+            + "\n"
+        )
+    retry = ""
+    if feedback:
+        retry = (
+            "\n## Your last draft was rejected\n\n"
+            "The verifier found these problems. Fix them; cite only what exists.\n\n"
+            + feedback.strip()[:2000]
+            + "\n"
+        )
+    return (
+        textwrap.dedent(
+            f"""\
         You are the {role} for this project. Produce the following dossier
         section(s) in markdown, in order, using only the repo readings below
         as source-of-truth:
@@ -551,6 +747,8 @@ def _prompt(role: str, *, sections: tuple[str, ...], context: str) -> str:
           on 5xx (`src/webhook/handler.ts:42-71`)."
         - Do not fabricate paths. If you cannot cite a path from the readings
           below, do not make the claim.
+        - When a claim is your inference rather than something the repo
+          states, end it with "(inferred)".
         - Stay inside your assigned section(s). Do not emit other section
           headers.
 
@@ -558,6 +756,9 @@ def _prompt(role: str, *, sections: tuple[str, ...], context: str) -> str:
 
         {context}
         """
+        )
+        + owner
+        + retry
     )
 
 
