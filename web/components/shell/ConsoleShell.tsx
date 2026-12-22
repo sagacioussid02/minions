@@ -49,7 +49,7 @@ export function ConsoleShell({
   // incidents) live on one founder-only page; /admin/* keeps it active.
   const items = isFounder ? [...CONSOLE_NAV, OPERATOR_NAV] : CONSOLE_NAV;
   return (
-    <header className="sticky top-0 z-30 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[var(--line)] bg-[var(--bg-surface)]/95 px-5 py-2.5 backdrop-blur">
+    <header className="sticky top-0 z-30 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[var(--line)] bg-[var(--bg-surface)]/95 px-5 py-2 backdrop-blur">
       <Link href="/hq" className="flex items-center gap-2">
         <span
           aria-hidden

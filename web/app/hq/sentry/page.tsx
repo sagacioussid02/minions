@@ -20,10 +20,10 @@ export default async function SentryPage() {
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <p className="px-6 pt-4 text-xs text-[var(--text-muted)]">
+      <p className="px-4 pt-3 text-xs text-[var(--text-muted)]">
         {verified} / {totalChecks} checks verified · {totalProjects} projects
       </p>
-      <main className="flex-1 overflow-y-auto p-6">
+      <main className="flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-6xl space-y-4">
           <section>
             <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">

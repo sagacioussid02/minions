@@ -15,7 +15,7 @@ export default async function OpenPrsPage() {
   const unverified = prs.length - verified;
 
   return (
-    <main className="min-h-screen p-6">
+    <main className="min-h-screen p-4">
       <div className="mx-auto max-w-5xl space-y-4">
         <section>
           <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">

@@ -126,7 +126,7 @@ export default async function Home({
       <main className="relative flex-1 overflow-y-auto">
         <AmbientParticles />
         <VisitMarker />
-        <div className="relative mx-auto flex w-full max-w-[1500px] flex-col gap-4 p-4 xl:p-5">
+        <div className="relative mx-auto flex w-full max-w-[1500px] flex-col gap-3 p-3 xl:p-4">
           {sp.welcome === "1" && (
             <div className="rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-4 py-3 text-sm text-[var(--text-primary)]">
               Welcome. Check each project’s first analysis below.
@@ -202,10 +202,15 @@ export default async function Home({
           />
           {alerting && needsStrip}
           {launchSetup !== null && launchSetup.length > 0 && <LaunchSetupCard rows={launchSetup} />}
-          {launchProgress !== null && <LaunchProgressCard rows={launchProgress} />}
-          {autonomy !== null && <AutonomyCard rows={autonomy} nowMs={Date.now()} />}
-          {ledger !== null && <DoneWithoutYouCard rows={ledger} nowMs={Date.now()} />}
-          {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
+          {/* Compactness: the four launch status cards are peers — two-up on
+              wide screens instead of four full-width rows. Every card still
+              renders, unchanged; only the stacking changes. */}
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 xl:items-start">
+            {launchProgress !== null && <LaunchProgressCard rows={launchProgress} />}
+            {autonomy !== null && <AutonomyCard rows={autonomy} nowMs={Date.now()} />}
+            {ledger !== null && <DoneWithoutYouCard rows={ledger} nowMs={Date.now()} />}
+            {reviewQueue !== null && <ReviewQueueCard items={reviewQueue} nowMs={Date.now()} />}
+          </div>
           <PendingDecisions items={pinned} total={needsYou.pendingTotal} initialHeadline={headline} />
           {/* Activity is the past, Coming up is the future: side by side on wide
               screens so neither costs a scroll; stacked with Coming up first
@@ -220,9 +225,15 @@ export default async function Home({
           </div>
           {lanes !== null && <LaneBoard initial={lanes} renderedAt={new Date().toISOString()} />}
           {!alerting && needsStrip}
-          <InstructionsCard pendingCount={needsYou.pendingTotal} />
-          <AskCrew agents={agents} />
-          <HealthEvidence siteHealth={siteHealth} />
+          {/* Compactness: instructions + health evidence stack in one column,
+              ask-the-crew beside them, instead of three full-width rows. */}
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2 xl:items-start">
+            <div className="flex min-w-0 flex-col gap-3">
+              <InstructionsCard pendingCount={needsYou.pendingTotal} />
+              <HealthEvidence siteHealth={siteHealth} />
+            </div>
+            <AskCrew agents={agents} />
+          </div>
           <details className="group rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-3">
             <summary className="cursor-pointer text-xs font-medium uppercase tracking-wider text-[var(--text-muted)] hover:text-[var(--text-primary)]">
               Crew &amp; meetings

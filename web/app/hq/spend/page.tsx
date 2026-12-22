@@ -59,7 +59,7 @@ export default async function SpendDetailPage({
     : detail.groups;
 
   return (
-    <main className="min-h-screen p-6">
+    <main className="min-h-screen p-4">
       <div className="mx-auto max-w-5xl space-y-4">
         <section>
           <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">
@@ -96,6 +96,15 @@ export default async function SpendDetailPage({
           <p className="text-sm text-[var(--text-secondary)]">
             No cost data recorded yet.
           </p>
+        ) : selected.length > 1 ? (
+          // Compactness: independent project groups sit two-up on wide
+          // screens instead of one long stacked column. A single selected
+          // group keeps the full width below.
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            {selected.map((g) => (
+              <GroupSection key={groupKey(g)} group={g} limit={limits.get(g.project ?? "")} />
+            ))}
+          </div>
         ) : (
           selected.map((g) => (
             <GroupSection key={groupKey(g)} group={g} limit={limits.get(g.project ?? "")} />
@@ -137,8 +146,8 @@ function GroupSection({
   limit: number | undefined;
 }) {
   return (
-    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
-      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3">
+    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3">
         <h2 className="text-base font-semibold text-[var(--text-primary)]">
           {groupName(group)}
         </h2>
@@ -156,7 +165,7 @@ function GroupSection({
             <RunLine key={line.run_id} line={line} />
           ))}
           {group.unattributed_usd > 0 && (
-            <li className="flex flex-wrap items-baseline gap-x-3 py-2 text-sm">
+            <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
               <span className="text-[var(--text-secondary)]">
                 Unattributed (no run recorded)
               </span>
@@ -173,7 +182,7 @@ function GroupSection({
 
 function RunLine({ line }: { line: TenantRunSpendLine }) {
   return (
-    <li className="flex flex-wrap items-baseline gap-x-3 py-2 text-sm">
+    <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
       <span className="w-36 shrink-0 text-xs text-[var(--text-muted)]">
         {line.at ? <LocalTime iso={line.at} /> : "unknown time"}
       </span>
