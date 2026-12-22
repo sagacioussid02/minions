@@ -75,7 +75,7 @@ KPI off and keeps its history; one the owner turned off stays off.
 
 ## D6. Progress
 
-`progress_against_plan(project) -> PlanProgress`, pure over: the direction in use and its
+`buildPlanProgress` (web/lib/plan-progress.ts), the `progress_against_plan` of this design,, pure over: the direction in use and its
 current milestone (or "no direction yet"), sprint number out of 10, the last sprint audit
 verdicts, KPI latest value and change over 14 days, pinned sprint goals, and the next
 queued rituals. The project page renders it, and the PO's answers are given it as context,
