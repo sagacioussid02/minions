@@ -116,8 +116,12 @@ def test_the_three_questions_are_answered_by_the_stored_records() -> None:
 def test_an_unreadable_record_is_said_not_guessed() -> None:
     m = _manifest()
     ctx = build_context(TID, m, _sources(m, settings=_Settings(None, fail=True)))
-    # load_settings falls back to the derived settings, as the merge gate does.
-    assert ctx.section("permissions").source == "the project's setup (settings not saved yet)"
+    # load_settings reports the read as unreadable (task 5), distinct from
+    # never-saved; the section still shows the derived settings.
+    assert (
+        ctx.section("permissions").source
+        == "the project's setup (saved settings could not be read)"
+    )
     broken = build_context(TID, m, _sources(m, decisions=None))
     goal = broken.section("goal")
     assert goal.lines == [] and goal.missing and "could not be read" in goal.missing

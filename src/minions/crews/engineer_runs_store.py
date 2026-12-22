@@ -166,6 +166,10 @@ class EngineerRunRecord(BaseModel):
     # unchanged PR is not written to the ledger on every sweep.
     autonomy_checked_key: str | None = None
     merge_attempted_at: datetime | None = None
+    # crew-ships-end-to-end task 5 (D1): the consent read state behind the
+    # last posture evaluation, "<source>:<state>" — saved / derived /
+    # unreadable are distinct, so a fail-closed stop is auditable.
+    consent_read_state: str | None = None
     merge_blocked_reason: str | None = None
     # The settings path that kept the merge for the owner (project-settings D3).
     merge_refused_by: str | None = None

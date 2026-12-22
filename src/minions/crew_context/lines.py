@@ -79,6 +79,8 @@ def permissions_lines(permissions: dict[str, Any], consent: str) -> list[str]:
 def permissions_source(source: str, version: int) -> str:
     if source == "saved":
         return f"project settings v{version}"
+    if source == "unreadable":
+        return "the project's setup (saved settings could not be read)"
     return "the project's setup (settings not saved yet)"
 
 

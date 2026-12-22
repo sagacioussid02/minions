@@ -98,17 +98,25 @@ def test_unreadable_files_count_as_high_risk(tmp_path: Path) -> None:
     assert gh.merge_calls == [] and rec.owner_must_merge
 
 
-def test_a_founder_project_with_nothing_saved_keeps_merging_low_risk(tmp_path: Path) -> None:
+def test_a_founder_project_with_nothing_saved_no_longer_merges_low_risk(
+    tmp_path: Path,
+) -> None:
+    # Task 5 (D1): founder manifests derive active consent unconditionally,
+    # so derived-only is not an opt-in — the review-loop merge now requires
+    # a saved record, and the read state is on the run record.
     gh = _FakeGH({21: ("success", None)})
     report, rec = _sweep(tmp_path, None, gh)
-    assert gh.merge_calls == [21] and report.merged == 1
+    assert gh.merge_calls == [] and report.merged == 0
+    assert rec.owner_must_merge and rec.merge_refused_by == "permissions.consent"
+    assert "consent must be saved" in (rec.merge_blocked_reason or "")
+    assert rec.consent_read_state == "derived:active"
 
 
 def test_a_founder_project_with_nothing_saved_stops_high_risk(tmp_path: Path) -> None:
     gh = _FakeGH({21: ("success", None)}, files=[PROTECTED])
     _, rec = _sweep(tmp_path, None, gh)
     assert gh.merge_calls == []
-    assert "settings not saved yet" in (rec.merge_blocked_reason or "")
+    assert "consent must be saved" in (rec.merge_blocked_reason or "")
 
 
 def test_a_refusal_is_a_policy_failure_at_merge_permit_on_the_merge_run(tmp_path: Path) -> None:
@@ -242,7 +250,10 @@ def test_a_saved_row_wins_over_derived_and_an_unreadable_store_falls_back(tmp_pa
         def get(self, *_a: Any) -> Any:
             raise RuntimeError("down")
 
-    assert load_settings(Broken(), FOUNDER, m).source == "derived"  # type: ignore[arg-type]
+    # Task 5: an unreadable store is its own outcome, not a silent "derived".
+    broken = load_settings(Broken(), FOUNDER, m)  # type: ignore[arg-type]
+    assert broken.source == "unreadable" and broken.read_error is not None
+    assert "down" in broken.read_error
 
 
 # ---- task 5: consent is read from the settings -----------------------------------
@@ -256,13 +267,18 @@ def test_consent_is_read_from_saved_settings_over_the_manifest(tmp_path: Path) -
         tenant_id="t1", autonomy_consented_at=NOW - timedelta(days=1),
         autonomy_expires_at=NOW + timedelta(days=29),
     )  # fmt: skip
-    assert settings_consent(store, "t1", granted, NOW) == "active"  # derived from the manifest
+    # Task 5: settings_consent returns a ConsentRead — state AND source.
+    read = settings_consent(store, "t1", granted, NOW)
+    assert (read.state, read.source, read.live) == ("active", "derived", False)
+    assert read.gate_state == "derived"  # derived active never reads as live consent
     store.save("t1", granted.name, OWNER, by="owner", expected_version=0)
-    assert settings_consent(store, "t1", granted, NOW) == "none"  # the saved row wins
+    read = settings_consent(store, "t1", granted, NOW)
+    assert (read.state, read.source) == ("none", "saved")  # the saved row wins
     paused = ProjectSettings(
         permissions=Permissions(
             merge="crew_low", consent=Consent.granted(NOW).model_copy(update={"paused": True})
         )
     )
     store.save("t1", granted.name, paused, by="owner", expected_version=1)
-    assert settings_consent(store, "t1", granted, NOW) == "paused"
+    read = settings_consent(store, "t1", granted, NOW)
+    assert (read.state, read.source, read.live) == ("paused", "saved", False)

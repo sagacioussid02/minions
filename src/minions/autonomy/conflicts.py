@@ -26,6 +26,7 @@ from minions.autonomy.gates import Gate, Mode, Verdict
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import max_risk, risk_floor, scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.settings.derive import ConsentRead
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ def decide(
     *,
     risk: str,
     mode: Mode,
-    consent: str | None,
+    consent: str | ConsentRead | None,
     frozen: bool | None,
     owner_commits: bool | None,
 ) -> tuple[str, str]:
@@ -57,8 +58,12 @@ def decide(
         return "left_for_owner", "autonomy is switched off"
     if mode == "shadow":
         return "would_resolve", "low risk; shadow mode records instead of acting"
-    if consent != "active":
-        return "left_for_owner", f"autonomy consent is {consent or 'unread'}"
+    # The same consent as the merge path (D1): only a *saved* active record
+    # resolves live. A ConsentRead collapses derived/unreadable through its
+    # gate_state, so neither can read as "active" here.
+    gate_state = consent.gate_state if isinstance(consent, ConsentRead) else consent
+    if gate_state != "active":
+        return "left_for_owner", f"autonomy consent is {gate_state or 'unread'}"
     return "resolve", "low-risk conflict"
 
 
@@ -69,7 +74,7 @@ def handle_conflicts(
     open_github: Callable[[str], Any],
     mode: Mode,
     planner_risk: Callable[[str], str],
-    consent: Callable[[str], str | None],
+    consent: Callable[[str], ConsentRead | str | None],
     frozen: Callable[[str], bool | None],
     planned_files: Callable[[EngineerRunRecord], list[str] | None],
     operator_commits: Callable[[Any, str], bool | None],
@@ -105,10 +110,13 @@ def handle_conflicts(
                 extra_globs=extra_globs(rec.project),
             )
             risk = max_risk(planner_risk(rec.decision_id), floor)
+            read = consent(rec.project)
+            if isinstance(read, ConsentRead):
+                rec.consent_read_state = read.record_state
             outcome, reason = decide(
                 risk=risk,
                 mode=mode,
-                consent=consent(rec.project),
+                consent=read,
                 frozen=frozen(rec.project),
                 owner_commits=owner_commits,
             )
