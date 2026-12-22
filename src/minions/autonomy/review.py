@@ -18,6 +18,7 @@ from minions.autonomy.gates import Gate, GateInputs, Mode, evaluate
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.settings.derive import ConsentRead
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,11 @@ def shadow_pass(
     mode: Mode,
     extra_globs: Callable[[str], list[str]] = lambda _p: [],
     budget_ok: Callable[[str], bool | None] = lambda _p: None,
-    consent: Callable[[str], str | None] = lambda _p: None,
+    # A ConsentRead (task 5) or, from older callers, a bare state string.
+    # A ConsentRead's gate_state is what the gates see: only a *saved*
+    # active record reads as "active", so derived/unreadable fail closed
+    # in live mode while shadow verdicts still compute.
+    consent: Callable[[str], ConsentRead | str | None] = lambda _p: None,
     notifier_verified: Callable[[str], bool | None] = lambda _p: None,
     frozen: Callable[[str], bool | None] = lambda _p: False,
     notify_failed: Callable[[str], bool | None] = lambda _p: None,
@@ -75,6 +80,14 @@ def shadow_pass(
                 pr = gh.get_pull_request(number)
                 files = _safe(gh.list_pull_request_files, number, per_page=100)
                 ci, _ = _safe(gh.get_pr_check_status, number) or (None, None)
+            raw_consent = _safe(consent, rec.project)
+            if isinstance(raw_consent, ConsentRead):
+                # Record the read state on the run record (D1): the stop,
+                # when it comes, names saved / derived / unreadable.
+                rec.consent_read_state = raw_consent.record_state
+                consent_value: str | None = raw_consent.gate_state
+            else:
+                consent_value = raw_consent
             verdict = evaluate(
                 GateInputs(
                     mode=mode,
@@ -88,7 +101,7 @@ def shadow_pass(
                     labels=list(pr.labels),
                     owner_must_merge=rec.owner_must_merge,
                     budget_ok=_safe(budget_ok, rec.project),
-                    consent=_safe(consent, rec.project),
+                    consent=consent_value,
                     notifier_verified=_safe(notifier_verified, rec.project),
                     freeze_active=_safe(frozen, rec.project),
                     notify_failed=_safe(notify_failed, rec.project),

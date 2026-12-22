@@ -2943,14 +2943,38 @@ def worker(
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
-        from minions.settings.derive import load_settings, settings_consent
-        from minions.settings.permit import ActionContext, may
+        from minions.settings.derive import (
+            ConsentRead,
+            consent_read_of,
+            load_settings,
+            settings_consent,
+        )
+        from minions.settings.permit import ActionContext, Permit, may
         from minions.settings.store_factory import make_settings_store
 
         settings_store = make_settings_store()
 
-        def _consent(project: str) -> str:
+        def _consent(project: str) -> ConsentRead:
+            # Task 5 (D1): a ConsentRead, not a bare state string — the
+            # autonomy pass and handle_conflicts both consume it, and only
+            # a *saved* active record can read as live consent.
             return settings_consent(settings_store, tenant, by_name[project])
+
+        def _merge_permit(rec: Any, risk: str) -> Permit:
+            # Task 5 (D1): live merge requires a *saved* record. Derived-only
+            # or unreadable settings refuse here, naming the read state;
+            # may() alone would act on the derived fallback.
+            loaded = load_settings(settings_store, tenant, by_name[rec.project])
+            rec.consent_read_state = consent_read_of(loaded).record_state
+            if loaded.source != "saved":
+                return Permit(
+                    False,
+                    "Merges come to you: consent must be saved in the project's "
+                    f"settings (settings read as {loaded.source})",
+                    "permissions.consent",
+                    "owner",
+                )
+            return may(loaded.settings, "merge_pr", ActionContext(effective_risk=risk))
 
         def _operator_commits(gh: Any, branch: str) -> bool | None:
             try:
@@ -3056,11 +3080,7 @@ def worker(
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
             act=_act,
-            merge_permit=lambda rec, risk: may(
-                load_settings(settings_store, tenant, by_name[rec.project]).settings,
-                "merge_pr",
-                ActionContext(effective_risk=risk),
-            ),
+            merge_permit=_merge_permit,
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 

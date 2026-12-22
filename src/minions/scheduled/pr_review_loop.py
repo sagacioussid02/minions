@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 
 from minions.approval.store import DecisionStore
+from minions.autonomy.gates import autonomy_mode
 from minions.crews.engineer_runs_store import (
     EngineerRunRecord,
     EngineerRunStore,
@@ -34,7 +35,7 @@ from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest, load_active_manifests
 from minions.runs.api import resolve_tenant
-from minions.settings.derive import load_settings
+from minions.settings.derive import consent_read_of, load_settings
 from minions.settings.model import TeamSettings
 from minions.settings.permit import ActionContext, Permit, may
 
@@ -305,7 +306,14 @@ def _merge_permit(
     settings_store: Any,
     tenant_id: str | None,
 ) -> Permit:
-    """May the crew merge this PR under the project's settings (project-settings D3)?"""
+    """May the crew merge this PR under the project's settings (project-settings D3)?
+
+    Task 5 (D1): the permit is read through the saved/derived/unreadable
+    interface and the read state lands on the run record. A live merge
+    requires a *saved* record — derived-only (founder manifests derive
+    active consent unconditionally) and unreadable both refuse here,
+    whatever ``may`` would say about the fallback settings — and a frozen
+    project refuses too."""
     files = _LLM_CONTEXT.get((record.decision_id, "files"))
     if files is None:
         try:
@@ -314,6 +322,30 @@ def _merge_permit(
             files = None
     risk = _effective_risk(decision, files, [])
     loaded = load_settings(settings_store, resolve_tenant(tenant_id), manifest)
+    record.consent_read_state = consent_read_of(loaded).record_state
+    if manifest.autonomy_frozen_at is not None:
+        return Permit(
+            False,
+            f"Autonomy is frozen for this project: {manifest.autonomy_frozen_reason or 'frozen'}",
+            "autonomy.frozen",
+            "owner",
+        )
+    if loaded.source == "unreadable":
+        return Permit(
+            False,
+            "Merges come to you: the project's saved settings could not be read"
+            f" ({loaded.read_error or 'store error'})",
+            "permissions.consent",
+            "owner",
+        )
+    if loaded.source != "saved":
+        return Permit(
+            False,
+            "Merges come to you: consent must be saved in the project's settings"
+            " (derived settings are not an opt-in)",
+            "permissions.consent",
+            "owner",
+        )
     permit = may(loaded.settings, "merge_pr", ActionContext(effective_risk=risk))
     if loaded.note:
         permit = Permit(permit.allowed, permit.reason + loaded.note, permit.setting, permit.needs)
@@ -1112,6 +1144,9 @@ def run_pr_review_loop(
                         outcome_status = "handoff"
 
                 permit: Permit | None = None
+                # Task 5 census finding (a): this merge sits behind the fleet
+                # kill switch like every other crew path (see below).
+                kill_off = autonomy_mode() == "off"
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
@@ -1129,6 +1164,14 @@ def run_pr_review_loop(
                         record=record, decision=decision, manifest=manifest, github=github,
                         settings_store=settings_store, tenant_id=tenant_id,
                     )  # fmt: skip
+                    if kill_off:
+                        permit = Permit(
+                            False,
+                            "Merges come to you: the autonomy kill switch is off"
+                            " (MINIONS_AUTONOMY=off)",
+                            "autonomy.kill_switch",
+                            "owner",
+                        )
                     if not permit.allowed:
                         # The settings say the owner merges this one: hand it over.
                         record.owner_must_merge = True
@@ -1143,9 +1186,13 @@ def run_pr_review_loop(
                         outcome_status = "handoff"
                     elif not dry_run:
                         try:
+                            # Pinned to the head the crew reviewed (task 5
+                            # census finding (a)): a head that moved since
+                            # review refuses instead of merging unreviewed code.
                             merged = github.merge_pull_request(
                                 number=record.pr_number or 0,
                                 commit_title=f"Merge PR #{record.pr_number}: {decision.summary}",
+                                sha=head_sha or record.reviewed_head_sha,
                             )
                         except GitHubError as e:
                             record.review_status = "merge_blocked"
@@ -1293,6 +1340,10 @@ def _held(held: set[str], record: EngineerRunRecord) -> bool:
 # 1. the decision is approved;
 # 2. the PR is open and its head is the one the owner was asked about;
 # 3. the PR changes exactly the dossier file.
+#
+# Task 5 census classification: *owner-approved* — gated by the fleet kill
+# switch (``MINIONS_AUTONOMY=off``) and the freeze, NOT by crew consent
+# (the owner is the approver, not the crew). See docs/merge-path-census.md.
 
 DossierAction = Literal["merged", "closed", "reasked", "waiting", "blocked", "gone"]
 
@@ -1330,9 +1381,13 @@ def merge_dossier_pr(
     decision_store: Any,
     dossier_store: Any,
     frozen: bool,
+    kill_switch_off: bool = False,
     now: datetime | None = None,
 ) -> DossierSweepOutcome:
-    """Merge an approved dossier PR when all three checks hold (D5 step 3)."""
+    """Merge an approved dossier PR when all three checks hold (D5 step 3).
+
+    Owner-approved class (task 5 census): the kill switch and the freeze
+    gate this merge; crew consent does not."""
     from minions.dossiers.pr import BLOCKED_KEY, pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
     from minions.models.dossier import DossierStatus
@@ -1366,6 +1421,8 @@ def merge_dossier_pr(
         if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
             _save_extra(decision_store, decision, **{BLOCKED_KEY: reason})
         return out("blocked", reason)
+    if kill_switch_off:
+        return out("waiting", "the autonomy kill switch is off (MINIONS_AUTONOMY=off)")
     if frozen:
         return out("waiting", "agent merges are frozen for this project")
     try:
@@ -1468,11 +1525,19 @@ def sweep_dossier_prs(
     dossier_store: Any,
     notifier: Any,
     frozen: Callable[[str], bool],
+    kill_switch_off: bool | None = None,
     now: datetime | None = None,
 ) -> list[DossierSweepOutcome]:
     """Every dossier ask, one pass: merge the approved, close the declined,
-    re-ask where the head moved. One project's failure never stops another."""
+    re-ask where the head moved. One project's failure never stops another.
+
+    ``kill_switch_off`` defaults to the fleet switch (``MINIONS_AUTONOMY``);
+    when off, approved dossier PRs wait instead of merging (owner-approved
+    class, task 5 census)."""
     from minions.dossiers.pr import CLOSED_KEY, is_dossier_merge, pinned
+
+    if kill_switch_off is None:
+        kill_switch_off = autonomy_mode() == "off"
 
     out: list[DossierSweepOutcome] = []
     for d in decisions:
@@ -1544,6 +1609,7 @@ def sweep_dossier_prs(
                         decision_store=decision_store,
                         dossier_store=dossier_store,
                         frozen=frozen(d.project),
+                        kill_switch_off=kill_switch_off,
                         now=now,
                     )
                 )
