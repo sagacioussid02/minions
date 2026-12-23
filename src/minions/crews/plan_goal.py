@@ -41,6 +41,46 @@ def goal_note(goal: SettledGoal | None) -> str:
     return "\n".join(lines)
 
 
+def owner_intent_note(
+    later_goals: list[tuple[int, str]],
+    non_goals: str = "",
+) -> str:
+    """What the owner already decided that this sprint must respect.
+
+    First-user test M2: only the current sprint's goal reached planning, so
+    the crew pulled the owner's Sprint 1 goal (--top N) into Sprint 0, and
+    the owner's non-goals ("no new dependencies") never reached it at all
+    (the plan proposed click). Both are owner decisions, not suggestions.
+    """
+    lines: list[str] = []
+    if later_goals:
+        lines.append("\n\n## Work the owner put in later sprints (do not plan it now)")
+        lines.extend(f"- Sprint {n}: {text}" for n, text in later_goals)
+        lines.append(
+            "These goals belong to their sprints. Do not pull their work into this "
+            "sprint, and do not count them toward any category."
+        )
+    non_goals = non_goals.strip()
+    if non_goals and non_goals.lower() not in ("(not provided)", "none", "n/a"):
+        lines.append("\n\n## The owner's non-goals (hard limits)")
+        lines.append(non_goals)
+        lines.append("No item may cross them, whatever the category floor says.")
+    return "\n".join(lines)
+
+
+def non_goals_from_answers(markdown: str) -> str:
+    """The "## Non-goals" section of the owner's onboarding answers."""
+    out: list[str] = []
+    inside = False
+    for line in markdown.splitlines():
+        if line.strip().lower().startswith("## "):
+            inside = line.strip().lower() == "## non-goals"
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
 def _walk(items: list[PlanItem]) -> list[PlanItem]:
     out: list[PlanItem] = []
     for item in items:

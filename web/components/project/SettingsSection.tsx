@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import WORDS from "@/lib/generated/project-settings-wording.json";
 import { MERGE_CHOICES, RISKS, SPRINT_PLAN_CHOICES, type SettingsChange } from "@/lib/settings-input";
+import { historyActor } from "@/lib/history-actor";
 import {
   consentState,
   type LoadedSettings,
@@ -282,7 +283,7 @@ export function SettingsSection({
           <ul className="flex flex-col gap-1 text-xs text-[var(--text-muted)]">
             {history.map((h, i) => (
               <li key={i}>
-                {day(h.at)} · {h.by === "migration" ? "set up by Minions" : "you"} · {PATH_LABEL[h.path] ?? h.path}:{" "}
+                {day(h.at)} · {historyActor(h.by)} · {PATH_LABEL[h.path] ?? h.path}:{" "}
                 {said(h.path, h.before)} → {said(h.path, h.after)}
               </li>
             ))}
