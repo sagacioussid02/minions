@@ -619,7 +619,10 @@ def run_weekly_planning(
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
                         goal=goal,
-                        architecture_note=_architecture_note(manifest),
+                        architecture_note=_architecture_note(manifest)
+                        + _owner_intent_note(
+                            manifest, settings_store, dossier_store, sprint_number
+                        ),
                     )
                 if repo_grounded and (
                     decision.structured_plan is None or decision.structured_plan.features
@@ -921,6 +924,40 @@ def direction_in_use(
     except Exception:  # noqa: BLE001
         logger.warning("direction lookup failed for %s", manifest.name, exc_info=True)
         return None
+
+
+def _owner_intent_note(
+    manifest: Manifest,
+    settings_store: Any,
+    dossier_store: DossierStoreLike | None,
+    sprint_number: int | None,
+) -> str:
+    """The owner's later-sprint goals and non-goals, for the planning prompt
+    (first-user test M2). Never blocks planning."""
+    from minions.crews.plan_goal import non_goals_from_answers, owner_intent_note
+
+    later: list[tuple[int, str]] = []
+    non_goals = ""
+    try:
+        if settings_store is not None and sprint_number is not None:
+            loaded = load_settings(settings_store, resolve_tenant(manifest.tenant_id), manifest)
+            later = [
+                (g.sprint, g.text)
+                for g in loaded.settings.intent.sprint_goals
+                if g.sprint > sprint_number
+            ]
+    except Exception:  # noqa: BLE001
+        logger.warning("owner goals unavailable for %s", manifest.name, exc_info=True)
+    try:
+        if dossier_store is not None:
+            from minions.dossiers.analysis import owner_answers_for
+
+            non_goals = non_goals_from_answers(
+                owner_answers_for(dossier_store.list_for_project(manifest.name))
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("owner non-goals unavailable for %s", manifest.name, exc_info=True)
+    return owner_intent_note(later, non_goals)
 
 
 def _architecture_note(manifest: Manifest) -> str:

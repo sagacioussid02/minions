@@ -67,7 +67,7 @@ def _agent_id_for(role: str, project: str) -> str:
     return f"{role}@{project}" if role in _PER_PROJECT_ROLES else f"{role}@shared"
 
 
-def _eligible_candidates(role: str, project: str) -> list[str]:
+def _eligible_candidates(role: str, project: str, tenant_id: str | None = None) -> list[str]:
     """Return all eligible agent_ids for ``role`` in ``project``.
 
     Multi-seat support (openspec/multi-seat-roster Phase C): when the
@@ -83,7 +83,7 @@ def _eligible_candidates(role: str, project: str) -> list[str]:
     try:
         from minions.agents.roster import seats_for
 
-        n = seats_for(role, project)
+        n = seats_for(role, project, tenant_id)
     except Exception:  # noqa: BLE001
         n = 1
     if n <= 1:
@@ -100,6 +100,7 @@ def _resolve_owner(
     project: str,
     open_load: dict[str, int],
     max_wip: int | None = None,
+    tenant_id: str | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Return ``(role, agent_id|None, display|None)`` for the new Task.
 
@@ -116,7 +117,7 @@ def _resolve_owner(
     role = (item.suggested_owner_role or "").strip().lower()
     if not role:
         role = CATEGORY_DEFAULT_OWNER[category]
-    candidates = _eligible_candidates(role, project)
+    candidates = _eligible_candidates(role, project, tenant_id)
     cap = MAX_WIP_PER_AGENT if max_wip is None else max_wip
     free = [aid for aid in candidates if open_load.get(aid, 0) < cap]
     if not free:
@@ -218,6 +219,7 @@ def _create_task_for_item(
         category=category,
         project=decision.project,
         open_load=open_load,
+        tenant_id=str(decision.tenant_id) if decision.tenant_id else None,
     )
     title = f"[{parent_title}] {item.title}" if parent_title else item.title
     payload: dict[str, object] = {}
