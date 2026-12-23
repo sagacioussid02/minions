@@ -76,8 +76,8 @@ export default async function CrewPage() {
   }
   return (
     <div className="relative flex min-h-screen flex-col">
-      <main className="relative mx-auto w-full max-w-5xl flex-1 px-6 py-6">
-        <div className="flex flex-col gap-6">
+      <main className="relative mx-auto w-full max-w-5xl flex-1 px-4 py-4">
+        <div className="flex flex-col gap-4">
           {warRoomTargets && warRoomTargets.length > 0 && <DeclareWarRoomForm projects={warRoomTargets} />}
           {parkingLot && <ParkingLot lot={parkingLot} />}
           <CrewBoard data={data} meetings={meetings} />

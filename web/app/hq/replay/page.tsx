@@ -37,11 +37,11 @@ export default async function Replay({
     <div className="relative flex min-h-screen flex-col">
       <main className="relative flex-1 overflow-hidden pb-32">
         <AmbientParticles />
-        <p className="px-5 pt-3 text-xs text-[var(--text-muted)]">
+        <p className="px-4 pt-3 text-xs text-[var(--text-muted)]">
           Replay: the workspace as it was. Drag the timeline or press play to move through
           history — the floor, agents, and activity below all show that moment, not the present.
         </p>
-        <div className="relative flex flex-col gap-4 p-6">
+        <div className="relative flex flex-col gap-3 p-4">
           <HeroEvent event={hero} />
           <Floor initial={agents} referenceNow={asOf.toISOString()} />
           <River initial={events} referenceNow={asOf.toISOString()} />
