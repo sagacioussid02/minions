@@ -33,10 +33,11 @@ webhook = [
     "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.32.0",
 ]  # magic-link approval server
+mcp = ["mcp>=1.2.0"]                                     # `minions mcp` read-only server
 aws = ["boto3>=1.35.0"]                                 # AWS Secrets Manager backend
-all = ["minions[dashboard,webhook,aws]"]
+all = ["minions[dashboard,webhook,aws,mcp]"]
 dev = [
-    "minions[webhook,aws]",
+    "minions[webhook,aws,mcp]",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.21",

@@ -2336,6 +2336,23 @@ def _apply_pending_migrations() -> None:
         rprint(f"[dim]Applied DB migrations: {', '.join(applied)}[/dim]")
 
 
+@app.command("mcp")
+def mcp_serve(
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Workspace id; defaults to MINIONS_MCP_TENANT_ID."
+    ),
+) -> None:
+    """Serve a read-only MCP server (stdio): project count, status, sprint goals, changes."""
+    from minions.mcp_server.server import build_server
+
+    try:
+        server = build_server(tenant)
+    except RuntimeError as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    server.run()
+
+
 @app.command("bootstrap-tenant")
 def bootstrap_tenant(
     tenant_id: str = typer.Option(..., "--tenant", help="Tenant UUID to kick off."),
