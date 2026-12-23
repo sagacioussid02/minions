@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -2003,6 +2003,7 @@ dependencies = [
 all = [
     { name = "boto3" },
     { name = "fastapi" },
+    { name = "mcp" },
     { name = "opentelemetry-api" },
     { name = "streamlit" },
     { name = "uvicorn", extra = ["standard"] },
@@ -2016,6 +2017,7 @@ dashboard = [
 dev = [
     { name = "boto3" },
     { name = "fastapi" },
+    { name = "mcp" },
     { name = "mypy" },
     { name = "opentelemetry-api" },
     { name = "pre-commit" },
@@ -2024,6 +2026,9 @@ dev = [
     { name = "ruff" },
     { name = "types-pyyaml" },
     { name = "uvicorn", extra = ["standard"] },
+]
+mcp = [
+    { name = "mcp" },
 ]
 webhook = [
     { name = "fastapi" },
@@ -2042,8 +2047,9 @@ requires-dist = [
     { name = "langchain-anthropic", specifier = ">=1.4.6" },
     { name = "langfuse", specifier = ">=4.5.0" },
     { name = "langgraph", specifier = ">=0.2.50" },
-    { name = "minions", extras = ["dashboard", "webhook", "aws"], marker = "extra == 'all'" },
-    { name = "minions", extras = ["webhook", "aws"], marker = "extra == 'dev'" },
+    { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
+    { name = "minions", extras = ["dashboard", "webhook", "aws", "mcp"], marker = "extra == 'all'" },
+    { name = "minions", extras = ["webhook", "aws", "mcp"], marker = "extra == 'dev'" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.3.0" },
     { name = "opentelemetry-api", marker = "extra == 'webhook'", specifier = "<1.46" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4.6.0" },
@@ -2059,7 +2065,7 @@ requires-dist = [
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6.0.12.20260518" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'webhook'", specifier = ">=0.32.0" },
 ]
-provides-extras = ["dashboard", "webhook", "aws", "all", "dev"]
+provides-extras = ["dashboard", "webhook", "mcp", "aws", "all", "dev"]
 
 [[package]]
 name = "mmh3"

@@ -38,6 +38,7 @@ enable live merge or autonomy anywhere.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
@@ -57,6 +58,7 @@ from minions.scheduled.pr_owner_sweep import MAX_REVIEW_ROUNDS_PER_PR
 
 if TYPE_CHECKING:
     from minions.github.client import GitHubClient
+    from minions.models.manifest import Manifest
     from minions.notify.base import Notifier
     from minions.questions.store_factory import QuestionStoreLike
 
@@ -461,9 +463,224 @@ def note_repair_pushed(record: EngineerRunRecord, *, new_head_sha: str | None) -
     record.last_followup_at = record.creator_response_posted_at
 
 
+def gh_review_state_of(reviews: list[dict[str, object]]) -> str | None:
+    """GitHub's standing review state from a review list (see review_state)."""
+    from minions.review_state import summarize_reviews
+
+    return summarize_reviews(reviews).state  # type: ignore[arg-type]
+
+
+def repair_triggers(
+    record: EngineerRunRecord,
+    reviews: list[dict[str, object]],
+    head_sha: str | None,
+) -> list[str]:
+    """What asks for a repair on this PR now, the owner's ask first.
+
+    * ``review:<id>``: a person's standing review is "Request changes"
+      (replayed in order: a later approval by the same person, or a
+      dismissal, withdraws it; another person's approval does not);
+    * ``crew:<head>``: the crew's reviewers requested changes on this head.
+
+    Each trigger is answered by at most one successful repair.
+    """
+    from minions.review_state import is_person, summarize_reviews
+
+    summary = summarize_reviews(reviews)  # type: ignore[arg-type]
+    triggers = [
+        f"review:{r.get('id')}" for r in summary.change_requests if is_person(r) and r.get("id")
+    ]
+    if record.review_status == "changes_requested":
+        head = record.reviewed_head_sha or head_sha
+        if head:
+            triggers.append(f"crew:{head}")
+    return triggers
+
+
+def _trigger_answered(
+    store: DecisionStore,
+    engineer_runs_store: EngineerRunStore,
+    *,
+    record: EngineerRunRecord,
+    trigger: str,
+) -> str | None:
+    """Why ``trigger`` needs no new repair, or None when it does.
+
+    A fix decision for it that is still waiting to run, or that ran and
+    pushed, answers it. One whose run was skipped (the engineer produced
+    nothing) does not: the trigger is retried, and the retry cap in
+    ``dispatch_fix_decision`` bounds it.
+    """
+    for d in store.list_all():
+        if d.project != record.project or d.proposer_role != FIX_DECISION_ROLE:
+            continue
+        extras = getattr(d, "model_extra", None) or {}
+        if extras.get("existing_pr_number") != record.pr_number:
+            continue
+        if d.status in (DecisionStatus.PENDING, DecisionStatus.APPROVED):
+            return f"repair {str(d.id)[:8]} is queued"
+        if extras.get("triggering_review_id") != trigger:
+            continue
+        run = None
+        with suppress(Exception):
+            run = engineer_runs_store.get(str(d.id))
+        if run is not None and not run.skipped:
+            return f"repair {str(d.id)[:8]} already answered it"
+    return None
+
+
+def queue_tenant_repairs(
+    *,
+    tenant_id: str,
+    records: list[EngineerRunRecord],
+    manifests_by_name: dict[str, Manifest],
+    store: DecisionStore,
+    engineer_runs_store: EngineerRunStore,
+    lease_store: RepairLeaseStore,
+    open_github: Callable[[Manifest], GitHubClient | None],
+    questions_store: QuestionStoreLike | None = None,
+    notifier: Notifier | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> list[FixDecisionOutcome]:
+    """The hosted repair loop: answer every changes-requested PR (B3).
+
+    Runs in the tenant ``pr_review`` job, after the crew's review pass. For
+    each of the tenant's open crew PRs it reads GitHub's reviews, finds what
+    asks for a repair (the owner's "Request changes" first, then the crew's
+    verdict on the current head), and files one in-place fix decision per
+    unanswered ask through ``dispatch_fix_decision`` (lease, round cap,
+    escalation to the owner at the cap). The approved fix decision is run by
+    the tenant's ``execute_approved`` job like any other approved work.
+    """
+    outcomes: list[FixDecisionOutcome] = []
+    for record in records:
+        if record.tenant_id != tenant_id or record.repair_of_decision_id is not None:
+            continue
+        if record.pr_number is None or record.pr_state not in (None, "open"):
+            continue
+        if record.dry_run or record.skipped or record.escalated_question_id is not None:
+            continue
+        manifest = manifests_by_name.get(record.project)
+        if manifest is None:
+            continue
+        github = open_github(manifest)
+        if github is None:
+            continue
+        try:
+            with github:
+                head_sha: str | None = None
+                with suppress(Exception):
+                    head_sha = github.get_pull_request(record.pr_number).head_sha
+                reviews: list[dict[str, object]] = []
+                with suppress(Exception):
+                    reviews = list(github.list_pull_request_reviews(record.pr_number))
+                state = gh_review_state_of(reviews)
+                if state is not None:
+                    record.gh_review_state = state
+                for trigger in repair_triggers(record, reviews, head_sha):
+                    answered = _trigger_answered(
+                        store, engineer_runs_store, record=record, trigger=trigger
+                    )
+                    if answered is not None:
+                        if "queued" in answered:
+                            outcomes.append(
+                                FixDecisionOutcome(
+                                    decision_id=record.decision_id,
+                                    project=record.project,
+                                    pr_number=record.pr_number,
+                                    pr_url=record.pr_url,
+                                    status="leased",
+                                    reason=answered,
+                                    review_round=record.review_round,
+                                )
+                            )
+                            break
+                        continue
+                    outcomes.append(
+                        dispatch_fix_decision(
+                            record=record,
+                            store=store,
+                            engineer_runs_store=engineer_runs_store,
+                            lease_store=lease_store,
+                            repo=manifest.source.repo,
+                            github=github,
+                            questions_store=questions_store,
+                            notifier=notifier,
+                            review_id=trigger,
+                            current_head_sha=head_sha,
+                            max_retries_per_pr=manifest.flow_control.max_retries_per_pr,
+                            now=now,
+                            dry_run=dry_run,
+                        )
+                    )
+                    break
+        except Exception as e:  # noqa: BLE001 - one PR never stops the sweep
+            logger.warning("repair queue failed for %s: %s", record.pr_url, e)
+            outcomes.append(
+                FixDecisionOutcome(
+                    decision_id=record.decision_id,
+                    project=record.project,
+                    pr_number=record.pr_number,
+                    pr_url=record.pr_url,
+                    status="skipped",
+                    reason=f"error: {type(e).__name__}: {e}"[:300],
+                )
+            )
+            continue
+        if not dry_run:
+            with suppress(Exception):
+                engineer_runs_store.update(record)
+    return outcomes
+
+
+def mark_in_place_repair(
+    engineer_runs_store: EngineerRunStore,
+    *,
+    repair: EngineerRunRecord,
+    new_head_sha: str | None = None,
+) -> EngineerRunRecord | None:
+    """Tie an in-place repair's run row to the PR's original run (B3).
+
+    The repair row is marked as a commit on the original PR, so no sweep or
+    HQ count treats it as a second PR, and the original row is reset to
+    unreviewed at its new head (``note_repair_pushed``). Returns the
+    original row, or None when none is found.
+    """
+    if repair.pr_number is None or repair.skipped:
+        return None
+    original: EngineerRunRecord | None = None
+    for r in engineer_runs_store.list_all():
+        if (
+            r.decision_id != repair.decision_id
+            and r.tenant_id == repair.tenant_id
+            and r.project == repair.project
+            and r.pr_number == repair.pr_number
+            and r.repair_of_decision_id is None
+        ):
+            original = r
+            break
+    if original is None:
+        return None
+    repair.repair_of_decision_id = original.decision_id
+    # The repair row stops being a PR row: HQ's PR lists, counts and the PR
+    # sync all key on an engineer run's pr_url / pr_number, and a second
+    # row for PR #5 would show it twice. The original row owns the PR.
+    repair.pr_url = None
+    repair.pr_number = None
+    engineer_runs_store.update(repair)
+    note_repair_pushed(original, new_head_sha=new_head_sha)
+    engineer_runs_store.update(original)
+    return original
+
+
 __all__ = [
     "FIX_DECISION_ROLE",
     "FixDecisionOutcome",
     "dispatch_fix_decision",
+    "gh_review_state_of",
+    "mark_in_place_repair",
     "note_repair_pushed",
+    "queue_tenant_repairs",
+    "repair_triggers",
 ]
