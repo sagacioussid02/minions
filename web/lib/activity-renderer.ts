@@ -26,6 +26,11 @@ function incidentTitle(p: Record<string, unknown>): string {
   return incidentCause(typeof text === "string" ? text : "").title;
 }
 
+// Guardrail kinds (src/minions/activity.py record_guardrail_block), as rules.
+const GUARDRAIL_KIND: Record<string, string> = {
+  protected_branch: "the protected-branch rule (no pushes to main)",
+};
+
 // Job kinds from the tenant job queue (epic #212), as the feed names them.
 const JOB_LABEL: Record<string, string> = {
   weekly_planning: "Sprint planning",
@@ -254,6 +259,18 @@ export function describe(e: ActivityEvent): string {
       // The crew's own summary line (built from task and PR facts, never a model).
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} closed a launch sprint`;
+    }
+    case "guardrail_blocked": {
+      // Say what was refused and where, not just that something was: the
+      // recorded detail ("push refused on 'main' in owner/repo") is the
+      // whole story, and the kind names the rule.
+      const kinds = Array.isArray(e.payload?.["agents"]) ? (e.payload["agents"] as unknown[]) : [];
+      const kind = typeof kinds[0] === "string" ? kinds[0] : "";
+      const rule = GUARDRAIL_KIND[kind] ?? "a safety rule";
+      const where = e.project ? ` @ ${e.project}` : "";
+      return e.error
+        ? `Blocked by ${rule}${where}: ${e.error}`
+        : `Blocked by ${rule}${where}`;
     }
     default:
       // Friendly fall-through: "engineer @ AaaG · pr pushed 4 files" —

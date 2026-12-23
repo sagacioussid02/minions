@@ -232,6 +232,13 @@ export async function listRecentEventsAt(
     WHERE activity_log.tenant_id = ${tid}
       AND activity_log.ts <= ${asOf}::timestamptz
       AND activity_log.ts > ${asOf}::timestamptz - INTERVAL '60 minutes'
+      -- Example/placeholder projects ("Demo" ships in the repo; "repo" is a
+      -- test placeholder) are not this tenant's work: hidden unless the tenant
+      -- really has a project of that name.
+      AND (activity_log.project IS NULL OR activity_log.project NOT IN ('Demo', 'repo') OR EXISTS (
+        SELECT 1 FROM tenant_projects tp
+        WHERE tp.tenant_id = ${tid}
+          AND (tp.project = activity_log.project OR tp.manifest_json->>'name' = activity_log.project)))
     ORDER BY activity_log.id DESC
     LIMIT ${limit}
   `) as Array<{
