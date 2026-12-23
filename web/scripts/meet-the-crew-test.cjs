@@ -1,10 +1,14 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
-// "Meet your crew" overlay (owner direction, Dec 16, 2026): ONE list-form
-// overlay on Home introducing the org's crew — every roster member with a
-// hello composed deterministically from stored fields (role +
-// specialties), auto-opening once per tenant per browser, with a
-// persistent reopen control. These tests pin the member derivation, the
-// intro composition, the seen-flag logic, and the component wiring.
+// "Meet your crew" overlay (owner direction, Dec 16, 2026): ONE overlay
+// on Home introducing the crew in the org's real shape — a section per
+// project with its dedicated pod, then leadership and the shared
+// specialists — every roster member with a hello composed
+// deterministically from stored fields (name, role, the project or
+// projects their scope covers, specialties), a portrait of their own,
+// auto-opening once per tenant per browser, with a persistent reopen
+// control. These tests pin the member derivation, the identity
+// resolution (no raw agent ids), the grouping, the scoped intros, the
+// distinct portraits, the seen-flag logic, and the component wiring.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -30,9 +34,16 @@ const schemas = load("lib/schemas.ts");
 const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
 const lively = load("lib/lively-home.ts", { "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
 const roles = load("lib/roles.ts");
+const team = load("lib/team.ts", {
+  "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") },
+});
+const roster = load("lib/roster.ts", { "./team": team });
+const avatar = load("lib/avatar.ts");
 const meet = load("lib/meet-the-crew.ts", {
   "./lively-home": lively,
   "./roles": roles,
+  "./roster": roster,
+  "./avatar": avatar,
 });
 
 function agent(overrides) {
@@ -186,12 +197,19 @@ const pageSource = fs.readFileSync(
 test("the component wires the overlay: dialog, dismiss, seen flag, empty guard", () => {
   // Empty roster: neither the auto-open nor the control renders.
   assert.ok(componentSource.includes("if (members.length === 0) return null"));
-  // One overlay window, list form, honestly framed as the org's crew.
+  // One overlay window, list form, honestly framed: dedicated project
+  // crews plus the shared bench — never one crew across all projects.
   assert.ok(componentSource.includes('role="dialog"'));
   assert.ok(componentSource.includes('aria-modal="true"'));
   assert.ok(componentSource.includes("Meet your crew"));
-  assert.ok(componentSource.includes("across all your projects"));
+  assert.ok(componentSource.includes("A dedicated crew for each project"));
+  assert.ok(!componentSource.includes("One crew works across all your projects"));
   assert.ok(componentSource.includes("<ul"));
+  // Grouped sections, derived in lib/meet-the-crew, and each member
+  // renders with the portrait assigned to them personally.
+  assert.ok(componentSource.includes("crewSections(shown)"));
+  assert.ok(componentSource.includes("Shared specialists"));
+  assert.ok(componentSource.includes("src={m.portrait}"));
   // Dismiss: Escape and backdrop click.
   assert.ok(componentSource.includes('e.key === "Escape"'));
   assert.ok(componentSource.includes("onClick={() => setOpen(false)}"));
@@ -213,4 +231,135 @@ test("Home feeds the overlay from the roster reads it already makes", () => {
   assert.ok(
     pageSource.includes("<MeetTheCrew members={crewMembers} tenantId={tenant.tenant_id} hellos={crewHellos} />"),
   );
+});
+
+// --- The founder's screenshot (Dec 22, 2026): the flat list showed raw
+// agent ids as names ("initiative:manager@sonicrochet"), title-cased raw
+// role keys ("Initiative:manager", "Po"), one shared photo for every
+// initiative manager, and the shared-specialist hello on dedicated
+// members. The fixture below is that roster, rebuilt.
+
+const SHOT_AGENTS = [
+  agent({ id: "manager@shared", display_name: "Hana", role: "manager", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+  agent({ id: "engineer@twin", display_name: "Vera", role: "engineer", project: "twin" }),
+  agent({ id: "initiative:manager@sonicrochet", display_name: null, role: "initiative:manager", project: "sonicrochet" }),
+  agent({ id: "initiative:manager@sidspace", display_name: null, role: "initiative:manager", project: "sidspace" }),
+  agent({ id: "initiative:manager@quantumanic", display_name: null, role: "initiative:manager", project: "quantumanic" }),
+  agent({ id: "initiative:manager@AaaG", display_name: null, role: "initiative:manager", project: "AaaG" }),
+  agent({ id: "po@sidspace", display_name: null, role: "po", project: "sidspace" }),
+  agent({ id: "product_owner@shared", display_name: "Skye", role: "product_owner", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+  agent({ id: "ceo@shared", display_name: "Dara", role: "ceo", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+  agent({ id: "cto@shared", display_name: "Ines", role: "cto", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+  agent({ id: "managing_director@shared", display_name: "Omar", role: "managing_director", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+  agent({ id: "principal_engineer@shared", display_name: "Kira", role: "principal_engineer", project: null, status: "available", in_flight: false, last_event_at: null, last_event: null }),
+];
+
+const SHOT_PROFILES = [
+  // Profiles are filed under the canonical seat id; the seat the
+  // initiative crew attributes must resolve through it.
+  profile({ agent_id: "manager@sidspace", role: "manager", display_name: "Mira", specialties: [] }),
+  profile({ agent_id: "manager@sonicrochet", role: "manager", display_name: "Theo", specialties: [] }),
+  profile({ agent_id: "product_owner@sidspace", role: "product_owner", display_name: "Aria", specialties: [] }),
+  // No manager@quantumanic / manager@AaaG profile: the shared bench's
+  // profile (manager@shared) covers those seats, as the name registry
+  // documents.
+  profile({ agent_id: "manager@shared", role: "manager", display_name: "Hana", specialties: [] }),
+];
+
+test("crew-prefixed and shorthand roles resolve to canonical roles", () => {
+  assert.equal(meet.normalizeCrewRole("initiative:manager"), "manager");
+  assert.equal(meet.normalizeCrewRole("po"), "product_owner");
+  assert.equal(meet.normalizeCrewRole("engineer"), "engineer");
+  assert.equal(meet.normalizeCrewRole(" Initiative:Manager "), "manager");
+});
+
+test("no raw agent id or raw role key reaches the overlay", () => {
+  const rows = meet.crewIntros(SHOT_AGENTS, SHOT_PROFILES);
+  assert.equal(rows.length, SHOT_AGENTS.length);
+  for (const row of rows) {
+    assert.ok(!row.name.includes("@"), `name is a raw id: ${row.name}`);
+    assert.ok(!row.name.includes(":"), `name carries a crew prefix: ${row.name}`);
+    assert.ok(!row.intro.includes("@"), `intro leaks an id: ${row.intro}`);
+    assert.ok(!row.intro.includes("initiative:"), `intro leaks a prefix: ${row.intro}`);
+  }
+  const byId = new Map(rows.map((r) => [r.agentId, r]));
+  // Named through the profile filed under the canonical seat id.
+  assert.equal(byId.get("initiative:manager@sidspace").name, "Mira");
+  assert.equal(byId.get("initiative:manager@sidspace").role, "manager");
+  assert.equal(byId.get("initiative:manager@sonicrochet").name, "Theo");
+  // Named through the shared bench's profile where the seat has none.
+  assert.equal(byId.get("initiative:manager@quantumanic").name, "Hana");
+  assert.equal(byId.get("initiative:manager@AaaG").name, "Hana");
+  // The shorthand PO seat resolves to the product owner, by name and role.
+  assert.equal(byId.get("po@sidspace").name, "Aria");
+  assert.equal(byId.get("po@sidspace").role, "product_owner");
+});
+
+test("the overlay groups dedicated pods per project, then leadership and shared specialists", () => {
+  const rows = meet.crewIntros(SHOT_AGENTS, SHOT_PROFILES);
+  const sections = meet.crewSections(rows);
+  const kinds = sections.map((s) => (s.kind === "project" ? `project:${s.project}` : s.kind));
+  assert.equal(
+    [...kinds].join(","),
+    "project:twin,project:sonicrochet,project:sidspace,project:quantumanic,project:AaaG,leadership,shared",
+  );
+  const inSection = (kind, project) =>
+    sections
+      .find((s) => s.kind === kind && (project === undefined || s.project === project))
+      .members.map((m) => m.agentId);
+  assert.equal(inSection("project", "sidspace").join(","), "initiative:manager@sidspace,po@sidspace");
+  assert.equal(inSection("project", "sonicrochet").join(","), "initiative:manager@sonicrochet");
+  assert.equal(inSection("leadership").join(","), "ceo@shared,cto@shared,managing_director@shared");
+  // The bench manager and product owner sit with the shared bench, and
+  // the principal engineer is a shared specialist — none of them are
+  // filed under a project they don't belong to.
+  assert.equal(inSection("shared").join(","), "manager@shared,product_owner@shared,principal_engineer@shared");
+  // Everyone who appears today still appears, exactly once.
+  const all = sections.flatMap((s) => s.members.map((m) => m.agentId)).sort();
+  assert.equal([...all].join(","), SHOT_AGENTS.map((a) => a.id).sort().join(","));
+});
+
+test("intros name the member's actual scope, never a blanket org line for a dedicated seat", () => {
+  const rows = meet.crewIntros(SHOT_AGENTS, SHOT_PROFILES);
+  const byId = new Map(rows.map((r) => [r.agentId, r]));
+  const mira = byId.get("initiative:manager@sidspace");
+  assert.ok(mira.intro.includes("sidspace's Manager"), mira.intro);
+  assert.ok(mira.intro.includes("I run sidspace's sprints day to day."), mira.intro);
+  assert.ok(!mira.intro.includes("every project"), mira.intro);
+  const aria = byId.get("po@sidspace");
+  assert.ok(aria.intro.includes("sidspace's Product Owner"), aria.intro);
+  // A shared specialist names the projects they support — the tenant's
+  // real projects, in roster order.
+  const kira = byId.get("principal_engineer@shared");
+  assert.ok(
+    kira.intro.includes("across twin, sonicrochet, sidspace, quantumanic and AaaG"),
+    kira.intro,
+  );
+  // Two dedicated seats of the same role on different projects never
+  // share an intro line.
+  assert.notEqual(
+    byId.get("initiative:manager@sidspace").intro,
+    byId.get("initiative:manager@sonicrochet").intro,
+  );
+});
+
+test("every distinct member renders a distinct portrait; the same member keeps theirs", () => {
+  const rows = meet.crewIntros(SHOT_AGENTS, SHOT_PROFILES);
+  const portraits = rows.map((r) => r.portrait);
+  assert.equal(new Set(portraits).size, rows.length, "distinct people, distinct photos");
+  // The four initiative managers of the screenshot no longer share a face.
+  const initiative = rows.filter((r) => r.agentId.startsWith("initiative:"));
+  assert.equal(new Set(initiative.map((r) => r.portrait)).size, initiative.length);
+  // The canonical seat of a role keeps the role's cast portrait — the
+  // same photo that member shows on every other surface.
+  const byId = new Map(rows.map((r) => [r.agentId, r]));
+  assert.equal(byId.get("manager@shared").portrait, avatar.AVATAR_CAST.manager);
+  assert.equal(byId.get("product_owner@shared").portrait, avatar.AVATAR_CAST.product_owner);
+  assert.equal(byId.get("ceo@shared").portrait, avatar.AVATAR_CAST.ceo);
+  // Stable across loads and independent of roster order: the same
+  // member set, shuffled, deals the same portrait to the same person.
+  const again = meet.crewIntros([...SHOT_AGENTS].reverse(), SHOT_PROFILES);
+  for (const row of again) {
+    assert.equal(row.portrait, byId.get(row.agentId).portrait, row.agentId);
+  }
 });
