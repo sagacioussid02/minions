@@ -67,12 +67,48 @@ def test_connect_sets_tenant_via_set_config(fake_psycopg: list) -> None:
             assert isinstance(conn, _FakeConn)
 
     statements = [(sql, params) for sql, params in fake_psycopg if sql != "__connect__"]
-    assert statements, "expected one statement setting the tenant"
-    sql, params = statements[0]
-    assert "set_config('app.tenant_id'" in sql
-    assert params == ("tenant-123",)
-    # The regression: a parameterized SET LOCAL must never come back.
-    assert not sql.lstrip().upper().startswith("SET")
+    guc = [(sql, params) for sql, params in statements if "set_config('app.tenant_id'" in sql]
+    assert guc == [("SELECT set_config('app.tenant_id', %s, true)", ("tenant-123",))]
+    # The regression: a *parameterized* SET LOCAL must never come back (the
+    # server rejects the placeholder). SET LOCAL ROLE takes no parameter.
+    for sql, params in statements:
+        if sql.lstrip().upper().startswith("SET"):
+            assert params == ()
+
+
+def test_a_scoped_connection_drops_into_the_rls_role_first(fake_psycopg: list) -> None:
+    """#224: the login role bypasses RLS, so a tenant scope must switch roles,
+    or "tenant-scoped" reads see every tenant's rows."""
+    with db_connection.tenant_scope("tenant-123"), db_connection.connect():
+        pass
+    statements = [sql for sql, _ in fake_psycopg if sql != "__connect__"]
+    assert statements[0] == 'SET LOCAL ROLE "minions_app"'
+    assert "set_config('app.tenant_id'" in statements[1]
+
+
+def test_the_rls_role_can_be_overridden_or_disabled(
+    fake_psycopg: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MINIONS_DB_APP_ROLE", "tenant_reader")
+    with db_connection.tenant_scope("t"), db_connection.connect():
+        pass
+    monkeypatch.setenv("MINIONS_DB_APP_ROLE", "")
+    with db_connection.tenant_scope("t"), db_connection.connect():
+        pass
+    roles = [sql for sql, _ in fake_psycopg if sql.startswith("SET LOCAL ROLE")]
+    assert roles == ['SET LOCAL ROLE "tenant_reader"']
+
+
+def test_an_unsafe_role_name_is_refused(
+    fake_psycopg: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MINIONS_DB_APP_ROLE", 'x"; DROP TABLE decisions; --')
+    with (
+        pytest.raises(ValueError, match="unsafe MINIONS_DB_APP_ROLE"),
+        db_connection.tenant_scope("t"),
+        db_connection.connect(),
+    ):
+        pass
 
 
 def test_connect_without_tenant_scope_issues_no_statement(
@@ -98,3 +134,32 @@ def test_connect_enables_tcp_keepalives(fake_psycopg: list) -> None:
     _url, kwargs = connect_calls[0]
     assert kwargs["keepalives"] == 1
     assert kwargs["keepalives_idle"] == 30
+
+
+def test_unscoped_runs_as_the_login_role_inside_a_tenant_scope(fake_psycopg: list) -> None:
+    """Stores create their tables lazily; that DDL must run as the login role,
+    because minions_app may not run DDL (#224)."""
+    with db_connection.tenant_scope("t"):
+        with db_connection.unscoped(), db_connection.connect():
+            pass
+        with db_connection.connect():
+            pass
+    statements = [sql for sql, _ in fake_psycopg if sql != "__connect__"]
+    # Only the second (scoped) connection switches role.
+    assert statements.count('SET LOCAL ROLE "minions_app"') == 1
+    assert db_connection._active_tenant.get() is None
+
+
+def test_lazy_table_setup_in_every_store_runs_unscoped() -> None:
+    import inspect
+
+    from minions.agile.store_postgres import PostgresAgileStore
+    from minions.learning.store_postgres import PostgresAgentLearningStore
+    from minions.spokesperson.store_postgres import PostgresInterviewStore
+
+    for method in (
+        PostgresAgileStore._ensure_tables,
+        PostgresAgentLearningStore._ensure_table,
+        PostgresInterviewStore._ensure_tables,
+    ):
+        assert "with unscoped(), connect()" in inspect.getsource(method), method.__qualname__

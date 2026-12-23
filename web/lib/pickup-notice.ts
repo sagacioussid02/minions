@@ -10,6 +10,7 @@
  * dispatch stays visible until the run starts.
  */
 import { CRON_SCHEDULES, describeScheduleFor } from "./cron-schedule";
+import { formatLocalTime } from "./time-format";
 import type { SprintCard } from "./schemas";
 
 export type PickupNotice = {
@@ -19,13 +20,11 @@ export type PickupNotice = {
   title: string;
 };
 
-type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch">;
+type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch"> &
+  Partial<Pick<SprintCard, "execution_job" | "pr_url">>;
 
 function hhmm(iso: string): string {
-  const d = new Date(iso);
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm} UTC`;
+  return formatLocalTime(iso);
 }
 
 export function pickupNotice(
@@ -58,6 +57,46 @@ export function pickupNotice(
   const runner = CRON_SCHEDULES["job-runner"];
   const next = describeScheduleFor(runner, false, now);
   const title = `Queued when you approve; the job runner also checks every 5 minutes (${runner.exprs.join(", ")} UTC).`;
+  // #227: the queue knows exactly where the run is; say so.
+  const job = card.execution_job;
+  if (job) {
+    if (job.status === "running") {
+      return { tone: "muted", text: "Engineer run in progress", title };
+    }
+    if (job.status === "dead") {
+      return {
+        tone: "danger",
+        text: `Engineer run failed after ${job.attempts} tries${job.last_error ? `: ${job.last_error}` : ""}`,
+        title,
+      };
+    }
+    if (job.status === "succeeded") {
+      // First-user test M3: the card said this while it linked PR #5.
+      return {
+        tone: "muted",
+        text: card.pr_url
+          ? "Engineer run finished; its PR is linked on this card"
+          : "Engineer run finished; waiting for its PR to show up here",
+        title,
+      };
+    }
+    const runAt = new Date(job.run_at);
+    if (job.last_error) {
+      return {
+        tone: "warn",
+        text: `Engineer run retrying at ${hhmm(job.run_at)} after: ${job.last_error}`,
+        title,
+      };
+    }
+    if (runAt.getTime() > now.getTime()) {
+      return { tone: "muted", text: `Engineer run queued for ${hhmm(job.run_at)}`, title };
+    }
+    return {
+      tone: "muted",
+      text: `Engineer run queued since ${hhmm(job.run_at)} · waiting for the job runner (next check: ${next})`,
+      title,
+    };
+  }
   const dispatch = card.engineer_dispatch;
   if (dispatch?.status === "failed") {
     return {

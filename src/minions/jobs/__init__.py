@@ -15,6 +15,7 @@ from minions.jobs.models import (
     JobStatus,
     execute_key,
     execute_sweep_key,
+    pr_review_key,
     pr_sync_key,
     ritual_key,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "JobStore",
     "execute_key",
     "execute_sweep_key",
+    "pr_review_key",
     "pr_sync_key",
     "ritual_key",
 ]

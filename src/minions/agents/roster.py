@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from minions.agents.base import MinionAgent
-from minions.models.roles import CadenceProfile, Role
+from minions.models.roles import ROLE_TITLES, CadenceProfile, Role
 
 if TYPE_CHECKING:
     from minions.config.portfolio import PortfolioConfig
@@ -55,7 +55,7 @@ def _names_for(table: dict[str, str | list[str]], role: Role) -> list[str]:
     return [str(n) for n in raw]
 
 
-def seats_for(role_value: str, project: str) -> int:
+def seats_for(role_value: str, project: str, tenant_id: str | None = None) -> int:
     """Return the seat count for ``role`` in ``project``. Default 1.
 
     Reads the project's manifest and counts how many slots
@@ -77,8 +77,14 @@ def seats_for(role_value: str, project: str) -> int:
         manifests = load_active_manifests(repo_root / "projects")
     except Exception:  # noqa: BLE001
         return 1
-    manifest = manifests.get(project) or next(
-        (m for k, m in manifests.items() if k.lower() == project.lower()), None
+    # Tenant manifests are keyed "<tenant_id>:<project>" (first-user test M5:
+    # the plain-name lookup always missed them, so a Lean team's two
+    # engineers counted as one seat and the rest of the sprint sat
+    # "unassigned — every eligible agent is at the WIP cap").
+    manifest = (
+        (manifests.get(f"{tenant_id}:{project}") if tenant_id else None)
+        or manifests.get(project)
+        or next((m for k, m in manifests.items() if k.lower() == project.lower()), None)
     )
     if manifest is None:
         return 1
@@ -92,10 +98,16 @@ def seats_for(role_value: str, project: str) -> int:
 
 
 def project_role_slots(manifest: Manifest) -> list[Role]:
-    """Apply the manifest's team overrides to the per-project template.
+    """The project's own seats as roles.
 
-    Order matches PER_PROJECT_TEMPLATE; multi-seat roles appear consecutively.
+    With a chosen team (team-presets), exactly the team's project seats.
+    Otherwise the manifest's team overrides applied to the per-project
+    template. Multi-seat roles appear consecutively.
     """
+    if manifest.crew_team is not None:
+        from minions.team.seats import project_seats
+
+        return [Role(s.role) for s in project_seats(manifest.crew_team, manifest.name)]
     roles = list(PER_PROJECT_TEMPLATE)
     if not manifest.team.intern:
         roles = [r for r in roles if r is not Role.INTERN]
@@ -179,7 +191,18 @@ def build_named_agent(
     seat: int = 0,
     cadence: CadenceProfile = "v0_frugal",
 ) -> MinionAgent:
-    """Build a single agent, looking up its display name from the right registry."""
+    """Build a single agent, looking up its display name from the right registry.
+
+    With the project's team chosen, a role the team has no seat for is built
+    as its stand-in (team-presets D3), which says whose work it covers.
+    """
+    asked = role
+    if manifest is not None and manifest.crew_team is not None:
+        from minions.team.seats import acting_role
+
+        role = acting_role(manifest.crew_team, role)
+        if role is not asked:
+            seat = 0
     if project is not None and manifest is not None:
         names = _names_for(manifest.agents, role)
     elif portfolio is not None:
@@ -187,7 +210,7 @@ def build_named_agent(
     else:
         names = []
     display_name = names[seat] if seat < len(names) else None
-    return MinionAgent.for_role(
+    agent = MinionAgent.for_role(
         role,
         project=project,
         cadence=cadence,
@@ -195,3 +218,10 @@ def build_named_agent(
         display_name=display_name,
         seat_index=seat,
     )
+    if role is not asked:
+        agent.stands_in_for = asked
+        agent.backstory = (
+            f"{agent.backstory} This team has no {ROLE_TITLES[asked]}: "
+            f"you also do the {ROLE_TITLES[asked]}'s work here."
+        )
+    return agent

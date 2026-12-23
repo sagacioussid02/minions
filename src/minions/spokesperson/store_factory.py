@@ -8,6 +8,7 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
 from minions.models.interview import (
     ConsultationRecord,
     InterviewMessageRecord,
@@ -37,6 +38,7 @@ def make_interview_store(json_path: Path) -> InterviewStoreLike:
     if backend == "json":
         from minions.spokesperson.store import InterviewStore
 
+        guard_store_fallback("interviews", backend="json", reason="explicit_json")
         return InterviewStore(json_path)
     if has_database_url():
         from minions.spokesperson.store_postgres import PostgresInterviewStore
@@ -44,4 +46,5 @@ def make_interview_store(json_path: Path) -> InterviewStoreLike:
         return PostgresInterviewStore()
     from minions.spokesperson.store import InterviewStore
 
+    guard_store_fallback("interviews", backend="json", reason="no_database_url")
     return InterviewStore(json_path)

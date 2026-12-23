@@ -333,7 +333,7 @@ def test_scrum_records_blockers_and_next_actions(
     alpha = next(o for o in report.outcomes if o.project == "alpha")
     assert alpha.status == "recorded"
     assert any("failing CI" in b for b in alpha.blockers)
-    assert any("awaiting operator approval" in b for b in alpha.blockers)
+    assert any("waiting for your approval" in b for b in alpha.blockers)
     ritual = agile.list_rituals("alpha")[0]
     assert ritual.ritual == "scrum"
     assert "alpha scrum" in ritual.summary
@@ -486,3 +486,193 @@ def test_friday_digest_does_not_send_when_send_false(
         send=False,
     )
     assert notifier.texts == []
+
+
+def test_a_failed_owner_notification_leaves_the_proposal_submitted_and_loud(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#226: the proposal was created, but the run (and the job) reported a
+    failure and went dead. Now it is submitted, with the notification failure
+    named in the outcome, stored on the Decision, and in the activity log."""
+    from minions import activity
+    from minions.approval import service
+
+    class DeadNotifier(_RecordingNotifier):
+        def notify_approval_request(self, decision: Decision) -> None:
+            raise ConnectionError("Connection unexpectedly closed")
+
+    monkeypatch.setattr(service, "NOTIFY_RETRY_DELAYS", ())
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    log = tmp_path / "activity.jsonl"
+    activity._log_path_override = log
+    activity._force_jsonl = True
+    try:
+        report = run_weekly_planning(
+            projects_dir=projects_dir, store=store, notifier=DeadNotifier(), dry_run=True
+        )
+    finally:
+        activity._log_path_override = None
+        activity._force_jsonl = False
+
+    assert report.submitted == 2
+    assert report.errored == 0
+    for outcome in report.outcomes:
+        assert outcome.error == "owner notification FAILED: Connection unexpectedly closed"
+    for decision in store.list_all():
+        assert decision.status is DecisionStatus.PENDING
+        assert decision.notification_error == "ConnectionError: Connection unexpectedly closed"
+    events = [json.loads(line)["event"] for line in log.read_text().splitlines()]
+    assert events.count("notification_failed") == 2
+
+
+# ---- #415: no repo profile, no plan ------------------------------------------
+
+
+def test_a_real_planning_run_fails_loudly_when_the_repo_cannot_be_read(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed: repository not found")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    store = DecisionStore(tmp_path / "decisions.json")
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=store,
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+    )
+    assert report.submitted == 0
+    assert report.errored == 2
+    assert "could not read the repo" in (report.outcomes[0].error or "")
+    assert "clone failed" in (report.outcomes[0].error or "")
+    assert store.list_all() == []
+
+
+def test_a_dry_run_still_plans_without_a_profile(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.scheduled import weekly_planning as wp
+
+    def unreadable(*_a: object, **_k: object) -> object:
+        raise RuntimeError("clone failed")
+
+    monkeypatch.setattr(wp, "build_profile", unreadable)
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+    )
+    assert report.submitted == 2
+
+
+# ---- project-direction A1: the first profile is the baseline -----------------
+
+
+def test_a_real_planning_run_records_the_baseline_before_the_crew_runs(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+    from minions.scheduled import weekly_planning as wp
+    from tests.test_plan_grounding import _profile
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    monkeypatch.setattr(wp, "build_profile", lambda *_a, **_k: _profile(has_tests=True))
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        baseline_store=baselines,
+    )
+    for name in ("alpha", "beta"):
+        b = baselines.get("founder", name)
+        assert b is not None and b.source == "onboarding" and b.facts.has_tests is True
+
+
+def test_a_dry_run_writes_no_baseline(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.baseline.store import BaselineStore
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "founder")
+    baselines = BaselineStore(tmp_path / "baselines.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=True,
+        baseline_store=baselines,
+    )
+    assert not (tmp_path / "baselines.json").exists()
+
+
+# ---- run-records task 4: a plan is a run -------------------------------------
+
+
+def test_a_real_plan_is_a_run_that_succeeds_when_submitted(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+    real = wp.run_planning_crew
+    monkeypatch.setattr(wp, "run_planning_crew", lambda m, **kw: real(m, **{**kw, "dry_run": True}))
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    report = run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert len(plans) == report.submitted
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.state == "succeeded" for r in plans)
+
+
+def test_a_crashed_plan_is_a_machinery_failure(
+    fake_portfolio: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.runs.store import RunStore
+    from minions.scheduled import weekly_planning as wp
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+
+    def crew_down(*_a: object, **_k: object) -> object:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(wp, "run_planning_crew", crew_down)
+    runs = RunStore(tmp_path / "runs.json")
+    projects_dir, _ = fake_portfolio
+    run_weekly_planning(
+        projects_dir=projects_dir,
+        store=DecisionStore(tmp_path / "decisions.json"),
+        notifier=_RecordingNotifier(),
+        dry_run=False,
+        api_key="sk-test",
+        run_store=runs,
+    )
+    plans = [r for r in runs._runs() if r.kind == "plan"]
+    assert {"alpha", "beta"} <= {r.project for r in plans}
+    assert all(r.failure is not None and r.failure.kind == "machinery" for r in plans)

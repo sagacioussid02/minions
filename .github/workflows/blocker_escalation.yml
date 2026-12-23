@@ -1,0 +1,21 @@
+name: Blocker escalation
+
+# #519: sweeps Tasks in the blocked state and escalates the aged ones
+# to the owner as questions (24h, then growing intervals). Cheap when
+# nothing is blocked — one list per store, no writes.
+
+on:
+  schedule:
+    - cron: '45 7 * * *'   # budget: daily
+  workflow_dispatch:
+
+concurrency:
+  group: minions-cron
+  cancel-in-progress: false
+
+jobs:
+  escalate:
+    uses: ./.github/workflows/_cron-shared.yml
+    with:
+      command: 'cron blocker-escalation'
+    secrets: inherit

@@ -69,26 +69,44 @@ export function usePresenceFeed(enabled = true): PresenceFeed {
     if (!enabled) return;
     if (typeof window === "undefined" || typeof EventSource === "undefined") return;
 
-    const es = new EventSource("/api/presence/stream");
-    es.addEventListener("init", (e) => {
-      try {
-        const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
-        dispatch({ kind: "init", agents });
-      } catch (err) {
-        console.error("presence init parse failed", err);
+    let es: EventSource | null = null;
+    const open = () => {
+      es = new EventSource("/api/presence/stream");
+      es.addEventListener("init", (e) => {
+        try {
+          const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
+          dispatch({ kind: "init", agents });
+        } catch (err) {
+          console.error("presence init parse failed", err);
+        }
+      });
+      es.addEventListener("presence_update", (e) => {
+        try {
+          const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
+          dispatch({ kind: "update", agents });
+        } catch (err) {
+          console.error("presence update parse failed", err);
+        }
+      });
+      es.addEventListener("heartbeat", () => dispatch({ kind: "heartbeat" }));
+      es.addEventListener("error", () => dispatch({ kind: "transport_error" }));
+    };
+    // The server queries the database for as long as this is open, so a tab
+    // nobody is looking at must not hold it.
+    const sync = () => {
+      if (document.hidden) {
+        es?.close();
+        es = null;
+      } else if (!es) {
+        open();
       }
-    });
-    es.addEventListener("presence_update", (e) => {
-      try {
-        const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
-        dispatch({ kind: "update", agents });
-      } catch (err) {
-        console.error("presence update parse failed", err);
-      }
-    });
-    es.addEventListener("heartbeat", () => dispatch({ kind: "heartbeat" }));
-    es.addEventListener("error", () => dispatch({ kind: "transport_error" }));
-    return () => es.close();
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      es?.close();
+    };
   }, [enabled]);
 
   const transportLabel = useMemo(() => {

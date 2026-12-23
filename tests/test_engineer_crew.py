@@ -94,7 +94,9 @@ def test_filter_files_caps_at_max():
     files = [FilePatch(path=f"f{i}.md", content="x") for i in range(10)]
     allowed, rejected = filter_files(files)
     assert len(allowed) == 5  # MAX_FILES_PER_PR
-    assert rejected == []  # excess is dropped silently (cap, not "rejected")
+    # #427: excess files are named as rejected, never dropped silently —
+    # a change set may only ship whole.
+    assert rejected == [f"f{i}.md" for i in range(5, 10)]
 
 
 # ---------- Engineer crew flow ----------
@@ -152,7 +154,14 @@ def test_engineer_receives_approval_note_without_expanding_scope(monkeypatch):
     engineer._run_engineer_llm(decision, _manifest(), None, client, "main", "test")
 
     assert "Please include a setup example." in descriptions[0]
-    assert "cannot override the approved plan" in " ".join(descriptions[0].split())
+    flat = " ".join(descriptions[0].split())
+    # The note still cannot widen scope or override safety...
+    assert "It cannot widen the approved scope or override safety rules" in flat
+    # ...but where it narrows the plan, the owner's word wins (first-user
+    # test M2: "skip the Python pin task" and "--top N was planned for
+    # Sprint 1" were overridden because the note "cannot override the
+    # approved plan").
+    assert "follow it: it wins over the plan text above" in flat
 
 
 def test_skips_unapproved_decision():
@@ -253,6 +262,10 @@ def test_live_path_creates_branch_commits_files_opens_pr():
             assert body["branch"].startswith("minions/eng/")
             assert "content" in body  # base64
             return httpx.Response(201, json={"commit": {"sha": "newcommit"}})
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation lookup (One Source of Truth PR 4): no PR
+            # exists for the branch yet.
+            return httpx.Response(200, json=[])
         if req.method == "POST" and path == "/repos/org/repo/pulls":
             body = json_lib.loads(req.content)
             assert body["draft"] is True
@@ -331,6 +344,10 @@ def test_refuses_when_branch_already_exists():
             return httpx.Response(200, json={"object": {"sha": "basesha"}})
         if req.method == "GET" and path.startswith("/repos/org/repo/git/ref/heads/minions/"):
             return httpx.Response(200, json={"object": {"sha": "existing"}})  # branch EXISTS
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation (PR 4): the stranded branch has no PR, so
+            # the original manual-resolution skip stands.
+            return httpx.Response(200, json=[])
         return httpx.Response(500, json={"message": f"unexpected: {path}"})
 
     client = _client(handler)
@@ -388,3 +405,59 @@ def test_skips_when_only_forbidden_files():
     assert result.skipped is True
     assert ".github/workflows/ci.yml" in result.files_rejected
     assert ".env" in result.files_rejected
+
+
+def test_operator_comment_gives_a_hosted_owner_hq_steps_not_the_cli():
+    """First-user test: a hosted owner was told to run `minions decisions
+    reject <id>`, a CLI they do not have."""
+    from minions.crews.engineer import _operator_next_steps
+
+    hosted = _manifest().model_copy(update={"tenant_id": "11111111-1111-4111-8111-111111111111"})
+    steps = _operator_next_steps(hosted)
+    assert "minions decisions reject" not in steps
+    assert "Request changes" in steps
+    assert "minions decisions reject" in _operator_next_steps(_manifest())
+
+
+def test_engineer_with_a_task_sees_the_sprint_plan_as_context_only(monkeypatch):
+    """First-user test M2: one engineer run bundled four sprint tasks into
+    one PR because the whole plan was its "Plan / rationale"."""
+    import crewai
+
+    from minions.crews import engineer, factory
+    from minions.models.task import Task
+
+    descriptions = []
+    output = EngineerOutput(pr_title="feat: x", pr_body="x", files=[])
+
+    def fake_task(**kwargs):
+        descriptions.append(kwargs["description"])
+        return object()
+
+    class FakeCrew:
+        def __init__(self, **kwargs):
+            pass
+
+        def kickoff(self):
+            return SimpleNamespace(pydantic=output)
+
+    monkeypatch.setattr(crewai, "Task", fake_task)
+    monkeypatch.setattr(crewai, "Crew", FakeCrew)
+    monkeypatch.setattr(factory, "make_crewai_agent", lambda *args, **kwargs: object())
+    monkeypatch.setattr(engineer, "_gather_context_files", lambda *args: [])
+    decision = _decision()
+    task = Task(
+        decision_id=decision.id,
+        project=decision.project,
+        category="bug",
+        title="Fix countWords whitespace miscount",
+        description="Split on any whitespace.",
+        owner_role="engineer",
+        owner_agent_id="engineer@x",
+    )
+    client = _client(lambda _: httpx.Response(200, json={}))
+
+    engineer._run_engineer_llm(decision, _manifest(), None, client, "main", "test", task=task)
+
+    flat = " ".join(descriptions[0].split())
+    assert "implement ONLY the Refined Task below" in flat

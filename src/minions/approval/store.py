@@ -26,6 +26,9 @@ IMMUTABLE_PROPOSAL_FIELDS: tuple[str, ...] = (
     "diff_or_plan",
     "structured_plan",
     "sprint_number",
+    # #328: the Sprint board shows the rationale as the proposal's note
+    # (grounding and dropped items), so it is part of what was proposed.
+    "rationale",
 )
 
 

@@ -12,13 +12,20 @@ projects' rows first (idempotent).
 
 Usage::
 
-    # Requires MINIONS_DATABASE_URL (Neon) in the environment.
-    python scripts/seed_sentry_demo.py                 # seed under "founder"
-    python scripts/seed_sentry_demo.py --tenant <uuid> # or a specific tenant
+    # Requires MINIONS_DATABASE_URL (Neon) in the environment, pointed at
+    # an ISOLATED database, plus the explicit attestation below.
+    MINIONS_DEMO_SEED=isolated python scripts/seed_sentry_demo.py
+    MINIONS_DEMO_SEED=isolated python scripts/seed_sentry_demo.py --tenant <uuid>
     python scripts/seed_sentry_demo.py --clear-only     # remove the demo rows
 
 The tenant defaults to MINIONS_FOUNDER_TENANT_ID, else "founder" — matching
 the Site Sentry collector so the seeded rows show up for the same operator.
+
+D8 fence (One Source of Truth PR 4): synthetic writes are authorized only
+in an isolated environment. The script refuses — independent of which
+tenant the rows would land under — when the resolved database is the
+deployment-expected production database (``MINIONS_EXPECTED_DB_IDENTITY``),
+and seeding additionally requires ``MINIONS_DEMO_SEED=isolated``.
 """
 
 from __future__ import annotations
@@ -145,6 +152,43 @@ _RENEWALS: tuple[DemoRenewal, ...] = (
 )
 
 
+def demo_seed_refusal(*, clear_only: bool) -> str | None:
+    """Why this run must not write demo data, or None when it may.
+
+    D8 fence (One Source of Truth PR 4). Two independent rules, neither
+    of which looks at the tenant name or id:
+
+    1. If the resolved database IS the deployment-expected production
+       database (``MINIONS_EXPECTED_DB_IDENTITY`` — the Phase 0 identity,
+       endpoint + database), refuse outright: demo data never touches
+       production, whatever tenant it would land under.
+    2. Seeding (not ``--clear-only``) additionally requires the operator
+       to attest the target is an isolated environment by setting
+       ``MINIONS_DEMO_SEED=isolated``.
+    """
+    from minions.db.identity import expected_identity, probe_database_identity
+
+    expected = expected_identity()
+    if expected is not None:
+        ident = probe_database_identity(verify=True)
+        if (ident.endpoint, ident.database) == expected:
+            return (
+                "the resolved database is the deployment-expected production "
+                f"database ({expected[0]}/{expected[1]}); demo seed refuses "
+                "production independent of tenant (D8)"
+            )
+    if (
+        not clear_only
+        and (os.environ.get("MINIONS_DEMO_SEED") or "").strip().lower() != "isolated"
+    ):
+        return (
+            "seeding synthetic data requires MINIONS_DEMO_SEED=isolated — an "
+            "explicit attestation that the target database is an isolated "
+            "environment, not production (D8)"
+        )
+    return None
+
+
 def _demo_project_names() -> list[str]:
     return [p.name for p in _PROJECTS]
 
@@ -234,6 +278,11 @@ def main() -> int:
         print("✗ No database URL resolved. Set MINIONS_DATABASE_URL and retry.")
         return 1
 
+    refusal = demo_seed_refusal(clear_only=args.clear_only)
+    if refusal is not None:
+        print(f"✗ Refusing to write demo data: {refusal}")
+        return 2
+
     # The SaaS/Neon schema types tenant_id as UUID. A non-UUID value (e.g. the
     # "founder" fallback) only works against a fresh fork where migration 0010
     # created the column as TEXT — warn so the UUID error isn't a mystery.
@@ -261,8 +310,8 @@ def main() -> int:
             """
             INSERT INTO site_health_samples
                 (tenant_id, project, check_path, ts, ok, status_code,
-                 latency_ms, error, cert_expires_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 latency_ms, error, cert_expires_at, provenance, quarantined_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'demo-seed', NOW())
             """,
             sample_rows,
         )
