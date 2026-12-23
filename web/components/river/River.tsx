@@ -31,17 +31,17 @@ async function fetchEvents(): Promise<EventsResponse> {
 export function River({
   initial,
   referenceNow,
-  highlightAfterId,
+  highlightIds,
   agentNames,
 }: {
   initial: ActivityEvent[];
   referenceNow?: string;
   /**
-   * Events with id greater than this get a subtle "new" highlight (#347
+   * Events selected by the caller get a subtle "new" highlight (#347
    * Phase 2 — Home passes the last-visit watermark). Unset everywhere
    * else (Replay passes a reference time instead), so no highlight.
    */
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   /**
    * Role/agent id → display name from the roster, so run rows can name
    * their agents ("Kira") instead of only prettied roles (#347 Phase 3).
@@ -104,24 +104,24 @@ export function River({
             <ActivityRow
               key={`s-${g.event.id}`}
               event={g.event}
-              isNew={highlightAfterId != null && g.event.id > highlightAfterId}
+              isNew={highlightIds?.has(g.event.id) ?? false}
             />
           ) : g.kind === "run" ? (
             <RunRow
               key={`r-${g.run_id}-${i}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ) : g.kind === "runs" ? (
             <RunsRow
               key={`rs-${g.key}-${i}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ) : (
-            <RitualRow key={`t-${g.key}-${i}`} group={g} highlightAfterId={highlightAfterId} />
+            <RitualRow key={`t-${g.key}-${i}`} group={g} highlightIds={highlightIds} />
           ),
         )}
       </ul>
@@ -339,11 +339,11 @@ function EvidencePanel({ evidence }: { evidence: EventEvidence }) {
 
 function RunRow({
   group,
-  highlightAfterId,
+  highlightIds,
   labelFor,
 }: {
   group: RunGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   /** Agent/crew id → the label the owner knows it by (display name, else prettied role). */
   labelFor: (id: string) => string;
 }) {
@@ -352,7 +352,7 @@ function RunRow({
   const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
   const headline = runHeadline(group, { labelFor });
   const hasNew =
-    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
+    group.events.some((e) => highlightIds?.has(e.id) ?? false);
 
   return (
     <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
@@ -412,7 +412,7 @@ function RunRow({
             <ActivityRow
               key={`nest-${e.id}`}
               event={e}
-              isNew={highlightAfterId != null && e.id > highlightAfterId}
+              isNew={highlightIds?.has(e.id) ?? false}
             />
           ))}
         </ul>
@@ -430,11 +430,11 @@ function RunRow({
  */
 function RunsRow({
   group,
-  highlightAfterId,
+  highlightIds,
   labelFor,
 }: {
   group: RunsGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   labelFor: (id: string) => string;
 }) {
   const [open, setOpen] = useState(false);
@@ -445,8 +445,7 @@ function RunsRow({
   const who = runWhoLabel(first, labelFor);
   const eventCount = group.groups.reduce((n, g) => n + g.events.length, 0);
   const hasNew =
-    highlightAfterId != null &&
-    group.groups.some((g) => g.events.some((e) => e.id > highlightAfterId));
+    group.groups.some((g) => g.events.some((e) => highlightIds?.has(e.id) ?? false));
 
   return (
     <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
@@ -494,7 +493,7 @@ function RunsRow({
             <RunRow
               key={`nest-${g.run_id}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ))}
@@ -513,10 +512,10 @@ function RunsRow({
  */
 function RitualRow({
   group,
-  highlightAfterId,
+  highlightIds,
 }: {
   group: RitualGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
 }) {
   const [open, setOpen] = useState(false);
   const first = group.events[0];
@@ -524,7 +523,7 @@ function RitualRow({
   const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
   const from = <LocalTime iso={group.startTs} variant="time" />;
   const hasNew =
-    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
+    group.events.some((e) => highlightIds?.has(e.id) ?? false);
   // The newest row of a pair is the job's "done" row, which carries no
   // summary — the latest summary is the first one any row in the group has.
   const latestSummary = group.events.map((e) => eventSummary(e)).find(Boolean) ?? null;
@@ -578,7 +577,7 @@ function RitualRow({
             <ActivityRow
               key={`nest-${e.id}`}
               event={e}
-              isNew={highlightAfterId != null && e.id > highlightAfterId}
+              isNew={highlightIds?.has(e.id) ?? false}
             />
           ))}
         </ul>

@@ -60,7 +60,8 @@ export default async function Home({
   // client mirrors it into a cookie so this server render can compute the
   // digest from it. Absent (first visit / new browser), digestSince falls
   // back to the last 24 hours and the card says so.
-  const lastVisit = (await cookies()).get(LAST_VISIT_KEY)?.value ?? null;
+  const visitCookie = (await cookies()).get(LAST_VISIT_KEY)?.value ?? null;
+  const lastVisit = visitCookie && Number.isFinite(Date.parse(visitCookie)) ? visitCookie : null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
   const [tenant, agents, profiles, cost, headline, questions, hero, meetings] = await Promise.all([
@@ -81,7 +82,7 @@ export default async function Home({
   const crewHellos = await listCrewHellos().catch(() => []);
   // One 24h window for both the digest and the feed below it, so the two
   // can't disagree about what happened.
-  const awayEvents = await listRecentEvents({ limit: 500, windowMinutes: 24 * 60 });
+  const awayEvents = await listRecentEvents({ limit: 200, windowMinutes: 24 * 60 });
   const [needsYou, siteHealth, sentryTargets, pendingApprovals, lanes, launchSetup, autonomy, launchProgress, reviewQueue, ledger] = await Promise.all([
     loadNeedsYou(sql(), tenant.tenant_id, tenant.founder),
     listSiteHealth(),
@@ -197,7 +198,7 @@ export default async function Home({
             initialHeadline={headline}
             initialQuestions={questions}
             initialSite={{ ...siteHealth, targets: sentryTargets }}
-            sinceIso={lastVisit}
+            sinceIso={digest.cutoffIso}
             firstVisit={lastVisit === null}
           />
           {alerting && needsStrip}
@@ -217,7 +218,7 @@ export default async function Home({
               (it is the shorter) on small ones. */}
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start">
             <section id="activity" aria-label="Activity" className="scroll-mt-16 min-w-0 xl:order-first">
-              <NewSinceVisit initial={awayEvents.slice(0, 200)} watermarkEventId={digest.watermarkEventId} agentNames={agentNameMap(agents)} />
+              <NewSinceVisit initial={awayEvents} cutoffIso={digest.cutoffIso} firstVisit={lastVisit === null} agentNames={agentNameMap(agents)} />
             </section>
             <div className="order-first scroll-mt-16 xl:sticky xl:top-4 xl:order-last">
               <ComingUp result={upcoming} now={nowDate} />

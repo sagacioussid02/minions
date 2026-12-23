@@ -42,7 +42,11 @@ export type AwayDigest = {
   health: { verified: number; failing: number; unverified: number; total: number };
   /** Spend this week against the cap, from costSummary(). */
   spend: { weekUsd: number; capUsd: number | null; fraction: number | null };
-  /** Id of the newest event at or before the watermark, for the feed divider. */
+  /** Exact cutoff used by both the digest and feed. */
+  cutoffIso: string;
+  /** Number of new events in the current bounded activity feed. */
+  newEventCount: number;
+  /** Id of the newest event at or before the watermark (legacy metadata). */
   watermarkEventId: number | null;
 };
 
@@ -56,11 +60,17 @@ const FAILURE_SET: ReadonlySet<string> = new Set([
 
 const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
 
+/** The digest, banner and row highlighting share this strict timestamp boundary. */
+export function activitySince(events: ActivityEvent[], cutoffIso: string): ActivityEvent[] {
+  const cutoff = Date.parse(cutoffIso);
+  return events.filter((e) => Date.parse(e.ts) > cutoff);
+}
+
 /**
  * Count what changed since the owner's last visit. `events` must be newest
  * first (listRecentEvents order); the watermark is a timestamp — only events
- * strictly after it count, so the digest and the feed divider (which works
- * on ids from the same list) always agree about what is "new".
+ * strictly after it count. The feed uses that same cutoff, not insertion
+ * order (late-arriving events can have higher ids but older timestamps).
  */
 export function digestSince(
   events: ActivityEvent[],
@@ -78,6 +88,8 @@ export function digestSince(
   // via the card copy (the page knows sinceIso was null).
   const cutoff = Number.isFinite(sinceMs) ? sinceMs : now.getTime() - 24 * 60 * 60 * 1000;
 
+  const cutoffIso = new Date(cutoff).toISOString();
+  const newEvents = activitySince(events, cutoffIso);
   const prsMerged = mergedAt.filter((t) => new Date(t).getTime() > cutoff).length;
   let findings = 0;
   let failures = 0;
@@ -116,6 +128,8 @@ export function digestSince(
       capUsd: cost.week_cap_usd,
       fraction: cost.week_cap_usd ? cost.week_to_date_usd / cost.week_cap_usd : null,
     },
+    cutoffIso,
+    newEventCount: newEvents.length,
     watermarkEventId,
   };
 }
