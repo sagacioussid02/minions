@@ -34,12 +34,21 @@ from dataclasses import dataclass, field
 
 TS_EXTS: tuple[str, ...] = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 GO_EXTS: tuple[str, ...] = (".go",)
+PY_EXTS: tuple[str, ...] = (".py",)
 
 
 def is_test_path(path: str) -> bool:
     """Test files have exports, but they are not the project's public API."""
     name = path.rsplit("/", 1)[-1]
     if name.endswith("_test.go"):
+        return True
+    if name.endswith(".py") and (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+        or "/tests/" in f"/{path}"
+        or "/test/" in f"/{path}"
+    ):
         return True
     if "/__tests__/" in f"/{path}":
         return True
@@ -48,10 +57,15 @@ def is_test_path(path: str) -> bool:
 
 
 def is_source_path(path: str) -> bool:
-    """A changed file that carries public API surface (TS/JS or Go)."""
+    """A changed file that carries public API surface (TS/JS, Go or Python).
+
+    Python was missing (first-user test B2): a PR that changed
+    ``def main(argv: list[str] | None = None) -> int`` to ``def main()``
+    got "Public API: no source files changed; nothing to compare."
+    """
     if is_test_path(path):
         return False
-    return path.endswith(TS_EXTS + GO_EXTS)
+    return path.endswith(TS_EXTS + GO_EXTS + PY_EXTS)
 
 
 # ---------------------------------------------------------------------------
@@ -157,13 +171,148 @@ class ApiSurfaceDiff:
     unverifiable: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
     verified: list[str] = field(default_factory=list)
+    # Exports still present whose call signature changed in a way that
+    # breaks an existing caller (Python): "path: name: old -> new".
+    changed: list[str] = field(default_factory=list)
+    excused_changes: list[str] = field(default_factory=list)
 
     @property
     def violations(self) -> list[str]:
-        """Human-readable blocks: removals and dangling re-exports."""
+        """Human-readable blocks: removals, breaking signature changes and
+        dangling re-exports."""
         out = [f"public export removed or renamed: `{r}`" for r in self.removed]
+        out.extend(f"public signature changed incompatibly: `{c}`" for c in self.changed)
         out.extend(self.dangling)
         return out
+
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PySignature:
+    """The caller-visible shape of a public Python function."""
+
+    positional: tuple[tuple[str, bool], ...]  # (name, has_default), incl. pos-only
+    kwonly: tuple[tuple[str, bool], ...]
+    varargs: bool
+    varkw: bool
+    returns: str | None
+
+    def render(self) -> str:
+        parts = [n + ("=…" if d else "") for n, d in self.positional]
+        if self.varargs:
+            parts.append("*args")
+        elif self.kwonly:
+            parts.append("*")
+        parts.extend(n + ("=…" if d else "") for n, d in self.kwonly)
+        if self.varkw:
+            parts.append("**kwargs")
+        ret = f" -> {self.returns}" if self.returns else ""
+        return f"({', '.join(parts)}){ret}"
+
+
+def _py_signature(node: object) -> PySignature:
+    import ast
+
+    assert isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    a = node.args
+    positional = [*a.posonlyargs, *a.args]
+    n_defaults = len(a.defaults)
+    pos = tuple((arg.arg, i >= len(positional) - n_defaults) for i, arg in enumerate(positional))
+    kw = tuple(
+        (arg.arg, default is not None)
+        for arg, default in zip(a.kwonlyargs, a.kw_defaults, strict=True)
+    )
+    returns = ast.unparse(node.returns) if node.returns is not None else None
+    return PySignature(
+        positional=pos,
+        kwonly=kw,
+        varargs=a.vararg is not None,
+        varkw=a.kwarg is not None,
+        returns=returns,
+    )
+
+
+def py_exports(content: str, *, package_init: bool = False) -> dict[str, PySignature | None] | None:
+    """Public top-level names of a Python module: functions (with their
+    signature), classes and ``__all__`` names (signature None).
+
+    Returns None when the module does not parse — the caller treats that
+    as unchecked, not clean.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        return None
+    out: dict[str, PySignature | None] = {}
+    explicit: list[str] | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            if not node.name.startswith("_"):
+                out[node.name] = _py_signature(node)
+        elif isinstance(node, ast.ClassDef):
+            if not node.name.startswith("_"):
+                out[node.name] = None
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    with_names = getattr(node.value, "elts", None) or []
+                    explicit = [
+                        e.value
+                        for e in with_names
+                        if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                    ]
+        elif package_init and isinstance(node, ast.ImportFrom) and node.module:
+            # ``from pkg.mod import name`` in a package __init__ is a
+            # re-export the package's users import from.
+            for alias in node.names:
+                name = alias.asname or alias.name
+                if not name.startswith("_") and name != "*":
+                    out.setdefault(name, None)
+    if explicit is not None:
+        for name in explicit:
+            out.setdefault(name, None)
+    return out
+
+
+def py_signature_breaks(old: PySignature, new: PySignature) -> list[str]:
+    """Why ``new`` breaks a caller written against ``old`` (empty: it does not)."""
+    reasons: list[str] = []
+    new_pos = dict(new.positional)
+    new_kw = dict(new.kwonly)
+    for idx, (name, has_default) in enumerate(old.positional):
+        if name in new_pos:
+            new_idx = [n for n, _ in new.positional].index(name)
+            if new_idx != idx and not new.varargs:
+                reasons.append(f"parameter `{name}` moved position")
+            if has_default and not new_pos[name]:
+                reasons.append(f"parameter `{name}` lost its default")
+        elif name in new_kw:
+            reasons.append(f"parameter `{name}` became keyword-only")
+        elif not new.varargs and not new.varkw:
+            reasons.append(f"parameter `{name}` removed")
+    for name, has_default in old.kwonly:
+        if name in new_kw:
+            if has_default and not new_kw[name]:
+                reasons.append(f"parameter `{name}` lost its default")
+        elif name not in new_pos and not new.varkw:
+            reasons.append(f"parameter `{name}` removed")
+    old_names = {n for n, _ in old.positional} | {n for n, _ in old.kwonly}
+    for name, has_default in [*new.positional, *new.kwonly]:
+        if name not in old_names and not has_default:
+            reasons.append(f"new required parameter `{name}`")
+    if old.varargs and not new.varargs:
+        reasons.append("no longer accepts *args")
+    if old.varkw and not new.varkw:
+        reasons.append("no longer accepts **kwargs")
+    if old.returns is not None and new.returns != old.returns:
+        reasons.append(f"return type `{old.returns}` -> `{new.returns or 'unannotated'}`")
+    return reasons
 
 
 def _resolve_module(spec: str, from_path: str, tree_paths: set[str]) -> str | None:
@@ -197,7 +346,8 @@ def diff_public_api(
     diff = ApiSurfaceDiff()
     ts_changed = [c for c in changed if c[0].endswith(TS_EXTS)]
     go_changed = [c for c in changed if c[0].endswith(GO_EXTS)]
-    if ts_changed or go_changed:
+    py_changed = [c for c in changed if c[0].endswith(PY_EXTS)]
+    if ts_changed or go_changed or py_changed:
         diff.checked = True
 
     new_contents = {path: new for path, _base, new in changed}
@@ -304,5 +454,39 @@ def diff_public_api(
             diff.verified.append(f"{where}: {name}")
         for name in sorted(bucket["new"] - bucket["base"]):
             diff.added.append(f"{where}: {name}")
+
+    # ---- Python ------------------------------------------------------------
+    # Per module: a public name the base module had must still be there,
+    # and a function's signature must still accept every call the base
+    # signature accepted. A module that does not parse is unverifiable.
+    for path, base, new in py_changed:
+        init = path.endswith("__init__.py")
+        if base is None:
+            created = py_exports(new, package_init=init) or {}
+            diff.added.extend(f"{path}: {n}" for n in sorted(created))
+            continue
+        base_names = py_exports(base, package_init=init)
+        new_names = py_exports(new, package_init=init)
+        if base_names is None:
+            continue
+        if new_names is None:
+            diff.unverifiable.extend(f"{path}: {n}" for n in sorted(base_names))
+            continue
+        for name, old_sig in sorted(base_names.items()):
+            if name not in new_names:
+                diff.removed.append(f"{path}: {name}")
+                continue
+            new_sig = new_names[name]
+            if old_sig is not None and new_sig is not None:
+                breaks = py_signature_breaks(old_sig, new_sig)
+                if breaks:
+                    diff.changed.append(
+                        f"{path}: {name}{old_sig.render()} -> {name}{new_sig.render()} "
+                        f"({'; '.join(breaks)})"
+                    )
+                    continue
+            diff.verified.append(f"{path}: {name}")
+        for name in sorted(set(new_names) - set(base_names)):
+            diff.added.append(f"{path}: {name}")
 
     return diff
