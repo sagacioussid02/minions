@@ -51,7 +51,7 @@ export default async function SprintPage({
     <div className="relative flex min-h-screen flex-col">
       <main className="relative flex-1 overflow-hidden">
         <AmbientParticles />
-        <div className="relative flex flex-col gap-4 p-6">
+        <div className="relative flex flex-col gap-3 p-4">
           <div className="flex justify-end">
             <Link
               href="/hq/projects/add"

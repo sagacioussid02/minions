@@ -24,8 +24,8 @@ export default async function DecisionsPage() {
   const briefProjects = planning.filter((s) => s.state === "launch_brief").map((s) => s.project);
 
   return (
-    <main className="relative mx-auto w-full max-w-5xl px-6 py-6">
-      <div className="flex flex-col gap-6">
+    <main className="relative mx-auto w-full max-w-5xl px-4 py-4">
+      <div className="flex flex-col gap-4">
         <div>
           <h1 className="text-lg font-semibold text-[var(--text-primary)]">Decisions</h1>
           <p className="text-sm text-[var(--text-muted)]">

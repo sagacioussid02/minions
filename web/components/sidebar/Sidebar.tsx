@@ -46,7 +46,7 @@ export function Sidebar({
   });
 
   return (
-    <aside className="flex w-80 shrink-0 flex-col gap-4 border-r border-[var(--line)] bg-[var(--bg-surface)] p-4">
+    <aside className="flex w-80 shrink-0 flex-col gap-3 border-r border-[var(--line)] bg-[var(--bg-surface)] p-3">
       <CostGauge summary={cost.data} />
       <SentryTile initial={initialSite} />
       <Counters c={headline.data} />
@@ -58,7 +58,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
   const state = costGaugeState(summary);
   if (state !== "has_data") {
     return (
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+      <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
         <div className="mb-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
           Spend this week
         </div>
@@ -96,7 +96,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
   const dash = 2 * Math.PI * 36;
   const offset = dash * (1 - frac);
   return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
       <div className="mb-3 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Spend this week
       </div>
@@ -186,7 +186,7 @@ function Counters({ c }: { c: HeadlineCounters }) {
     ["Queued fixes", c.queued_fixes, "/hq/prs"],
   ];
   return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
       <div className="mb-3 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Right now
       </div>
@@ -252,7 +252,7 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   return (
     <Link
       href="/hq/sentry"
-      className="block rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 transition-colors hover:border-[var(--accent)]/50"
+      className="block rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3 transition-colors hover:border-[var(--accent)]/50"
     >
       <div className="mb-2 flex items-center gap-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Site health
