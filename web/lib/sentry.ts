@@ -233,8 +233,10 @@ function unverifiedCheck(dc: DeclaredCheck): SiteHealthCheck {
  * (and gains its declared name); a declared check with no sample appears as
  * **unverified** instead of vanishing — absence must never read as health.
  * A monitored project with no samples at all appears with every check
- * unverified. Projects Sentry doesn't monitor are untouched, and so are
- * sampled checks nobody declared.
+ * unverified. Projects Sentry doesn't monitor are untouched. A sampled
+ * check the manifest no longer declares is dropped: it will never be
+ * probed again, so its last-ever sample must not render (as a failure)
+ * forever — the stale-sample half of twin's removed `/health` check.
  */
 export function mergeDeclaredChecks(
   health: SiteHealth,
@@ -256,6 +258,18 @@ export function mergeDeclaredChecks(
       };
       health.projects.push(project);
       byProject.set(d.project, project);
+    } else {
+      // Subtract before adding: only a project that already has samples
+      // can hold a stale one. The project's ok is recomputed from the
+      // surviving samples by listSiteHealth's own rule (any surviving
+      // failure keeps it false); the declared additions below are
+      // unverified and never change it.
+      const declaredPaths = new Set(declaredChecks.map((c) => c.path));
+      const kept = project.checks.filter((c) => declaredPaths.has(c.check_path));
+      if (kept.length !== project.checks.length) {
+        project.checks = kept;
+        project.ok = kept.every((c) => c.ok);
+      }
     }
     for (const dc of declaredChecks) {
       const existing = project.checks.find((c) => c.check_path === dc.path);

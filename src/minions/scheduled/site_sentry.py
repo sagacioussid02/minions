@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import socket
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -376,8 +376,13 @@ def _persist_renewals(
 
 
 # #532: steps the site-incident lifecycle for one probed project.
-# (tenant_id, project, url, outcome, now) -> a note for the report, or None.
-IncidentSync = Callable[[str, str, str, "SiteSentryOutcome", datetime], str | None]
+# (tenant_id, project, url, outcome, now, declared_paths) -> a note for
+# the report, or None. declared_paths is the manifest's declared check
+# set, or None when no manifest was loaded for the project — the sync
+# uses it to close incidents for checks the manifest no longer declares.
+IncidentSync = Callable[
+    [str, str, str, "SiteSentryOutcome", datetime, "Collection[str] | None"], str | None
+]
 
 
 def run_site_sentry(
@@ -456,8 +461,11 @@ def run_site_sentry(
             url = manifest.deploy.production_url if manifest else None
             if not url:
                 continue
+            declared_paths = _configured_check_paths(manifest) if manifest else None
             try:
-                note = incident_sync(tenant_id, outcome.project, url, outcome, started)
+                note = incident_sync(
+                    tenant_id, outcome.project, url, outcome, started, declared_paths
+                )
             except Exception:  # noqa: BLE001 — one project's incident must not abort the sweep
                 logger.exception("site-sentry incident sync failed for %s", outcome.project)
                 continue
