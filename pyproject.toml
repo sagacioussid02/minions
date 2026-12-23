@@ -26,24 +26,24 @@ dependencies = [
 
 [project.optional-dependencies]
 # Heavy, feature-specific deps live in extras so `pip install .` stays lean.
-dashboard = ["streamlit>=1.40.0"]                       # `minions dashboard`
+dashboard = ["streamlit>=1.68.0"]                       # `minions dashboard`
 webhook = [
-    "fastapi>=0.115.0",
+    "fastapi>=0.168.3",
     # FastAPI's native telemetry uses the pre-1.46 positional logger API.
-    "opentelemetry-api<1.46",
-    "uvicorn[standard]>=0.32.0",
+    "opentelemetry-api<1.47",
+    "uvicorn[standard]>=0.58.0",
 ]  # magic-link approval server
-mcp = ["mcp>=1.2.0"]                                     # `minions mcp` read-only server
-aws = ["boto3>=1.35.0"]                                 # AWS Secrets Manager backend
+mcp = ["mcp>=2.4.0"]                                     # `minions mcp` read-only server
+aws = ["boto3>=1.45.5"]                                 # AWS Secrets Manager backend
 all = ["minions[dashboard,webhook,aws,mcp]"]
 dev = [
     "minions[webhook,aws,mcp]",
-    "pytest>=9.1.1",
+    "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.15.21",
-    "mypy>=2.3.0",
-    "pre-commit>=4.6.0",
-    "types-PyYAML>=6.0.12.20260518",
+    "ruff>=0.17.8",
+    "mypy>=2.5.0",
+    "pre-commit>=4.7.0",
+    "types-PyYAML>=6.0.12.20261217",
 ]
 
 [project.scripts]
