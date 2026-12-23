@@ -107,6 +107,9 @@ jobs:
           MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
           # Crew initiative kill switch (#337): set the repo variable to "off".
           MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
+          # Principal Engineer architecture suggestions (leadership-kpis D4): a dry run
+          # unless the repo variable is "on"; "off" or unset stops them.
+          MINIONS_PE_SUGGESTIONS: ${{ vars.MINIONS_PE_SUGGESTIONS }}
           MINIONS_EXPECTED_DB_IDENTITY: ${{ vars.MINIONS_EXPECTED_DB_IDENTITY }}
           MINIONS_ENFORCE_SOURCE_OF_TRUTH: ${{ vars.MINIONS_ENFORCE_SOURCE_OF_TRUTH }}
           MINIONS_EXECUTION_ROLE: ${{ vars.MINIONS_EXECUTION_ROLE }}
