@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isWaitingQuestion } from "@/lib/decisions-inbox";
 import { formatLocalDate } from "@/lib/time-format";
 import { askerOf } from "@/lib/question-asker";
+import { kickoffProjectOf } from "@/lib/kickoff-question";
 import { type Question } from "@/lib/schemas";
 
 async function fetchQuestions(): Promise<{ questions: Question[] }> {
@@ -97,6 +98,19 @@ export function AnswerForm({ q }: { q: Question }) {
       void qc.invalidateQueries({ queryKey: ["work-requests"] });
     },
   });
+  const kickoffProject = q.status === "decided" || q.status === "dropped" ? null : kickoffProjectOf(q);
+  const kickoff = useMutation({
+    mutationFn: async () => {
+      const r = await fetch("/api/questions/kickoff", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question_id: q.id }),
+      });
+      const j = (await r.json().catch(() => ({}))) as { error?: string };
+      if (!r.ok) throw new Error(j.error ?? `failed (${r.status})`);
+    },
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["questions"] }),
+  });
   return (
     <form
       className="flex flex-col gap-2"
@@ -120,6 +134,27 @@ export function AnswerForm({ q }: { q: Question }) {
         <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
           CTO&apos;s recommendation: {q.recommendation}
         </p>
+      )}
+      {kickoffProject && (
+        <div className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={() => kickoff.mutate()}
+            disabled={kickoff.isPending || send.isPending}
+            className="self-start rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-3 py-1.5 text-xs uppercase tracking-wider disabled:opacity-40"
+          >
+            {kickoff.isPending ? "Starting…" : "Approve & run kickoff"}
+          </button>
+          <p className="text-[11px] text-[var(--text-muted)]">
+            Runs it for you, no CLI needed. The crew drafts the charter (a few cents of model
+            use) and it waits for your approval before anything is built.
+          </p>
+          {kickoff.isError && (
+            <p role="alert" className="text-xs text-red-400">
+              {(kickoff.error as Error).message}
+            </p>
+          )}
+        </div>
       )}
       <div className="flex gap-2">
         <input
