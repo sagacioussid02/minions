@@ -133,7 +133,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
-    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": load("lib/roster.ts", { "./team": team }), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
+    "./activity-renderer": renderer, "./error-presentation": ep, "./card-plan": load("lib/card-plan.ts"), "./roster": load("lib/roster.ts", { "./team": team }), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
     "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
     "./settings": load("lib/settings.ts"), "./team": team,
   });

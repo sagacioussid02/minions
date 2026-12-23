@@ -143,10 +143,12 @@ export async function loadLaunchSetup(db: Sql, tenantId: string): Promise<SetupR
     }[];
     if (rows.length === 0) return [];
     const approved = (await db`
-      SELECT project, COUNT(*)::int AS n
+      SELECT project, COUNT(DISTINCT sprint_number)::int AS n
       FROM decisions
       WHERE tenant_id = ${tenantId} AND status IN ('approved', 'executed')
         AND sprint_number IS NOT NULL
+        AND type <> 'dossier_merge'
+        AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
       GROUP BY project
     `) as { project: string; n: number }[];
     const byName = new Map(approved.map((a) => [a.project, a.n]));

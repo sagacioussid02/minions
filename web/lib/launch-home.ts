@@ -25,7 +25,29 @@ export type LaunchProgressRow = {
   /** The newest hold event says spend is held, with the question it asked. */
   held: boolean;
   hold_question: string | null;
+  /**
+   * Each approved launch sprint and where its work stands, oldest first
+   * (review of #602: approval is not completion). Absent on rows built
+   * before this field existed; the line then says only what was approved.
+   */
+  sprints?: SprintLifecycle[];
 };
+
+/**
+ * Where one approved sprint's work stands, from its decisions and their
+ * engineer runs:
+ * - "approved": approved, and the crew has not started any of it;
+ * - "running": some work is started and some is still open or unstarted;
+ * - "idle": all started, nothing open, nothing merged (runs that opened no PR);
+ * - "done": all started, nothing open, and at least one PR merged.
+ */
+export type SprintLifecycle = { number: number; state: "approved" | "running" | "idle" | "done" };
+
+export function sprintState(f: { decisions: number; not_started: number; open_prs: number; merged: number }): SprintLifecycle["state"] {
+  if (f.not_started >= f.decisions) return "approved";
+  if (f.not_started > 0 || f.open_prs > 0) return "running";
+  return f.merged > 0 ? "done" : "idle";
+}
 
 export type LaunchState = "off" | "planning" | "running" | "over";
 
@@ -45,21 +67,37 @@ export function launchPosition(row: Pick<LaunchProgressRow, "sprints_approved" |
   };
 }
 
+const STATE_WORDS: Record<SprintLifecycle["state"], string> = {
+  approved: "is approved, and the crew has not started it yet",
+  running: "is under way",
+  idle: "has no open pull request and nothing merged yet",
+  done: "is done: its work is merged",
+};
+
 export function launchLine(row: LaunchProgressRow): string {
   const p = launchPosition(row);
-  switch (p.state) {
-    case "off":
-      return "Launch mode is off for this project. It plans on its normal cadence.";
-    case "over":
-      return `Launch finished: ${p.of} of ${p.of} sprints approved. The project is back on its normal cadence.`;
-    case "planning":
-      return `Launch sprint 1 of ${p.of}: the first sprint has not been approved yet.`;
-    case "running":
-      // First-user test M3: "Launch sprint 2 of 3." read as the current sprint
-      // while the board showed Sprint 0 with 0 of 6 tasks done. Name the sprint
-      // that is under way, and the next one as next.
-      return `Launch sprint ${p.sprint - 1} of ${p.of} is under way; sprint ${p.sprint} is planned when it ends.`;
+  if (p.state === "off") return "Launch mode is off for this project. It plans on its normal cadence.";
+  if (p.state === "planning") return `Launch sprint 1 of ${p.of}: the first sprint has not been approved yet.`;
+  const sprints = row.sprints ?? [];
+  const latest = sprints.length ? sprints[sprints.length - 1] : null;
+  const done = sprints.filter((s) => s.state === "done").length;
+  if (p.state === "over") {
+    // The planner's launch ends when enough sprints are approved; that is not
+    // the same as the work being finished, and the line says which it is.
+    if (sprints.length >= p.of && done === sprints.length) {
+      return `Launch finished: all ${p.of} launch sprints are done and their work is merged. The project is back on its normal cadence.`;
+    }
+    const doneWords = done === 0 ? "none is done yet" : `${done} of ${sprints.length || p.of} ${done === 1 ? "is" : "are"} done`;
+    return (
+      `All ${p.of} launch sprints are approved, so launch planning has ended; ${doneWords}.` +
+      (latest ? ` Sprint ${latest.number} ${STATE_WORDS[latest.state]}.` : "")
+    );
   }
+  // First-user test M3: name the sprint that is approved and say what its
+  // work is doing, and the next one as not yet planned.
+  const current = p.sprint - 1;
+  const word = latest ? STATE_WORDS[latest.state] : "is approved";
+  return `Launch sprint ${current} of ${p.of} ${word}. Sprint ${p.sprint} has not been planned yet.`;
 }
 
 type Sql = ReturnType<typeof SqlFn>;
@@ -83,14 +121,27 @@ export async function loadLaunchProgress(db: Sql, tenantId: string): Promise<Lau
       budget: string | null;
     }[];
     if (rows.length === 0) return [];
-    const approved = (await db`
-      SELECT project, COUNT(DISTINCT sprint_number)::int AS n
-      FROM decisions
-      WHERE tenant_id = ${tenantId} AND status IN ('approved', 'executed')
-        AND sprint_number IS NOT NULL
-        AND type <> 'dossier_merge'
-      GROUP BY project
-    `) as { project: string; n: number }[];
+    // One row per approved sprint: the same rule as the planner's launch
+    // count (scheduler.py, launch/mode.py sprints_counted): distinct sprint
+    // numbers, approved or executed, no dossier merges, no dry runs.
+    const lifecycle = (await db`
+      SELECT d.project,
+             d.sprint_number::int AS sprint,
+             COUNT(*)::int AS decisions,
+             COUNT(*) FILTER (WHERE d.status = 'approved' AND er.decision_id IS NULL)::int AS not_started,
+             COUNT(*) FILTER (
+               WHERE er.pr_url IS NOT NULL AND (er.pr_state IS NULL OR er.pr_state = 'open')
+             )::int AS open_prs,
+             COUNT(*) FILTER (WHERE er.pr_state = 'merged')::int AS merged
+      FROM decisions d
+      LEFT JOIN engineer_runs er ON er.decision_id = d.id::text AND er.tenant_id = ${tenantId}
+      WHERE d.tenant_id = ${tenantId} AND d.status IN ('approved', 'executed')
+        AND d.sprint_number IS NOT NULL
+        AND d.type <> 'dossier_merge'
+        AND COALESCE(d.payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
+      GROUP BY d.project, d.sprint_number
+      ORDER BY d.project, d.sprint_number
+    `) as { project: string; sprint: number; decisions: number; not_started: number; open_prs: number; merged: number }[];
     const holds = (await db`
       SELECT DISTINCT ON (project) project,
              payload->>'held' AS held, payload->>'question' AS question
@@ -98,7 +149,15 @@ export async function loadLaunchProgress(db: Sql, tenantId: string): Promise<Lau
       WHERE tenant_id = ${tenantId} AND event = 'launch_budget_hold'
       ORDER BY project, ts DESC
     `) as { project: string; held: string | null; question: string | null }[];
-    const n = new Map(approved.map((a) => [a.project, a.n]));
+    const sprintsBy = new Map<string, SprintLifecycle[]>();
+    for (const l of lifecycle) {
+      const arr = sprintsBy.get(l.project) ?? [];
+      arr.push({ number: Number(l.sprint), state: sprintState({
+        decisions: Number(l.decisions), not_started: Number(l.not_started),
+        open_prs: Number(l.open_prs), merged: Number(l.merged),
+      }) });
+      sprintsBy.set(l.project, arr);
+    }
     const hold = new Map(holds.map((h) => [h.project, h]));
     return rows.map((r) => {
       const budget = r.budget === null ? NaN : Number(r.budget);
@@ -106,7 +165,8 @@ export async function loadLaunchProgress(db: Sql, tenantId: string): Promise<Lau
       return {
         project: r.project,
         name: r.name,
-        sprints_approved: n.get(r.name) ?? 0,
+        sprints_approved: (sprintsBy.get(r.name) ?? []).length,
+        sprints: sprintsBy.get(r.name) ?? [],
         launch_mode: r.launch_mode === "off" ? "off" : "auto",
         extended: r.extended === "true",
         budget_usd: Number.isFinite(budget) ? budget : null,

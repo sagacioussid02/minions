@@ -75,7 +75,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
   const live = load("lib/queries.ts", {
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
-    "./activity-renderer": renderer, "./error-presentation": ep, "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
+    "./activity-renderer": renderer, "./error-presentation": ep, "./card-plan": load("lib/card-plan.ts"), "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
     "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
     "./settings": load("lib/settings.ts"), "./team": team,
   });

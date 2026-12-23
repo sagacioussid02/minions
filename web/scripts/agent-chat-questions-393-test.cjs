@@ -119,7 +119,11 @@ test("the rendered system prompt carries the section ahead of transcripts", () =
 // The live work section gives it the facts, ahead of crew prose.
 test("the live work section states open PRs, reviews and that unmerged work is not shipped", () => {
   const ctx = loadContext(null);
+  const NOW = Date.parse("2026-12-23T12:00:00Z");
   const section = ctx.workStateSection({
+    available: true,
+    readAt: "2026-12-23T12:00:00Z",
+    openPrCount: 1,
     openPrs: [
       {
         number: 5,
@@ -130,14 +134,53 @@ test("the live work section states open PRs, reviews and that unmerged work is n
         lastSyncedAt: null,
       },
     ],
+    sprintNumber: 2,
+    taskTotal: 3,
     tasksByStatus: { queued: 2, review: 1 },
+    openTaskCount: 3,
     openTasks: [{ title: "Fix countWords whitespace miscount", status: "queued" }],
-  });
+  }, NOW);
   assert.match(section, /PR #5 "feat: implement --top N flag" \(open, not merged\)/);
   assert.match(section, /GitHub review: changes requested/);
-  assert.match(section, /2 queued, 1 review/);
+  assert.match(section, /never read from GitHub \(may be out of date\)/);
+  assert.match(section, /Sprint 2 has 3 tasks: 2 queued, 1 review/);
+  assert.match(section, /1 of its 3 open tasks/);
   assert.match(section, /a bug fixed only in an unmerged PR is still broken/);
   assert.equal(ctx.workStateSection(null), null);
+});
+
+// Review of #602, finding 4: totals come from every row, samples say they
+// are samples, sync times are shown, and an unreadable state says so.
+test("the work section gives full totals and labels samples and sync age", () => {
+  const ctx = loadContext(null);
+  const NOW = Date.parse("2026-12-23T12:00:00Z");
+  const section = ctx.workStateSection({
+    available: true,
+    readAt: "2026-12-23T11:59:30Z",
+    openPrCount: 7,
+    openPrs: [
+      { number: 9, title: "a", ci: "success", crewReview: null, githubReview: null, lastSyncedAt: "2026-12-23T11:30:00Z" },
+      { number: 8, title: "b", ci: "failure", crewReview: null, githubReview: null, lastSyncedAt: "2026-12-22T01:00:00Z" },
+    ],
+    sprintNumber: 4,
+    taskTotal: 45,
+    tasksByStatus: { done: 20, queued: 25 },
+    openTaskCount: 25,
+    openTasks: Array.from({ length: 20 }, (_, i) => ({ title: `t${i}`, status: "queued" })),
+  }, NOW);
+  assert.match(section, /7 crew pull requests are open; the 2 newest are listed/);
+  assert.match(section, /Sprint 4 has 45 tasks: 20 done, 25 queued/);
+  assert.match(section, /8 of its 25 open tasks/);
+  assert.match(section, /last read from GitHub 30 minutes ago;?/);
+  assert.match(section, /last read from GitHub 35 hours ago \(may be out of date\)/);
+  assert.match(section, /These facts were read just now/);
+});
+
+test("an unreadable work state is said to be unavailable, not left out", () => {
+  const ctx = loadContext(null);
+  const section = ctx.workStateSection({ available: false, readAt: "2026-12-23T12:00:00Z" });
+  assert.match(section, /could not be read just now/);
+  assert.match(section, /say it is unavailable right now/);
 });
 
 test("the chat prompt carries the live work section", () => {

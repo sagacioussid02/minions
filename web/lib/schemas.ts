@@ -497,7 +497,16 @@ export const SprintCardSchema = z.object({
   // changes" review was invisible to the board) and since when the PR has
   // waited on a repair, for the stall line in card-plan.ts.
   gh_review_state: z.string().nullable().default(null),
-  repair_waiting_since: z.string().nullable().default(null),
+  gh_changes_requested_at: z.string().nullable().default(null),
+  gh_changes_requested_commit: z.string().nullable().default(null),
+  gh_head_sha: z.string().nullable().default(null),
+  gh_review_event_at: z.string().nullable().default(null),
+  last_synced_at: z.string().nullable().default(null),
+  crew_changes_requested_at: z.string().nullable().default(null),
+  repair: z
+    .object({ status: z.enum(["queued", "ran"]), at: z.string() })
+    .nullable()
+    .default(null),
   // Live crew indicator — populated when an `activity_log.crew_started` event
   // for this decision_id has no matching `crew_finished`/`crew_failed` within
   // the last 10 minutes. Tells the operator "this card is being worked on

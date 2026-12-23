@@ -39,11 +39,83 @@ test("launch position counts approved sprints, and says when launch is off or ov
 });
 
 test("the launch line is plain and never claims a sprint that has not started", () => {
-  // First-user test M3: one approved sprint is sprint 1, under way; not "sprint 2".
-  assert.match(lh.launchLine(row({ sprints_approved: 1 })), /Launch sprint 1 of 3 is under way; sprint 2 is planned when it ends/);
+  // First-user test M3: one approved sprint is sprint 1; not "sprint 2".
+  const one = (state) => row({ sprints_approved: 1, sprints: [{ number: 1, state }] });
+  assert.equal(lh.launchLine(one("running")), "Launch sprint 1 of 3 is under way. Sprint 2 has not been planned yet.");
   assert.match(lh.launchLine(row()), /sprint 1 of 3.*not been approved yet/);
   assert.match(lh.launchLine(row({ launch_mode: "off" })), /off/);
-  assert.match(lh.launchLine(row({ sprints_approved: 3 })), /finished/);
+});
+
+// Review of #602, finding 4: approval is not running, and running is not done.
+test("one approved sprint the crew never started says so", () => {
+  const line = lh.launchLine(row({ sprints_approved: 1, sprints: [{ number: 1, state: "approved" }] }));
+  assert.equal(line, "Launch sprint 1 of 3 is approved, and the crew has not started it yet. Sprint 2 has not been planned yet.");
+  assert.doesNotMatch(line, /under way/);
+});
+
+test("three approved sprints with nothing merged is not 'finished'", () => {
+  const sprints = [1, 2, 3].map((number) => ({ number, state: number === 3 ? "approved" : "running" }));
+  const line = lh.launchLine(row({ sprints_approved: 3, sprints }));
+  assert.doesNotMatch(line, /finished/i);
+  assert.equal(
+    line,
+    "All 3 launch sprints are approved, so launch planning has ended; none is done yet. Sprint 3 is approved, and the crew has not started it yet.",
+  );
+  const done = [1, 2, 3].map((number) => ({ number, state: "done" }));
+  assert.match(lh.launchLine(row({ sprints_approved: 3, sprints: done })), /^Launch finished: all 3 launch sprints are done and their work is merged/);
+});
+
+test("a sprint's state comes from its decisions and runs", () => {
+  assert.equal(lh.sprintState({ decisions: 2, not_started: 2, open_prs: 0, merged: 0 }), "approved");
+  assert.equal(lh.sprintState({ decisions: 2, not_started: 1, open_prs: 0, merged: 1 }), "running");
+  assert.equal(lh.sprintState({ decisions: 2, not_started: 0, open_prs: 1, merged: 1 }), "running");
+  assert.equal(lh.sprintState({ decisions: 2, not_started: 0, open_prs: 0, merged: 0 }), "idle");
+  assert.equal(lh.sprintState({ decisions: 2, not_started: 0, open_prs: 0, merged: 2 }), "done");
+});
+
+test("the progress read counts sprints by the planner's rule, in real SQL (PGlite)", async (t) => {
+  let PGlite;
+  try {
+    ({ PGlite } = require("@electric-sql/pglite"));
+  } catch {
+    t.skip("PGlite not installed");
+    return;
+  }
+  const db = new PGlite();
+  await db.exec(`
+    CREATE TABLE tenant_projects (tenant_id text, project text, manifest_json jsonb, created_at timestamptz DEFAULT now());
+    CREATE TABLE decisions (id uuid, tenant_id text, project text, status text, sprint_number int, type text, payload jsonb);
+    CREATE TABLE engineer_runs (decision_id text, tenant_id text, pr_url text, pr_state text);
+    CREATE TABLE activity_log (tenant_id text, project text, event text, payload jsonb, ts timestamptz);
+  `);
+  await db.query(`INSERT INTO tenant_projects (tenant_id, project, manifest_json) VALUES
+    ('t1', 'a', '{"name":"a","launch_eligible":"true"}'),
+    ('t1', 'b', '{"name":"b","launch_eligible":"true"}')`);
+  const d = (id, project, status, sprint, type = "sprint", summary = "Sprint") =>
+    db.query("INSERT INTO decisions VALUES ($1, 't1', $2, $3, $4, $5, $6)", [id, project, status, sprint, type, JSON.stringify({ summary })]);
+  // a: one approved sprint, never dispatched, split into two decisions.
+  await d("00000000-0000-4000-8000-000000000001", "a", "approved", 1);
+  await d("00000000-0000-4000-8000-000000000002", "a", "approved", 1);
+  await d("00000000-0000-4000-8000-000000000003", "a", "approved", 2, "dossier_merge");
+  await d("00000000-0000-4000-8000-000000000004", "a", "approved", 3, "sprint", "[DRY RUN] x");
+  // b: three approved sprints, work open, nothing merged.
+  for (const n of [1, 2, 3]) await d(`00000000-0000-4000-8000-00000000001${n}`, "b", n === 3 ? "approved" : "executed", n);
+  await db.query("INSERT INTO engineer_runs VALUES ('00000000-0000-4000-8000-000000000011', 't1', 'https://x/pull/1', 'open')");
+  await db.query("INSERT INTO engineer_runs VALUES ('00000000-0000-4000-8000-000000000012', 't1', 'https://x/pull/2', 'open')");
+  const tagged = async (strings, ...vals) => {
+    let text = strings[0];
+    for (let i = 1; i < strings.length; i++) text += `$${i}` + strings[i];
+    return (await db.query(text, vals)).rows;
+  };
+  const rows = await lh.loadLaunchProgress(tagged, "t1");
+  const a = rows.find((r) => r.project === "a");
+  const b = rows.find((r) => r.project === "b");
+  assert.equal(a.sprints_approved, 1, "a split sprint counts once; dossier merges and dry runs never");
+  assert.match(lh.launchLine(a), /is approved, and the crew has not started it yet/);
+  assert.equal(b.sprints_approved, 3);
+  assert.doesNotMatch(lh.launchLine(b), /finished/i);
+  assert.match(lh.launchLine(b), /none is done yet/);
+  await db.close();
 });
 
 const q = (over = {}) => ({

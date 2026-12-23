@@ -113,7 +113,7 @@ export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatCont
       // figures a persona may cite. Best-effort like the roster.
       listWaitingOperatorQuestions(project, MAX_OPERATOR_QUESTIONS).catch(() => null),
       // What is actually open, reviewed and done — read live, never from prose.
-      loadWorkState(project).catch(() => null),
+      loadWorkState(project).catch(() => ({ available: false as const, readAt: new Date().toISOString() })),
     ]);
 
   const dossierExcerpt = dossierMd ? truncateUtf8(dossierMd, MAX_DOSSIER_BYTES) : "";
@@ -187,33 +187,79 @@ const REVIEW_WORDS: Record<string, string> = {
  * not from crew notes, and placed before them so a claim in a transcript
  * ("the --top N flag is implemented and ready") cannot outrank it.
  */
-export function workStateSection(ws: WorkState | null): string | null {
+/** How long ago, in plain words, for the facts' read and sync times. */
+function agoWords(iso: string, nowMs: number): string {
+  const min = Math.floor((nowMs - Date.parse(iso)) / 60_000);
+  if (!Number.isFinite(min)) return "at an unknown time";
+  if (min < 2) return "just now";
+  if (min < 120) return `${min} minutes ago`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return `${h} hours ago`;
+  return `${Math.floor(h / 24)} days ago`;
+}
+
+/** A sync older than this is called stale in the work section. */
+const WORK_SYNC_STALE_HOURS = 6;
+
+export function workStateSection(ws: WorkState | null, nowMs: number = Date.now()): string | null {
   if (!ws) return null;
   const lines = ["# The project's work right now (live; these facts outrank any note below)", ""];
-  if (ws.openPrs.length === 0) {
+  if (!ws.available) {
+    // Never let a failed read fall back silently to older prose.
+    lines.push(
+      "The live work state could not be read just now. Do not describe the state of " +
+        "PRs, reviews or tasks from notes or transcripts; say it is unavailable right now.",
+    );
+    return lines.join("\n");
+  }
+  if (ws.openPrCount === 0) {
     lines.push("No crew pull request is open.");
   } else {
+    const shown = ws.openPrs.length;
+    lines.push(
+      shown < ws.openPrCount
+        ? `${ws.openPrCount} crew pull requests are open; the ${shown} newest are listed.`
+        : `${ws.openPrCount} crew pull request${ws.openPrCount === 1 ? " is" : "s are"} open.`,
+    );
     for (const pr of ws.openPrs) {
+      const synced = pr.lastSyncedAt && Number.isFinite(Date.parse(pr.lastSyncedAt)) ? pr.lastSyncedAt : null;
+      const stale = synced ? (nowMs - Date.parse(synced)) / 3_600_000 > WORK_SYNC_STALE_HOURS : true;
       const bits = [
         pr.ci ? `CI ${pr.ci}` : "CI unknown",
         pr.githubReview
           ? `GitHub review: ${REVIEW_WORDS[pr.githubReview] ?? pr.githubReview}`
           : "no GitHub review",
         pr.crewReview ? `crew review: ${pr.crewReview.replace(/_/g, " ")}` : null,
+        synced
+          ? `last read from GitHub ${agoWords(synced, nowMs)}${stale ? " (may be out of date)" : ""}`
+          : "never read from GitHub (may be out of date)",
       ].filter(Boolean);
       lines.push(`- PR #${pr.number ?? "?"} ${pr.title ? `"${pr.title}"` : ""} (open, not merged): ${bits.join("; ")}`);
     }
   }
-  const counts = Object.entries(ws.tasksByStatus)
-    .map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`)
-    .join(", ");
-  if (counts) lines.push("", `This sprint's tasks: ${counts}.`);
-  for (const t of ws.openTasks.slice(0, 8)) lines.push(`- ${t.title} (${t.status.replace(/_/g, " ")})`);
+  if (ws.sprintNumber === null) {
+    lines.push("", "No sprint tasks are recorded.");
+  } else {
+    const counts = Object.entries(ws.tasksByStatus)
+      .map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`)
+      .join(", ");
+    lines.push("", `Sprint ${ws.sprintNumber} has ${ws.taskTotal} task${ws.taskTotal === 1 ? "" : "s"}: ${counts}.`);
+    const listed = Math.min(ws.openTasks.length, 8);
+    if (listed > 0) {
+      lines.push(
+        listed < ws.openTaskCount
+          ? `${listed} of its ${ws.openTaskCount} open tasks:`
+          : `Its open task${ws.openTaskCount === 1 ? "" : "s"}:`,
+      );
+    }
+    for (const t of ws.openTasks.slice(0, 8)) lines.push(`- ${t.title} (${t.status.replace(/_/g, " ")})`);
+  }
   lines.push(
     "",
-    "Work in an open PR is not on the default branch yet: a bug fixed only in an " +
+    `These facts were read ${agoWords(ws.readAt, nowMs)}. ` +
+      "Work in an open PR is not on the default branch yet: a bug fixed only in an " +
       "unmerged PR is still broken for users. A PR with changes requested is not " +
-      "ready. If the owner asked for changes on GitHub, say so and say what the " +
+      "ready. If a reviewer asked for changes on GitHub, say so and say what the " +
       "crew is doing about it. If these facts do not answer the question, say you " +
       "do not know rather than guess.",
   );

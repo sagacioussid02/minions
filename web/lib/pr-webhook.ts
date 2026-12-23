@@ -76,64 +76,75 @@ export async function applyPrStateUpdate(db: Sql, update: PrStateUpdate): Promis
 }
 
 /**
- * A submitted review (first-user test M3/B3). The owner's "Request changes"
- * reached HQ only through the hourly PR sync, so for up to an hour HQ said
- * "No review yet" and the board blamed "a crew reviewer". A decisive review
- * now lands on the run at once; the sync still reconciles every reviewer's
- * latest review, so one reviewer's approval cannot hide another's request.
+ * A review event is a hint, never a fact (review of #602).
+ *
+ * One delivery cannot say what a PR's review state is: deliveries arrive
+ * late, twice or out of order, a reviewer reverses themselves, another
+ * reviewer may still be asking for changes, a review can be dismissed, and
+ * a new head moves the question. So a delivery writes no review state. It
+ * records that a review event arrived (`gh_review_event_at`, display only:
+ * "a new review is being read") and pulls the tenant's PR sync forward. The
+ * sync reads the whole review list from GitHub and replays it in order
+ * (src/minions/review_state.py), and only that writes `gh_review_state`,
+ * which is what the repair queue acts on.
  */
 export type PullRequestReviewEvent = {
   action?: string;
   installation?: { id?: number };
-  review?: { state?: string; submitted_at?: string | null; user?: { type?: string } };
   pull_request?: { html_url?: string };
 };
 
-export type ReviewStateUpdate = {
-  installationId: number;
-  prUrl: string;
-  reviewState: "changes_requested" | "approved";
-  submittedAt: string | null;
-};
+export type ReviewHint = { installationId: number; prUrl: string };
 
-export function reviewUpdateFromEvent(event: PullRequestReviewEvent): ReviewStateUpdate | null {
-  if (event.action !== "submitted") return null;
-  const state = (event.review?.state ?? "").toLowerCase();
-  if (state !== "changes_requested" && state !== "approved") return null;
-  // The crew's own bot reviews are the crew's verdicts, tracked elsewhere.
-  if ((event.review?.user?.type ?? "").toLowerCase() === "bot") return null;
+const REVIEW_ACTIONS = new Set(["submitted", "dismissed", "edited"]);
+
+export function reviewHintFromEvent(event: PullRequestReviewEvent): ReviewHint | null {
+  if (!event.action || !REVIEW_ACTIONS.has(event.action)) return null;
   const prUrl = event.pull_request?.html_url;
   const installationId = event.installation?.id;
   if (!prUrl || typeof installationId !== "number") return null;
-  return {
-    installationId,
-    prUrl,
-    reviewState: state,
-    submittedAt: event.review?.submitted_at ?? null,
-  };
+  return { installationId, prUrl };
+}
+
+/** Pins src/minions/jobs/models.py pr_sync_key. */
+export function prSyncKey(tenantId: string): string {
+  return `${tenantId}:pr_sync`;
 }
 
 /**
- * Write a decisive review onto the runs tracking the PR. A request for
- * changes always lands; an approval never overwrites a standing request
- * (another reviewer may still be asking): the sync settles that.
+ * Stamp the hint on the runs tracking the PR and bring each owning tenant's
+ * PR sync forward to now. Idempotent: a replayed delivery re-stamps the hint
+ * and finds the sync already due. Returns the tenants whose sync was asked for.
  */
-export async function applyReviewUpdate(db: Sql, update: ReviewStateUpdate): Promise<number> {
+export type WriterStamp = { writer_fleet: string | null; writer_commit: string | null; writer_db: string | null };
+
+export async function applyReviewHint(
+  db: Sql,
+  hint: ReviewHint,
+  stamp: WriterStamp = { writer_fleet: null, writer_commit: null, writer_db: null },
+): Promise<string[]> {
   const rows = (await db`
     UPDATE engineer_runs er
-    SET payload = er.payload || jsonb_build_object(
-      'gh_review_state', ${update.reviewState}::text,
-      'gh_review_submitted_at', ${update.submittedAt}::timestamptz
-    )
-    WHERE er.pr_url = ${update.prUrl}
-      AND (${update.reviewState} = 'changes_requested'
-           OR COALESCE(er.payload->>'gh_review_state', '') <> 'changes_requested')
+    SET payload = er.payload || jsonb_build_object('gh_review_event_at', NOW())
+    WHERE er.pr_url = ${hint.prUrl}
       AND er.tenant_id IN (
         SELECT gi.tenant_id
         FROM tenant_github_installations gi
-        WHERE gi.installation_id = ${update.installationId}
+        WHERE gi.installation_id = ${hint.installationId}
       )
-    RETURNING er.decision_id
-  `) as Array<{ decision_id: string }>;
-  return rows.length;
+    RETURNING er.tenant_id::text AS tenant_id
+  `) as Array<{ tenant_id: string }>;
+  const tenants = [...new Set(rows.map((r) => r.tenant_id))];
+  for (const tenantId of tenants) {
+    await db`
+      INSERT INTO jobs (tenant_id, project, kind, dedupe_key, payload, run_at,
+                        writer_fleet, writer_commit, writer_db)
+      VALUES (${tenantId}::uuid, NULL, 'pr_sync', ${prSyncKey(tenantId)}, '{}'::jsonb, NOW(),
+              ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
+      ON CONFLICT (dedupe_key)
+        WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')
+        DO UPDATE SET run_at = LEAST(jobs.run_at, NOW())
+    `;
+  }
+  return tenants;
 }

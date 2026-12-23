@@ -384,60 +384,118 @@ export type WorkStatePr = {
   githubReview: string | null;
   lastSyncedAt: string | null;
 };
-export type WorkState = {
-  openPrs: WorkStatePr[];
-  tasksByStatus: Record<string, number>;
-  openTasks: Array<{ title: string; status: string }>;
-};
+/**
+ * Counts are taken over every row before any sample is cut (review of #602:
+ * counting after LIMIT turned a 45-task sprint into "20 tasks"). A failed
+ * read is reported as unavailable, never as an empty project.
+ */
+export type WorkState =
+  | { available: false; readAt: string }
+  | {
+      available: true;
+      readAt: string;
+      /** Distinct open PRs, by PR URL. */
+      openPrCount: number;
+      /** A sample of at most WORK_STATE_PR_SAMPLE of them, newest first. */
+      openPrs: WorkStatePr[];
+      /** The newest sprint that has tasks, or null when there are none. */
+      sprintNumber: number | null;
+      taskTotal: number;
+      tasksByStatus: Record<string, number>;
+      openTaskCount: number;
+      /** A sample of at most WORK_STATE_TASK_SAMPLE open tasks. */
+      openTasks: Array<{ title: string; status: string }>;
+    };
+
+export const WORK_STATE_PR_SAMPLE = 5;
+export const WORK_STATE_TASK_SAMPLE = 20;
+const CLOSED_TASK = ["done", "cancelled"];
 
 export async function loadWorkState(project: string | null): Promise<WorkState | null> {
   if (!project) return null;
-  const s = sql();
-  const tid = await getTenantId();
-  const prs = (await s`
-    SELECT (payload->>'pr_number')::int AS number,
-           payload->>'pr_title' AS title,
-           COALESCE(payload->>'gh_check_conclusion', payload->>'ci_conclusion') AS ci,
-           payload->>'review_status' AS crew_review,
-           payload->>'gh_review_state' AS github_review,
-           payload->>'last_synced_at' AS last_synced_at
-    FROM engineer_runs
-    WHERE tenant_id = ${tid} AND project = ${project}
-      AND pr_url IS NOT NULL AND (pr_state IS NULL OR pr_state = 'open')
-    ORDER BY completed_at DESC
-    LIMIT 5
-  `) as Array<{
-    number: number | null;
-    title: string | null;
-    ci: string | null;
-    crew_review: string | null;
-    github_review: string | null;
-    last_synced_at: string | null;
-  }>;
-  const tasks = (await s`
-    SELECT title, status
-    FROM tasks
-    WHERE tenant_id = ${tid} AND project = ${project}
-      AND sprint_number = (
-        SELECT MAX(sprint_number) FROM tasks WHERE tenant_id = ${tid} AND project = ${project}
+  const readAt = new Date().toISOString();
+  try {
+    const s = sql();
+    const tid = await getTenantId();
+    // One row per PR (a re-saved or repair run must not count twice), and
+    // repair rows never stand for a PR of their own.
+    const prRows = (await s`
+      WITH open_prs AS (
+        SELECT DISTINCT ON (pr_url)
+               pr_url,
+               completed_at,
+               (payload->>'pr_number')::int AS number,
+               payload->>'pr_title' AS title,
+               COALESCE(payload->>'gh_check_conclusion', payload->>'ci_conclusion') AS ci,
+               payload->>'review_status' AS crew_review,
+               payload->>'gh_review_state' AS github_review,
+               payload->>'last_synced_at' AS last_synced_at
+        FROM engineer_runs
+        WHERE tenant_id = ${tid} AND project = ${project}
+          AND pr_url IS NOT NULL AND (pr_state IS NULL OR pr_state = 'open')
+          AND COALESCE(payload->>'repair_of_decision_id', '') = ''
+        ORDER BY pr_url, completed_at DESC
       )
-    ORDER BY created_at
-    LIMIT 20
-  `) as Array<{ title: string; status: string }>;
-  const tasksByStatus: Record<string, number> = {};
-  for (const t of tasks) tasksByStatus[t.status] = (tasksByStatus[t.status] ?? 0) + 1;
-  return {
-    openPrs: prs.map((p) => ({
-      number: p.number,
-      title: p.title,
-      ci: p.ci,
-      crewReview: p.crew_review,
-      githubReview: p.github_review,
-      lastSyncedAt: p.last_synced_at,
-    })),
-    tasksByStatus,
-    openTasks: tasks
-      .filter((t) => t.status !== "done" && t.status !== "cancelled")
-      .map((t) => ({ title: t.title, status: t.status })),
-  };
+      SELECT *, COUNT(*) OVER () AS total
+      FROM open_prs
+      ORDER BY completed_at DESC
+      LIMIT ${WORK_STATE_PR_SAMPLE}
+    `) as Array<{
+      number: number | null;
+      title: string | null;
+      ci: string | null;
+      crew_review: string | null;
+      github_review: string | null;
+      last_synced_at: string | null;
+      total: number | string;
+    }>;
+    const sprint = (await s`
+      SELECT MAX(sprint_number) AS n FROM tasks WHERE tenant_id = ${tid} AND project = ${project}
+    `) as Array<{ n: number | null }>;
+    const sprintNumber = sprint[0]?.n ?? null;
+    const counts = (sprintNumber === null
+      ? []
+      : await s`
+          SELECT status, COUNT(*) AS n
+          FROM tasks
+          WHERE tenant_id = ${tid} AND project = ${project} AND sprint_number = ${sprintNumber}
+          GROUP BY status
+        `) as Array<{ status: string; n: number | string }>;
+    const openTasks = (sprintNumber === null
+      ? []
+      : await s`
+          SELECT title, status
+          FROM tasks
+          WHERE tenant_id = ${tid} AND project = ${project} AND sprint_number = ${sprintNumber}
+            AND status NOT IN ('done', 'cancelled')
+          ORDER BY created_at
+          LIMIT ${WORK_STATE_TASK_SAMPLE}
+        `) as Array<{ title: string; status: string }>;
+    const tasksByStatus: Record<string, number> = {};
+    for (const c of counts) tasksByStatus[c.status] = Number(c.n);
+    const taskTotal = Object.values(tasksByStatus).reduce((a, n) => a + n, 0);
+    const openTaskCount = Object.entries(tasksByStatus)
+      .filter(([k]) => !CLOSED_TASK.includes(k))
+      .reduce((a, [, n]) => a + n, 0);
+    return {
+      available: true,
+      readAt,
+      openPrCount: prRows.length ? Number(prRows[0].total) : 0,
+      openPrs: prRows.map((p) => ({
+        number: p.number,
+        title: p.title,
+        ci: p.ci,
+        crewReview: p.crew_review,
+        githubReview: p.github_review,
+        lastSyncedAt: p.last_synced_at,
+      })),
+      sprintNumber,
+      taskTotal,
+      tasksByStatus,
+      openTaskCount,
+      openTasks,
+    };
+  } catch {
+    return { available: false, readAt };
+  }
 }

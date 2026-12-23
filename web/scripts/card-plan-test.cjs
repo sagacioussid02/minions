@@ -104,36 +104,122 @@ test("a no-CI PR is counted as 'no CI configured', not 'waiting on CI' (#318)", 
   assert.match(line, /1 with no CI configured/);
 });
 
-// First-user test B3: the owner's own GitHub review, and a repair that never came.
-test("an owner's GitHub change request is named as theirs, not a crew reviewer's", () => {
-  const p = cp.cardPlan(
-    card({ review_status: "not_started", gh_review_state: "changes_requested", repair_waiting_since: fresh }),
-    NOW,
-  );
+// First-user test B3, and the review of #602: one readiness rule, neutral
+// wording, and a clock and queue claim backed by recorded facts.
+test("review of #602: green CI in Review with a standing GitHub request is being fixed, not ready", () => {
+  // The exact combination from the review: open PR, column review, CI
+  // success, GitHub changes_requested, crew approved.
+  const c = card({
+    column: "review", ci_conclusion: "success", review_status: "crew_approved",
+    gh_review_state: "changes_requested", gh_changes_requested_at: fresh,
+  });
+  assert.equal(cp.prReadiness(c), "changes_requested");
+  const b = cp.openPrBreakdown([c]);
+  assert.equal(b.readyToMerge, 0);
+  assert.equal(b.beingFixed, 1);
+  const p = cp.cardPlan(c, NOW);
   assert.equal(p.who, "crew");
-  assert.match(p.line, /You asked for changes on GitHub/);
-  assert.doesNotMatch(p.line, /A crew reviewer/);
+  assert.match(p.line, /asked for changes/);
+  assert.doesNotMatch(p.line, /Waiting for a merge/);
 });
 
-test("a changes-requested PR with no fix for hours says the repair stalled", () => {
+test("a crew request for changes also outranks green CI in Review", () => {
+  const c = card({ column: "review", ci_conclusion: "success", review_status: "changes_requested" });
+  assert.equal(cp.prReadiness(c), "changes_requested");
+  assert.equal(cp.openPrBreakdown([c]).readyToMerge, 0);
+});
+
+test("green CI in Review with nothing standing is the only ready-to-merge case", () => {
+  const ready = card({ column: "review", ci_conclusion: "success", review_status: "crew_approved", gh_review_state: "approved" });
+  assert.equal(cp.prReadiness(ready), "ready_to_merge");
+  assert.equal(cp.cardPlan(ready, NOW).line, "CI is green. Waiting for a merge.");
+  assert.equal(cp.openPrBreakdown([ready]).readyToMerge, 1);
+  // The card line and the breakdown agree for every combination.
+  for (const ci of [null, "none", "pending", "success", "failure"]) {
+    for (const gh of [null, "approved", "changes_requested", "commented"]) {
+      for (const rs of ["reviewing", "crew_approved", "changes_requested"]) {
+        for (const column of ["review", "in_progress"]) {
+          const c = card({ column, ci_conclusion: ci, gh_review_state: gh, review_status: rs });
+          const readyLine = cp.cardPlan(c, NOW).line === "CI is green. Waiting for a merge.";
+          assert.equal(cp.openPrBreakdown([c]).readyToMerge === 1, readyLine, JSON.stringify({ ci, gh, rs, column }));
+        }
+      }
+    }
+  }
+});
+
+test("a GitHub change request is credited to a reviewer on GitHub, never to 'you'", () => {
   const p = cp.cardPlan(
-    card({ review_status: "changes_requested", gh_review_state: "changes_requested", repair_waiting_since: "2026-12-16T07:00:00Z" }),
+    card({ review_status: "not_started", gh_review_state: "changes_requested", gh_changes_requested_at: fresh }),
     NOW,
   );
-  assert.match(p.line, /no fix has been pushed in 5 hours/);
-  assert.match(p.line, /stalled/);
+  assert.match(p.line, /A reviewer on GitHub asked for changes 2 hours ago/);
+  assert.doesNotMatch(p.line, /\bYou\b|\byou\b/);
+});
+
+test("the stall clock starts at the standing request, not at the run's age", () => {
+  // A one-minute-old request on a day-old PR is not stalled (review finding 3).
+  const p = cp.cardPlan(
+    card({ gh_review_state: "changes_requested", gh_changes_requested_at: "2026-12-16T11:59:00Z", last_followup_at: "2026-12-15T09:00:00Z" }),
+    NOW,
+  );
+  assert.doesNotMatch(p.line, /stalled/);
+  assert.match(p.line, /less than an hour ago/);
+  assert.doesNotMatch(p.line, /in \d+ hours ago/);
+});
+
+test("a request standing for hours with no queue receipt says the repair stalled", () => {
+  const p = cp.cardPlan(
+    card({ review_status: "changes_requested", crew_changes_requested_at: "2026-12-16T07:00:00Z" }),
+    NOW,
+  );
+  assert.match(p.line, /A crew reviewer asked for changes 5 hours ago, and no fix has been queued or pushed since/);
   assert.doesNotMatch(p.line, /Nothing is needed from you/);
 });
 
-test("a fresh change request does not cry stall", () => {
-  const p = cp.cardPlan(card({ review_status: "changes_requested", repair_waiting_since: fresh }), NOW);
-  assert.doesNotMatch(p.line, /stalled/);
-  assert.match(p.line, /An engineer is queued to push a fix/);
+test("'queued' needs the repair queue's own record", () => {
+  const without = cp.cardPlan(card({ review_status: "changes_requested", crew_changes_requested_at: fresh }), NOW);
+  assert.doesNotMatch(without.line, /was queued/);
+  assert.match(without.line, /No fix is queued yet/);
+  const queued = cp.cardPlan(
+    card({ review_status: "changes_requested", crew_changes_requested_at: "2026-12-16T07:00:00Z", repair: { status: "queued", at: "2026-12-16T07:30:00Z" } }),
+    NOW,
+  );
+  assert.match(queued.line, /A fix for the crew was queued 4 hours ago and has not run yet/);
+  // A repair record older than the standing request is for an earlier round.
+  const old = cp.cardPlan(
+    card({ review_status: "changes_requested", crew_changes_requested_at: "2026-12-16T07:00:00Z", repair: { status: "ran", at: "2026-12-15T07:00:00Z" } }),
+    NOW,
+  );
+  assert.match(old.line, /stalled/);
 });
 
-test("the breakdown counts an owner's change request as being fixed", () => {
-  const b = cp.openPrBreakdown([
-    card({ review_status: "not_started", gh_review_state: "changes_requested" }),
-  ]);
-  assert.equal(b.beingFixed, 1);
+test("an unrecorded request time is said plainly, not guessed", () => {
+  const p = cp.cardPlan(card({ review_status: "changes_requested" }), NOW);
+  assert.match(p.line, /HQ has no record of when/);
+});
+
+test("a fix pushed after the GitHub request waits on the reviewer", () => {
+  const p = cp.cardPlan(
+    card({
+      gh_review_state: "changes_requested", gh_changes_requested_at: "2026-12-16T07:00:00Z",
+      gh_changes_requested_commit: "aaa111", gh_head_sha: "bbb222",
+    }),
+    NOW,
+  );
+  assert.match(p.line, /A fix has been pushed since, and the reviewer has not looked at it yet/);
+  assert.doesNotMatch(p.line, /stalled/);
+});
+
+test("a review event newer than the last sync is flagged as not yet read", () => {
+  const p = cp.cardPlan(
+    card({ column: "review", ci_conclusion: "success", gh_review_event_at: "2026-12-16T11:50:00Z", last_synced_at: "2026-12-16T11:00:00Z" }),
+    NOW,
+  );
+  assert.match(p.staleNote, /A new review arrived on GitHub and HQ has not read it yet/);
+  const synced = cp.cardPlan(
+    card({ column: "review", ci_conclusion: "success", gh_review_event_at: "2026-12-16T11:00:00Z", last_synced_at: "2026-12-16T11:50:00Z" }),
+    NOW,
+  );
+  assert.equal(synced.staleNote, null);
 });

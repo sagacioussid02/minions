@@ -2,11 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { sql } from "@/lib/db";
 import { getGithubAppConfig } from "@/lib/github-app-config";
+import { writerStamp } from "@/lib/writer-stamp";
 import {
   applyPrStateUpdate,
-  applyReviewUpdate,
+  applyReviewHint,
   prStateUpdateFromEvent,
-  reviewUpdateFromEvent,
+  reviewHintFromEvent,
   type PullRequestEvent,
   type PullRequestReviewEvent,
 } from "@/lib/pr-webhook";
@@ -73,10 +74,11 @@ export async function POST(req: NextRequest) {
   }
 
   if (event === "pull_request_review") {
-    const update = reviewUpdateFromEvent(payload as PullRequestReviewEvent);
-    if (update) {
-      const updated = await applyReviewUpdate(sql(), update);
-      return NextResponse.json({ ok: true, updated });
+    // A hint only: it brings the canonical PR sync forward (review of #602).
+    const hint = reviewHintFromEvent(payload as PullRequestReviewEvent);
+    if (hint) {
+      const tenants = await applyReviewHint(sql(), hint, writerStamp());
+      return NextResponse.json({ ok: true, sync_requested: tenants.length });
     }
   }
 
