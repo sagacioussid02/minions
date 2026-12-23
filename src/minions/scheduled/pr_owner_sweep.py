@@ -154,6 +154,14 @@ def _is_owner_actionable(record: EngineerRunRecord) -> bool:
         return False
     if record.dry_run or record.skipped:
         return False
+    # An in-place repair's own run row is a commit on the original PR; the
+    # original row is the one to act on (first-user test B3).
+    if record.repair_of_decision_id is not None:
+        return False
+    # Tenant PRs are repaired by the tenant pr_review job
+    # (fix_decision.queue_tenant_repairs). This sweep is the founder's.
+    if record.tenant_id is not None:
+        return False
     return record.pr_state not in ("merged", "closed")
 
 

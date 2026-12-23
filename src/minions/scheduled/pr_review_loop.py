@@ -175,7 +175,13 @@ _LLM_CONTEXT: dict[tuple[str, str], list[Any]] = {}
 
 
 def _is_open(record: EngineerRunRecord) -> bool:
-    return record.pr_state in (None, "open") and record.pr_number is not None
+    # An in-place repair's run row shares the original PR's number; the
+    # original row owns the review (first-user test B3).
+    return (
+        record.pr_state in (None, "open")
+        and record.pr_number is not None
+        and record.repair_of_decision_id is None
+    )
 
 
 def _default_reviewers(
@@ -834,8 +840,19 @@ def run_pr_review_loop(
     settings_store: Any = None,
     design_answerer: DesignAnswerer | None = None,
     learning_store: Any = None,
+    in_place_dispatch: Literal["owner_sweep", "fix_decision"] = "owner_sweep",
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
+
+    ``in_place_dispatch`` names who repairs a changes-requested PR. The
+    founder default, ``"owner_sweep"``, keeps the round counter and the
+    "addressing in place" comment here (the owner sweep dispatches). The
+    tenant review job passes ``"fix_decision"``: the review loop then only
+    reviews, and ``fix_decision.queue_tenant_repairs`` files the repair,
+    counts the round and posts what it actually queued. Before, the tenant
+    path posted "the owner sweep will re-dispatch the original engineer
+    shortly" although no tenant job ever ran the owner sweep, so a PR with
+    changes requested sat untouched (first-user test B3).
 
     When ``api_key`` is provided AND no ``review_builder`` override is
     supplied, reviewers run LLM-driven via ``crews.pr_reviewer.run_pr_review``
@@ -1101,7 +1118,15 @@ def run_pr_review_loop(
                         held = held_scopes(questions_store)
 
                 _advance_review_status(record)
-                if record.review_status == "crew_approved" and record.reviewed_head_sha is None:
+                # A verdict covers one head. Stamping it on changes_requested
+                # too (not only on approval) is what lets the head-moved
+                # reset above re-review a repaired branch: before, a PR whose
+                # crew asked for changes kept that verdict forever, whatever
+                # was pushed after it (first-user test B3).
+                if (
+                    record.review_status in ("crew_approved", "changes_requested")
+                    and record.reviewed_head_sha is None
+                ):
                     record.reviewed_head_sha = head_sha
 
                 fix_decision_id: str | None = None  # legacy field; always None post-PR-2
@@ -1115,7 +1140,8 @@ def run_pr_review_loop(
                 # the engineer in-place. At MAX_REVIEW_ROUNDS_PER_PR, escalate
                 # to the operator via a Question Record.
                 if (
-                    record.review_status == "changes_requested"
+                    in_place_dispatch == "owner_sweep"
+                    and record.review_status == "changes_requested"
                     and record.escalated_question_id is None
                     and _engineer_advanced_since_response(record)
                 ):
