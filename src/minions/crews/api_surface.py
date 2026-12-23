@@ -236,9 +236,7 @@ def _py_signature(node: object) -> PySignature:
     )
 
 
-def py_exports(
-    content: str, *, package_init: bool = False
-) -> dict[str, PySignature | None] | None:
+def py_exports(content: str, *, package_init: bool = False) -> dict[str, PySignature | None] | None:
     """Public top-level names of a Python module: functions (with their
     signature), classes and ``__all__`` names (signature None).
 

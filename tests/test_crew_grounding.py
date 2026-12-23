@@ -45,14 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 '''
 
-PR5_CLI = '''import sys
+PR5_CLI = """import sys
 from tally.counter import countWords, word_frequencies
 
 
 def main():
     path = sys.argv[1]
     print(f"Total words in {path}: {countWords(open(path).read())}")
-'''
+"""
 
 GOOD_CLI = BASE_CLI.replace(
     "def main(argv: list[str] | None = None) -> int:",
@@ -208,7 +208,7 @@ def test_dossier_readings_include_ci_and_source_contents(tmp_path: Path) -> None
 
     (tmp_path / ".github" / "workflows").mkdir(parents=True)
     (tmp_path / ".github" / "workflows" / "ci.yml").write_text(
-        'jobs:\n  test:\n    steps:\n      - uses: actions/setup-python@v5\n'
+        "jobs:\n  test:\n    steps:\n      - uses: actions/setup-python@v5\n"
         '        with:\n          python-version: "3.12"\n'
     )
     (tmp_path / "src" / "tally").mkdir(parents=True)
