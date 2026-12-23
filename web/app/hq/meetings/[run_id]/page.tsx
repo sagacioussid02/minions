@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
 import { getMeeting } from "@/lib/queries";
 import { LiveMeeting } from "@/components/meetings/LiveMeeting";
 
@@ -19,11 +18,8 @@ export default async function MeetingPage({
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 border-b border-[var(--line)] px-6 py-2 text-xs">
         <div className="flex items-center gap-3">
-          <Link href="/hq" className="font-mono text-sm tracking-tight text-[var(--accent)]">
-            ⌬ minions
-          </Link>
           <Link
             href="/hq/meetings"
             className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -35,8 +31,7 @@ export default async function MeetingPage({
             {run_id.slice(0, 8)}
           </span>
         </div>
-        <HeartbeatDot />
-      </header>
+      </nav>
       <main className="flex-1 overflow-y-auto p-6">
         <LiveMeeting initial={meeting} threeDHref={`/hq/meetings/${run_id}/3d`} />
       </main>

@@ -1,0 +1,232 @@
+import Link from "next/link";
+import { LocalTime } from "@/components/time/LocalTime";
+import {
+  tenantRunSpend,
+  tenantSpendSnapshot,
+  type TenantRunSpendGroup,
+  type TenantRunSpendLine,
+} from "@/lib/runs";
+import { stateLabel, type RunRow } from "@/lib/run-view";
+import { getTenantId } from "@/lib/tenant";
+
+export const dynamic = "force-dynamic";
+export const metadata = { title: "Spend detail" };
+
+// The runs table's closed kind set (migration 0046), owner-worded. There
+// is no "scrum" kind — the page shows the kind a run was recorded with.
+const KIND_LABELS: Record<string, string> = {
+  job: "Job",
+  analysis: "Analysis",
+  plan: "Planning",
+  direction: "Direction",
+  sprint_task: "Engineer task",
+  pr: "Pull request",
+  review: "Review",
+  merge: "Merge",
+  summary: "Summary",
+  other: "Other",
+};
+
+const money = (n: number): string => `$${n.toFixed(2)}`;
+
+const UNATTRIBUTED = "__unattributed";
+const groupKey = (g: TenantRunSpendGroup): string => g.project ?? UNATTRIBUTED;
+const groupName = (g: TenantRunSpendGroup): string => g.project ?? "Unattributed";
+
+/**
+ * Spend detail (#563): the Home spend card's totals, drilled down to the
+ * runs that consumed them — per project, most expensive first, with the
+ * PR each run produced when it has one. Same ledger as the card
+ * (tenantSpendSnapshot), so the parts below sum to its totals; spend
+ * with no run recorded shows as Unattributed.
+ */
+export default async function SpendDetailPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ project?: string }>;
+}) {
+  const sp = await searchParams;
+  const tid = await getTenantId();
+  const [snapshot, detail] = await Promise.all([
+    tenantSpendSnapshot(tid),
+    tenantRunSpend(tid),
+  ]);
+  const limits = new Map(
+    snapshot.sandbox_limits.map((l) => [l.project, l.limit_usd]),
+  );
+  const selected = sp.project
+    ? detail.groups.filter((g) => groupKey(g) === sp.project)
+    : detail.groups;
+
+  return (
+    <main className="min-h-screen p-4">
+      <div className="mx-auto max-w-5xl space-y-4">
+        <section>
+          <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">
+            Spend detail
+          </h1>
+          <p className="text-sm text-[var(--text-muted)]">
+            {money(snapshot.lifetime_usd)} recorded all-time ·{" "}
+            {money(snapshot.week_to_date_usd)} this week. Every run that
+            consumed money, most expensive first — the runs below sum to
+            these totals. Spend with no run recorded is grouped as
+            Unattributed.
+          </p>
+        </section>
+
+        {detail.groups.length > 1 && (
+          <nav className="flex flex-wrap gap-2 text-sm">
+            <FilterLink
+              href="/hq/spend"
+              label="All projects"
+              active={!sp.project}
+            />
+            {detail.groups.map((g) => (
+              <FilterLink
+                key={groupKey(g)}
+                href={`/hq/spend?project=${encodeURIComponent(groupKey(g))}`}
+                label={groupName(g)}
+                active={sp.project === groupKey(g)}
+              />
+            ))}
+          </nav>
+        )}
+
+        {detail.groups.length === 0 ? (
+          <p className="text-sm text-[var(--text-secondary)]">
+            No cost data recorded yet.
+          </p>
+        ) : selected.length > 1 ? (
+          // Compactness: independent project groups sit two-up on wide
+          // screens instead of one long stacked column. A single selected
+          // group keeps the full width below.
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            {selected.map((g) => (
+              <GroupSection key={groupKey(g)} group={g} limit={limits.get(g.project ?? "")} />
+            ))}
+          </div>
+        ) : (
+          selected.map((g) => (
+            <GroupSection key={groupKey(g)} group={g} limit={limits.get(g.project ?? "")} />
+          ))
+        )}
+      </div>
+    </main>
+  );
+}
+
+function FilterLink({
+  href,
+  label,
+  active,
+}: {
+  href: string;
+  label: string;
+  active: boolean;
+}) {
+  return (
+    <Link
+      href={href}
+      className={
+        active
+          ? "rounded-full border border-[var(--accent)] px-3 py-1 text-[var(--accent)]"
+          : "rounded-full border border-[var(--line)] px-3 py-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+      }
+    >
+      {label}
+    </Link>
+  );
+}
+
+function GroupSection({
+  group,
+  limit,
+}: {
+  group: TenantRunSpendGroup;
+  limit: number | undefined;
+}) {
+  return (
+    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3">
+        <h2 className="text-base font-semibold text-[var(--text-primary)]">
+          {groupName(group)}
+        </h2>
+        <div className="text-sm tabular-nums text-[var(--text-secondary)]">
+          {money(group.total_usd)} recorded
+          {limit !== undefined &&
+            ` of ${money(limit)} lifetime sandbox limit`}
+        </div>
+      </div>
+      {group.runs.length === 0 && group.unattributed_usd <= 0 ? (
+        <p className="text-sm text-[var(--text-muted)]">No spend recorded.</p>
+      ) : (
+        <ul className="divide-y divide-[var(--line)]">
+          {group.runs.map((line) => (
+            <RunLine key={line.run_id} line={line} />
+          ))}
+          {group.unattributed_usd > 0 && (
+            <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
+              <span className="text-[var(--text-secondary)]">
+                Unattributed (no run recorded)
+              </span>
+              <span className="ml-auto tabular-nums text-[var(--text-primary)]">
+                {money(group.unattributed_usd)}
+              </span>
+            </li>
+          )}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function RunLine({ line }: { line: TenantRunSpendLine }) {
+  return (
+    <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
+      <span className="w-36 shrink-0 text-xs text-[var(--text-muted)]">
+        {line.at ? <LocalTime iso={line.at} /> : "unknown time"}
+      </span>
+      <span className="w-28 shrink-0 text-xs uppercase tracking-wide text-[var(--text-muted)]">
+        {line.kind ? (KIND_LABELS[line.kind] ?? line.kind) : "—"}
+      </span>
+      <span className="min-w-0 flex-1">
+        <Link
+          href={`/hq/runs/${line.run_id}`}
+          className="text-[var(--text-primary)] hover:underline"
+        >
+          {line.title || "Untitled run"}
+        </Link>
+        {line.state && (
+          <span className="ml-2 text-xs text-[var(--text-muted)]">
+            {stateLabel(line.state as RunRow["state"])}
+          </span>
+        )}
+        {line.pr_url ? (
+          <span className="ml-2 text-xs">
+            <a
+              href={line.pr_url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[var(--accent)] hover:underline"
+            >
+              PR #{line.pr_number ?? "?"}
+            </a>
+            {line.pr_state && (
+              <span className="ml-1 text-[var(--text-muted)]">
+                · {line.pr_state}
+              </span>
+            )}
+          </span>
+        ) : line.pr_number ? (
+          <span className="ml-2 text-xs text-[var(--text-muted)]">
+            PR #{line.pr_number}
+            {line.pr_state && ` · ${line.pr_state}`}
+          </span>
+        ) : null}
+      </span>
+      <span className="ml-auto tabular-nums text-[var(--text-primary)]">
+        {money(line.cost_usd)}
+      </span>
+    </li>
+  );
+}

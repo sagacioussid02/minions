@@ -277,6 +277,9 @@ def test_native_anthropic_call_records_actual_usage(monkeypatch, _isolated_log_p
     from minions.models.roles import ModelTier
 
     llm = llm_for_tier(ModelTier.SONNET, api_key="test")
+    # With provider failover (#225) the agent's LLM wraps the native Anthropic
+    # one; the native call, and so its usage event, happens in the primary.
+    native = llm.steps[0].llm if hasattr(llm, "steps") else llm
     response = Message(
         id="test",
         type="message",
@@ -292,7 +295,7 @@ def test_native_anthropic_call_records_actual_usage(monkeypatch, _isolated_log_p
         ),
     )
     monkeypatch.setattr(
-        llm,
+        native,
         "_get_sync_client",
         lambda: SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response)),
     )

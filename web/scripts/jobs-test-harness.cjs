@@ -59,6 +59,13 @@ function loadJobs({ dispatched = true, env = {} } = {}) {
           return dispatched;
         },
       },
+      "./writer-stamp": {
+        writerStamp: () => ({
+          writer_fleet: "web",
+          writer_commit: "test-commit",
+          writer_db: "test-endpoint/test-db",
+        }),
+      },
     },
     { process: { env } },
   );

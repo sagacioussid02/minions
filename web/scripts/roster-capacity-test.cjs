@@ -26,7 +26,7 @@ test("roster and team capacity summaries count seats consistently", () => {
   const rosterCapacity = load("lib/roster-capacity.ts");
   const pools = load("lib/pools.ts");
   const agents = [
-    { role: "manager", seats: 1, project: "hello-minions", in_flight: false, status: "available" },
+    { role: "manager", seats: 1, project: "demo-site", in_flight: false, status: "available" },
     { role: "engineer", seats: 2, project: null, in_flight: false, status: "available" },
     { role: "intern", seats: 1, project: null, in_flight: true, status: "running" },
     { role: "qa_engineer", seats: 1, project: null, in_flight: false, status: "blocked" },

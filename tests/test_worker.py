@@ -93,7 +93,7 @@ def test_each_kind_runs_its_handler_inside_the_tenant_scope() -> None:
 
     assert {k for k, _ in seen} == set(JobKind)
     assert all(scope == str(A) for _, scope in seen)
-    assert report.count("succeeded") == 4
+    assert report.count("succeeded") == len(JobKind)
     assert connection._active_tenant.get() is None
 
 
@@ -143,7 +143,7 @@ def test_the_time_budget_stops_claiming() -> None:
     store = FakeJobStore()
     for name in ("a", "b"):
         store.enqueue(_job(project=name))
-    ticks = iter([0.0, 0.0, 99.0, 99.0])
+    ticks = iter([0.0, 0.0, 0.0, 0.0, 99.0, 99.0])
     report = run_worker_once(
         _deps(store, {JobKind.SCRUM: lambda j: None}, monotonic=lambda: next(ticks)),
         worker_id="w",
@@ -319,10 +319,10 @@ def _outcome(status: str, error: str | None = None, decision_id: str | None = No
 
 
 def test_planning_passes_the_compound_key_and_job_id() -> None:
-    job = _job(JobKind.WEEKLY_PLANNING, project="hello-minions")
+    job = _job(JobKind.WEEKLY_PLANNING, project="demo-site")
     handler, calls = _planning(SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")]))
     assert handler(job) == "submitted proposal d1"
-    assert calls == [([f"{A}:hello-minions"], str(job.id))]
+    assert calls == [([f"{A}:demo-site"], str(job.id))]
 
 
 def test_a_planning_error_outcome_fails_the_job() -> None:
@@ -344,10 +344,85 @@ def test_planning_is_skipped_while_a_proposal_is_pending() -> None:
     assert calls == []
 
 
+def test_first_planning_defers_while_initial_analysis_is_active() -> None:
+    calls: list[tuple[list[str], str]] = []
+
+    def run(projects: list[str], source_job_id: str) -> Any:
+        calls.append((projects, source_job_id))
+        return SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")])
+
+    handler = make_planning_handler(
+        run_planning=run,
+        pending_proposal=lambda t, p: None,
+        already_planned=lambda job_id: False,
+        initial_analysis_pending=lambda t, p: True,
+    )
+    with pytest.raises(JobDeferredError, match="initial repo analysis"):
+        handler(_job(JobKind.WEEKLY_PLANNING))
+    assert calls == []
+
+
 def test_a_retry_does_not_plan_twice() -> None:
     handler, calls = _planning(planned=True)
     assert "already planned" in (handler(_job(JobKind.WEEKLY_PLANNING)) or "")
     assert calls == []
+
+
+# ---- planning lock (#399: the pending guard is check-then-act) ----------------
+
+
+def _lock_stub(events: list[str], *, acquired: bool) -> Any:
+    @contextmanager
+    def lock(tenant_id: UUID) -> Iterator[bool]:
+        events.append(f"lock:{tenant_id}")
+        try:
+            yield acquired
+        finally:
+            events.append("unlock")
+
+    return lock
+
+
+def test_planning_defers_when_another_planning_pass_holds_the_lock() -> None:
+    # Parallel workers are by design (dispatcher.yml); without the lock two
+    # planning passes both pass the pending guard and mint two proposals.
+    events: list[str] = []
+    calls: list[tuple[list[str], str]] = []
+
+    def run(projects: list[str], source_job_id: str) -> Any:
+        calls.append((projects, source_job_id))
+        return SimpleNamespace(outcomes=[_outcome("submitted", decision_id="d1")])
+
+    handler = make_planning_handler(
+        run_planning=run,
+        pending_proposal=lambda t, p: events.append("pending") or None,  # type: ignore[func-returns-value]
+        already_planned=lambda job_id: False,
+        lock=_lock_stub(events, acquired=False),
+    )
+    with pytest.raises(JobDeferredError, match="planning pass"):
+        handler(_job(JobKind.WEEKLY_PLANNING, project="demo-site"))
+    assert calls == []
+    # The guard is not even consulted outside the lock.
+    assert events == [f"lock:{A}", "unlock"]
+
+
+def test_planning_checks_pending_inside_the_lock() -> None:
+    events: list[str] = []
+
+    def pending(t: UUID, p: str) -> int | None:
+        events.append("pending")
+        return None
+
+    handler = make_planning_handler(
+        run_planning=lambda projects, job_id: SimpleNamespace(
+            outcomes=[_outcome("submitted", decision_id="d1")]
+        ),
+        pending_proposal=pending,
+        already_planned=lambda job_id: False,
+        lock=_lock_stub(events, acquired=True),
+    )
+    assert handler(_job(JobKind.WEEKLY_PLANNING, project="demo-site")) == "submitted proposal d1"
+    assert events == [f"lock:{A}", "pending", "unlock"]
 
 
 def test_planning_for_a_missing_project_fails() -> None:
@@ -472,9 +547,42 @@ def test_two_execute_jobs_for_one_tenant_never_run_together() -> None:
 # ---- pr sync handler -----------------------------------------------------------------
 
 
-def test_pr_sync_reports_its_counts() -> None:
-    handler = make_pr_sync_handler(sync=lambda t: SimpleNamespace(changed=2, errors=1))
-    assert handler(_job(JobKind.PR_SYNC, project=None)) == "synced: 2 changed, 1 errors"
+def _sync_outcome(error: str | None = None, *, changed: bool = False, n: int = 1) -> Any:
+    return SimpleNamespace(
+        project="demo-site",
+        pr_url=f"https://github.com/o/r/pull/{n}",
+        error=error,
+        changed=changed,
+    )
+
+
+def test_a_clean_pr_sync_succeeds_with_its_counts() -> None:
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(outcomes=[_sync_outcome(changed=True), _sync_outcome(n=2)])
+    )
+    assert handler(_job(JobKind.PR_SYNC, project=None)) == "synced 2 PRs: 1 changed"
+
+
+def test_a_pr_sync_with_errors_fails_and_names_them() -> None:
+    """#233: "succeeded with 23 errors" must never happen again."""
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(
+            outcomes=[_sync_outcome(changed=True), _sync_outcome("GitHub 502", n=3)]
+        )
+    )
+    with pytest.raises(
+        JobFailedError,
+        match=r"1 of 2 PRs could not be synced: https://github.com/o/r/pull/3: GitHub 502",
+    ):
+        handler(_job(JobKind.PR_SYNC, project=None))
+
+
+def test_a_pr_sync_error_list_is_capped() -> None:
+    handler = make_pr_sync_handler(
+        sync=lambda t: SimpleNamespace(outcomes=[_sync_outcome("boom", n=i) for i in range(23)])
+    )
+    with pytest.raises(JobFailedError, match=r"23 of 23 PRs .* \(\+18 more\)$"):
+        handler(_job(JobKind.PR_SYNC, project=None))
 
 
 # ---- CLI -----------------------------------------------------------------------------
@@ -512,3 +620,131 @@ def test_the_worker_applies_migrations_before_any_job(monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert order == ["migrate", "schedule"]
     assert "Worker t" in result.output
+
+
+def test_a_submitted_proposal_with_a_failed_notification_says_so() -> None:
+    """#226: the job succeeds (the proposal exists) but its outcome is loud."""
+    handler, _ = _planning(
+        SimpleNamespace(
+            outcomes=[
+                SimpleNamespace(
+                    status="submitted",
+                    decision_id="d1",
+                    error="owner notification FAILED: Connection unexpectedly closed",
+                )
+            ]
+        )
+    )
+    assert handler(_job(JobKind.WEEKLY_PLANNING)) == (
+        "submitted proposal d1; owner notification FAILED: Connection unexpectedly closed"
+    )
+
+
+def test_site_check_success_is_quiet_but_its_failure_is_not() -> None:
+    # A site_sentry tick runs every 10 minutes; "done" rows would bury rituals (#262).
+    store = FakeJobStore()
+    activity: list[ActivityEntry] = []
+    store.enqueue(_job(JobKind.SITE_SENTRY))
+    run_worker_once(
+        _deps(store, {JobKind.SITE_SENTRY: lambda j: "1 checks ok"}, activity=activity),
+        worker_id="w",
+    )
+    assert _only(store).status is JobStatus.SUCCEEDED
+    assert _only(store).outcome == "1 checks ok"
+    assert activity == []
+
+    def boom(_: Job) -> str:
+        raise RuntimeError("probe crashed")
+
+    store2 = FakeJobStore()
+    store2.enqueue(_job(JobKind.SITE_SENTRY, max_attempts=1))
+    run_worker_once(_deps(store2, {JobKind.SITE_SENTRY: boom}, activity=activity), worker_id="w")
+    assert [e.event for e in activity] == ["job_dead"]
+
+
+def test_job_events_carry_duration_and_actions_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_RUN_ID", "4242")
+    store = FakeJobStore()
+    store.enqueue(_job())
+    activity: list[ActivityEntry] = []
+    run_worker_once(
+        _deps(store, {JobKind.SCRUM: lambda _j: "ok"}, activity=activity), worker_id="w"
+    )
+    ev = next(a for a in activity if a.event == "job_succeeded")
+    assert ev.extra is not None
+    assert ev.extra["actions_run_id"] == "4242"
+    assert isinstance(ev.extra["duration_seconds"], float)
+
+
+# ---- #410: a guardrail-blocked engineer run is not a success ---------------------
+
+
+def _blocked_report(*statuses: str) -> Any:
+    """Like ``_execute_report``; a ``blocked`` entry is a crew skip that opened no PR."""
+    outcomes = [
+        SimpleNamespace(
+            status="skipped" if s == "blocked" else s,
+            project="p",
+            reason="claim check failed twice; no PR opened: CI file missing"
+            if s == "blocked"
+            else f"{s} reason",
+            blocked=s == "blocked",
+        )
+        for s in statuses
+    ]
+    return SimpleNamespace(
+        outcomes=outcomes,
+        executed=statuses.count("executed"),
+        skipped=statuses.count("blocked") + statuses.count("skipped"),
+        throttled=statuses.count("throttled"),
+    )
+
+
+def test_an_all_blocked_engineer_run_is_not_a_success() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("blocked"),
+        lock=lambda t: _lock(True),
+    )
+    with pytest.raises(JobFailedError, match="no PR opened: p: claim check failed twice.*unblock"):
+        handler(_job(JobKind.EXECUTE_APPROVED, project=None))
+
+
+def test_a_blocked_engineer_run_goes_dead_on_the_first_try() -> None:
+    store = FakeJobStore()
+    activity: list[ActivityEntry] = []
+    store.enqueue(_job(JobKind.EXECUTE_APPROVED, project=None))
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("blocked"),
+        lock=lambda t: _lock(True),
+    )
+    deps = _deps(store, {JobKind.EXECUTE_APPROVED: handler}, activity=activity)
+    run_worker_once(deps, worker_id="w")
+    job = _only(store)
+    assert job.status is JobStatus.DEAD
+    assert job.attempts == 1
+    assert "claim check failed twice" in (job.last_error or "")
+    assert [e.event for e in activity] == ["job_dead"]
+
+
+def test_a_benign_skip_alone_still_succeeds() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("skipped"),
+        lock=lambda t: _lock(True),
+    )
+    assert handler(_job(JobKind.EXECUTE_APPROVED, project=None)) == (
+        "executed 0, skipped 1, throttled 0"
+    )
+
+
+def test_a_blocked_task_next_to_a_shipped_one_is_reported_in_the_outcome() -> None:
+    handler = make_execute_handler(
+        tenant_projects=lambda t: ["p"],
+        execute=lambda p: _blocked_report("executed", "blocked"),
+        lock=lambda t: _lock(True),
+    )
+    out = handler(_job(JobKind.EXECUTE_APPROVED, project=None))
+    assert out is not None
+    assert out.startswith("executed 1, skipped 1, throttled 0, blocked 1")

@@ -1,3 +1,4 @@
+
 name: Minions cron (shared)
 
 # Reusable workflow called by daily.yml / weekly.yml / friday.yml.
@@ -34,7 +35,15 @@ on:
         required: true
       MINIONS_DATABASE_URL:
         required: true
+      MINIONS_OWNER_EMAIL:
+        required: false
       CLERK_SECRET_KEY:
+        required: false
+      # LLM failover keys (#225, config/llm_failover.json). Optional: a step
+      # without its key is skipped.
+      MINIONS_SECRET_OPENROUTER_API_KEY:
+        required: false
+      MINIONS_SECRET_GEMINI_API_KEY:
         required: false
 
 permissions:
@@ -57,7 +66,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -79,6 +88,12 @@ jobs:
           LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
           MINIONS_NOTIFIER: gmail
           MINIONS_SECRET_GMAIL_APP_PASSWORD: ${{ secrets.MINIONS_SECRET_GMAIL_APP_PASSWORD }}
+          # Operator emails (incidents, watchdog). The repo's portfolio.yaml
+          # owner is a placeholder, so the real address comes from a secret.
+          MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
+          # The founder's own workspace: its questions go to the operator
+          # address above, every other workspace's to its own owner.
+          MINIONS_FOUNDER_TENANT_ID: ${{ secrets.MINIONS_FOUNDER_TENANT_ID }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}
@@ -87,6 +102,17 @@ jobs:
           # Resolves tenant approval-email recipients (src/minions/notify/clerk_users.py).
           # Optional: unset just means tenant decisions fall back to manifest.owner.
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          # LLM failover (#225): steps 2 and 4 of the provider cascade.
+          MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
+          MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew initiative kill switch (#337): set the repo variable to "off".
+          MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
+          # Principal Engineer architecture suggestions (leadership-kpis D4): a dry run
+          # unless the repo variable is "on"; "off" or unset stops them.
+          MINIONS_PE_SUGGESTIONS: ${{ vars.MINIONS_PE_SUGGESTIONS }}
+          MINIONS_EXPECTED_DB_IDENTITY: ${{ vars.MINIONS_EXPECTED_DB_IDENTITY }}
+          MINIONS_ENFORCE_SOURCE_OF_TRUTH: ${{ vars.MINIONS_ENFORCE_SOURCE_OF_TRUTH }}
+          MINIONS_EXECUTION_ROLE: ${{ vars.MINIONS_EXECUTION_ROLE }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {

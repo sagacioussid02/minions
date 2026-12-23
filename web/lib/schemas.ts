@@ -37,6 +37,11 @@ export const AgentStateSchema = z.object({
       ts: z.string().datetime(),
       event: z.string(),
       sentence: z.string(),
+      // #335: the finding / next step / error, and how many rows the line
+      // stands for (check-ins fold together). Optional for older snapshots.
+      detail: z.string().nullable().optional(),
+      count: z.number().int().positive().optional(),
+      decision_label: z.string().nullable().optional(),
       decision_id: z.string().nullable(),
       decision_summary: z.string().nullable(),
       pr_url: z.string().nullable(),
@@ -124,6 +129,11 @@ export const ActivityEventSchema = z.object({
   run_id: z.string().nullable(),
   error: z.string().nullable(),
   payload: z.record(z.string(), z.unknown()).nullable(),
+  // RCA-2 R4: for job_dead/job_retrying rows, when a later job of the same
+  // kind and project first succeeded (the #415 recovery rule) — the row is
+  // history, not a current failure. Absent on producers that don't compute
+  // it (lib/queries.ts listRecentEvents does).
+  recovered_at: z.string().datetime().nullable().optional(),
 });
 export type ActivityEvent = z.infer<typeof ActivityEventSchema>;
 
@@ -133,8 +143,13 @@ export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
   lifetime_usd: z.number(),
-  week_cap_usd: z.number(),
-  fraction_of_week_cap: z.number(),
+  // RCA-3 S1: spend no per-project line covers, shown as its own
+  // "Unattributed" line so the displayed parts sum to lifetime_usd.
+  unattributed_usd: z.number(),
+  // PR 5 task 5: null = no manifest budget set (honest absence; the
+  // env/hardcoded weekly-cap fallbacks are gone).
+  week_cap_usd: z.number().nullable(),
+  fraction_of_week_cap: z.number().nullable(),
   sandbox_limits: z.array(z.object({
     project: z.string(),
     limit_usd: z.number(),
@@ -150,14 +165,45 @@ export const QuestionSchema = z.object({
   project: z.string(),
   asker_role: z.string(),
   asker_agent_id: z.string(),
+  // project-direction C: the asker's roster name, why they ask, and what the
+  // crew assumes without an answer. Optional: old rows and other readers lack them.
+  asker_display_name: z.string().nullable().optional(),
   target_role: z.string(),
   question: z.string(),
   context: z.string().nullable(),
+  why: z.string().nullable().optional(),
+  default_answer: z.string().nullable().optional(),
+  // project-direction B3: a direction meeting's question; its default becomes
+  // an assumption at the deadline instead of a PO decision.
+  direction_id: z.string().nullable().optional(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
-  status: z.enum(["open", "answered", "escalated", "cancelled"]),
+  // PR 5 task 4: the reference (repo + number) stored on the question,
+  // and the CURRENT live view resolved at read from the owning records
+  // — never a fact copied into the question's payload. When the
+  // reference can't be resolved, related_reference_unavailable says so
+  // explicitly instead of the display falling back to a stale copy.
+  related_pr_repo: z.string().nullable().optional(),
+  related_pr_number: z.number().nullable().optional(),
+  related_pr_state: z.string().nullable().optional(),
+  related_pr_title: z.string().nullable().optional(),
+  related_decision_status: z.string().nullable().optional(),
+  related_reference_unavailable: z.boolean().optional(),
+  status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
+  // question-deadlines D1: the clock, set once the PO asks the owner.
+  decide_at: z.string().datetime().nullable().optional(),
+  risk: z.enum(["low", "medium", "high"]).nullable().optional(),
+  authority: z.enum(["po", "cto", "owner"]).nullable().optional(),
+  dropped_reason: z.string().nullable().optional(),
+  // D5, D5b: the crew's decision (answering overrides it) and the CTO's note.
+  decision: z.string().nullable().optional(),
+  decided_by: z.string().nullable().optional(),
+  recommendation: z.string().nullable().optional(),
+  // D7: how many reminders went out, and the judged meeting's record.
+  nudges_sent: z.number().optional(),
+  meeting_run_id: z.string().nullable().optional(),
 });
 export type Question = z.infer<typeof QuestionSchema>;
 
@@ -178,6 +224,21 @@ export const HeroEventSchema = z
     deep_link_href: z.string().nullable(),
     deep_link_label: z.string().nullable(),
     avatar_seed: z.string(),
+    // Set for an incident, for the founder only (lib/incident-brief.ts).
+    incident: z
+      .object({
+        title: z.string(),
+        state: z.string(),
+        tone: z.enum(["danger", "warn", "ok"]),
+        needsYou: z.boolean(),
+        when: z.string(),
+        affected: z.string(),
+        owner: z.string(),
+        next: z.string(),
+        action: z.object({ label: z.string(), href: z.string() }).nullable(),
+        raw: z.string(),
+      })
+      .optional(),
   })
   .nullable();
 export type HeroEvent = z.infer<typeof HeroEventSchema>;
@@ -214,13 +275,19 @@ export const SprintReviewStatusSchema = z.enum([
   "merged",
   "superseded",
   "closed",
+  // #260: a proposal the owner rejected, or one that expired unanswered.
+  // Closed states: listed under "Show unshipped", never on the default board.
+  "rejected",
+  "timed_out",
 ]);
 export type SprintReviewStatus = z.infer<typeof SprintReviewStatusSchema>;
 
 export const SprintReviewerSchema = z.object({
   role: z.string(),
   label: z.string(),
-  status: z.enum(["waiting", "reviewing", "approved", "changes_requested", "blocked"]),
+  // "not_run": the PR reached a terminal state before this reviewer acted, so
+  // there is no result to show (never "approved" by default).
+  status: z.enum(["waiting", "reviewing", "approved", "changes_requested", "blocked", "not_run"]),
   detail: z.string(),
 });
 export type SprintReviewer = z.infer<typeof SprintReviewerSchema>;
@@ -235,6 +302,16 @@ export type PlanItem = {
   estimated_effort: "xs" | "s" | "m" | "l" | "xl";
   suggested_owner_role: string | null;
   subtasks: PlanItem[];
+  // War Room mode (#178): the item's relation to the declared outcome.
+  war_room_priority: "p0" | "p1" | "p2" | null;
+  // Provenance (#347 Phase 2): the planner's stamp — "instruction" when
+  // the item directly carries out the owner's standing guidance, "crew"
+  // when the crew proposed it. null = the plan predates the stamp; the UI
+  // shows no tag rather than guessing.
+  origin: "instruction" | "crew" | null;
+  // Project direction (project-direction B5): the milestone the item serves;
+  // null = off-roadmap, or a plan made before any direction existed.
+  milestone: string | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -244,6 +321,24 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
     estimated_effort: z.enum(["xs", "s", "m", "l", "xl"]).optional().default("m"),
     suggested_owner_role: z.string().nullable().optional().transform((v) => v ?? null),
     subtasks: z.array(PlanItemSchema).optional().default([]),
+    war_room_priority: z
+      .enum(["p0", "p1", "p2"])
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => v ?? null),
+    origin: z
+      .enum(["instruction", "crew"])
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => v ?? null),
+    milestone: z
+      .string()
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => (v && v.trim() ? v.trim() : null)),
   }),
 );
 
@@ -258,6 +353,18 @@ export const StructuredSprintPlanSchema = z.object({
   // Meeting minutes from the multi-voice debate (Phase A). Empty list
   // for legacy / fallback paths.
   discussion: z.array(z.string()).optional().default([]),
+  // The direction version the plan was made against; null = none existed,
+  // so "off-roadmap" means nothing for this plan.
+  direction_version: z.number().nullable().optional().catch(null).transform((v) => v ?? null),
+  // ten-sprint-plan D6: where the goal came from (null: the crew wrote it),
+  // and the direction milestone the sprint serves ("" when none).
+  goal_source: z
+    .enum(["owner", "confirmed", "unconfirmed"])
+    .nullable()
+    .optional()
+    .catch(null)
+    .transform((v) => v ?? null),
+  milestone: z.string().optional().catch("").transform((v) => v ?? ""),
 });
 export type StructuredSprintPlan = z.infer<typeof StructuredSprintPlanSchema>;
 
@@ -314,6 +421,13 @@ export type AgentMemory = z.infer<typeof AgentMemorySchema>;
 export const SprintCardSchema = z.object({
   decision_id: z.string(),
   project: z.string(),
+  // The Decision's own status and when the owner resolved it (#293): with
+  // pr_state these are the card's only state sources — no cached label.
+  decision_status: z.string(),
+  resolved_at: z.string().datetime().nullable(),
+  // The reason recorded when the Decision was rejected or timed out (#260).
+  resolved_reason: z.string().nullable(),
+  pr_state: z.string().nullable(),
   column: SprintColumnSchema,
   type: z.string(),
   risk: z.enum(["low", "medium", "high"]),
@@ -332,7 +446,26 @@ export const SprintCardSchema = z.object({
   pr_url: z.string().nullable(),
   pr_number: z.number().nullable(),
   ci_conclusion: z.string().nullable(),
+  // When the PR sweep last looked at CI for this PR. Old means the status above is old.
+  ci_checked_at: z.string().nullable().default(null),
   age_minutes: z.number(),
+  // Set when the owner could not be notified of this pending proposal (#226):
+  // the card says so, because the owner may only find it by looking.
+  notification_error: z.string().nullable().default(null),
+  // Why the last PR sync couldn't refresh this card's PR (#233): its state may
+  // be stale, so the card says so instead of looking current.
+  sync_error: z.string().nullable().default(null),
+  // The latest execute job this Decision's approval queued (#227): the card
+  // shows what the engineer run is waiting on, from the queue itself.
+  execution_job: z
+    .object({
+      status: z.enum(["pending", "running", "succeeded", "dead"]),
+      run_at: z.string(),
+      attempts: z.number(),
+      last_error: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
   // Outcome of the tenant engineer-run dispatch made at approval time
   // (#197). Null for the founder and for approvals made before it existed.
   engineer_dispatch: z
@@ -360,6 +493,20 @@ export const SprintCardSchema = z.object({
   operator_comment_posted: z.boolean(),
   merge_blocked_reason: z.string().nullable(),
   human_handoff_posted_at: z.string().datetime().nullable(),
+  // GitHub's own review state (first-user test B3: the owner's "Request
+  // changes" review was invisible to the board) and since when the PR has
+  // waited on a repair, for the stall line in card-plan.ts.
+  gh_review_state: z.string().nullable().default(null),
+  gh_changes_requested_at: z.string().nullable().default(null),
+  gh_changes_requested_commit: z.string().nullable().default(null),
+  gh_head_sha: z.string().nullable().default(null),
+  gh_review_event_at: z.string().nullable().default(null),
+  last_synced_at: z.string().nullable().default(null),
+  crew_changes_requested_at: z.string().nullable().default(null),
+  repair: z
+    .object({ status: z.enum(["queued", "ran"]), at: z.string() })
+    .nullable()
+    .default(null),
   // Live crew indicator — populated when an `activity_log.crew_started` event
   // for this decision_id has no matching `crew_finished`/`crew_failed` within
   // the last 10 minutes. Tells the operator "this card is being worked on
@@ -531,13 +678,32 @@ export const HeadlineCountersSchema = z.object({
   pending_approvals: z.number(),
   agents_active_5min: z.number(),
   queued_fixes: z.number(),
+  /** When each PR merged in the last 30 days, one entry per PR (ISO). */
+  merged_at: z.array(z.string()),
 });
 export type HeadlineCounters = z.infer<typeof HeadlineCountersSchema>;
 
 // ---------- Site Sentry ----------
 
+// A check's site incident (#532): Site Sentry files crew work when a
+// check fails twice in a row and resolves it when the check passes
+// twice in a row. null when the check has no incident on record.
+export const SiteIncidentSchema = z.object({
+  state: z.enum(["open", "resolved"]),
+  opened_at: z.string(),
+  resolved_at: z.string().nullable(),
+  decision_id: z.string().nullable(),
+});
+export type SiteIncident = z.infer<typeof SiteIncidentSchema>;
+
 export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
+  // Display label from the manifest declaration ("Guest auth"); null → path.
+  name: z.string().nullable(),
+  // verified: latest sample passed. failing: latest sample failed.
+  // unverified: declared in the manifest but no sample yet (#309) — its own
+  // state, never folded into green and never shown as a failure.
+  state: z.enum(["verified", "failing", "unverified"]),
   ok: z.boolean(),
   status_code: z.number().nullable(),
   latency_ms: z.number().nullable(),
@@ -549,6 +715,7 @@ export const SiteHealthCheckSchema = z.object({
   p99_ms_24h: z.number(),
   uptime_24h: z.number(),
   samples_24h: z.number(),
+  incident: SiteIncidentSchema.nullable(),
 });
 export type SiteHealthCheck = z.infer<typeof SiteHealthCheckSchema>;
 

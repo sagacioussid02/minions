@@ -12,6 +12,7 @@ const DISPATCH_REPO = "sagacioussid02/minions";
 export async function dispatchTenantWorkflow(
   workflow: string,
   inputs: Record<string, string>,
+  repo: string = DISPATCH_REPO,
 ): Promise<boolean> {
   const token = process.env.MINIONS_ACTIONS_DISPATCH_TOKEN;
   if (!token) {
@@ -20,7 +21,7 @@ export async function dispatchTenantWorkflow(
   }
   try {
     const res = await fetch(
-      `https://api.github.com/repos/${DISPATCH_REPO}/actions/workflows/${workflow}/dispatches`,
+      `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
       {
         method: "POST",
         headers: {

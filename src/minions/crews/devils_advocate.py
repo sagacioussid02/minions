@@ -141,7 +141,10 @@ def critique(
         portfolio=portfolio,
         cadence="v0_frugal",
     )
-    da = make_crewai_agent(da_min, api_key=api_key)
+    from minions.crew_context.runtime import for_run
+
+    with for_run(decision.project):  # a shared seat; it reads this project's context
+        da = make_crewai_agent(da_min, api_key=api_key)
 
     description = textwrap.dedent(
         f"""\

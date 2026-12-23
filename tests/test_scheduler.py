@@ -17,6 +17,7 @@ from minions.jobs import Job, JobKind, JobStatus, ritual_key
 from minions.jobs.fake import FakeJobStore
 from minions.models.manifest import Manifest
 from minions.scheduled.scheduler import (
+    ANALYSIS_WAITING_REASON,
     SCHEDULER_SOURCE,
     ProjectInput,
     SchedulerInputs,
@@ -238,6 +239,63 @@ def test_after_approval_the_next_planning_is_one_interval_later() -> None:
     assert planning.run_at == approved + H
 
 
+# ---- first planning follows analysis, not the dossier decision (#541) -------
+
+
+def test_first_planning_waits_on_active_initial_analysis() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(store, _inputs(_project()), NOW)
+    assert _active(store, JobKind.WEEKLY_PLANNING) == []
+    assert [o.reason for o in report.outcomes if o.action == "blocked"] == [ANALYSIS_WAITING_REASON]
+    assert len(_active(store, JobKind.SCRUM)) == 1
+
+
+def test_analysis_refresh_does_not_change_established_cadence() -> None:
+    store = FakeJobStore()
+    planned = NOW - timedelta(minutes=30)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=planned))
+    _finish(store, JobKind.WEEKLY_PLANNING, planned)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(
+        store, _inputs(_project(ever_proposed=True, planning_cadence_hours=1)), NOW
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == planned + H
+    assert not [o for o in report.outcomes if o.action == "blocked"]
+
+
+def test_first_planning_does_not_bypass_retry_backoff() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    planned = store.enqueue(
+        Job(
+            tenant_id=A,
+            project="p",
+            kind=JobKind.WEEKLY_PLANNING,
+            run_at=NOW,
+            payload={"source": SCHEDULER_SOURCE},
+        )
+    )
+    assert store.claim_due(worker_id="w", now=NOW)[0].id == planned.id
+    retry = store.fail(planned.id, "transient provider failure", now=NOW, worker_id="w")
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.id == retry.id and active.run_at == retry.run_at > NOW
+
+
+def test_first_planning_no_proposal_uses_cadence_after_attempt() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
+    _finish(store, JobKind.WEEKLY_PLANNING, NOW)
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.run_at == NOW + timedelta(days=7)
+
+
 # ---- onboarding (A12) ----------------------------------------------------------
 
 
@@ -350,3 +408,77 @@ def test_the_founder_is_never_scheduled() -> None:
     store = FakeJobStore()
     materialize_jobs(store, SchedulerInputs(), NOW)
     assert store.all() == []
+
+
+def test_pr_review_is_materialized_with_pr_sync_and_never_without_open_prs() -> None:
+    store = FakeJobStore()
+    materialize_jobs(store, _inputs(tenants=[TenantInput(tenant_id=A, unmerged_runs=1)]), NOW)
+    assert len(_active(store, JobKind.PR_REVIEW, None)) == 1
+    store2 = FakeJobStore()
+    materialize_jobs(store2, _inputs(tenants=[TenantInput(tenant_id=B)]), NOW)
+    assert _active(store2, JobKind.PR_REVIEW, None) == []
+
+
+# ---- #389: a pending proposal gets a periodic re-check ---------------------------
+
+
+def test_a_pending_proposal_schedules_a_proposal_check() -> None:
+    from minions.jobs.fake import FakeJobStore
+    from minions.scheduled.scheduler import (
+        ProjectInput,
+        SchedulerInputs,
+        TenantInput,
+        materialize_jobs,
+    )
+
+    tid = UUID(int=7)
+    now = datetime(2026, 12, 17, tzinfo=UTC)
+
+    def kinds(pending: int | None) -> list[str]:
+        store = FakeJobStore()
+        inputs = SchedulerInputs(
+            projects=[
+                ProjectInput(
+                    tenant_id=tid, project="p", created_at=now, pending_proposal_sprint=pending
+                )
+            ],
+            tenants=[TenantInput(tenant_id=tid)],
+        )
+        materialize_jobs(store, inputs, now)
+        return sorted(j.kind.value for j in store.all())
+
+    assert "proposal_check" in kinds(3)
+    assert "proposal_check" not in kinds(None)
+
+
+# ---- project-direction A2: "what changed" is rewritten after new merges --------
+
+
+def test_a_merge_newer_than_the_summary_queues_one_rewrite() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H, summary_through_at=NOW - 5 * H)
+    materialize_jobs(store, _inputs(p), NOW)
+    materialize_jobs(store, _inputs(p), NOW)  # idempotent: a burst still makes one job
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW
+
+
+def test_no_rewrite_when_the_summary_covers_the_newest_merge_or_nothing_merged() -> None:
+    store = FakeJobStore()
+    materialize_jobs(
+        store, _inputs(_project(newest_merge_at=NOW - H, summary_through_at=NOW - H)), NOW
+    )
+    materialize_jobs(store, _inputs(_project(project="q")), NOW)
+    assert not [j for j in store.all() if j.kind == JobKind.PROGRESS_SUMMARY]
+
+
+def test_rewrites_are_at_most_every_six_hours() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H)
+    materialize_jobs(store, _inputs(p), NOW)
+    _finish(store, JobKind.PROGRESS_SUMMARY, NOW)
+    later = NOW + H
+    newer = _project(newest_merge_at=later, summary_through_at=NOW - H)
+    materialize_jobs(store, _inputs(newer), later)
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW + 6 * H

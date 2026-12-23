@@ -153,7 +153,8 @@ def test_a_tenant_scoped_session_sees_only_its_own_jobs(store: object) -> None:
 
 
 def test_a_scoped_store_reads_only_its_tenant(store: object) -> None:
-    """The handlers' path: tenant_scope sets the GUC on every connection."""
+    """The handlers' path: tenant_scope switches into the RLS role (#224), so
+    even a read for another tenant's id returns nothing."""
     from minions.db.connection import tenant_scope
     from minions.jobs.store_postgres import PostgresJobStore
 
@@ -161,10 +162,9 @@ def test_a_scoped_store_reads_only_its_tenant(store: object) -> None:
     store.enqueue(_job(tenant_id=A))
     store.enqueue(_job(tenant_id=B))
     with tenant_scope(str(A)):
-        # The test database user is a superuser, which bypasses RLS; the filter
-        # in recent() still keeps tenants apart on its own.
         assert {j.tenant_id for j in store.recent(A)} == {A}
-        assert store.recent(B) and all(j.tenant_id == B for j in store.recent(B))
+        assert store.recent(B) == []
+    assert {j.tenant_id for j in store.recent(B)} == {B}
 
 
 def test_backoff_is_computed_in_sql(store: object) -> None:

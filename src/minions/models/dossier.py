@@ -26,10 +26,18 @@ class DossierStatus(StrEnum):
     PR_OPEN = "pr_open"
     MERGED = "merged"
     REJECTED = "rejected"
+    # dossier-at-onboarding D5: the owner declined the PR; the crew still uses it.
+    KEPT = "kept"
     SUPERSEDED = "superseded"
 
 
 class DossierSection(StrEnum):
+    # v2 (dossier-at-onboarding D2): what the project is for and how it is built.
+    PURPOSE = "purpose"
+    FUNCTIONAL = "functional"
+    NON_FUNCTIONAL = "non_functional"
+    BUILD = "build"
+    BRANCHING = "branching"
     ARCHITECTURE = "architecture"
     DATA = "data"
     INFRA = "infra"
@@ -51,6 +59,24 @@ REQUIRED_SECTION_ORDER: tuple[DossierSection, ...] = (
     DossierSection.QUESTIONS,
 )
 
+# dossier-at-onboarding D2. v1 dossiers keep the order above; readers look
+# sections up by name, so an absent section is simply empty.
+REQUIRED_SECTION_ORDER_V2: tuple[DossierSection, ...] = (
+    DossierSection.PURPOSE,
+    DossierSection.FUNCTIONAL,
+    DossierSection.NON_FUNCTIONAL,
+    DossierSection.BUILD,
+    DossierSection.INFRA,
+    DossierSection.BRANCHING,
+    DossierSection.ARCHITECTURE,
+    DossierSection.DATA,
+    DossierSection.SECURITY,
+    DossierSection.HOT_SPOTS,
+    DossierSection.TECH_DEBT,
+    DossierSection.INCIDENTS,
+    DossierSection.QUESTIONS,
+)
+
 
 class DossierDraft(BaseModel):
     """A single produced PROJECT_DOSSIER.md, in any lifecycle state."""
@@ -65,6 +91,13 @@ class DossierDraft(BaseModel):
     pr_url: str | None = None
     pr_number: int | None = None
     merged_at: datetime | None = None
+    # One Source of Truth PR 5 task 1: the dossier PR's lifecycle as last
+    # reconciled against GitHub itself ("open" | "merged" | "closed" |
+    # "nonexistent"), or None until the GitHub reconciliation pass has
+    # read it. The local status above is Minions' projection; this field
+    # is the evidence it was projected from, so an external close/reopen
+    # is distinguishable from a decision-driven status change.
+    gh_pr_state: str | None = None
 
     markdown: str
     sections_present: list[DossierSection] = Field(default_factory=list)

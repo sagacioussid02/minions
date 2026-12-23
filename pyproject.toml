@@ -11,6 +11,8 @@ authors = [{ name = "Siddharth Shankar", email = "operator@example.com" }]
 dependencies = [
     "anthropic>=0.40.0",
     "crewai>=0.86.0",
+    # crewai >= 1.15.53 imports jinja2 without declaring it (Dec 18, 2026).
+    "jinja2>=3.1",
     "langgraph>=0.2.50",
     "langchain-anthropic>=1.4.6",
     "langfuse>=4.5.0",
@@ -31,10 +33,11 @@ webhook = [
     "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.32.0",
 ]  # magic-link approval server
+mcp = ["mcp>=1.2.0"]                                     # `minions mcp` read-only server
 aws = ["boto3>=1.35.0"]                                 # AWS Secrets Manager backend
-all = ["minions[dashboard,webhook,aws]"]
+all = ["minions[dashboard,webhook,aws,mcp]"]
 dev = [
-    "minions[webhook,aws]",
+    "minions[webhook,aws,mcp]",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.21",

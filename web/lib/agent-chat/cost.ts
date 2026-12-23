@@ -18,14 +18,19 @@
  */
 
 import { sql } from "../db";
+import { agentChatSpendToday, agentChatSpendTodayAllTenants } from "../runs";
 import { getTenantId } from "../tenant";
 
 // Anthropic public pricing as of 2026-Q2 (USD per 1M tokens). Unknown
 // models cost 0 — we'd rather under-report than block.
+// This table mirrors src/minions/cost.py PRICING exactly — the Python
+// crews and this chat surface write to the same cost_log, so a call must
+// cost the same whichever runtime recorded it (#166). The parity is
+// enforced by scripts/agent-chat-pricing-parity-test.cjs.
 const PRICING: Record<string, { input: number; output: number }> = {
   "haiku-4.5": { input: 1.0, output: 5.0 },
   "sonnet-4.6": { input: 3.0, output: 15.0 },
-  "opus-4.7": { input: 15.0, output: 75.0 },
+  "opus-4.7": { input: 5.0, output: 25.0 },
   haiku: { input: 1.0, output: 5.0 },
   sonnet: { input: 3.0, output: 15.0 },
   opus: { input: 15.0, output: 75.0 },
@@ -58,7 +63,12 @@ export function estimateCostUsd(
 ): number {
   const tier = resolveTier(model);
   if (!tier) return 0;
-  const p = PRICING[tier];
+  // Mirror cost.py: an opus-4.7 id prices at the opus-4.7 row, not the
+  // legacy opus tier — without this, the versioned row is never reached
+  // and the same call bills 3x here versus the Python crews (#166).
+  const normalized = model.toLowerCase().replace(/_/g, "-").replace(/\./g, "-");
+  const key = normalized.includes("opus-4-7") ? "opus-4.7" : tier;
+  const p = PRICING[key];
   return (inputTokens * p.input + outputTokens * p.output) / 1_000_000;
 }
 
@@ -93,16 +103,7 @@ export function tenantDailyCap(tenant: {
  */
 export async function agentChatSpendTodayUsd(): Promise<number> {
   try {
-    const s = sql();
-    const tid = await getTenantId();
-    const rows = (await s`
-      SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW())
-        AND tenant_id = ${tid}
-        AND payload->>'surface' = 'agent_chat'
-    `) as Array<{ total: number }>;
-    return rows[0]?.total ?? 0;
+    return await agentChatSpendToday(await getTenantId());
   } catch (err) {
     console.warn("[agent-chat cost] spend-today query failed; returning 0", err);
     return 0;
@@ -115,15 +116,7 @@ export async function agentChatSpendTodayUsd(): Promise<number> {
  */
 export async function agentChatSpendTodayAllTenantsUsd(): Promise<number> {
   try {
-    const s = sql();
-    // tenant-scoping: allow-global — the global cap must sum every tenant.
-    const rows = (await s`
-      SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW())
-        AND payload->>'surface' = 'agent_chat'
-    `) as Array<{ total: number }>;
-    return rows[0]?.total ?? 0;
+    return await agentChatSpendTodayAllTenants();
   } catch (err) {
     console.warn("[agent-chat cost] global spend query failed; failing closed", err);
     return Number.POSITIVE_INFINITY;

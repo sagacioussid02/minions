@@ -12,8 +12,16 @@
  * character; web/scripts/jobs-enqueue-test.cjs pins both.
  */
 import { dispatchTenantWorkflow } from "./actions-dispatch";
+import { writerStamp } from "./writer-stamp";
 
-export type JobKind = "weekly_planning" | "scrum" | "execute_approved" | "pr_sync";
+export type JobKind =
+  | "weekly_planning"
+  | "scrum"
+  | "execute_approved"
+  | "pr_sync"
+  | "site_sentry"
+  | "dossier_analysis"
+  | "pr_review";
 
 export function ritualKey(tenantId: string, project: string, kind: "weekly_planning" | "scrum"): string {
   return `${tenantId}:${project}:${kind}`;
@@ -21,6 +29,31 @@ export function ritualKey(tenantId: string, project: string, kind: "weekly_plann
 
 export function executeKey(tenantId: string, decisionId: string): string {
   return `${tenantId}:execute_approved:${decisionId}`;
+}
+
+/** One deploy check per deployed commit (#262 D3); pins site_sentry_deploy_key. */
+export function siteSentryDeployKey(tenantId: string, project: string, sha: string): string {
+  return `site_sentry_deploy:${tenantId}:${project}:${sha}`;
+}
+
+/** The scheduler's recurring Sentry job per project (#262). */
+export function siteSentryKey(tenantId: string, project: string): string {
+  return `${tenantId}:${project}:site_sentry`;
+}
+
+/** The tenant's PR review sweep (pins pr_review_key); it also acts on dossier asks. */
+export function prReviewKey(tenantId: string): string {
+  return `${tenantId}:pr_review`;
+}
+
+/** One analysis per project; onboarding's own key is separate (dossier-at-onboarding D1). */
+export function dossierAnalysisKey(
+  tenantId: string,
+  project: string,
+  opts: { onboarding?: boolean } = {},
+): string {
+  const key = `${tenantId}:${project}:dossier_analysis`;
+  return opts.onboarding ? `${key}:onboarding` : key;
 }
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
@@ -31,6 +64,10 @@ export type EnqueueInput = {
   project: string | null;
   dedupeKey: string;
   payload?: Record<string, unknown>;
+  /** Run this many seconds from now instead of at once. */
+  delaySeconds?: number;
+  /** Defaults to the table's 3. */
+  maxAttempts?: number;
 };
 
 export type EnqueueResult = { id: string; created: boolean };
@@ -45,11 +82,16 @@ export async function enqueueJob(
   input: EnqueueInput,
   attempt = 1,
 ): Promise<EnqueueResult> {
+  const stamp = writerStamp();
   const inserted = (await db`
-    INSERT INTO jobs (tenant_id, project, kind, run_at, dedupe_key, payload)
+    INSERT INTO jobs (tenant_id, project, kind, dedupe_key, payload, run_at, max_attempts,
+                      writer_fleet, writer_commit, writer_db)
     VALUES (
-      ${input.tenantId}::uuid, ${input.project}, ${input.kind}, NOW(),
-      ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb
+      ${input.tenantId}::uuid, ${input.project}, ${input.kind},
+      ${input.dedupeKey}, ${JSON.stringify(input.payload ?? {})}::jsonb,
+      NOW() + make_interval(secs => ${input.delaySeconds ?? 0}::int),
+      ${input.maxAttempts ?? 3}::int,
+      ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db}
     )
     ON CONFLICT (dedupe_key)
       WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')

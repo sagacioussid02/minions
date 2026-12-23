@@ -70,8 +70,13 @@ def test_haiku_native_call_omits_temperature_when_sdk_rejects_it(monkeypatch):
             usage=Usage(input_tokens=10, output_tokens=1),
         )
 
+    # The failover wrapper (#225/#284) delegates to its primary step; the
+    # SDK client to stub is the primary's.
+    from minions.llm_failover import FailoverLLM
+
+    primary = instance.steps[0].llm if isinstance(instance, FailoverLLM) else instance
     monkeypatch.setattr(
-        instance,
+        primary,
         "_get_sync_client",
         lambda: SimpleNamespace(messages=SimpleNamespace(create=fake_create)),
     )

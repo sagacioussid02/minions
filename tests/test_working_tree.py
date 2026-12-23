@@ -130,3 +130,87 @@ def test_falls_back_to_repo_when_path_does_not_exist(
 
     assert resolved == tmp_path / "cache" / "demo"
     assert (resolved / "README.md").exists()
+
+
+# ---- clone auth: cached clones and tenant tokens ----------------------------
+
+
+def _git_out(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_existing_clone_refreshes_origin_url_before_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached clone's origin embeds the token from clone time; tenant
+    installation tokens die in ~60 minutes, so the fetch must re-point
+    origin at the freshly built URL or every later fetch 403s forever."""
+    upstream = tmp_path / "upstream"
+    _seed_upstream(upstream)
+
+    import minions.working_tree as wt
+
+    monkeypatch.setattr(wt, "_clone_url", lambda repo, token: f"file://{upstream}", raising=True)
+
+    cache = tmp_path / "cache"
+    m = _manifest(name="demo", path=None, repo="org/demo")
+    target = resolve_working_tree(m, cache_dir=cache, token="tok-1")
+    assert target == cache / "demo"
+
+    # Simulate the production state an hour later: origin still carries
+    # the (now dead) clone-time token, and upstream has moved on.
+    _git_out(
+        target,
+        "remote",
+        "set-url",
+        "origin",
+        "https://x-access-token:DEAD@github.com/org/demo.git",
+    )
+    (upstream / "TASKS.md").write_text("tasks")
+    subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "two"], check=True)
+
+    resolved = resolve_working_tree(m, cache_dir=cache, token="tok-2")
+
+    assert resolved == target
+    # Origin was refreshed to the fresh URL before fetching…
+    assert _git_out(target, "remote", "get-url", "origin") == f"file://{upstream}"
+    # …so the fetch succeeded and the tree is at upstream's new HEAD.
+    assert (target / "TASKS.md").exists()
+    assert _git_out(target, "rev-parse", "HEAD") == _git_out(upstream, "rev-parse", "HEAD")
+
+
+def test_tenant_manifest_resolves_installation_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tokenless call sites must not fall back to the operator's token for
+    a tenant project — the operator is not on the tenant's installation."""
+    import minions.working_tree as wt
+
+    monkeypatch.setattr("minions.github.app_auth.get_installation_token", lambda tid: f"inst:{tid}")
+    monkeypatch.setattr("minions.github.auth.get_github_token", lambda: "operator-token")
+
+    tenant_manifest = _manifest(name="demo", path=None, repo="org/demo").model_copy(
+        update={"tenant_id": "tenant-1"}
+    )
+    assert wt._resolve_token_safe(tenant_manifest) == "inst:tenant-1"
+
+    founder_manifest = _manifest(name="demo", path=None, repo="org/demo")
+    assert wt._resolve_token_safe(founder_manifest) == "operator-token"
+
+
+def test_tenant_token_failure_falls_back_to_operator_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import minions.working_tree as wt
+
+    def _boom(tid: str) -> str:
+        raise RuntimeError("no installation")
+
+    monkeypatch.setattr("minions.github.app_auth.get_installation_token", _boom)
+    monkeypatch.setattr("minions.github.auth.get_github_token", lambda: "operator-token")
+
+    tenant_manifest = _manifest(name="demo", path=None, repo="org/demo").model_copy(
+        update={"tenant_id": "tenant-1"}
+    )
+    assert wt._resolve_token_safe(tenant_manifest) == "operator-token"

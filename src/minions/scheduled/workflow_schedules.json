@@ -72,5 +72,13 @@
     ],
     "label": "Crew heartbeat",
     "audience": "founder"
+  },
+  "initiative": {
+    "workflow": ".github/workflows/initiative.yml",
+    "crons": [
+      "45 9 * * 1-5"
+    ],
+    "label": "Crew initiative",
+    "audience": "founder"
   }
 }
