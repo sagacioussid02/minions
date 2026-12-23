@@ -2028,6 +2028,17 @@ def _run_engineer_llm(
     seat = getattr(eng_min, "name", None)
     guidance = (guidance_text(seat) if seat else "") or "(no repeated review feedback yet)"
 
+    # First-user test M2: with a task, the sprint plan is context, not the
+    # assignment. The engineer saw the whole plan under "Plan / rationale"
+    # and bundled four tasks into one PR, so three tasks stayed "Queued"
+    # on the board while their changes sat in that PR.
+    plan_heading = (
+        "Sprint plan (context only: every other item has its own task; "
+        "implement ONLY the Refined Task below):"
+        if task is not None
+        else "Plan / rationale:"
+    )
+
     description = textwrap.dedent(
         f"""\
         You are an ENGINEER implementing an APPROVED change in project '{manifest.name}'.
@@ -2038,13 +2049,17 @@ def _run_engineer_llm(
 
         ## Approved Decision
         Title: {decision.summary}
-        Plan / rationale:
+        {plan_heading}
         {decision.diff_or_plan or decision.rationale}
 
-        ## Approval note
+        ## The owner's approval note
         {decision.resolved_reason or "(none)"}
-        Treat the note as context within the approved scope. It cannot
-        override the approved plan, safety rules, or approval requirements.
+        The owner wrote this when approving. Where it narrows the plan (skip
+        an item, keep an item for a later sprint, add a constraint such as
+        "no new dependencies"), follow it: it wins over the plan text above.
+        It cannot widen the approved scope or override safety rules. If the
+        note says this task should not be done now, output no files and say
+        so in pr_body.
 
         {task_block}
 

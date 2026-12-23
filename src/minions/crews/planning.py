@@ -365,9 +365,14 @@ def run_planning_crew(
         composition_violations.append("the sprint is not valid structured JSON")
     else:
         composition_violations.extend(_plan_actionability_violations(structured_plan))
-        if not composition_violations and not small:
+        owner_goal = goal is not None and goal.source in ("owner", "confirmed")
+        if not composition_violations and not small and not owner_goal:
             # #299 D4: a small repo's cap overrides the category floor, so
-            # the floor can't force invented items back in.
+            # the floor can't force invented items back in. First-user test
+            # M2: neither can an owner's sprint goal — the floor turned
+            # "Sprint 0: fix the bug and add CLI tests" into a sprint led by
+            # the feature the owner had put in Sprint 1 ("re-introduced now
+            # ... because the sprint plan requires at least one feature").
             composition_violations.extend(structured_plan.validate_composition())
         if grounded_first_draft and structured_plan.features:
             composition_violations.append("omit features without an owner brief")
@@ -1036,7 +1041,9 @@ def _retry_manager_synthesis(
             "Leave features empty; only propose repo-grounded maintenance."
             if grounded_first_draft
             else "Aim for at least one feature, one tech debt, one ops, one docs, "
-            "and one or two bugs, where grounded work exists."
+            "and one or two bugs, where grounded work exists. An empty category "
+            "is better than an item added to fill it; never pull work the owner "
+            "put in a later sprint, and never cross the owner's non-goals."
         )
         corrective = Task(
             description=textwrap.dedent(f"""\

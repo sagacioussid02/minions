@@ -709,7 +709,11 @@ def run_execute_approved(
                     if any(is_labelled(t) for t in queued)
                     else None
                 )
-                claims, parked = pick_tasks(queued, room)
+                claims, parked = pick_tasks(
+                    queued,
+                    room,
+                    goal=decision.structured_plan.goal if decision.structured_plan else None,
+                )
                 if not claims:
                     detail = f"{len(parked)} P2 task(s) parked until the war room ends"
                     outcomes.append(

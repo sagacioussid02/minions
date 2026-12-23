@@ -154,7 +154,14 @@ def test_engineer_receives_approval_note_without_expanding_scope(monkeypatch):
     engineer._run_engineer_llm(decision, _manifest(), None, client, "main", "test")
 
     assert "Please include a setup example." in descriptions[0]
-    assert "cannot override the approved plan" in " ".join(descriptions[0].split())
+    flat = " ".join(descriptions[0].split())
+    # The note still cannot widen scope or override safety...
+    assert "It cannot widen the approved scope or override safety rules" in flat
+    # ...but where it narrows the plan, the owner's word wins (first-user
+    # test M2: "skip the Python pin task" and "--top N was planned for
+    # Sprint 1" were overridden because the note "cannot override the
+    # approved plan").
+    assert "follow it: it wins over the plan text above" in flat
 
 
 def test_skips_unapproved_decision():
@@ -398,3 +405,47 @@ def test_skips_when_only_forbidden_files():
     assert result.skipped is True
     assert ".github/workflows/ci.yml" in result.files_rejected
     assert ".env" in result.files_rejected
+
+
+def test_engineer_with_a_task_sees_the_sprint_plan_as_context_only(monkeypatch):
+    """First-user test M2: one engineer run bundled four sprint tasks into
+    one PR because the whole plan was its "Plan / rationale"."""
+    import crewai
+
+    from minions.crews import engineer, factory
+    from minions.models.task import Task
+
+    descriptions = []
+    output = EngineerOutput(pr_title="feat: x", pr_body="x", files=[])
+
+    def fake_task(**kwargs):
+        descriptions.append(kwargs["description"])
+        return object()
+
+    class FakeCrew:
+        def __init__(self, **kwargs):
+            pass
+
+        def kickoff(self):
+            return SimpleNamespace(pydantic=output)
+
+    monkeypatch.setattr(crewai, "Task", fake_task)
+    monkeypatch.setattr(crewai, "Crew", FakeCrew)
+    monkeypatch.setattr(factory, "make_crewai_agent", lambda *args, **kwargs: object())
+    monkeypatch.setattr(engineer, "_gather_context_files", lambda *args: [])
+    decision = _decision()
+    task = Task(
+        decision_id=decision.id,
+        project=decision.project,
+        category="bug",
+        title="Fix countWords whitespace miscount",
+        description="Split on any whitespace.",
+        owner_role="engineer",
+        owner_agent_id="engineer@x",
+    )
+    client = _client(lambda _: httpx.Response(200, json={}))
+
+    engineer._run_engineer_llm(decision, _manifest(), None, client, "main", "test", task=task)
+
+    flat = " ".join(descriptions[0].split())
+    assert "implement ONLY the Refined Task below" in flat
