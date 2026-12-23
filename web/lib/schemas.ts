@@ -493,6 +493,11 @@ export const SprintCardSchema = z.object({
   operator_comment_posted: z.boolean(),
   merge_blocked_reason: z.string().nullable(),
   human_handoff_posted_at: z.string().datetime().nullable(),
+  // GitHub's own review state (first-user test B3: the owner's "Request
+  // changes" review was invisible to the board) and since when the PR has
+  // waited on a repair, for the stall line in card-plan.ts.
+  gh_review_state: z.string().nullable().default(null),
+  repair_waiting_since: z.string().nullable().default(null),
   // Live crew indicator — populated when an `activity_log.crew_started` event
   // for this decision_id has no matching `crew_finished`/`crew_failed` within
   // the last 10 minutes. Tells the operator "this card is being worked on

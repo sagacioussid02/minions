@@ -78,3 +78,43 @@ test("the update is limited to the installation's tenants and keeps the payload 
   assert.ok(values.includes(URL));
   assert.ok(values.includes(42));
 });
+
+// First-user test M3/B3: the owner's GitHub review reaches HQ when it is
+// submitted, not at the next hourly sync.
+const { reviewUpdateFromEvent, applyReviewUpdate } = load("lib/pr-webhook.ts");
+
+test("a person's submitted request for changes is a review update", () => {
+  const u = reviewUpdateFromEvent({
+    action: "submitted",
+    installation: { id: 7 },
+    review: { state: "CHANGES_REQUESTED", submitted_at: "2026-12-23T03:54:00Z", user: { type: "User" } },
+    pull_request: { html_url: "https://github.com/duetclaude/wordtally/pull/5" },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(u)), {
+    installationId: 7,
+    prUrl: "https://github.com/duetclaude/wordtally/pull/5",
+    reviewState: "changes_requested",
+    submittedAt: "2026-12-23T03:54:00Z",
+  });
+});
+
+test("comments, edits and bot reviews are not review updates", () => {
+  const base = { installation: { id: 7 }, pull_request: { html_url: "https://x/pull/1" } };
+  assert.equal(reviewUpdateFromEvent({ ...base, action: "submitted", review: { state: "COMMENTED" } }), null);
+  assert.equal(reviewUpdateFromEvent({ ...base, action: "edited", review: { state: "APPROVED" } }), null);
+  assert.equal(
+    reviewUpdateFromEvent({ ...base, action: "submitted", review: { state: "APPROVED", user: { type: "Bot" } } }),
+    null,
+  );
+});
+
+test("an approval never overwrites a standing request for changes; the write is tenant-scoped", async () => {
+  let text = "";
+  const db = async (strings) => {
+    text = strings.join("?");
+    return [];
+  };
+  await applyReviewUpdate(db, { installationId: 7, prUrl: "https://x/pull/1", reviewState: "approved", submittedAt: null });
+  assert.match(text, /<> 'changes_requested'/);
+  assert.match(text, /tenant_github_installations/);
+});

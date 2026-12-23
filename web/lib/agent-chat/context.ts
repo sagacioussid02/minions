@@ -11,10 +11,12 @@ import {
   listLearningForAgent,
   listRecentTranscripts,
   listWaitingOperatorQuestions,
+  loadWorkState,
   lookupDisplayName,
   type LearningSnippet,
   type OperatorQuestions,
   type TranscriptSnippet,
+  type WorkState,
 } from "./repo";
 import { fallbackDisplayName, type ParsedAgentId } from "./roster";
 import { getAgentProfile, listActiveAgents } from "../queries";
@@ -81,6 +83,8 @@ export type ChatContext = {
   teammates: TeamMember[];
   /** Live waiting-on-the-operator questions (#393); null when unreadable. */
   operatorQuestions: OperatorQuestions | null;
+  /** Live PR and task state for the project (first-user test B1); null when unreadable. */
+  workState: WorkState | null;
   coldStart: boolean;
   totalBytes: number;
 };
@@ -92,7 +96,7 @@ const OPERATOR_QUESTION_CHARS = 200;
 export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatContext> {
   const { agentId, role, project } = parsed;
 
-  const [displayName, dossierMd, learning, transcripts, profile, roster, operatorQuestions] =
+  const [displayName, dossierMd, learning, transcripts, profile, roster, operatorQuestions, workState] =
     await Promise.all([
       lookupDisplayName({ project, role }).then(
         (name) => name ?? fallbackDisplayName(role),
@@ -108,6 +112,8 @@ export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatCont
       // The operator's live question inbox (#393) — the only question
       // figures a persona may cite. Best-effort like the roster.
       listWaitingOperatorQuestions(project, MAX_OPERATOR_QUESTIONS).catch(() => null),
+      // What is actually open, reviewed and done — read live, never from prose.
+      loadWorkState(project).catch(() => null),
     ]);
 
   const dossierExcerpt = dossierMd ? truncateUtf8(dossierMd, MAX_DOSSIER_BYTES) : "";
@@ -126,6 +132,7 @@ export async function buildAgentContext(parsed: ParsedAgentId): Promise<ChatCont
     transcriptSnippets: transcripts,
     teammates,
     operatorQuestions,
+    workState,
     coldStart,
     totalBytes: 0,
   };
@@ -165,6 +172,50 @@ export function operatorQuestionsSection(oq: OperatorQuestions | null): string |
       "summaries or older notes are questions live across the whole crew — they " +
       "include questions addressed to other roles and questions the operator " +
       "already answered — and must never be presented as waiting on the operator.",
+  );
+  return lines.join("\n");
+}
+
+const REVIEW_WORDS: Record<string, string> = {
+  changes_requested: "changes requested",
+  approved: "approved",
+  commented: "commented, no verdict",
+};
+
+/**
+ * The live work section (first-user test B1). Rendered from the database,
+ * not from crew notes, and placed before them so a claim in a transcript
+ * ("the --top N flag is implemented and ready") cannot outrank it.
+ */
+export function workStateSection(ws: WorkState | null): string | null {
+  if (!ws) return null;
+  const lines = ["# The project's work right now (live; these facts outrank any note below)", ""];
+  if (ws.openPrs.length === 0) {
+    lines.push("No crew pull request is open.");
+  } else {
+    for (const pr of ws.openPrs) {
+      const bits = [
+        pr.ci ? `CI ${pr.ci}` : "CI unknown",
+        pr.githubReview
+          ? `GitHub review: ${REVIEW_WORDS[pr.githubReview] ?? pr.githubReview}`
+          : "no GitHub review",
+        pr.crewReview ? `crew review: ${pr.crewReview.replace(/_/g, " ")}` : null,
+      ].filter(Boolean);
+      lines.push(`- PR #${pr.number ?? "?"} ${pr.title ? `"${pr.title}"` : ""} (open, not merged): ${bits.join("; ")}`);
+    }
+  }
+  const counts = Object.entries(ws.tasksByStatus)
+    .map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`)
+    .join(", ");
+  if (counts) lines.push("", `This sprint's tasks: ${counts}.`);
+  for (const t of ws.openTasks.slice(0, 8)) lines.push(`- ${t.title} (${t.status.replace(/_/g, " ")})`);
+  lines.push(
+    "",
+    "Work in an open PR is not on the default branch yet: a bug fixed only in an " +
+      "unmerged PR is still broken for users. A PR with changes requested is not " +
+      "ready. If the owner asked for changes on GitHub, say so and say what the " +
+      "crew is doing about it. If these facts do not answer the question, say you " +
+      "do not know rather than guess.",
   );
   return lines.join("\n");
 }
@@ -274,6 +325,8 @@ function bundleBytes(ctx: ChatContext): number {
   for (const m of ctx.teammates) total += encoder.encode(teamMemberLine(m)).length;
   const oqSection = operatorQuestionsSection(ctx.operatorQuestions);
   if (oqSection) total += encoder.encode(oqSection).length;
+  const wsSection = workStateSection(ctx.workState);
+  if (wsSection) total += encoder.encode(wsSection).length;
   return total;
 }
 

@@ -398,3 +398,15 @@ def test_skips_when_only_forbidden_files():
     assert result.skipped is True
     assert ".github/workflows/ci.yml" in result.files_rejected
     assert ".env" in result.files_rejected
+
+
+def test_operator_comment_gives_a_hosted_owner_hq_steps_not_the_cli():
+    """First-user test: a hosted owner was told to run `minions decisions
+    reject <id>`, a CLI they do not have."""
+    from minions.crews.engineer import _operator_next_steps
+
+    hosted = _manifest().model_copy(update={"tenant_id": "11111111-1111-4111-8111-111111111111"})
+    steps = _operator_next_steps(hosted)
+    assert "minions decisions reject" not in steps
+    assert "Request changes" in steps
+    assert "minions decisions reject" in _operator_next_steps(_manifest())

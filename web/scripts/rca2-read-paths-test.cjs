@@ -44,7 +44,7 @@ const panel = load("components/crew/JobsPanel.tsx", {
   "@/lib/error-presentation": ep,
 });
 const roles = load("lib/roles.ts");
-const renderer = load("lib/activity-renderer.ts", {
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"),
   "./roles": roles,
   "./error-presentation": ep,
 });

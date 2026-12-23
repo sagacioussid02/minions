@@ -2,7 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { sql } from "@/lib/db";
 import { getGithubAppConfig } from "@/lib/github-app-config";
-import { applyPrStateUpdate, prStateUpdateFromEvent, type PullRequestEvent } from "@/lib/pr-webhook";
+import {
+  applyPrStateUpdate,
+  applyReviewUpdate,
+  prStateUpdateFromEvent,
+  reviewUpdateFromEvent,
+  type PullRequestEvent,
+  type PullRequestReviewEvent,
+} from "@/lib/pr-webhook";
 import {
   applyDeploymentUpdate,
   deploymentUpdateFromEvent,
@@ -62,6 +69,14 @@ export async function POST(req: NextRequest) {
       // the same commit's check without duplicating it.
       const checks = await enqueueDeployChecks(db, update, updated);
       return NextResponse.json({ ok: true, projects: updated.map((u) => u.project), checks });
+    }
+  }
+
+  if (event === "pull_request_review") {
+    const update = reviewUpdateFromEvent(payload as PullRequestReviewEvent);
+    if (update) {
+      const updated = await applyReviewUpdate(sql(), update);
+      return NextResponse.json({ ok: true, updated });
     }
   }
 

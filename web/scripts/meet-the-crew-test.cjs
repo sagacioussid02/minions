@@ -32,7 +32,7 @@ function load(file, imports = {}) {
 const sentry = load("lib/sentry.ts");
 const schemas = load("lib/schemas.ts");
 const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
-const lively = load("lib/lively-home.ts", { "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
+const lively = load("lib/lively-home.ts", { "./failure-events": load("lib/failure-events.ts"), "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
 const roles = load("lib/roles.ts");
 const team = load("lib/team.ts", {
   "./generated/team-presets.json": { default: require("../lib/generated/team-presets.json") },

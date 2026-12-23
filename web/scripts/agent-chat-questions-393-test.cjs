@@ -42,6 +42,7 @@ function loadContext(operatorQuestions) {
       listLearningForAgent: async () => [],
       listRecentTranscripts: async () => [],
       listWaitingOperatorQuestions: async () => operatorQuestions,
+      loadWorkState: async () => null,
       lookupDisplayName: async () => "Pavi",
     },
     "../queries": {
@@ -111,4 +112,35 @@ test("the rendered system prompt carries the section ahead of transcripts", () =
   const sectionAt = prompt.indexOf("Questions waiting on the operator");
   const transcriptAt = prompt.indexOf("Recent work you and teammates produced");
   assert.ok(sectionAt !== -1 && transcriptAt !== -1 && sectionAt < transcriptAt);
+});
+
+// First-user test B1: Ask your crew said "No, nothing is broken right now"
+// while the bug was fixed only in an unmerged PR with changes requested.
+// The live work section gives it the facts, ahead of crew prose.
+test("the live work section states open PRs, reviews and that unmerged work is not shipped", () => {
+  const ctx = loadContext(null);
+  const section = ctx.workStateSection({
+    openPrs: [
+      {
+        number: 5,
+        title: "feat: implement --top N flag",
+        ci: "success",
+        crewReview: "changes_requested",
+        githubReview: "changes_requested",
+        lastSyncedAt: null,
+      },
+    ],
+    tasksByStatus: { queued: 2, review: 1 },
+    openTasks: [{ title: "Fix countWords whitespace miscount", status: "queued" }],
+  });
+  assert.match(section, /PR #5 "feat: implement --top N flag" \(open, not merged\)/);
+  assert.match(section, /GitHub review: changes requested/);
+  assert.match(section, /2 queued, 1 review/);
+  assert.match(section, /a bug fixed only in an unmerged PR is still broken/);
+  assert.equal(ctx.workStateSection(null), null);
+});
+
+test("the chat prompt carries the live work section", () => {
+  const chat = fs.readFileSync(path.join(__dirname, "..", "lib/agent-chat/chat.ts"), "utf8");
+  assert.match(chat, /workStateSection\(ctx\.workState\)/);
 });

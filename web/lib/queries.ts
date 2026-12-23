@@ -1337,6 +1337,12 @@ export async function listSprintBoard(
       er.payload->>'skip_reason' AS skip_reason,
       NULLIF(er.payload->>'superseded_at', '')::timestamptz AS superseded_at,
       NULLIF(er.payload->>'human_handoff_posted_at', '')::timestamptz AS human_handoff_posted_at,
+      er.payload->>'gh_review_state' AS gh_review_state,
+      COALESCE(
+        NULLIF(er.payload->>'last_followup_at', ''),
+        NULLIF(er.payload->>'review_started_at', ''),
+        er.completed_at::text
+      ) AS repair_waiting_since,
       ej.status AS exec_job_status,
       ej.run_at AS exec_job_run_at,
       ej.attempts AS exec_job_attempts,
@@ -1443,6 +1449,8 @@ export async function listSprintBoard(
     skip_reason: string | null;
     superseded_at: Date | null;
     human_handoff_posted_at: Date | null;
+    gh_review_state: string | null;
+    repair_waiting_since: string | null;
     exec_job_status: string | null;
     exec_job_run_at: Date | null;
     exec_job_attempts: number | null;
@@ -1584,6 +1592,10 @@ export async function listSprintBoard(
         merge_blocked_reason: r.merge_blocked_reason,
         human_handoff_posted_at: r.human_handoff_posted_at
           ? r.human_handoff_posted_at.toISOString()
+          : null,
+        gh_review_state: r.gh_review_state ?? null,
+        repair_waiting_since: r.repair_waiting_since
+          ? new Date(r.repair_waiting_since).toISOString()
           : null,
         live_crew: liveCrew,
         execution_job: r.exec_job_status

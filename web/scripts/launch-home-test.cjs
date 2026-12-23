@@ -39,7 +39,8 @@ test("launch position counts approved sprints, and says when launch is off or ov
 });
 
 test("the launch line is plain and never claims a sprint that has not started", () => {
-  assert.match(lh.launchLine(row({ sprints_approved: 1 })), /Launch sprint 2 of 3/);
+  // First-user test M3: one approved sprint is sprint 1, under way; not "sprint 2".
+  assert.match(lh.launchLine(row({ sprints_approved: 1 })), /Launch sprint 1 of 3 is under way; sprint 2 is planned when it ends/);
   assert.match(lh.launchLine(row()), /sprint 1 of 3.*not been approved yet/);
   assert.match(lh.launchLine(row({ launch_mode: "off" })), /off/);
   assert.match(lh.launchLine(row({ sprints_approved: 3 })), /finished/);

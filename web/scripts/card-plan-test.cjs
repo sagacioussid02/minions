@@ -103,3 +103,37 @@ test("a no-CI PR is counted as 'no CI configured', not 'waiting on CI' (#318)", 
   assert.match(line, /1 in review or waiting on CI/);
   assert.match(line, /1 with no CI configured/);
 });
+
+// First-user test B3: the owner's own GitHub review, and a repair that never came.
+test("an owner's GitHub change request is named as theirs, not a crew reviewer's", () => {
+  const p = cp.cardPlan(
+    card({ review_status: "not_started", gh_review_state: "changes_requested", repair_waiting_since: fresh }),
+    NOW,
+  );
+  assert.equal(p.who, "crew");
+  assert.match(p.line, /You asked for changes on GitHub/);
+  assert.doesNotMatch(p.line, /A crew reviewer/);
+});
+
+test("a changes-requested PR with no fix for hours says the repair stalled", () => {
+  const p = cp.cardPlan(
+    card({ review_status: "changes_requested", gh_review_state: "changes_requested", repair_waiting_since: "2026-12-16T07:00:00Z" }),
+    NOW,
+  );
+  assert.match(p.line, /no fix has been pushed in 5 hours/);
+  assert.match(p.line, /stalled/);
+  assert.doesNotMatch(p.line, /Nothing is needed from you/);
+});
+
+test("a fresh change request does not cry stall", () => {
+  const p = cp.cardPlan(card({ review_status: "changes_requested", repair_waiting_since: fresh }), NOW);
+  assert.doesNotMatch(p.line, /stalled/);
+  assert.match(p.line, /An engineer is queued to push a fix/);
+});
+
+test("the breakdown counts an owner's change request as being fixed", () => {
+  const b = cp.openPrBreakdown([
+    card({ review_status: "not_started", gh_review_state: "changes_requested" }),
+  ]);
+  assert.equal(b.beingFixed, 1);
+});

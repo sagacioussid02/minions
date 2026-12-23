@@ -367,3 +367,77 @@ export async function lookupDisplayName(args: {
   `) as Array<{ display_name: string | null }>;
   return rows[0]?.display_name ?? null;
 }
+
+/**
+ * The project's work as it stands, read live (first-user test B1).
+ *
+ * Ask your crew answered "nothing is broken" while the bug sat unfixed on
+ * main and the owner's "Request changes" review sat on the only PR: its
+ * context held crew prose (transcripts, notes) and nothing about PR state,
+ * reviews or task status. These rows are the facts it may state.
+ */
+export type WorkStatePr = {
+  number: number | null;
+  title: string | null;
+  ci: string | null;
+  crewReview: string | null;
+  githubReview: string | null;
+  lastSyncedAt: string | null;
+};
+export type WorkState = {
+  openPrs: WorkStatePr[];
+  tasksByStatus: Record<string, number>;
+  openTasks: Array<{ title: string; status: string }>;
+};
+
+export async function loadWorkState(project: string | null): Promise<WorkState | null> {
+  if (!project) return null;
+  const s = sql();
+  const tid = await getTenantId();
+  const prs = (await s`
+    SELECT (payload->>'pr_number')::int AS number,
+           payload->>'pr_title' AS title,
+           COALESCE(payload->>'gh_check_conclusion', payload->>'ci_conclusion') AS ci,
+           payload->>'review_status' AS crew_review,
+           payload->>'gh_review_state' AS github_review,
+           payload->>'last_synced_at' AS last_synced_at
+    FROM engineer_runs
+    WHERE tenant_id = ${tid} AND project = ${project}
+      AND pr_url IS NOT NULL AND (pr_state IS NULL OR pr_state = 'open')
+    ORDER BY completed_at DESC
+    LIMIT 5
+  `) as Array<{
+    number: number | null;
+    title: string | null;
+    ci: string | null;
+    crew_review: string | null;
+    github_review: string | null;
+    last_synced_at: string | null;
+  }>;
+  const tasks = (await s`
+    SELECT title, status
+    FROM tasks
+    WHERE tenant_id = ${tid} AND project = ${project}
+      AND sprint_number = (
+        SELECT MAX(sprint_number) FROM tasks WHERE tenant_id = ${tid} AND project = ${project}
+      )
+    ORDER BY created_at
+    LIMIT 20
+  `) as Array<{ title: string; status: string }>;
+  const tasksByStatus: Record<string, number> = {};
+  for (const t of tasks) tasksByStatus[t.status] = (tasksByStatus[t.status] ?? 0) + 1;
+  return {
+    openPrs: prs.map((p) => ({
+      number: p.number,
+      title: p.title,
+      ci: p.ci,
+      crewReview: p.crew_review,
+      githubReview: p.github_review,
+      lastSyncedAt: p.last_synced_at,
+    })),
+    tasksByStatus,
+    openTasks: tasks
+      .filter((t) => t.status !== "done" && t.status !== "cancelled")
+      .map((t) => ({ title: t.title, status: t.status })),
+  };
+}

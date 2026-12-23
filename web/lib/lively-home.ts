@@ -10,6 +10,7 @@
  * acceptance: one source of truth).
  */
 import { WAITING_QUESTION_STATUSES } from "./decisions-inbox";
+import { isFailureEvent } from "./failure-events";
 import { checkCounts } from "./sentry";
 import type {
   ActivityEvent,
@@ -50,13 +51,6 @@ export type AwayDigest = {
   watermarkEventId: number | null;
 };
 
-const FAILURE_SET: ReadonlySet<string> = new Set([
-  "job_dead",
-  "job_retrying",
-  "crew_failed",
-  "notification_failed",
-  "ritual_missed",
-]);
 
 const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
 
@@ -98,7 +92,7 @@ export function digestSince(
     const t = new Date(e.ts).getTime();
     if (t > cutoff) {
       if (FINDING_SET.has(e.event)) findings += 1;
-      else if (FAILURE_SET.has(e.event)) failures += 1;
+      else if (isFailureEvent(e)) failures += 1;
     } else if (watermarkEventId === null) {
       watermarkEventId = e.id;
     }

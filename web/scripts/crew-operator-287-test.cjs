@@ -166,7 +166,7 @@ test("the founder's nav has one Operator entry, active on every /admin page", ()
 
 test("Home's questions tile points each viewer at their inbox", () => {
   // Only the pure helper is exercised; its module's other imports are inert.
-  const needs = load("lib/needs-you.ts", { "./cron-schedule": {}, "./incidents": {}, "./time-format": load("lib/time-format.ts") });
+  const needs = load("lib/needs-you.ts", { "./failure-events": load("lib/failure-events.ts"), "./cron-schedule": {}, "./incidents": {}, "./time-format": load("lib/time-format.ts") });
   assert.equal(needs.questionsInboxHref(true), "/admin#questions");
   assert.equal(needs.questionsInboxHref(false), "/hq/decisions#questions");
   const home = fs.readFileSync(path.join(__dirname, "..", "app/hq/page.tsx"), "utf8");

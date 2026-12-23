@@ -135,8 +135,8 @@ export default async function Home({
                 <span className="text-[var(--text-muted)]">
                   {" "}
                   You&apos;re on the free sandbox (one project, a small
-                  one-time budget) — approve the sprint decision by email to
-                  see a real draft PR.
+                  one-time budget). Approve the crew&apos;s sprint plan in
+                  Decisions to see a real draft PR.
                 </span>
               )}
             </div>

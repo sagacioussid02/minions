@@ -55,7 +55,10 @@ export function launchLine(row: LaunchProgressRow): string {
     case "planning":
       return `Launch sprint 1 of ${p.of}: the first sprint has not been approved yet.`;
     case "running":
-      return `Launch sprint ${p.sprint} of ${p.of}.`;
+      // First-user test M3: "Launch sprint 2 of 3." read as the current sprint
+      // while the board showed Sprint 0 with 0 of 6 tasks done. Name the sprint
+      // that is under way, and the next one as next.
+      return `Launch sprint ${p.sprint - 1} of ${p.of} is under way; sprint ${p.sprint} is planned when it ends.`;
   }
 }
 
@@ -81,10 +84,11 @@ export async function loadLaunchProgress(db: Sql, tenantId: string): Promise<Lau
     }[];
     if (rows.length === 0) return [];
     const approved = (await db`
-      SELECT project, COUNT(*)::int AS n
+      SELECT project, COUNT(DISTINCT sprint_number)::int AS n
       FROM decisions
       WHERE tenant_id = ${tenantId} AND status IN ('approved', 'executed')
         AND sprint_number IS NOT NULL
+        AND type <> 'dossier_merge'
       GROUP BY project
     `) as { project: string; n: number }[];
     const holds = (await db`

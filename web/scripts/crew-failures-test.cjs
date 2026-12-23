@@ -37,7 +37,7 @@ const team = load("lib/team.ts", {
 });
 const roster = load("lib/roster.ts", { "./team": team });
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
 const evidence = load("lib/evidence.ts");
 const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }) };

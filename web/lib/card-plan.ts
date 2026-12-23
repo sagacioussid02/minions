@@ -22,6 +22,10 @@ export type PlanCard = {
   merge_blocked_reason: string | null;
   human_handoff_posted_at: string | null;
   live_crew?: unknown;
+  /** GitHub's own review state for the PR (an owner's "Request changes" lands here). */
+  gh_review_state?: string | null;
+  /** Since when the PR has waited on a repair (the last crew push, or review start). */
+  repair_waiting_since?: string | null;
 };
 
 export type CardPlan = {
@@ -34,6 +38,14 @@ export type CardPlan = {
 
 /** A CI status older than this is called out as old. */
 export const STALE_AFTER_HOURS = 24;
+
+/**
+ * A changes-requested PR with no fix pushed for longer than this is called
+ * stalled (first-user test B3: PR #5 waited 2 h 46 min while the card said
+ * "The engineer addresses them on the next sweep. Nothing is needed from
+ * you yet."). Two review passes plus one engineer run fit well inside it.
+ */
+export const REPAIR_STALL_HOURS = 3;
 
 function ago(iso: string, nowMs: number): string {
   const h = Math.floor((nowMs - Date.parse(iso)) / 3_600_000);
@@ -84,10 +96,27 @@ export function cardPlan(card: PlanCard, nowMs: number): CardPlan | null {
       staleNote,
     };
   }
-  if (card.review_status === "changes_requested") {
+  const ownerAsked = card.gh_review_state === "changes_requested";
+  if (ownerAsked || card.review_status === "changes_requested") {
+    const who = ownerAsked ? "You asked for changes on GitHub" : "A crew reviewer asked for changes";
+    const since = card.repair_waiting_since ? Date.parse(card.repair_waiting_since) : NaN;
+    const waitedHours = Number.isFinite(since) ? (nowMs - since) / 3_600_000 : 0;
+    if (waitedHours > REPAIR_STALL_HOURS) {
+      // Never "nothing is needed" over a repair that has not happened: say
+      // it is late, plainly, so the owner is not told all is well.
+      return {
+        who: "crew",
+        line:
+          `${who}, and no fix has been pushed in ${ago(card.repair_waiting_since as string, nowMs)}. ` +
+          "That is longer than a repair should take; the crew's repair has stalled.",
+        staleNote,
+      };
+    }
     return {
       who: "crew",
-      line: "A crew reviewer asked for changes. The engineer addresses them on the next sweep. Nothing is needed from you yet.",
+      line: ownerAsked
+        ? "You asked for changes on GitHub. The crew queues an engineer to push a fix to this PR, answering your review first."
+        : "A crew reviewer asked for changes. An engineer is queued to push a fix to this PR.",
       staleNote,
     };
   }
@@ -124,12 +153,18 @@ export type OpenPrBreakdown = {
 
 /** How the open PRs split across the board's columns, so the count matches the sidebar's. */
 export function openPrBreakdown(
-  cards: Array<Pick<PlanCard, "pr_state" | "pr_url" | "column" | "ci_conclusion" | "review_status">>,
+  cards: Array<
+    Pick<PlanCard, "pr_state" | "pr_url" | "column" | "ci_conclusion" | "review_status" | "gh_review_state">
+  >,
 ): OpenPrBreakdown {
   const open = cards.filter(isOpenPr);
   const readyToMerge = open.filter((c) => c.column === "review").length;
   const beingFixed = open.filter(
-    (c) => c.column !== "review" && (c.ci_conclusion === "failure" || c.review_status === "changes_requested"),
+    (c) =>
+      c.column !== "review" &&
+      (c.ci_conclusion === "failure" ||
+        c.review_status === "changes_requested" ||
+        c.gh_review_state === "changes_requested"),
   ).length;
   const other = open.length - readyToMerge - beingFixed;
   const noCi = open.filter(
