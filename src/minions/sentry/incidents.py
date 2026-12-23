@@ -27,6 +27,11 @@ single flap never opens anything):
   closes itself and records the resolution (including the fixing PR
   when the crew's Task carries one). A still-queued fix Task is
   cancelled — there is nothing left to fix.
+* **Removed check** — a check dropped from the manifest is never probed
+  again, so its open incident can neither pass nor fail its way closed
+  (twin's ``/health`` sat "Failing" in HQ forever after the manifest
+  dropped it). When a sync carries the manifest's declared set, open
+  incidents for checks outside it resolve themselves the same way.
 * **Escalation** — an incident still open 24h after it opened hands its
   Task to the blocker-aging sweep (#519): the Task is stamped
   ``blocked`` with ``blocked_since`` = the incident's open time, so
@@ -41,7 +46,7 @@ sweep (via ``run_site_sentry``'s ``incident_sync``).
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -406,21 +411,28 @@ def _maybe_escalate(state: SiteIncident, *, deps: IncidentDeps, now: datetime) -
     return "incident aged out unresolved (crew task ended, check still failing)"
 
 
+def _cancel_unshipped_fix(state: SiteIncident, *, deps: IncidentDeps) -> str:
+    """Cancel an incident's fix Task if it never shipped; return its PR suffix.
+
+    A fix that never shipped is moot once the incident closes — cancel it
+    so the crew doesn't pick it up later. Only our own blocked stamp is
+    ours to clear; a crew-blocked task stays with #519/#410's flow.
+    """
+    task = deps.task_store.get(state.task_id) if state.task_id else None
+    if task is None:
+        return ""
+    fix = f" Crew fix: {task.pr_url}." if task.pr_url else ""
+    ours = str(task.payload.get("blocked_reason") or "").startswith(BLOCKED_REASON_PREFIX)
+    if task.status in ("queued", "unassigned") or (task.status == "blocked" and ours):
+        deps.task_store.update_status(task.id, "cancelled")
+    return fix
+
+
 def _resolve(state: SiteIncident, *, deps: IncidentDeps, now: datetime) -> str:
     """Close an incident whose check passes again; record the resolution."""
     state.status = "resolved"
     state.resolved_at = now
-    fix = ""
-    task = deps.task_store.get(state.task_id) if state.task_id else None
-    if task is not None:
-        if task.pr_url:
-            fix = f" Crew fix: {task.pr_url}."
-        # A fix that never shipped is moot now — cancel it so the crew
-        # doesn't pick it up later. Only our own blocked stamp is ours to
-        # clear; a crew-blocked task stays with #519/#410's flow.
-        ours = str(task.payload.get("blocked_reason") or "").startswith(BLOCKED_REASON_PREFIX)
-        if task.status in ("queued", "unassigned") or (task.status == "blocked" and ours):
-            deps.task_store.update_status(task.id, "cancelled")
+    fix = _cancel_unshipped_fix(state, deps=deps)
     state.resolution = (
         f"check passed {CLOSE_AFTER} probes in a row after "
         f"{state.failure_count} failed probe(s).{fix}"
@@ -441,6 +453,42 @@ def _resolve(state: SiteIncident, *, deps: IncidentDeps, now: datetime) -> str:
         )
     )
     return f"incident resolved for {state.check_path}"
+
+
+def _resolve_undeclared(state: SiteIncident, *, deps: IncidentDeps, now: datetime) -> str:
+    """Close an open incident whose check left the manifest's declared set.
+
+    A removed check is never probed again, so the incident could neither
+    pass (auto-resolve) nor fail (update) — it would sit open forever,
+    which is how twin's removed ``/health`` check stayed "Failing" in HQ
+    after the manifest dropped it. The check no longer exists; there is
+    nothing left to fix.
+    """
+    state.status = "resolved"
+    state.resolved_at = now
+    fix = _cancel_unshipped_fix(state, deps=deps)
+    state.resolution = (
+        "check removed from the manifest's declared health checks — "
+        "it is no longer probed, so the incident closes itself "
+        f"after {state.failure_count} failed probe(s).{fix}"
+    )
+    deps.record(
+        _entry(
+            state.tenant_id,
+            state.project,
+            "site_incident_resolved",
+            now,
+            decision_id=state.decision_id or "",
+            error=None,
+            extra={
+                "url": state.url,
+                "check_path": state.check_path,
+                "resolution": state.resolution,
+                "undeclared": True,
+            },
+        )
+    )
+    return f"incident auto-resolved for {state.check_path} (check no longer declared)"
 
 
 def _open(state: SiteIncident, *, deps: IncidentDeps, now: datetime) -> str:
@@ -488,8 +536,15 @@ def sync_site_incident(
     now: datetime,
     *,
     deps: IncidentDeps,
+    declared_paths: Collection[str] | None = None,
 ) -> str | None:
     """Apply one probe outcome to every check's incident lifecycle.
+
+    ``declared_paths`` is the manifest's declared health-check set, passed
+    only when the caller actually loaded the manifest: open incidents for
+    checks outside it belong to checks that no longer exist and resolve
+    themselves here. ``None`` (no manifest in hand) leaves them alone —
+    absence of evidence is never a resolution.
 
     Returns a note for the job's outcome line when something happened,
     else None. Never raises for a notifier problem.
@@ -515,4 +570,15 @@ def sync_site_incident(
             if note:
                 notes.append(note)
         deps.store.save(state)
+    if declared_paths is not None:
+        declared = set(declared_paths)
+        for state in deps.store.list_all():
+            if (
+                state.tenant_id == tenant_id
+                and state.project == project
+                and state.status == "open"
+                and state.check_path not in declared
+            ):
+                notes.append(_resolve_undeclared(state, deps=deps, now=now))
+                deps.store.save(state)
     return "; ".join(notes) or None

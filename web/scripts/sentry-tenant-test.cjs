@@ -204,6 +204,93 @@ test("an unmonitored project's declarations change nothing", () => {
   assert.equal(merged.projects.length, 0);
 });
 
+// A check removed from the manifest is never probed again, so its last
+// sample must not render forever (twin's /health stayed "Failing" after
+// the manifest dropped it). The declared set subtracts as well as adds.
+test("a sampled check the manifest no longer declares disappears", () => {
+  const h = health(
+    project({}, [
+      check({ name: null, state: "verified" }),
+      check({
+        check_path: "/health", name: null, state: "failing", ok: false,
+        status_code: 404, error: "expected 200, got 404",
+      }),
+    ]),
+  );
+  assert.equal(h.projects[0].ok, false);
+  const merged = sentry.mergeDeclaredChecks(h, [
+    {
+      project: "demo-site", monitored: true,
+      checks: [{ path: "/", name: null }, { path: "/api/me", name: "Guest auth" }],
+    },
+  ]);
+  const [p] = merged.projects;
+  assert.deepEqual(
+    p.checks.map((c) => c.check_path),
+    ["/", "/api/me"],
+  );
+  // The declared sampled check keeps its sample; the declared unsampled
+  // one joins as unverified; the stale failure is gone, incident and all.
+  assert.equal(p.checks[0].state, "verified");
+  assert.equal(p.checks[1].state, "unverified");
+  assert.equal(p.ok, true);
+  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 1, failing: 0, unverified: 1, total: 2 });
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 0, total: 1, waiting: 1 });
+  const tile = sentry.siteTile(merged, [target()], NOW);
+  assert.equal(tile.text, "demo-site: 1 of 2 checks verified");
+});
+
+test("subtraction never touches an unmonitored project or one with no declared entry", () => {
+  const stale = () =>
+    project({}, [
+      check({
+        check_path: "/health", name: null, state: "failing", ok: false,
+        status_code: 404, error: "expected 200, got 404",
+      }),
+    ]);
+  const unmonitored = sentry.mergeDeclaredChecks(health(stale()), [
+    { project: "demo-site", monitored: false, checks: [{ path: "/", name: null }] },
+  ]);
+  assert.deepEqual(
+    unmonitored.projects[0].checks.map((c) => c.check_path),
+    ["/health"],
+  );
+  const undeclared = sentry.mergeDeclaredChecks(health(stale()), [
+    { project: "other-site", monitored: true, checks: [{ path: "/", name: null }] },
+  ]);
+  const demo = undeclared.projects.find((p) => p.project === "demo-site");
+  assert.deepEqual(
+    demo.checks.map((c) => c.check_path),
+    ["/health"],
+  );
+  assert.equal(demo.ok, false);
+});
+
+test("a declared check that is still failing keeps the project failing after subtraction", () => {
+  const h = health(
+    project({}, [
+      check({
+        check_path: "/health", name: null, state: "failing", ok: false,
+        status_code: 404, error: "expected 200, got 404",
+      }),
+      check({
+        check_path: "/api/me", name: null, state: "failing", ok: false,
+        status_code: 500, error: "expected 200, got 500",
+      }),
+    ]),
+  );
+  const merged = sentry.mergeDeclaredChecks(h, [
+    { project: "demo-site", monitored: true, checks: [{ path: "/api/me", name: "Guest auth" }] },
+  ]);
+  const [p] = merged.projects;
+  assert.deepEqual(
+    p.checks.map((c) => c.check_path),
+    ["/api/me"],
+  );
+  assert.equal(p.ok, false);
+  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 0, failing: 1, unverified: 0, total: 1 });
+});
+
 test("a declared name lands on the sampled check it belongs to", () => {
   const h = health(project({}, [check({ check_path: "/api/me", name: null, state: "verified" })]));
   const merged = sentry.mergeDeclaredChecks(h, [

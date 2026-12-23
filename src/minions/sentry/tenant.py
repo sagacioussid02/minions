@@ -19,14 +19,19 @@ read, which is a job failure.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from minions.models.manifest import Manifest
-from minions.scheduled.site_sentry import ProbeSample, SiteSentryOutcome, _persist_samples
+from minions.scheduled.site_sentry import (
+    ProbeSample,
+    SiteSentryOutcome,
+    _configured_check_paths,
+    _persist_samples,
+)
 from minions.sentry.safe_http import RefusedURLError, SafeResponse, check_url, safe_get
 
 if TYPE_CHECKING:
@@ -51,8 +56,13 @@ Persist = Callable[[str, list[SiteSentryOutcome], datetime], None]
 # After each probe: update the alert (D5). Returns a note for the outcome line.
 OnProbe = Callable[[UUID, str, str, SiteSentryOutcome, datetime], str | None]
 # After each probe: step the site-incident lifecycle (#532) — a sustained
-# failure files crew work, a sustained recovery resolves it. Same shape.
-OnIncident = OnProbe
+# failure files crew work, a sustained recovery resolves it. OnProbe plus
+# the manifest's declared check paths: this runner only reaches the call
+# with a manifest loaded, and the incident sync uses the declared set to
+# close incidents for checks the manifest no longer declares.
+OnIncident = Callable[
+    [UUID, str, str, SiteSentryOutcome, datetime, Collection[str] | None], str | None
+]
 
 
 class ManifestNotLoadedError(Exception):
@@ -143,7 +153,9 @@ def run_tenant_site_sentry(
         if alert:
             notes.append(alert)
     if on_incident is not None and outcome.samples:
-        incident = on_incident(tenant_id, project, url, outcome, at)
+        incident = on_incident(
+            tenant_id, project, url, outcome, at, _configured_check_paths(manifest)
+        )
         if incident:
             notes.append(incident)
     return "; ".join(notes)

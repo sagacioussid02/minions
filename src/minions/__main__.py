@@ -2801,7 +2801,12 @@ def worker(
         )
 
     def _site_incident(
-        tenant_id: UUID, project: str, url: str, outcome: SiteSentryOutcome, now: datetime
+        tenant_id: UUID,
+        project: str,
+        url: str,
+        outcome: SiteSentryOutcome,
+        now: datetime,
+        declared_paths: list[str] | None = None,
     ) -> str | None:
         from minions.sentry.incidents import sync_site_incident
 
@@ -2811,6 +2816,7 @@ def worker(
             url,
             outcome,
             now,
+            declared_paths=declared_paths,
             deps=_site_incident_deps(
                 decision_tenant_id=str(tenant_id),
                 send=lambda subject, body: _send_to_tenant(tenant_id, subject, body),
@@ -4446,7 +4452,12 @@ def cron_site_sentry(
         raise typer.Exit(2)
 
     def _founder_incident_sync(
-        tenant_id: str, proj: str, url: str, outcome: Any, now: datetime
+        tenant_id: str,
+        proj: str,
+        url: str,
+        outcome: Any,
+        now: datetime,
+        declared_paths: Any = None,
     ) -> str | None:
         from minions.sentry.incidents import sync_site_incident
 
@@ -4456,6 +4467,7 @@ def cron_site_sentry(
             url,
             outcome,
             now,
+            declared_paths=declared_paths,
             deps=_site_incident_deps(decision_tenant_id=None, send=_alert_operator),
         )
 
