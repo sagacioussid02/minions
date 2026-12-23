@@ -173,6 +173,30 @@ def ensure_pull_request(
         ) from e
 
 
+def settled_merge_state(github: Any, *, number: int, reads: int = 5) -> str:
+    """Read a PR's merge state until it settles (D2 lost-response rule).
+
+    Returns ``"merged"`` (GitHub shows the PR merged), ``"unmerged"``
+    (GitHub shows it closed without merging — a proven non-merge), or
+    ``"unproven"``. An *open* read is never proof the merge failed: the
+    first read after a lost merge response can still show the PR open
+    while the merge is landing, so open reads are re-read up to
+    ``reads`` times and only a merged/closed state settles the question.
+    A read failure likewise proves nothing and counts toward the bound.
+    """
+    for _ in range(max(1, reads)):
+        try:
+            pr = github.get_pull_request(number)
+        except Exception:  # noqa: BLE001 — an unreadable state proves nothing
+            continue
+        if bool(getattr(pr, "merged", False)):
+            return "merged"
+        if str(getattr(pr, "state", "")).lower() == "closed":
+            return "unmerged"
+        # Still open: not settled — keep re-reading within the bound.
+    return "unproven"
+
+
 def adopted_merge(github: Any, *, number: int) -> bool:
     """True only when GitHub positively shows PR ``number`` as merged.
 

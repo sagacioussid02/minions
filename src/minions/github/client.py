@@ -963,6 +963,30 @@ class GitHubClient:
                 worst = conclusion
         return worst
 
+    def mark_pull_request_ready(self, *, number: int, node_id: str | None = None) -> None:
+        """Mark a draft PR ready for review (GraphQL
+        ``markPullRequestReadyForReview``) — the first of the two GitHub
+        writes in the D2 merge protocol; merging is the second."""
+        if node_id is None:
+            node_id = self.get_pull_request(number).node_id
+        if not node_id:
+            raise GitHubError(f"PR #{number} has no node id; cannot mark it ready")
+        mutation = (
+            "mutation($id: ID!) {"
+            " markPullRequestReadyForReview(input: {pullRequestId: $id})"
+            " { pullRequest { number } } }"
+        )
+        r = self._request(
+            "POST",
+            "/graphql",
+            json={"query": mutation, "variables": {"id": node_id}},
+        )
+        data = r.json()
+        if data.get("errors"):
+            raise GitHubError(
+                f"markPullRequestReadyForReview failed: {data['errors'][0].get('message')}"
+            )
+
     def get_pr_merge_state(self, number: int) -> str | None:
         """Return GitHub's mergeability state for a PR when available.
 

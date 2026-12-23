@@ -3026,17 +3026,65 @@ def worker(
             files = (t.payload.get("files") if t is not None else None) or None
             return [str(f) for f in files] if isinstance(files, list) else None
 
+        from minions.autonomy.merge_slot import MergeSlotStore
+
+        merge_slots = MergeSlotStore(ENGINEER_RUNS_PATH.parent / "merge_slots.json")
+
         def _merges_today(project: str) -> int:
-            start = datetime.now(tz=UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-            return sum(
-                1
-                for e in activity.read_events(
-                    ["autonomous_action"], project=project, tenant_id=tenant
-                )
-                if e.timestamp >= start
-                and (e.extra or {}).get("outcome") == "merge"
-                and not (e.extra or {}).get("shadow")
-            )
+            # Task 6 (D2/B2): the reservation records decide the cap, not
+            # the after-the-fact count of past merge events. This reports
+            # the slots the reservation store has charged for today, so
+            # the gates see the same number the protocol enforces.
+            return merge_slots.charged_count(project, MergeSlotStore.day_of(datetime.now(tz=UTC)))
+
+        def _stop_check(rec: Any, verdict: Any) -> Any:
+            # D1: pause, freeze, kill switch and consent are re-read
+            # immediately before each GitHub write, not only at run start.
+            def check(_write: str) -> str | None:
+                if autonomy_mode() != "on":
+                    return "the fleet kill switch (MINIONS_AUTONOMY) is no longer on"
+                m = by_name[rec.project]
+                # The freeze record is the manifest's, refreshed by save_keys.
+                fresh = _mine().get(rec.project, m)
+                if fresh.autonomy_frozen_at is not None:
+                    return f"autonomy for {rec.project} was frozen before the merge write"
+                read = _consent(rec.project)
+                rec.consent_read_state = read.record_state
+                if not read.live:
+                    return (
+                        f"consent is no longer live for {rec.project} (read as {read.record_state})"
+                    )
+                permit = _merge_permit(rec, verdict.effective_risk)
+                if not permit.allowed:
+                    return str(permit.reason)
+                return None
+
+            return check
+
+        def _recheck(gh: Any, rec: Any, sha: str | None) -> Any:
+            def check() -> tuple[bool, str | None]:
+                try:
+                    fresh = gh.get_pull_request(rec.pr_number or 0)
+                except Exception:  # noqa: BLE001 - unreadable fails closed
+                    return False, "the PR could not be re-read at the recheck after marking ready"
+                if fresh.head_sha != sha:
+                    return False, (
+                        f"PR head moved after marking ready: reviewed {sha}, current {fresh.head_sha}"
+                    )
+                try:
+                    conclusion, _ = gh.get_pr_check_status(rec.pr_number or 0)
+                except Exception:  # noqa: BLE001
+                    return False, "required CI could not be read at the recheck"
+                if conclusion != "success":
+                    return (
+                        False,
+                        f"required CI at the head SHA is {conclusion or 'unknown'} at the recheck",
+                    )
+                if rec.reviewers and not all(r.status == "approved" for r in rec.reviewers):
+                    return False, "not every assigned reviewer still approves at the recheck"
+                return True, None
+
+            return check
 
         def _act(rec: Any, pr: Any, verdict: Any, _files: Any) -> str:
             m = by_name[rec.project]
@@ -3061,6 +3109,10 @@ def worker(
                             else None
                         },
                     ),
+                    reservation_store=merge_slots,
+                    daily_cap=m.autonomy_daily_cap,
+                    stop_check=_stop_check(rec, verdict),
+                    recheck=_recheck(gh, rec, pr.head_sha),
                 )
 
         shadow = shadow_pass(
