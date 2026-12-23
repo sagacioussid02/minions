@@ -1657,7 +1657,28 @@ def _build_operator_review_comment(
         f"| **Files** | {len(allowed_files)} |\n\n"
         "### Files changed\n"
         f"{files_block}\n\n"
-        "### Next step — operator action\n"
+        "### Next step — operator action\n" + _operator_next_steps(manifest)
+    )
+
+
+def _operator_next_steps(manifest: Manifest) -> str:
+    """What the owner does next, for where they actually work.
+
+    First-user test (minor): a hosted owner was told to run
+    ``minions decisions reject <id>`` — a CLI they do not have — and that the
+    agent "has no merge capability", which is not true once they let the crew
+    merge. A hosted (tenant) project gets HQ and GitHub steps instead.
+    """
+    if manifest.tenant_id is not None:
+        return (
+            "1. Review the diff here on GitHub.\n"
+            "2. If it needs changes, use **Review changes → Request changes** on "
+            "this PR: the crew reads your review and pushes a fix to this same PR.\n"
+            "3. If it looks good, merge it. The crew merges by itself only if you "
+            "turned that on in the project's settings in HQ.\n"
+            "4. If you no longer want this change, close the PR.\n"
+        )
+    return (
         "1. Review the diff. The agent has **no merge capability** by design.\n"
         "2. If it looks good, mark the PR ready-for-review and merge.\n"
         "3. If not, close the PR and reject the underlying Decision with "

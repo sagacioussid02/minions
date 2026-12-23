@@ -33,6 +33,7 @@ import {
 import { tierFor } from "./roles";
 import { describe, deepLinks } from "./activity-renderer";
 import { humanizeEventName } from "./error-presentation";
+import { prReadiness } from "./card-plan";
 import { configuredAgentRoster } from "./roster";
 import { normalizeTeam, type TeamSettings } from "./settings";
 import { rowsOnSeats, seatKey } from "./team";
@@ -1214,6 +1215,13 @@ function taskBoardColumn(status: Task["status"]): SprintColumn | null {
  * reaches "done" when every subtask is done. Falls back to the
  * decision-derived column when the story has no subtasks.
  */
+/** An ISO timestamp from a text or Date column, or null when absent or unparseable. */
+function isoOrNull(v: Date | string | null | undefined): string | null {
+  if (v === null || v === undefined || v === "") return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 function storyColumnFromTasks(tasks: Task[], fallback: SprintColumn): SprintColumn {
   let least: SprintColumn | null = null;
   for (const t of tasks) {
@@ -1303,6 +1311,13 @@ export async function listSprintBoard(
         WHEN d.status IN ('rejected', 'timed_out') THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'merged' THEN 'done'
         WHEN d.status = 'executed' AND er.pr_state = 'closed' THEN 'done'
+        -- Review of #602: a standing request for changes, on GitHub or from
+        -- the crew, outranks green CI, so the card is not "ready to merge".
+        -- Mirrors prReadiness in card-plan.ts.
+        WHEN d.status = 'executed' AND (
+          er.payload->>'gh_review_state' = 'changes_requested'
+          OR er.payload->>'review_status' = 'changes_requested'
+        ) THEN 'in_progress'
         WHEN d.status = 'executed' AND er.payload->>'ci_conclusion' = 'failure' THEN 'in_progress'
         WHEN d.status = 'executed' AND er.payload->>'ci_conclusion' = 'pending' THEN 'in_progress'
         WHEN d.status = 'executed' AND er.payload->>'ci_conclusion' = 'success' THEN 'review'
@@ -1337,6 +1352,24 @@ export async function listSprintBoard(
       er.payload->>'skip_reason' AS skip_reason,
       NULLIF(er.payload->>'superseded_at', '')::timestamptz AS superseded_at,
       NULLIF(er.payload->>'human_handoff_posted_at', '')::timestamptz AS human_handoff_posted_at,
+      er.payload->>'gh_review_state' AS gh_review_state,
+      NULLIF(er.payload->>'gh_changes_requested_at', '') AS gh_changes_requested_at,
+      NULLIF(er.payload->>'gh_changes_requested_commit', '') AS gh_changes_requested_commit,
+      NULLIF(er.payload->>'gh_head_sha', '') AS gh_head_sha,
+      NULLIF(er.payload->>'gh_review_event_at', '') AS gh_review_event_at,
+      NULLIF(er.payload->>'last_synced_at', '') AS last_synced_at,
+      -- When the crew's reviewers asked for changes: the newest comment of a
+      -- reviewer whose standing verdict is changes_requested.
+      (
+        SELECT MAX(NULLIF(rv->>'comment_posted_at', ''))
+        FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(er.payload->'reviewers') = 'array'
+            THEN er.payload->'reviewers' ELSE '[]'::jsonb END
+        ) rv
+        WHERE rv->>'status' = 'changes_requested'
+      ) AS crew_changes_requested_at,
+      fx.status AS repair_status,
+      fx.at AS repair_at,
       ej.status AS exec_job_status,
       ej.run_at AS exec_job_run_at,
       ej.attempts AS exec_job_attempts,
@@ -1382,6 +1415,23 @@ export async function listSprintBoard(
       ORDER BY s.ts DESC
       LIMIT 1
     ) lc ON TRUE
+    LEFT JOIN LATERAL (
+      -- Review of #602: what the repair queue itself holds for this PR, so a
+      -- card says "queued" only on a queue receipt. A fix decision is the
+      -- tenant repair path's unit of work (scheduled/fix_decision.py):
+      -- approved = queued, executed = its engineer run happened.
+      SELECT
+        fd.status,
+        COALESCE(fr.completed_at, fd.resolved_at, fd.created_at) AS at
+      FROM decisions fd
+      LEFT JOIN engineer_runs fr ON fr.decision_id = fd.id::text AND fr.tenant_id = ${tid}
+      WHERE fd.tenant_id = ${tid}
+        AND fd.payload->>'proposer_role' = 'fix_decision'
+        AND fd.payload->>'original_decision_id' = d.id::text
+        AND fd.status IN ('approved', 'executed')
+      ORDER BY fd.created_at DESC
+      LIMIT 1
+    ) fx ON TRUE
     WHERE d.tenant_id = ${tid}
       AND COALESCE(d.payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
       AND (${project ?? null}::text IS NULL OR d.project = ${project ?? null})
@@ -1443,6 +1493,15 @@ export async function listSprintBoard(
     skip_reason: string | null;
     superseded_at: Date | null;
     human_handoff_posted_at: Date | null;
+    gh_review_state: string | null;
+    gh_changes_requested_at: string | null;
+    gh_changes_requested_commit: string | null;
+    gh_head_sha: string | null;
+    gh_review_event_at: string | null;
+    last_synced_at: string | null;
+    crew_changes_requested_at: string | null;
+    repair_status: string | null;
+    repair_at: Date | string | null;
     exec_job_status: string | null;
     exec_job_run_at: Date | null;
     exec_job_attempts: number | null;
@@ -1489,7 +1548,7 @@ export async function listSprintBoard(
       const cardTasks = tasksByDecision.get(r.decision_id) ?? [];
       const closedUnexecuted =
         r.decision_status === "rejected" || r.decision_status === "timed_out";
-      const column: SprintColumn =
+      const storyColumn: SprintColumn =
         decisionColumn === "awaiting_you" ||
         closedUnexecuted ||
         cardTasks.length === 0 ||
@@ -1499,6 +1558,26 @@ export async function listSprintBoard(
         r.pr_state === "closed"
           ? decisionColumn
           : storyColumnFromTasks(cardTasks, decisionColumn);
+      // One readiness rule for the board, the summary and the card line
+      // (review of #602): an open PR that is not ready to merge never sits
+      // in Review, whichever way its column was derived.
+      const readiness =
+        r.pr_state === "open" && r.pr_url !== null
+          ? prReadiness({
+              column: storyColumn,
+              ci_conclusion: r.ci_conclusion,
+              review_status: r.explicit_review_status ?? "",
+              gh_review_state: r.gh_review_state,
+              last_failure_kind: r.last_failure_kind,
+              human_handoff_posted_at: r.human_handoff_posted_at ? r.human_handoff_posted_at.toISOString() : null,
+              merge_blocked_reason: r.merge_blocked_reason,
+            })
+          : null;
+      const column: SprintColumn =
+        storyColumn === "review" &&
+        (readiness === "changes_requested" || readiness === "ci_failing" || readiness === "ci_running")
+          ? "in_progress"
+          : storyColumn;
       const stalled =
         !liveCrew && (
           (column === "awaiting_you" && ageMin > 24 * 60) ||
@@ -1506,10 +1585,15 @@ export async function listSprintBoard(
           (column === "approved" && r.expedited && ageMin > 15) ||
           (column === "approved" && ageMin > 6.5 * 60)
         );
+      // Tightened only (review of #602): a standing request for changes on
+      // GitHub or from the crew keeps the merge button off.
       const can_auto_merge =
         r.column === "review" &&
+        column === "review" &&
         r.risk === "low" &&
         r.ci_conclusion === "success" &&
+        r.gh_review_state !== "changes_requested" &&
+        r.explicit_review_status !== "changes_requested" &&
         r.pr_url !== null &&
         r.pr_number !== null;
       const proposerRole = r.proposer_role ?? "system";
@@ -1534,6 +1618,20 @@ export async function listSprintBoard(
         pr_state: r.pr_state,
         can_auto_merge,
       });
+      // The pill follows the same readiness rule: a standing GitHub request
+      // for changes is not cleared by the crew's own approval.
+      const githubHolds =
+        readiness === "changes_requested" &&
+        r.gh_review_state === "changes_requested" &&
+        review.status !== "changes_requested";
+      const shownReview = githubHolds
+        ? {
+            ...review,
+            status: "changes_requested" as const,
+            label: "Changes requested on GitHub",
+            lastAction: "A reviewer on GitHub asked for changes. The crew's approval does not clear that request.",
+          }
+        : review;
       return {
         decision_id: r.decision_id,
         project: r.project,
@@ -1572,9 +1670,9 @@ export async function listSprintBoard(
         has_security_review: r.has_security_review,
         has_devils_advocate: r.has_devils_advocate,
         can_auto_merge,
-        review_status: review.status,
-        review_status_label: review.label,
-        crew_last_action: review.lastAction,
+        review_status: shownReview.status,
+        review_status_label: shownReview.label,
+        crew_last_action: shownReview.lastAction,
         reviewers: review.reviewers,
         iteration_count: r.iteration_count,
         last_failure_kind: r.last_failure_kind,
@@ -1585,6 +1683,20 @@ export async function listSprintBoard(
         human_handoff_posted_at: r.human_handoff_posted_at
           ? r.human_handoff_posted_at.toISOString()
           : null,
+        gh_review_state: r.gh_review_state ?? null,
+        gh_changes_requested_at: isoOrNull(r.gh_changes_requested_at),
+        gh_changes_requested_commit: r.gh_changes_requested_commit ?? null,
+        gh_head_sha: r.gh_head_sha ?? null,
+        gh_review_event_at: isoOrNull(r.gh_review_event_at),
+        last_synced_at: isoOrNull(r.last_synced_at),
+        crew_changes_requested_at: isoOrNull(r.crew_changes_requested_at),
+        repair:
+          (r.repair_status === "approved" || r.repair_status === "executed") && isoOrNull(r.repair_at)
+            ? {
+                status: r.repair_status === "approved" ? ("queued" as const) : ("ran" as const),
+                at: isoOrNull(r.repair_at) as string,
+              }
+            : null,
         live_crew: liveCrew,
         execution_job: r.exec_job_status
           ? {

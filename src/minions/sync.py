@@ -225,8 +225,24 @@ def sync_record(
     # failing the lifecycle sync or fabricating a state).
     gh_review_state = record.gh_review_state
     gh_check_conclusion = record.gh_check_conclusion
+    requested_at = record.gh_changes_requested_at
+    requested_commit = record.gh_changes_requested_commit
     try:
-        gh_review_state = github.get_pull_request_review_state(record.pr_number)
+        # Review of #602: the canonical state is the whole review list
+        # replayed in submission order (review_state.summarize_reviews), the
+        # one rule the repair queue uses too. A webhook delivery only asks
+        # for this sync to run sooner; it never writes the state itself.
+        from minions.review_state import summarize_reviews
+
+        summary = summarize_reviews(github.list_pull_request_reviews(record.pr_number))
+        gh_review_state = summary.state
+        requested_commit = summary.requested_on_commit
+        requested_at = None
+        if summary.requested_at:
+            try:
+                requested_at = datetime.fromisoformat(summary.requested_at.replace("Z", "+00:00"))
+            except ValueError:
+                requested_at = None
     except Exception:  # noqa: BLE001 — review state is enrichment, not lifecycle
         logger.debug("sync: review-state read failed for PR #%s", record.pr_number)
     if pr.head_sha:
@@ -244,6 +260,9 @@ def sync_record(
             "last_synced_at": now,
             "sync_error": None,
             "gh_review_state": gh_review_state,
+            "gh_changes_requested_at": requested_at,
+            "gh_changes_requested_commit": requested_commit,
+            "gh_head_sha": pr.head_sha or record.gh_head_sha,
             "gh_check_conclusion": gh_check_conclusion,
             "pr_github_updated_at": gh_updated_at or record.pr_github_updated_at,
         }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -571,3 +572,122 @@ def test_pr_sync_staleness_bound() -> None:
     assert pr_sync_is_stale(old, now=now) is True
     merged = store_rec.model_copy(update={"pr_state": "merged", "last_synced_at": None})
     assert pr_sync_is_stale(merged, now=now) is False
+
+
+# --- review of #602: review state from the whole ordered list ---------------
+
+
+def _sync_with_reviews(tmp_path: Path, reviews: list[dict[str, Any]], *, head: str = "abc123"):
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/o/r/pulls/1":
+            return httpx.Response(200, json={**_pr_json(), "head": {"sha": head, "ref": "b"}})
+        if req.url.path == "/repos/o/r/pulls/1/reviews":
+            return httpx.Response(200, json=reviews)
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    sync_record(rec, github=_client(handler), store=store)
+    after = store.get("dec-1")
+    assert after is not None
+    return after
+
+
+def _review(rid: int, login: str, state: str, at: str, commit: str = "abc123") -> dict[str, Any]:
+    return {
+        "id": rid,
+        "state": state,
+        "user": {"login": login, "type": "User"},
+        "submitted_at": at,
+        "commit_id": commit,
+        "body": "",
+    }
+
+
+def test_a_delayed_older_request_does_not_beat_a_newer_approval(tmp_path: Path) -> None:
+    # Listed out of order (as a delayed or replayed delivery would arrive):
+    # the 09:59 approval is the reviewer's standing review.
+    after = _sync_with_reviews(
+        tmp_path,
+        [
+            _review(2, "owner", "APPROVED", "2026-12-23T09:59:00Z"),
+            _review(1, "owner", "CHANGES_REQUESTED", "2026-12-23T05:00:00Z"),
+        ],
+    )
+    assert after.gh_review_state == "approved"
+    assert after.gh_changes_requested_at is None
+
+
+def test_same_reviewer_reversal_then_reversal_again(tmp_path: Path) -> None:
+    after = _sync_with_reviews(
+        tmp_path,
+        [
+            _review(1, "owner", "CHANGES_REQUESTED", "2026-12-23T05:00:00Z", "c1"),
+            _review(2, "owner", "APPROVED", "2026-12-23T09:59:00Z", "c2"),
+            _review(3, "owner", "CHANGES_REQUESTED", "2026-12-23T10:00:00Z", "c2"),
+        ],
+        head="c2",
+    )
+    assert after.gh_review_state == "changes_requested"
+    assert after.gh_changes_requested_commit == "c2"
+    assert after.gh_changes_requested_at is not None
+    assert after.gh_changes_requested_at.hour == 10
+
+
+def test_another_reviewer_still_requesting_changes_stands(tmp_path: Path) -> None:
+    after = _sync_with_reviews(
+        tmp_path,
+        [
+            _review(1, "teammate", "CHANGES_REQUESTED", "2026-12-23T05:00:00Z"),
+            _review(2, "owner", "APPROVED", "2026-12-23T09:59:00Z"),
+        ],
+    )
+    assert after.gh_review_state == "changes_requested"
+
+
+def test_a_dismissed_request_clears(tmp_path: Path) -> None:
+    after = _sync_with_reviews(tmp_path, [_review(1, "owner", "DISMISSED", "2026-12-23T05:00:00Z")])
+    assert after.gh_review_state is None
+    assert after.gh_changes_requested_commit is None
+
+
+def test_a_new_head_after_the_request_is_recorded(tmp_path: Path) -> None:
+    after = _sync_with_reviews(
+        tmp_path,
+        [_review(1, "owner", "CHANGES_REQUESTED", "2026-12-23T05:00:00Z", "old")],
+        head="new",
+    )
+    assert after.gh_review_state == "changes_requested"
+    assert after.gh_changes_requested_commit == "old"
+    assert after.gh_head_sha == "new"
+
+
+def test_an_older_concurrent_sync_result_does_not_overwrite_review_state(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    store = EngineerRunStore(tmp_path / "runs.json")
+    rec = _saved_record(store)
+    store.update(
+        rec.model_copy(
+            update={
+                "gh_review_state": "approved",
+                "pr_github_updated_at": datetime(2026, 12, 23, 10, tzinfo=UTC),
+            }
+        )
+    )
+    rec = store.get("dec-1")
+    assert rec is not None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/repos/o/r/pulls/1":
+            return httpx.Response(200, json=_pr_json(updated_at="2026-12-23T05:00:00Z"))
+        if req.url.path == "/repos/o/r/pulls/1/reviews":
+            return httpx.Response(
+                200, json=[_review(1, "owner", "CHANGES_REQUESTED", "2026-12-23T05:00:00Z")]
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    sync_record(rec, github=_client(handler), store=store)
+    after = store.get("dec-1")
+    assert after is not None and after.gh_review_state == "approved"

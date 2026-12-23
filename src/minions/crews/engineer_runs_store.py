@@ -103,6 +103,13 @@ class EngineerRunRecord(BaseModel):
     # yet" only from a synced gh_review_state, never from absence.
     gh_review_state: str | None = None  # "approved" | "changes_requested" | "commented"
     gh_check_conclusion: str | None = None  # worst check-run conclusion, or "pending"
+    # Review of #602: the standing change request behind gh_review_state, from
+    # the same replayed review list: when it was submitted and on which
+    # commit, plus the PR's head at sync time. HQ's stall clock and "a fix was
+    # pushed since" read these, never a webhook delivery.
+    gh_changes_requested_at: datetime | None = None
+    gh_changes_requested_commit: str | None = None
+    gh_head_sha: str | None = None
     # GitHub's updated_at for the PR as of the last applied sync result —
     # the result's version. A sync result older than this is stale and
     # must not overwrite the recorded state (out-of-order protection).

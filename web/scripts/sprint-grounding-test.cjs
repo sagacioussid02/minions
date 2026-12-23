@@ -22,7 +22,7 @@ function load(file, imports = {}) {
 
 const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 const vocab = load("lib/vocabulary.ts");
 
 test("a skipped sprint names the sprint, the project and why", () => {

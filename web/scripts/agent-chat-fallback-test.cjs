@@ -24,7 +24,7 @@ function load(file, imports = {}) {
 
 const chat = load("lib/agent-chat/chat.ts", {
   "@anthropic-ai/sdk": function Anthropic() {},
-  "./context": { teamMemberLine: () => "", operatorQuestionsSection: () => null },
+  "./context": { teamMemberLine: () => "", operatorQuestionsSection: () => null, workStateSection: () => null },
 });
 
 const CONTEXT = {

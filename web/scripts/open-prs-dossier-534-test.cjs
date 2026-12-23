@@ -42,6 +42,7 @@ function loadQueries(fakeSql) {
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": { humanizeEventName: (n) => n },
+    "./card-plan": loadModule("lib/card-plan.ts"),
     "./roster": { configuredAgentRoster: () => [] },
     "./agent-activity": loadModule("lib/agent-activity.ts"),
     "./agent-work": loadModule("lib/agent-work.ts"),

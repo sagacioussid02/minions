@@ -26,7 +26,9 @@ function load(file, imports = {}) {
 const sentry = load("lib/sentry.ts");
 const schemas = load("lib/schemas.ts");
 const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const failureEvents = load("lib/failure-events.ts");
 const lively = load("lib/lively-home.ts", {
+  "./failure-events": failureEvents,
   "./sentry": sentry,
   "./schemas": schemas,
   "./decisions-inbox": decisionsInbox,
