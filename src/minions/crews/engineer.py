@@ -29,7 +29,7 @@ import re
 import textwrap
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -1730,15 +1730,125 @@ def _gather_ci_failure_excerpt(github: GitHubClient, pr_number: int) -> str | No
     )
 
 
+def _is_bot_login(login: str, user_type: str = "") -> bool:
+    return user_type.lower() == "bot" or login.endswith("[bot]")
+
+
+# Status lines the crew posts about its own workflow. They are not review
+# feedback, and in the last-N window they crowded out the real verdicts.
+_STATUS_COMMENT_PREFIXES = (
+    "🤖 **Addressing review feedback",
+    "🤖 **Crew review started",
+    "🤖 **Fix decision filed",
+    "🤖 **Operator review requested",
+    "🅿️",
+)
+
+MAX_FEEDBACK_CHARS_PER_ITEM = 3000
+MAX_FEEDBACK_ITEMS = 12
+
+
 def _gather_review_comments(github: GitHubClient, pr_number: int) -> list[dict[str, str]]:
-    """Best-effort fetch of PR review comments for the in-place review-response
-    path. Returns an empty list on any error so the engineer can proceed using
-    just the acceptance criteria.
+    """Every piece of review feedback the repair must answer (first-user B3).
+
+    The old version read only issue comments, so a person's GitHub review
+    ("Request changes" with its body and inline comments) never reached the
+    engineer, and the last five comments were mostly crew status lines.
+    Now:
+
+    * people's submitted reviews (their latest decisive one, plus any later
+      comments) and their inline comments come first, tagged ``owner``;
+    * the crew's review comments follow, tagged ``crew``; the crew's own
+      status lines are dropped.
+
+    Best-effort: any read that fails is skipped, never raised.
     """
-    try:
-        return github.list_issue_comments(number=pr_number)  # type: ignore[no-any-return]
-    except Exception:  # noqa: BLE001
-        return []
+    out: list[dict[str, str]] = []
+    reviews: list[dict[str, Any]] = []
+    with suppress(Exception):
+        reviews = list(github.list_pull_request_reviews(pr_number))
+    human_reviews = [
+        r
+        for r in reviews
+        if not _is_bot_login(str(r.get("user", "")), str(r.get("user_type", "")))
+        and (str(r.get("body") or "").strip() or r.get("state") == "CHANGES_REQUESTED")
+    ]
+    for r in human_reviews:
+        out.append(
+            {
+                "source": "owner",
+                "user": str(r.get("user", "?")),
+                "created_at": str(r.get("submitted_at", "?")),
+                "state": str(r.get("state", "")),
+                "body": str(r.get("body") or "(no summary; see inline comments)"),
+            }
+        )
+    inline: list[dict[str, Any]] = []
+    with suppress(Exception):
+        inline = list(github.list_pull_request_review_comments(pr_number))
+    for c in inline:
+        if _is_bot_login(str(c.get("user", ""))):
+            continue
+        where = f"`{c.get('path', '?')}`" + (f" line {c['line']}" if c.get("line") else "")
+        out.append(
+            {
+                "source": "owner",
+                "user": str(c.get("user", "?")),
+                "created_at": str(c.get("created_at", "?")),
+                "state": "INLINE",
+                "body": f"On {where}: {c.get('body', '')}",
+            }
+        )
+    comments: list[dict[str, Any]] = []
+    with suppress(Exception):
+        comments = list(github.list_issue_comments(number=pr_number))
+    for c in comments:
+        body = str(c.get("body", "") or "")
+        if body.lstrip().startswith(_STATUS_COMMENT_PREFIXES):
+            continue
+        login = str(c.get("user", ""))
+        out.append(
+            {
+                "source": "crew" if _is_bot_login(login) else "owner",
+                "user": login or "?",
+                "created_at": str(c.get("created_at", "?")),
+                "state": "COMMENT",
+                "body": body,
+            }
+        )
+    owner = [f for f in out if f["source"] == "owner"]
+    crew = [f for f in out if f["source"] == "crew"]
+    kept = owner[-MAX_FEEDBACK_ITEMS:] + crew[-max(MAX_FEEDBACK_ITEMS - len(owner), 3) :]
+    for f in kept:
+        if len(f["body"]) > MAX_FEEDBACK_CHARS_PER_ITEM:
+            f["body"] = f["body"][:MAX_FEEDBACK_CHARS_PER_ITEM] + "\n[... truncated]"
+    return kept
+
+
+def render_review_feedback(feedback: list[dict[str, str]]) -> str:
+    """The review-response prompt block: the owner's words first, binding."""
+    owner = [f for f in feedback if f.get("source") == "owner"]
+    crew = [f for f in feedback if f.get("source") != "owner"]
+    parts: list[str] = []
+    if owner:
+        parts.append(
+            "### The owner's review (binding: address every point, or say in the "
+            "PR body exactly which point you could not address and why)"
+        )
+        parts.extend(
+            f"#### {f.get('user', '?')} · {f.get('state', '')} · {f.get('created_at', '?')}\n"
+            f"{f.get('body', '')}"
+            for f in owner
+        )
+    if crew:
+        parts.append("### Crew reviewer feedback")
+        parts.extend(
+            f"#### {f.get('user', '?')} · {f.get('created_at', '?')}\n{f.get('body', '')}"
+            for f in crew
+        )
+    return (
+        "\n\n".join(parts) or "(no review feedback available — diagnose from acceptance criteria)"
+    )
 
 
 def _gather_context_files(github: GitHubClient, base_branch: str) -> list[tuple[str, str]]:
@@ -1930,27 +2040,22 @@ def _run_engineer_llm(
             """
         )
     elif is_review_response and existing_pr_number is not None:
-        review_comments = _gather_review_comments(github, existing_pr_number)
-        comments_block = (
-            "\n\n".join(
-                f"### {c.get('user', '?')} @ {c.get('created_at', '?')}\n{c.get('body', '')}"
-                for c in review_comments[-5:]
-            )
-            or "(no review comments available — diagnose from acceptance criteria)"
-        )
+        comments_block = render_review_feedback(_gather_review_comments(github, existing_pr_number))
         mode_block = textwrap.dedent(
             f"""\
             ## MODE: review response (round #{retry_attempt})
 
-            Crew reviewers requested changes on PR #{existing_pr_number}. Read
+            Reviewers requested changes on PR #{existing_pr_number}. Read
             their feedback below and produce the smallest possible commit on
-            this same branch that addresses every legitimate concern.
+            this same branch that addresses every legitimate concern. The
+            owner's review outranks the crew's: where they disagree, follow
+            the owner.
 
             **DO NOT** open a new PR. DO NOT rewrite unrelated code. If a
             reviewer comment is out of scope for this PR, ignore it here — it
             will be re-classified separately.
 
-            ## Reviewer feedback to address (last 5 comments)
+            ## Reviewer feedback to address
             {comments_block}
             """
         )

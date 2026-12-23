@@ -180,6 +180,11 @@ class EngineerRunRecord(BaseModel):
     conflict_blocked_key: str | None = None
     # Set once the model has resolved a conflict here: a person merges it.
     owner_must_merge: bool = False
+    # First-user test B3: an in-place repair (a fix or conflict decision run
+    # against an existing PR's branch) saves its own run row with the same
+    # pr_number. That row is a commit on the original PR, not a second PR:
+    # this names the original run so sweeps and HQ count the PR once.
+    repair_of_decision_id: str | None = None
     superseded_by_pr_url: str | None = None
     superseded_at: datetime | None = None
 
