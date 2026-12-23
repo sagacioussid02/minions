@@ -29,7 +29,7 @@ import re
 import textwrap
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -455,6 +455,10 @@ def claim_violations(
     found = find_unverifiable_claims(
         pr_files, repo_files, branch_protected=protected, branch=branch
     )
+    from minions.crews.change_claims import change_claim_violations
+
+    # First-user test B2: the body's account of the change must match it.
+    found = [*found, *change_claim_violations(pr_body, files)]
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
@@ -721,6 +725,27 @@ def _plan_excuses_removal(plan_text: str, name: str) -> bool:
     return False
 
 
+_API_CHANGE_VERBS = (
+    *_API_REMOVAL_VERBS,
+    "change the signature",
+    "signature change",
+    "breaking change",
+    "change the interface",
+    "replace the interface",
+)
+
+
+def _plan_excuses_change(plan_text: str, name: str) -> bool:
+    """True when the approved plan names this function together with a
+    signature-change verb (first-user test B2: ``main(argv) -> int`` became
+    ``main()`` with no plan item asking for it)."""
+    for m in re.finditer(rf"\b{re.escape(name)}\b", plan_text):
+        window = plan_text[max(0, m.start() - 160) : m.end() + 160].lower()
+        if any(verb in window for verb in _API_CHANGE_VERBS):
+            return True
+    return False
+
+
 def _run_api_guard(
     *,
     decision: Decision,
@@ -782,10 +807,21 @@ def _run_api_guard(
             excused.append(entry)
         else:
             violations.append(f"public export removed or renamed: `{entry}`")
+    excused_changes: list[str] = []
+    for entry in diff.changed:
+        # "path: name(old) -> name(new) (why)": the name is after the path.
+        name = entry.split(": ", 1)[-1].split("(", 1)[0]
+        if _plan_excuses_change(plan, name):
+            excused_changes.append(entry)
+        else:
+            violations.append(f"public signature changed incompatibly: `{entry}`")
     violations.extend(diff.dangling)
     if excused:
         diff.removed = [e for e in diff.removed if e not in excused]
         diff.excused_removals = excused
+    if excused_changes:
+        diff.changed = [e for e in diff.changed if e not in excused_changes]
+        diff.excused_changes = excused_changes
     if not violations:
         return diff, [], None
     reason = (
@@ -1544,19 +1580,31 @@ def _build_verification_section(
             "— verify API compatibility yourself."
         )
     elif not api_diff.checked:
-        lines.append("- **Public API:** no source files changed; nothing to compare.")
+        # Say what is true: the guard reads TS/JS, Go and Python. Before
+        # (first-user test B2) this line said "no source files changed"
+        # while three Python source files had changed.
+        lines.append(
+            "- **Public API:** not compared — none of the changed files is a "
+            "TypeScript/JavaScript, Go or Python source file the guard reads."
+        )
     else:
-        if api_diff.excused_removals:
+        if api_diff.excused_removals or api_diff.excused_changes:
             lines.append("- **Public API changed**, as called for by the approved plan:")
             for entry in api_diff.excused_removals:
                 lines.append(f"  - removed/renamed: `{entry}`")
+            for entry in api_diff.excused_changes:
+                lines.append(f"  - signature changed: `{entry}`")
         if api_diff.unverifiable:
             lines.append(
                 "- **Public API:** could not be fully verified — these base "
                 "exports sit behind a wildcard re-export whose target could "
                 "not be read: " + ", ".join(f"`{e}`" for e in api_diff.unverifiable)
             )
-        if not api_diff.excused_removals and not api_diff.unverifiable:
+        if (
+            not api_diff.excused_removals
+            and not api_diff.excused_changes
+            and not api_diff.unverifiable
+        ):
             lines.append(
                 f"- **Public API:** unchanged — {len(api_diff.verified)} "
                 f"export(s) in the changed files were compared against "
@@ -1730,15 +1778,213 @@ def _gather_ci_failure_excerpt(github: GitHubClient, pr_number: int) -> str | No
     )
 
 
+def _is_bot_login(login: str, user_type: str = "") -> bool:
+    return user_type.lower() == "bot" or login.endswith("[bot]")
+
+
+# Status lines the crew posts about its own workflow. They are not review
+# feedback, and in the last-N window they crowded out the real verdicts.
+_STATUS_COMMENT_PREFIXES = (
+    "🤖 **Addressing review feedback",
+    "🤖 **Crew review started",
+    "🤖 **Fix decision filed",
+    "🤖 **Operator review requested",
+    "🅿️",
+)
+
+MAX_FEEDBACK_CHARS_PER_ITEM = 3000
+MAX_FEEDBACK_ITEMS = 12
+
+
 def _gather_review_comments(github: GitHubClient, pr_number: int) -> list[dict[str, str]]:
-    """Best-effort fetch of PR review comments for the in-place review-response
-    path. Returns an empty list on any error so the engineer can proceed using
-    just the acceptance criteria.
+    """Every piece of review feedback the repair must answer (first-user B3).
+
+    The old version read only issue comments, so a person's GitHub review
+    ("Request changes" with its body and inline comments) never reached the
+    engineer, and the last five comments were mostly crew status lines.
+    Now:
+
+    * people's submitted reviews (their latest decisive one, plus any later
+      comments) and their inline comments come first, tagged ``owner``;
+    * the crew's review comments follow, tagged ``crew``; the crew's own
+      status lines are dropped.
+
+    Best-effort: any read that fails is skipped, never raised.
     """
+    out: list[dict[str, str]] = []
+    reviews: list[dict[str, Any]] = []
+    with suppress(Exception):
+        reviews = list(github.list_pull_request_reviews(pr_number))
+    human_reviews = [
+        r
+        for r in reviews
+        if not _is_bot_login(str(r.get("user", "")), str(r.get("user_type", "")))
+        and (str(r.get("body") or "").strip() or r.get("state") == "CHANGES_REQUESTED")
+    ]
+    for r in human_reviews:
+        out.append(
+            {
+                "source": "owner",
+                "user": str(r.get("user", "?")),
+                "created_at": str(r.get("submitted_at", "?")),
+                "state": str(r.get("state", "")),
+                "body": str(r.get("body") or "(no summary; see inline comments)"),
+            }
+        )
+    inline: list[dict[str, Any]] = []
+    with suppress(Exception):
+        inline = list(github.list_pull_request_review_comments(pr_number))
+    for c in inline:
+        if _is_bot_login(str(c.get("user", ""))):
+            continue
+        where = f"`{c.get('path', '?')}`" + (f" line {c['line']}" if c.get("line") else "")
+        out.append(
+            {
+                "source": "owner",
+                "user": str(c.get("user", "?")),
+                "created_at": str(c.get("created_at", "?")),
+                "state": "INLINE",
+                "body": f"On {where}: {c.get('body', '')}",
+            }
+        )
+    comments: list[dict[str, Any]] = []
+    with suppress(Exception):
+        comments = list(github.list_issue_comments(number=pr_number))
+    for c in comments:
+        body = str(c.get("body", "") or "")
+        if body.lstrip().startswith(_STATUS_COMMENT_PREFIXES):
+            continue
+        login = str(c.get("user", ""))
+        out.append(
+            {
+                "source": "crew" if _is_bot_login(login) else "owner",
+                "user": login or "?",
+                "created_at": str(c.get("created_at", "?")),
+                "state": "COMMENT",
+                "body": body,
+            }
+        )
+    owner = [f for f in out if f["source"] == "owner"]
+    crew = [f for f in out if f["source"] == "crew"]
+    kept = owner[-MAX_FEEDBACK_ITEMS:] + crew[-max(MAX_FEEDBACK_ITEMS - len(owner), 3) :]
+    for f in kept:
+        if len(f["body"]) > MAX_FEEDBACK_CHARS_PER_ITEM:
+            f["body"] = f["body"][:MAX_FEEDBACK_CHARS_PER_ITEM] + "\n[... truncated]"
+    return kept
+
+
+def render_review_feedback(feedback: list[dict[str, str]]) -> str:
+    """The review-response prompt block: the owner's words first, binding."""
+    owner = [f for f in feedback if f.get("source") == "owner"]
+    crew = [f for f in feedback if f.get("source") != "owner"]
+    parts: list[str] = []
+    if owner:
+        parts.append(
+            "### The owner's review (binding: address every point, or say in the "
+            "PR body exactly which point you could not address and why)"
+        )
+        parts.extend(
+            f"#### {f.get('user', '?')} · {f.get('state', '')} · {f.get('created_at', '?')}\n"
+            f"{f.get('body', '')}"
+            for f in owner
+        )
+    if crew:
+        parts.append("### Crew reviewer feedback")
+        parts.extend(
+            f"#### {f.get('user', '?')} · {f.get('created_at', '?')}\n{f.get('body', '')}"
+            for f in crew
+        )
+    return (
+        "\n\n".join(parts) or "(no review feedback available — diagnose from acceptance criteria)"
+    )
+
+
+# First-user test B2: the engineer wrote "COMPLETE post-change content"
+# for files it had never been shown (only README / pyproject / … were
+# fetched), so it rewrote `main()` from memory and broke the CLI. It now
+# reads the current content of the source files it is likely to change.
+SOURCE_EXTS: tuple[str, ...] = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".go",
+    ".rs",
+    ".rb",
+    ".java",
+    ".kt",
+    ".cs",
+)
+_SKIP_DIRS = ("node_modules/", "vendor/", "dist/", "build/", ".venv/", "__pycache__/", ".git/")
+SMALL_REPO_SOURCE_FILES = 25
+MAX_SOURCE_FILES = 10
+MAX_SOURCE_CHARS_PER_FILE = 12000
+MAX_SOURCE_CHARS_TOTAL = 60000
+
+
+def pick_source_files(paths: list[str], plan_text: str) -> list[str]:
+    """Which source files the engineer must read before writing (pure).
+
+    A small repo (at most ``SMALL_REPO_SOURCE_FILES`` source files) is read
+    whole: every file is a candidate for change, and reading all of them is
+    cheap. Otherwise the files the plan or task names (by path, file name or
+    module stem) come first, then the package entry points.
+    """
+    source = [
+        p
+        for p in paths
+        if p.endswith(SOURCE_EXTS) and not any(f"/{d}" in f"/{p}" for d in _SKIP_DIRS)
+    ]
+    if len(source) <= SMALL_REPO_SOURCE_FILES:
+        return sorted(source, key=lambda p: (p.count("/"), p))[:SMALL_REPO_SOURCE_FILES]
+    text = plan_text.lower()
+
+    def score(path: str) -> int:
+        name = path.rsplit("/", 1)[-1].lower()
+        stem = name.rsplit(".", 1)[0]
+        if path.lower() in text:
+            return 3
+        if name in text:
+            return 2
+        if len(stem) > 3 and re.search(rf"\b{re.escape(stem)}\b", text):
+            return 1
+        return 0
+
+    ranked = sorted((p for p in source if score(p) > 0), key=lambda p: (-score(p), p.count("/"), p))
+    entry_points = [
+        p
+        for p in source
+        if p.rsplit("/", 1)[-1] in ("__init__.py", "__main__.py", "cli.py", "main.py", "index.ts")
+        and p not in ranked
+    ]
+    return [*ranked, *entry_points][:MAX_SOURCE_FILES]
+
+
+def _gather_source_files(
+    github: GitHubClient, base_branch: str, plan_text: str
+) -> list[tuple[str, str]]:
+    """Current content of the source files the engineer may change."""
     try:
-        return github.list_issue_comments(number=pr_number)  # type: ignore[no-any-return]
-    except Exception:  # noqa: BLE001
+        paths = list(github.list_files(branch=base_branch))
+    except Exception:  # noqa: BLE001 - no tree, no source context
         return []
+    out: list[tuple[str, str]] = []
+    total = 0
+    for path in pick_source_files(paths, plan_text):
+        content: str | None = None
+        with suppress(Exception):
+            content = github.get_text_file(path=path, branch=base_branch)
+        if not content:
+            continue
+        if len(content) > MAX_SOURCE_CHARS_PER_FILE:
+            content = content[:MAX_SOURCE_CHARS_PER_FILE] + "\n\n[... truncated]\n"
+        if total + len(content) > MAX_SOURCE_CHARS_TOTAL:
+            break
+        total += len(content)
+        out.append((path, content))
+    return out
 
 
 def _gather_context_files(github: GitHubClient, base_branch: str) -> list[tuple[str, str]]:
@@ -1796,6 +2042,16 @@ def _run_engineer_llm(
     context_block = (
         "\n\n".join(f"### `{path}`\n```\n{content}\n```" for path, content in context_files)
         or "(no priority context files found)"
+    )
+    source_files = _gather_source_files(github, base_branch, _plan_text(decision, task))
+    shown = {path for path, _ in context_files}
+    source_block = (
+        "\n\n".join(
+            f"### `{path}`\n```\n{content}\n```"
+            for path, content in source_files
+            if path not in shown
+        )
+        or "(no source files could be read)"
     )
 
     task_block = (
@@ -1930,27 +2186,22 @@ def _run_engineer_llm(
             """
         )
     elif is_review_response and existing_pr_number is not None:
-        review_comments = _gather_review_comments(github, existing_pr_number)
-        comments_block = (
-            "\n\n".join(
-                f"### {c.get('user', '?')} @ {c.get('created_at', '?')}\n{c.get('body', '')}"
-                for c in review_comments[-5:]
-            )
-            or "(no review comments available — diagnose from acceptance criteria)"
-        )
+        comments_block = render_review_feedback(_gather_review_comments(github, existing_pr_number))
         mode_block = textwrap.dedent(
             f"""\
             ## MODE: review response (round #{retry_attempt})
 
-            Crew reviewers requested changes on PR #{existing_pr_number}. Read
+            Reviewers requested changes on PR #{existing_pr_number}. Read
             their feedback below and produce the smallest possible commit on
-            this same branch that addresses every legitimate concern.
+            this same branch that addresses every legitimate concern. The
+            owner's review outranks the crew's: where they disagree, follow
+            the owner.
 
             **DO NOT** open a new PR. DO NOT rewrite unrelated code. If a
             reviewer comment is out of scope for this PR, ignore it here — it
             will be re-classified separately.
 
-            ## Reviewer feedback to address (last 5 comments)
+            ## Reviewer feedback to address
             {comments_block}
             """
         )
@@ -2072,6 +2323,9 @@ def _run_engineer_llm(
         Default branch: {base_branch}
         {context_block}
 
+        ## Current source files (read these before you change any of them)
+        {source_block}
+
         ## Your task
         Implement {implementation_target}. The PR must satisfy the acceptance
         criteria above. Code changes go to real source files (e.g. `src/...`,
@@ -2083,6 +2337,15 @@ def _run_engineer_llm(
           - Do NOT touch `.env*` (the forbidden-path filter rejects them anyway).
           - Stay within {MAX_FILES_PER_PR} files.
           - Each file is the COMPLETE post-change content (not a diff).
+          - A file you "update" must be the current content shown above with
+            your change applied. Keep every existing public function and its
+            signature, CLI flags and arguments, output format and encoding
+            unless the task explicitly asks to change them.
+          - Do NOT rewrite existing tests to fit your change. Add new tests;
+            change an existing assertion only when the task says the old
+            behaviour was wrong, and say so in the PR body.
+          - The PR body may only describe files that are in `files` and
+            functions that exist in them.
           - If you cannot ground the change in the repo context above, prefer
             a minimal, well-tested first cut over a sprawling rewrite.
 

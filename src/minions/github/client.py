@@ -1133,6 +1133,75 @@ class GitHubClient:
             )
         return out
 
+    def list_pull_request_reviews(self, number: int) -> list[dict[str, Any]]:
+        """Every submitted review on a PR, oldest first (first-user test B3).
+
+        A review is not an issue comment: an owner's "Request changes" lives
+        only here, so a repair that reads issue comments alone never sees it.
+        Returns flattened ``{id, user, user_type, state, body, commit_id,
+        submitted_at}`` dicts; PENDING (unsubmitted) reviews are dropped.
+        """
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls/{number}/reviews",
+            params={"per_page": 100},
+        )
+        out: list[dict[str, Any]] = []
+        items = r.json()
+        if not isinstance(items, list):
+            return out
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            state = str(item.get("state") or "").upper()
+            if state == "PENDING":
+                continue
+            user = item.get("user") or {}
+            out.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "user": str(user.get("login") or "") if isinstance(user, dict) else "",
+                    "user_type": str(user.get("type") or "") if isinstance(user, dict) else "",
+                    "state": state,
+                    "body": str(item.get("body") or ""),
+                    "commit_id": str(item.get("commit_id") or ""),
+                    "submitted_at": str(item.get("submitted_at") or ""),
+                }
+            )
+        return out
+
+    def list_pull_request_review_comments(
+        self, number: int, *, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        """Inline (file/line) review comments on a PR, oldest first.
+
+        Returns ``{user, path, line, body, created_at, review_id}`` dicts.
+        """
+        r = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls/{number}/comments",
+            params={"per_page": per_page},
+        )
+        out: list[dict[str, Any]] = []
+        items = r.json()
+        if not isinstance(items, list):
+            return out
+        for c in items:
+            if not isinstance(c, dict):
+                continue
+            user = c.get("user") or {}
+            out.append(
+                {
+                    "user": str(user.get("login") or "") if isinstance(user, dict) else "",
+                    "path": str(c.get("path") or ""),
+                    "line": c.get("line") or c.get("original_line"),
+                    "body": str(c.get("body") or ""),
+                    "created_at": str(c.get("created_at") or ""),
+                    "review_id": str(c.get("pull_request_review_id") or ""),
+                }
+            )
+        return out
+
     # No merge_pull_request method exists by design.
 
 

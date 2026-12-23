@@ -425,3 +425,76 @@ def test_pr_review_loop_marks_dirty_pr_for_owner_sweep(
     assert conflicts == []
     # No comment posted by review loop — owner sweep posts its own.
     assert gh.comments == []
+
+
+def test_tenant_mode_review_loop_promises_no_repair_it_does_not_queue(
+    tmp_path: Path,
+) -> None:
+    """First-user test B3: in fix_decision mode the review loop only reviews.
+
+    It must not bump the round or post "the owner sweep will re-dispatch"
+    (no tenant job runs the owner sweep); fix_decision.queue_tenant_repairs
+    files the repair and says what it queued.
+    """
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    _save_record(runs, _run_record(str(decision.id), pr_number=9))
+
+    gh = _FakeGH({9: ("failure", "https://ci/9")})
+    report = run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+
+    after = runs.get(str(decision.id))
+    assert after is not None
+    assert after.review_status == "changes_requested"
+    assert after.review_round == 0
+    assert report.creator_responded == 0
+    assert not any("owner sweep" in body for _, body in gh.comments)
+
+
+def test_a_changes_requested_verdict_is_stamped_with_its_head(tmp_path: Path) -> None:
+    """A verdict covers one head, so a repaired branch is re-reviewed."""
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    _save_record(runs, _run_record(str(decision.id), pr_number=9))
+
+    class _HeadGH(_FakeGH):
+        head = "aaa111"
+
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": self.head})
+
+    gh = _HeadGH({9: ("failure", "https://ci/9")})
+    run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+    first = runs.get(str(decision.id))
+    assert first is not None and first.reviewed_head_sha == "aaa111"
+
+    gh.head = "bbb222"
+    gh.ci_for = {9: ("success", None)}
+    run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+    second = runs.get(str(decision.id))
+    assert second is not None
+    assert second.reviewed_head_sha == "bbb222"
+    assert second.review_status != "changes_requested"

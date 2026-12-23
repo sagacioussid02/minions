@@ -3034,7 +3034,31 @@ def worker(
             allow_merge=False,
             tenant_id=tenant,
             learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
+            in_place_dispatch="fix_decision",
         )
+
+        # First-user test B3: the hosted repair loop. A PR whose owner or
+        # crew asked for changes gets an in-place fix decision, which the
+        # tenant's execute job runs. Before, nothing in the hosted path
+        # dispatched a repair at all.
+        from minions.crews.repair_lease import RepairLeaseStore
+        from minions.scheduled.fix_decision import queue_tenant_repairs
+
+        repairs = queue_tenant_repairs(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            manifests_by_name=by_name,
+            store=_store(),  # type: ignore[arg-type]
+            engineer_runs_store=runs,  # type: ignore[arg-type]
+            lease_store=RepairLeaseStore(ENGINEER_RUNS_PATH.parent / "repair_leases.json"),
+            open_github=lambda m: _open_github_client(m, required=False),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            notifier=_notifier(),
+        )
+        repair_counts = {
+            k: sum(1 for o in repairs if o.status == k)
+            for k in ("dispatched", "leased", "escalated", "parked")
+        }
 
         def _risk(decision_id: str) -> str:
             d = _store().get(decision_id)
@@ -3268,7 +3292,9 @@ def worker(
         dossiers = dict(Counter(o.action for o in dossier_outcomes))
         return (
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
-            f"reviewed {loop.reviewed}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"reviewed {loop.reviewed}; repairs queued {repair_counts['dispatched']}, "
+            f"waiting {repair_counts['leased']}, escalated {repair_counts['escalated']}, "
+            f"parked {repair_counts['parked']}; autonomy ({autonomy_mode()}): {shadow.line()}; "
             f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 

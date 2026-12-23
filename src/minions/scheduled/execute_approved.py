@@ -892,6 +892,12 @@ def run_execute_approved(
             existing_pr_number = extra.get("existing_pr_number")
             retry_attempt = int(extra.get("retry_attempt") or 0)
             is_conflict_resolution = bool(extra.get("conflict_resolution"))
+            # First-user test B3: a fix decision answers a review, so the
+            # engineer runs in review-response mode (it reads the owner's
+            # GitHub review and the crew's verdicts), not CI-retry mode.
+            is_review_response = existing_pr_number is not None and (
+                decision.proposer_role == "fix_decision"
+            )
 
             # Dossier refreshes ride through the same engineer-crew machinery,
             # but they bypass the LLM entirely — the markdown body was already
@@ -952,6 +958,7 @@ def run_execute_approved(
                         existing_pr_number=existing_pr_number,
                         retry_attempt=retry_attempt,
                         is_conflict_resolution=is_conflict_resolution,
+                        is_review_response=is_review_response,
                         output_override=output_override,
                     )
             except BudgetBreachError as e:
@@ -1060,13 +1067,22 @@ def run_execute_approved(
             # create an engineer_runs row that prevents the real sweep from
             # picking the Decision up later.
             if not dry_run:
+                saved_run = None
                 with suppress(Exception):
-                    engineer_runs_store.save(
+                    saved_run = engineer_runs_store.save(
                         result,
                         project=manifest.name,
                         tenant_id=manifest.tenant_id,
                         repo=manifest.source.repo,
                     )
+                if saved_run is not None and existing_pr_number is not None:
+                    # An in-place repair is a commit on the original PR, not
+                    # a second PR: tie the rows and re-open the original for
+                    # review at its new head (first-user test B3).
+                    from minions.scheduled.fix_decision import mark_in_place_repair
+
+                    with suppress(Exception):
+                        mark_in_place_repair(engineer_runs_store, repair=saved_run)
 
                 if task is not None:
                     with suppress(Exception):

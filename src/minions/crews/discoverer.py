@@ -24,6 +24,7 @@ engineer crew's existing approval gate.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import subprocess
@@ -125,6 +126,12 @@ class RepoReadings:
     # branching section; and the owner's own onboarding answers (Purpose only).
     agreements: tuple[WorkingAgreement, ...] = ()
     owner_answers: str = ""
+    # First-user test M1: the dossier was written from file *names* only
+    # ("the repo readings do not include file contents"), so it said the
+    # CLI took several files, CI's Python version was unknown and the repo
+    # had one commit. These carry the contents that settle such facts.
+    source_excerpts: str = ""
+    history_note: str = ""
 
 
 def collect_repo_readings(manifest: Manifest, root: Path) -> RepoReadings:
@@ -134,6 +141,7 @@ def collect_repo_readings(manifest: Manifest, root: Path) -> RepoReadings:
     is expected to cite must originate here.
     """
     commit_sha = _git_head(root)
+    history_note = _deepen_history(root)
     return RepoReadings(
         project=manifest.name,
         root=root,
@@ -146,6 +154,8 @@ def collect_repo_readings(manifest: Manifest, root: Path) -> RepoReadings:
         recent_commits=_render_recent_commits(root, limit=30),
         high_churn_files=_render_high_churn(root, days=90, limit=15),
         todo_top_files=_render_todo_top(root, limit=10),
+        source_excerpts=_render_source_excerpts(root),
+        history_note=history_note,
     )
 
 
@@ -786,7 +796,11 @@ def _render_readings_for_prompt(r: RepoReadings) -> str:
         {r.readme_excerpt or "(no README)"}
 
         ### Recent commits (most recent first)
+        {r.history_note}
         {r.recent_commits or "(no git history)"}
+
+        ### Source files (current contents; cite these for what the code does)
+        {r.source_excerpts or "(none read)"}
 
         ### High-churn files (last 90d)
         {r.high_churn_files or "(no git history)"}
@@ -908,17 +922,107 @@ def _render_package_files(root: Path) -> str:
     return "\n".join(sorted(set(found)))
 
 
+MAX_CI_CHARS_PER_FILE = 2000
+
+
+def _fenced(path: Path, root: Path, max_chars: int) -> str:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return f"- `{path.relative_to(root)}` (unreadable)"
+    cut = text[:max_chars] + ("\n# … truncated" if len(text) > max_chars else "")
+    return f"- `{path.relative_to(root)}`\n```\n{cut}\n```"
+
+
 def _render_ci_files(root: Path) -> str:
+    """CI files with their contents (first-user test M1: the Python version
+    CI pins is in the file, not its name)."""
     found: list[str] = []
     wf = root / ".github" / "workflows"
     if wf.is_dir():
         for p in sorted(wf.glob("*.y*ml")):
-            found.append(f"- `{p.relative_to(root)}`")
+            found.append(_fenced(p, root, MAX_CI_CHARS_PER_FILE))
     for fname in ("amplify.yml", ".circleci/config.yml", ".gitlab-ci.yml", "azure-pipelines.yml"):
         p = root / fname
         if p.exists():
-            found.append(f"- `{fname}`")
+            found.append(_fenced(p, root, MAX_CI_CHARS_PER_FILE))
     return "\n".join(found)
+
+
+_SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".rs", ".rb", ".java")
+SMALL_REPO_SOURCE_FILES = 25
+MAX_SOURCE_CHARS_PER_FILE = 3000
+MAX_SOURCE_CHARS_TOTAL = 24000
+_ENTRY_POINT_NAMES = ("__init__.py", "__main__.py", "cli.py", "main.py", "app.py", "index.ts")
+
+
+def _render_source_excerpts(root: Path) -> str:
+    """Source file contents: every file of a small repo, else entry points.
+
+    Bounded by MAX_SOURCE_CHARS_TOTAL so a big repo cannot crowd the prompt.
+    """
+    files = [
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and p.suffix in _SOURCE_SUFFIXES
+        and not any(part in _SKIP_DIRS for part in p.relative_to(root).parts)
+    ]
+    if len(files) > SMALL_REPO_SOURCE_FILES:
+        files = [p for p in files if p.name in _ENTRY_POINT_NAMES]
+    files.sort(key=lambda p: (len(p.relative_to(root).parts), str(p)))
+    out: list[str] = []
+    total = 0
+    for p in files:
+        block = _fenced(p, root, MAX_SOURCE_CHARS_PER_FILE)
+        if total + len(block) > MAX_SOURCE_CHARS_TOTAL:
+            out.append(f"- ({len(files) - len(out)} more source file(s) not shown)")
+            break
+        total += len(block)
+        out.append(block)
+    return "\n".join(out)
+
+
+def _deepen_history(root: Path, *, depth: int = 50) -> str:
+    """Fetch enough history for the commit readings, or say it is partial.
+
+    The working tree is a ``--depth=1`` clone, so ``git log`` showed one
+    commit and the dossier claimed the repo had a single commit (first-user
+    test M1). Best-effort: on any failure the readings say so instead.
+    """
+    if not (root / ".git").exists():
+        return ""
+
+    def _shallow() -> bool:
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--is-shallow-repository"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return False
+        return out.stdout.strip() == "true"
+
+    if not _shallow():
+        return ""
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        subprocess.run(
+            ["git", "-C", str(root), "fetch", "--quiet", f"--deepen={depth - 1}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    if _shallow():
+        return (
+            "(Partial history: this is a shallow clone, so the list below may "
+            "not reach the first commit. Do not state how many commits the "
+            "repo has.)"
+        )
+    return ""
 
 
 def _render_infra_files(root: Path) -> str:
