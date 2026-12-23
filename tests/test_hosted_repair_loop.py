@@ -361,3 +361,36 @@ def test_review_loop_and_owner_sweep_skip_repair_rows() -> None:
     # The founder sweep leaves tenant PRs to the tenant repair loop.
     assert not _is_owner_actionable(_record())
     assert _is_owner_actionable(_record(tenant_id=None))
+
+
+# --- review state is replayed from the whole, ordered list (#602 review) ----
+
+
+def test_a_dismissed_request_no_longer_triggers_a_repair() -> None:
+    dismissed = {**OWNER_REVIEW, "state": "DISMISSED"}
+    assert repair_triggers(_record(), [dismissed], "8ea3daf") == []
+    assert gh_review_state_of([dismissed]) is None
+
+
+def test_delivery_order_does_not_matter_only_submission_order() -> None:
+    later_ok = {
+        **OWNER_REVIEW,
+        "id": "2",
+        "state": "APPROVED",
+        "submitted_at": "2026-12-23T09:59:00Z",
+    }
+    # The approval arrives first, the older request is replayed after it.
+    assert gh_review_state_of([later_ok, OWNER_REVIEW]) == "approved"
+    assert repair_triggers(_record(), [later_ok, OWNER_REVIEW], "8ea3daf") == []
+
+
+def test_another_reviewers_approval_does_not_hide_a_standing_request() -> None:
+    other_ok = {
+        **OWNER_REVIEW,
+        "id": "3",
+        "user": "teammate",
+        "state": "APPROVED",
+        "submitted_at": "2026-12-23T10:00:00Z",
+    }
+    assert gh_review_state_of([OWNER_REVIEW, other_ok]) == "changes_requested"
+    assert repair_triggers(_record(), [OWNER_REVIEW, other_ok], "8ea3daf") == ["review:6472922291"]

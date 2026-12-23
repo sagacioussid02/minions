@@ -463,33 +463,11 @@ def note_repair_pushed(record: EngineerRunRecord, *, new_head_sha: str | None) -
     record.last_followup_at = record.creator_response_posted_at
 
 
-def _is_person(review: dict[str, object]) -> bool:
-    login = str(review.get("user") or "")
-    return not (str(review.get("user_type") or "").lower() == "bot" or login.endswith("[bot]"))
-
-
 def gh_review_state_of(reviews: list[dict[str, object]]) -> str | None:
-    """GitHub's standing review state from a review list.
+    """GitHub's standing review state from a review list (see review_state)."""
+    from minions.review_state import summarize_reviews
 
-    Each reviewer's latest decisive review counts, as in
-    ``GitHubClient.get_pull_request_review_state``.
-    """
-    latest: dict[str, str] = {}
-    for r in reviews:
-        state = str(r.get("state") or "").upper()
-        user = str(r.get("user") or "")
-        if state in ("APPROVED", "CHANGES_REQUESTED"):
-            latest[user] = state
-        elif state == "COMMENTED" and user not in latest:
-            latest[user] = "COMMENTED"
-    if not latest:
-        return None
-    states = set(latest.values())
-    if "CHANGES_REQUESTED" in states:
-        return "changes_requested"
-    if "APPROVED" in states:
-        return "approved"
-    return "commented"
+    return summarize_reviews(reviews).state  # type: ignore[arg-type]
 
 
 def repair_triggers(
@@ -499,22 +477,19 @@ def repair_triggers(
 ) -> list[str]:
     """What asks for a repair on this PR now, the owner's ask first.
 
-    * ``review:<id>``: a person's latest decisive review is "Request
-      changes" (the owner pushing back on GitHub, the B3 shape);
+    * ``review:<id>``: a person's standing review is "Request changes"
+      (replayed in order: a later approval by the same person, or a
+      dismissal, withdraws it; another person's approval does not);
     * ``crew:<head>``: the crew's reviewers requested changes on this head.
 
     Each trigger is answered by at most one successful repair.
     """
-    triggers: list[str] = []
-    latest: dict[str, dict[str, object]] = {}
-    for r in reviews:
-        if not _is_person(r):
-            continue
-        if str(r.get("state") or "").upper() in ("APPROVED", "CHANGES_REQUESTED"):
-            latest[str(r.get("user") or "")] = r
-    asks = [r for r in latest.values() if str(r.get("state") or "").upper() == "CHANGES_REQUESTED"]
-    asks.sort(key=lambda r: str(r.get("submitted_at") or ""))
-    triggers.extend(f"review:{r.get('id')}" for r in asks if r.get("id"))
+    from minions.review_state import is_person, summarize_reviews
+
+    summary = summarize_reviews(reviews)  # type: ignore[arg-type]
+    triggers = [
+        f"review:{r.get('id')}" for r in summary.change_requests if is_person(r) and r.get("id")
+    ]
     if record.review_status == "changes_requested":
         head = record.reviewed_head_sha or head_sha
         if head:
