@@ -770,6 +770,13 @@ export async function listRecentEvents(opts: {
     WHERE al.tenant_id = ${tid}
       AND al.id > ${sinceId}
       AND al.ts > NOW() - (${windowMinutes}::text || ' minutes')::interval
+      -- Example/placeholder projects ("Demo" ships in the repo; "repo" is a
+      -- test placeholder) are not this tenant's work: hidden unless the tenant
+      -- really has a project of that name.
+      AND (al.project IS NULL OR al.project NOT IN ('Demo', 'repo') OR EXISTS (
+        SELECT 1 FROM tenant_projects tp
+        WHERE tp.tenant_id = ${tid}
+          AND (tp.project = al.project OR tp.manifest_json->>'name' = al.project)))
       AND (${opts.project ?? null}::text IS NULL OR al.project = ${opts.project ?? null})
       AND (${opts.role ?? null}::text IS NULL OR al.role = ${opts.role ?? null})
       AND (${opts.event ?? null}::text IS NULL OR al.event = ${opts.event ?? null})
