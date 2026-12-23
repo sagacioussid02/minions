@@ -4,25 +4,40 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Avatar } from "@/components/Avatar";
 import {
+  crewSections,
   meetCrewSeenKey,
   shouldAutoOpenCrewIntro,
   type CrewIntro,
+  type CrewSection,
 } from "@/lib/meet-the-crew";
 import { prettyRole } from "@/lib/roles";
 import { crewToShow } from "@/lib/team-hello";
 
 /**
  * "Meet your crew" (owner direction, Dec 16, 2026): one overlay that
- * introduces the org's crew — every member as a row in a single list,
- * each with a hello composed from their stored role and specialties
- * (lib/meet-the-crew). The crew is org-level: the same people work
- * across all of the tenant's projects, and the header says so.
+ * introduces the crew in the org's real shape — a section per project
+ * with that project's dedicated pod, then leadership, then the shared
+ * specialists every project borrows (lib/meet-the-crew derives the
+ * grouping, the names, the per-person portraits and each hello from
+ * the stored records). Nobody is listed under a raw agent id, and a
+ * dedicated member is never described as working across every project.
  *
  * It opens by itself exactly once per tenant per browser (a
  * localStorage seen-flag), and a "Meet the crew" pill beside the
  * presence strip reopens it any time. An empty roster renders nothing:
  * no auto-open, no pill.
  */
+
+function sectionTitle(section: CrewSection): string {
+  switch (section.kind) {
+    case "project":
+      return section.project;
+    case "leadership":
+      return "Leadership";
+    case "shared":
+      return "Shared specialists";
+  }
+}
 export function MeetTheCrew({
   members,
   tenantId,
@@ -124,7 +139,7 @@ export function MeetTheCrew({
                 <p className="mt-0.5 text-xs text-[var(--text-muted)]">
                   {newcomers
                     ? "New on your crew since you last looked."
-                    : "One crew works across all your projects. Here’s everyone on it — say hello."}
+                    : "A dedicated crew for each project, plus the leadership and specialists they all share — say hello."}
                 </p>
               </div>
               <button
@@ -137,29 +152,49 @@ export function MeetTheCrew({
                 ×
               </button>
             </div>
-            <ul className="divide-y divide-[var(--line)] overflow-y-auto px-5">
-              {shown.map((m) => (
-                <li key={m.agentId}>
-                  <Link
-                    href={`/hq/roster/${encodeURIComponent(m.agentId)}`}
-                    className="flex items-start gap-3 py-3.5"
-                  >
-                    <Avatar seed={m.agentId} size={40} label={m.name} />
-                    <span className="flex min-w-0 flex-col leading-snug">
-                      <span className="text-sm font-medium text-[var(--text-primary)]">
-                        {m.name}
-                        <span className="ml-2 font-normal text-[var(--text-muted)]">
-                          {prettyRole(m.role)}
-                        </span>
-                      </span>
-                      <span className="mt-0.5 text-[13px] text-[var(--text-muted)]">
-                        {m.intro}
-                      </span>
-                    </span>
-                  </Link>
-                </li>
+            <div className="overflow-y-auto px-5 pb-2">
+              {crewSections(shown).map((section) => (
+                <section
+                  key={
+                    section.kind === "project"
+                      ? `project:${section.project}`
+                      : section.kind
+                  }
+                >
+                  <h3 className="pt-4 text-[11px] font-semibold tracking-[0.14em] text-[var(--text-muted)] uppercase">
+                    {sectionTitle(section)}
+                  </h3>
+                  <ul className="divide-y divide-[var(--line)]">
+                    {section.members.map((m) => (
+                      <li key={m.agentId}>
+                        <Link
+                          href={`/hq/roster/${encodeURIComponent(m.agentId)}`}
+                          className="flex items-start gap-3 py-3.5"
+                        >
+                          <Avatar
+                            seed={m.agentId}
+                            src={m.portrait}
+                            size={40}
+                            label={m.name}
+                          />
+                          <span className="flex min-w-0 flex-col leading-snug">
+                            <span className="text-sm font-medium text-[var(--text-primary)]">
+                              {m.name}
+                              <span className="ml-2 font-normal text-[var(--text-muted)]">
+                                {prettyRole(m.role)}
+                              </span>
+                            </span>
+                            <span className="mt-0.5 text-[13px] text-[var(--text-muted)]">
+                              {m.intro}
+                            </span>
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               ))}
-            </ul>
+            </div>
           </div>
         </div>
       )}
