@@ -110,6 +110,9 @@ class QuestionRecord(BaseModel):
     judgment_queued_at: datetime | None = None  # the meeting was requested
     meeting_run_id: str | None = None
     decision: str | None = None
+    # beta R6: for a PR-blocking question, the action the crew's decision
+    # carries ("another_round" | "close" | "leave"); the worker applies it.
+    pr_action: str | None = None
     decision_rationale: str | None = None
     devils_advocate: str | None = None
     judge_verdict: str | None = None

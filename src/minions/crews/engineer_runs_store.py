@@ -212,6 +212,12 @@ class EngineerRunRecord(BaseModel):
     # ``flow_control.max_retries_per_pr`` failed retries. Idempotent
     # gate: subsequent ticks see this and skip.
     escalated_question_id: str | None = None
+    # beta R6: the escalation whose answer (owner's or crew's) the worker
+    # has carried out, and how many extra repair rounds rulings granted.
+    ruling_applied_question_id: str | None = None
+    ruling_applied_action: str | None = None
+    ruling_applied_at: datetime | None = None
+    rounds_granted_by_crew: int = 0
     # crew-ships-end-to-end D3: the dispatcher that most recently held
     # (or was recorded holding) this PR's repair lease, so a stand-down
     # names the holder on the record, not only in a sweep outcome.
