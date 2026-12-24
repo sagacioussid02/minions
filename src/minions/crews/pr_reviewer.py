@@ -70,6 +70,7 @@ def run_pr_review(
     ci_details_url: str | None,
     api_key: str | None,
     repo_files: list[str] | None = None,
+    extra_violations: list[str] | None = None,
 ) -> StructuredReview:
     """Produce a real reviewer's verdict by reading the diff + prior comments.
 
@@ -88,6 +89,8 @@ def run_pr_review(
     from minions.scheduled.pr_review_loop import _default_review_builder as _stub
 
     violations = find_unverifiable_claims(pr_files, repo_files) if repo_files is not None else []
+    # Deterministic checks the caller ran (beta R7: doc examples vs exports).
+    violations = [*violations, *(extra_violations or [])]
 
     if api_key is None:
         return _apply_claim_guard(

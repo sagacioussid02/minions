@@ -459,6 +459,26 @@ def claim_violations(
 
     # First-user test B2: the body's account of the change must match it.
     found = [*found, *change_claim_violations(pr_body, files)]
+
+    # Beta R7 (ts-tally #4): a doc example may only import what the project
+    # exports, as it will be after the merge.
+    from minions.crews.doc_examples import doc_example_violations
+
+    by_path = {f.path: f.content for f in files}
+    present = set(repo_files)
+
+    def _read_after_merge(path: str) -> str | None:
+        if path in by_path:
+            return by_path[path]
+        if path not in present:
+            return None
+        try:
+            return github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
+            return None
+
+    with suppress(Exception):
+        found = [*found, *doc_example_violations(files, _read_after_merge)]
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
