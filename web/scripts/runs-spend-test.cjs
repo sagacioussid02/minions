@@ -239,3 +239,51 @@ test("tenant run spend sums each ledger row before one-row PR enrichment", async
   assert.match(enrichment, /HAVING COUNT\(\*\) = 1\s*\) engineer/);
   assert.match(enrichment, /HAVING COUNT\(\*\) = 1\s*\) child/);
 });
+
+// #559: in the as-of (Replay) queries, the final that suppresses an
+// estimate must itself exist at or before asOf — otherwise an estimate
+// vanishes from a past view as soon as its final lands later. The mock
+// harness cannot execute SQL, so this pins the emitted predicate: every
+// superseding-final EXISTS in an as-of query carries the f.ts cutoff
+// bound to the same asOf value, guarded by IS NULL so the live
+// (null-cutoff) behavior is unchanged.
+test("as-of spend queries cut off the superseding final at asOf too (#559)", async () => {
+  const asOf = new Date("2026-12-20T10:05:00.000Z");
+  const snapshotCalls = [];
+  const runs = loadRuns(async (strings, ...values) => {
+    snapshotCalls.push({ text: strings.join("?"), values });
+    return [SNAPSHOT_ROW];
+  });
+  await runs.tenantSpendSnapshot("tenant-a", asOf);
+  assert.equal(snapshotCalls.length, 1);
+  const snapText = snapshotCalls[0].text;
+  const snapExists = snapText.split("EXISTS").slice(1);
+  assert.equal(snapExists.length, 2); // cost_totals + sandbox_limits
+  for (const seg of snapExists) {
+    assert.match(seg, /f\.ts <= \?::timestamptz/, seg.slice(0, 200));
+  }
+  // asOf binds: outer row + superseding final, in both subqueries.
+  assert.equal(snapshotCalls[0].values.filter((v) => v === asOf).length, 8);
+
+  const sandboxCalls = [];
+  const runs2 = loadRuns(async (strings, ...values) => {
+    sandboxCalls.push({ text: strings.join("?"), values });
+    return [];
+  });
+  await runs2.sandboxSpend("tenant-a", asOf);
+  assert.equal(sandboxCalls.length, 1);
+  const sbExists = sandboxCalls[0].text.split("EXISTS").slice(1);
+  assert.equal(sbExists.length, 1);
+  assert.match(sbExists[0], /f\.ts <= \?::timestamptz/);
+  assert.equal(sandboxCalls[0].values.filter((v) => v === asOf).length, 4);
+
+  // Live path (asOf null): the EXISTS keeps the IS NULL guard, so a null
+  // cutoff still suppresses on any final — behavior unchanged.
+  const liveCalls = [];
+  const runs3 = loadRuns(async (strings, ...values) => {
+    liveCalls.push({ text: strings.join("?"), values });
+    return [];
+  });
+  await runs3.sandboxSpend("tenant-a");
+  assert.match(liveCalls[0].text, /\(\?::timestamptz IS NULL OR f\.ts <= \?::timestamptz\)/);
+});

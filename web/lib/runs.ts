@@ -379,6 +379,7 @@ export async function tenantSpendSnapshot(
           WHERE f.tenant_id = c.tenant_id
             AND f.payload->>'supersedes' = c.payload->>'entry_id'
             AND COALESCE(f.payload->>'kind', 'final') = 'final'
+            AND (${asOf}::timestamptz IS NULL OR f.ts <= ${asOf}::timestamptz)
         ))
     ),
     weekly_budget AS (
@@ -408,6 +409,7 @@ export async function tenantSpendSnapshot(
           WHERE f.tenant_id = c.tenant_id
             AND f.payload->>'supersedes' = c.payload->>'entry_id'
             AND COALESCE(f.payload->>'kind', 'final') = 'final'
+            AND (${asOf}::timestamptz IS NULL OR f.ts <= ${asOf}::timestamptz)
         ))
       WHERE tp.tenant_id = ${tid}
         AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
@@ -477,6 +479,7 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
         WHERE f.tenant_id = c.tenant_id
           AND f.payload->>'supersedes' = c.payload->>'entry_id'
           AND COALESCE(f.payload->>'kind', 'final') = 'final'
+          AND (${asOf}::timestamptz IS NULL OR f.ts <= ${asOf}::timestamptz)
       ))
     WHERE tp.tenant_id = ${tid}
       AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
