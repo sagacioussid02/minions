@@ -91,11 +91,22 @@ def resolve_working_tree(
         # every later fetch authenticates with a dead token and 403s
         # forever. Re-point origin at the freshly built URL first.
         _run(["git", "-C", str(target), "remote", "set-url", "origin", url], check=False)
-        _run(["git", "-C", str(target), "fetch", "--depth=1", "origin", branch])
-        _run(["git", "-C", str(target), "reset", "--hard", f"origin/{branch}"])
-        # In case the default branch changed name upstream, point HEAD at the
-        # newly-fetched ref so further `git log` calls work.
-        _run(["git", "-C", str(target), "checkout", branch], check=False)
+        # The original single-branch clone tracks only its original branch.
+        # Explicitly fetch the requested remote ref, including after a default
+        # branch change, and reset that local branch to the fetched commit.
+        remote_ref = f"refs/remotes/origin/{branch}"
+        _run(
+            [
+                "git",
+                "-C",
+                str(target),
+                "fetch",
+                "--depth=1",
+                "origin",
+                f"+refs/heads/{branch}:{remote_ref}",
+            ]
+        )
+        _run(["git", "-C", str(target), "checkout", "--force", "-B", branch, remote_ref])
     else:
         _run(
             [

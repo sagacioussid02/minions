@@ -75,7 +75,7 @@ def test_clones_when_path_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(wt, "_clone_url", lambda repo, token: f"file://{upstream}", raising=True)
 
     m = _manifest(name="demo", path=None, repo="org/demo")
-    resolved = resolve_working_tree(m, cache_dir=tmp_path / "cache", token=None)
+    resolved = resolve_working_tree(m, cache_dir=tmp_path / "cache", token="fixture")
 
     assert resolved == tmp_path / "cache" / "demo"
     assert (resolved / "README.md").read_text() == "# upstream"
@@ -93,7 +93,7 @@ def test_re_runs_use_fetch_not_reclone(tmp_path: Path, monkeypatch: pytest.Monke
     m = _manifest(name="demo", path=None, repo="org/demo")
     cache = tmp_path / "cache"
 
-    first = resolve_working_tree(m, cache_dir=cache, token=None)
+    first = resolve_working_tree(m, cache_dir=cache, token="fixture")
     first_inode = first.stat().st_ino
 
     # Add a new commit upstream.
@@ -101,7 +101,7 @@ def test_re_runs_use_fetch_not_reclone(tmp_path: Path, monkeypatch: pytest.Monke
     subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
     subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "tasks"], check=True)
 
-    second = resolve_working_tree(m, cache_dir=cache, token=None)
+    second = resolve_working_tree(m, cache_dir=cache, token="fixture")
 
     assert second == first
     assert second.stat().st_ino == first_inode  # same dir, not re-cloned
@@ -126,7 +126,7 @@ def test_falls_back_to_repo_when_path_does_not_exist(
 
     bogus = tmp_path / "does-not-exist-on-this-host"
     m = _manifest(name="demo", path=str(bogus), repo="org/demo")
-    resolved = resolve_working_tree(m, cache_dir=tmp_path / "cache", token=None)
+    resolved = resolve_working_tree(m, cache_dir=tmp_path / "cache", token="fixture")
 
     assert resolved == tmp_path / "cache" / "demo"
     assert (resolved / "README.md").exists()
@@ -214,3 +214,60 @@ def test_tenant_token_failure_falls_back_to_operator_chain(
         update={"tenant_id": "tenant-1"}
     )
     assert wt._resolve_token_safe(tenant_manifest) == "operator-token"
+
+
+def test_cached_clone_tracks_changed_default_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = tmp_path / "upstream"
+    _seed_upstream(upstream)
+
+    import minions.working_tree as wt
+
+    monkeypatch.setattr(wt, "_clone_url", lambda repo, token: f"file://{upstream}")
+    manifest = _manifest(name="demo", path=None, repo="org/demo")
+    cache = tmp_path / "cache"
+    target = resolve_working_tree(manifest, cache_dir=cache, token="fixture")
+
+    _git_out(upstream, "checkout", "-b", "release")
+    (upstream / "README.md").write_text("# release")
+    _git_out(upstream, "add", ".")
+    _git_out(upstream, "commit", "-m", "release")
+    changed = manifest.model_copy(
+        update={"source": manifest.source.model_copy(update={"default_branch": "release"})}
+    )
+    assert resolve_working_tree(changed, cache_dir=cache, token="fixture") == target
+    assert _git_out(target, "branch", "--show-current") == "release"
+    assert _git_out(target, "rev-parse", "HEAD") == _git_out(upstream, "rev-parse", "HEAD")
+    assert (target / "README.md").read_text() == "# release"
+
+    _git_out(upstream, "checkout", "main")
+    (upstream / "README.md").write_text("# main updated")
+    _git_out(upstream, "add", ".")
+    _git_out(upstream, "commit", "-m", "main updated")
+    assert resolve_working_tree(manifest, cache_dir=cache, token="fixture") == target
+    assert _git_out(target, "branch", "--show-current") == "main"
+    assert _git_out(target, "rev-parse", "HEAD") == _git_out(upstream, "rev-parse", "HEAD")
+    assert (target / "README.md").read_text() == "# main updated"
+
+
+def test_cached_clone_does_not_return_stale_tree_for_missing_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    upstream = tmp_path / "upstream"
+    _seed_upstream(upstream)
+
+    import minions.working_tree as wt
+
+    monkeypatch.setattr(wt, "_clone_url", lambda repo, token: f"file://{upstream}")
+    manifest = _manifest(name="demo", path=None, repo="org/demo")
+    cache = tmp_path / "cache"
+    target = resolve_working_tree(manifest, cache_dir=cache, token="fixture")
+    head = _git_out(target, "rev-parse", "HEAD")
+    changed = manifest.model_copy(
+        update={"source": manifest.source.model_copy(update={"default_branch": "missing"})}
+    )
+    with pytest.raises(WorkingTreeError, match="fetch"):
+        resolve_working_tree(changed, cache_dir=cache, token="fixture")
+    assert _git_out(target, "rev-parse", "HEAD") == head
+    assert _git_out(target, "branch", "--show-current") == "main"
