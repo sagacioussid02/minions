@@ -237,7 +237,7 @@ def _patch_gate_env(
 
     monkeypatch.setattr(
         "minions.working_tree.resolve_working_tree",
-        lambda manifest, cache_dir=None: tmp_path,
+        lambda manifest, cache_dir=None, **_kw: tmp_path,
         raising=False,
     )
     monkeypatch.setattr("minions.preflight.runner.run_preflight", fake_preflight)
@@ -351,7 +351,7 @@ def test_red_change_set_opens_no_branch_and_no_pr(
 
     monkeypatch.setattr(
         "minions.working_tree.resolve_working_tree",
-        lambda manifest, cache_dir=None: tmp_path,
+        lambda manifest, cache_dir=None, **_kw: tmp_path,
         raising=False,
     )
     monkeypatch.setattr(
