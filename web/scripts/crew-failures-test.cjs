@@ -57,7 +57,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
   const sql = async (strings, ...values) => {
     const query = strings.join("?");
     assert.ok(values.includes("tenant-a"));
-    if (/SUM\(cost_usd\)/.test(query)) return []; // today's spend, from lib/runs.ts
+    if (/SUM\((c\.)?cost_usd\)/.test(query)) return []; // today's spend, from lib/runs.ts
     if (query.includes("FROM project_settings")) return []; // no team chosen (team-presets)
     call += 1;
     if (call === 1) {
@@ -116,6 +116,10 @@ test("a failed role card renders the complete error", () => {
     "@/lib/project-color": { colorFor: () => "red" },
     "@/lib/recency": { vitalityFromAge: () => ({ filter: "", brightness: 1, level: "live", showPulse: false }) },
     "@/lib/pools": {},
+    "@/lib/roster-capacity": load("lib/roster-capacity.ts"),
+    "@/lib/vocabulary": load("lib/vocabulary.ts"),
+    "@/lib/agent-work": load("lib/agent-work.ts"),
+    "@/components/agents/WorkList": { WorkList: () => null },
     "@/components/floor/PoolCapacitySummary": {},
     "@/lib/presence/use-presence-feed": {},
     "@/components/Avatar": { Avatar: () => null },
