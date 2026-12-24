@@ -112,7 +112,8 @@ def run_scrum(
             waiting_on_operator = [
                 q for q in open_questions if q.target_role == "operator" and q.answer is None
             ]
-            prior = _prior_blockers(agile_store, project)
+            history = _scrum_history(agile_store, project)
+            prior = _prior_blockers(history)
             items = _blocker_items(
                 decisions, runs, open_questions, now=now,
                 max_retries=manifest.flow_control.max_retries_per_pr,
@@ -120,8 +121,11 @@ def run_scrum(
             if questions_store is not None and not dry_run:
                 # question-deadlines D6: a blocker the crew can't clear becomes
                 # the PO's question; one stuck three scrums running is judged now.
-                _raise_to_po(items, prior, open_questions, questions_store, lookup_name, now)
-                _judge_now(items, prior, questions_store, now)
+                _raise_to_po(
+                    items, prior, open_questions, questions_store, lookup_name, now,
+                    history=history,
+                )  # fmt: skip
+                _judge_now(items, prior, questions_store, now, history=history)
             blockers = [b.text for b in items]
             next_actions = _next_actions(decisions, items)
             summary = _summary(
@@ -274,14 +278,43 @@ def _blocker_items(
     return out
 
 
-def _prior_blockers(agile_store: AgileStoreLike, project: str) -> list[set[str]]:
-    """The blockers of this project's last two scrums, newest first."""
+# Beta design rule 5: escalation follows how long a blocker has held the
+# work, not how many scrums happened to run. At an hourly cadence the old
+# "two scrums" rule raised a PO question within ~2h of a PR blocker and
+# forced a paid judgment meeting within ~3h.
+RAISE_TO_PO_AFTER = timedelta(hours=48)
+JUDGE_NOW_AFTER = timedelta(hours=72)
+
+
+def _scrum_history(agile_store: AgileStoreLike, project: str) -> list[tuple[datetime, set[str]]]:
+    """``(period_end, blockers)`` of this project's scrums, newest first."""
     try:
         rituals = [r for r in agile_store.list_rituals(project) if r.ritual == "scrum"]
     except Exception:  # noqa: BLE001 - without history nothing is raised
         return []
     rituals.sort(key=lambda r: r.period_end, reverse=True)
-    return [set(r.blockers) for r in rituals[:2]]
+    return [(r.period_end, set(r.blockers)) for r in rituals]
+
+
+def _prior_blockers(history: list[tuple[datetime, set[str]]]) -> list[set[str]]:
+    """The blockers of this project's last two scrums, newest first."""
+    return [b for _, b in history[:2]]
+
+
+def _held_since(text: str, history: list[tuple[datetime, set[str]]]) -> datetime | None:
+    """When ``text`` was first seen in the unbroken run of scrums ending
+    with the newest one; None when the newest scrum didn't have it."""
+    since: datetime | None = None
+    for period_end, blockers in history:
+        if text not in blockers:
+            break
+        since = period_end
+    return since
+
+
+def _held_for(text: str, history: list[tuple[datetime, set[str]]], now: datetime) -> timedelta:
+    since = _held_since(text, history)
+    return now - since if since is not None else timedelta(0)
 
 
 SCRUM_BLOCKER = "scrum-blocker:"
@@ -294,14 +327,19 @@ def _raise_to_po(
     questions_store: QuestionStoreLike,
     project: str,
     now: datetime,
+    *,
+    history: list[tuple[datetime, set[str]]] | None = None,
 ) -> None:
-    """A PR blocker seen in the last scrum too becomes the PO's question, so
-    the deadline clock applies to it. Once per blocker while it's live."""
+    """A PR blocker seen in the last scrum too, and holding the work for at
+    least ``RAISE_TO_PO_AFTER``, becomes the PO's question, so the deadline
+    clock applies to it. Once per blocker while it's live."""
     if not prior:
         return
     live_keys = {q.context for q in open_questions if q.context}
     for item in items:
         if item.run is None or item.question is not None or item.text not in prior[0]:
+            continue
+        if history is not None and _held_for(item.text, history, now) < RAISE_TO_PO_AFTER:
             continue
         if "branch protection" in item.text:
             continue  # already the owner's own action
@@ -336,14 +374,19 @@ def _judge_now(
     prior: list[set[str]],
     questions_store: QuestionStoreLike,
     now: datetime,
+    *,
+    history: list[tuple[datetime, set[str]]] | None = None,
 ) -> None:
-    """A question blocking three scrums running skips its remaining reminders:
-    the PO judges it on the next sweep (D6)."""
+    """A question blocking three scrums running, for at least
+    ``JUDGE_NOW_AFTER``, skips its remaining reminders: the PO judges it on
+    the next sweep (D6)."""
     if len(prior) < 2:
         return
     for item in items:
         q = item.question
         if q is None or not all(item.text in p for p in prior):
+            continue
+        if history is not None and _held_for(item.text, history, now) < JUDGE_NOW_AFTER:
             continue
         if q.authority != "po" or q.asked_at is None or q.judgment_queued_at is not None:
             continue

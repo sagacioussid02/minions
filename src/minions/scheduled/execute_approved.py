@@ -526,6 +526,7 @@ def run_execute_approved(
     war_room_store: WarRoomStoreLike | None = None,
     questions_store: QuestionStoreLike | None = None,
     alert_operator: Callable[[str, str], None] | None = None,
+    assign_backlog: bool = False,
 ) -> ExecuteApprovedReport:
     """Iterate approved Decisions and run the engineer crew on each.
 
@@ -578,6 +579,16 @@ def run_execute_approved(
     # lookup would let one tenant's approved decision execute against the
     # other tenant's manifest/repo.
     manifests_by_key = {(m.tenant_id, m.name): m for m in manifests.values()}
+    if assign_backlog and task_store is not None and not dry_run:
+        # Beta design rule 5: assignment happens where dispatch happens.
+        # Unassigned tasks used to wait for the assign-backlog cron, which
+        # does not run on the hosted path, so they never became queued.
+        from minions.scheduled.assign_backlog_tasks import run_assign_backlog_tasks
+
+        with suppress(Exception):
+            run_assign_backlog_tasks(
+                task_store=task_store, projects={m.name for m in manifests.values()}
+            )
     approved = store.list_by_status(DecisionStatus.APPROVED)
     if only_expedited:
         approved = [d for d in approved if d.expedited]
