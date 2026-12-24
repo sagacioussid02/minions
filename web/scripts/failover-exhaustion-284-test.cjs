@@ -24,7 +24,7 @@ function load(file, imports = {}) {
 }
 
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": load("lib/roles.ts"), "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": load("lib/roles.ts"), "./error-presentation": ep });
 const vocab = load("lib/vocabulary.ts");
 
 const CREDIT = "BadRequestError: Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing";

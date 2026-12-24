@@ -709,10 +709,11 @@ def load_scheduler_inputs() -> SchedulerInputs:
         cur.execute(
             """
             SELECT tenant_id, project,
-                   COUNT(*) FILTER (WHERE status IN ('approved', 'executed')),
+                   COUNT(DISTINCT sprint_number) FILTER (WHERE status IN ('approved', 'executed')),
                    MAX(sprint_number) FILTER (WHERE status = 'approved')
             FROM decisions
             WHERE sprint_number IS NOT NULL
+              AND type <> 'dossier_merge'
               AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
             GROUP BY tenant_id, project
             """

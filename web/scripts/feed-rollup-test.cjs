@@ -36,7 +36,7 @@ function load(file, imports = {}, extra = "") {
 
 const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", {
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"),
   "./roles": roles,
   "./error-presentation": ep,
 });

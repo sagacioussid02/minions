@@ -55,7 +55,7 @@ def _names_for(table: dict[str, str | list[str]], role: Role) -> list[str]:
     return [str(n) for n in raw]
 
 
-def seats_for(role_value: str, project: str) -> int:
+def seats_for(role_value: str, project: str, tenant_id: str | None = None) -> int:
     """Return the seat count for ``role`` in ``project``. Default 1.
 
     Reads the project's manifest and counts how many slots
@@ -77,8 +77,14 @@ def seats_for(role_value: str, project: str) -> int:
         manifests = load_active_manifests(repo_root / "projects")
     except Exception:  # noqa: BLE001
         return 1
-    manifest = manifests.get(project) or next(
-        (m for k, m in manifests.items() if k.lower() == project.lower()), None
+    # Tenant manifests are keyed "<tenant_id>:<project>" (first-user test M5:
+    # the plain-name lookup always missed them, so a Lean team's two
+    # engineers counted as one seat and the rest of the sprint sat
+    # "unassigned — every eligible agent is at the WIP cap").
+    manifest = (
+        (manifests.get(f"{tenant_id}:{project}") if tenant_id else None)
+        or manifests.get(project)
+        or next((m for k, m in manifests.items() if k.lower() == project.lower()), None)
     )
     if manifest is None:
         return 1
