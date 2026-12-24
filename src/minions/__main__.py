@@ -681,6 +681,16 @@ def _notifier() -> Notifier:
     return ConsoleNotifier()
 
 
+def _merge_ask_reason(detail: str | None) -> str | None:
+    """A gate's detail as the reason the crew can't merge, in plain words."""
+    if not detail:
+        return None
+    text = detail.strip().rstrip(".")
+    if text.lower().startswith("merges: "):
+        text = text[len("merges: ") :]
+    return text[:1].lower() + text[1:]
+
+
 def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
     """Email a tenant's owner (Site Sentry, #262 D5).
 
@@ -695,6 +705,11 @@ def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
     if not email:
         raise RuntimeError("no email address on file for this workspace's owner")
     notifier = _notifier()
+    if isinstance(notifier, ConsoleNotifier):
+        # Beta design rule 4: printing to a job log is not telling the owner.
+        # Raising lets the caller retry and record notification_failed instead
+        # of marking the owner told.
+        raise RuntimeError("email is not configured (console notifier); nothing was delivered")
     if isinstance(notifier, GmailNotifier):
         notifier = GmailNotifier(
             smtp_user=notifier.smtp_user, smtp_password=notifier.smtp_password, recipient=email
@@ -3162,6 +3177,32 @@ def worker(
                     recheck=_recheck(gh, rec, pr.head_sha),
                 )
 
+        def _ask_owner(rec: Any, pr: Any, verdict: Any) -> None:
+            # Beta design rule 4: a merge-ready PR left for the owner is a
+            # question the sweep emails, reminds and shows in HQ.
+            from minions.questions.merge_ask import ensure_merge_ask, ready_for_owner
+            from minions.questions.store_factory import make_question_store
+
+            if not ready_for_owner(verdict):
+                return
+            failed = [g for g in verdict.failed if g.name not in ("ci", "reviewers_on_sha")]
+            why = failed[0].detail if failed else None
+
+            def _comment(number: int, body: str) -> None:
+                gh = _open_github_client(by_name[rec.project], required=False)
+                if gh is None:
+                    raise RuntimeError("no GitHub client")
+                with gh:
+                    gh.comment_on_pull_request(number=number, body=body)
+
+            ensure_merge_ask(
+                rec,
+                pr,
+                store=make_question_store(QUESTIONS_PATH),
+                comment=_comment,
+                why_not_crew=_merge_ask_reason(why),
+            )
+
         shadow = shadow_pass(
             tenant_id=tenant,
             records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
@@ -3180,6 +3221,7 @@ def worker(
             planned_files=_planned,
             act=_act,
             merge_permit=_merge_permit,
+            ask_owner=_ask_owner,
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
