@@ -216,6 +216,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./error-presentation": load("lib/error-presentation.ts", {}),
+    "./card-plan": load("lib/card-plan.ts", {}),
     "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
     "./schemas": {},
     "./meetings/rituals": {},

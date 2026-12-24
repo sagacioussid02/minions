@@ -10,6 +10,7 @@
 import { type ActivityEvent } from "./schemas";
 import { prettyRole } from "./roles";
 import { incidentCause, presentError } from "./error-presentation";
+import { isFailureEvent } from "./failure-events";
 
 function actor(e: ActivityEvent): string {
   const role = e.role ? prettyRole(e.role) : null;
@@ -146,6 +147,11 @@ export function describe(e: ActivityEvent): string {
       const model = typeof p["model"] === "string" ? ` (${p["model"]})` : "";
       const where = e.project ? ` for ${e.project}` : "";
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
+    }
+    case "ask_failed": {
+      // First-user test B1: Ask your crew failed and nothing said so.
+      const why = e.error ? `: ${presentError(e.error).headline}` : "";
+      return `Ask your crew could not answer${e.project ? ` for ${e.project}` : ""}${why}`;
     }
     case "llm_fallback_unconfigured": {
       // #284: a config warning before any outage — the cascade has no step
@@ -322,20 +328,10 @@ export function eventClass(e: ActivityEvent): EventClass | null {
     case "pr_opened":
     case "pr_merged":
       return "pr";
-    case "job_dead":
-    case "job_retrying":
-      // RCA-2 R4: recovered job failures render as history, not incidents.
-      return e.recovered_at ? null : "failure";
-    case "crew_failed":
-    case "ritual_missed":
-    case "notification_failed":
-    case "llm_fallback":
-    case "llm_fallback_unconfigured":
-    case "site_down":
-    case "deploy_check_failed":
-      return "failure";
     default:
-      return null;
+      // One failure definition for the River and Home's Failures tile
+      // (first-user test M3); see lib/failure-events.ts.
+      return isFailureEvent(e) ? "failure" : null;
   }
 }
 

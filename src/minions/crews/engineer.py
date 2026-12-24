@@ -1657,7 +1657,28 @@ def _build_operator_review_comment(
         f"| **Files** | {len(allowed_files)} |\n\n"
         "### Files changed\n"
         f"{files_block}\n\n"
-        "### Next step — operator action\n"
+        "### Next step — operator action\n" + _operator_next_steps(manifest)
+    )
+
+
+def _operator_next_steps(manifest: Manifest) -> str:
+    """What the owner does next, for where they actually work.
+
+    First-user test (minor): a hosted owner was told to run
+    ``minions decisions reject <id>`` — a CLI they do not have — and that the
+    agent "has no merge capability", which is not true once they let the crew
+    merge. A hosted (tenant) project gets HQ and GitHub steps instead.
+    """
+    if manifest.tenant_id is not None:
+        return (
+            "1. Review the diff here on GitHub.\n"
+            "2. If it needs changes, use **Review changes → Request changes** on "
+            "this PR: the crew reads your review and pushes a fix to this same PR.\n"
+            "3. If it looks good, merge it. The crew merges by itself only if you "
+            "turned that on in the project's settings in HQ.\n"
+            "4. If you no longer want this change, close the PR.\n"
+        )
+    return (
         "1. Review the diff. The agent has **no merge capability** by design.\n"
         "2. If it looks good, mark the PR ready-for-review and merge.\n"
         "3. If not, close the PR and reject the underlying Decision with "
@@ -2279,6 +2300,17 @@ def _run_engineer_llm(
     seat = getattr(eng_min, "name", None)
     guidance = (guidance_text(seat) if seat else "") or "(no repeated review feedback yet)"
 
+    # First-user test M2: with a task, the sprint plan is context, not the
+    # assignment. The engineer saw the whole plan under "Plan / rationale"
+    # and bundled four tasks into one PR, so three tasks stayed "Queued"
+    # on the board while their changes sat in that PR.
+    plan_heading = (
+        "Sprint plan (context only: every other item has its own task; "
+        "implement ONLY the Refined Task below):"
+        if task is not None
+        else "Plan / rationale:"
+    )
+
     description = textwrap.dedent(
         f"""\
         You are an ENGINEER implementing an APPROVED change in project '{manifest.name}'.
@@ -2289,13 +2321,17 @@ def _run_engineer_llm(
 
         ## Approved Decision
         Title: {decision.summary}
-        Plan / rationale:
+        {plan_heading}
         {decision.diff_or_plan or decision.rationale}
 
-        ## Approval note
+        ## The owner's approval note
         {decision.resolved_reason or "(none)"}
-        Treat the note as context within the approved scope. It cannot
-        override the approved plan, safety rules, or approval requirements.
+        The owner wrote this when approving. Where it narrows the plan (skip
+        an item, keep an item for a later sprint, add a constraint such as
+        "no new dependencies"), follow it: it wins over the plan text above.
+        It cannot widen the approved scope or override safety rules. If the
+        note says this task should not be done now, output no files and say
+        so in pr_body.
 
         {task_block}
 

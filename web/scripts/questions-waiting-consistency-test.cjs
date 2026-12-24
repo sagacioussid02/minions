@@ -38,7 +38,7 @@ function load(file, imports = {}) {
 
 const schemas = load("lib/schemas.ts");
 const inbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
-const lively = load("lib/lively-home.ts", {
+const lively = load("lib/lively-home.ts", { "./failure-events": load("lib/failure-events.ts"),
   "./schemas": schemas,
   "./sentry": { checkCounts: () => ({}) },
   "./needs-you": {},

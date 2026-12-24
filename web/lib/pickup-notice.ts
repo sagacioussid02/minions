@@ -21,7 +21,7 @@ export type PickupNotice = {
 };
 
 type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch"> &
-  Partial<Pick<SprintCard, "execution_job">>;
+  Partial<Pick<SprintCard, "execution_job" | "pr_url">>;
 
 function hhmm(iso: string): string {
   return formatLocalTime(iso);
@@ -71,7 +71,14 @@ export function pickupNotice(
       };
     }
     if (job.status === "succeeded") {
-      return { tone: "muted", text: "Engineer run finished; waiting for its PR to show up here", title };
+      // First-user test M3: the card said this while it linked PR #5.
+      return {
+        tone: "muted",
+        text: card.pr_url
+          ? "Engineer run finished; its PR is linked on this card"
+          : "Engineer run finished; waiting for its PR to show up here",
+        title,
+      };
     }
     const runAt = new Date(job.run_at);
     if (job.last_error) {

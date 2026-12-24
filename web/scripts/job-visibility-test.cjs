@@ -33,7 +33,7 @@ const cron = load("lib/cron-schedule.ts", {
 const ep = load("lib/error-presentation.ts");
 const q = load("lib/job-queries.ts", { "./cron-schedule": cron, "./error-presentation": ep });
 const panel = load("components/crew/JobsPanel.tsx", { "@/lib/job-queries": q, "@/lib/error-presentation": ep });
-const renderer = load("lib/activity-renderer.ts", { "./roles": load("lib/roles.ts"), "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": load("lib/roles.ts"), "./error-presentation": ep });
 
 const NOW = new Date("2026-12-08T12:00:00Z");
 const plain = (v) => JSON.parse(JSON.stringify(v));

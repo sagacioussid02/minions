@@ -7,6 +7,7 @@ import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedu
 import { formatLocalDate } from "./time-format";
 import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
+import { FAILURE_EVENT_KINDS } from "./failure-events";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -78,15 +79,9 @@ export type QuestionsWaiting = {
 
 const NO_QUESTIONS: QuestionsWaiting = { total: 0, nextDecide: null, highRisk: 0, nextDrop: null };
 
-// Events that mean something went wrong and may need the owner.
-export const FAILURE_EVENTS = [
-  "job_dead",
-  "job_retrying",
-  "crew_failed",
-  "notification_failed",
-  "llm_fallback",
-  "ritual_missed",
-] as const;
+// Events that mean something went wrong and may need the owner: the one
+// definition every HQ surface shares (first-user test M3, lib/failure-events.ts).
+export const FAILURE_EVENTS = FAILURE_EVENT_KINDS;
 
 const KIND_LABEL: Record<string, string> = {
   weekly_planning: "Sprint planning",
