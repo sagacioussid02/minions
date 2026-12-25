@@ -49,6 +49,23 @@ def ready_for_owner(verdict: Any) -> bool:
     return all(name in gates and gates[name].passed for name in READY_GATES)
 
 
+def changes_requested(rec: EngineerRunRecord, head_sha: str | None) -> bool:
+    """A "Request changes" review on GitHub that this head hasn't answered.
+
+    A PR someone asked to change isn't ready for the owner to merge, however
+    green it is: the repair loop answers the review first. Once a commit is
+    pushed after the request, the ask goes out, so the reviewer is told the
+    changes are in.
+    """
+    if (getattr(rec, "gh_review_state", None) or "").lower() != "changes_requested":
+        return False
+    asked_on = getattr(rec, "gh_changes_requested_commit", None)
+    if not asked_on or not head_sha:
+        return True  # can't tell what the request covers: hold
+    head = str(head_sha)
+    return head.startswith(asked_on) or asked_on.startswith(head)
+
+
 def withdraw_merge_asks(rec: EngineerRunRecord, *, store: _QuestionStore, reason: str) -> int:
     """Withdraw the live merge asks for ``rec``'s PR; it is no longer ready.
 
