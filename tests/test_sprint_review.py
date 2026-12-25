@@ -163,6 +163,26 @@ def test_snapshot_includes_crew_ready_under_crew_ready_basis() -> None:
     assert "Fix totals" in asks[0].question
 
 
+def test_review_lists_a_replan_replacement_as_partial() -> None:
+    d = decision()
+    t1 = task(d, "Replan (partial): Add export", 7, payload={"replan_partial": True})
+    t2 = task(d, "Fix totals", 8)
+    qs: list[QuestionRecord] = []
+    saved: list[QuestionRecord] = []
+    run_sweep(
+        d=d, tasks=[t1, t2], gh_prs={7: True, 8: True},
+        crew_merging=True, qs=qs, saved=saved,
+    )  # fmt: skip
+    asks = reviews(saved)
+    assert len(asks) == 1
+    orders = (asks[0].filed_snapshot or {})["orders"]
+    by_pr = {o["pr_number"]: o for o in orders}
+    assert by_pr[7]["partial"] is True
+    assert "partial" not in by_pr[8]
+    assert "Replan (partial): Add export (PR #7) (partial)" in asks[0].question
+    assert "(partial)" not in asks[0].question.splitlines()[2]  # the Fix totals line
+
+
 def test_no_review_ask_until_the_sprint_closes() -> None:
     d = decision()
     t1 = task(d, "Add export", 7)

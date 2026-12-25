@@ -16,9 +16,13 @@ Signal sources (pinned from the code that already records them):
   judges them. No entry for the current head = unread = not ready;
 * work-order checks — the engineer run record's ``work_order_check_results``
   (rendered per-check lines from the PR-time evaluation in
-  ``crews/engineer.py``, work-orders task 5). A task with no work-order
-  checks has nothing to fail; a task with checks but no recorded all-pass
-  outcome is not ready;
+  ``crews/engineer.py``, work-orders task 5). A task with no work order
+  has nothing to fail; a work order with zero checks has passed nothing
+  and never counts as checks-passed; a task with checks but no recorded
+  all-pass outcome is not ready. A merged PR counts only when its
+  PR-time checks passed, and the post-merge re-check's
+  ``work_order_check_failed`` record (work-orders task 7, stamped on
+  the run) removes a merged PR from the count again;
 * merge ask — a ``merge_pr`` QuestionRecord for the PR that the question
   sweep has delivered (``asked_at`` stamped, or already past OPEN) and not
   withdrawn.
@@ -28,10 +32,12 @@ readiness, never for it.
 
 The sweep half (``evaluate_floors``) runs in the sprint-audit/close sweep:
 every sprint that closes and every in-window sprint gets one
-``sprint_floor`` activity record per verdict (run id stable per sprint +
-verdict, so an unchanged verdict writes nothing twice). A sprint that
+``sprint_floor`` activity record per verdict and counts (run id stable
+per sprint + verdict + counts, so an unchanged floor writes nothing
+twice but changed counts always write a fresh record). A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
-(D3); only the owner's own affirmative answer to it waives the floor.
+(D3); only the owner's own explicit ``Waive`` choice on it waives the
+floor — free text alone never does (``questions/floor_waiver.py``).
 """
 
 from __future__ import annotations
@@ -48,6 +54,7 @@ from minions.activity import ActivityEntry
 from minions.models.decision import DecisionStatus
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.questions.ask import ask, blocks_decision
+from minions.questions.floor_waiver import parse_floor_waiver_answer, waiver_choice
 from minions.questions.merge_ask import ready_for_owner
 from minions.questions.sprint_review import already_filed, review_question, shipped_orders
 from minions.sprint_audit.close import candidates
@@ -88,11 +95,17 @@ class PrSignals:
     with a ``gates`` list of name/passed objects, as ``ready_for_owner``
     reads), or None when no verdict can be read. ``checks_pass`` is the
     work-order outcome: True only when every recorded check passed, None
-    when it cannot be read. ``ask_delivered`` is the merge-ask delivery."""
+    when it cannot be read. ``ask_delivered`` is the merge-ask delivery.
+    ``post_merge_failed`` is the post-merge re-check outcome: True when
+    a ``work_order_check_failed`` record exists for the PR (the
+    post-merge sweep in ``scheduled/post_deploy_verify.py`` files a
+    failure Decision and an activity record, and stamps the run) — a
+    merged PR it names no longer counts toward the floor."""
 
     verdict: Any | None
     checks_pass: bool | None
     ask_delivered: bool
+    post_merge_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,17 +133,20 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
 
     The task's checks live in ``payload["work_order"]["checks"]``; their
     PR-time evaluation is recorded on the engineer run as rendered lines
-    (``"<check>: pass — …"``). No checks on the task → True (nothing to
-    fail). Checks but no run, no recorded lines, fewer lines than checks,
-    or any line not a pass → the outcome is not a pass: None when it
-    cannot be read, False when a recorded line failed or was unknown."""
+    (``"<check>: pass — …"``). A task with no work order at all → True
+    (nothing to fail). A work order carrying ZERO checks → None: an
+    order that asks for no checks has passed nothing, so it never
+    counts as checks-passed in the floor computation. Checks but no
+    run, no recorded lines, fewer lines than checks, or any line not
+    a pass → the outcome is not a pass: None when it cannot be read,
+    False when a recorded line failed or was unknown."""
     if task is None:
         return None
     order = task.payload.get("work_order")
     raw = order.get("checks") if isinstance(order, dict) else None
     checks = raw if isinstance(raw, list) else []
     if not checks:
-        return True
+        return None if isinstance(order, dict) else True
     if run is None:
         return None
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
@@ -143,6 +159,25 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
             return None
         statuses.append(m.group(1))
     return all(s == "pass" for s in statuses)
+
+
+def work_order_post_merge_failed(run: Any | None) -> bool:
+    """Whether the post-merge re-check failed this run's work order.
+
+    The post-merge sweep (``scheduled/post_deploy_verify.py``,
+    work-orders task 7) re-runs a merged PR's checks on main; on a
+    failure it files a Decision whose extra ``kind`` is
+    ``work_order_check_failed``, appends an activity record with event
+    ``work_order_check_failed``, and stamps the engineer run:
+    ``work_order_failure_decision_id`` set and
+    ``work_order_checked_key`` ending ``":failed"``. Either stamp on
+    the run is that record, read here. No run / no stamp → False."""
+    if run is None:
+        return False
+    if getattr(run, "work_order_failure_decision_id", None):
+        return True
+    key = getattr(run, "work_order_checked_key", None)
+    return isinstance(key, str) and key.endswith(":failed")
 
 
 def merge_ask_delivered(
@@ -169,38 +204,27 @@ def merge_ask_delivered(
     return False
 
 
-_NEGATED_WAIVE = re.compile(
-    r"\b(?:not|no|never|don'?t|do not|won'?t)\b[^.]{0,40}\bwaiv", re.IGNORECASE
-)
-_AFFIRM = re.compile(
-    r"\b(?:waive|waived|waiving|yes|approve|approved|grant|granted|ok|okay)\b", re.IGNORECASE
-)
-
-
 def answer_waives(answer: str | None) -> bool:
     """Whether an owner's answer grants the waiver.
 
-    Affirmative words grant; a negated waiver ("do not waive") never does,
-    however many affirmative words surround it. Anything unclear does not
-    waive — the verdict stays below_floor and the owner can answer again
-    in plain words."""
-    text = (answer or "").strip()
-    if not text:
-        return False
-    if _NEGATED_WAIVE.search(text):
-        return False
-    if text.lower().startswith("no"):
-        return False
-    return bool(_AFFIRM.search(text))
+    Only the explicit ``Waive`` choice grants it (see
+    ``questions/floor_waiver.py``): the answer must start with that
+    option. A "yes" or "ok" anywhere in free text — "Yes, have them
+    redo FormatMoney first" — is an instruction to do other work, not
+    a waiver, and never waives."""
+    return parse_floor_waiver_answer(answer)["choice"] == "waive"
 
 
 def waiver_reason(questions: Iterable[QuestionRecord], decision_id: object) -> str | None:
     """The owner's waiver reason for this sprint, or None when not waived.
 
-    A waiver exists only as the owner's own affirmative answer to the
-    sprint's ``floor_waiver`` question: status ANSWERED (a PO judgment
-    lands as DECIDED instead) and ``answered_by`` the owner. The reason
-    carried is the owner's answer text."""
+    A waiver exists only as the owner's own answer to the sprint's
+    ``floor_waiver`` question: status ANSWERED (a PO judgment lands as
+    DECIDED instead) and ``answered_by`` the owner, carrying the
+    explicit ``Waive`` choice (the pinned approval revision parsed at
+    answer time, or the same strict parse of the answer text). The
+    reason carried is the reason field after the choice — falling back
+    to the full answer text when the owner gave no separate reason."""
     for q in questions:
         if q.kind != FLOOR_WAIVER:
             continue
@@ -210,8 +234,9 @@ def waiver_reason(questions: Iterable[QuestionRecord], decision_id: object) -> s
             continue
         if (q.answered_by or "") not in OWNER_ANSWERED_BY:
             continue
-        if answer_waives(q.answer):
-            return (q.answer or "").strip()[:500]
+        choice = waiver_choice(q)
+        if choice["choice"] == "waive":
+            return (choice["reason"] or (q.answer or "").strip())[:500]
     return None
 
 
@@ -241,11 +266,19 @@ def compute_floor(
         fact = judge_pr(pr, task.category if task is not None else None)
         if not fact.meaningful:
             continue
-        if pr.merged:
-            merged.append(pr.number)
-            ready.append(pr.number)  # merged is ready by definition
-            continue
         sig = signals.get(pr.number)
+        if pr.merged:
+            # Merged counts only with its checks passed: the PR-time
+            # work-order outcome must be a recorded pass (an unreadable
+            # signal never counts), and a post-merge
+            # ``work_order_check_failed`` record removes the PR again.
+            if sig is None or sig.checks_pass is not True:
+                continue
+            if sig.post_merge_failed:
+                continue
+            merged.append(pr.number)
+            ready.append(pr.number)  # merged (checks passed) is ready
+            continue
         if sig is None or sig.verdict is None:
             continue
         if not ready_for_owner(sig.verdict):
@@ -275,10 +308,20 @@ def compute_floor(
     )
 
 
-def run_id_for(decision_id: object, verdict: str) -> str:
-    """One floor record per sprint and verdict (the launch close pattern):
-    an unchanged verdict writes nothing twice."""
-    return f"sprint-floor-{decision_id}-{verdict}"
+def run_id_for(decision_id: object, result: FloorResult) -> str:
+    """One floor record per sprint, verdict AND counts.
+
+    The counts ride in the id: while the verdict is unchanged but the
+    counts move (the owner merges one of two ready PRs), a fresh record
+    is written instead of the stale one standing; and a verdict that
+    flips away and back (met → below_floor → met) writes a fresh record
+    for the second ``met`` whenever the counts differ from the first.
+    A record with identical verdict and counts keeps the same id, so an
+    unchanged floor still writes nothing twice."""
+    return (
+        f"sprint-floor-{decision_id}-{result.verdict}"
+        f"-{result.crew_ready}-{result.merged}-{result.target}"
+    )
 
 
 def floor_entry(
@@ -306,7 +349,7 @@ def floor_entry(
     return ActivityEntry(
         timestamp=now or datetime.now(tz=UTC),
         event=EVENT,
-        run_id=run_id_for(decision_id, result.verdict),
+        run_id=run_id_for(decision_id, result),
         crew="sprint_audit",
         project=project,
         decision_id=str(decision_id),
@@ -335,8 +378,10 @@ def waiver_question(
             f"{basis_count} {unit} of a target of {result.target} "
             f"({result.crew_ready} ready, {result.merged} merged, "
             f"{result.waiting_on_owner} waiting on you). "
-            "Waive the floor for this sprint? Reply with a reason to waive, "
-            "or tell the crew what to do instead."
+            "Waive the floor for this sprint? Answer with one explicit choice: "
+            "'Waive: <reason>' to waive it, or 'Don't waive: <what the crew "
+            "should do instead>' to keep it. An answer that does not start "
+            "with one of those choices does not waive the floor."
         ),
         why=(
             "Every sprint must deliver at least its floor, so a shortfall is "
@@ -409,7 +454,7 @@ def evaluate_floors(
     visits (the same candidates as the sprint audit). Never raises: a
     floor failure must not fail the sweep.
 
-    Writes one ``sprint_floor`` record per (sprint, verdict); for a
+    Writes one ``sprint_floor`` record per (sprint, verdict, counts); for a
     sprint closing below floor, files the one ``floor_waiver`` question;
     and for every closed sprint, files the one ``sprint_review`` owner
     ask (D5) listing its shipped orders.
@@ -445,14 +490,14 @@ def evaluate_floors(
             signals: dict[int, PrSignals] = {}
             for pr in prs:
                 task = by_id.get(pr.task_id) if pr.task_id else None
+                run = run_for(task) if task is not None else None
                 signals[pr.number] = PrSignals(
                     verdict=None if pr.merged else verdict_for(d, pr.number, heads.get(pr.number)),
-                    checks_pass=work_order_checks_pass(
-                        task, run_for(task) if task is not None else None
-                    ),
+                    checks_pass=work_order_checks_pass(task, run),
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
+                    post_merge_failed=work_order_post_merge_failed(run),
                 )
             result = compute_floor(
                 tasks=tasks,

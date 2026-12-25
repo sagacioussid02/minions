@@ -115,8 +115,26 @@ def test_a_failed_notification_pauses_merges_until_one_lands() -> None:
 
 def test_a_freeze_and_an_unread_scope_stop_a_merge() -> None:
     assert "freeze" in _failed(freeze_active=True)
-    assert evaluate(_inputs(scope_mismatch=None)).outcome == "left_for_owner"
+    # Medium risk with no planned scope: unknown, so a live merge waits, and
+    # the gate says so instead of passing silently.
+    assert "scope" in _failed(scope_mismatch=None, planner_risk="medium")
     assert "scope" in _failed(scope_mismatch=True)
+
+
+def test_a_low_risk_pr_with_no_planned_scope_can_merge() -> None:
+    """Dec 25: no tenant task had a planned file list, so the deferred scope
+    gate blocked every live merge (wordtally #6) and named no reason. Low
+    risk means small and contained: the reviewed diff is the scope."""
+    v = evaluate(_inputs(scope_mismatch=None))
+    assert v.outcome == "merge"
+    scope = next(g for g in v.gates if g.name == "scope")
+    assert scope.passed and not scope.deferred and "low risk" in scope.detail
+
+
+def test_in_on_mode_an_unknown_gate_is_named_as_the_reason() -> None:
+    v = evaluate(_inputs(notifier_verified=None))
+    assert v.outcome == "left_for_owner"
+    assert [g.name for g in v.failed] == ["notifier"]
 
 
 # ---- the merge itself
