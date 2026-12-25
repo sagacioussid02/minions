@@ -212,6 +212,10 @@ class EngineerRunRecord(BaseModel):
     # ``flow_control.max_retries_per_pr`` failed retries. Idempotent
     # gate: subsequent ticks see this and skip.
     escalated_question_id: str | None = None
+    # Which version of the crew review's deterministic checks (claim check,
+    # doc examples) produced ``reviewed_head_sha``'s verdict. An approval made
+    # by older checks is reviewed again once (beta design rule 5).
+    review_checks_version: int | None = None
     # beta R6: the escalation whose answer (owner's or crew's) the worker
     # has carried out, and how many extra repair rounds rulings granted.
     ruling_applied_question_id: str | None = None

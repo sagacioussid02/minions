@@ -49,6 +49,25 @@ def ready_for_owner(verdict: Any) -> bool:
     return all(name in gates and gates[name].passed for name in READY_GATES)
 
 
+def withdraw_merge_asks(rec: EngineerRunRecord, *, store: _QuestionStore, reason: str) -> int:
+    """Withdraw the live merge asks for ``rec``'s PR; it is no longer ready.
+
+    A PR can stop being ready at the same head, for example when the crew
+    reviews it again with newer checks. The owner should not be asked to
+    merge what the crew no longer stands behind.
+    """
+    withdrawn = 0
+    for q in store.list_all():
+        if q.kind != MERGE_ASK or q.related_pr_url != rec.pr_url or q.status not in LIVE_STATUSES:
+            continue
+        q.status = QuestionStatus.WITHDRAWN
+        q.withdrawn_reason = reason
+        with suppress(Exception):
+            store.save(q)
+            withdrawn += 1
+    return withdrawn
+
+
 def ensure_merge_ask(
     rec: EngineerRunRecord,
     pr: Any,
