@@ -90,8 +90,9 @@ def _rec() -> EngineerRunRecord:
 
 
 class _GH:
-    def __init__(self, files: list[dict[str, Any]]) -> None:
+    def __init__(self, files: list[dict[str, Any]], labels: list[str] | None = None) -> None:
         self.files = files
+        self.labels = list(labels or [])
         self.labels_added: list[str] = []
         self.comments: list[str] = []
 
@@ -104,7 +105,7 @@ class _GH:
     def get_pull_request(self, n: int) -> PullRequest:
         return PullRequest(
             number=7, title="t", state="open", head="b", head_sha="abc",
-            base="main", draft=False, html_url="u", labels=[],
+            base="main", draft=False, html_url="u", labels=list(self.labels),
         )  # fmt: skip
 
     def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
@@ -200,6 +201,68 @@ def test_not_symbol_without_an_api_diff_is_not_held() -> None:
     gate = _scope_gate(events)
     assert gate["passed"] is True and gate["deferred"] is False
     assert gh.labels_added == []
+
+
+# ---- deleted test files held on the real PR (claims task 2, D2)
+
+
+def _removed(filename: str) -> dict[str, Any]:
+    return {"filename": filename, "status": "removed", "additions": 0, "deletions": 9, "patch": ""}
+
+
+def test_is_test_related_path_covers_tests_and_test_config() -> None:
+    from minions.crews.api_surface import is_test_related_path
+
+    assert is_test_related_path("tests/test_app.py")
+    assert is_test_related_path("src/index.test.ts")
+    # Red-team adaptation: test config files count as test paths.
+    for cfg in (
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "vitest.config.ts",
+        "jest.config.js",
+        "web/jest.config.mjs",
+    ):
+        assert is_test_related_path(cfg), cfg
+    assert not is_test_related_path("src/app.py")
+    assert not is_test_related_path("package.json")
+    assert not is_test_related_path("README.md")
+
+
+def test_removed_test_file_is_held_with_the_file_named() -> None:
+    gh = _GH([SRC, _removed("tests/test_app.py")])
+    report, events = _pass(gh)
+    gate = _scope_gate(events)
+    assert gate["passed"] is False
+    assert "tests/test_app.py" in gate["detail"]
+    assert report.would_merge == 0 and report.left_for_owner == 1
+    assert gh.labels_added == [HOLD_LABEL]
+    assert "tests/test_app.py" in gh.comments[0]
+
+
+def test_removed_test_config_file_is_held() -> None:
+    gh = _GH([SRC, _removed("pytest.ini")])
+    report, _events = _pass(gh)
+    assert report.left_for_owner == 1
+    assert gh.labels_added == [HOLD_LABEL]
+    assert "pytest.ini" in gh.comments[0]
+
+
+def test_removed_non_test_source_file_is_not_held() -> None:
+    gh = _GH([SRC, _removed("src/old_module.py")])
+    report, _events = _pass(gh)
+    assert report.would_merge == 1
+    assert gh.labels_added == [] and gh.comments == []
+
+
+def test_removed_test_file_on_an_already_labelled_pr_is_not_recommented() -> None:
+    gh = _GH([SRC, _removed("tests/test_app.py")], labels=[HOLD_LABEL])
+    report, _events = _pass(gh)
+    # Still left for the owner, but no duplicate hold comment or label.
+    assert report.left_for_owner == 1
+    assert gh.labels_added == [] and gh.comments == []
 
 
 # ---- the conflicts pass

@@ -56,6 +56,27 @@ def is_test_path(path: str) -> bool:
     return stem.endswith((".test", ".spec")) or name.endswith((".test.d.ts", ".spec.d.ts"))
 
 
+# Test configuration files: deleting one can silence a suite as surely
+# as deleting the tests themselves, so the deleted-file hold (claims
+# task 2, red-team adaptation) treats them as test paths. Mechanical,
+# by filename only — a pyproject.toml counts whether or not it carried
+# a [tool.pytest] section, and package.json does not count (its test
+# script / jest key are contents, not a path).
+_TEST_CONFIG_NAMES = frozenset({"pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"})
+_TEST_CONFIG_PREFIXES = ("vitest.config.", "jest.config.")
+
+
+def is_test_config_path(path: str) -> bool:
+    """A test runner's config file, by filename."""
+    name = path.rsplit("/", 1)[-1]
+    return name in _TEST_CONFIG_NAMES or name.startswith(_TEST_CONFIG_PREFIXES)
+
+
+def is_test_related_path(path: str) -> bool:
+    """A test file (``is_test_path``) or a test configuration file."""
+    return is_test_path(path) or is_test_config_path(path)
+
+
 def is_source_path(path: str) -> bool:
     """A changed file that carries public API surface (TS/JS, Go or Python).
 
