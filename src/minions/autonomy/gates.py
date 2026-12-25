@@ -143,7 +143,7 @@ def evaluate(i: GateInputs) -> Verdict:
     elif i.changes_requested:
         gates.append(Gate("owner_hold", False, "changes requested on GitHub"))
     elif i.held_by_question:
-        gates.append(Gate("owner_hold", False, "a live question holds this PR"))
+        gates.append(Gate("owner_hold", False, "a live question about this PR holds it"))
     else:
         held = HOLD_LABEL in i.labels or i.owner_must_merge
         gates.append(Gate("owner_hold", not held, "owner must merge" if held else "none"))
