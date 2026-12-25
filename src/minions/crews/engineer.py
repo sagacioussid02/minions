@@ -53,6 +53,7 @@ from minions.war_room.priority import GITHUB_LABELS, PRIORITIES, WarRoomPriority
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from minions.crews.base_test_check import BaseTestResult
     from minions.crews.work_order_checks import CheckResult
     from minions.models.manifest import Manifest
     from minions.models.sprint_plan import WorkCheck
@@ -123,6 +124,11 @@ class EngineerOutput(BaseModel):
     # the run after the gate, never by the model; None when the task
     # carries no work order (or the gate never ran).
     work_order_check_results: list[str] | None = Field(default=None, exclude=True)
+    # pr-claims-verification task 4: rendered lines of the base-test
+    # verdict (crews/base_test_check.py), evaluated by the run against
+    # the base tree. Set by the run, never by the model; None when the
+    # check never ran.
+    base_test_check_results: list[str] | None = Field(default=None, exclude=True)
 
 
 class EngineerResult(BaseModel):
@@ -180,6 +186,10 @@ class EngineerResult(BaseModel):
     # neither the task nor the review asked for. Non-empty means the PR was
     # labelled minions:needs-approval and the owner was told which ones.
     held_assertions: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 4: the base-test verdict as rendered
+    # lines, beside work_order_checks. An "unknown" entry is recorded
+    # here and never counts as a pass; empty when the check never ran.
+    base_test_checks: list[str] = Field(default_factory=list)
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -462,6 +472,565 @@ def _run_preflight_gate(
             return files, state, "preflight retry produced no allowed files"
         files = retry_allowed
         pending_rejected = []
+
+
+# ---------------------------------------------------------------------------
+# Base-test production runner (pr-claims-verification task 4, design D4)
+#
+# The evaluator in crews/base_test_check.py is pure and takes an injected
+# runner; this is the production runner it injects in a real engineer
+# run, built beside _run_preflight_gate from the same machinery: the
+# working tree resolved at the base ref (the branch the run read from —
+# the default branch for a fresh PR, the PR's own branch for an in-place
+# repair, whose change set is then re-evaluated against that head), only
+# the test-file patches applied on a scratch copy, and the profile's
+# test step run scoped to the changed test files under preflight's
+# timeout and network posture.
+#
+# RED-TEAM ADAPTATION (Claude P4, accepted): where the profile's test
+# step is a direct pytest / vitest / go test invocation, the scoped
+# command carries a machine-readable reporter so an assertion failure is
+# distinguishable from any other failure — pytest --junitxml (a
+# testcase's <failure> is an assertion, <error> is an error), vitest
+# --reporter=json with --outputFile (per-test status; a suite that fails
+# with no per-test results is an error for that file's candidates), and
+# go test -json (per-test fail events; a package build failure errors
+# every candidate). Where the step's shape cannot carry the reporter
+# flags (a chained or scripted command), the runner falls back to the
+# spec's log-line parsing of the step's output.
+# ---------------------------------------------------------------------------
+
+_BASE_TEST_REPORT_PYTEST = ".minions-base-junit.xml"
+_BASE_TEST_REPORT_VITEST = ".minions-base-vitest.json"
+_BASE_TEST_REPORT_GO = ".minions-base-go.jsonl"
+
+
+def _base_test_lines(result: BaseTestResult | None) -> list[str]:
+    """The verdict as rendered lines for the run record ([] when not run)."""
+    if result is None:
+        return []
+    from minions.crews.base_test_check import rendered_lines
+
+    return rendered_lines(result)
+
+
+def _work_order_adds_symbols_for(task: SprintTask | None) -> list[str]:
+    """The work order's ``adds_symbols`` (for the unknown-reason record).
+
+    Same carrier as the checks: ``payload["work_order"]["adds_symbols"]``.
+    Anything malformed is dropped, like every other work-order field.
+    """
+    if task is None:
+        return []
+    order = task.payload.get("work_order")
+    if not isinstance(order, dict):
+        return []
+    raw = order.get("adds_symbols")
+    if not isinstance(raw, list):
+        return []
+    return [s for s in raw if isinstance(s, str) and s]
+
+
+def _base_test_changes(
+    github: GitHubClient,
+    files: list[FilePatch],
+    *,
+    read_branch: str,
+) -> list[Any]:
+    """The whole change set as TestFileChanges (head vs base content).
+
+    Base content is read from ``read_branch`` — the branch the run
+    branched from. An update whose base cannot be read is recorded with
+    base == head, so it contributes no candidates: unverified, never
+    invented evidence.
+    """
+    from minions.crews.base_test_check import TestFileChange
+
+    changes: list[Any] = []
+    for f in files:
+        base: str | None = None
+        if f.operation == "update":
+            with suppress(Exception):
+                base = github.get_text_file(path=f.path, branch=read_branch)
+            if base is None:
+                base = f.content
+        changes.append(TestFileChange(path=f.path, head=f.content, base=base))
+    return changes
+
+
+def _run_base_test_check(
+    *,
+    github: GitHubClient,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    read_branch: str,
+    task: SprintTask | None,
+    target_branch: str | None = None,
+    run_on_base: Callable[[list[str]], Any] | None = None,
+) -> Any:
+    """Compute the base-test verdict for this run's change set.
+
+    ``run_on_base`` is the injected runner (tests pass a fake); when it
+    is None the production runner is built. Any failure in the wiring
+    itself is an ``unknown`` verdict, never a crash and never a pass.
+    In-place (repair) runs call this with their own change set and
+    ``read_branch`` set to the PR branch, so the verdict is recomputed
+    for the repair, not inherited from the original run.
+    """
+    from minions.crews.base_test_check import BaseTestResult, evaluate_base_tests
+
+    try:
+        changes = _base_test_changes(github, allowed_files, read_branch=read_branch)
+        runner = run_on_base
+        if runner is None:
+            runner = _make_base_test_runner(
+                manifest=manifest,
+                decision=decision,
+                allowed_files=allowed_files,
+                changes=changes,
+                target_branch=target_branch,
+            )
+        return evaluate_base_tests(
+            changes,
+            checks=_work_order_checks_for(task),
+            run_on_base=runner,
+            adds_symbols=_work_order_adds_symbols_for(task),
+        )
+    except Exception:  # noqa: BLE001 — a broken check is unknown, never a pass
+        logger.warning("base-test check failed to run", exc_info=True)
+        return BaseTestResult(
+            "unknown",
+            "the base-test check could not run, so the new tests are unverified",
+        )
+
+
+def _make_base_test_runner(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    changes: list[Any],
+    target_branch: str | None,
+) -> Callable[[list[str]], Any] | None:
+    """The production BaseRunner: run the new tests on the base tree.
+
+    Lazy: nothing is resolved or executed until the evaluator calls the
+    runner (exempt and candidate-less change sets never call it). The
+    runner returns None whenever the run cannot be made — no test step,
+    checkout failure, missing tool, unparseable output — which the
+    evaluator records as unknown.
+    """
+    from minions.crews.api_surface import is_test_path
+    from minions.crews.base_test_check import extract_candidates
+
+    patches_by_path = {f.path: f for f in allowed_files}
+    candidates_by_file: dict[str, list[str]] = {}
+    for change in changes:
+        if is_test_path(change.path):
+            names = extract_candidates([change])
+            if names:
+                candidates_by_file[change.path] = names
+
+    def run_on_base(files: list[str]) -> Any:
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from minions.preflight.adjustments_store import default_store
+        from minions.preflight.profile import derive_profile
+        from minions.preflight.runner import _apply_patches, _populate_scratch, _run_step
+        from minions.working_tree import resolve_working_tree
+
+        test_patches = [patches_by_path[p] for p in files if p in patches_by_path]
+        if not test_patches:
+            return None
+        try:
+            cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
+            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
+        except Exception:  # noqa: BLE001 — no base tree, no run
+            logger.warning("base-test runner: could not resolve base tree", exc_info=True)
+            return None
+        try:
+            profile = derive_profile(
+                manifest=manifest,
+                repo_root=repo_clone,
+                decision=decision,
+                store=default_store(),
+            )
+            config = profile.to_config(manifest.preflight)
+        except Exception:  # noqa: BLE001 — no profile, no test step to run
+            logger.warning("base-test runner: could not derive profile", exc_info=True)
+            return None
+        if not config.enabled or not config.test:
+            return None
+        scoped = _scoped_base_test_command(config.test, [f.path for f in test_patches])
+        if scoped is None:
+            return None
+        scratch = Path(tempfile.mkdtemp(prefix="minions-base-test-"))
+        try:
+            _populate_scratch(repo_clone, scratch)
+            _apply_patches(test_patches, scratch)
+            result = _run_step(
+                step="test",
+                command=scoped.command,
+                scratch=scratch,
+                timeout=config.timeout_seconds,
+                network=config.network,
+            )
+            output = f"{result.stdout_tail}\n{result.stderr_tail}"
+            if scoped.reporter == "pytest-junit":
+                report = scratch / _BASE_TEST_REPORT_PYTEST
+                if not report.exists():
+                    return None
+                return _parse_pytest_junitxml(report.read_text(errors="replace"))
+            if scoped.reporter == "vitest-json":
+                report = scratch / _BASE_TEST_REPORT_VITEST
+                if not report.exists():
+                    return None
+                return _parse_vitest_json(
+                    report.read_text(errors="replace"),
+                    candidates_by_file=candidates_by_file,
+                )
+            if scoped.reporter == "go-json":
+                report = scratch / _BASE_TEST_REPORT_GO
+                if not report.exists():
+                    return None
+                all_candidates = [n for names in candidates_by_file.values() for n in names]
+                return _parse_go_test_json(
+                    report.read_text(errors="replace"),
+                    candidates=all_candidates,
+                    fallback_output=output,
+                )
+            return _parse_scoped_output_fallback(output, scoped.stack)
+        except Exception:  # noqa: BLE001 — an unmade run is unknown, not a crash
+            logger.warning("base-test runner failed", exc_info=True)
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    return run_on_base
+
+
+class _ScopedCommand:
+    """A test-step command scoped to files, with its parse strategy."""
+
+    def __init__(self, command: str, stack: str, reporter: str) -> None:
+        self.command = command
+        self.stack = stack
+        self.reporter = reporter
+
+
+def _detect_test_stack(command: str) -> str | None:
+    c = command.lower()
+    if "pytest" in c:
+        return "pytest"
+    if "vitest" in c:
+        return "vitest"
+    if re.search(r"\bgo\s+test\b", c):
+        return "go"
+    if "jest" in c:
+        return "jest"
+    return None
+
+
+def _go_packages(files: list[str]) -> list[str]:
+    """The go packages holding ``files``: ``./<dir>`` per directory."""
+    packages: list[str] = []
+    for path in files:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        package = f"./{parent}" if parent else "."
+        if package not in packages:
+            packages.append(package)
+    return packages
+
+
+def _scoped_base_test_command(test_command: str, files: list[str]) -> _ScopedCommand | None:
+    """Scope the profile's test step to the changed test files.
+
+    Returns the command to run, the stack, and the reporter strategy:
+    a machine-readable reporter when the step is a direct invocation
+    that can carry the flags (the red-team adaptation named above),
+    otherwise ``fallback`` log-line parsing of the plain scoped run.
+    None when no stack is recognisable at all.
+    """
+    import shlex
+
+    stack = _detect_test_stack(test_command)
+    if stack is None or not files:
+        return None
+    quoted = " ".join(shlex.quote(f) for f in files)
+    try:
+        tokens = shlex.split(test_command)
+    except ValueError:
+        tokens = []
+    chained = any(sep in test_command for sep in ("&&", ";", "|", ">", "<", "`", "$("))
+    has_reporter = any(
+        flag in test_command for flag in ("--junitxml", "--reporter", "--outputFile", " -json")
+    )
+    direct = False
+    if tokens and not chained:
+        if stack == "pytest":
+            direct = "pytest" in tokens or any(
+                tokens[i : i + 2] == ["-m", "pytest"] for i in range(len(tokens) - 1)
+            )
+        elif stack == "vitest":
+            direct = "vitest" in tokens
+        elif stack == "go":
+            direct = tokens[:2] == ["go", "test"]
+    if direct and not has_reporter:
+        if stack == "pytest":
+            return _ScopedCommand(
+                f"{test_command} --junitxml={_BASE_TEST_REPORT_PYTEST} {quoted}",
+                stack,
+                "pytest-junit",
+            )
+        if stack == "vitest":
+            command = test_command
+            if "run" not in tokens:
+                command = test_command.replace("vitest", "vitest run", 1)
+            return _ScopedCommand(
+                f"{command} --reporter=json --outputFile={_BASE_TEST_REPORT_VITEST} {quoted}",
+                stack,
+                "vitest-json",
+            )
+        if stack == "go":
+            packages = " ".join(shlex.quote(p) for p in _go_packages(files))
+            return _ScopedCommand(
+                f"{test_command} -json {packages} > {_BASE_TEST_REPORT_GO}",
+                stack,
+                "go-json",
+            )
+    # Fallback: the spec's scoped log-line run (D4 step 4).
+    if stack == "pytest":
+        return _ScopedCommand(f"{test_command} -rf {quoted}", stack, "fallback")
+    if stack in ("vitest", "jest"):
+        return _ScopedCommand(f"{test_command} {quoted}", stack, "fallback")
+    if stack == "go":
+        packages = " ".join(shlex.quote(p) for p in _go_packages(files))
+        return _ScopedCommand(f"{test_command} -v {packages}", stack, "fallback")
+    return None
+
+
+def _parse_pytest_junitxml(text: str) -> Any:
+    """Per-test outcomes from pytest's JUnit XML.
+
+    A testcase's ``<failure>`` child is an assertion failure; an
+    ``<error>`` child is an error (collection/import/setup), recorded
+    with its text. Anything unparseable returns None.
+    """
+    import xml.etree.ElementTree as ET
+
+    from minions.crews.base_test_check import BaseRun
+
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    seen = False
+    for case in root.iter("testcase"):
+        name = case.get("name")
+        if not name:
+            continue
+        seen = True
+        failure = case.find("failure")
+        error = case.find("error")
+        if failure is not None:
+            failed.append(name)
+        elif error is not None:
+            errored[name] = ((error.get("message") or "") + "\n" + (error.text or ""))[:500]
+        elif case.find("skipped") is None:
+            passed.append(name)
+    if not seen:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -> Any:
+    """Per-test outcomes from vitest's JSON reporter.
+
+    ``assertionResults`` carry each test's status: ``failed`` is an
+    assertion failure (vitest's JSON does not separate assertion from
+    other per-test failures; suite-level failures — a file that could
+    not even run — arrive as a failed ``testResults`` entry with no
+    assertion results and are recorded as errors for that file's
+    candidates). Unparseable output returns None.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    suites = data.get("testResults") if isinstance(data, dict) else None
+    if not isinstance(suites, list):
+        return None
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    seen = False
+    for suite in suites:
+        if not isinstance(suite, dict):
+            continue
+        results = suite.get("assertionResults")
+        if isinstance(results, list) and results:
+            for entry in results:
+                if not isinstance(entry, dict):
+                    continue
+                title = entry.get("title")
+                if not isinstance(title, str) or not title:
+                    continue
+                seen = True
+                status = entry.get("status")
+                if status == "passed":
+                    passed.append(title)
+                elif status == "failed":
+                    failed.append(title)
+            continue
+        if suite.get("status") == "failed":
+            suite_path = str(suite.get("name") or "")
+            message = str(suite.get("message") or "test file failed to run")[:500]
+            for path, names in candidates_by_file.items():
+                if suite_path.endswith(path):
+                    seen = True
+                    for name in names:
+                        errored[name] = message
+    if not seen:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: str = "") -> Any:
+    """Per-test outcomes from ``go test -json``.
+
+    A test's ``fail`` action is an assertion failure (its output rides
+    along as the record). A package-level ``fail`` with a build/setup
+    failure in the output — or no test events at all on a failed run —
+    errors every candidate: the tests never executed. Output with no
+    parseable events returns None.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    failed: list[str] = []
+    passed: list[str] = []
+    outputs: dict[str, list[str]] = {}
+    package_output: list[str] = []
+    package_failed = False
+    seen_event = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or "Action" not in event:
+            continue
+        seen_event = True
+        action = event.get("Action")
+        test = event.get("Test")
+        output = event.get("Output") or ""
+        if action == "output":
+            if isinstance(test, str) and test:
+                outputs.setdefault(test, []).append(str(output))
+            else:
+                package_output.append(str(output))
+        elif action == "fail" and isinstance(test, str) and test:
+            if test not in failed:
+                failed.append(test)
+        elif action == "pass" and isinstance(test, str) and test:
+            if test not in passed:
+                passed.append(test)
+        elif action == "fail" and not test:
+            package_failed = True
+    if not seen_event:
+        return None
+    combined = "".join(package_output) + fallback_output
+    build_failed = "build failed" in combined or "setup failed" in combined
+    errored: dict[str, str] = {}
+    if candidates and (build_failed or (package_failed and not failed and not passed)):
+        evidence = ("".join(package_output) or fallback_output)[:500]
+        errored = dict.fromkeys(candidates, evidence)
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+_GO_FALLBACK_RE = re.compile(r"^---\s+(FAIL|PASS):\s+(\w+)", re.MULTILINE)
+_PYTEST_FALLBACK_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
+_VITEST_FALLBACK_RE = re.compile(r"^\s*[✓✔]\s+(.+?)\s*$|^\s*[×✕]\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _parse_scoped_output_fallback(output: str, stack: str) -> Any:
+    """The spec's log-line parsing (D4), when no reporter could be carried.
+
+    pytest ``-rf`` FAILED/ERROR lines, ``go test -v`` --- FAIL/PASS
+    lines, vitest/jest ✓/× listing lines. Nothing recognised → None →
+    the verdict is unknown.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    if stack == "go":
+        for verdict, name in _GO_FALLBACK_RE.findall(output):
+            (failed if verdict == "FAIL" else passed).append(name)
+    elif stack == "pytest":
+        for kind, nodeid in _PYTEST_FALLBACK_RE.findall(output):
+            name = nodeid.split("::")[-1]
+            if kind == "FAILED":
+                failed.append(name)
+            else:
+                errored[name] = f"pytest reported ERROR for {nodeid}"
+    elif stack in ("vitest", "jest"):
+        for passed_name, failed_name in _VITEST_FALLBACK_RE.findall(output):
+            if passed_name:
+                passed.append(passed_name.strip())
+            elif failed_name:
+                failed.append(failed_name.strip())
+    if not failed and not passed and not errored:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def base_test_hold_comment(result: Any) -> str:
+    """The hold comment for a base-test fail: the tests that passed on base."""
+    from minions.crews.assertion_guard import MAX_LISTED
+
+    passed = list(result.passed_on_base)
+    shown = passed[:MAX_LISTED]
+    more = len(passed) - len(shown)
+    lines = "\n".join(f"- `{name}`" for name in shown)
+    tail = f"\n- and {more} more" if more > 0 else ""
+    return (
+        "⏸️ **Held for your approval: new tests pass without the change**\n\n"
+        "These new tests were run against the base code (before this change) "
+        "and passed there too, so they do not test what this pull request "
+        "changes. This pull request won't be merged automatically.\n\n"
+        f"{lines}{tail}\n\n"
+        "Merge it if the tests are still worth having, or request changes "
+        "so the tests fail on the old code first."
+    )
+
+
+def _hold_for_base_tests(github: GitHubClient, number: int, result: Any) -> None:
+    """Label the PR so nothing merges it automatically, and say why.
+
+    The same ensure-label + comment path as _hold_for_changed_assertions.
+    """
+    from minions.crews.assertion_guard import HOLD_LABEL
+
+    try:
+        github.ensure_label(
+            name=HOLD_LABEL, color="d93f0b", description="Waiting for the owner's approval"
+        )
+        github.add_labels(number=number, labels=[HOLD_LABEL])
+        github.comment_on_pull_request(number=number, body=base_test_hold_comment(result))
+    except Exception:  # noqa: BLE001 - logged; the run record still names the hold
+        logger.warning("could not hold PR #%s for base-test fail", number, exc_info=True)
 
 
 class RepairHeadMovedError(RuntimeError):
@@ -1531,6 +2100,26 @@ def run_engineer_crew(
         review_pr=existing_pr_number if is_review_response else None,
     )
 
+    # Base-test check (pr-claims-verification task 4): the run's new
+    # tests are run against the base tree; the verdict is recorded on
+    # the run record beside the work-order check results, and a fail
+    # holds the PR after it exists (inside the live path). In-place
+    # runs recompute it for their own change set against the PR head.
+    base_test_result: BaseTestResult | None = None
+    if not dry_run:
+        base_test_result = _run_base_test_check(
+            github=github,
+            manifest=manifest,
+            decision=decision,
+            allowed_files=allowed_files,
+            read_branch=read_branch,
+            task=task,
+            target_branch=target_branch,
+        )
+        from minions.crews.base_test_check import rendered_lines as _base_rendered
+
+        output.base_test_check_results = _base_rendered(base_test_result)
+
     with crew_run(
         crew="engineer",
         project=manifest.name,
@@ -1564,6 +2153,7 @@ def run_engineer_crew(
             owner_agent_id=eng_min.name,
             held_assertions=held_assertions,
             work_order_checks=wo_check_results,
+            base_test_result=base_test_result,
         )
 
 
@@ -1659,6 +2249,7 @@ def _run_engineer_live_path(
     owner_agent_id: str | None = None,
     held_assertions: list[str] | None = None,
     work_order_checks: list[str] | None = None,
+    base_test_result: BaseTestResult | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
 
@@ -1708,6 +2299,7 @@ def _run_engineer_live_path(
                     skip_reason=str(moved),
                     skip_reason_code="repair_head_moved",
                     dry_run=False,
+                    base_test_checks=_base_test_lines(base_test_result),
                 )
         else:
             for f in allowed_files:
@@ -1791,6 +2383,17 @@ def _run_engineer_live_path(
     hold_target = existing_pr_number if in_place else pr_number
     if held and hold_target is not None:
         _hold_for_changed_assertions(github, hold_target, held)
+
+    # Base-test hold (task 4): only a fail holds — the PR's new tests
+    # passed on base, so they do not test the change. Pass, unknown and
+    # exempt never hold. Applied here, after the PR exists (or, in
+    # place, after the repair commit landed on the existing PR).
+    if (
+        base_test_result is not None
+        and base_test_result.status == "fail"
+        and hold_target is not None
+    ):
+        _hold_for_base_tests(github, hold_target, base_test_result)
 
     # §3.4 — operator-review notifier comment. Distinct from the TTL code review
     # below: this is a one-paragraph briefing for the human, posted whether or
@@ -1883,6 +2486,7 @@ def _run_engineer_live_path(
         owner_agent_id=owner_agent_id,
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
+        base_test_checks=_base_test_lines(base_test_result),
     )
 
 
