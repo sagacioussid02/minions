@@ -8,6 +8,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect
+from minions.db.tolerant import parse_rows
 from minions.models.question import QuestionRecord, QuestionStatus, freeze_question_text
 
 
@@ -64,10 +65,13 @@ class PostgresQuestionStore:
         with connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT payload FROM questions ORDER BY created_at DESC")
             rows = cur.fetchall()
-        return [
-            QuestionRecord.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return parse_rows(
+            "questions",
+            rows,
+            lambda r: QuestionRecord.model_validate(
+                r[0] if isinstance(r[0], dict) else json.loads(r[0])
+            ),
+        )
 
     def list_by_status(self, status: QuestionStatus) -> list[QuestionRecord]:
         with connect() as conn, conn.cursor() as cur:
@@ -76,7 +80,10 @@ class PostgresQuestionStore:
                 (status.value,),
             )
             rows = cur.fetchall()
-        return [
-            QuestionRecord.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return parse_rows(
+            "questions",
+            rows,
+            lambda r: QuestionRecord.model_validate(
+                r[0] if isinstance(r[0], dict) else json.loads(r[0])
+            ),
+        )

@@ -242,8 +242,20 @@ def _run_preflight_gate(
     task: SprintTask | None,
     retry_attempt: int,
     adjustment_store: object | None = None,
+    target_branch: str | None = None,
+    read_branch: str | None = None,
+    existing_pr_number: int | None = None,
+    is_conflict_resolution: bool = False,
+    is_review_response: bool = False,
 ) -> tuple[list[FilePatch], dict[str, object], str | None]:
     """Validate ``allowed_files`` against the project's gates BEFORE any push.
+
+    In-place runs (a repair or retry on an existing PR, ``target_branch``
+    set) are checked against a checkout of the PR's own head, and their
+    correction attempts keep the run's mode and read the PR branch. A
+    repair that can't be checked out is not pushed unverified: the run
+    skips. ``state["tested_sha"]`` is the head the gate ran on, so the push
+    can refuse to land on a head that moved since.
 
     The step list is the project's derived execution profile (#428):
     the approved plan's declared gates win, then the manifest, then the
@@ -284,15 +296,29 @@ def _run_preflight_gate(
         # body's Verification section cites these, never the engineer's
         # own claims about its gates.
         "steps": [],
+        "tested_sha": None,
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
-        repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir)
+        repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
     except Exception as e:  # noqa: BLE001 — clone failure is the operator's signal
+        if target_branch is not None:
+            # A repair is only pushed once the repo's own checks pass on it.
+            logger.warning("preflight: could not check out %s (%s)", target_branch, e)
+            state["ok"] = False
+            state["step"] = "checkout"
+            state["tail"] = str(e)[-2000:]
+            return (
+                allowed_files,
+                state,
+                f"could not check out branch {target_branch!r} to verify the repair, "
+                f"so nothing was pushed: {e}",
+            )
         logger.warning("preflight: could not resolve working tree (%s); skipping", e)
         state["ok"] = None
         state["attempted"] = False
         return allowed_files, state, None
+    state["tested_sha"] = _head_sha(repo_clone)
 
     store: ProfileAdjustmentStore = (
         adjustment_store if adjustment_store is not None else default_store()  # type: ignore[assignment]
@@ -393,12 +419,13 @@ def _run_preflight_gate(
             manifest,
             eng_min,
             github,
-            github.get_repo().default_branch,
+            read_branch or github.get_repo().default_branch,
             api_key,
             task=task,
             retry_attempt=retry_attempt + attempts,
-            is_conflict_resolution=False,
-            existing_pr_number=None,
+            is_conflict_resolution=is_conflict_resolution,
+            is_review_response=is_review_response,
+            existing_pr_number=existing_pr_number,
             preflight_failure=report,
             allowlist_failure=pending_rejected or None,
         )
@@ -412,6 +439,81 @@ def _run_preflight_gate(
             return files, state, "preflight retry produced no allowed files"
         files = retry_allowed
         pending_rejected = []
+
+
+class RepairHeadMovedError(RuntimeError):
+    """The PR branch moved after the repair was verified; nothing was pushed."""
+
+
+def _commit_in_place(
+    github: GitHubClient,
+    *,
+    branch: str,
+    files: list[FilePatch],
+    message: str,
+    expected_head: str | None,
+) -> str:
+    """Land an in-place change set as ONE commit on ``branch``.
+
+    One commit means CI runs once, on the whole change, instead of once per
+    file on half-patched trees (wordtally #5 got five). The commit's parent
+    is the head the preflight verified, and the ref update is not forced,
+    so a branch that moved in between refuses the push rather than landing
+    an unverified combination.
+    """
+    head = github.get_branch_ref(branch).sha
+    if expected_head is not None and head != expected_head:
+        raise RepairHeadMovedError(
+            f"branch {branch!r} moved from {expected_head[:12]} to {head[:12]} "
+            "after the repair was verified; nothing was pushed"
+        )
+    tree = github.create_tree(
+        base_tree=github.get_commit_tree_sha(head),
+        entries=[
+            {"path": f.path, "mode": "100644", "type": "blob", "content": f.content} for f in files
+        ],
+    )
+    sha = github.create_commit(message=message, tree=tree, parents=[head])
+    github.update_branch_ref(branch=branch, sha=sha)
+    return sha
+
+
+def _comment_repair_not_pushed(
+    github: GitHubClient, pr_number: int, state: dict[str, object], reason: str
+) -> None:
+    """Say on the PR that a repair attempt was held back, and why. Best effort."""
+    step = state.get("step") or "a check"
+    tail = str(state.get("tail") or "").strip()
+    body = (
+        "🛑 **Repair attempt not pushed**\n\n"
+        f"The crew's fix for the requested changes did not pass `{step}` on this "
+        "branch, so nothing was pushed. The branch is unchanged."
+    )
+    if tail:
+        body += (
+            "\n\n<details><summary>Check output</summary>\n\n```\n"
+            + tail[-1500:]
+            + "\n```\n</details>"
+        )
+    del reason
+    with suppress(Exception):
+        github.comment_on_pull_request(number=pr_number, body=body)
+
+
+def _head_sha(repo_clone: object) -> str | None:
+    """The commit a preflight checkout is on, or None when unreadable."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_clone), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except Exception:  # noqa: BLE001 - no sha, no head check
+        return None
+    return out.stdout.strip() or None
 
 
 PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
@@ -921,6 +1023,10 @@ def run_engineer_crew(
     base_branch = repo.default_branch
     base_ref = github.get_branch_ref(base_branch)
     base_sha = base_ref.sha
+    # The branch the change lands on, and so the one the engineer reads and
+    # the gates check: the PR's own branch for an in-place run. Reading the
+    # default branch there let a repair rewrite PR files it never saw.
+    read_branch = target_branch or base_branch
 
     eng_min = build_named_agent(
         Role.ENGINEER,
@@ -941,7 +1047,7 @@ def run_engineer_crew(
             manifest,
             eng_min,
             github,
-            base_branch,
+            read_branch,
             api_key,
             task=task,
             retry_attempt=retry_attempt,
@@ -964,7 +1070,7 @@ def run_engineer_crew(
             api_key=api_key if output_override is None else None,
             eng_min=eng_min,
             output=output,
-            base_branch=base_branch,
+            base_branch=read_branch,
             task=task,
             retry_attempt=retry_attempt,
             existing_pr_number=existing_pr_number,
@@ -1009,7 +1115,7 @@ def run_engineer_crew(
             eng_min=eng_min,
             output=output,
             allowed_files=allowed_files,
-            base_branch=base_branch,
+            base_branch=read_branch,
             task=task,
             retry_attempt=retry_attempt,
             existing_pr_number=existing_pr_number,
@@ -1030,9 +1136,10 @@ def run_engineer_crew(
     # Preflight gate (Phase 4 of engineer-preflight-execution; #428 for
     # the profile + correction loop). Runs the project's derived gate
     # steps against a scratch checkout with the engineer's patches
-    # applied, BEFORE anything is pushed. Skipped for dry-runs, in-place
-    # fixes (those re-use an existing branch's CI), and projects with
-    # ``preflight.enabled=false``. On failure, the engineer gets the gate
+    # applied, BEFORE anything is pushed. Skipped for dry-runs and projects
+    # with ``preflight.enabled=false``. In-place fixes run it too, against
+    # the PR's own head: CI only reports after a push, and a repair that
+    # pushed red tests (wordtally #5) is worse than no repair. On failure, the engineer gets the gate
     # output back for up to MAX_PREFLIGHT_CORRECTIONS correction attempts;
     # still red, the run fails loudly and the PR is NOT opened.
     preflight_state: dict[str, object] = {
@@ -1044,10 +1151,10 @@ def run_engineer_crew(
         "retries": 0,
         "adjustments": [],
         "steps": [],
+        "tested_sha": None,
     }
     if (
         not dry_run
-        and target_branch is None
         and getattr(manifest, "preflight", None) is not None
         and manifest.preflight.enabled
     ):
@@ -1060,8 +1167,17 @@ def run_engineer_crew(
             allowed_files=allowed_files,
             task=task,
             retry_attempt=retry_attempt,
+            target_branch=target_branch,
+            read_branch=read_branch,
+            existing_pr_number=existing_pr_number,
+            is_conflict_resolution=is_conflict_resolution,
+            is_review_response=is_review_response,
         )
         if preflight_skip is not None:
+            if target_branch is not None and existing_pr_number is not None:
+                _comment_repair_not_pushed(
+                    github, existing_pr_number, preflight_state, preflight_skip
+                )
             return EngineerResult(
                 decision_id=str(decision.id),
                 task_id=str(task.id) if task else None,
@@ -1359,15 +1475,36 @@ def _run_engineer_live_path(
         github.create_branch(name=branch_name, base_sha=base_sha)
 
     try:
-        for f in allowed_files:
-            existing_sha = github.get_file_sha(path=f.path, branch=branch_name)
-            github.update_file(
-                branch=branch_name,
-                path=f.path,
-                content=f.content,
-                message=commit_message,
-                sha=existing_sha,
-            )
+        if in_place:
+            try:
+                _commit_in_place(
+                    github,
+                    branch=branch_name,
+                    files=allowed_files,
+                    message=commit_message,
+                    expected_head=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
+                )
+            except RepairHeadMovedError as moved:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=str(moved),
+                    skip_reason_code="repair_head_moved",
+                    dry_run=False,
+                )
+        else:
+            for f in allowed_files:
+                existing_sha = github.get_file_sha(path=f.path, branch=branch_name)
+                github.update_file(
+                    branch=branch_name,
+                    path=f.path,
+                    content=f.content,
+                    message=commit_message,
+                    sha=existing_sha,
+                )
 
         if in_place:
             # Skip open_pull_request — CI re-runs on the existing PR

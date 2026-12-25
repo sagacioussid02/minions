@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from minions.approval.store import IMMUTABLE_PROPOSAL_FIELDS
 from minions.db.connection import connect
+from minions.db.tolerant import parse_rows
 from minions.models.decision import Decision, DecisionStatus
 
 logger = logging.getLogger(__name__)
@@ -157,7 +158,7 @@ class PostgresDecisionStore:
         with connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT payload, tenant_id FROM decisions ORDER BY created_at DESC")
             rows = cur.fetchall()
-        return [_decision_from_row(r[0], r[1]) for r in rows]
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(r[0], r[1]))
 
     def list_by_status(self, status: DecisionStatus) -> list[Decision]:
         with connect() as conn, conn.cursor() as cur:
@@ -167,7 +168,7 @@ class PostgresDecisionStore:
                 (status.value,),
             )
             rows = cur.fetchall()
-        return [_decision_from_row(r[0], r[1]) for r in rows]
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(r[0], r[1]))
 
     def update_status(
         self,
