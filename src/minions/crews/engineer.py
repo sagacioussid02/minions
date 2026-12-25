@@ -27,7 +27,9 @@ import json
 import logging
 import re
 import textwrap
+from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -40,6 +42,7 @@ from minions.budget import assert_can_run_engineer
 from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.api_surface import ApiSurfaceDiff
+from minions.crews.skip_reasons import UNREAD_FILE
 from minions.github.client import GitHubClient, GitHubError
 from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
@@ -109,6 +112,10 @@ class EngineerOutput(BaseModel):
     pr_title: str = Field(..., description="Conventional Commit-style title")
     pr_body: str = Field(..., description="Markdown PR description")
     files: list[FilePatch] = Field(default_factory=list, max_length=MAX_FILES_PER_PR)
+    # Beta design rule 3: the paths whose whole current content was in the
+    # prompt. Set by the run after parsing, never by the model; None when the
+    # output didn't come from a prompt this run built (an override, a dry run).
+    read_in_full: list[str] | None = Field(default=None, exclude=True)
 
 
 class EngineerResult(BaseModel):
@@ -157,6 +164,10 @@ class EngineerResult(BaseModel):
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
     api_violations: list[str] = Field(default_factory=list)
+    # Beta design rule 2: existing test assertions this change drops that
+    # neither the task nor the review asked for. Non-empty means the PR was
+    # labelled minions:needs-approval and the owner was told which ones.
+    held_assertions: list[str] = Field(default_factory=list)
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -242,8 +253,20 @@ def _run_preflight_gate(
     task: SprintTask | None,
     retry_attempt: int,
     adjustment_store: object | None = None,
+    target_branch: str | None = None,
+    read_branch: str | None = None,
+    existing_pr_number: int | None = None,
+    is_conflict_resolution: bool = False,
+    is_review_response: bool = False,
 ) -> tuple[list[FilePatch], dict[str, object], str | None]:
     """Validate ``allowed_files`` against the project's gates BEFORE any push.
+
+    In-place runs (a repair or retry on an existing PR, ``target_branch``
+    set) are checked against a checkout of the PR's own head, and their
+    correction attempts keep the run's mode and read the PR branch. A
+    repair that can't be checked out is not pushed unverified: the run
+    skips. ``state["tested_sha"]`` is the head the gate ran on, so the push
+    can refuse to land on a head that moved since.
 
     The step list is the project's derived execution profile (#428):
     the approved plan's declared gates win, then the manifest, then the
@@ -284,15 +307,29 @@ def _run_preflight_gate(
         # body's Verification section cites these, never the engineer's
         # own claims about its gates.
         "steps": [],
+        "tested_sha": None,
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
-        repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir)
+        repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
     except Exception as e:  # noqa: BLE001 — clone failure is the operator's signal
+        if target_branch is not None:
+            # A repair is only pushed once the repo's own checks pass on it.
+            logger.warning("preflight: could not check out %s (%s)", target_branch, e)
+            state["ok"] = False
+            state["step"] = "checkout"
+            state["tail"] = str(e)[-2000:]
+            return (
+                allowed_files,
+                state,
+                f"could not check out branch {target_branch!r} to verify the repair, "
+                f"so nothing was pushed: {e}",
+            )
         logger.warning("preflight: could not resolve working tree (%s); skipping", e)
         state["ok"] = None
         state["attempted"] = False
         return allowed_files, state, None
+    state["tested_sha"] = _head_sha(repo_clone)
 
     store: ProfileAdjustmentStore = (
         adjustment_store if adjustment_store is not None else default_store()  # type: ignore[assignment]
@@ -393,12 +430,13 @@ def _run_preflight_gate(
             manifest,
             eng_min,
             github,
-            github.get_repo().default_branch,
+            read_branch or github.get_repo().default_branch,
             api_key,
             task=task,
             retry_attempt=retry_attempt + attempts,
-            is_conflict_resolution=False,
-            existing_pr_number=None,
+            is_conflict_resolution=is_conflict_resolution,
+            is_review_response=is_review_response,
+            existing_pr_number=existing_pr_number,
             preflight_failure=report,
             allowlist_failure=pending_rejected or None,
         )
@@ -412,6 +450,81 @@ def _run_preflight_gate(
             return files, state, "preflight retry produced no allowed files"
         files = retry_allowed
         pending_rejected = []
+
+
+class RepairHeadMovedError(RuntimeError):
+    """The PR branch moved after the repair was verified; nothing was pushed."""
+
+
+def _commit_in_place(
+    github: GitHubClient,
+    *,
+    branch: str,
+    files: list[FilePatch],
+    message: str,
+    expected_head: str | None,
+) -> str:
+    """Land an in-place change set as ONE commit on ``branch``.
+
+    One commit means CI runs once, on the whole change, instead of once per
+    file on half-patched trees (wordtally #5 got five). The commit's parent
+    is the head the preflight verified, and the ref update is not forced,
+    so a branch that moved in between refuses the push rather than landing
+    an unverified combination.
+    """
+    head = github.get_branch_ref(branch).sha
+    if expected_head is not None and head != expected_head:
+        raise RepairHeadMovedError(
+            f"branch {branch!r} moved from {expected_head[:12]} to {head[:12]} "
+            "after the repair was verified; nothing was pushed"
+        )
+    tree = github.create_tree(
+        base_tree=github.get_commit_tree_sha(head),
+        entries=[
+            {"path": f.path, "mode": "100644", "type": "blob", "content": f.content} for f in files
+        ],
+    )
+    sha = github.create_commit(message=message, tree=tree, parents=[head])
+    github.update_branch_ref(branch=branch, sha=sha)
+    return sha
+
+
+def _comment_repair_not_pushed(
+    github: GitHubClient, pr_number: int, state: dict[str, object], reason: str
+) -> None:
+    """Say on the PR that a repair attempt was held back, and why. Best effort."""
+    step = state.get("step") or "a check"
+    tail = str(state.get("tail") or "").strip()
+    body = (
+        "🛑 **Repair attempt not pushed**\n\n"
+        f"The crew's fix for the requested changes did not pass `{step}` on this "
+        "branch, so nothing was pushed. The branch is unchanged."
+    )
+    if tail:
+        body += (
+            "\n\n<details><summary>Check output</summary>\n\n```\n"
+            + tail[-1500:]
+            + "\n```\n</details>"
+        )
+    del reason
+    with suppress(Exception):
+        github.comment_on_pull_request(number=pr_number, body=body)
+
+
+def _head_sha(repo_clone: object) -> str | None:
+    """The commit a preflight checkout is on, or None when unreadable."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_clone), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except Exception:  # noqa: BLE001 - no sha, no head check
+        return None
+    return out.stdout.strip() or None
 
 
 PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
@@ -459,6 +572,26 @@ def claim_violations(
 
     # First-user test B2: the body's account of the change must match it.
     found = [*found, *change_claim_violations(pr_body, files)]
+
+    # Beta R7 (ts-tally #4): a doc example may only import what the project
+    # exports, as it will be after the merge.
+    from minions.crews.doc_examples import doc_example_violations
+
+    by_path = {f.path: f.content for f in files}
+    present = set(repo_files)
+
+    def _read_after_merge(path: str) -> str | None:
+        if path in by_path:
+            return by_path[path]
+        if path not in present:
+            return None
+        try:
+            return github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
+            return None
+
+    with suppress(Exception):
+        found = [*found, *doc_example_violations(files, _read_after_merge)]
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
@@ -871,6 +1004,7 @@ def run_engineer_crew(
         role="engineer",
         tenant_id=manifest.tenant_id,
     )
+    _READ_WHOLE.set(())
 
     # §6.5 budget guard — refuse engineer runs once a project has breached its
     # monthly cap. Dry runs are free, so they're always permitted (useful for
@@ -901,6 +1035,10 @@ def run_engineer_crew(
     base_branch = repo.default_branch
     base_ref = github.get_branch_ref(base_branch)
     base_sha = base_ref.sha
+    # The branch the change lands on, and so the one the engineer reads and
+    # the gates check: the PR's own branch for an in-place run. Reading the
+    # default branch there let a repair rewrite PR files it never saw.
+    read_branch = target_branch or base_branch
 
     eng_min = build_named_agent(
         Role.ENGINEER,
@@ -921,7 +1059,7 @@ def run_engineer_crew(
             manifest,
             eng_min,
             github,
-            base_branch,
+            read_branch,
             api_key,
             task=task,
             retry_attempt=retry_attempt,
@@ -929,6 +1067,34 @@ def run_engineer_crew(
             is_review_response=is_review_response,
             existing_pr_number=existing_pr_number,
         )
+        output, read_skip = _run_read_gate(
+            output=output,
+            github=github,
+            base_branch=read_branch,
+            retry=lambda extra: _run_engineer_llm(
+                decision,
+                manifest,
+                eng_min,
+                github,
+                read_branch,
+                api_key,
+                task=task,
+                retry_attempt=retry_attempt,
+                is_conflict_resolution=is_conflict_resolution,
+                is_review_response=is_review_response,
+                existing_pr_number=existing_pr_number,
+                extra_files=extra,
+            ),
+        )
+        if read_skip is not None:
+            return EngineerResult(
+                decision_id=str(decision.id),
+                task_id=str(task.id) if task else None,
+                skipped=True,
+                skip_reason=read_skip,
+                skip_reason_code=UNREAD_FILE,
+                dry_run=False,
+            )
 
     allowed_files, rejected = filter_files(output.files)
     if not dry_run:
@@ -944,7 +1110,7 @@ def run_engineer_crew(
             api_key=api_key if output_override is None else None,
             eng_min=eng_min,
             output=output,
-            base_branch=base_branch,
+            base_branch=read_branch,
             task=task,
             retry_attempt=retry_attempt,
             existing_pr_number=existing_pr_number,
@@ -989,7 +1155,7 @@ def run_engineer_crew(
             eng_min=eng_min,
             output=output,
             allowed_files=allowed_files,
-            base_branch=base_branch,
+            base_branch=read_branch,
             task=task,
             retry_attempt=retry_attempt,
             existing_pr_number=existing_pr_number,
@@ -1007,12 +1173,32 @@ def run_engineer_crew(
                 dry_run=False,
             )
 
+    # Rule 3 safety net: a retry above must not have rewritten a file it
+    # couldn't see whole either.
+    if not dry_run and output.read_in_full is not None:
+        with suppress(Exception):
+            late = unread_updates(output, set(github.list_files(branch=read_branch)))
+            if late:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=(
+                        f"a retry rewrote {', '.join(late)} without reading it whole; "
+                        "nothing was pushed"
+                    ),
+                    skip_reason_code=UNREAD_FILE,
+                    dry_run=False,
+                )
+
     # Preflight gate (Phase 4 of engineer-preflight-execution; #428 for
     # the profile + correction loop). Runs the project's derived gate
     # steps against a scratch checkout with the engineer's patches
-    # applied, BEFORE anything is pushed. Skipped for dry-runs, in-place
-    # fixes (those re-use an existing branch's CI), and projects with
-    # ``preflight.enabled=false``. On failure, the engineer gets the gate
+    # applied, BEFORE anything is pushed. Skipped for dry-runs and projects
+    # with ``preflight.enabled=false``. In-place fixes run it too, against
+    # the PR's own head: CI only reports after a push, and a repair that
+    # pushed red tests (wordtally #5) is worse than no repair. On failure, the engineer gets the gate
     # output back for up to MAX_PREFLIGHT_CORRECTIONS correction attempts;
     # still red, the run fails loudly and the PR is NOT opened.
     preflight_state: dict[str, object] = {
@@ -1024,10 +1210,10 @@ def run_engineer_crew(
         "retries": 0,
         "adjustments": [],
         "steps": [],
+        "tested_sha": None,
     }
     if (
         not dry_run
-        and target_branch is None
         and getattr(manifest, "preflight", None) is not None
         and manifest.preflight.enabled
     ):
@@ -1040,8 +1226,17 @@ def run_engineer_crew(
             allowed_files=allowed_files,
             task=task,
             retry_attempt=retry_attempt,
+            target_branch=target_branch,
+            read_branch=read_branch,
+            existing_pr_number=existing_pr_number,
+            is_conflict_resolution=is_conflict_resolution,
+            is_review_response=is_review_response,
         )
         if preflight_skip is not None:
+            if target_branch is not None and existing_pr_number is not None:
+                _comment_repair_not_pushed(
+                    github, existing_pr_number, preflight_state, preflight_skip
+                )
             return EngineerResult(
                 decision_id=str(decision.id),
                 task_id=str(task.id) if task else None,
@@ -1229,6 +1424,14 @@ def run_engineer_crew(
     # Live path — bracket the whole branch+commit+PR+review block as a
     # single "engineer is running" activity event so the dashboard's
     # running-now badge stays lit until the PR is open.
+    held_assertions = _held_assertions(
+        github,
+        allowed_files,
+        read_branch=read_branch,
+        plan_text=_plan_text(decision, task),
+        review_pr=existing_pr_number if is_review_response else None,
+    )
+
     with crew_run(
         crew="engineer",
         project=manifest.name,
@@ -1260,6 +1463,7 @@ def run_engineer_crew(
             ),
             api_diff=api_diff,
             owner_agent_id=eng_min.name,
+            held_assertions=held_assertions,
         )
 
 
@@ -1271,6 +1475,50 @@ def war_room_priority_for(decision: Decision, task: SprintTask | None) -> WarRoo
             if value == p:
                 return p
     return decision.war_room_priority
+
+
+def _held_assertions(
+    github: GitHubClient,
+    files: list[FilePatch],
+    *,
+    read_branch: str,
+    plan_text: str,
+    review_pr: int | None,
+) -> list[str]:
+    """Rule 2: existing assertions this change drops without being asked."""
+    from minions.crews.assertion_guard import assertion_changes, may_change_tests
+
+    feedback = ""
+    if review_pr is not None:
+        with suppress(Exception):
+            feedback = render_review_feedback(_gather_review_comments(github, review_pr))
+    if may_change_tests(plan_text, feedback):
+        return []
+
+    def read_base(path: str) -> str | None:
+        with suppress(Exception):
+            return github.get_text_file(path=path, branch=read_branch)
+        return None
+
+    try:
+        return assertion_changes(((f.path, f.content) for f in files), read_base)
+    except Exception:  # noqa: BLE001 - an unreadable base never blocks the run
+        logger.warning("assertion check failed", exc_info=True)
+        return []
+
+
+def _hold_for_changed_assertions(github: GitHubClient, number: int, held: list[str]) -> None:
+    """Label the PR so nothing merges it automatically, and say why."""
+    from minions.crews.assertion_guard import HOLD_LABEL, hold_comment
+
+    try:
+        github.ensure_label(
+            name=HOLD_LABEL, color="d93f0b", description="Waiting for the owner's approval"
+        )
+        github.add_labels(number=number, labels=[HOLD_LABEL])
+        github.comment_on_pull_request(number=number, body=hold_comment(held))
+    except Exception:  # noqa: BLE001 - logged; the run record still names the hold
+        logger.warning("could not hold PR #%s for changed assertions", number, exc_info=True)
 
 
 def _label_war_room_pr(
@@ -1309,6 +1557,7 @@ def _run_engineer_live_path(
     claim_check: str = "not run",
     api_diff: ApiSurfaceDiff | None = None,
     owner_agent_id: str | None = None,
+    held_assertions: list[str] | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
 
@@ -1339,15 +1588,36 @@ def _run_engineer_live_path(
         github.create_branch(name=branch_name, base_sha=base_sha)
 
     try:
-        for f in allowed_files:
-            existing_sha = github.get_file_sha(path=f.path, branch=branch_name)
-            github.update_file(
-                branch=branch_name,
-                path=f.path,
-                content=f.content,
-                message=commit_message,
-                sha=existing_sha,
-            )
+        if in_place:
+            try:
+                _commit_in_place(
+                    github,
+                    branch=branch_name,
+                    files=allowed_files,
+                    message=commit_message,
+                    expected_head=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
+                )
+            except RepairHeadMovedError as moved:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    branch_name=branch_name,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=str(moved),
+                    skip_reason_code="repair_head_moved",
+                    dry_run=False,
+                )
+        else:
+            for f in allowed_files:
+                existing_sha = github.get_file_sha(path=f.path, branch=branch_name)
+                github.update_file(
+                    branch=branch_name,
+                    path=f.path,
+                    content=f.content,
+                    message=commit_message,
+                    sha=existing_sha,
+                )
 
         if in_place:
             # Skip open_pull_request — CI re-runs on the existing PR
@@ -1415,6 +1685,11 @@ def _run_engineer_live_path(
             with suppress(Exception):
                 github.delete_branch(name=branch_name)
         raise
+
+    held = list(held_assertions or [])
+    hold_target = existing_pr_number if in_place else pr_number
+    if held and hold_target is not None:
+        _hold_for_changed_assertions(github, hold_target, held)
 
     # §3.4 — operator-review notifier comment. Distinct from the TTL code review
     # below: this is a one-paragraph briefing for the human, posted whether or
@@ -1505,6 +1780,7 @@ def _run_engineer_live_path(
         preflight_retries=int((preflight_state or {}).get("retries") or 0),
         preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
+        held_assertions=held,
     )
 
 
@@ -1983,6 +2259,86 @@ def pick_source_files(paths: list[str], plan_text: str) -> list[str]:
     return [*ranked, *entry_points][:MAX_SOURCE_FILES]
 
 
+_TRUNCATED_MARK = "[... truncated]\n"
+# The longest file the read gate will put in a prompt whole. A longer file
+# can't be rewritten safely as a whole-file patch, so an update to it is refused.
+MAX_FULL_READ_CHARS = 60_000
+
+
+def _shown_in_full(files: list[tuple[str, str]]) -> set[str]:
+    """Paths whose whole content a prompt block showed (not cut short)."""
+    return {path for path, content in files if not content.endswith(_TRUNCATED_MARK)}
+
+
+def unread_updates(output: EngineerOutput, tree: set[str]) -> list[str]:
+    """Existing files ``output`` rewrites without having read them whole (rule 3).
+
+    A path already in the tree is an update whatever operation the model
+    labelled it with. Outputs not built from this run's prompt (None) are
+    not checked here.
+    """
+    if output.read_in_full is None:
+        return []
+    seen = set(output.read_in_full)
+    return sorted({f.path for f in output.files if f.path in tree and f.path not in seen})
+
+
+# Files the read gate fetched whole for this run. Every later prompt in the
+# same run (allowlist, claim and preflight retries) shows them too, so a retry
+# never rewrites a file it can no longer see.
+_READ_WHOLE: ContextVar[tuple[tuple[str, str], ...]] = ContextVar("_READ_WHOLE", default=())
+
+
+def _run_read_gate(
+    *,
+    output: EngineerOutput,
+    github: GitHubClient,
+    base_branch: str,
+    retry: Callable[[list[tuple[str, str]]], EngineerOutput],
+) -> tuple[EngineerOutput, str | None]:
+    """Rule 3: the model never rewrites a file it hasn't read whole.
+
+    An existing file the output rewrites without having seen all of it is
+    fetched whole and the model is asked once more with it in the prompt.
+    Still unread, or too long to show whole, the run stops before anything
+    is pushed (go-tally, Dec 21: an edit anchored in a file the model never
+    saw).
+    """
+    if output.read_in_full is None:
+        return output, None
+    try:
+        tree = set(github.list_files(branch=base_branch))
+    except Exception:  # noqa: BLE001 - no tree: the later gates fail loudly anyway
+        return output, None
+    unseen = unread_updates(output, tree)
+    if not unseen:
+        return output, None
+    extra: list[tuple[str, str]] = list(_READ_WHOLE.get())
+    too_long: list[str] = []
+    for path in unseen:
+        content: str | None = None
+        with suppress(Exception):
+            content = github.get_text_file(path=path, branch=base_branch)
+        if content is None or len(content) > MAX_FULL_READ_CHARS:
+            too_long.append(path)
+        else:
+            extra.append((path, content))
+    if too_long:
+        return output, (
+            f"the engineer rewrote {', '.join(too_long)} without reading it whole, and it is "
+            "too long to show whole; nothing was pushed"
+        )
+    _READ_WHOLE.set(tuple(extra))
+    again = retry(extra)
+    still = unread_updates(again, tree)
+    if still:
+        return again, (
+            "the engineer rewrote files it hadn't read whole, twice: "
+            f"{', '.join(still)}; nothing was pushed"
+        )
+    return again, None
+
+
 def _gather_source_files(
     github: GitHubClient, base_branch: str, plan_text: str
 ) -> list[tuple[str, str]]:
@@ -2048,6 +2404,7 @@ def _run_engineer_llm(
     preflight_failure: object | None = None,
     claim_failure: list[str] | None = None,
     allowlist_failure: list[str] | None = None,
+    extra_files: list[tuple[str, str]] | None = None,
 ) -> EngineerOutput:
     from crewai import Crew, Process, Task
 
@@ -2065,6 +2422,12 @@ def _run_engineer_llm(
         or "(no priority context files found)"
     )
     source_files = _gather_source_files(github, base_branch, _plan_text(decision, task))
+    merged_extra = dict(_READ_WHOLE.get())
+    merged_extra.update(dict(extra_files or []))
+    extra = list(merged_extra.items())
+    extra_paths = {path for path, _ in extra}
+    context_files = [(p, c) for p, c in context_files if p not in extra_paths]
+    source_files = [(p, c) for p, c in source_files if p not in extra_paths]
     shown = {path for path, _ in context_files}
     source_block = (
         "\n\n".join(
@@ -2074,6 +2437,14 @@ def _run_engineer_llm(
         )
         or "(no source files could be read)"
     )
+    extra_block = (
+        "\n\n## Files you are changing, in full (your update must keep everything "
+        "here you aren't asked to change)\n"
+        + "\n\n".join(f"### `{path}`\n```\n{content}\n```" for path, content in extra)
+        if extra
+        else ""
+    )
+    read_in_full = _shown_in_full(context_files) | _shown_in_full(source_files) | extra_paths
 
     task_block = (
         textwrap.dedent(
@@ -2103,6 +2474,7 @@ def _run_engineer_llm(
     mode_block = ""
     if is_conflict_resolution and existing_pr_number is not None:
         conflict_files = _gather_conflict_files(github, existing_pr_number, base_branch)
+        read_in_full |= _shown_in_full(conflict_files)
         marker_block = (
             "\n\n".join(
                 f"### `{path}` (has merge conflict markers)\n```\n{content}\n```"
@@ -2345,7 +2717,7 @@ def _run_engineer_llm(
         {context_block}
 
         ## Current source files (read these before you change any of them)
-        {source_block}
+        {source_block}{extra_block}
 
         ## Your task
         Implement {implementation_target}. The PR must satisfy the acceptance
@@ -2358,6 +2730,8 @@ def _run_engineer_llm(
           - Do NOT touch `.env*` (the forbidden-path filter rejects them anyway).
           - Stay within {MAX_FILES_PER_PR} files.
           - Each file is the COMPLETE post-change content (not a diff).
+          - Only change an existing file whose whole content is shown above.
+            A file marked "[... truncated]" is not shown whole: don't rewrite it.
           - A file you "update" must be the current content shown above with
             your change applied. Keep every existing public function and its
             signature, CLI flags and arguments, output format and encoding
@@ -2397,9 +2771,13 @@ def _run_engineer_llm(
         clear_attribution()
 
     pydantic_out = getattr(result, "pydantic", None)
-    if isinstance(pydantic_out, EngineerOutput):
-        return pydantic_out
-    return _parse_output_loose(str(result))
+    out = (
+        pydantic_out
+        if isinstance(pydantic_out, EngineerOutput)
+        else _parse_output_loose(str(result))
+    )
+    out.read_in_full = sorted(read_in_full)
+    return out
 
 
 def _parse_output_loose(text: str) -> EngineerOutput:

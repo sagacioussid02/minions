@@ -498,3 +498,75 @@ def test_a_changes_requested_verdict_is_stamped_with_its_head(tmp_path: Path) ->
     assert second is not None
     assert second.reviewed_head_sha == "bbb222"
     assert second.review_status != "changes_requested"
+
+
+def test_an_approval_from_older_checks_is_reviewed_again_once(tmp_path: Path) -> None:
+    """Beta design rule 5: ts-tally #4 was approved before the crew checked
+    doc examples, and the owner was then asked to merge it. An approval made
+    by older checks covers less than the crew checks now, so it is redone."""
+    from minions.scheduled.pr_review_loop import REVIEW_CHECKS_VERSION
+
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    rec = _run_record(str(decision.id), pr_number=9)
+    rec.review_status = "crew_approved"
+    rec.reviewed_head_sha = "aaa111"
+    _save_record(runs, rec)
+    runs.update(rec)
+
+    class _HeadGH(_FakeGH):
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": "aaa111"})
+
+    gh = _HeadGH({9: ("failure", "https://ci/9")})
+
+    def _loop() -> None:
+        run_pr_review_loop(
+            projects_dir=PROJECTS_DIR,
+            store=decisions,
+            engineer_runs_store=runs,
+            open_github_client=lambda _m: gh,
+            in_place_dispatch="fix_decision",
+        )
+
+    _loop()
+    after = runs.get(str(decision.id))
+    assert after is not None
+    assert after.review_status == "changes_requested"  # reviewed again, at the same head
+    assert after.review_checks_version == REVIEW_CHECKS_VERSION
+    assert after.reviewed_head_sha == "aaa111"
+
+
+def test_an_approval_from_current_checks_stands(tmp_path: Path) -> None:
+    from minions.scheduled.pr_review_loop import REVIEW_CHECKS_VERSION
+
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    rec = _run_record(str(decision.id), pr_number=9)
+    rec.review_status = "crew_approved"
+    rec.reviewed_head_sha = "aaa111"
+    rec.review_checks_version = REVIEW_CHECKS_VERSION
+    _save_record(runs, rec)
+    runs.update(rec)
+
+    class _HeadGH(_FakeGH):
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": "aaa111"})
+
+    gh = _HeadGH({9: ("success", None)})
+    run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+    after = runs.get(str(decision.id))
+    assert after is not None and after.reviewed_head_sha == "aaa111"
+    assert after.review_status == "crew_approved"

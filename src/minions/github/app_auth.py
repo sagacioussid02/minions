@@ -98,8 +98,23 @@ def get_installation_token(tenant_id: str) -> str:
     """Short-lived GitHub token scoped to this tenant's installation.
 
     Cached in-process until close to its ~60-minute expiry.
+
+    The founder's workspace has no App installation: its repos are reached
+    with the operator token, as the org fleet always did. Once the worker
+    owns the founder (beta design rule 1) that token is returned for the
+    founder only; every other tenant still fails closed without its own
+    installation.
     """
-    installation_id = _load_installation_id(tenant_id)
+    try:
+        installation_id = _load_installation_id(tenant_id)
+    except TenantInstallationMissingError:
+        from minions.tenants import founder_on_worker, founder_tenant_id
+
+        if founder_on_worker() and tenant_id == founder_tenant_id():
+            from minions.github.auth import get_github_token
+
+            return get_github_token()
+        raise
 
     cached = _token_cache.get(installation_id)
     if cached is not None:

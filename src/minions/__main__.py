@@ -681,6 +681,16 @@ def _notifier() -> Notifier:
     return ConsoleNotifier()
 
 
+def _merge_ask_reason(detail: str | None) -> str | None:
+    """A gate's detail as the reason the crew can't merge, in plain words."""
+    if not detail:
+        return None
+    text = detail.strip().rstrip(".")
+    if text.lower().startswith("merges: "):
+        text = text[len("merges: ") :]
+    return text[:1].lower() + text[1:]
+
+
 def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
     """Email a tenant's owner (Site Sentry, #262 D5).
 
@@ -695,6 +705,11 @@ def _send_to_tenant(tenant_id: object, subject: str, body: str) -> None:
     if not email:
         raise RuntimeError("no email address on file for this workspace's owner")
     notifier = _notifier()
+    if isinstance(notifier, ConsoleNotifier):
+        # Beta design rule 4: printing to a job log is not telling the owner.
+        # Raising lets the caller retry and record notification_failed instead
+        # of marking the owner told.
+        raise RuntimeError("email is not configured (console notifier); nothing was delivered")
     if isinstance(notifier, GmailNotifier):
         notifier = GmailNotifier(
             smtp_user=notifier.smtp_user, smtp_password=notifier.smtp_password, recipient=email
@@ -2498,7 +2513,8 @@ def bootstrap_tenant(
         )
         rprint(
             f"\n[bold]Tenant bootstrap scrum[/bold] {tenant_id} — "
-            f"recorded {scrum_report.recorded}, errored {scrum_report.errored}"
+            f"recorded {scrum_report.recorded}, unchanged {scrum_report.unchanged}, "
+            f"errored {scrum_report.errored}"
         )
         for outcome in scrum_report.outcomes:
             if outcome.error:
@@ -2687,6 +2703,7 @@ def worker(
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
             alert_operator=_alert_operator,
+            assign_backlog=True,
         )
 
     def _tenant_projects(tenant_id: object) -> list[str]:
@@ -3042,8 +3059,19 @@ def worker(
         # tenant's execute job runs. Before, nothing in the hosted path
         # dispatched a repair at all.
         from minions.crews.repair_lease import RepairLeaseStore
+        from minions.questions.rulings import apply_pr_rulings
         from minions.scheduled.fix_decision import queue_tenant_repairs
 
+        # Beta R6: an answered escalation is carried out before the repair
+        # queue runs, so "another round" is picked up in the same pass.
+        rulings = apply_pr_rulings(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            manifests_by_name=by_name,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            engineer_runs_store=runs,
+            open_github=lambda m: _open_github_client(m, required=False),
+        )
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3162,6 +3190,52 @@ def worker(
                     recheck=_recheck(gh, rec, pr.head_sha),
                 )
 
+        def _ask_owner(rec: Any, pr: Any, verdict: Any) -> None:
+            # Beta design rule 4: a merge-ready PR left for the owner is a
+            # question the sweep emails, reminds and shows in HQ.
+            from minions.questions.merge_ask import (
+                READY_GATES,
+                changes_requested,
+                ensure_merge_ask,
+                ready_for_owner,
+                withdraw_merge_asks,
+            )
+            from minions.questions.store_factory import make_question_store
+
+            if changes_requested(rec, getattr(pr, "head_sha", None)):
+                withdraw_merge_asks(
+                    rec,
+                    store=make_question_store(QUESTIONS_PATH),
+                    reason="changes were requested on GitHub; the repair answers them first",
+                )
+                return
+            if not ready_for_owner(verdict):
+                gates = {g.name: g for g in verdict.gates}
+                missing = [n for n in sorted(READY_GATES) if n not in gates or not gates[n].passed]
+                withdraw_merge_asks(
+                    rec,
+                    store=make_question_store(QUESTIONS_PATH),
+                    reason=f"the PR is no longer ready to merge ({', '.join(missing)})",
+                )
+                return
+            failed = [g for g in verdict.failed if g.name not in ("ci", "reviewers_on_sha")]
+            why = failed[0].detail if failed else None
+
+            def _comment(number: int, body: str) -> None:
+                gh = _open_github_client(by_name[rec.project], required=False)
+                if gh is None:
+                    raise RuntimeError("no GitHub client")
+                with gh:
+                    gh.comment_on_pull_request(number=number, body=body)
+
+            ensure_merge_ask(
+                rec,
+                pr,
+                store=make_question_store(QUESTIONS_PATH),
+                comment=_comment,
+                why_not_crew=_merge_ask_reason(why),
+            )
+
         shadow = shadow_pass(
             tenant_id=tenant,
             records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
@@ -3180,6 +3254,7 @@ def worker(
             planned_files=_planned,
             act=_act,
             merge_permit=_merge_permit,
+            ask_owner=_ask_owner,
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
@@ -3294,7 +3369,9 @@ def worker(
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
             f"reviewed {loop.reviewed}; repairs queued {repair_counts['dispatched']}, "
             f"waiting {repair_counts['leased']}, escalated {repair_counts['escalated']}, "
-            f"parked {repair_counts['parked']}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"parked {repair_counts['parked']}; "
+            f"rulings applied {sum(1 for r in rulings if r.status == 'applied')}; "
+            f"autonomy ({autonomy_mode()}): {shadow.line()}; "
             f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 

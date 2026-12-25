@@ -75,9 +75,21 @@ export type QuestionsWaiting = {
   /** High-risk ones only the owner can decide, and when the next is dropped. */
   highRisk: number;
   nextDrop: string | null;
+  /**
+   * Crew-approved, green PRs waiting for the owner to merge (beta design
+   * rule 4). Counted apart: they have no deadline and are never dropped, so
+   * they are not "high-risk questions".
+   */
+  readyToMerge?: number;
 };
 
-const NO_QUESTIONS: QuestionsWaiting = { total: 0, nextDecide: null, highRisk: 0, nextDrop: null };
+const NO_QUESTIONS: QuestionsWaiting = {
+  total: 0,
+  nextDecide: null,
+  highRisk: 0,
+  nextDrop: null,
+  readyToMerge: 0,
+};
 
 // Events that mean something went wrong and may need the owner: the one
 // definition every HQ surface shares (first-user test M3, lib/failure-events.ts).
@@ -184,12 +196,15 @@ export async function loadNeedsYou(
   const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
 
   const questionRows = (await db`
-    SELECT count(*)::int AS total,
+    SELECT count(*) FILTER (WHERE COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS total,
            min((payload->>'decide_at')::timestamptz)
              FILTER (WHERE COALESCE(payload->>'authority', 'po') <> 'owner') AS next_decide,
-           count(*) FILTER (WHERE payload->>'authority' = 'owner')::int AS high_risk,
+           count(*) FILTER (WHERE payload->>'authority' = 'owner'
+             AND COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS high_risk,
            min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
+             FILTER (WHERE payload->>'authority' = 'owner'
+               AND COALESCE(payload->>'kind', '') <> 'merge_pr') AS next_drop,
+           count(*) FILTER (WHERE payload->>'kind' = 'merge_pr')::int AS ready_to_merge
     FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
       AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
@@ -200,6 +215,7 @@ export async function loadNeedsYou(
     next_decide: Date | string | null;
     high_risk: number;
     next_drop: Date | string | null;
+    ready_to_merge: number;
   }>;
   const qr = questionRows[0];
   const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
@@ -209,6 +225,7 @@ export async function loadNeedsYou(
         nextDecide: iso(qr.next_decide),
         highRisk: Number(qr.high_risk),
         nextDrop: iso(qr.next_drop),
+        readyToMerge: Number(qr.ready_to_merge ?? 0),
       }
     : NO_QUESTIONS;
 
@@ -257,8 +274,12 @@ function day(isoDate: string): string {
 
 /** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */
 export function questionsLine(q: QuestionsWaiting, now: Date = new Date()): string | null {
-  if (q.total === 0) return null;
-  const parts = [`${q.total} question${q.total === 1 ? "" : "s"}`];
+  const ready = q.readyToMerge ?? 0;
+  if (q.total === 0 && ready === 0) return null;
+  const parts: string[] = [];
+  if (ready > 0) parts.push(`${ready} PR${ready === 1 ? "" : "s"} ready for you to merge`);
+  if (q.total === 0) return parts.join(" · ");
+  parts.push(`${q.total} question${q.total === 1 ? "" : "s"}`);
   if (q.nextDecide) {
     parts.push(
       new Date(q.nextDecide).getTime() <= now.getTime()

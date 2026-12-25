@@ -200,15 +200,15 @@ def dispatch_fix_decision(
     if not _is_changes_requested(record):
         return outcome("skipped", "no changes-requested review on this PR")
 
-    # The fix loop is capped: whichever cap is reached first ends it.
-    if record.review_round >= MAX_REVIEW_ROUNDS_PER_PR or (
-        record.followup_attempts >= max_retries_per_pr
-    ):
-        cap = (
-            f"MAX_REVIEW_ROUNDS_PER_PR={MAX_REVIEW_ROUNDS_PER_PR}"
-            if record.review_round >= MAX_REVIEW_ROUNDS_PER_PR
-            else f"max_retries_per_pr={max_retries_per_pr}"
-        )
+    # The fix loop is capped by repair attempts, the only thing it spends
+    # on. ``review_round`` also counts review passes (the owner sweep bumps
+    # it), so capping on it ended wordtally #5's loop after one repair.
+    attempt_cap = min(MAX_REVIEW_ROUNDS_PER_PR, max_retries_per_pr)
+    if record.followup_attempts >= attempt_cap:
+        cap = f"{record.followup_attempts} repair attempts (cap {attempt_cap})"
+        # Beta design rule 5: the ruling on this escalation is pinned to the
+        # head it was asked about.
+        record.escalated_at_head = current_head_sha
         question_id = _escalate(
             record=record,
             cap=cap,
@@ -409,12 +409,12 @@ def _escalate(
         ),
         context=(
             f"Branch: {record.branch_name}\n"
-            f"Review rounds used: {record.review_round}/{MAX_REVIEW_ROUNDS_PER_PR}\n"
-            f"Repair attempts: {record.followup_attempts}\n\n"
-            "Suggested actions:\n"
-            "  - merge after manual fix\n"
-            "  - close the PR and let the next sprint replan\n"
-            "  - reset the review round / retry counters to allow another fix"
+            f"Repair attempts used: {record.followup_attempts}/{MAX_REVIEW_ROUNDS_PER_PR}\n"
+            f"Review passes so far: {record.review_round}\n\n"
+            "Reply with one of:\n"
+            "  - another round: reset the repair counters for one more automatic fix\n"
+            "  - close it: close the PR and let the next sprint replan\n"
+            "  - leave it: keep it open; you merge or fix it yourself"
         ),
         related_decision_id=record.decision_id,
         related_pr_url=record.pr_url,
@@ -461,6 +461,38 @@ def note_repair_pushed(record: EngineerRunRecord, *, new_head_sha: str | None) -
     record.merge_attempted_at = None
     record.creator_response_posted_at = datetime.now(tz=UTC)
     record.last_followup_at = record.creator_response_posted_at
+    # The repair this lease was taken for is done.
+    record.repair_lease_holder = None
+
+
+def note_repair_held(
+    engineer_runs_store: EngineerRunStore,
+    *,
+    repair: EngineerRunRecord | None,
+    pr_number: int,
+) -> EngineerRunRecord | None:
+    """An in-place repair ran and pushed nothing (its checks were red, or
+    the branch moved): release the PR's repair hold so the loop can file
+    another attempt, which the attempt cap in ``dispatch_fix_decision``
+    bounds. The PR keeps its review state; nothing on it changed.
+    """
+    if repair is None:
+        return None
+    for r in engineer_runs_store.list_all():
+        if (
+            r.decision_id != repair.decision_id
+            and r.tenant_id == repair.tenant_id
+            and r.project == repair.project
+            and r.pr_number == pr_number
+            and r.repair_of_decision_id is None
+        ):
+            r.repair_lease_holder = None
+            engineer_runs_store.update(r)
+            repair.repair_of_decision_id = r.decision_id
+            with suppress(Exception):
+                engineer_runs_store.update(repair)
+            return r
+    return None
 
 
 def gh_review_state_of(reviews: list[dict[str, object]]) -> str | None:
@@ -680,6 +712,7 @@ __all__ = [
     "dispatch_fix_decision",
     "gh_review_state_of",
     "mark_in_place_repair",
+    "note_repair_held",
     "note_repair_pushed",
     "queue_tenant_repairs",
     "repair_triggers",

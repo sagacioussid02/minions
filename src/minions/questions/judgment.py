@@ -39,6 +39,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from minions.models.question import QuestionRecord, QuestionStatus, Risk
+from minions.questions.rulings import PrAction, normalize_pr_action
 from minions.questions.view import capture_approval_revision
 
 logger = logging.getLogger(__name__)
@@ -123,11 +124,20 @@ class Proposal(BaseModel):
     risk: Risk = "medium"
     risk_reason: str = ""
     answers_to_objections: str = ""
+    # beta R6: what happens to a blocked pull request, as an action the
+    # worker carries out, not prose nobody acts on. None when the question
+    # doesn't block a PR, or the PO gave no usable value.
+    pr_action: PrAction | None = None
 
     @field_validator("risk", mode="before")
     @classmethod
     def _risk(cls, v: Any) -> Any:
         return str(v).lower().strip() if v is not None else "medium"
+
+    @field_validator("pr_action", mode="before")
+    @classmethod
+    def _pr_action(cls, v: Any) -> Any:
+        return normalize_pr_action(v)
 
 
 class Challenge(BaseModel):
@@ -351,7 +361,11 @@ def _po_messages(
         Risk rubric: low = reversible within a sprint, no money, no data, no
         user-visible contract; medium = reversible but costs real work or
         changes scope; high = money, credentials, legal, security, data
-        deletion, the project's goals or target users, or not reversible."""
+        deletion, the project's goals or target users, or not reversible.
+        pr_action: only when the question blocks a pull request, exactly one
+        of "another_round" (reset its repair counters for one more automatic
+        fix), "close" (close the PR; the next sprint replans) or "leave" (keep
+        it open for the owner); null otherwise. It is carried out as given."""
     )
     user = (
         f"{_question_block(q)}\n\n<state>\n{state[:MAX_STATE_CHARS]}\n</state>"
@@ -710,6 +724,7 @@ def apply_result(
         q.answer = result.proposal.decision
         q.answered_by = result.decided_by
         q.decided_by = result.decided_by
+        q.pr_action = result.proposal.pr_action
         q.answered_at = now
         # PR 5 task 4: freeze the approval revision at decision time.
         q.approval_stale_reason = None
