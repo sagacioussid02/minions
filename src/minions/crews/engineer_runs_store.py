@@ -212,6 +212,19 @@ class EngineerRunRecord(BaseModel):
     # ``flow_control.max_retries_per_pr`` failed retries. Idempotent
     # gate: subsequent ticks see this and skip.
     escalated_question_id: str | None = None
+    # Which version of the crew review's deterministic checks (claim check,
+    # doc examples) produced ``reviewed_head_sha``'s verdict. An approval made
+    # by older checks is reviewed again once (beta design rule 5).
+    review_checks_version: int | None = None
+    # beta R6: the escalation whose answer (owner's or crew's) the worker
+    # has carried out, and how many extra repair rounds rulings granted.
+    # The PR head when the fix loop escalated; a ruling is carried out only
+    # while the PR is still at this head (beta design rule 5).
+    escalated_at_head: str | None = None
+    ruling_applied_question_id: str | None = None
+    ruling_applied_action: str | None = None
+    ruling_applied_at: datetime | None = None
+    rounds_granted_by_crew: int = 0
     # crew-ships-end-to-end D3: the dispatcher that most recently held
     # (or was recorded holding) this PR's repair lease, so a stand-down
     # names the holder on the record, not only in a sweep outcome.
