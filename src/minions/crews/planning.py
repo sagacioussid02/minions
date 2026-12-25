@@ -32,6 +32,7 @@ from minions.crews.plan_goal import enforce_goal, goal_note, goal_violations
 from minions.crews.plan_grounding import (
     PlanFacts,
     RefLookup,
+    SymbolLookup,
     cap_items,
     drop_ungrounded,
     drop_ungrounded_premises,
@@ -202,6 +203,7 @@ def run_planning_crew(
     ref_lookup: RefLookup | None = None,
     war_room: WarRoom | None = None,
     plan_facts: PlanFacts | None = None,
+    symbol_lookup: SymbolLookup | None = None,
     max_items: int | None = None,
     exempt_small: bool = False,
     grounded_first_draft: bool = False,
@@ -383,7 +385,9 @@ def run_planning_crew(
             # corrective retry; what still contradicts them is dropped below.
             composition_violations.extend(
                 str(v)
-                for v in grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
+                for v in grounding_violations(
+                    structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
+                )
             )
         # #328: the premise prose around the items (goal, risks, discussion)
         # is checked against the same facts.
@@ -438,7 +442,9 @@ def run_planning_crew(
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
     if profile is not None:
-        violations = grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
+        violations = grounding_violations(
+            structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
+        )
         if small:
             violations += small_repo_violations(structured_plan)
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
