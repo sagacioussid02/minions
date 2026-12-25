@@ -277,11 +277,50 @@ def _added_lines(patch: str) -> list[str]:
     ]
 
 
+# Directories a build writes and git ignores. A doc may name a file in one
+# (``dist/index.js``) when the repo has something that builds it; the file
+# can't be in the tree, so its absence proves nothing (ts-tally, Dec 25).
+_BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "out", "target"})
+_BUILD_MANIFESTS = frozenset(
+    {"package.json", "tsconfig.json", "pyproject.toml", "setup.py", "Cargo.toml", "go.mod"}
+)
+# TypeScript sources are imported by their compiled name: ``./index.js`` in
+# an ESM TypeScript repo means ``index.ts``.
+_COMPILED_FROM: dict[str, tuple[str, ...]] = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+    ".d.ts": (".ts", ".tsx"),
+}
+
+
+def _compiled_sources(path: str) -> list[str]:
+    for ext in sorted(_COMPILED_FROM, key=len, reverse=True):
+        if path.endswith(ext):
+            stem = path[: -len(ext)]
+            return [stem + src for src in _COMPILED_FROM[ext]]
+    return []
+
+
+def _is_build_output(target: str, merged: set[str]) -> bool:
+    top = target.split("/", 1)[0]
+    if "/" not in target or top not in _BUILD_OUTPUT_DIRS:
+        return False
+    if any(m.startswith(top + "/") for m in merged):
+        return False  # the directory is tracked, so a missing file is missing
+    return any(m.rsplit("/", 1)[-1] in _BUILD_MANIFESTS for m in merged)
+
+
 def _path_exists(target: str, src_dir: str, merged: set[str]) -> bool:
     candidates = {target}
     if src_dir:
         candidates.add(f"{src_dir}/{target}")
-    return bool(candidates & merged)
+    if candidates & merged:
+        return True
+    if any(_is_build_output(c, merged) for c in candidates):
+        return True
+    return any(src in merged for c in candidates for src in _compiled_sources(c))
 
 
 def find_unverifiable_claims(
