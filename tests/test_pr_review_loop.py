@@ -649,3 +649,16 @@ def test_a_change_request_the_repair_loop_is_working_on_is_left_alone(tmp_path: 
     after = runs.get(str(decision.id))
     assert after is not None
     assert after.review_status == "changes_requested"
+
+
+def test_only_a_question_about_the_pr_itself_holds_its_crew_merge() -> None:
+    """go-tally #3, Dec 25: every gate passed, and the merge waited on a
+    question about another task of the same sprint."""
+    from minions.questions.ask import blocks_decision, blocks_pr
+    from minions.scheduled.pr_review_loop import held_pr
+
+    rec = _run_record("00000000-0000-4000-8000-000000000003", pr_number=3)
+    assert rec.pr_url
+    assert held_pr({blocks_pr(rec.pr_url)}, rec)
+    assert not held_pr({blocks_decision(rec.decision_id)}, rec)
+    assert not held_pr(set(), rec)
