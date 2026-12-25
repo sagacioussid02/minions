@@ -54,6 +54,32 @@ jobs:
       - name: Pytest
         run: pytest -q
 
+  # HQ's own tests: web/scripts/*-test.cjs, run with Node's test runner.
+  # They load the TypeScript sources directly, so they need no build. Before
+  # this job they ran only by hand, and seven of them had drifted from the
+  # code they test without anyone noticing.
+  hq-tests:
+    name: HQ tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # The runner's preinstalled Node; the tests need only node:test.
+      - name: Node version
+        run: node --version
+
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: HQ tests
+        run: npm test
+
   # Runs the README Quickstart verbatim in a clean env: no tokens, no .env,
   # no database. Catches onboarding regressions the unit tests can't.
   quickstart-smoke:
