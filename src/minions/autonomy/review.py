@@ -18,6 +18,7 @@ from minions.autonomy.gates import HOLD_LABEL, Gate, GateInputs, Mode, evaluate
 from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import not_violations, scope_mismatch
+from minions.crews.api_surface import is_test_related_path
 from minions.crews.engineer_runs_store import EngineerRunRecord
 from minions.questions.merge_ask import changes_requested
 from minions.settings.derive import ConsentRead
@@ -39,6 +40,27 @@ class ShadowReport:
             f"{self.checked} PR(s) checked: {self.merged} merged, {self.would_merge} would merge, "
             f"{self.left_for_owner} left for the owner, {self.errors} unreadable"
         )
+
+
+def deleted_test_files(files: Any) -> list[str]:
+    """Hold findings for files this PR deletes that are test-related.
+
+    A deletion is only visible here, in the PR's file list: an entry
+    with status ``removed`` whose path is a test path or a test config
+    file (claims task 2, design D2 — test config counted per the
+    red-team adaptation in ``api_surface.is_test_related_path``).
+    Removed non-test, non-config files are not findings.
+    """
+    if not files:
+        return []
+    out: list[str] = []
+    for f in files:
+        if str(f.get("status", "")) != "removed":
+            continue
+        path = str(f.get("filename", ""))
+        if path and is_test_related_path(path):
+            out.append(f"test file deleted: {path}")
+    return out
 
 
 def shadow_pass(
@@ -109,14 +131,17 @@ def shadow_pass(
                 removed=getattr(diff, "removed", None),
             )
             mismatch = scope_mismatch(planned, files)
-            if violations:
+            # Deleted test files (claims task 2, D2) are a finding of
+            # the same kind as a NOT violation: one home, one hold.
+            hold_reasons = [*violations, *deleted_test_files(files)]
+            if hold_reasons:
                 mismatch = True
                 # Same hold the assertion guard uses (#620): the
-                # needs-approval label + a comment naming the NOT entry.
-                # Skipped when the label is already on the PR, so a
-                # later pass does not comment again.
+                # needs-approval label + a comment naming the NOT entry
+                # or the deleted test file. Skipped when the label is
+                # already on the PR, so a later pass does not comment again.
                 if HOLD_LABEL not in list(pr.labels or []):
-                    hold_pr(gh, number, violations)
+                    hold_pr(gh, number, hold_reasons)
             raw_consent = _safe(consent, rec.project)
             if isinstance(raw_consent, ConsentRead):
                 # Record the read state on the run record (D1): the stop,
@@ -145,7 +170,7 @@ def shadow_pass(
                     merges_today=_safe(merges_today, rec.project) if mode == "on" else None,
                     daily_cap=_safe(daily_cap, rec.project) or 10,
                     scope_mismatch=mismatch,
-                    scope_detail="; ".join(violations) if violations else None,
+                    scope_detail="; ".join(hold_reasons) if hold_reasons else None,
                     extra_globs=extra_globs(rec.project),
                     changes_requested=changes_requested(rec, pr.head_sha),
                     held_by_question=_safe(held, rec),
