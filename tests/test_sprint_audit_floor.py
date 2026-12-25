@@ -1,0 +1,382 @@
+"""Delivery floor accounting (delivery-floor-owner-feedback task 2, D2/D3)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+from minions.activity import ActivityEntry
+from minions.models.decision import Decision, DecisionStatus, DecisionType
+from minions.models.question import QuestionRecord, QuestionStatus
+from minions.sprint_audit.floor import (
+    EVENT,
+    PrSignals,
+    answer_waives,
+    compute_floor,
+    evaluate_floors,
+    floor_target,
+    merge_ask_delivered,
+    verdict_from_ledger,
+    waiver_reason,
+    work_order_checks_pass,
+)
+from minions.sprint_audit.rules import PrFile, SprintPR
+from minions.sprints.window import SprintWindow
+
+T = "11111111-1111-1111-1111-111111111111"
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+CODE = (PrFile("src/a.py", 40, 2, "@@\n+x"),)
+TINY = (PrFile("src/a.py", 1, 0, "@@\n+x"),)
+
+
+def decision(n: int, project: str = "demo") -> Decision:
+    return Decision(
+        type=DecisionType.FEATURE, project=project, title=f"Sprint {n}", summary="s",
+        rationale="r", risk="low", status=DecisionStatus.EXECUTED, sprint_number=n,
+        tenant_id=T, proposer_role="manager", proposer_agent_id="manager@demo",
+        created_at=NOW + timedelta(days=n),
+    )  # fmt: skip
+
+
+from minions.models.task import Task  # noqa: E402
+
+
+def task(d: Decision, pr: int | None, checks: int = 0) -> Task:
+    payload: dict[str, Any] = {}
+    if checks:
+        payload["work_order"] = {
+            "checks": [{"kind": "exports", "arg": f"X{i}"} for i in range(checks)]
+        }
+    return Task(
+        decision_id=d.id, project=d.project, category="feature", title="t", description="d",
+        owner_role="engineer", status="review", pr_number=pr,
+        pr_url=f"https://github.com/o/r/pull/{pr}" if pr else None, payload=payload,
+    )  # fmt: skip
+
+
+def verdict(**gates: bool) -> SimpleNamespace:
+    base = {"ci": True, "reviewers_on_sha": True, "secret_scan": True}
+    base.update(gates)
+    return SimpleNamespace(gates=[SimpleNamespace(name=k, passed=v) for k, v in base.items()])
+
+
+def merge_ask_q(pr: int, **kw: Any) -> QuestionRecord:
+    fields: dict[str, Any] = {
+        "project": "demo",
+        "asker_role": "crew",
+        "asker_agent_id": "crew@demo",
+        "target_role": "operator",
+        "question": "merge?",
+        "kind": "merge_pr",
+        "related_pr_number": pr,
+        "related_pr_url": f"https://github.com/o/r/pull/{pr}",
+        "status": QuestionStatus.ASKED,
+        "asked_at": NOW,
+    }
+    fields.update(kw)
+    return QuestionRecord(**fields)
+
+
+def ready_signals(**over: Any) -> PrSignals:
+    base: dict[str, Any] = {"verdict": verdict(), "checks_pass": True, "ask_delivered": True}
+    base.update(over)
+    return PrSignals(**base)
+
+
+def compute(
+    tasks: list[Task], prs: list[SprintPR], signals: dict[int, PrSignals], **kw: Any
+) -> Any:
+    d = kw.pop("decision", None) or decision(2)
+    base: dict[str, Any] = {
+        "tasks": tasks,
+        "prs": prs,
+        "signals": signals,
+        "questions": [],
+        "decision_id": d.id,
+        "is_first_sprint": False,
+        "crew_merging": False,
+    }
+    base.update(kw)
+    return compute_floor(**base)
+
+
+def test_ready_requires_every_signal() -> None:
+    d = decision(2)
+    t = task(d, 7)
+    pr = SprintPR(7, False, CODE, str(t.id))
+    r = compute([t], [pr], {7: ready_signals()})
+    assert (r.crew_ready, r.merged, r.waiting_on_owner) == (1, 0, 1)
+
+    for broken in (
+        ready_signals(verdict=verdict(ci=False)),
+        ready_signals(verdict=SimpleNamespace(gates=[])),  # gates unread
+        ready_signals(verdict=None),  # no verdict recorded for the head
+        ready_signals(checks_pass=False),
+        ready_signals(checks_pass=None),  # checks unread: fail closed
+        ready_signals(ask_delivered=False),
+    ):
+        r = compute([t], [pr], {7: broken})
+        assert r.crew_ready == 0, broken
+    # No signal entry at all is also not ready.
+    assert compute([t], [pr], {}).crew_ready == 0
+
+
+def test_merged_counts_and_trivial_counts_neither() -> None:
+    d = decision(2)
+    t1, t2 = task(d, 7), task(d, 8)
+    prs = [SprintPR(7, True, CODE, str(t1.id)), SprintPR(8, True, TINY, str(t2.id))]
+    r = compute([t1, t2], prs, {})
+    assert (r.crew_ready, r.merged, r.waiting_on_owner) == (1, 1, 0)
+
+
+def test_target_first_sprint_one_then_two() -> None:
+    assert floor_target(True) == 1
+    assert floor_target(False) == 2
+    d = decision(1)
+    t = task(d, 7)
+    pr = SprintPR(7, False, CODE, str(t.id))
+    r = compute([t], [pr], {7: ready_signals()}, decision=d, is_first_sprint=True)
+    assert r.target == 1 and r.verdict == "met"
+    r = compute([t], [pr], {7: ready_signals()}, decision=d, is_first_sprint=False)
+    assert r.target == 2 and r.verdict == "below_floor"
+
+
+def test_basis_flips_to_merged_when_crew_merging_on() -> None:
+    d = decision(2)
+    t1, t2 = task(d, 7), task(d, 8)
+    prs = [SprintPR(7, False, CODE, str(t1.id)), SprintPR(8, True, CODE, str(t2.id))]
+    sig = {7: ready_signals(), 8: ready_signals()}
+    r = compute([t1, t2], prs, sig, crew_merging=True)
+    assert r.basis == "merged" and r.verdict == "below_floor"  # 1 merged of 2
+    r = compute([t1, t2], prs, sig, crew_merging=False)
+    assert r.basis == "crew_ready" and r.verdict == "met"  # 2 ready of 2
+    # Unknown consent never flips the basis.
+    assert compute([t1, t2], prs, sig, crew_merging=None).basis == "crew_ready"
+
+
+def waiver_q(d: Decision, **kw: Any) -> QuestionRecord:
+    fields: dict[str, Any] = {
+        "project": "demo",
+        "asker_role": "crew",
+        "asker_agent_id": "crew@demo",
+        "target_role": "operator",
+        "question": "waive?",
+        "kind": "floor_waiver",
+        "related_decision_id": d.id,
+        "status": QuestionStatus.ANSWERED,
+        "answer": "Waive it — the owner was away that week.",
+        "answered_by": "operator",
+        "answered_at": NOW,
+    }
+    fields.update(kw)
+    return QuestionRecord(**fields)
+
+
+def test_waiver_only_from_the_owners_affirmative_answer() -> None:
+    d = decision(2)
+    assert waiver_reason([waiver_q(d)], d.id) == "Waive it — the owner was away that week."
+    # A PO-judged answer is DECIDED with the PO as answered_by: never a waiver.
+    assert waiver_reason([waiver_q(d, answered_by="product_owner")], d.id) is None
+    assert (
+        waiver_reason([waiver_q(d, status=QuestionStatus.DECIDED, answered_by="operator")], d.id)
+        is None
+    )
+    # The owner declining, or nobody answering, is not a waiver.
+    assert waiver_reason([waiver_q(d, answer="No — ship it next sprint instead.")], d.id) is None
+    assert waiver_reason([waiver_q(d, answer="Do not waive this.")], d.id) is None
+    assert waiver_reason([waiver_q(d, status=QuestionStatus.ASKED, answer=None)], d.id) is None
+    # And the verdict follows.
+    t = task(d, 7)
+    r = compute([t], [SprintPR(7, False, CODE, str(t.id))], {}, questions=[waiver_q(d)], decision=d)
+    assert r.verdict == "waived" and r.waiver_reason is not None
+
+
+def test_answer_waives_parsing() -> None:
+    assert answer_waives("Waive it, reason: holidays")
+    assert answer_waives("yes, waive")
+    assert not answer_waives("Do not waive")
+    assert not answer_waives("No")
+    assert not answer_waives("")
+    assert not answer_waives(None)
+
+
+def test_work_order_checks_pass_reads_the_run_record() -> None:
+    d = decision(2)
+    t = task(d, 7, checks=2)
+    run = SimpleNamespace(
+        work_order_check_results=[
+            "exports X0: pass — ok",
+            "exports X1: pass — ok",
+        ]
+    )
+    assert work_order_checks_pass(t, run) is True
+    failed = SimpleNamespace(
+        work_order_check_results=[
+            "exports X0: pass — ok",
+            "exports X1: fail — missing",
+        ]
+    )
+    assert work_order_checks_pass(t, failed) is False
+    unknown = SimpleNamespace(
+        work_order_check_results=[
+            "exports X0: pass — ok",
+            "exports X1: unknown — no record",
+        ]
+    )
+    assert work_order_checks_pass(t, unknown) is False
+    # Checks exist but nothing (or too little) was recorded: unread.
+    assert work_order_checks_pass(t, None) is None
+    assert work_order_checks_pass(t, SimpleNamespace(work_order_check_results=[])) is None
+    # A task with no work-order checks has nothing to fail.
+    assert work_order_checks_pass(task(d, 7), None) is True
+
+
+def test_merge_ask_delivered_states() -> None:
+    assert merge_ask_delivered([merge_ask_q(7)], 7, "https://github.com/o/r/pull/7")
+    # Filed but never sent by the sweep: not delivered.
+    assert not merge_ask_delivered(
+        [merge_ask_q(7, status=QuestionStatus.OPEN, asked_at=None)],
+        7,
+        "https://github.com/o/r/pull/7",
+    )
+    # Withdrawn: the approval it reported no longer holds.
+    assert not merge_ask_delivered(
+        [merge_ask_q(7, status=QuestionStatus.WITHDRAWN)], 7, "https://github.com/o/r/pull/7"
+    )
+    assert not merge_ask_delivered([merge_ask_q(8)], 7, "https://github.com/o/r/pull/7")
+
+
+def test_verdict_from_ledger_matches_head() -> None:
+    def entry(head: str, gates: list[dict[str, Any]], at: datetime) -> ActivityEntry:
+        return ActivityEntry(
+            timestamp=at,
+            event="autonomous_action",
+            run_id="x",
+            crew="autonomy",
+            project="demo",
+            decision_id="d",
+            agents=(),
+            tenant_id=T,
+            extra={"pr_number": 7, "head_sha": head, "gates": gates},
+        )
+
+    gates = [{"gate": "ci", "passed": True}, {"gate": "reviewers_on_sha", "passed": True},
+             {"gate": "secret_scan", "passed": True}]  # fmt: skip
+    v = verdict_from_ledger([entry("abc123", gates, NOW)], 7, "abc123")
+    assert v is not None and len(v.gates) == 3 and v.gates[0].name == "ci"
+    # A verdict for an older head does not cover the current one.
+    assert verdict_from_ledger([entry("old999", gates, NOW)], 7, "abc123") is None
+    assert verdict_from_ledger([], 7, "abc123") is None
+    assert verdict_from_ledger([entry("abc123", gates, NOW)], 7, None) is None
+
+
+class GH:
+    def __init__(self, prs: dict[int, tuple[bool, str]]) -> None:
+        self.prs = prs
+
+    def get_pull_request(self, n: int) -> Any:
+        merged, head = self.prs[n]
+        return SimpleNamespace(merged=merged, head_sha=head)
+
+    def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+        return [{"filename": "src/a.py", "additions": 40, "deletions": 2, "patch": "@@\n+x"}]
+
+
+def test_sweep_records_once_and_files_one_waiver_on_below_floor_close() -> None:
+    d = decision(1)
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = []
+
+    def sweep(closed: bool, window: SprintWindow) -> list[Any]:
+        return evaluate_floors(
+            decisions=[d],
+            tasks_for=lambda _d: [t],
+            github_for=lambda _d: GH({7: (False, "abc123")}),
+            questions=qs,
+            save_question=lambda q: (saved.append(q), qs.append(q)),
+            run_for=lambda _t: None,
+            verdict_for=lambda _d, _n, _h: verdict(),
+            crew_merging_for=lambda _d: False,
+            is_closed=lambda _d, _t: closed,
+            window_for=lambda _d: window,
+            existing_run_ids=lambda: {e.run_id for e in records},
+            record=records.append,
+            now=NOW,
+        )
+
+    open_window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    # In-window, not closed: evaluated and recorded, no waiver question.
+    # (The PR's merge ask was never delivered, so it is not crew-ready.)
+    results = sweep(False, open_window)
+    assert len(results) == 1 and results[0].verdict == "below_floor"
+    assert [e.event for e in records] == [EVENT]
+    assert saved == []
+
+    # Closed below floor, twice: the record is not rewritten (same run id)
+    # and exactly one waiver question is ever filed.
+    ended = SprintWindow(NOW - timedelta(hours=2), NOW - timedelta(hours=1))
+    sweep(True, ended)
+    sweep(True, ended)
+    assert len(records) == 1
+    assert len(saved) == 1
+    waiver = saved[0]
+    assert waiver.kind == "floor_waiver" and waiver.related_decision_id == d.id
+    assert "below its delivery floor" in waiver.question
+    assert "0 crew-ready of a target of 1" in waiver.question
+
+
+def test_sweep_idempotent_records_across_runs() -> None:
+    d = decision(1)
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    for _ in range(2):
+        evaluate_floors(
+            decisions=[d],
+            tasks_for=lambda _d: [t],
+            github_for=lambda _d: GH({7: (False, "abc123")}),
+            questions=qs,
+            save_question=saved.append,
+            run_for=lambda _t: None,
+            verdict_for=lambda _d, _n, _h: verdict(),
+            crew_merging_for=lambda _d: False,
+            is_closed=lambda _d, _t: False,
+            window_for=lambda _d: window,
+            existing_run_ids=lambda: {e.run_id for e in records},
+            record=records.append,
+            now=NOW,
+        )
+    assert len(records) == 1  # same verdict: nothing written twice
+    assert records[0].run_id == f"sprint-floor-{d.id}-met"
+    assert records[0].extra is not None
+    assert records[0].extra["crew_ready"] == 1 and records[0].extra["target"] == 1
+    assert saved == []  # met, and not closed: no waiver ask
+
+
+def test_sweep_never_raises_on_a_broken_sprint() -> None:
+    d = decision(1)
+
+    def boom(_d: Decision) -> Any:
+        raise RuntimeError("store down")
+
+    out = evaluate_floors(
+        decisions=[d],
+        tasks_for=boom,
+        github_for=lambda _d: None,
+        questions=[],
+        save_question=lambda q: None,
+        run_for=lambda _t: None,
+        verdict_for=lambda _d, _n, _h: None,
+        crew_merging_for=lambda _d: None,
+        is_closed=lambda _d, _t: False,
+        window_for=None,
+        existing_run_ids=lambda: set(),
+        record=lambda e: None,
+        now=NOW,
+    )
+    assert out == []

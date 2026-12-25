@@ -2,9 +2,11 @@ import Link from "next/link";
 import { NowStrip } from "@/components/project/NowStrip";
 import { SettingsSection } from "@/components/project/SettingsSection";
 import { AuditDetails } from "@/components/sprint/AuditChip";
+import { FloorLine } from "@/components/sprint/FloorLine";
 import { DossierPanel } from "@/components/project/DossierPanel";
 import { loadProjectDossier } from "@/lib/dossier";
 import { lastSprintAudit } from "@/lib/sprint-audit";
+import { latestSprintFloor } from "@/lib/sprint-floor";
 import { sql } from "@/lib/db";
 import { currentSprint, goalsWindow, loadSettings, loadSettingsHistory } from "@/lib/settings";
 import { formFromIntent } from "@/lib/intent";
@@ -64,6 +66,7 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
   ]);
   const profiles = await listAgentProfiles().catch(() => []);
   const lastAudit = await lastSprintAudit(db, tenant.tenant_id, project.name).catch(() => null);
+  const floor = await latestSprintFloor(db, tenant.tenant_id, project.name).catch(() => null);
   const dossier = await loadProjectDossier(tenant.tenant_id, project, db).catch(() => null);
   const goalWindow = goalsWindow(await currentSprint(db, tenant.tenant_id, project.name).catch(() => null));
   const names = Object.fromEntries(
@@ -141,6 +144,15 @@ export default async function ProjectPage({ params }: { params: Promise<{ slug: 
         <PeQueuePanel questions={peQueue} />
         {dossier && <DossierPanel data={dossier} />}
         {crewContext && <CrewContextPanel sections={crewContext} />}
+        {floor && (
+          <section
+            aria-label="Delivery floor"
+            className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]/60 p-4"
+          >
+            <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Delivery floor</h2>
+            <FloorLine floor={floor} />
+          </section>
+        )}
         {lastAudit && (
           <section
             aria-label="Last sprint audit"

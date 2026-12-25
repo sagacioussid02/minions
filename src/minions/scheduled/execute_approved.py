@@ -1409,20 +1409,6 @@ def _audit_sprints(
         run = engineer_runs_store.get(str(d.id))
         return run.pr_number if run is not None else None
 
-    def kpi_values_for(d: Decision) -> list[Any]:
-        # delivery-floor-owner-feedback D7: the close report records each
-        # shipped order's KPI at window start vs latest. All values (from
-        # the epoch) so the start lookup can find the last day <= start.
-        from datetime import date as _date
-
-        from minions.kpis.store_factory import make_kpi_store
-        from minions.runs.api import resolve_tenant
-
-        tenant = resolve_tenant(d.tenant_id)
-        if tenant is None:
-            return []
-        return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
-
     def window_for(d: Decision) -> SprintWindow | None:
         manifest = manifests_by_key.get((d.tenant_id, d.project))
         if manifest is None:
@@ -1430,23 +1416,112 @@ def _audit_sprints(
         return sprint_window(d, effective_cadence_hours(manifest))
 
     try:
-        return len(
+        audit_store = make_sprint_audit_store()
+        count = len(
             audit_closed_sprints(
                 decisions=store.list_all(),
                 tasks_for=tasks_for,
                 github_for=github_for,
-                audit_store=make_sprint_audit_store(),
+                audit_store=audit_store,
                 decision_store=store,
                 decision_pr=decision_pr,
-                kpi_values_for=kpi_values_for,
                 window_for=window_for,
             )
         )
+        with suppress(Exception):
+            _evaluate_sprint_floors(
+                store=store,
+                task_store=task_store,
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+                audit_store=audit_store,
+            )
+        return count
     finally:
         for c in clients.values():
             if c is not None:
                 with suppress(Exception):
                     c.close()
+
+
+def _evaluate_sprint_floors(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+    audit_store: Any,
+) -> int:
+    """Evaluate the delivery floor for closing and in-window sprints
+    (delivery-floor D2/D3). Never raises: a floor failure must not fail
+    the sweep. Returns how many sprints were evaluated."""
+    from pathlib import Path
+
+    from minions import activity
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.settings.derive import load_settings
+    from minions.settings.model import consent_state
+    from minions.settings.store_factory import make_settings_store
+    from minions.sprint_audit.floor import evaluate_floors, verdict_from_ledger
+
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    settings_store = make_settings_store()
+    runs_by_task = {
+        r.task_id: r for r in engineer_runs_store.list_all() if getattr(r, "task_id", None)
+    }
+    ledger = activity.read_events(["autonomous_action"])
+    recorded = {e.run_id for e in activity.read_events(["sprint_floor"])}
+
+    def verdict_for(d: Decision, pr_number: int, head_sha: str | None) -> Any:
+        entries = [
+            e
+            for e in ledger
+            if e.project == d.project and (d.tenant_id is None or e.tenant_id == d.tenant_id)
+        ]
+        return verdict_from_ledger(entries, pr_number, head_sha)
+
+    def crew_merging_for(d: Decision) -> bool | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        try:
+            loaded = load_settings(settings_store, d.tenant_id, manifest)
+        except Exception:  # noqa: BLE001 - unreadable settings never permit
+            return None
+        if loaded.source != "saved":
+            return False
+        perms = loaded.settings.permissions
+        return perms.merge != "owner_only" and consent_state(perms.consent) == "active"
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    results = evaluate_floors(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        github_for=github_for,
+        questions=questions,
+        save_question=questions_store.save,
+        run_for=lambda t: runs_by_task.get(str(t.id)),
+        verdict_for=verdict_for,
+        crew_merging_for=crew_merging_for,
+        is_closed=is_closed,
+        window_for=window_for,
+        existing_run_ids=lambda: recorded,
+        record=activity.append,
+    )
+    return len(results)
 
 
 def _compute_kpis(

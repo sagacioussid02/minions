@@ -405,6 +405,32 @@ def test_merge_ask_is_asked_at_once_reminded_and_never_judged_or_dropped() -> No
     assert w.get(q).status is QuestionStatus.WITHDRAWN
 
 
+def test_floor_waiver_is_asked_at_once_reminded_and_never_judged_or_dropped() -> None:
+    """Delivery-floor D3: a waiver is the owner's act or it does not exist —
+    the same exclusions as merge_pr."""
+    q = _q(
+        "Sprint 1 closed below its delivery floor: 0 crew-ready of a target of 1. Waive it?",
+        kind="floor_waiver",
+        status=QuestionStatus.OPEN,
+        created_at=T0,
+    )
+    w = _World(q)
+
+    r = w.sweep(T0)
+    saved = w.get(q)
+    assert r.asked == [str(q.id)] and len(w.emails) == 1
+    assert saved.status is QuestionStatus.ASKED and saved.authority == "owner"
+    assert saved.decide_at is None
+
+    w.sweep(T0 + 24 * H)
+    w.sweep(T0 + 72 * H)
+    assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
+    for now in (T0 + 100 * H, T0 + 300 * H):
+        w.sweep(now, judge=True)
+    assert w.queued == []
+    assert w.get(q).status is QuestionStatus.ASKED
+
+
 def test_sprint_goal_past_its_deadline_is_still_reminded() -> None:
     """hello-minions, Dec 18: the goal question's deadline was 30 minutes
     after it was asked, and the sweep skipped it from then on, so the owner
