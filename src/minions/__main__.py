@@ -3326,6 +3326,11 @@ def worker(
                 why_not_crew=_merge_ask_reason(why),
             )
 
+        from minions.questions.store_factory import make_question_store as _mqs
+        from minions.scheduled.pr_review_loop import _held, held_scopes
+
+        # Read once per pass: a live question about a PR holds its merge (D2).
+        held_now = held_scopes(_mqs(QUESTIONS_PATH))
         shadow = shadow_pass(
             tenant_id=tenant,
             records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
@@ -3347,6 +3352,7 @@ def worker(
             act=_act,
             merge_permit=_merge_permit,
             ask_owner=_ask_owner,
+            held=lambda rec: _held(held_now, rec),
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 

@@ -19,6 +19,7 @@ from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import not_violations, scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.questions.merge_ask import changes_requested
 from minions.settings.derive import ConsentRead
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ def shadow_pass(
     # otherwise ready (built, reviewed on its head, green), becomes the
     # owner's merge ask. Best effort; never changes the verdict.
     ask_owner: Callable[[EngineerRunRecord, Any, Any], None] | None = None,
+    # A live question that holds this PR or its plan (question-overlays D2).
+    held: Callable[[EngineerRunRecord], bool | None] = lambda _r: False,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -144,6 +147,8 @@ def shadow_pass(
                     scope_mismatch=mismatch,
                     scope_detail="; ".join(violations) if violations else None,
                     extra_globs=extra_globs(rec.project),
+                    changes_requested=changes_requested(rec, pr.head_sha),
+                    held_by_question=_safe(held, rec),
                 )
             )
         except Exception:  # noqa: BLE001 — an unreadable PR is skipped, never merged
