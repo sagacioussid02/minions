@@ -3101,6 +3101,18 @@ def worker(
             files = (t.payload.get("files") if t is not None else None) or None
             return [str(f) for f in files] if isinstance(files, list) else None
 
+        def _planned_work_order(rec: Any) -> dict[str, Any] | None:
+            # work-orders D6: sibling to _planned — the task's work order
+            # (payload["work_order"], stamped by refinement), whose NOT
+            # fields the scope gate enforces in review/conflicts.
+            if not rec.task_id:
+                return None
+            from minions.tasks.store_factory import make_task_store
+
+            t = make_task_store(TASKS_PATH).get(rec.task_id)
+            order = t.payload.get("work_order") if t is not None else None
+            return order if isinstance(order, dict) else None
+
         from minions.autonomy.merge_slot import MergeSlotStore
 
         merge_slots = MergeSlotStore(ENGINEER_RUNS_PATH.parent / "merge_slots.json")
@@ -3252,6 +3264,7 @@ def worker(
             merges_today=_merges_today,
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
+            planned_work_order=_planned_work_order,
             act=_act,
             merge_permit=_merge_permit,
             ask_owner=_ask_owner,
@@ -3326,6 +3339,7 @@ def worker(
                 consent=_consent,
                 frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
                 planned_files=_planned,
+                planned_work_order=_planned_work_order,
                 operator_commits=lambda gh, branch: _operator_commits(gh, branch),
                 queue_resolution=_queue_resolution,
                 save=runs.update,

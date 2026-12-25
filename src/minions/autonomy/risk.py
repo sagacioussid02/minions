@@ -157,3 +157,56 @@ def scope_mismatch(planned: Sequence[str] | None, files: Files | None) -> bool |
             continue
         return True
     return False
+
+
+def _not_path_hit(entry: str, changed: str) -> bool:
+    """Does a ``not_paths`` entry cover ``changed``?
+
+    Entries are paths or directory prefixes; a trailing ``/*`` or ``**``
+    is plain prefix semantics (``src/*`` forbids everything under ``src``).
+    """
+    e = _norm(entry)
+    if e.endswith("/**"):
+        e = e[:-3]
+    elif e.endswith("/*"):
+        e = e[:-2]
+    e = e.strip("/")
+    if not e:
+        return False
+    return changed == e or changed.startswith(e + "/")
+
+
+def not_violations(
+    work_order: Mapping[str, Any] | None,
+    files: Files | None,
+    removed: Sequence[str] | None = None,
+) -> list[str]:
+    """The work order's NOT lines this diff crosses (work-orders D6).
+
+    ``work_order`` is the task's ``payload["work_order"]`` dict (or None:
+    no order, no violations — behaviour is exactly as before). ``removed``
+    is the ``removed`` list of an ``ApiSurfaceDiff`` (``"path: Name"``
+    entries; a rename shows up as a removal of the old name), or None when
+    no API diff is available at the call site — then the symbol half is
+    skipped, never guessed. Each violation names the NOT entry hit.
+    """
+    if not work_order:
+        return []
+    out: list[str] = []
+    not_paths = work_order.get("not_paths")
+    if isinstance(not_paths, list) and files:
+        changed = [_norm(str(f.get("filename", ""))) for f in files]
+        for entry in not_paths:
+            entry = str(entry)
+            if any(c and _not_path_hit(entry, c) for c in changed):
+                out.append(f"outside the work order: touched not_paths entry '{entry}'")
+    not_symbols = work_order.get("not_symbols")
+    if isinstance(not_symbols, list) and removed:
+        removed_names = {r.rsplit(":", 1)[-1].strip() for r in removed if str(r).strip()}
+        for symbol in not_symbols:
+            symbol = str(symbol)
+            if symbol in removed_names:
+                out.append(
+                    f"outside the work order: removed or renamed not_symbols entry '{symbol}'"
+                )
+    return out
