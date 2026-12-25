@@ -27,7 +27,9 @@ import json
 import logging
 import re
 import textwrap
+from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -40,6 +42,7 @@ from minions.budget import assert_can_run_engineer
 from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.api_surface import ApiSurfaceDiff
+from minions.crews.skip_reasons import UNREAD_FILE
 from minions.github.client import GitHubClient, GitHubError
 from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
@@ -109,6 +112,10 @@ class EngineerOutput(BaseModel):
     pr_title: str = Field(..., description="Conventional Commit-style title")
     pr_body: str = Field(..., description="Markdown PR description")
     files: list[FilePatch] = Field(default_factory=list, max_length=MAX_FILES_PER_PR)
+    # Beta design rule 3: the paths whose whole current content was in the
+    # prompt. Set by the run after parsing, never by the model; None when the
+    # output didn't come from a prompt this run built (an override, a dry run).
+    read_in_full: list[str] | None = Field(default=None, exclude=True)
 
 
 class EngineerResult(BaseModel):
@@ -993,6 +1000,7 @@ def run_engineer_crew(
         role="engineer",
         tenant_id=manifest.tenant_id,
     )
+    _READ_WHOLE.set(())
 
     # §6.5 budget guard — refuse engineer runs once a project has breached its
     # monthly cap. Dry runs are free, so they're always permitted (useful for
@@ -1055,6 +1063,34 @@ def run_engineer_crew(
             is_review_response=is_review_response,
             existing_pr_number=existing_pr_number,
         )
+        output, read_skip = _run_read_gate(
+            output=output,
+            github=github,
+            base_branch=read_branch,
+            retry=lambda extra: _run_engineer_llm(
+                decision,
+                manifest,
+                eng_min,
+                github,
+                read_branch,
+                api_key,
+                task=task,
+                retry_attempt=retry_attempt,
+                is_conflict_resolution=is_conflict_resolution,
+                is_review_response=is_review_response,
+                existing_pr_number=existing_pr_number,
+                extra_files=extra,
+            ),
+        )
+        if read_skip is not None:
+            return EngineerResult(
+                decision_id=str(decision.id),
+                task_id=str(task.id) if task else None,
+                skipped=True,
+                skip_reason=read_skip,
+                skip_reason_code=UNREAD_FILE,
+                dry_run=False,
+            )
 
     allowed_files, rejected = filter_files(output.files)
     if not dry_run:
@@ -1132,6 +1168,25 @@ def run_engineer_crew(
                 claim_violations=claims or [],
                 dry_run=False,
             )
+
+    # Rule 3 safety net: a retry above must not have rewritten a file it
+    # couldn't see whole either.
+    if not dry_run and output.read_in_full is not None:
+        with suppress(Exception):
+            late = unread_updates(output, set(github.list_files(branch=read_branch)))
+            if late:
+                return EngineerResult(
+                    decision_id=str(decision.id),
+                    task_id=str(task.id) if task else None,
+                    files_rejected=rejected,
+                    skipped=True,
+                    skip_reason=(
+                        f"a retry rewrote {', '.join(late)} without reading it whole; "
+                        "nothing was pushed"
+                    ),
+                    skip_reason_code=UNREAD_FILE,
+                    dry_run=False,
+                )
 
     # Preflight gate (Phase 4 of engineer-preflight-execution; #428 for
     # the profile + correction loop). Runs the project's derived gate
@@ -2140,6 +2195,86 @@ def pick_source_files(paths: list[str], plan_text: str) -> list[str]:
     return [*ranked, *entry_points][:MAX_SOURCE_FILES]
 
 
+_TRUNCATED_MARK = "[... truncated]\n"
+# The longest file the read gate will put in a prompt whole. A longer file
+# can't be rewritten safely as a whole-file patch, so an update to it is refused.
+MAX_FULL_READ_CHARS = 60_000
+
+
+def _shown_in_full(files: list[tuple[str, str]]) -> set[str]:
+    """Paths whose whole content a prompt block showed (not cut short)."""
+    return {path for path, content in files if not content.endswith(_TRUNCATED_MARK)}
+
+
+def unread_updates(output: EngineerOutput, tree: set[str]) -> list[str]:
+    """Existing files ``output`` rewrites without having read them whole (rule 3).
+
+    A path already in the tree is an update whatever operation the model
+    labelled it with. Outputs not built from this run's prompt (None) are
+    not checked here.
+    """
+    if output.read_in_full is None:
+        return []
+    seen = set(output.read_in_full)
+    return sorted({f.path for f in output.files if f.path in tree and f.path not in seen})
+
+
+# Files the read gate fetched whole for this run. Every later prompt in the
+# same run (allowlist, claim and preflight retries) shows them too, so a retry
+# never rewrites a file it can no longer see.
+_READ_WHOLE: ContextVar[tuple[tuple[str, str], ...]] = ContextVar("_READ_WHOLE", default=())
+
+
+def _run_read_gate(
+    *,
+    output: EngineerOutput,
+    github: GitHubClient,
+    base_branch: str,
+    retry: Callable[[list[tuple[str, str]]], EngineerOutput],
+) -> tuple[EngineerOutput, str | None]:
+    """Rule 3: the model never rewrites a file it hasn't read whole.
+
+    An existing file the output rewrites without having seen all of it is
+    fetched whole and the model is asked once more with it in the prompt.
+    Still unread, or too long to show whole, the run stops before anything
+    is pushed (go-tally, Dec 21: an edit anchored in a file the model never
+    saw).
+    """
+    if output.read_in_full is None:
+        return output, None
+    try:
+        tree = set(github.list_files(branch=base_branch))
+    except Exception:  # noqa: BLE001 - no tree: the later gates fail loudly anyway
+        return output, None
+    unseen = unread_updates(output, tree)
+    if not unseen:
+        return output, None
+    extra: list[tuple[str, str]] = list(_READ_WHOLE.get())
+    too_long: list[str] = []
+    for path in unseen:
+        content: str | None = None
+        with suppress(Exception):
+            content = github.get_text_file(path=path, branch=base_branch)
+        if content is None or len(content) > MAX_FULL_READ_CHARS:
+            too_long.append(path)
+        else:
+            extra.append((path, content))
+    if too_long:
+        return output, (
+            f"the engineer rewrote {', '.join(too_long)} without reading it whole, and it is "
+            "too long to show whole; nothing was pushed"
+        )
+    _READ_WHOLE.set(tuple(extra))
+    again = retry(extra)
+    still = unread_updates(again, tree)
+    if still:
+        return again, (
+            "the engineer rewrote files it hadn't read whole, twice: "
+            f"{', '.join(still)}; nothing was pushed"
+        )
+    return again, None
+
+
 def _gather_source_files(
     github: GitHubClient, base_branch: str, plan_text: str
 ) -> list[tuple[str, str]]:
@@ -2205,6 +2340,7 @@ def _run_engineer_llm(
     preflight_failure: object | None = None,
     claim_failure: list[str] | None = None,
     allowlist_failure: list[str] | None = None,
+    extra_files: list[tuple[str, str]] | None = None,
 ) -> EngineerOutput:
     from crewai import Crew, Process, Task
 
@@ -2222,6 +2358,12 @@ def _run_engineer_llm(
         or "(no priority context files found)"
     )
     source_files = _gather_source_files(github, base_branch, _plan_text(decision, task))
+    merged_extra = dict(_READ_WHOLE.get())
+    merged_extra.update(dict(extra_files or []))
+    extra = list(merged_extra.items())
+    extra_paths = {path for path, _ in extra}
+    context_files = [(p, c) for p, c in context_files if p not in extra_paths]
+    source_files = [(p, c) for p, c in source_files if p not in extra_paths]
     shown = {path for path, _ in context_files}
     source_block = (
         "\n\n".join(
@@ -2231,6 +2373,14 @@ def _run_engineer_llm(
         )
         or "(no source files could be read)"
     )
+    extra_block = (
+        "\n\n## Files you are changing, in full (your update must keep everything "
+        "here you aren't asked to change)\n"
+        + "\n\n".join(f"### `{path}`\n```\n{content}\n```" for path, content in extra)
+        if extra
+        else ""
+    )
+    read_in_full = _shown_in_full(context_files) | _shown_in_full(source_files) | extra_paths
 
     task_block = (
         textwrap.dedent(
@@ -2260,6 +2410,7 @@ def _run_engineer_llm(
     mode_block = ""
     if is_conflict_resolution and existing_pr_number is not None:
         conflict_files = _gather_conflict_files(github, existing_pr_number, base_branch)
+        read_in_full |= _shown_in_full(conflict_files)
         marker_block = (
             "\n\n".join(
                 f"### `{path}` (has merge conflict markers)\n```\n{content}\n```"
@@ -2502,7 +2653,7 @@ def _run_engineer_llm(
         {context_block}
 
         ## Current source files (read these before you change any of them)
-        {source_block}
+        {source_block}{extra_block}
 
         ## Your task
         Implement {implementation_target}. The PR must satisfy the acceptance
@@ -2515,6 +2666,8 @@ def _run_engineer_llm(
           - Do NOT touch `.env*` (the forbidden-path filter rejects them anyway).
           - Stay within {MAX_FILES_PER_PR} files.
           - Each file is the COMPLETE post-change content (not a diff).
+          - Only change an existing file whose whole content is shown above.
+            A file marked "[... truncated]" is not shown whole: don't rewrite it.
           - A file you "update" must be the current content shown above with
             your change applied. Keep every existing public function and its
             signature, CLI flags and arguments, output format and encoding
@@ -2554,9 +2707,13 @@ def _run_engineer_llm(
         clear_attribution()
 
     pydantic_out = getattr(result, "pydantic", None)
-    if isinstance(pydantic_out, EngineerOutput):
-        return pydantic_out
-    return _parse_output_loose(str(result))
+    out = (
+        pydantic_out
+        if isinstance(pydantic_out, EngineerOutput)
+        else _parse_output_loose(str(result))
+    )
+    out.read_in_full = sorted(read_in_full)
+    return out
 
 
 def _parse_output_loose(text: str) -> EngineerOutput:
