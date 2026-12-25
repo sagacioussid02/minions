@@ -3192,10 +3192,22 @@ def worker(
         def _ask_owner(rec: Any, pr: Any, verdict: Any) -> None:
             # Beta design rule 4: a merge-ready PR left for the owner is a
             # question the sweep emails, reminds and shows in HQ.
-            from minions.questions.merge_ask import ensure_merge_ask, ready_for_owner
+            from minions.questions.merge_ask import (
+                READY_GATES,
+                ensure_merge_ask,
+                ready_for_owner,
+                withdraw_merge_asks,
+            )
             from minions.questions.store_factory import make_question_store
 
             if not ready_for_owner(verdict):
+                gates = {g.name: g for g in verdict.gates}
+                missing = [n for n in sorted(READY_GATES) if n not in gates or not gates[n].passed]
+                withdraw_merge_asks(
+                    rec,
+                    store=make_question_store(QUESTIONS_PATH),
+                    reason=f"the PR is no longer ready to merge ({', '.join(missing)})",
+                )
                 return
             failed = [g for g in verdict.failed if g.name not in ("ci", "reviewers_on_sha")]
             why = failed[0].detail if failed else None

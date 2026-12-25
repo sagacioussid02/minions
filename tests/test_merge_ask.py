@@ -144,3 +144,18 @@ def test_a_console_notifier_never_counts_as_telling_the_owner(monkeypatch: Any) 
     monkeypatch.setenv("MINIONS_NOTIFIER", "console")
     with pytest.raises(RuntimeError, match="nothing was delivered"):
         cli._send_to_tenant("11111111-1111-4111-8111-111111111111", "s", "b")
+
+
+def test_a_pr_that_stops_being_ready_loses_its_ask(tmp_path: Path) -> None:
+    from minions.questions.merge_ask import withdraw_merge_asks
+
+    store = QuestionStore(tmp_path / "q.json")
+    rec = _rec()
+    ask = ensure_merge_ask(rec, SimpleNamespace(head_sha="aaaa111", title="t"), store=store)
+    assert ask is not None
+
+    assert withdraw_merge_asks(rec, store=store, reason="no longer ready (reviewers_on_sha)") == 1
+    (q,) = store.list_all()
+    assert q.status is QuestionStatus.WITHDRAWN
+    assert "reviewers_on_sha" in (q.withdrawn_reason or "")
+    assert withdraw_merge_asks(rec, store=store, reason="again") == 0
