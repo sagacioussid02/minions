@@ -43,6 +43,14 @@ carrying:
   the sprint against its commitment. A below-floor close names the
   PO as the owner of the result — the record is the naming.
 
+**Derived only.** The lead record is the lead's memory, and it is
+assembled from records only: the floor record, the learning rows
+(#643), `sprint_review` answers, and post-merge check results
+(#634). The lead reads it; no run writes prose into it. Where a
+fact also lives in the learning rows, the learning rows are the
+writer and the lead record reads them — one writer per fact
+(red-team b.6).
+
 The record's run id is stable per sprint and per section, following
 the floor record's idempotence rule: an unchanged section writes
 nothing twice. Writers are the sweeps that already visit the sprint
@@ -148,6 +156,25 @@ already keys on that same signal. If consent lapses, expires, or is
 paused, the mandate's merge coverage lapses with it and merge asks
 resume — the mandate cannot outlive the consent it stands on.
 
+**Budget cap mechanics (red-team a.6).** The cap is spend-so-far
+this sprint from the cost log, checked at dispatch and at merge —
+not a plan-time fact (at plan time spend is $0 and the check would
+be trivially true, or, with no plan cost estimate anywhere, always
+unknown and never firing). Breaching the cap suspends the mandate
+for the rest of the sprint.
+
+**Expiry and basis freeze (red-team a.8).** The mandate inherits
+consent's 30-day expiry — stated plainly: when consent expires,
+auto-approval stops too, not only merges. The owner gets a
+reminder *before* expiry. The floor basis is frozen on the lead
+record at approval; a mid-sprint consent lapse is an exception
+entry on the lead record, not a silent re-basing of the sprint.
+
+**First-sprint owner hold (red-team a.9).** The mandate does NOT
+override `pilot_first_draft` / the first-draft owner hold. A
+project's first sprint still waits on the owner; nobody should
+expect the pilot's first sprint to run hands-off.
+
 **Fail-closed, everywhere.** Following `permit.may()`'s founding
 rule — a missing record reads as the strictest settings — an absent,
 unreadable, disabled, or paused mandate grants nothing, and every
@@ -186,6 +213,39 @@ not grow a second one:
 - A plan the owner must see is not delayed by the mandate: it files
   for owner approval through the same Decision flow as today.
 
+**The lead's I/O contract (red-team 1).** This seam is where the
+contract binds: the lead's only inputs are the floor record and
+the KPI delta; its only outputs are orders, replans, and
+floor-waiver proposals. The lead may read value signals but never
+scores value — value is owner thumbs plus post-merge checks
+staying green.
+
+**Plan-time risk floor (red-team a.7).** `plan_max_risk` is not
+the planner's word alone. A floor is computed from the order's
+recorded files — a protected path or more than 2 directories means
+at least medium — and the effective risk is the max of the stated
+risk and that floor.
+
+**`floor_committed` vs the consent cap (red-team a.4).**
+`floor_committed` counts only orders whose effective risk is at or
+below the consent risk cap. The mandate controls show the cap
+plainly, e.g. "your merge consent covers low only; medium PRs will
+still ask" — a mandate must not auto-approve a feature plan whose
+PRs the consent then cannot merge.
+
+**KPI rule route (red-team a.5).** Planning gains a
+`kpi_responses` route like `feedback_responses`: an off-target KPI
+may be answered by an explicit PO response, not only by an item
+naming it. The executability gate rejects a KPI tag on an order
+whose files can't affect that KPI (a CI KPI on an order with no
+workflow or test files). The PE can mark a KPI not crew-actionable.
+
+**Approval stamp placement (red-team a.10).** The auto-approval
+stamp must not render in the engineer prompt's "owner's approval
+note" slot — the engineer must not be told the PO's words are the
+owner's. That slot renders "(none: approved under your mandate)"
+and the stamp lives on the Decision Record and the lead record.
+
 ## D6. Exceptions only: what reaches the owner in mandate mode
 
 In mandate mode the owner's surfaces carry exceptions, not routine
@@ -220,6 +280,26 @@ must decide — not as a new routine channel; a sprint that generates
 many of them is a mandate that should be paused, and the lead record
 shows the count.
 
+**Auto-revocation (red-team 1).** The mandate suspends
+automatically on any of: a post-merge check failure, an API-guard
+or NOT violation, or a thumbs-down repair. The project drops back
+to owner merges until the owner re-grants. A grant without a
+revocation trigger runs day and night after one bad outcome; this
+is the trigger.
+
+**Notifications (red-team b.2).** The routine approval
+notification is suppressed under a mandate; exception
+notifications still go out.
+
+**Throttled planning (red-team b.7).** A planning skip with
+`status="throttled"` on a mandate project is a lead-record
+exception entry.
+
+**Owner note on auto-approved plans (red-team b.1).** HQ gains a
+note field on auto-approved plans: the owner can still write into
+a running sprint. The note narrows scope only and binds like
+#601's approval note.
+
 **Kill switch.** Pausing the mandate (or the consent under it)
 stops all mandate behaviour at the next check: no new auto-approval,
 no merge-ask suppression. Work already auto-approved is not
@@ -244,3 +324,46 @@ the mandate; if the pilot teaches that they should interact, that
 is a later change with its own spec. Phase B builds start only
 after Sidd has the proposal's impact inventory and Claude's
 red-team of this change (see tasks.md).
+
+## D8. Holds, conflicts, and limbo: the mandate gaps (red-team 2a)
+
+**Holds visibility (a.2).** Holds surface today as GitHub labels
+(assertion guard, NOT, parked repairs, terminal
+changes-requested), invisible in HQ. Every hold on a
+mandate-covered PR SHALL become a `mandate_exception` or
+lead-record entry naming the gate. A hold with no HQ entry is a
+stuck PR nobody sees.
+
+**Withdrawn-ask limbo (a.3).** A covered PR that is green on all
+deterministic gates but unmerged after **one sprint day**
+re-files its merge ask, and the lead record names the failing
+gate. (Window chosen: one sprint day, not N sweeps — a day is the
+unit the owner plans in, and sweeps vary in cadence.)
+
+**Merge conflicts (a.1).** Today a crew-resolved conflict on a
+small repo routes the PR to `owner_must_merge`
+(`scheduled/pr_owner_sweep.py`). Under a mandate, a crew-resolved
+conflict re-runs preflight + API guard + work-order checks on the
+new head and returns to the protocol; only a resolution failing
+those goes to the owner. The planner serializes orders that touch
+the same files: dispatch B only after A merges.
+
+## D9. Deterministic gates are the boundary; latency is measured (red-team 1)
+
+The deterministic gates ARE the boundary and stay: plan-time
+gates, API-surface guard, NOT/scope, work-order checks, assertion
+guard, secret scan, CI. What relaxes under a mandate is committee
+steps only: stacked LLM reviewers, per-item owner asks,
+review→repair hops across cron cycles.
+
+Latency: one engineer run carries an order dispatch → merge in a
+single session when consent is saved; crew review adds a repair
+round only when a deterministic gate or a person asks.
+Dispatch→merge time per order is measured on the floor record.
+
+## D10. Metrics on the lead record
+
+- **Headline metric: crew merges on user projects.**
+- **Owner touches per merged PR** on the lead record — every ask,
+  label, and hold counts — target ~0.
+- **Dispatch→merge time per order** (D9), on the floor record.

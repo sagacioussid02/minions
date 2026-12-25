@@ -15,7 +15,7 @@ from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import Manifest
 from minions.models.task import Task
 from minions.runs.store import RunStore
-from minions.sprint_audit.close import audit_closed_sprints, closed_by
+from minions.sprint_audit.close import approved_by_owner, audit_closed_sprints, closed_by
 from minions.sprint_audit.store import SprintAuditStore
 from minions.sprints.window import (
     DEFAULT_CADENCE_HOURS,
@@ -199,6 +199,65 @@ def test_closed_by_legacy_reasons_unchanged() -> None:
     assert closed_by(open_work, _never, True) == "next_plan_approved"
 
 
+# --- next_plan_approved early close: owner only while the window is open ----
+
+
+def test_closed_by_next_plan_owner_approved_closes_inside_the_window() -> None:
+    d = _decision()
+    open_work = [_task(d, "a", status="in_progress")]
+    assert (
+        closed_by(open_work, _never, True, window_open=True, later_plan_approved_by_owner=True)
+        == "next_plan_approved"
+    )
+
+
+def test_closed_by_next_plan_not_owner_approved_stays_open_inside_the_window() -> None:
+    d = _decision()
+    open_work = [_task(d, "a", status="in_progress")]
+    # A later plan approved by the PO / autopilot (not the owner) does not
+    # cut this sprint's window short.
+    assert (
+        closed_by(open_work, _never, True, window_open=True, later_plan_approved_by_owner=False)
+        is None
+    )
+    # The default (no owner approval recorded) is likewise not an early close.
+    assert closed_by(open_work, _never, True, window_open=True) is None
+
+
+def test_closed_by_next_plan_approver_irrelevant_once_the_window_ended() -> None:
+    d = _decision()
+    blocked = [_task(d, "a", status="blocked")]
+    # Window-ended closing is unchanged: next_plan_approved still wins over
+    # window_ended whoever approved the later plan.
+    assert (
+        closed_by(blocked, _never, True, window_open=False, later_plan_approved_by_owner=False)
+        == "next_plan_approved"
+    )
+    assert (
+        closed_by(blocked, _never, True, window_open=False, later_plan_approved_by_owner=True)
+        == "next_plan_approved"
+    )
+
+
+def test_approved_by_owner_reads_the_recorded_attribution() -> None:
+    # The owner's own approval path (operator CLI / HQ) records no crew marker.
+    assert approved_by_owner(_decision()) is True
+    assert approved_by_owner(_decision(resolved_reason="looks good, ship it")) is True
+    # An explicit approver stamp decides outright: operator/owner only.
+    assert approved_by_owner(_decision(**{"approved_by": "operator"})) is True
+    assert approved_by_owner(_decision(**{"approved_by": "product_owner"})) is False
+    assert approved_by_owner(_decision(**{"answered_by": "autopilot"})) is False
+    # Crew / autopilot approvals stamp a machinery reason, never the owner's.
+    assert approved_by_owner(_decision(resolved_reason="auto-approved by PR review loop")) is False
+    assert (
+        approved_by_owner(
+            _decision(resolved_reason="started by the crew: low-risk, checkable work (crew:auto)")
+        )
+        is False
+    )
+    assert approved_by_owner(_decision(resolved_reason="autonomous: low-risk conflict")) is False
+
+
 # --- close_if_done with a window ---------------------------------------------
 
 
@@ -264,3 +323,43 @@ def test_audit_leaves_a_blocked_sprint_open_inside_its_window(tmp_path: Path) ->
         window_for=lambda _d: open_window,
     )
     assert out == []
+
+
+def _open_window() -> SprintWindow:
+    now = datetime.now(tz=UTC)
+    return SprintWindow(start=now, end=now + timedelta(hours=10))
+
+
+def _next_plan_sweep(tmp_path: Path, later: Decision) -> list[Any]:
+    """Sprint 1 (work still running) + a later approved sprint-2 plan, both
+    inside their windows; returns the audits written."""
+    d1 = _decision()
+    tasks = {
+        d1.id: [_task(d1, "a", status="in_progress")],
+        later.id: [_task(later, "b", status="queued")],
+    }
+    return audit_closed_sprints(
+        decisions=[d1, later],
+        tasks_for=lambda d: tasks[d.id],
+        github_for=lambda _d: _GH(),
+        audit_store=SprintAuditStore(tmp_path / "a.json"),
+        window_for=lambda _d: _open_window(),
+    )
+
+
+def test_audit_owner_approved_next_plan_closes_inside_the_window(tmp_path: Path) -> None:
+    later = _decision(sprint_number=2)  # owner approval path: no crew marker
+    out = _next_plan_sweep(tmp_path, later)
+    assert [(a.sprint_number, a.closed_by) for a in out] == [(1, "next_plan_approved")]
+
+
+def test_audit_autopilot_approved_next_plan_does_not_close_inside_the_window(
+    tmp_path: Path,
+) -> None:
+    later = _decision(sprint_number=2, resolved_reason="auto-approved by PR review loop")
+    assert _next_plan_sweep(tmp_path, later) == []
+
+
+def test_audit_po_approved_next_plan_does_not_close_inside_the_window(tmp_path: Path) -> None:
+    later = _decision(sprint_number=2, **{"approved_by": "product_owner"})
+    assert _next_plan_sweep(tmp_path, later) == []

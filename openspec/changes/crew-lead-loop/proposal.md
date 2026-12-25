@@ -97,6 +97,42 @@ accountability and the authority, not a role.
   check failures. A pause on the mandate suspends it at the next
   check; everything falls back to the project's underlying postures.
   Outside mandate mode, nothing changes.
+- **The lead's memory is derived only (red-team 1).** The lead
+  record is assembled from records — the floor record, the learning
+  rows (#643), `sprint_review` answers, and post-merge check
+  results (#634). The lead reads that memory; it never writes prose
+  into it. A lead that writes its own memory would rebuild the
+  fabricated-evidence problem inside the crew.
+- **The lead's I/O contract (red-team 1).** The lead's only inputs
+  are the floor record and the KPI delta. Its only outputs are
+  orders, replans, and floor-waiver *proposals*. The lead may read
+  value signals but never scores value: value is owner thumbs
+  (`sprint_review`) plus post-merge checks staying green.
+- **The mandate revokes itself (red-team 1).** The mandate suspends
+  automatically on any of: a post-merge check failure, an
+  API-guard or NOT violation, or a thumbs-down repair. The project
+  drops back to owner merges until the owner re-grants.
+- **Deterministic gates ARE the boundary (red-team 1, explicit).**
+  The plan-time gates, the API-surface guard, NOT/scope, the
+  work-order checks, the assertion guard, the secret scan, and CI
+  stay — they are the boundary. What relaxes under a mandate is
+  committee steps only: stacked LLM reviewers, per-item owner asks,
+  and review→repair hops across cron cycles.
+- **Latency (red-team 1).** One engineer run carries an order from
+  dispatch to merge in a single session when consent is saved; crew
+  review adds a repair round only when a deterministic gate or a
+  person asks. Dispatch→merge time per order is measured on the
+  floor record.
+- **Headline metric.** Crew merges on user projects. (It was 0 for
+  ts-tally before #650; that number is the test of whether this
+  initiative landed.) The lead record also carries owner touches
+  per merged PR — every ask, label, and hold counts — target ~0.
+
+**Phase B precondition (met).** Phase B builds do not start until
+the floor holes Claude's red-teams named are fixed. They are, all
+merged Dec 25, 2026: replan check-dropping #659, waiver explicit
+choice #657, floor record counts #660, merged-needs-checks #661,
+owner-only next-plan close #658.
 
 ## Impact inventory
 
@@ -221,6 +257,49 @@ its replacement named.*
     exceptions are record entries the owner reads). Owner-only:
     never PO-judged, never deadline-defaulted, like `merge_pr` and
     `floor_waiver`. No existing kind is removed or repurposed.
+
+### Added by Claude's red-teams (Dec 25, 2026) — items 19–25
+
+19. **The owner's approval-note channel is removed under a
+    mandate (b.1).** #601 made the approval note binding — the
+    engineer prompt says it wins over the plan text — and under a
+    mandate nobody writes one; the owner's only channel into a
+    running sprint would become `sprint_review`, which arrives
+    after the sprint. *Replacement:* an HQ note field on
+    auto-approved plans. The note narrows scope only and binds
+    like #601's approval note.
+20. **The approval notification (b.2) — suppressed under a
+    mandate.** Auto-approval today still fires the approval
+    notification (`resolve(..., notifier=notifier)`). **Decision:
+    the mandate suppresses the routine approval notification;
+    exception notifications still go out.** Stated here so the
+    suppression is a listed change, not a side effect.
+21. **Holds and conflicts as owner merges (b.3).** Holds (a.2) and
+    merge conflicts (a.1) that today become owner merges are
+    touched behaviour and are listed here: under a mandate they
+    route through the exception/conflict protocol in design D6/D8
+    instead of silently becoming the owner's work.
+22. **`waiting_on_owner` / "ready for you to merge" display
+    (b.4).** Once asks are suppressed, covered PRs drop out of
+    HQ's "ready for you to merge" line (#622) and out of
+    `waiting_on_owner`. Floor accounting needs no change, but its
+    HQ display reads differently; that display change is part of
+    this change.
+23. **Consent renewal is mandate renewal (b.5).** Item 14's
+    "consent flow untouched" stands mechanically, but in effect
+    the consent's 30-day expiry now turns off plan auto-approval
+    too, not only merges. The mandate inherits consent's 30-day
+    expiry; a pre-expiry owner reminder is required (design D4).
+24. **Lead record vs learning rows: one writer per fact (b.6).**
+    Replans and outcomes are not written into both. The learning
+    rows (#643) own learned facts; the lead record owns the
+    sprint's commitment, decisions, and exceptions, and reads the
+    learning rows where it needs them. One writer per fact; the
+    other reads.
+25. **Budget-throttle planning skips surface as exceptions
+    (b.7).** A mandate project's planning skipped as throttled
+    (`status="throttled"`, at 80%+ of budget) is a lead-record
+    exception entry, not a silent skip.
 
 ## Out of scope
 

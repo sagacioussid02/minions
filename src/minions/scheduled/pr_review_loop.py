@@ -1416,6 +1416,18 @@ def _record_requirements(
         record.shadow_would_block = req.shadow_would_block(reqs)
 
 
+def held_pr(held: set[str], record: EngineerRunRecord) -> bool:
+    """A live question about this PR itself holds its crew merge.
+
+    Unlike ``_held``, a question about the PR's whole decision (a sprint)
+    does not: Dec 25, go-tally #3 passed every gate and sat unmerged because
+    the engineer had been stopped on another task of the same sprint, and
+    that question's own default says "other work goes on"."""
+    from minions.questions.ask import blocks_pr
+
+    return bool(record.pr_url and blocks_pr(record.pr_url) in held)
+
+
 def _held(held: set[str], record: EngineerRunRecord) -> bool:
     from minions.questions.ask import blocks_decision, blocks_pr
 
