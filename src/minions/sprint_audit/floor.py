@@ -28,8 +28,9 @@ readiness, never for it.
 
 The sweep half (``evaluate_floors``) runs in the sprint-audit/close sweep:
 every sprint that closes and every in-window sprint gets one
-``sprint_floor`` activity record per verdict (run id stable per sprint +
-verdict, so an unchanged verdict writes nothing twice). A sprint that
+``sprint_floor`` activity record per verdict and counts (run id stable
+per sprint + verdict + counts, so an unchanged floor writes nothing
+twice but changed counts always write a fresh record). A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
 (D3); only the owner's own explicit ``Waive`` choice on it waives the
 floor — free text alone never does (``questions/floor_waiver.py``).
@@ -267,10 +268,20 @@ def compute_floor(
     )
 
 
-def run_id_for(decision_id: object, verdict: str) -> str:
-    """One floor record per sprint and verdict (the launch close pattern):
-    an unchanged verdict writes nothing twice."""
-    return f"sprint-floor-{decision_id}-{verdict}"
+def run_id_for(decision_id: object, result: FloorResult) -> str:
+    """One floor record per sprint, verdict AND counts.
+
+    The counts ride in the id: while the verdict is unchanged but the
+    counts move (the owner merges one of two ready PRs), a fresh record
+    is written instead of the stale one standing; and a verdict that
+    flips away and back (met → below_floor → met) writes a fresh record
+    for the second ``met`` whenever the counts differ from the first.
+    A record with identical verdict and counts keeps the same id, so an
+    unchanged floor still writes nothing twice."""
+    return (
+        f"sprint-floor-{decision_id}-{result.verdict}"
+        f"-{result.crew_ready}-{result.merged}-{result.target}"
+    )
 
 
 def floor_entry(
@@ -298,7 +309,7 @@ def floor_entry(
     return ActivityEntry(
         timestamp=now or datetime.now(tz=UTC),
         event=EVENT,
-        run_id=run_id_for(decision_id, result.verdict),
+        run_id=run_id_for(decision_id, result),
         crew="sprint_audit",
         project=project,
         decision_id=str(decision_id),
@@ -403,7 +414,7 @@ def evaluate_floors(
     visits (the same candidates as the sprint audit). Never raises: a
     floor failure must not fail the sweep.
 
-    Writes one ``sprint_floor`` record per (sprint, verdict); for a
+    Writes one ``sprint_floor`` record per (sprint, verdict, counts); for a
     sprint closing below floor, files the one ``floor_waiver`` question;
     and for every closed sprint, files the one ``sprint_review`` owner
     ask (D5) listing its shipped orders.
