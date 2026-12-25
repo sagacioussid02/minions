@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from minions.crews.engineer import EngineerResult
 from minions.crews.skip_reasons import classify_engineer_skip
+from minions.crews.suite_counts import SuiteCounts
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,13 @@ class EngineerRunRecord(BaseModel):
     # dropped as inapplicable to the project), rendered one per line.
     # Empty for runs that predate the field.
     preflight_adjustments: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 5 (D5): suite counts from the run's
+    # preflight — base (unpatched tree) and head (patched tree). Either
+    # may be None: unrecorded (no parseable summary, or the head counts
+    # never parsed so no base pass was attempted). The merge recheck
+    # (task 6) reads these; missing counts are a no-op there.
+    suite_counts_base: SuiteCounts | None = None
+    suite_counts_head: SuiteCounts | None = None
     # engineer-loop D1: the self-verification of the PR at this head SHA.
     verified_head_sha: str | None = None
     verification_ok: bool | None = None
@@ -320,6 +328,8 @@ class EngineerRunStore:
             owner_agent_id=owner,
             pr_url_unverified=check_pr_url(result, project=project, repo=repo),
             preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
+            suite_counts_base=getattr(result, "suite_counts_base", None),
+            suite_counts_head=getattr(result, "suite_counts_head", None),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

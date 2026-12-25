@@ -43,6 +43,7 @@ from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.api_surface import ApiSurfaceDiff
 from minions.crews.skip_reasons import UNREAD_FILE
+from minions.crews.suite_counts import SuiteCounts
 from minions.github.client import GitHubClient, GitHubError
 from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
@@ -190,6 +191,13 @@ class EngineerResult(BaseModel):
     # lines, beside work_order_checks. An "unknown" entry is recorded
     # here and never counts as a pass; empty when the check never ran.
     base_test_checks: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 5 (D5): suite counts parsed from the
+    # preflight test step — head counts from the patched tree's run,
+    # base counts from one counts-only run on the unpatched base tree
+    # (attempted only when the head counts parsed). Either may be None:
+    # unrecorded, never zero and never a verified pass.
+    suite_counts_base: SuiteCounts | None = None
+    suite_counts_head: SuiteCounts | None = None
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -330,6 +338,12 @@ def _run_preflight_gate(
         # own claims about its gates.
         "steps": [],
         "tested_sha": None,
+        # Suite counts (pr-claims-verification task 5, D5): head parsed
+        # from the most recent gate run's test step; base from one
+        # counts-only pass over the unpatched tree, attempted only when
+        # the head counts parsed. None = unrecorded.
+        "suite_counts_head": None,
+        "suite_counts_base": None,
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
@@ -366,6 +380,21 @@ def _run_preflight_gate(
     adjustments_seen: list[str] = [a.describe() for a in profile.adjustments]
     state["adjustments"] = adjustments_seen
 
+    # Suite counts, base side (task 5): one counts-only pass over the
+    # unpatched base tree, attempted at most once per gate run and only
+    # when the head counts parsed — an unparseable head summary means
+    # no base pass is attempted at all.
+    base_counts_attempted = False
+
+    def _ensure_base_counts() -> None:
+        nonlocal base_counts_attempted
+        if base_counts_attempted or state["suite_counts_head"] is None:
+            return
+        base_counts_attempted = True
+        state["suite_counts_base"] = _run_base_suite_counts(
+            manifest=manifest, repo_clone=repo_clone, config=config
+        )
+
     def _persist(report_adjustments: list) -> None:
         for adjustment in report_adjustments:
             with suppress(Exception):
@@ -394,9 +423,21 @@ def _run_preflight_gate(
             state["steps"] = [
                 {"step": s.step, "command": s.command, "ok": s.ok} for s in report.steps
             ]
+            # Head suite counts from this attempt's test step (task 5):
+            # the most recent gate run is the head that would be pushed,
+            # so its counts replace any earlier attempt's.
+            from minions.crews.suite_counts import parse_suite_counts
+
+            test_step = next((s for s in report.steps if s.step == "test"), None)
+            state["suite_counts_head"] = (
+                parse_suite_counts(f"{test_step.stdout_tail}\n{test_step.stderr_tail}")
+                if test_step is not None
+                else None
+            )
             if report.ok:
                 state["ok"] = True
                 state["retries"] = attempts
+                _ensure_base_counts()
                 return files, state, None
 
             failed = report.failed_step
@@ -408,6 +449,7 @@ def _run_preflight_gate(
         if api_key is None:
             state["ok"] = False
             state["retries"] = attempts
+            _ensure_base_counts()
             if pending_rejected:
                 return (
                     files,
@@ -428,6 +470,7 @@ def _run_preflight_gate(
         if attempts >= MAX_PREFLIGHT_CORRECTIONS:
             state["ok"] = False
             state["retries"] = attempts
+            _ensure_base_counts()
             if pending_rejected:
                 return (
                     files,
@@ -469,9 +512,59 @@ def _run_preflight_gate(
             continue
         if not retry_allowed:
             state["ok"] = False
+            _ensure_base_counts()
             return files, state, "preflight retry produced no allowed files"
         files = retry_allowed
         pending_rejected = []
+
+
+# ---------------------------------------------------------------------------
+# Suite counts, base side (pr-claims-verification task 5, design D5)
+# ---------------------------------------------------------------------------
+
+
+def _run_base_suite_counts(
+    *,
+    manifest: Manifest,
+    repo_clone: Any,
+    config: Any,
+) -> SuiteCounts | None:
+    """One counts-only test step run on the unpatched base tree.
+
+    ``repo_clone`` is the working tree the preflight gate resolved at
+    the base ref — preflight applies the run's patches only to its own
+    scratch copy, so this tree is still unpatched. The profile's test
+    step runs once on a scratch copy of it, under preflight's timeout
+    and network posture, and its output is parsed with the same parser
+    as the head counts. Any failure to make the run (no test step,
+    disabled config, tool error) returns None: base counts unrecorded,
+    never invented.
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from minions.crews.suite_counts import parse_suite_counts
+    from minions.preflight.runner import _populate_scratch, _run_step
+
+    if not getattr(config, "enabled", False) or not getattr(config, "test", None):
+        return None
+    scratch = Path(tempfile.mkdtemp(prefix="minions-base-counts-"))
+    try:
+        _populate_scratch(repo_clone, scratch)
+        result = _run_step(
+            step="test",
+            command=config.test,
+            scratch=scratch,
+            timeout=config.timeout_seconds,
+            network=config.network,
+        )
+        return parse_suite_counts(f"{result.stdout_tail}\n{result.stderr_tail}")
+    except Exception:  # noqa: BLE001 — an unmade run is unrecorded, not a crash
+        logger.warning("suite-counts base pass failed", exc_info=True)
+        return None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1877,6 +1970,8 @@ def run_engineer_crew(
         "adjustments": [],
         "steps": [],
         "tested_sha": None,
+        "suite_counts_head": None,
+        "suite_counts_base": None,
     }
     if (
         not dry_run
@@ -1919,6 +2014,8 @@ def run_engineer_crew(
                 preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
+                suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
+                suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
 
     # Public-API guard (#427): the final change set's exported surface
@@ -1964,6 +2061,8 @@ def run_engineer_crew(
                 preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
+                suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
+                suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
 
     # In-place mode: caller supplied an existing branch (typically from
@@ -2300,6 +2399,8 @@ def _run_engineer_live_path(
                     skip_reason_code="repair_head_moved",
                     dry_run=False,
                     base_test_checks=_base_test_lines(base_test_result),
+                    suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
+                    suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
                 )
         else:
             for f in allowed_files:
@@ -2487,6 +2588,8 @@ def _run_engineer_live_path(
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
         base_test_checks=_base_test_lines(base_test_result),
+        suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
+        suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
     )
 
 
