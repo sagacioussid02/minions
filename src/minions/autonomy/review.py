@@ -48,18 +48,26 @@ def deleted_test_files(files: Any) -> list[str]:
     A deletion is only visible here, in the PR's file list: an entry
     with status ``removed`` whose path is a test path or a test config
     file (claims task 2, design D2 — test config counted per the
-    red-team adaptation in ``api_surface.is_test_related_path``).
-    Removed non-test, non-config files are not findings.
+    red-team adaptation in ``api_surface.is_test_related_path``), or a
+    ``renamed`` entry whose source is a test path and whose destination
+    is not. Removed non-test, non-config files are not findings.
     """
     if not files:
         return []
     out: list[str] = []
     for f in files:
-        if str(f.get("status", "")) != "removed":
-            continue
-        path = str(f.get("filename", ""))
-        if path and is_test_related_path(path):
-            out.append(f"test file deleted: {path}")
+        status = str(f.get("status", ""))
+        if status == "removed":
+            path = str(f.get("filename", ""))
+            if path and is_test_related_path(path):
+                out.append(f"test file deleted: {path}")
+        elif status == "renamed":
+            # Renaming a test file to a non-test path deletes the test file
+            # just as surely as removing it (audit Finding 1 semantics).
+            prev = str(f.get("previous_filename") or "")
+            path = str(f.get("filename", ""))
+            if prev and is_test_related_path(prev) and not is_test_related_path(path):
+                out.append(f"test file deleted: {prev} (renamed to {path})")
     return out
 
 

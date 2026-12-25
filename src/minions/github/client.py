@@ -1110,7 +1110,9 @@ class GitHubClient:
         return "success", None
 
     def list_pull_request_files(self, number: int, *, per_page: int = 30) -> list[dict[str, Any]]:
-        """Return PR files: filename, status, additions, deletions, patch (when present).
+        """Return PR files: filename, status, additions, deletions, patch (when
+        present), and previous_filename for a rename (the source path — the
+        autonomy gates check it as well as the destination).
 
         GitHub caps per_page at 100 and excludes patches over 5MB. This is good
         enough for an audit pass — large PRs get summarized, not whole-diffed.
@@ -1125,6 +1127,7 @@ class GitHubClient:
             out.append(
                 {
                     "filename": f.get("filename", ""),
+                    "previous_filename": f.get("previous_filename"),
                     "status": f.get("status", ""),
                     "additions": int(f.get("additions", 0) or 0),
                     "deletions": int(f.get("deletions", 0) or 0),
