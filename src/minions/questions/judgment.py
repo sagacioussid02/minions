@@ -696,8 +696,14 @@ def hold_cto(
 def apply_result(
     q: QuestionRecord, result: MeetingResult, *, now: datetime, run_id: str,
     owner_deadline: timedelta, runs: object | None = None,
+    record_decision: Callable[[Any], Any] | None = None,
 ) -> None:  # fmt: skip
-    """Write the meeting's outcome onto the question (D1 fields)."""
+    """Write the meeting's outcome onto the question (D1 fields).
+
+    When the meeting decides, the ruling path emits its structured
+    decision for the sprint's lead record (crew-lead-loop D18) through
+    ``record_decision`` when the caller wires one; a recorder failure
+    never undoes the ruling."""
     q.meeting_run_id = run_id
     q.meeting_at = now
     q.meeting_cost_usd = round(result.cost_usd, 4)
@@ -729,6 +735,13 @@ def apply_result(
         # PR 5 task 4: freeze the approval revision at decision time.
         q.approval_stale_reason = None
         capture_approval_revision(q, runs=runs)
+        if record_decision is not None:
+            try:
+                from minions.sprint_audit.lead import lead_decision_for_ruling
+
+                record_decision(lead_decision_for_ruling(question=q))
+            except Exception:  # noqa: BLE001 - the lead record never blocks a ruling
+                logger.warning("lead decision record failed for question %s", q.id, exc_info=True)
         return
     # Back to the owner with a fresh clock: reminders at 24 h and 72 h, then
     # dropped (D5). The CTO already looked for a lower-risk step.
@@ -808,6 +821,10 @@ class JudgmentDeps:
     # PR 5 task 4: the engineer-run store, so a crew decision captures
     # the approval revision against the PR's state at decision time.
     runs_for: Callable[[QuestionRecord], object | None] = lambda _q: None
+    # crew-lead-loop task 1: emit the ruling onto the sprint's lead
+    # record (structured decision, D18). None = not wired; the lead
+    # sweep still derives the ruling from the question record itself.
+    record_lead_decision: Callable[[Any], Any] | None = None
 
 
 class WaitForBudgetError(RuntimeError):
@@ -860,6 +877,7 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
         run_id=run_id,
         owner_deadline=deps.owner_deadline,
         runs=deps.runs_for(q),
+        record_decision=deps.record_lead_decision,
     )
     deps.save(q)
     if result.turns:

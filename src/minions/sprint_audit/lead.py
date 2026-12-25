@@ -1,0 +1,691 @@
+"""The crew-lead record (crew-lead-loop task 1, design D1 + D18).
+
+One activity record, event ``sprint_lead``, per (project, sprint): the
+PO's accountable account of the sprint, in the floor record's shape
+(``sprint_audit/floor.py``) — a pure builder over records, written by
+the same sweeps that write ``sprint_floor``, displayed by HQ, never
+recomputed web-side.
+
+**Derived only (red-team 1).** The record is assembled from records
+only: the floor record (status counts are COPIED from the latest
+``sprint_floor`` record, never recomputed, so the two records can
+never disagree), the sprint's tasks and questions (replans and PO
+judgment rulings are read off the records those paths already write),
+the close report's KPI deltas (the sprint audit's ``kpi_changes``),
+``sprint_review`` state, post-merge check outcomes (already folded
+into the floor counts by the floor computation) and the sprint-close
+learning rows (#643). No run writes prose into it. One writer per
+fact: learning rows own learned facts (the lead record carries their
+facts by reference, as the rows the close sweep wrote for this
+sprint's orders); the lead record owns commitment, decisions and the
+close assessment.
+
+**Decisions are structured entries with provenance (D18)**: kind,
+object (task / PR / question ids), the source records the decision
+rests on, and the actor. The deciding code paths also emit their
+decision directly — ``crews/replan.py`` on a successful replan and
+``questions/judgment.py`` when a ruling lands — as a
+``section="decision"`` entry through :func:`append_decision_entry`;
+the snapshot builder absorbs those entries into its decisions list
+(deduped by identity against the decisions it derives from the source
+records, so a decision appears exactly once however it arrived). The
+full event-versioning machinery is Phase B task 25 and is NOT built
+here.
+
+**Sections and idempotence** mirror the floor record's #665 rule: the
+snapshot is compared section by section (commitment, status,
+decisions, owner touches, close) against the sprint's LATEST lead
+snapshot; an unchanged snapshot writes nothing, and any section
+moving writes one fresh snapshot whose run id is the per-sprint
+sequence ``sprint-lead-{decision}-{n}`` (``n`` = the count of prior
+snapshots for the decision, 0-based). Decision entries have their own
+sequence: ``sprint-lead-{decision}-decision-{n}``.
+
+**Owner touches per merged PR**: for each PR in the floor record's
+merged list, the count of question records the sprint carries for
+that PR (owner asks of every kind — merge asks, crew questions,
+waiver/review asks for the sprint are counted on the sprint, not a
+PR). Holds and GitHub labels are NOT derivable from the records this
+sweep reads (label state lives on GitHub, not in a record), so they
+are not counted here; the count is questions only, and says so.
+
+**Close assessment** is a TEMPLATE rendered from the floor verdict
+and the KPI deltas (D18) — deterministic from the records, never
+authored prose. A below-floor close names the product owner as the
+owner of the result.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from minions.activity import ActivityEntry
+from minions.models.decision import DecisionStatus
+from minions.models.question import QuestionRecord, QuestionStatus
+from minions.sprint_audit.close import approved_by_owner
+from minions.sprint_audit.floor import FloorResult
+
+if TYPE_CHECKING:
+    from minions.models.decision import Decision
+    from minions.models.task import Task
+
+logger = logging.getLogger(__name__)
+
+EVENT = "sprint_lead"
+SECTION_SNAPSHOT = "snapshot"
+SECTION_DECISION = "decision"
+
+# The PO role name as records stamp it (judgment meetings land with
+# decided_by = "product_owner"; replans are the PO's path in crews/).
+PO_ACTOR = "product_owner"
+OWNER_ACTORS = frozenset({"operator", "owner"})
+
+
+# ---- structured decisions (D18) ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class LeadDecision:
+    """One structured decision on the lead record, with provenance."""
+
+    kind: str
+    object: dict[str, Any]
+    source_records: tuple[str, ...]
+    actor: str
+
+    @property
+    def identity(self) -> tuple[str, str, str]:
+        """Dedupe identity: kind + object + actor (source records are
+        provenance, not identity — the same decision re-derived from a
+        fuller record set is still the same decision)."""
+        return (self.kind, json.dumps(self.object, sort_keys=True), self.actor)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "object": self.object,
+            "source_records": list(self.source_records),
+            "actor": self.actor,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> LeadDecision | None:
+        if not isinstance(raw, dict):
+            return None
+        kind, actor = raw.get("kind"), raw.get("actor")
+        obj, sources = raw.get("object"), raw.get("source_records")
+        if not isinstance(kind, str) or not kind or not isinstance(actor, str) or not actor:
+            return None
+        return cls(
+            kind=kind,
+            object=dict(obj) if isinstance(obj, dict) else {},
+            source_records=tuple(str(s) for s in sources) if isinstance(sources, list) else (),
+            actor=actor,
+        )
+
+
+def lead_decision_for_replan(
+    *, original_task_id: str, replacement_task_id: str, project: str
+) -> LeadDecision:
+    """The decision the replan path (crews/replan.py, #645) emits when
+    it replaces a blocked order."""
+    return LeadDecision(
+        kind="replan",
+        object={
+            "original_task_id": original_task_id,
+            "replacement_task_id": replacement_task_id,
+        },
+        source_records=(f"task:{original_task_id}", f"task:{replacement_task_id}"),
+        actor=PO_ACTOR,
+    )
+
+
+def lead_decision_for_ruling(*, question: QuestionRecord) -> LeadDecision:
+    """The decision the PO judgment path (questions/judgment.py) emits
+    when its ruling lands on a question."""
+    actor = question.decided_by or question.answered_by or PO_ACTOR
+    return LeadDecision(
+        kind="ruling",
+        object={
+            "question_id": str(question.id),
+            "question_kind": question.kind,
+            **(
+                {"pr_number": question.related_pr_number}
+                if question.related_pr_number is not None
+                else {}
+            ),
+        },
+        source_records=(f"question:{question.id}",),
+        actor=str(actor),
+    )
+
+
+# ---- commitment ----------------------------------------------------------------
+
+
+def commitment_approver(decision: Decision) -> str | None:
+    """Who approved the sprint's plan, from the Decision's own records.
+
+    An explicit approver stamp in the payload extras wins (the owner's
+    stamps read ``owner``); the within-policy path's approval reason
+    (``resolve(..., reason="Within your settings: …")`` in
+    weekly_planning) reads ``within_policy``; an approved/executed
+    Decision the close audit attributes to the owner
+    (:func:`approved_by_owner`) reads ``owner``; any other
+    crew/autopilot approval reads ``crew_auto_approval``. A plan not
+    yet approved has no approver (None). A mandate approver (Phase B)
+    will land here as another reason marker when task 5 builds it."""
+    if decision.status not in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED):
+        return None
+    extra = decision.__pydantic_extra__ or {}
+    for key in ("approved_by", "resolved_by", "answered_by", "decided_by"):
+        who = extra.get(key)
+        if isinstance(who, str) and who.strip():
+            return "owner" if who.strip().lower() in OWNER_ACTORS else who.strip()
+    reason = (decision.resolved_reason or "").lower()
+    if "within your settings" in reason:
+        return "within_policy"
+    if approved_by_owner(decision):
+        return "owner"
+    return "crew_auto_approval"
+
+
+# ---- derivation from records ---------------------------------------------------
+
+
+def decisions_from_records(
+    *,
+    decision: Decision,
+    tasks: Sequence[Task],
+    questions: Sequence[QuestionRecord],
+    approver: str | None,
+) -> list[LeadDecision]:
+    """The sprint's decisions, derived from the records that hold them:
+    replans from the tasks' ``replan_of`` stamps, rulings from the
+    sprint's DECIDED questions, and the plan's auto-approval from the
+    Decision's approval attribution."""
+    out: list[LeadDecision] = []
+    if approver is not None and approver != "owner":
+        out.append(
+            LeadDecision(
+                kind="plan_auto_approval",
+                object={"decision_id": str(decision.id)},
+                source_records=(f"decision:{decision.id}",),
+                actor=approver,
+            )
+        )
+    for t in tasks:
+        original = t.payload.get("replan_of")
+        if original:
+            out.append(
+                lead_decision_for_replan(
+                    original_task_id=str(original),
+                    replacement_task_id=str(t.id),
+                    project=decision.project,
+                )
+            )
+    for q in questions:
+        if str(q.related_decision_id) != str(decision.id):
+            continue
+        if q.status is not QuestionStatus.DECIDED:
+            continue
+        actor = q.decided_by or q.answered_by or ""
+        if actor in OWNER_ACTORS:
+            continue  # the owner's own call is not a PO decision
+        out.append(lead_decision_for_ruling(question=q))
+    return out
+
+
+def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) -> dict[str, Any]:
+    """Owner touches per merged PR, from question records only.
+
+    Every question record the sprint carries for a merged PR counts
+    once (any kind, any live or settled status except withdrawn /
+    cancelled — a withdrawn ask reported an approval that no longer
+    holds). Holds and labels are not in these records and are not
+    counted (see the module docstring)."""
+    per_pr: dict[str, int] = {}
+    for pr in floor.merged_prs:
+        count = 0
+        for q in questions:
+            if q.related_pr_number is not None:
+                if q.related_pr_number != pr:
+                    continue
+            elif q.related_pr_url is None or f"/pull/{pr}" not in q.related_pr_url:
+                continue
+            if q.status in (QuestionStatus.WITHDRAWN, QuestionStatus.CANCELLED):
+                continue
+            count += 1
+        per_pr[str(pr)] = count
+    total = sum(per_pr.values())
+    return {
+        "total": total,
+        "per_pr": per_pr,
+        "per_merged_pr": (total / len(per_pr)) if per_pr else None,
+        "counted": "question_records",
+    }
+
+
+def sprint_review_state(*, decision: Decision, questions: Sequence[QuestionRecord]) -> str | None:
+    """The sprint's ``sprint_review`` state from its question record:
+    ``answered`` once the owner answered it, ``open`` while it stands,
+    None when no review ask exists for the sprint."""
+    for q in questions:
+        if q.kind != "sprint_review" or str(q.related_decision_id) != str(decision.id):
+            continue
+        return "answered" if q.status is QuestionStatus.ANSWERED else "open"
+    return None
+
+
+# ---- the close assessment template (D18) ---------------------------------------
+
+
+def _fmt_value(value: Any) -> str:
+    if value is None:
+        return "unmeasured"
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def render_close_assessment(
+    *,
+    sprint_number: int | None,
+    floor: FloorResult,
+    kpi_deltas: Sequence[dict[str, Any]],
+) -> str:
+    """The close assessment, rendered from the floor verdict + KPI
+    deltas only. Deterministic: the same records render the same text.
+    A below-floor close names the product owner as the owner of the
+    result."""
+    which = f"Sprint {sprint_number}" if sprint_number is not None else "The sprint"
+    basis_count = floor.merged if floor.basis == "merged" else floor.crew_ready
+    unit = "merged" if floor.basis == "merged" else "crew-ready"
+    verdict_text = {
+        "met": "met its delivery floor",
+        "below_floor": "closed below its delivery floor",
+        "waived": "closed below its delivery floor, waived by the owner",
+    }[floor.verdict]
+    text = (
+        f"{which} {verdict_text}: {basis_count} {unit} of a target of "
+        f"{floor.target} ({floor.crew_ready} ready, {floor.merged} merged, "
+        f"{floor.waiting_on_owner} waiting on the owner)."
+    )
+    if kpi_deltas:
+        bits = "; ".join(
+            f"{d.get('kpi')}: {_fmt_value(d.get('start'))} -> {_fmt_value(d.get('latest'))}"
+            for d in kpi_deltas
+        )
+        text += f" KPI deltas: {bits}."
+    else:
+        text += " No KPI deltas were recorded for its shipped orders."
+    if floor.verdict == "below_floor":
+        text += " The product owner owns this below-floor result."
+    if floor.verdict == "waived" and floor.waiver_reason:
+        text += f" Waiver reason: {floor.waiver_reason}"
+    return text
+
+
+# ---- the snapshot ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LeadSnapshot:
+    """One sprint's lead record, assembled from records only."""
+
+    commitment: dict[str, Any] | None
+    status: dict[str, Any]
+    decisions: tuple[LeadDecision, ...]
+    owner_touches: dict[str, Any]
+    close_assessment: str | None
+    kpi_deltas: tuple[dict[str, Any], ...]
+    sprint_review: str | None
+    learning_facts: tuple[str, ...]
+
+    def sections(self) -> dict[str, Any]:
+        """The snapshot as stored sections (JSON-shaped)."""
+        return {
+            "commitment": self.commitment,
+            "status": self.status,
+            "decisions": [d.to_dict() for d in self.decisions],
+            "owner_touches": self.owner_touches,
+            "close_assessment": self.close_assessment,
+            "kpi_deltas": [dict(d) for d in self.kpi_deltas],
+            "sprint_review": self.sprint_review,
+            "learning_facts": list(self.learning_facts),
+        }
+
+
+def build_lead_snapshot(
+    *,
+    decision: Decision,
+    floor: FloorResult,
+    closed: bool,
+    tasks: Sequence[Task],
+    questions: Sequence[QuestionRecord],
+    kpi_deltas: Sequence[dict[str, Any]] = (),
+    learning_facts: Sequence[str] = (),
+    extra_decisions: Sequence[LeadDecision] = (),
+) -> LeadSnapshot:
+    """Assemble one sprint's lead record from records only. Pure.
+
+    ``floor`` is the sprint's floor result AS READ FROM its latest
+    ``sprint_floor`` record — the status section copies its counts
+    verbatim. ``extra_decisions`` are the structured decisions the
+    deciding code paths emitted directly (decision-section entries);
+    they join the derived decisions, deduped by identity."""
+    approver = commitment_approver(decision)
+    commitment = (
+        {"target": floor.target, "basis": floor.basis, "approver": approver}
+        if approver is not None
+        or decision.status in (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
+        else None
+    )
+    decisions: list[LeadDecision] = []
+    seen: set[tuple[str, str, str]] = set()
+    for d in (
+        *decisions_from_records(
+            decision=decision, tasks=tasks, questions=questions, approver=approver
+        ),
+        *extra_decisions,
+    ):
+        if d.identity not in seen:
+            seen.add(d.identity)
+            decisions.append(d)
+    decisions.sort(key=lambda d: (d.kind, d.identity[1], d.actor))
+    deltas = tuple(dict(d) for d in kpi_deltas) if closed else ()
+    return LeadSnapshot(
+        commitment=commitment,
+        status={
+            "crew_ready": floor.crew_ready,
+            "merged": floor.merged,
+            "waiting_on_owner": floor.waiting_on_owner,
+            "target": floor.target,
+            "basis": floor.basis,
+            "verdict": floor.verdict,
+            "closed": closed,
+        },
+        decisions=tuple(decisions),
+        owner_touches=owner_touches(floor=floor, questions=questions),
+        close_assessment=(
+            render_close_assessment(
+                sprint_number=decision.sprint_number, floor=floor, kpi_deltas=deltas
+            )
+            if closed
+            else None
+        ),
+        kpi_deltas=deltas,
+        sprint_review=sprint_review_state(decision=decision, questions=questions),
+        learning_facts=tuple(learning_facts),
+    )
+
+
+# ---- records: ids, tuples, entries ----------------------------------------------
+
+LeadTuple = tuple[Any, ...]
+
+
+def lead_tuple(snapshot: LeadSnapshot) -> LeadTuple:
+    """The per-section comparison tuple for a fresh snapshot: each
+    section contributes its own slot, so any one section moving —
+    commitment, status, decisions, touches, close — moves the tuple."""
+    s = snapshot.sections()
+    return (
+        json.dumps(s["commitment"], sort_keys=True),
+        json.dumps(s["status"], sort_keys=True),
+        json.dumps(s["decisions"], sort_keys=True),
+        json.dumps(s["owner_touches"], sort_keys=True),
+        s["close_assessment"],
+        json.dumps(s["kpi_deltas"], sort_keys=True),
+        s["sprint_review"],
+        json.dumps(s["learning_facts"]),
+    )
+
+
+def lead_tuple_of(entry: ActivityEntry) -> LeadTuple:
+    """The comparison tuple of a stored lead snapshot, from its extra."""
+    extra = entry.extra or {}
+    return (
+        json.dumps(extra.get("commitment"), sort_keys=True),
+        json.dumps(
+            {
+                k: extra.get(k)
+                for k in (
+                    "crew_ready",
+                    "merged",
+                    "waiting_on_owner",
+                    "target",
+                    "basis",
+                    "verdict",
+                    "closed",
+                )
+            },
+            sort_keys=True,
+        ),
+        json.dumps(extra.get("decisions") or [], sort_keys=True),
+        json.dumps(extra.get("owner_touches") or {}, sort_keys=True),
+        extra.get("close_assessment"),
+        json.dumps(extra.get("kpi_deltas") or [], sort_keys=True),
+        extra.get("sprint_review"),
+        json.dumps(extra.get("learning_facts") or []),
+    )
+
+
+def _status_from_sections(sections: dict[str, Any]) -> dict[str, Any]:
+    """The status slot of a sections dict, in stored-extra shape."""
+    status = sections["status"]
+    return {k: status[k] for k in (
+        "crew_ready", "merged", "waiting_on_owner", "target", "basis", "verdict", "closed"
+    )}  # fmt: skip
+
+
+def run_id_for(decision_id: object, sequence: int) -> str:
+    """The id of a sprint's ``sequence``-th lead snapshot (0-based)."""
+    return f"sprint-lead-{decision_id}-{sequence}"
+
+
+def decision_run_id_for(decision_id: object, sequence: int) -> str:
+    """The id of a sprint's ``sequence``-th emitted decision entry."""
+    return f"sprint-lead-{decision_id}-decision-{sequence}"
+
+
+def lead_entry(
+    snapshot: LeadSnapshot,
+    *,
+    tenant_id: str | None,
+    project: str,
+    decision_id: object,
+    sprint_number: int | None,
+    sequence: int,
+    now: datetime | None = None,
+) -> ActivityEntry:
+    sections = snapshot.sections()
+    extra: dict[str, Any] = {
+        "section": SECTION_SNAPSHOT,
+        "sprint_number": sprint_number,
+        "commitment": sections["commitment"],
+        **_status_from_sections(sections),
+        "decisions": sections["decisions"],
+        "owner_touches": sections["owner_touches"],
+        "kpi_deltas": sections["kpi_deltas"],
+        "sprint_review": sections["sprint_review"],
+        "learning_facts": sections["learning_facts"],
+    }
+    if sections["close_assessment"] is not None:
+        extra["close_assessment"] = sections["close_assessment"]
+    return ActivityEntry(
+        timestamp=now or datetime.now(tz=UTC),
+        event=EVENT,
+        run_id=run_id_for(decision_id, sequence),
+        crew="sprint_lead",
+        project=project,
+        decision_id=str(decision_id),
+        agents=("product_owner",),
+        tenant_id=tenant_id,
+        extra=extra,
+    )
+
+
+def snapshots_of(entries: Sequence[ActivityEntry]) -> list[ActivityEntry]:
+    return [e for e in entries if (e.extra or {}).get("section") == SECTION_SNAPSHOT]
+
+
+def decision_entries_of(entries: Sequence[ActivityEntry]) -> list[ActivityEntry]:
+    return [e for e in entries if (e.extra or {}).get("section") == SECTION_DECISION]
+
+
+def emitted_decisions(entries: Sequence[ActivityEntry]) -> list[LeadDecision]:
+    """The structured decisions carried by decision-section entries."""
+    out: list[LeadDecision] = []
+    for e in decision_entries_of(entries):
+        d = LeadDecision.from_dict((e.extra or {}).get("decision"))
+        if d is not None:
+            out.append(d)
+    return out
+
+
+def append_decision_entry(
+    *,
+    record: Callable[[ActivityEntry], Any],
+    history: Sequence[ActivityEntry],
+    tenant_id: str | None,
+    project: str,
+    decision_id: object,
+    sprint_number: int | None,
+    decision_event: LeadDecision,
+    now: datetime | None = None,
+) -> ActivityEntry | None:
+    """Emit one structured decision onto the sprint's lead record, from
+    the code path that made it (D18). Deduped: a decision whose
+    identity is already on the record — as an emitted entry or inside
+    the latest snapshot — writes nothing and returns None."""
+    known = {d.identity for d in emitted_decisions(list(history))}
+    snaps = snapshots_of(list(history))
+    if snaps:
+        for raw in (snaps[-1].extra or {}).get("decisions") or []:
+            d = LeadDecision.from_dict(raw)
+            if d is not None:
+                known.add(d.identity)
+    if decision_event.identity in known:
+        return None
+    entry = ActivityEntry(
+        timestamp=now or datetime.now(tz=UTC),
+        event=EVENT,
+        run_id=decision_run_id_for(decision_id, len(decision_entries_of(list(history)))),
+        crew="sprint_lead",
+        project=project,
+        decision_id=str(decision_id),
+        agents=("product_owner",),
+        tenant_id=tenant_id,
+        extra={
+            "section": SECTION_DECISION,
+            "sprint_number": sprint_number,
+            "decision": decision_event.to_dict(),
+        },
+    )
+    record(entry)
+    return entry
+
+
+# ---- reading the floor record back ------------------------------------------------
+
+
+def floor_result_from_entry(entry: ActivityEntry) -> FloorResult | None:
+    """A FloorResult read from a stored ``sprint_floor`` record — the
+    lead record's status source. The counts are the record's, copied;
+    nothing is recomputed. None when the record is malformed."""
+    extra = entry.extra or {}
+    try:
+        return FloorResult(
+            crew_ready=int(extra["crew_ready"]),
+            merged=int(extra["merged"]),
+            waiting_on_owner=int(extra["waiting_on_owner"]),
+            target=int(extra["target"]),
+            basis=extra["basis"],
+            verdict=extra["verdict"],
+            waiver_reason=extra.get("waiver_reason"),
+            ready_prs=tuple(int(n) for n in extra.get("ready_prs") or []),
+            merged_prs=tuple(int(n) for n in extra.get("merged_prs") or []),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+# ---- the sweep ---------------------------------------------------------------------
+
+
+def evaluate_leads(
+    *,
+    decisions: Iterable[Decision],
+    tasks_for: Callable[[Decision], Sequence[Task]],
+    floor_for: Callable[[Decision], FloorResult | None],
+    questions: Sequence[QuestionRecord],
+    is_closed: Callable[[Decision, Sequence[Task]], bool],
+    lead_history: Callable[[object], Sequence[ActivityEntry]] | None = None,
+    kpi_deltas_for: Callable[[Decision], Sequence[dict[str, Any]]] | None = None,
+    learning_facts_for: Callable[[Decision, Sequence[Task]], Sequence[str]] | None = None,
+    record: Callable[[ActivityEntry], Any],
+    now: datetime | None = None,
+) -> list[LeadSnapshot]:
+    """Write the lead record for every sprint the floor sweep visited
+    (the sprint audit's candidate set, with a floor record to copy).
+    Never raises: a lead failure must not fail the sweep.
+
+    A snapshot is written only when it differs from the sprint's
+    latest existing snapshot (see :func:`lead_tuple`); decision
+    entries emitted during this sweep join the history, like the
+    floor sweep's records. Returns the snapshots built, in candidate
+    order."""
+    from minions.sprint_audit.close import candidates
+
+    now = now or datetime.now(tz=UTC)
+    histories: dict[str, list[ActivityEntry]] = {}
+
+    def prior_for(decision_id: object) -> list[ActivityEntry]:
+        key = str(decision_id)
+        if key not in histories:
+            histories[key] = list(lead_history(decision_id)) if lead_history is not None else []
+        return histories[key]
+
+    out: list[LeadSnapshot] = []
+    for c in candidates(list(decisions)):
+        d = c.decision
+        try:
+            floor = floor_for(d)
+            if floor is None:
+                continue  # no floor record yet: the lead follows the floor
+            tasks = tasks_for(d)
+            closed = is_closed(d, tasks)
+            snapshot = build_lead_snapshot(
+                decision=d,
+                floor=floor,
+                closed=closed,
+                tasks=tasks,
+                questions=questions,
+                kpi_deltas=kpi_deltas_for(d) if closed and kpi_deltas_for is not None else (),
+                learning_facts=learning_facts_for(d, tasks) if learning_facts_for else (),
+                extra_decisions=emitted_decisions(prior_for(d.id)),
+            )
+            out.append(snapshot)
+            prior = snapshots_of(prior_for(d.id))
+            if not prior or lead_tuple_of(prior[-1]) != lead_tuple(snapshot):
+                entry = lead_entry(
+                    snapshot,
+                    tenant_id=d.tenant_id,
+                    project=d.project,
+                    decision_id=d.id,
+                    sprint_number=d.sprint_number,
+                    sequence=len(prior),
+                    now=now,
+                )
+                record(entry)
+                histories[str(d.id)] = [*prior_for(d.id), entry]
+        except Exception:  # noqa: BLE001 - a lead failure never fails the sweep
+            logger.warning("lead evaluation failed for sprint %s", d.id, exc_info=True)
+            continue
+    return out
