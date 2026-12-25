@@ -799,6 +799,12 @@ def _run_debate_planning_pipeline(
                   "estimated_effort": "m",
                   "suggested_owner_role": "engineer",
                   "origin": "crew",
+                  "files": ["src/tally.go"],
+                  "symbols": ["NetBalances"],
+                  "adds_symbols": ["FormatMoney"],
+                  "checks": ["exports FormatMoney", "test passes TestFormatMoney"],
+                  "not_paths": [],
+                  "not_symbols": ["NetBalances"],
                   "subtasks": []
                 }}
               ],
@@ -830,6 +836,18 @@ def _run_debate_planning_pipeline(
                 never mark an item "instruction" that the guidance does not
                 ask for.
               - estimated_effort must be one of xs, s, m, l, xl.
+              - Every executable item is a work order — populate its fields:
+                "files" lists the repo paths the item will change;
+                "symbols" lists the existing repo identifiers (functions,
+                exports, types) the item relies on; "adds_symbols" lists
+                the identifiers the item creates; "not_paths" and
+                "not_symbols" list what the item must not touch (paths it
+                must not change, symbols it must not remove or rename).
+              - "checks" is the item's DONE WHEN, written ONLY in this
+                fixed vocabulary, one string per check: "exports <Symbol>",
+                "test passes <TestName>", "file contains <path> <text>",
+                "base tests pass". Never write a check as free prose —
+                anything outside the vocabulary is dropped.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
               - Empty arrays are fine for sections with no real items.

@@ -235,6 +235,24 @@ def _create_task_for_item(
     # #178 D5: the planned files decide which P0/P1 tasks may run in parallel.
     if item.files:
         payload["files"] = list(item.files)
+    # work-orders-plan-gate D1: carry the full work order onto the Task in
+    # one read (files included), next to the existing payload["files"].
+    if (
+        item.files
+        or item.symbols
+        or item.adds_symbols
+        or item.checks
+        or item.not_paths
+        or item.not_symbols
+    ):
+        payload["work_order"] = {
+            "files": list(item.files),
+            "symbols": list(item.symbols),
+            "adds_symbols": list(item.adds_symbols),
+            "checks": [check.model_dump() for check in item.checks],
+            "not_paths": list(item.not_paths),
+            "not_symbols": list(item.not_symbols),
+        }
     wave = item.wave if item.wave is not None else parent_wave
     if wave is not None:
         payload["wave"] = wave
