@@ -214,3 +214,39 @@ def test_tenant_token_failure_falls_back_to_operator_chain(
         update={"tenant_id": "tenant-1"}
     )
     assert wt._resolve_token_safe(tenant_manifest) == "operator-token"
+
+
+def test_ref_checks_out_the_pr_branch_then_back_to_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-place repair verifies against the PR head, and the next default
+    resolve is back on the default branch's newest commit."""
+    upstream = tmp_path / "upstream"
+    _seed_upstream(upstream)
+    subprocess.run(["git", "-C", str(upstream), "checkout", "-q", "-b", "pr"], check=True)
+    (upstream / "PR.md").write_text("on the pr branch")
+    subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "pr"], check=True)
+    subprocess.run(["git", "-C", str(upstream), "checkout", "-q", "main"], check=True)
+
+    import minions.working_tree as wt
+
+    monkeypatch.setattr(wt, "_clone_url", lambda repo, token: f"file://{upstream}", raising=True)
+    m = _manifest(name="demo", path=None, repo="org/demo")
+    cache = tmp_path / "cache"
+
+    on_pr = resolve_working_tree(m, cache_dir=cache, token="fixture", ref="pr")
+    assert (on_pr / "PR.md").read_text() == "on the pr branch"
+    (on_pr / "LEFTOVER.md").write_text("written by a preflight")
+
+    (upstream / "MAIN.md").write_text("newer main")
+    subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "main"], check=True)
+
+    on_main = resolve_working_tree(m, cache_dir=cache, token="fixture")
+    assert not (on_main / "PR.md").exists()
+    assert (on_main / "MAIN.md").read_text() == "newer main"
+
+    again = resolve_working_tree(m, cache_dir=cache, token="fixture", ref="pr")
+    assert (again / "PR.md").exists()
+    assert not (again / "LEFTOVER.md").exists()

@@ -67,3 +67,37 @@ def test_keeps_unassigned_when_all_candidates_at_cap(tmp_path: Path, monkeypatch
     assert saved is not None
     assert saved.status == "unassigned"
     assert saved.owner_agent_id is None
+
+
+def test_tasks_in_review_do_not_count_toward_wip(tmp_path: Path) -> None:
+    """ts-tally, Dec 17-24: three PRs waiting on the owner held
+    engineer@ts-tally at its WIP cap of 3, so four unassigned tasks never
+    became queued. A task in review is built; it is not work in progress."""
+    store = TaskStore(tmp_path / "tasks.json")
+    for i in range(3):
+        t = _unassigned_task("Demo", f"shipped {i}")
+        t.owner_agent_id = "engineer@Demo"
+        t.status = "review"
+        store.save(t)
+    waiting = _unassigned_task("Demo", "next task")
+    store.save(waiting)
+
+    assert store.count_open_by_owner().get("engineer@Demo", 0) == 0
+    report = run_assign_backlog_tasks(task_store=store)
+
+    assert report.assigned == 1
+    saved = store.get(waiting.id)
+    assert saved is not None and saved.status == "queued"
+
+
+def test_assignment_can_be_limited_to_named_projects(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path / "tasks.json")
+    mine = _unassigned_task("Demo", "mine")
+    other = _unassigned_task("Other", "someone else's")
+    store.save(mine)
+    store.save(other)
+
+    run_assign_backlog_tasks(task_store=store, projects={"Demo"})
+
+    assert store.get(mine.id).status == "queued"  # type: ignore[union-attr]
+    assert store.get(other.id).status == "unassigned"  # type: ignore[union-attr]
