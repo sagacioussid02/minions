@@ -106,7 +106,13 @@ export function NeedsYouStrip({
 
       <Tile
         label="Questions for you"
-        tone={(data.questions?.highRisk ?? 0) > 0 ? "danger" : (data.questions?.total ?? 0) > 0 ? "attention" : "muted"}
+        tone={
+          (data.questions?.highRisk ?? 0) > 0
+            ? "danger"
+            : (data.questions?.total ?? 0) + (data.questions?.readyToMerge ?? 0) > 0
+              ? "attention"
+              : "muted"
+        }
       >
         {data.questions && questionsLine(data.questions) ? (
           <Link href={questionsHref} className="block hover:text-[var(--accent)]">
