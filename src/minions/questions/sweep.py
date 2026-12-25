@@ -271,7 +271,14 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
-                    and q.kind not in ("sprint_goal", "architecture", "merge_pr", "floor_waiver")
+                    and q.kind
+                    not in (
+                        "sprint_goal",
+                        "architecture",
+                        "merge_pr",
+                        "floor_waiver",
+                        "sprint_review",
+                    )
                     and waited < clocks.adopt_after
                 ):
                     continue
@@ -300,6 +307,7 @@ def run_question_sweep(
                 "sprint_goal",
                 "merge_pr",
                 "floor_waiver",
+                "sprint_review",
             )
             if q.decide_at is not None and now >= q.decide_at and not no_deadline_action:
                 if q.authority == "owner":
@@ -448,10 +456,11 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         q.authority = "owner"
         q.decide_at = None
         return
-    if q.kind == "floor_waiver":
-        # Delivery-floor D3: waiving a sprint's floor is the owner's act or
-        # it does not exist. Like merge_pr: no deadline, no PO judgment, no
-        # drop — asked at once and reminded until the owner answers.
+    if q.kind in ("floor_waiver", "sprint_review"):
+        # Delivery-floor D3/D5: waiving a sprint's floor and grading a
+        # sprint's shipped orders are the owner's acts or they do not
+        # exist. Like merge_pr: no deadline, no PO judgment, no drop —
+        # asked at once and reminded until the owner answers.
         q.status = QuestionStatus.ASKED
         q.asked_at = now
         q.nudges_sent = 0
