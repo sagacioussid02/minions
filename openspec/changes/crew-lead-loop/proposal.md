@@ -56,6 +56,17 @@ under an owner-set mandate, bounded authority. The manager keeps
 rituals; the tech lead keeps engineering quality. What is new is the
 accountability and the authority, not a role.
 
+## Amendment #2 — Dot's independent review (Dec 25, 2026)
+
+This change was amended a second time to fold in Dot's
+(ChatGPT's) independent review of #655 + #662 (Tasklane task
+927b0490, comment 487e70ae, Dec 25, 2026) — a review distinct from
+Claude's two red-teams, kept in Dot's priority order (P0 fencing
+and actual-diff scope first). The substance lands as design
+D11–D20 and tasks 17–28. Headline consequence: **Phase B is not
+release-ready until Dot's Phase B acceptance battery (design
+D20, task 28) passes.**
+
 ## What changes
 
 - **The PO owns the sprint outcome (Phase A).** A per-project,
@@ -127,6 +138,45 @@ accountability and the authority, not a role.
   ts-tally before #650; that number is the test of whether this
   initiative landed.) The lead record also carries owner touches
   per merged PR — every ask, label, and hold counts — target ~0.
+  **Amended (Dot P2):** the raw merge count never stands alone —
+  it is paired with claim-verified / post-merge-clean rate,
+  rollback/regression rate, owner value feedback,
+  time-to-first-meaningful-merge per tenant, and the
+  blocked/abandoned denominator, so splitting work into trivial
+  PRs cannot game it (design D19).
+
+- **Fencing (Dot P0, design D11).** A pause or auto-revocation is
+  a fence, not a note: every merge re-validates permit + consent +
+  mandate revision fresh, outstanding merge intents are
+  invalidated on pause/revocation, and already-running work has an
+  explicit policy. Acceptance tests cover a pause between the two
+  writes and just before the GitHub merge.
+- **Actual-diff scope (Dot P0, design D12).** Authorization is
+  checked against the *actual* diff paths at every PR head and at
+  merge, with risk recalculated on the actual diff. A new order
+  without structured scope/checks fails closed. An empty mandate
+  `scope_paths` is **not** a whole-repo grant — whole-repo must be
+  explicit. This supersedes the earlier D4 reading of empty scope.
+- **Atomic budget reservations (Dot P1, design D13).** Post-hoc
+  spend-so-far suspension is not a cap: each job atomically
+  reserves its expected maximum cost (including retries/repair),
+  with reconciliation, idempotent recovery, and fail-closed
+  behaviour when the cost source is unreadable.
+- **Limbo, async gates, frozen commitments, value gate, owner
+  note (Dot P1, designs D8/D14–D17).** The limbo rule names
+  non-gate stall causes instead of a phantom failing gate; session
+  vs async gates get pending/poll/timeout/resume semantics on an
+  immutable tested SHA with the retained reviewer gates named;
+  target + basis + grant revision freeze per sprint at approval;
+  the value gate separates acknowledgement from observed
+  remediation; an owner note is an execution barrier bound to an
+  immutable constraint revision.
+- **Lead record, inventory, metrics (Dot P2, designs D1/D18/D19,
+  inventory items 26–30).** Canonical structured decision events
+  with provenance resolve the derived-only vs authored-assessment
+  tension; the inventory states the removed pre-dispatch veto
+  plainly and covers alert delivery and always-visible audit
+  history; metrics are paired as above.
 
 **Phase B precondition (met).** Phase B builds do not start until
 the floor holes Claude's red-teams named are fixed. They are, all
@@ -313,3 +363,36 @@ its replacement named.*
 - Any change to merge consent itself: the mandate *relies on* the
   saved consent record (#577) and its 30-day renewal; it does not
   fork or extend it.
+
+### Added by Dot's independent review (Dec 25, 2026) — items 26–30
+
+26. **The pre-dispatch veto opportunity is removed under a
+    mandate — stated plainly (Dot P2).** Silent auto-approval
+    erases the owner's chance to veto a new feature *before*
+    dispatch. The post-approval scope-narrowing note (item 19) is
+    **not** equivalent to that veto, and this inventory does not
+    present it as such. *Mitigation, not replacement:* the
+    always-visible audit history (item 29), exception alerts
+    (item 27), and optional pre-dispatch review for unfamiliar
+    scope (item 30).
+27. **Exception/revocation alert delivery, retry, and dedup.**
+    Exception and auto-revocation alerts are a delivery problem,
+    not just a record: delivery, retry on failure, and
+    deduplication are specified (design D18/D6 amendment), so a
+    recorded exception the owner never sees does not count as
+    surfaced.
+28. **Exception action permissions.** Who may act on each
+    exception class (acknowledge, re-grant, dismiss, intervene)
+    is part of this change: `mandate_exception` stays owner-only
+    for decisions; no exception action becomes PO-judged that is
+    not today.
+29. **Always-visible routine audit history.** Exceptions-only
+    *alerts* do not mean exceptions-only *history*: routine
+    mandate actions (auto-approvals, merges, reservations,
+    steering) remain always visible in the audit/lead history,
+    and visibility never depends on GitHub labels the owner may
+    lack access to.
+30. **Optional pre-dispatch review for unfamiliar scope.** An
+    owner may require pre-dispatch review for scope the project
+    has not merged before; until exercised it is an opt-in
+    control, not a routine gate.

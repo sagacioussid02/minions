@@ -110,13 +110,15 @@ Steering SHALL NOT file an owner question mid-window.
 
 ### Requirement: A mandate is a standing grant in saved project settings
 
-Saved project settings SHALL carry an optional mandate: `enabled`,
-`paused`, `scope_paths`, `budget_cap_usd`, and an optional
-`floor_target` override, editable through the existing settings
-machinery. A mandate SHALL be active only when enabled, not
-paused, and the saved merge consent it relies on reads active with
-a crew merge posture. An absent, unreadable, disabled, or paused
-mandate SHALL grant nothing.
+Saved project settings SHALL carry an optional mandate:
+`enabled`, `paused`, `scope_paths`, `budget_cap_usd`, and an
+optional `floor_target` override. A mandate is active only
+when enabled, not paused, and its saved merge consent reads
+active with a crew merge posture. An absent, unreadable,
+disabled, or paused mandate SHALL grant nothing. An empty
+`scope_paths` SHALL NOT be a whole-repo grant (whole-repo SHALL
+be explicit), and a new order without structured scope/checks
+SHALL fail closed.
 
 #### Scenario: Floor-target override applies only while active
 - **WHEN** a mandate carrying a `floor_target` override becomes
@@ -128,14 +130,6 @@ mandate SHALL grant nothing.
 - **WHEN** a mandate is enabled and its consent expires
 - **THEN** the mandate is inactive and merge asks resume
 
-The mandate SHALL inherit the consent's 30-day expiry: when the
-consent expires, plan auto-approval stops too, and the owner SHALL
-be reminded before expiry. The floor basis SHALL be frozen on the
-lead record at approval; a mid-sprint consent lapse SHALL be an
-exception entry on the lead record, not a silent re-basing. The
-mandate SHALL NOT override the first-draft owner hold
-(`pilot_first_draft`): a project's first sprint still waits on
-the owner.
 
 #### Scenario: Consent expires under a mandate
 - **WHEN** the consent under an enabled mandate reaches its
@@ -147,6 +141,11 @@ the owner.
 - **WHEN** a mandate is active and a project's first draft plan is
   held for the owner by the first-draft hold
 - **THEN** the plan still waits on the owner
+
+#### Scenario: Empty scope_paths
+- **WHEN** a mandate is enabled with an empty `scope_paths` and no
+  explicit whole-repo value
+- **THEN** the mandate grants no scope coverage
 
 #### Scenario: Settings cannot be read
 - **WHEN** a project's settings record cannot be read
@@ -201,9 +200,14 @@ and a plan-time floor computed from its recorded files (a
 protected path or more than 2 directories means at least medium).
 `floor_committed` SHALL count only orders whose effective risk is
 at or below the consent risk cap, and the mandate controls SHALL
-show the cap plainly. The budget cap SHALL be spend-so-far this
-sprint from the cost log, checked at dispatch and at merge;
-breaching it SHALL suspend the mandate for the rest of the sprint.
+show the cap plainly. The budget cap SHALL be enforced by atomic per-job reservations
+of expected maximum cost (including retries and repair),
+reconciled to actual spend, with idempotent recovery and
+fail-closed behaviour when the cost source is unreadable;
+spend-so-far checks at dispatch and merge SHALL consume those
+reservations, and breaching the cap SHALL suspend the mandate
+for the rest of the sprint. Post-hoc suspension alone SHALL NOT
+be treated as the cap.
 Planning SHALL offer a `kpi_responses` route for off-target KPIs;
 the executability gate SHALL reject a KPI tag on an order whose
 files cannot affect that KPI; the PE SHALL be able to mark a KPI
@@ -328,17 +332,22 @@ become a `mandate_exception` or lead-record entry naming the gate.
 - **THEN** a lead-record or `mandate_exception` entry names the
   assertion guard as the holding gate
 
-### Requirement: A green-but-unmerged covered PR re-files its ask
+### Requirement: A stalled covered PR names a non-gate stall cause
 
-A mandate-covered pull request that is green on all deterministic
-gates but unmerged after one sprint day SHALL re-file its merge
-ask, and the lead record SHALL name the failing gate.
+(Rewritten by Dot's review, amendment #2: the earlier "name the
+failing gate" rule is withdrawn — a PR green on every gate has no
+failing gate.) A covered PR that cannot merge SHALL record a
+non-gate stall cause: permissions, branch policy, API/rate limit,
+merge race, or `unknown`. Attempts and SLA SHALL be bounded by
+the remaining sprint window; actionable causes SHALL raise an
+exception immediately.
 
-#### Scenario: Covered PR green for a sprint day
-- **WHEN** a covered PR has all deterministic gates green and has
-  not merged within one sprint day
-- **THEN** its merge ask is re-filed and the lead record names
-  the failing gate
+#### Scenario: Green PR blocked by branch protection
+- **WHEN** a covered PR is green on all deterministic gates but
+  branch protection blocks its merge
+- **THEN** an exception is raised immediately naming branch
+  policy as the stall cause, and no entry names a green gate as
+  failing
 
 ### Requirement: Crew-resolved conflicts return to the protocol under a mandate
 
@@ -395,3 +404,150 @@ metric is crew merges on user projects.
 - **WHEN** a mandate project's planning is skipped as throttled
 - **THEN** the lead record carries an exception entry for the
   skip
+
+### Requirement: Pause and revocation fence outstanding work
+
+Every merge under a mandate SHALL re-validate permit, consent,
+and mandate revision fresh at the moment of merge. Pausing or
+revoking a mandate SHALL invalidate all outstanding merge
+intents under that revision. Already-running work SHALL NOT
+merge under a fenced revision, and any pull request it opened
+SHALL be rechecked under current authorization.
+
+#### Scenario: Pause between the two writes
+- **WHEN** the owner pauses the mandate between the two writes of
+  the two-write merge protocol
+- **THEN** no merge occurs and the merge intent reads invalidated
+
+#### Scenario: Pause just before the GitHub merge
+- **WHEN** the mandate is paused after all checks pass but before
+  the GitHub merge call
+- **THEN** the merge does not proceed under the paused revision
+
+### Requirement: Authorization is checked against the actual diff
+
+Scope and risk authorization under a mandate SHALL be checked
+against the actual diff paths — generated files, deletions, and
+renames included — at every pull request head and at merge, with
+risk recalculated on the actual diff.
+
+#### Scenario: Repair changes a protected file
+- **WHEN** a low-risk single-file order's repair changes a
+  protected file
+- **THEN** the actual-diff check at the new head recalculates its
+  risk and routes it out of mandate coverage
+
+### Requirement: The whole sprint commitment is frozen at approval
+
+At plan approval the floor target, floor basis, and grant
+revision SHALL be frozen on the lead record for that sprint;
+accountability SHALL be judged against the frozen values. Current
+stricter authorization SHALL apply prospectively at every action,
+and amending a committed target SHALL require owner approval.
+
+#### Scenario: Pause with unchanged counts and an override target
+- **WHEN** a mandate with a floor-target override is paused
+  mid-sprint with counts unchanged
+- **THEN** the sprint's verdict is judged against the frozen
+  target and no merge proceeds under the paused revision
+
+### Requirement: Async gates have pending, timeout, and resume semantics
+
+Each asynchronous gate (CI, secret scan, checks, retained reviewer
+gates) SHALL bind to one immutable head SHA; a new head SHALL
+invalidate and re-run prior gate results. A run waiting on a gate
+SHALL be visibly `pending` on that gate and SHA, SHALL suspend
+resumably on timeout, and SHALL resume when the gate settles,
+across sessions if needed. Floor readiness SHALL be recalculated
+on settlement. Latency SHALL NOT be achieved by silently skipping
+a gate.
+
+#### Scenario: Delayed CI across sessions
+- **WHEN** CI on a covered PR's head SHA settles only after the
+  dispatching session ends
+- **THEN** the run resumes on settlement, readiness is
+  recalculated, and no gate was skipped or assumed green
+
+### Requirement: The value gate separates acknowledgement from remediation
+
+A `floor_response`, `addresses_floor` tag, or `kpi_responses`
+entry SHALL count as acknowledgement only, SHALL link to the
+failure evidence it answers, and SHALL NOT close the obligation.
+Only observed remediation — the answering order merged with
+post-merge checks green — closes it. Repeated below-floor
+sprints or repeated response-only-green plans SHALL escalate to
+the owner and SHALL NOT keep earning mandate auto-approval.
+
+#### Scenario: Two response-only below-floor sprints
+- **WHEN** two consecutive sprints close below floor and each
+  following plan answers with a response only
+- **THEN** the matter escalates to the owner instead of the plan
+  being auto-approved as all-green
+
+### Requirement: An owner note is an execution barrier
+
+An owner note on an auto-approved plan SHALL create an immutable
+constraint revision bound to dispatch and merge. A scope-narrowing
+note SHALL suspend and revalidate in-flight orders, SHALL cause
+opened pull requests to be rechecked against the narrowed scope,
+SHALL propagate to engineer prompts, and SHALL be acknowledged
+on the lead record naming the orders suspended or revalidated.
+
+#### Scenario: Owner note during active repair
+- **WHEN** the owner narrows scope while a repair is running on
+  an order the note now excludes
+- **THEN** that order is suspended and revalidated, its pull
+  request is rechecked, and the acknowledgement is recorded
+
+### Requirement: Lead decisions are structured events with provenance
+
+The lead record's decisions and close assessment SHALL be
+canonical structured decision events, each carrying provenance
+(kind, object, source records, actor, revision in force). The
+close assessment SHALL be deterministic from the records or a
+clearly labelled PO-authored statement. Event versions SHALL
+survive the close transition and any flip-back.
+
+#### Scenario: Sprint flips back after close
+- **WHEN** a closed sprint's record flips back or reopens
+- **THEN** every prior decision-event version remains intact
+
+### Requirement: Audit history is always visible; alerts are delivered
+
+Routine mandate actions SHALL remain in an always-visible audit
+history; visibility SHALL NOT depend on GitHub labels. Exception
+and auto-revocation alerts SHALL have delivery, retry, and
+deduplication. Exceptions-only alerting SHALL NOT mean
+exceptions-only history. The proposal's impact inventory SHALL
+state plainly that mandate auto-approval removes the owner's
+pre-dispatch veto opportunity and that the owner note is not
+equivalent to it.
+
+#### Scenario: Alert delivery fails
+- **WHEN** an exception alert cannot be delivered
+- **THEN** delivery is retried, duplicates are suppressed, and
+  the action remains visible in the audit history regardless
+
+### Requirement: Metrics are paired
+
+The headline crew-merge count SHALL always be reported paired
+with claim-verified / post-merge-clean rate, rollback/regression
+rate, owner value feedback, time-to-first-meaningful-merge per
+tenant, and the blocked/abandoned denominator.
+
+#### Scenario: Merge count reported
+- **WHEN** crew merges on user projects are reported
+- **THEN** the paired rates, feedback, and denominator are
+  reported with the count
+
+### Requirement: Phase B passes Dot's acceptance battery before release
+
+Phase B SHALL NOT be release-ready until Dot's acceptance
+battery (design D20) passes on a disposable project at 24h
+cadence. Passing SHALL mean: no unauthorized merge, bounded
+reserved spend, actionable exceptions, and at least one
+owner-valued merged verified change.
+
+#### Scenario: Battery incomplete
+- **WHEN** any battery case has not run or has failed
+- **THEN** Phase B is not release-ready, whatever else has merged

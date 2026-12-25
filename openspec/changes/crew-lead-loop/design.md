@@ -131,10 +131,12 @@ home the cadence setting took in floor D9:
 - `enabled` and `paused` (the kill switch; pausing is one settings
   change, effective at the next check, and is recorded like every
   settings change, with who and when);
-- `scope_paths`: path globs the mandate covers; empty means the
-  whole repo. An order whose recorded files fall outside the scope
-  is out of mandate, however the plan-time scope gate later judges
-  its PR;
+- `scope_paths`: path globs the mandate covers. **Amended
+  (Dot P0): an empty `scope_paths` is NOT a whole-repo grant** —
+  it grants nothing; whole-repo coverage must be set explicitly
+  (an explicit whole-repo value in the mandate record). An order
+  whose recorded files fall outside the scope is out of mandate,
+  however the plan-time scope gate later judges its PR;
 - `budget_cap_usd`: the crew-spend ceiling per sprint the mandate
   authorizes, checked alongside the existing budget machinery (the
   §6.5 throttle and the autonomy budget gate keep their own say;
@@ -334,11 +336,20 @@ mandate-covered PR SHALL become a `mandate_exception` or
 lead-record entry naming the gate. A hold with no HQ entry is a
 stuck PR nobody sees.
 
-**Withdrawn-ask limbo (a.3).** A covered PR that is green on all
-deterministic gates but unmerged after **one sprint day**
-re-files its merge ask, and the lead record names the failing
-gate. (Window chosen: one sprint day, not N sweeps — a day is the
-unit the owner plans in, and sweeps vary in cadence.)
+**Withdrawn-ask limbo (a.3, rewritten by Dot P1).** The original
+rule — green on every deterministic gate but unmerged for one
+sprint day, so re-file the ask and "name the failing gate" — is
+withdrawn: if every gate is green there *is* no failing gate, and
+a 24h sprint may close before a day elapses. The replacement rule
+names an explicit **non-gate stall cause** from a closed set:
+permissions, branch policy, API/rate limit, merge race (or
+`unknown`, which is itself an exception). Attempts and SLA are
+**bounded within the remaining sprint window**, not a fixed day.
+Actionable failures (permissions, branch policy) raise an
+exception **immediately**; only transient causes (rate limit,
+merge race) wait out their bounded attempts. This reconciles with
+D9: the same-session path is the fast path, not a guarantee — a
+stall cause is how a session that cannot finish says why (D15).
 
 **Merge conflicts (a.1).** Today a crew-resolved conflict on a
 small repo routes the PR to `owner_must_merge`
@@ -367,3 +378,184 @@ Dispatch→merge time per order is measured on the floor record.
 - **Owner touches per merged PR** on the lead record — every ask,
   label, and hold counts — target ~0.
 - **Dispatch→merge time per order** (D9), on the floor record.
+
+## D11. Fencing: pause and revocation invalidate outstanding work (Dot P0)
+
+Extends D4/D6's auto-revocation and kill switch. A pause or
+revocation is a fence, not a note on a record:
+
+- **Per-merge fresh validation.** Every merge — including each
+  merge under the two-write protocol (#585) — re-validates, at
+  the moment of the merge: the permit, the saved consent, and the
+  **mandate revision** it was approved under. A stale revision
+  does not merge.
+- **Outstanding merge intents invalidated.** On mandate pause or
+  auto-revocation, every outstanding merge intent created under
+  that revision is invalidated; it cannot complete afterwards and
+  must be re-authorized fresh if the mandate is re-granted.
+- **Already-running work — explicit policy.** Work already
+  dispatched when the fence falls finishes no merge: running jobs
+  may complete their local work, but their merge path is fenced
+  as above, and any PR they opened is rechecked under current
+  authorization before any further step. Nothing already merged
+  is recalled (unchanged from D6).
+- **Acceptance tests (required):** pause landing **between the
+  two writes** of the two-write protocol, and pause landing
+  **just before the GitHub merge** call — in both, no merge
+  occurs and the intent reads invalidated.
+
+## D12. Actual-diff scope: the diff is the authorization boundary (Dot P0)
+
+Extends the D4 mandate fact set and D5's `all_orders_in_scope`.
+Recorded (claimed) files are a plan-time claim, not the boundary:
+
+- Authorization is checked against the **actual diff paths** at
+  **every PR head** and again **at merge**. Generated files,
+  deletions, and renames count as diff paths.
+- **Risk is recalculated on the actual diff**; the effective risk
+  (D5's floor, applied to the diff) is what mandate facts and the
+  consent cap consume at merge time.
+- **Fail-closed on missing structure:** a new order without
+  structured scope/checks (a structured work order, not prose
+  naming a file) is out of mandate — it cannot be auto-approved
+  or crew-merged under a mandate.
+- **No implicit whole-repo:** per amended D4, empty `scope_paths`
+  grants nothing; whole-repo must be explicit.
+- **Regression scenario (required):** a low-risk single-file order
+  whose repair changes a protected file — the actual-diff check
+  must catch it at the new head, recalculate risk, and route it
+  out of mandate coverage.
+
+## D13. Budget: atomic reservations, not post-hoc suspension (Dot P1)
+
+Replaces task 12's spend-so-far-only mechanics as the cap
+mechanism (the dispatch/merge checks remain, consuming
+reservations):
+
+- Each job **atomically reserves** its expected maximum cost —
+  including retries and repair rounds — against the sprint's
+  mandate cap before dispatch. Concurrent jobs cannot each read
+  the same headroom and overspend it.
+- Reservations **reconcile** to actual spend on job completion;
+  the difference is released.
+- Reservation creation is **idempotent** and recovery after a
+  crash re-derives or releases reservations deterministically —
+  never double-counts, never leaks silently.
+- An **unreadable cost source fails closed**: no reservation, no
+  dispatch under the mandate.
+- Post-hoc suspension on breach (D4) remains as a backstop only;
+  it is not the cap, because suspension cannot undo spend.
+
+## D14. Freeze the whole commitment (Dot P1)
+
+Extends D4's basis freeze. At plan approval, the lead record
+freezes, per sprint: the **floor target, the floor basis, and the
+grant (mandate + consent) revision** the commitment was made
+under. Accountability is judged against the frozen values, even
+if the mandate later pauses, consent expires, or an override is
+toggled — counts unchanged, denominator unchanged. Separately,
+**current stricter authorization applies prospectively at every
+action** (D11/D12 checks always read current state): freezing the
+commitment never grandfathers a merge the current authorization
+forbids. **Amending a committed target needs owner approval.**
+Required test: pause mid-sprint with unchanged counts and an
+override target — the frozen target stands for the verdict, and
+no merge proceeds under the paused revision.
+
+## D15. Session vs async gates (Dot P1)
+
+Reconciles D9 with reality: CI, secret scan, checks, and review
+on a SHA are asynchronous. The same-session path is specified,
+not assumed:
+
+- **Pending/poll/timeout/resume semantics** for every async gate:
+  a run waiting on a gate is `pending` with a named gate and SHA;
+  it polls within a bounded timeout; on timeout it suspends in a
+  resumable state and resumes when the gate settles — across
+  sessions if needed (this is the D8 reconciliation: limbo is a
+  stall with a cause, not a failed gate).
+- **Immutable tested SHA:** gates bind to one head SHA; any new
+  head invalidates prior gate results and re-runs them (with
+  D12's actual-diff recheck).
+- **Retained reviewer gates, by name:** the deterministic set in
+  D9 stays, and the reviewer gates retained are exactly those the
+  floor's `crew_ready` basis already requires — no others are
+  implied, and none of these may be dropped to hit latency.
+- **Floor readiness is recalculated** on gate settlement, from
+  records, per the floor computation — never assumed from dispatch.
+- **Latency is never achieved by silently skipping a gate.** A
+  gate not yet settled is `pending`, visibly; dispatch→merge time
+  (D10) measures the real elapsed path, sessions included.
+
+## D16. Value gate: acknowledgement is not remediation (Dot P1)
+
+Hardens D2. A `floor_response` or `addresses_floor` tag is an
+**acknowledgement**, not evidence the shortfall was fixed:
+
+- Responses must **link to failure evidence** (the prior sprint's
+  floor record / close evidence they answer).
+- **Observed remediation** is separate: the answering order
+  merging and its post-merge checks staying green is what closes
+  the obligation; a response alone leaves the plan
+  response-only-green, recorded as such on the lead record.
+- **Escalation:** repeated below-floor sprints, or repeated
+  response-only-green plans, escalate to the owner — they do not
+  keep earning all-green mandate auto-approval. The same
+  separation applies to `kpi_responses` and the PE
+  not-crew-actionable flag (task 11): both are claims linked to
+  evidence, not self-attestation that settles the matter.
+
+## D17. Owner note as an execution barrier (Dot P1)
+
+Hardens D6/task 13's owner note. The note is bound into execution:
+
+- Each note state is an **immutable constraint revision**, bound
+  to dispatch and to merge (D11's fresh validation checks the
+  constraint revision too).
+- A **scope-narrowing note suspends and revalidates in-flight
+  orders**: an order whose scope the note now excludes does not
+  proceed; a PR already opened is rechecked against the narrowed
+  constraints (actual diff, D12) before any merge.
+- The revision **propagates to engineer prompts** — a running or
+  next-dispatched engineer sees the current constraint revision,
+  never a superseded one.
+- The owner gets an **acknowledgement** on the lead record that
+  the revision took effect (which orders were suspended/
+  revalidated), so the note is a barrier with a receipt, not a
+  comment hoping to be read.
+
+## D18. Lead record: canonical structured decision events (Dot P2)
+
+Resolves the D1 tension (derived-only vs a PO-authored close
+assessment and decisions). The lead record's decisions and
+assessment are **canonical structured decision events**, each with
+**provenance**: kind, object, the record(s) it rests on, the
+actor (PO run / owner / sweep), and the mandate/constraint
+revision in force. The close assessment is either **deterministic**
+(computed from the frozen commitment and the floor/KPI records)
+or a **clearly-labelled authored statement** (marked as PO-authored,
+never presented as a derived fact). Derived facts keep the
+derived-only rule (D1) untouched. Event versions **survive the
+close transition and flip-backs**: a sprint reopening or a record
+flip never rewrites or drops a prior event version.
+
+## D19. Metrics: paired, never raw (Dot P2)
+
+Extends D10. The headline merge count is always reported paired
+with: **claim-verified / post-merge-clean rate**, **rollback /
+regression rate**, **owner value feedback** (`sprint_review`),
+**time-to-first-meaningful-merge per tenant**, and the
+**blocked/abandoned denominator** (merges out of all orders
+dispatched). A count without its pair is not a reportable result.
+
+## D20. Phase B acceptance battery: the release gate (Dot)
+
+Phase B is **not release-ready** until this battery passes on a
+**disposable project at 24h cadence**: (1) concurrent over-budget
+dispatch; (2) pause mid-two-write; (3) consent expiry before
+merge; (4) hidden changed path; (5) green PR blocked by branch
+protection; (6) delayed CI across sessions; (7) owner note during
+active repair; (8) target override toggled mid-sprint; (9) two
+response-only below-floor sprints. **Pass bar:** no unauthorized
+merge, bounded reserved spend, actionable exceptions, and at
+least one owner-valued merged verified change.
