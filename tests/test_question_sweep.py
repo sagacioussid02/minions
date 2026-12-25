@@ -351,7 +351,9 @@ def test_a_direction_question_is_asked_at_once_with_a_72_hour_window() -> None:
     assert "Product Owner, Project team asks" in body
     assert "Why: The vision depends on it." in body
     assert "If you don't answer: Solo developers." in body
-    assert "the crew goes ahead on its default" in body
+    # The record's default is the one consequence line; the composer's
+    # direction text is not appended as a second "if you don't answer".
+    assert body.count("If you don't answer") == 1
 
 
 def test_a_direction_question_past_its_deadline_is_left_to_the_direction_meeting() -> None:
