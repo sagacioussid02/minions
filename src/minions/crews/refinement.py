@@ -263,22 +263,22 @@ def _create_task_for_item(
         payload["files"] = list(item.files)
     # work-orders-plan-gate D1: carry the full work order onto the Task in
     # one read (files included), next to the existing payload["files"].
-    if (
-        item.files
-        or item.symbols
-        or item.adds_symbols
-        or item.checks
-        or item.not_paths
-        or item.not_symbols
-    ):
-        payload["work_order"] = {
-            "files": list(item.files),
-            "symbols": list(item.symbols),
-            "adds_symbols": list(item.adds_symbols),
-            "checks": [check.model_dump() for check in item.checks],
-            "not_paths": list(item.not_paths),
-            "not_symbols": list(item.not_symbols),
-        }
+    # The stamp is UNCONDITIONAL (red-team hole 3): a plan item that only
+    # names a file in prose passes the plan gate but carries no structured
+    # lists — if it got no work_order key, the floor would treat it as a
+    # pre-work-order task ("nothing to fail" → checks-passed), while a
+    # better-specified order with files but zero checks counts as None.
+    # Stamping an empty order makes new tasks fall into the zero-checks →
+    # None rule; tasks created before this change have no key and keep
+    # the legacy treatment.
+    payload["work_order"] = {
+        "files": list(item.files),
+        "symbols": list(item.symbols),
+        "adds_symbols": list(item.adds_symbols),
+        "checks": [check.model_dump() for check in item.checks],
+        "not_paths": list(item.not_paths),
+        "not_symbols": list(item.not_symbols),
+    }
     wave = item.wave if item.wave is not None else parent_wave
     if wave is not None:
         payload["wave"] = wave
