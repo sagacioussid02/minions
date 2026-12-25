@@ -25,7 +25,7 @@ from minions.questions.store_factory import QuestionStoreLike
 
 class ScrumOutcome(BaseModel):
     project: str
-    status: Literal["recorded", "error"]
+    status: Literal["recorded", "unchanged", "error"]
     ritual_id: str | None = None
     blockers: list[str] = Field(default_factory=list)
     next_actions: list[str] = Field(default_factory=list)
@@ -40,6 +40,10 @@ class ScrumReport(BaseModel):
     @property
     def recorded(self) -> int:
         return sum(1 for o in self.outcomes if o.status == "recorded")
+
+    @property
+    def unchanged(self) -> int:
+        return sum(1 for o in self.outcomes if o.status == "unchanged")
 
     @property
     def errored(self) -> int:
@@ -132,6 +136,18 @@ def run_scrum(
                 lookup_name, decisions, all_runs, open_questions, blockers, next_actions,
                 waiting_on_operator=len(waiting_on_operator),
             )  # fmt: skip
+            if _unchanged_since_last(agile_store, project, summary, blockers, next_actions):
+                # Beta design rule 5: a scrum that would repeat the last one
+                # writes nothing. Escalation still ran above, by elapsed time.
+                outcomes.append(
+                    ScrumOutcome(
+                        project=project,
+                        status="unchanged",
+                        blockers=blockers,
+                        next_actions=next_actions,
+                    )
+                )
+                continue
             record = AgileRitualRecord(
                 project=project,
                 ritual="scrum",
@@ -296,6 +312,28 @@ def _scrum_history(agile_store: AgileStoreLike, project: str) -> list[tuple[date
     return [(r.period_end, set(r.blockers)) for r in rituals]
 
 
+def _unchanged_since_last(
+    agile_store: AgileStoreLike,
+    project: str,
+    summary: str,
+    blockers: list[str],
+    next_actions: list[str],
+) -> bool:
+    """True when this scrum would say exactly what the last one said."""
+    try:
+        rituals = [r for r in agile_store.list_rituals(project) if r.ritual == "scrum"]
+    except Exception:  # noqa: BLE001 - unreadable history: write the scrum
+        return False
+    if not rituals:
+        return False
+    last = max(rituals, key=lambda r: r.period_end)
+    return (
+        last.summary == summary
+        and list(last.blockers) == blockers
+        and list(last.next_actions) == next_actions
+    )
+
+
 def _prior_blockers(history: list[tuple[datetime, set[str]]]) -> list[set[str]]:
     """The blockers of this project's last two scrums, newest first."""
     return [b for _, b in history[:2]]
@@ -380,13 +418,18 @@ def _judge_now(
     """A question blocking three scrums running, for at least
     ``JUDGE_NOW_AFTER``, skips its remaining reminders: the PO judges it on
     the next sweep (D6)."""
-    if len(prior) < 2:
+    if not prior or (history is None and len(prior) < 2):
         return
     for item in items:
         q = item.question
-        if q is None or not all(item.text in p for p in prior):
+        if q is None or item.text not in prior[0]:
             continue
-        if history is not None and _held_for(item.text, history, now) < JUDGE_NOW_AFTER:
+        if history is None:
+            if not all(item.text in p for p in prior):
+                continue
+        # Elapsed time decides, not the number of scrums: an unchanged scrum
+        # writes nothing (rule 5), so the count no longer means anything.
+        elif _held_for(item.text, history, now) < JUDGE_NOW_AFTER:
             continue
         if q.authority != "po" or q.asked_at is None or q.judgment_queued_at is not None:
             continue

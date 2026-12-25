@@ -206,6 +206,9 @@ def dispatch_fix_decision(
     attempt_cap = min(MAX_REVIEW_ROUNDS_PER_PR, max_retries_per_pr)
     if record.followup_attempts >= attempt_cap:
         cap = f"{record.followup_attempts} repair attempts (cap {attempt_cap})"
+        # Beta design rule 5: the ruling on this escalation is pinned to the
+        # head it was asked about.
+        record.escalated_at_head = current_head_sha
         question_id = _escalate(
             record=record,
             cap=cap,
