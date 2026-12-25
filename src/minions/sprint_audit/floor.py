@@ -16,9 +16,13 @@ Signal sources (pinned from the code that already records them):
   judges them. No entry for the current head = unread = not ready;
 * work-order checks — the engineer run record's ``work_order_check_results``
   (rendered per-check lines from the PR-time evaluation in
-  ``crews/engineer.py``, work-orders task 5). A task with no work-order
-  checks has nothing to fail; a task with checks but no recorded all-pass
-  outcome is not ready;
+  ``crews/engineer.py``, work-orders task 5). A task with no work order
+  has nothing to fail; a work order with zero checks has passed nothing
+  and never counts as checks-passed; a task with checks but no recorded
+  all-pass outcome is not ready. A merged PR counts only when its
+  PR-time checks passed, and the post-merge re-check's
+  ``work_order_check_failed`` record (work-orders task 7, stamped on
+  the run) removes a merged PR from the count again;
 * merge ask — a ``merge_pr`` QuestionRecord for the PR that the question
   sweep has delivered (``asked_at`` stamped, or already past OPEN) and not
   withdrawn.
@@ -88,11 +92,17 @@ class PrSignals:
     with a ``gates`` list of name/passed objects, as ``ready_for_owner``
     reads), or None when no verdict can be read. ``checks_pass`` is the
     work-order outcome: True only when every recorded check passed, None
-    when it cannot be read. ``ask_delivered`` is the merge-ask delivery."""
+    when it cannot be read. ``ask_delivered`` is the merge-ask delivery.
+    ``post_merge_failed`` is the post-merge re-check outcome: True when
+    a ``work_order_check_failed`` record exists for the PR (the
+    post-merge sweep in ``scheduled/post_deploy_verify.py`` files a
+    failure Decision and an activity record, and stamps the run) — a
+    merged PR it names no longer counts toward the floor."""
 
     verdict: Any | None
     checks_pass: bool | None
     ask_delivered: bool
+    post_merge_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,17 +130,20 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
 
     The task's checks live in ``payload["work_order"]["checks"]``; their
     PR-time evaluation is recorded on the engineer run as rendered lines
-    (``"<check>: pass — …"``). No checks on the task → True (nothing to
-    fail). Checks but no run, no recorded lines, fewer lines than checks,
-    or any line not a pass → the outcome is not a pass: None when it
-    cannot be read, False when a recorded line failed or was unknown."""
+    (``"<check>: pass — …"``). A task with no work order at all → True
+    (nothing to fail). A work order carrying ZERO checks → None: an
+    order that asks for no checks has passed nothing, so it never
+    counts as checks-passed in the floor computation. Checks but no
+    run, no recorded lines, fewer lines than checks, or any line not
+    a pass → the outcome is not a pass: None when it cannot be read,
+    False when a recorded line failed or was unknown."""
     if task is None:
         return None
     order = task.payload.get("work_order")
     raw = order.get("checks") if isinstance(order, dict) else None
     checks = raw if isinstance(raw, list) else []
     if not checks:
-        return True
+        return None if isinstance(order, dict) else True
     if run is None:
         return None
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
@@ -143,6 +156,25 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
             return None
         statuses.append(m.group(1))
     return all(s == "pass" for s in statuses)
+
+
+def work_order_post_merge_failed(run: Any | None) -> bool:
+    """Whether the post-merge re-check failed this run's work order.
+
+    The post-merge sweep (``scheduled/post_deploy_verify.py``,
+    work-orders task 7) re-runs a merged PR's checks on main; on a
+    failure it files a Decision whose extra ``kind`` is
+    ``work_order_check_failed``, appends an activity record with event
+    ``work_order_check_failed``, and stamps the engineer run:
+    ``work_order_failure_decision_id`` set and
+    ``work_order_checked_key`` ending ``":failed"``. Either stamp on
+    the run is that record, read here. No run / no stamp → False."""
+    if run is None:
+        return False
+    if getattr(run, "work_order_failure_decision_id", None):
+        return True
+    key = getattr(run, "work_order_checked_key", None)
+    return isinstance(key, str) and key.endswith(":failed")
 
 
 def merge_ask_delivered(
@@ -241,11 +273,19 @@ def compute_floor(
         fact = judge_pr(pr, task.category if task is not None else None)
         if not fact.meaningful:
             continue
-        if pr.merged:
-            merged.append(pr.number)
-            ready.append(pr.number)  # merged is ready by definition
-            continue
         sig = signals.get(pr.number)
+        if pr.merged:
+            # Merged counts only with its checks passed: the PR-time
+            # work-order outcome must be a recorded pass (an unreadable
+            # signal never counts), and a post-merge
+            # ``work_order_check_failed`` record removes the PR again.
+            if sig is None or sig.checks_pass is not True:
+                continue
+            if sig.post_merge_failed:
+                continue
+            merged.append(pr.number)
+            ready.append(pr.number)  # merged (checks passed) is ready
+            continue
         if sig is None or sig.verdict is None:
             continue
         if not ready_for_owner(sig.verdict):
@@ -445,14 +485,14 @@ def evaluate_floors(
             signals: dict[int, PrSignals] = {}
             for pr in prs:
                 task = by_id.get(pr.task_id) if pr.task_id else None
+                run = run_for(task) if task is not None else None
                 signals[pr.number] = PrSignals(
                     verdict=None if pr.merged else verdict_for(d, pr.number, heads.get(pr.number)),
-                    checks_pass=work_order_checks_pass(
-                        task, run_for(task) if task is not None else None
-                    ),
+                    checks_pass=work_order_checks_pass(task, run),
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
+                    post_merge_failed=work_order_post_merge_failed(run),
                 )
             result = compute_floor(
                 tasks=tasks,
