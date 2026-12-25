@@ -20,7 +20,7 @@ recorded.
 
 - [ ] **0. Spec.** This change: proposal (with impact inventory),
   design, spec, tasks. (This PR.)
-- [ ] **1. The lead record (Phase A).** *(Amended by red-team 1:
+- [x] **1. The lead record (Phase A).** *(Amended by red-team 1:
   the record is derived only — assembled from the floor record,
   learning rows (#643), `sprint_review` answers, and post-merge
   check results (#634); the lead reads it and never writes prose

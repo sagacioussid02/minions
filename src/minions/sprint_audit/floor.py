@@ -383,6 +383,11 @@ def floor_entry(
         "basis": result.basis,
         "verdict": result.verdict,
         "closed": closed,
+        # The PR numbers behind the counts (crew-lead task 1): the lead
+        # record reads its owner-touches-per-merged-PR from these, so
+        # it never recomputes readiness. Not part of the dedupe tuple.
+        "ready_prs": list(result.ready_prs),
+        "merged_prs": list(result.merged_prs),
     }
     if result.waiver_reason:
         extra["waiver_reason"] = result.waiver_reason

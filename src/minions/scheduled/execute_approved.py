@@ -1544,6 +1544,13 @@ def _audit_sprints(
                 task_store=task_store,
                 audit_store=audit_store,
             )
+        with suppress(Exception):
+            _evaluate_sprint_leads(
+                store=store,
+                task_store=task_store,
+                tasks_for=tasks_for,
+                audit_store=audit_store,
+            )
         return count
     finally:
         for c in clients.values():
@@ -1635,6 +1642,81 @@ def _evaluate_sprint_floors(
     return len(results)
 
 
+def _evaluate_sprint_leads(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    tasks_for: Callable[[Decision], list[Task]],
+    audit_store: Any,
+) -> int:
+    """Write the crew-lead record for the sprints the floor sweep just
+    visited (crew-lead-loop task 1, D1). Runs after the floor, replan
+    and learning passes so the record assembles from their records:
+    status copied from the sprint's latest ``sprint_floor`` record,
+    decisions from the tasks/questions (plus any decision entries the
+    replan path emitted this sweep), KPI deltas from the close audit,
+    learning facts from the sprint-close learning rows. Never raises.
+    Returns how many sprints were evaluated."""
+    from pathlib import Path
+
+    from minions import activity
+    from minions.learning.sprint_close import SOURCE_TYPE as LEARNING_SOURCE
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.lead import evaluate_leads, floor_result_from_entry
+
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    floor_records = activity.read_events(["sprint_floor"])
+    lead_records = activity.read_events(["sprint_lead"])
+    try:
+        learning_rows = make_agent_learning_store(
+            Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+        ).list_all()
+    except Exception:  # noqa: BLE001 - learning rows are a read, never a blocker
+        learning_rows = []
+
+    def floor_for(d: Decision) -> Any:
+        entries = [e for e in floor_records if e.decision_id == str(d.id)]
+        return floor_result_from_entry(entries[-1]) if entries else None
+
+    def lead_history(decision_id: object) -> list[Any]:
+        return [e for e in lead_records if e.decision_id == str(decision_id)]
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    def kpi_deltas_for(d: Decision) -> list[Any]:
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None:
+            return []
+        audit = audit_store.for_decision(tenant, str(d.id))
+        return list(audit.kpi_changes) if audit is not None else []
+
+    def learning_facts_for(_d: Decision, tasks: list[Task]) -> list[str]:
+        ids = {str(t.id) for t in tasks}
+        return [
+            r.fact for r in learning_rows if r.source_type == LEARNING_SOURCE and r.source_id in ids
+        ]
+
+    results = evaluate_leads(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        floor_for=floor_for,
+        questions=questions,
+        is_closed=is_closed,
+        lead_history=lead_history,
+        kpi_deltas_for=kpi_deltas_for,
+        learning_facts_for=learning_facts_for,
+        record=activity.append,
+    )
+    return len(results)
+
+
 def _replan_blocked_orders(
     *,
     store: DecisionStore,
@@ -1655,11 +1737,35 @@ def _replan_blocked_orders(
     the same lookups ``weekly_planning`` hands ``grounding_violations``.
     Never raises: a replan failure must not fail the sweep. Returns how
     many blocked tasks were considered."""
+    from minions import activity
     from minions.crews.plan_grounding import PlanFacts
     from minions.crews.refinement import create_task_for_item
     from minions.crews.replan import evaluate_replans
     from minions.onboarding import build_profile
     from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+    from minions.sprint_audit.lead import append_decision_entry
+
+    # The replan path emits its decisions onto the sprint's lead record
+    # (crew-lead-loop D18); the history is read once and kept current
+    # in-memory so a second replan in the same sweep dedupes.
+    lead_records = activity.read_events(["sprint_lead"])
+
+    def record_decision_for(d: Decision) -> Any:
+        def record(decision_event: Any) -> Any:
+            entry = append_decision_entry(
+                record=activity.append,
+                history=[e for e in lead_records if e.decision_id == str(d.id)],
+                tenant_id=d.tenant_id,
+                project=d.project,
+                decision_id=d.id,
+                sprint_number=d.sprint_number,
+                decision_event=decision_event,
+            )
+            if entry is not None:
+                lead_records.append(entry)
+            return entry
+
+        return record
 
     def profile_for(d: Decision) -> Any:
         manifest = manifests_by_key.get((d.tenant_id, d.project))
@@ -1684,6 +1790,7 @@ def _replan_blocked_orders(
         ),
         save_task=task_store.save,
         save_decision=store.save,
+        record_decision_for=record_decision_for,
     )
     return len(outcomes)
 

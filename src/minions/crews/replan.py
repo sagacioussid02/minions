@@ -369,10 +369,16 @@ def attempt_replan(
     create_task: Callable[[Decision, PlanItem, TaskCategory], Task],
     save_task: Callable[[Task], Any],
     save_decision: Callable[[Decision], Any],
+    record_decision: Callable[[Any], Any] | None = None,
     now: datetime | None = None,
 ) -> ReplanOutcome:
     """Try to replace one blocked task. Never raises on a gate failure:
-    the failure is recorded on the task and reported in the outcome."""
+    the failure is recorded on the task and reported in the outcome.
+
+    On a successful replan the deciding path emits its structured
+    decision for the sprint's lead record (crew-lead-loop D18) through
+    ``record_decision`` when the caller wires one; a recorder failure
+    never undoes the replan."""
     now = now or datetime.now(tz=UTC)
     base = {"task_id": str(task.id), "project": task.project}
     if task.status != "blocked":
@@ -438,6 +444,19 @@ def attempt_replan(
     state["by_order"] = by_order
     _set_replans_state(decision, state)
     save_decision(decision)
+    if record_decision is not None:
+        try:
+            from minions.sprint_audit.lead import lead_decision_for_replan
+
+            record_decision(
+                lead_decision_for_replan(
+                    original_task_id=str(task.id),
+                    replacement_task_id=str(replacement.id),
+                    project=task.project,
+                )
+            )
+        except Exception:  # noqa: BLE001 - the lead record never blocks a replan
+            logger.warning("lead decision record failed for replan of %s", task.id, exc_info=True)
     return ReplanOutcome(status="replanned", replacement_id=str(replacement.id), **base)  # type: ignore[arg-type]
 
 
@@ -469,6 +488,7 @@ def evaluate_replans(
     create_task: Callable[[Decision, PlanItem, TaskCategory], Task],
     save_task: Callable[[Task], Any],
     save_decision: Callable[[Decision], Any],
+    record_decision_for: Callable[[Decision], Callable[[Any], Any] | None] | None = None,
     now: datetime | None = None,
 ) -> list[ReplanOutcome]:
     """Replan the blocked tasks of every in-window sprint among the newest
@@ -507,6 +527,7 @@ def evaluate_replans(
                     create_task=create_task,
                     save_task=save_task,
                     save_decision=save_decision,
+                    record_decision=record_decision_for(d) if record_decision_for else None,
                     now=now,
                 )
                 outcomes.append(outcome)

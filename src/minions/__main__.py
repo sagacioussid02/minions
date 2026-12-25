@@ -3858,8 +3858,42 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
         record_turns=transcript_recorder(tid),
         corrections_for=_question_corrections,
         runs_for=lambda q: make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        record_lead_decision=_lead_decision_recorder(tid, question_id),
     )
     return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
+
+
+def _lead_decision_recorder(tenant_id: str, question_id: str) -> Any:
+    """Emit a PO ruling onto its sprint's lead record (crew-lead-loop
+    task 1, D18). Best-effort: a question with no sprint Decision
+    records nothing, and the lead sweep derives the ruling from the
+    question record either way."""
+
+    def record(decision_event: Any) -> Any:
+        from minions import activity
+        from minions.questions import make_question_store
+        from minions.sprint_audit.lead import append_decision_entry
+
+        q = make_question_store(QUESTIONS_PATH).get(question_id)
+        if q is None or q.related_decision_id is None:
+            return None
+        sprint = _store().get(q.related_decision_id)
+        history = [
+            e
+            for e in activity.read_events(["sprint_lead"])
+            if e.decision_id == str(q.related_decision_id)
+        ]
+        return append_decision_entry(
+            record=activity.append,
+            history=history,
+            tenant_id=tenant_id,
+            project=q.project,
+            decision_id=q.related_decision_id,
+            sprint_number=sprint.sprint_number if sprint is not None else None,
+            decision_event=decision_event,
+        )
+
+    return record
 
 
 def _run_question_sweep() -> None:
