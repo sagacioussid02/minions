@@ -138,3 +138,26 @@ def provision_tenant(*args: Any, **kwargs: Any) -> Tenant:
         "owner signs in through the web — Python reads tenants, it "
         "never creates them."
     )
+
+
+# Beta design rule 1: one fleet per database. The founder's projects ran
+# from the org repo's crons against this database, with older code, and
+# broke whenever this repo wrote something new. With this switch on, the
+# tenant worker schedules and runs the founder like any other tenant; the
+# org repo's schedules must be off first (cutover steps in beta-design.md).
+FOUNDER_ON_WORKER_ENV = "MINIONS_FOUNDER_ON_WORKER"
+
+
+def founder_on_worker() -> bool:
+    """True when the tenant worker owns the founder's projects."""
+    import os
+
+    return os.environ.get(FOUNDER_ON_WORKER_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def founder_tenant_id() -> str | None:
+    """The founder workspace's id, from ``MINIONS_FOUNDER_TENANT_ID``."""
+    import os
+
+    value = (os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip()
+    return value or None

@@ -678,8 +678,10 @@ def launch_counted(raw: dict[str, Any], row: tuple[int, int | None] | None) -> i
 
 def load_scheduler_inputs() -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
-    needs. Unscoped (it spans tenants); the founder is excluded."""
+    needs. Unscoped (it spans tenants). The founder is excluded unless the
+    worker owns it (``MINIONS_FOUNDER_ON_WORKER``, beta design rule 1)."""
     from minions.db.connection import connect
+    from minions.tenants import founder_on_worker
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
@@ -687,8 +689,9 @@ def load_scheduler_inputs() -> SchedulerInputs:
             SELECT tp.tenant_id, tp.project, tp.created_at, tp.manifest_json
             FROM tenant_projects tp
             JOIN tenants t ON t.tenant_id = tp.tenant_id
-            WHERE NOT t.founder
-            """
+            WHERE NOT t.founder OR %s
+            """,
+            (founder_on_worker(),),
         )
         project_rows = cur.fetchall()
         cur.execute(
