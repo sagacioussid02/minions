@@ -3,7 +3,11 @@
 A sprint closes when every task has ended, when a later sprint's plan for
 the same project is approved, or — once the caller supplies the sprint's
 window (delivery-floor D1) — when that window ends, whichever comes first.
-Inside its window a blocked task does not end a sprint. Each closed sprint
+Inside its window a blocked task does not end a sprint, and inside its
+window a later plan closes it early only when the OWNER approved that
+plan (red-team hole 5): a plan the PO or the autopilot approved does not
+cut the sprint's own window — and its replans — short. Once the window
+has ended the later plan's approver no longer matters. Each closed sprint
 is audited once. Only a project's two newest
 sprints are considered, so turning the audit on does not re-judge history.
 
@@ -59,6 +63,55 @@ class PullRequests(Protocol):
 class Candidate:
     decision: Decision
     later_plan_approved: bool
+    later_plan_approved_by_owner: bool = False
+
+
+# Who counts as the owner when a Decision's approval is attributed, mirroring
+# sprint_audit/floor.py's OWNER_ANSWERED_BY for question answers: the owner's
+# own actions are recorded as "operator" (the CLI / HQ approval path) or
+# "owner". A crew role — the PO ("product_owner"), the autopilot, any agent
+# role — is never the owner.
+OWNER_APPROVAL_ACTORS = frozenset({"operator", "owner"})
+
+# Payload keys (Decision allows extras, and other writers stamp them) that
+# can carry who approved a Decision.
+_APPROVER_KEYS = ("approved_by", "resolved_by", "answered_by", "decided_by")
+
+# Markers in ``resolved_reason`` that attribute an approval to machinery,
+# never to the owner: every crew/autopilot approval path in the codebase
+# stamps one of these (initiative AUTO_REASON / DEFAULT_YES_REASON,
+# sentry AUTO_REASON, the PR review loop's and the repair lease's
+# "auto-approved …", the conflict resolver's "autonomous: …"). An owner's
+# approval through ``decisions approve`` carries no reason or the owner's
+# own words — never these markers.
+_NON_OWNER_REASON_MARKERS = ("crew:", "auto-approved", "autonomous:", "site-sentry:")
+
+
+def approved_by_owner(decision: Decision) -> bool:
+    """Whether this Decision's approval was the owner's own act. Fail closed.
+
+    Decision has no typed approver field, so the attribution is read from
+    what approval paths actually record, in order:
+
+    * an explicit approver stamp in the payload extras
+      (``approved_by`` / ``resolved_by`` / ``answered_by`` / ``decided_by``)
+      decides outright — only "operator"/"owner" is the owner;
+    * a ``resolved_reason`` carrying a crew/autopilot marker (see
+      ``_NON_OWNER_REASON_MARKERS``) is a machinery approval, not the owner's;
+    * anything else — no stamp, no marker — is the owner's approval path:
+      the only remaining way a Decision becomes APPROVED is the operator's
+      own ``decisions approve`` / HQ approval, which records no crew marker.
+
+    A record that positively attributes the approval to anyone else, or to
+    machinery, is therefore never an owner approval.
+    """
+    extra = decision.__pydantic_extra__ or {}
+    for key in _APPROVER_KEYS:
+        who = extra.get(key)
+        if isinstance(who, str) and who.strip():
+            return who.strip().lower() in OWNER_APPROVAL_ACTORS
+    reason = (decision.resolved_reason or "").lower()
+    return not any(marker in reason for marker in _NON_OWNER_REASON_MARKERS)
 
 
 def run_id_for(decision_id: object) -> UUID:
@@ -77,7 +130,15 @@ def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
         sprints.sort(key=lambda d: (d.sprint_number, d.created_at))
         newest = sprints[-NEWEST_SPRINTS:]
         top = max(d.sprint_number for d in sprints if d.sprint_number is not None)
-        out.extend(Candidate(d, (d.sprint_number or 0) < top) for d in newest)
+        for d in newest:
+            later = [x for x in sprints if (x.sprint_number or 0) > (d.sprint_number or 0)]
+            out.append(
+                Candidate(
+                    d,
+                    (d.sprint_number or 0) < top,
+                    later_plan_approved_by_owner=any(approved_by_owner(x) for x in later),
+                )
+            )
     return out
 
 
@@ -87,6 +148,7 @@ def closed_by(
     later_plan_approved: bool,
     *,
     window_open: bool | None = None,
+    later_plan_approved_by_owner: bool = False,
 ) -> ClosedBy | None:
     """Why this sprint closed, or None while it is still running.
 
@@ -96,6 +158,13 @@ def closed_by(
     approved plan still closes it as ``next_plan_approved``; and once the
     window has ended a sprint in any other state closes as
     ``window_ended``.
+
+    While the window is still open, ``next_plan_approved`` additionally
+    requires the later plan to have been approved by the owner
+    (``later_plan_approved_by_owner``): a PO- or autopilot-approved next
+    plan does not close this sprint early. Once the window has ended the
+    approver no longer matters — the close is recorded as
+    ``next_plan_approved`` exactly as before, ahead of ``window_ended``.
     """
     if window_open is None:
         if is_closable(tasks, merged):
@@ -105,7 +174,7 @@ def closed_by(
         return None
     if is_closable(tasks, merged, window_open=True):
         return "all_tasks_ended"
-    if later_plan_approved:
+    if later_plan_approved and (window_open is False or later_plan_approved_by_owner):
         return "next_plan_approved"
     if window_open is False and tasks:
         return "window_ended"
@@ -284,6 +353,7 @@ def audit_closed_sprints(
             merged,
             c.later_plan_approved,
             window_open=window.is_open() if window is not None else None,
+            later_plan_approved_by_owner=c.later_plan_approved_by_owner,
         )
         if why is None:
             continue

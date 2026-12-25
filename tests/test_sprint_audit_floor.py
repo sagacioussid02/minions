@@ -280,7 +280,7 @@ def waiver_q(d: Decision, **kw: Any) -> QuestionRecord:
         "kind": "floor_waiver",
         "related_decision_id": d.id,
         "status": QuestionStatus.ANSWERED,
-        "answer": "Waive it — the owner was away that week.",
+        "answer": "Waive: the owner was away that week.",
         "answered_by": "operator",
         "answered_at": NOW,
     }
@@ -290,7 +290,7 @@ def waiver_q(d: Decision, **kw: Any) -> QuestionRecord:
 
 def test_waiver_only_from_the_owners_affirmative_answer() -> None:
     d = decision(2)
-    assert waiver_reason([waiver_q(d)], d.id) == "Waive it — the owner was away that week."
+    assert waiver_reason([waiver_q(d)], d.id) == "the owner was away that week."
     # A PO-judged answer is DECIDED with the PO as answered_by: never a waiver.
     assert waiver_reason([waiver_q(d, answered_by="product_owner")], d.id) is None
     assert (
@@ -308,12 +308,94 @@ def test_waiver_only_from_the_owners_affirmative_answer() -> None:
 
 
 def test_answer_waives_parsing() -> None:
-    assert answer_waives("Waive it, reason: holidays")
-    assert answer_waives("yes, waive")
+    # Only the explicit Waive choice, at the start of the answer, waives.
+    assert answer_waives("Waive: holidays")
+    assert answer_waives("Waive — holidays")
+    assert not answer_waives("yes, waive")
     assert not answer_waives("Do not waive")
+    assert not answer_waives("Don't waive: replan it")
     assert not answer_waives("No")
     assert not answer_waives("")
     assert not answer_waives(None)
+
+
+def test_waiver_free_text_instructions_never_waive() -> None:
+    # Red-team hole 4: answers the old question wording invited — a
+    # "yes"/"ok" plus an instruction to do other work — waived by accident.
+    d = decision(2)
+    for text in (
+        "Yes, have them redo FormatMoney first",
+        "ok but replan the CI item",
+        "Yes",
+        "ok",
+        "Approved, ship the rest instead",
+    ):
+        assert not answer_waives(text), text
+        assert waiver_reason([waiver_q(d, answer=text)], d.id) is None, text
+    t = task(d, 7)
+    r = compute(
+        [t],
+        [SprintPR(7, False, CODE, str(t.id))],
+        {},
+        questions=[waiver_q(d, answer="Yes, have them redo FormatMoney first")],
+        decision=d,
+    )
+    assert r.verdict == "below_floor" and r.waiver_reason is None
+
+
+def test_waiver_explicit_choices() -> None:
+    d = decision(2)
+    # Explicit Waive with a reason waives; the reason is the separate field.
+    q = waiver_q(d, answer="Waive: the owner was away that week.")
+    assert waiver_reason([q], d.id) == "the owner was away that week."
+    # Explicit Don't waive does not, whatever follows it.
+    q = waiver_q(d, answer="Don't waive: replan the CI item instead.")
+    assert waiver_reason([q], d.id) is None
+    q = waiver_q(d, answer="Do not waive — ship it next sprint.")
+    assert waiver_reason([q], d.id) is None
+
+
+def test_waiver_pinned_revision_wins_over_free_text() -> None:
+    # The choice parsed at answer time (approval_revision) is what the
+    # floor reads; the raw answer text alone is never re-interpreted.
+    d = decision(2)
+    q = waiver_q(
+        d,
+        answer="redo FormatMoney first",
+        approval_revision={"choice": "waive", "reason": "owner away"},
+    )
+    assert waiver_reason([q], d.id) == "owner away"
+    q = waiver_q(
+        d,
+        answer="Waive: holidays",
+        approval_revision={"choice": "dont_waive", "reason": "replan instead"},
+    )
+    assert waiver_reason([q], d.id) is None
+
+
+def test_answer_question_pins_the_floor_waiver_choice(tmp_path: Any) -> None:
+    # answer_question parses a floor_waiver answer ONCE into the pinned
+    # approval_revision shape, exactly as it does for sprint_review.
+    from minions.questions.service import answer_question
+    from minions.questions.store import QuestionStore
+
+    store = QuestionStore(tmp_path / "questions.json")
+    d = decision(2)
+    q = waiver_q(d, status=QuestionStatus.OPEN, answer=None, answered_by=None, answered_at=None)
+    store.save(q)
+    answered = answer_question(
+        q.id, store=store, answer="Yes, have them redo FormatMoney first", answered_by="operator"
+    )
+    assert answered.approval_revision == {"choice": None, "reason": ""}
+    assert waiver_reason([answered], d.id) is None
+
+    q2 = waiver_q(d, status=QuestionStatus.OPEN, answer=None, answered_by=None, answered_at=None)
+    store.save(q2)
+    answered2 = answer_question(
+        q2.id, store=store, answer="Waive: owner was away", answered_by="operator"
+    )
+    assert answered2.approval_revision == {"choice": "waive", "reason": "owner was away"}
+    assert waiver_reason([answered2], d.id) == "owner was away"
 
 
 def test_work_order_checks_pass_reads_the_run_record() -> None:
@@ -468,11 +550,118 @@ def test_sweep_idempotent_records_across_runs() -> None:
             record=records.append,
             now=NOW,
         )
-    assert len(records) == 1  # same verdict: nothing written twice
-    assert records[0].run_id == f"sprint-floor-{d.id}-met"
+    assert len(records) == 1  # same verdict and counts: nothing written twice
+    assert records[0].run_id == f"sprint-floor-{d.id}-met-1-0-1"
     assert records[0].extra is not None
     assert records[0].extra["crew_ready"] == 1 and records[0].extra["target"] == 1
     assert saved == []  # met, and not closed: no waiver ask
+
+
+def test_run_id_carries_the_counts() -> None:
+    from minions.sprint_audit.floor import FloorResult, run_id_for
+
+    base = FloorResult(crew_ready=2, merged=0, waiting_on_owner=2, target=2,
+                       basis="crew_ready", verdict="below_floor")  # fmt: skip
+    assert run_id_for("d1", base) == "sprint-floor-d1-below_floor-2-0-2"
+    # Same verdict, any count moving: a different id.
+    for changed in (
+        FloorResult(
+            crew_ready=1,
+            merged=0,
+            waiting_on_owner=1,
+            target=2,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+        FloorResult(
+            crew_ready=2,
+            merged=1,
+            waiting_on_owner=1,
+            target=2,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+        FloorResult(
+            crew_ready=2,
+            merged=0,
+            waiting_on_owner=2,
+            target=3,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+    ):
+        assert run_id_for("d1", changed) != run_id_for("d1", base)
+
+
+def _floor_sweep(
+    records: list[ActivityEntry],
+    saved: list[QuestionRecord],
+    qs: list[QuestionRecord],
+    d: Decision,
+    tasks: list[Task],
+    gh_prs: dict[int, tuple[bool, str]],
+) -> list[Any]:
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    return evaluate_floors(
+        decisions=[d],
+        tasks_for=lambda _d: tasks,
+        github_for=lambda _d: GH(gh_prs),
+        questions=qs,
+        save_question=saved.append,
+        run_for=lambda _t: None,
+        verdict_for=lambda _d, _n, _h: verdict(),
+        crew_merging_for=lambda _d: False,
+        is_closed=lambda _d, _t: False,
+        window_for=lambda _d: window,
+        existing_run_ids=lambda: {e.run_id for e in records},
+        record=records.append,
+        now=NOW,
+    )
+
+
+def test_sweep_changed_counts_same_verdict_writes_a_fresh_record() -> None:
+    # Red-team hole 2: the verdict stays met while the counts move —
+    # the owner merges one of the 2 ready PRs, and HQ must not keep
+    # showing the stale "2 waiting on you": the second sweep writes a
+    # new record because the counts are in its id.
+    d = decision(1)  # target 1
+    t1, t2 = task(d, 7), task(d, 8)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7), merge_ask_q(8)]
+    _floor_sweep(records, saved, qs, d, [t1, t2], {7: (False, "abc123"), 8: (False, "abc123")})
+    assert len(records) == 1
+    assert records[0].extra is not None and records[0].extra["waiting_on_owner"] == 2
+    assert records[0].extra["verdict"] == "met"
+    _floor_sweep(records, saved, qs, d, [t1, t2], {7: (True, "abc123"), 8: (False, "abc123")})
+    assert len(records) == 2
+    assert records[1].run_id != records[0].run_id
+    assert records[1].extra is not None and records[1].extra["merged"] == 1
+    assert records[1].extra["waiting_on_owner"] == 1
+    assert records[1].extra["verdict"] == "met"
+
+
+def test_sweep_met_below_met_writes_a_fresh_met_record() -> None:
+    # Red-team hole 2: met -> below_floor -> met must not be lost to the
+    # first met record's id; the return to met (with the merged count
+    # moved meanwhile) writes a fresh met record.
+    d = decision(1)  # target 1
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    _floor_sweep(records, saved, qs, d, [t], {7: (False, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "met"
+    first_met_id = records[-1].run_id
+    # The merge ask is withdrawn: the PR is no longer ready -> below.
+    qs[:] = [merge_ask_q(7, status=QuestionStatus.WITHDRAWN)]
+    _floor_sweep(records, saved, qs, d, [t], {7: (False, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "below_floor"
+    # The owner merges the PR: back to met, merged count now 1.
+    _floor_sweep(records, saved, qs, d, [t], {7: (True, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "met"
+    assert records[-1].run_id != first_met_id
+    assert len(records) == 3
 
 
 def test_sweep_never_raises_on_a_broken_sprint() -> None:
