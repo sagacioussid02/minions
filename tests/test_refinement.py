@@ -195,6 +195,45 @@ def test_subtask_overflow_falls_back_to_parents(tmp_path: Path) -> None:
     assert {t.title for t in tasks} == {"feat-0", "feat-1", "feat-2"}
 
 
+def test_refinement_stamps_work_order_on_task(tmp_path: Path) -> None:
+    """work-orders-plan-gate D1: the order travels onto payload["work_order"]."""
+    store = TaskStore(tmp_path / "tasks.json")
+    plan = StructuredSprintPlan(
+        goal="g",
+        features=[
+            PlanItem(
+                title="Add FormatMoney",
+                estimated_effort="m",
+                files=["tally.go"],
+                symbols=["NetBalances"],
+                adds_symbols=["FormatMoney"],
+                checks=["exports FormatMoney", "base tests pass"],  # type: ignore[arg-type]
+                not_paths=["docs/tally.md"],
+                not_symbols=["NetBalances"],
+            ),
+            PlanItem(title="plain item", estimated_effort="s"),
+        ],
+    )
+    decision = _approved_sprint_decision(plan)
+    tasks = refine_decision(decision, task_store=store)
+    by_title = {t.title: t for t in tasks}
+    ordered = by_title["Add FormatMoney"]
+    assert ordered.payload["files"] == ["tally.go"]  # existing behaviour unchanged
+    assert ordered.payload["work_order"] == {
+        "files": ["tally.go"],
+        "symbols": ["NetBalances"],
+        "adds_symbols": ["FormatMoney"],
+        "checks": [
+            {"kind": "exports", "arg": "FormatMoney", "text": ""},
+            {"kind": "base_tests_pass", "arg": "", "text": ""},
+        ],
+        "not_paths": ["docs/tally.md"],
+        "not_symbols": ["NetBalances"],
+    }
+    # An item with no work-order fields stamps no work_order key.
+    assert "work_order" not in by_title["plain item"].payload
+
+
 def test_item_without_subtasks_behaves_as_before(tmp_path: Path) -> None:
     """Regression: PlanItems without subtasks land as a single Task."""
     store = TaskStore(tmp_path / "tasks.json")
