@@ -164,6 +164,10 @@ class EngineerResult(BaseModel):
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
     api_violations: list[str] = Field(default_factory=list)
+    # Beta design rule 2: existing test assertions this change drops that
+    # neither the task nor the review asked for. Non-empty means the PR was
+    # labelled minions:needs-approval and the owner was told which ones.
+    held_assertions: list[str] = Field(default_factory=list)
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -1420,6 +1424,14 @@ def run_engineer_crew(
     # Live path — bracket the whole branch+commit+PR+review block as a
     # single "engineer is running" activity event so the dashboard's
     # running-now badge stays lit until the PR is open.
+    held_assertions = _held_assertions(
+        github,
+        allowed_files,
+        read_branch=read_branch,
+        plan_text=_plan_text(decision, task),
+        review_pr=existing_pr_number if is_review_response else None,
+    )
+
     with crew_run(
         crew="engineer",
         project=manifest.name,
@@ -1451,6 +1463,7 @@ def run_engineer_crew(
             ),
             api_diff=api_diff,
             owner_agent_id=eng_min.name,
+            held_assertions=held_assertions,
         )
 
 
@@ -1462,6 +1475,50 @@ def war_room_priority_for(decision: Decision, task: SprintTask | None) -> WarRoo
             if value == p:
                 return p
     return decision.war_room_priority
+
+
+def _held_assertions(
+    github: GitHubClient,
+    files: list[FilePatch],
+    *,
+    read_branch: str,
+    plan_text: str,
+    review_pr: int | None,
+) -> list[str]:
+    """Rule 2: existing assertions this change drops without being asked."""
+    from minions.crews.assertion_guard import assertion_changes, may_change_tests
+
+    feedback = ""
+    if review_pr is not None:
+        with suppress(Exception):
+            feedback = render_review_feedback(_gather_review_comments(github, review_pr))
+    if may_change_tests(plan_text, feedback):
+        return []
+
+    def read_base(path: str) -> str | None:
+        with suppress(Exception):
+            return github.get_text_file(path=path, branch=read_branch)
+        return None
+
+    try:
+        return assertion_changes(((f.path, f.content) for f in files), read_base)
+    except Exception:  # noqa: BLE001 - an unreadable base never blocks the run
+        logger.warning("assertion check failed", exc_info=True)
+        return []
+
+
+def _hold_for_changed_assertions(github: GitHubClient, number: int, held: list[str]) -> None:
+    """Label the PR so nothing merges it automatically, and say why."""
+    from minions.crews.assertion_guard import HOLD_LABEL, hold_comment
+
+    try:
+        github.ensure_label(
+            name=HOLD_LABEL, color="d93f0b", description="Waiting for the owner's approval"
+        )
+        github.add_labels(number=number, labels=[HOLD_LABEL])
+        github.comment_on_pull_request(number=number, body=hold_comment(held))
+    except Exception:  # noqa: BLE001 - logged; the run record still names the hold
+        logger.warning("could not hold PR #%s for changed assertions", number, exc_info=True)
 
 
 def _label_war_room_pr(
@@ -1500,6 +1557,7 @@ def _run_engineer_live_path(
     claim_check: str = "not run",
     api_diff: ApiSurfaceDiff | None = None,
     owner_agent_id: str | None = None,
+    held_assertions: list[str] | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
 
@@ -1628,6 +1686,11 @@ def _run_engineer_live_path(
                 github.delete_branch(name=branch_name)
         raise
 
+    held = list(held_assertions or [])
+    hold_target = existing_pr_number if in_place else pr_number
+    if held and hold_target is not None:
+        _hold_for_changed_assertions(github, hold_target, held)
+
     # §3.4 — operator-review notifier comment. Distinct from the TTL code review
     # below: this is a one-paragraph briefing for the human, posted whether or
     # not the LLM-based TTL review runs. In-place retries skip the operator
@@ -1717,6 +1780,7 @@ def _run_engineer_live_path(
         preflight_retries=int((preflight_state or {}).get("retries") or 0),
         preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
+        held_assertions=held,
     )
 
 
