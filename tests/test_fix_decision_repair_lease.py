@@ -390,6 +390,7 @@ def test_two_repair_attempts_escalate_to_owner(tmp_path: Path) -> None:
     q = questions.list_all()[0]
     assert "Repair attempts used: 2/2" in (q.context or "")
     assert leases.active("minionsy/ts-tally", 3, now=T0) is None
+    assert rec.escalated_at_head == "head-1"  # the ruling is pinned to this head
 
 
 def test_review_passes_alone_do_not_end_the_fix_loop(tmp_path: Path) -> None:

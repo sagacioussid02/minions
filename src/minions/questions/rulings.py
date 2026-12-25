@@ -139,6 +139,30 @@ _CREW_LIMIT = (
 )
 
 
+_MOVED = (
+    "The pull request changed after this was decided (it's now at {head}). "
+    "Should it get another repair round, be closed, or be left for you?"
+)
+
+
+def _head_moved(
+    record: EngineerRunRecord,
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+) -> str | None:
+    """The PR's current head when it differs from the escalated one."""
+    pinned = record.escalated_at_head
+    if not pinned or manifest is None or record.pr_number is None:
+        return None
+    github = open_github(manifest)
+    if github is None:
+        return None
+    head: str | None = None
+    with suppress(Exception), github:
+        head = github.get_pull_request(record.pr_number).head_sha
+    return head if head and head != pinned else None
+
+
 def _reask(q: QuestionRecord, *, reason: str, now: datetime) -> None:
     q.status = QuestionStatus.ASKED
     q.authority = "owner"
@@ -232,6 +256,15 @@ def apply_pr_rulings(
                 continue
 
             manifest = manifests_by_name.get(record.project)
+            moved = _head_moved(record, manifest, open_github)
+            if moved is not None and action != "leave":
+                # The ruling was made about another version of the PR, for
+                # example the owner pushed a fix since. Ask again about this one.
+                if not dry_run:
+                    _reask(q, reason=_MOVED.format(head=moved[:7]), now=now)
+                    questions_store.save(q)
+                out("reasked", f"the PR moved to {moved[:7]} since the escalation", by=by)
+                continue
             if dry_run:
                 out("applied", "dry run", action=action, by=by)
                 continue
@@ -257,6 +290,7 @@ def apply_pr_rulings(
                 record.followup_attempts = 0
                 record.review_round = 0
                 record.escalated_question_id = None
+                record.escalated_at_head = None
                 record.repair_lease_holder = None
                 close_episode(record)
                 if by == "crew":

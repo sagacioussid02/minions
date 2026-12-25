@@ -247,3 +247,36 @@ def test_a_decided_meeting_carries_its_pr_action_onto_the_question() -> None:
     apply_result(q, result, now=T0, run_id="r1", owner_deadline=timedelta(days=3))
     assert q.status is QuestionStatus.DECIDED
     assert q.pr_action == "close"
+
+
+class _HeadGH(_GH):
+    def __init__(self, head: str) -> None:
+        super().__init__()
+        self.head = head
+
+    def get_pull_request(self, number: int) -> Any:
+        return SimpleNamespace(head_sha=self.head)
+
+
+def test_a_ruling_about_an_older_head_is_asked_again(tmp_path: Path) -> None:
+    """Beta design rule 5: a ruling is pinned to the head it was asked about.
+    The owner pushed a fix after the escalation; "close" must not close it."""
+    q = _question(QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close")
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _HeadGH("bbb2222")
+
+    out = _apply(runs, questions, gh)
+
+    assert out[0].status == "reasked" and "bbb2222"[:7] in out[0].reason
+    assert gh.closed == []
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ASKED
+    assert "changed after this was decided" in (back.recommendation or "")
+
+
+def test_a_ruling_at_the_same_head_is_carried_out(tmp_path: Path) -> None:
+    q = _question(QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close")
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _HeadGH("aaa1111")
+    assert _apply(runs, questions, gh)[0].status == "applied"
+    assert gh.closed == [5]
