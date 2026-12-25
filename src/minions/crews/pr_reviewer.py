@@ -548,7 +548,10 @@ def _prompt(
             f"- {v}" for v in claim_violations
         )
     elif repo_files is not None:
-        claims_block = "passed — every referenced file/command checked out"
+        claims_block = (
+            "passed — every referenced file/command checked out, and every "
+            "import in a changed doc example exists in the code"
+        )
     else:
         claims_block = "not run — repo tree unavailable"
     if repo_files is None:
@@ -584,6 +587,12 @@ def _prompt(
            from it — must be flagged, never approved past. If the
            Automated claim check below lists ANY violation, your verdict
            MUST be `request_changes` and you must cite the violations.
+        5. A prior review comment is a claim, not a fact. What a file
+           exports or contains is decided by the code (the diff, the Repo
+           ground truth and the Automated claim check), never by an earlier
+           review or crew note: those can describe another PR's branch.
+           If the code contradicts a prior concern, say the concern was
+           wrong and why, and do not block on it.
 
         ## Output
         Return a JSON object exactly matching this shape:
