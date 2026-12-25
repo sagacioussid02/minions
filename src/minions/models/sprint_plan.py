@@ -180,6 +180,10 @@ class PlanItem(BaseModel):
     # moves, or None ("none" from the planner). Optional: plans written
     # before this change parse with None.
     kpi: str | None = None
+    # delivery-floor-owner-feedback D6: the owner-feedback item ids this
+    # order addresses (see minions/questions/feedback.py for the id
+    # scheme). Optional: plans written before this change parse empty.
+    addresses_feedback: list[str] = Field(default_factory=list)
     checks: list[WorkCheck] = Field(default_factory=list)
     not_paths: list[str] = Field(default_factory=list)
     not_symbols: list[str] = Field(default_factory=list)
@@ -225,7 +229,15 @@ class PlanItem(BaseModel):
             return None
         return n if n >= 1 else None
 
-    @field_validator("files", "symbols", "adds_symbols", "not_paths", "not_symbols", mode="before")
+    @field_validator(
+        "files",
+        "symbols",
+        "adds_symbols",
+        "not_paths",
+        "not_symbols",
+        "addresses_feedback",
+        mode="before",
+    )
     @classmethod
     def _files_list(cls, v: object) -> object:
         """A bad list value is dropped, not fatal (files only enables fan-out)."""
@@ -311,6 +323,39 @@ class StructuredSprintPlan(BaseModel):
     # with no settled goal), and the direction milestone the sprint serves.
     goal_source: GoalSource | None = None
     milestone: str = ""
+    # delivery-floor-owner-feedback D6: the PO's explicit response per
+    # owner-feedback item id it answers without an order ("not doing X
+    # because …"), and — stamped by planning after the corrective retry,
+    # never written by the planner — the items still unaddressed, as
+    # "Not addressed: …" lines. Both empty on plans predating the gate.
+    feedback_responses: dict[str, str] = Field(default_factory=dict)
+    feedback_unaddressed: list[str] = Field(default_factory=list)
+
+    @field_validator("feedback_responses", mode="before")
+    @classmethod
+    def _feedback_responses(cls, v: object) -> object:
+        """Item id → PO response text; malformed entries are dropped,
+        never a failed plan (the gate then flags the item unaddressed)."""
+        if not isinstance(v, dict):
+            return {}
+        out: dict[str, str] = {}
+        for key, value in v.items():
+            k, text = str(key).strip(), str(value).strip() if value is not None else ""
+            if k and text:
+                out[k] = text
+        return out
+
+    @field_validator("feedback_unaddressed", mode="before")
+    @classmethod
+    def _feedback_unaddressed(cls, v: object) -> object:
+        """Stamp lines as text; anything else is dropped, not fatal."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        return []
 
     def total_items(self) -> int:
         return sum(len(getattr(self, k)) for k in ("features", "bugs", "tech_debt", "ops", "docs"))
@@ -351,6 +396,8 @@ class StructuredSprintPlan(BaseModel):
                 lines.append(f"- {label}**{item.title}** [{item.estimated_effort}]{owner}")
                 if item.kpi:
                     lines.append(f"  - _kpi_: {item.kpi}")
+                if item.addresses_feedback:
+                    lines.append(f"  - _addresses feedback_: {', '.join(item.addresses_feedback)}")
                 if item.rationale:
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:
@@ -369,6 +416,19 @@ class StructuredSprintPlan(BaseModel):
                 not_entries = list(item.not_paths) + list(item.not_symbols)
                 if not_entries:
                     lines.append(f"  - _not_: {', '.join(not_entries)}")
+            lines.append("")
+        if self.feedback_responses:
+            # delivery-floor-owner-feedback D6: the PO's answers to owner
+            # feedback it did not turn into an order, where the owner
+            # reads the proposal.
+            lines.append("### Owner feedback responses")
+            for item_id, response in self.feedback_responses.items():
+                lines.append(f"- {item_id}: {response}")
+            lines.append("")
+        if self.feedback_unaddressed:
+            lines.append("### Owner feedback not addressed")
+            for line in self.feedback_unaddressed:
+                lines.append(f"- {line}")
             lines.append("")
         if self.risks:
             lines.append("### Risks")

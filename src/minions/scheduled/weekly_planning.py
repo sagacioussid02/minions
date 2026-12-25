@@ -640,6 +640,21 @@ def run_weekly_planning(
                     manifest.tenant_id,
                     manifest.name,
                 )
+            # delivery-floor-owner-feedback D6: the plan must consume the
+            # owner's feedback from the latest answered sprint_review.
+            # Never blocks planning (feedback_items_for returns [] on
+            # failure).
+            feedback_items: list[Any] = []
+            with suppress(Exception):
+                from minions.questions import make_question_store
+                from minions.questions.feedback import feedback_items_for
+
+                feedback_items = feedback_items_for(
+                    make_question_store(
+                        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+                    ),
+                    manifest.name,
+                )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -675,6 +690,7 @@ def run_weekly_planning(
                         audit_unavailable=audit_unavailable,
                         kpi_statuses=kpi_statuses,
                         learning_note=learning_note,
+                        feedback=feedback_items,
                         goal=goal,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(
