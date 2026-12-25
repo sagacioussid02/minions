@@ -32,7 +32,8 @@ function read(file) {
 
 test("previewText only truncates text longer than the preview budget", () => {
   const { previewText } = load("lib/expandable.ts");
-  assert.deepEqual(previewText("short goal", 90), { truncated: false, preview: "short goal" });
+  // Spread into this realm: the module runs in its own vm context.
+  assert.deepEqual({ ...previewText("short goal", 90) }, { truncated: false, preview: "short goal" });
   const long = "x".repeat(200);
   const r = previewText(long, 90);
   assert.equal(r.truncated, true);

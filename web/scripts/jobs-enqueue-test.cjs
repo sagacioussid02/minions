@@ -197,7 +197,7 @@ test("a failed onboarding insert is reported", async () => {
   const { submit, dispatches } = onboardRoute({ failInserts: true });
   const result = await submit();
   assert.deepEqual(plain(result.body.jobs), { queued: 0, failed: 1 });
-  assert.match(result.body.warning, /could not be fully queued/);
+  assert.match(result.body.warning, /First analysis could not be queued/);
   assert.equal(dispatches.length, 0);
 });
 
