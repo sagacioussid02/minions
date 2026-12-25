@@ -367,14 +367,21 @@ def _escalate_blocked_run(
     task: Task | None,
     reason: str,
     diagnostic: str | None = None,
+    *,
+    replan_available: bool = False,
 ) -> None:
     """File one owner question when a guardrail stops a sprint's work (#410).
 
     A sprint whose task is blocked would otherwise sit at "waiting for review"
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
+
+    Delivery-floor D4: while a PO replan is still available for the blocked
+    task (``replan_available``), no "Edit the plan so…" question is filed —
+    the replan replaces the order instead of making the block the owner's
+    homework. Once the replan is spent or has failed, filing resumes.
     """
-    if questions_store is None:
+    if questions_store is None or replan_available:
         return
     from minions.models.question import QuestionStatus
     from minions.questions.ask import ask, blocks_decision
@@ -422,6 +429,37 @@ def _escalate_blocked_run(
         )
     except Exception:  # noqa: BLE001 — the block is already recorded on the run
         return
+
+
+def _replan_available_for_blocked(
+    *,
+    decision: Decision,
+    task: Task | None,
+    task_store: TaskStoreLike | None,
+    decision_store: DecisionStore | None,
+    manifest: Manifest | None,
+) -> bool:
+    """Whether a PO replan can still replace this just-blocked task
+    (delivery-floor D4), which suppresses the guardrail owner question.
+    Any read failure means not available: the question files as before."""
+    if task is None or task_store is None or manifest is None:
+        return False
+    try:
+        from minions.crews.replan import replan_available
+        from minions.sprints.window import effective_cadence_hours, sprint_window
+
+        current = task_store.get(task.id) or task
+        persisted = decision_store.get(decision.id) if decision_store is not None else None
+        sprint = persisted or decision
+        window = sprint_window(sprint, effective_cadence_hours(manifest))
+        return replan_available(
+            current,
+            sprint,
+            list(task_store.list_by_decision(decision.id)),
+            window_open=window.is_open(),
+        )
+    except Exception:  # noqa: BLE001 - suppression is best-effort, filing is the fallback
+        return False
 
 
 def _blocking_question_ids(
@@ -1099,6 +1137,13 @@ def run_execute_approved(
                         task,
                         result.skip_reason or "engineer crew skipped",
                         diagnostic=diagnostic,
+                        replan_available=_replan_available_for_blocked(
+                            decision=decision,
+                            task=task,
+                            task_store=task_store,
+                            decision_store=store,
+                            manifest=manifest,
+                        ),
                     )
                 outcomes.append(
                     ExecuteOutcome(
@@ -1454,6 +1499,15 @@ def _audit_sprints(
                 window_for=window_for,
                 audit_store=audit_store,
             )
+        with suppress(Exception):
+            _replan_blocked_orders(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+            )
         return count
     finally:
         for c in clients.values():
@@ -1537,6 +1591,59 @@ def _evaluate_sprint_floors(
         record=activity.append,
     )
     return len(results)
+
+
+def _replan_blocked_orders(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+) -> int:
+    """Replan blocked orders in in-window sprints (delivery-floor D4).
+
+    The sweep-side pass that sees blocked transitions: the engineer runs
+    above (and the machinery path) set tasks to ``blocked``; this pass,
+    in the same post-sweep position as the floor evaluation, replaces
+    each blocked order the PO can still replan. The gate facts are the
+    planning crew's own: the project profile built from the repo, the
+    default branch's symbol surface, ``#N`` states and file contents —
+    the same lookups ``weekly_planning`` hands ``grounding_violations``.
+    Never raises: a replan failure must not fail the sweep. Returns how
+    many blocked tasks were considered."""
+    from minions.crews.plan_grounding import PlanFacts
+    from minions.crews.refinement import create_task_for_item
+    from minions.crews.replan import evaluate_replans
+    from minions.onboarding import build_profile
+    from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+
+    def profile_for(d: Decision) -> Any:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return build_profile(manifest, github_client=github_for(d))
+
+    def branch_for(d: Decision) -> str:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        return manifest.source.default_branch if manifest is not None else "main"
+
+    outcomes = evaluate_replans(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        window_for=window_for,
+        profile_for=profile_for,
+        symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
+        ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
+        facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        create_task=lambda d, item, category: create_task_for_item(
+            d, item=item, category=category, task_store=task_store
+        ),
+        save_task=task_store.save,
+        save_decision=store.save,
+    )
+    return len(outcomes)
 
 
 def _compute_kpis(
