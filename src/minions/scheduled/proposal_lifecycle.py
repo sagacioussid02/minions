@@ -33,6 +33,7 @@ from minions.models.decision import Decision, DecisionStatus
 from minions.onboarding.profile import ProjectProfile
 
 NUDGE_AFTER = timedelta(hours=48)
+NUDGE_REPEAT = timedelta(hours=72)
 WITHDRAWN_PREFIX = "withdrawn by the system"
 
 
@@ -127,27 +128,50 @@ def run_proposal_lifecycle(
             )
             continue
         extra = d.__pydantic_extra__ or {}
-        if now - d.created_at >= NUDGE_AFTER and not extra.get("age_nudged_at"):
-            d.__pydantic_extra__ = {**extra, "age_nudged_at": now.isoformat()}
-            store.save(d)  # type: ignore[attr-defined]
-            result.nudged.append(d)
+        if _nudge_due(d.created_at, extra.get("age_nudged_at"), now):
             hours = int((now - d.created_at).total_seconds() // 3600)
-            record("proposal_aged", d, {"age_hours": hours})
-            _tell(
+            delivered = _tell(
                 notify,
                 f"[minions] {sprint} for {d.project} has waited {hours}h for you",
                 f"{sprint} for {d.project} is still waiting on your decision after {hours} hours. "
                 "While it waits, the crew plans nothing new for this project. "
                 "Approve it or reject it in HQ (Decisions).",
             )
+            record("proposal_aged", d, {"age_hours": hours, "delivered": delivered})
+            if delivered:
+                # Beta design rule 4: a reminder counts once it reached the
+                # owner, and it repeats while the proposal waits. One nudge at
+                # 48h, then silence, left ideate waiting since Dec 20.
+                d.__pydantic_extra__ = {
+                    **extra,
+                    "age_nudged_at": now.isoformat(),
+                    "age_nudges_sent": int(extra.get("age_nudges_sent") or 0) + 1,
+                }
+                store.save(d)  # type: ignore[attr-defined]
+                result.nudged.append(d)
     return result
 
 
-def _tell(notify: Callable[[str, str], None], subject: str, body: str) -> None:
+def _nudge_due(created_at: datetime, last_nudged: object, now: datetime) -> bool:
+    """First reminder at ``NUDGE_AFTER``, then every ``NUDGE_REPEAT``."""
+    if now - created_at < NUDGE_AFTER:
+        return False
+    if not last_nudged:
+        return True
+    try:
+        last = datetime.fromisoformat(str(last_nudged))
+    except ValueError:
+        return True
+    return now - last >= NUDGE_REPEAT
+
+
+def _tell(notify: Callable[[str, str], None], subject: str, body: str) -> bool:
+    """True when the message went out. A failure never stops the sweep."""
     try:
         notify(subject, body)
     except Exception:  # noqa: BLE001 - the state change stands; the owner sees it in HQ
-        pass
+        return False
+    return True
 
 
 def new_run_id(project: str) -> str:

@@ -63,6 +63,10 @@ def shadow_pass(
     planned_files: Callable[[EngineerRunRecord], list[str] | None] = lambda _r: None,
     act: Callable[[EngineerRunRecord, Any, Any, Any], str] | None = None,
     merge_permit: Callable[[EngineerRunRecord, str], Any] | None = None,
+    # Beta design rule 4: a PR the gates leave for the owner, but that is
+    # otherwise ready (built, reviewed on its head, green), becomes the
+    # owner's merge ask. Best effort; never changes the verdict.
+    ask_owner: Callable[[EngineerRunRecord, Any, Any], None] | None = None,
 ) -> ShadowReport:
     report = ShadowReport()
     for rec in records:
@@ -148,6 +152,11 @@ def shadow_pass(
             report.would_merge += 1
         else:
             report.left_for_owner += 1
+            if ask_owner is not None:
+                try:
+                    ask_owner(rec, pr, verdict)
+                except Exception:  # noqa: BLE001 - the ledger row below still records it
+                    logger.warning("merge ask failed for %s", rec.decision_id, exc_info=True)
         key = f"{pr.head_sha}:{verdict.outcome}:{','.join(g.name for g in verdict.failed)}"
         if rec.autonomy_checked_key == key:
             continue  # nothing changed since the last ledger entry
