@@ -46,6 +46,11 @@ class GateInputs:
     daily_cap: int = 10
     notify_failed: bool | None = None  # an autonomous step's notification failed
     extra_globs: Sequence[str] = ()
+    # A person's "Request changes" on GitHub this head hasn't answered, and a
+    # live question that holds this PR (question-overlays D2). None: unread,
+    # which fails the gate.
+    changes_requested: bool | None = False
+    held_by_question: bool | None = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,12 @@ def evaluate(i: GateInputs) -> Verdict:
     # 6. no hold label and the owner is not required to merge
     if i.labels is None:
         gates.append(Gate("owner_hold", False, "labels unreadable"))
+    elif i.changes_requested is None or i.held_by_question is None:
+        gates.append(Gate("owner_hold", False, "reviews or questions unreadable"))
+    elif i.changes_requested:
+        gates.append(Gate("owner_hold", False, "changes requested on GitHub"))
+    elif i.held_by_question:
+        gates.append(Gate("owner_hold", False, "a live question holds this PR"))
     else:
         held = HOLD_LABEL in i.labels or i.owner_must_merge
         gates.append(Gate("owner_hold", not held, "owner must merge" if held else "none"))

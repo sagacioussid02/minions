@@ -3132,9 +3132,25 @@ def worker(
         # tenant's execute job runs. Before, nothing in the hosted path
         # dispatched a repair at all.
         from minions.crews.repair_lease import RepairLeaseStore
+
+        # Beta R6: the owner's answer to a merge ask is carried out first, so
+        # written feedback becomes a repair in this same pass.
+        from minions.questions.merge_answers import apply_merge_answers
         from minions.questions.rulings import apply_pr_rulings
         from minions.scheduled.fix_decision import queue_tenant_repairs
 
+        merge_answers = apply_merge_answers(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            engineer_runs_store=runs,
+            open_github=lambda p: (
+                _open_github_client(by_name[p], required=False) if p in by_name else None
+            ),
+        )
+        for o in merge_answers:
+            if o.status != "skipped":
+                typer.echo(f"merge answer {o.project} #{o.pr_number}: {o.status} ({o.reason})")
         # Beta R6: an answered escalation is carried out before the repair
         # queue runs, so "another round" is picked up in the same pass.
         rulings = apply_pr_rulings(
@@ -3326,6 +3342,11 @@ def worker(
                 why_not_crew=_merge_ask_reason(why),
             )
 
+        from minions.questions.store_factory import make_question_store as _mqs
+        from minions.scheduled.pr_review_loop import _held, held_scopes
+
+        # Read once per pass: a live question about a PR holds its merge (D2).
+        held_now = held_scopes(_mqs(QUESTIONS_PATH))
         shadow = shadow_pass(
             tenant_id=tenant,
             records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
@@ -3347,6 +3368,7 @@ def worker(
             act=_act,
             merge_permit=_merge_permit,
             ask_owner=_ask_owner,
+            held=lambda rec: _held(held_now, rec),
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
