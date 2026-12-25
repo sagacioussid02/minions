@@ -3195,12 +3195,20 @@ def worker(
             # question the sweep emails, reminds and shows in HQ.
             from minions.questions.merge_ask import (
                 READY_GATES,
+                changes_requested,
                 ensure_merge_ask,
                 ready_for_owner,
                 withdraw_merge_asks,
             )
             from minions.questions.store_factory import make_question_store
 
+            if changes_requested(rec, getattr(pr, "head_sha", None)):
+                withdraw_merge_asks(
+                    rec,
+                    store=make_question_store(QUESTIONS_PATH),
+                    reason="changes were requested on GitHub; the repair answers them first",
+                )
+                return
             if not ready_for_owner(verdict):
                 gates = {g.name: g for g in verdict.gates}
                 missing = [n for n in sorted(READY_GATES) if n not in gates or not gates[n].passed]

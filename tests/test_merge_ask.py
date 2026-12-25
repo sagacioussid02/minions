@@ -159,3 +159,16 @@ def test_a_pr_that_stops_being_ready_loses_its_ask(tmp_path: Path) -> None:
     assert q.status is QuestionStatus.WITHDRAWN
     assert "reviewers_on_sha" in (q.withdrawn_reason or "")
     assert withdraw_merge_asks(rec, store=store, reason="again") == 0
+
+
+def test_a_pr_with_requested_changes_is_not_ready_for_the_owner() -> None:
+    from minions.questions.merge_ask import changes_requested
+
+    rec = _rec()
+    assert not changes_requested(rec, "aaa111")
+    rec.gh_review_state = "changes_requested"
+    rec.gh_changes_requested_commit = "aaa111"
+    assert changes_requested(rec, "aaa111")  # nothing pushed since the request
+    assert not changes_requested(rec, "bbb222")  # a repair answered it: tell the owner
+    rec.gh_changes_requested_commit = None
+    assert changes_requested(rec, "bbb222")  # unknown commit: hold
