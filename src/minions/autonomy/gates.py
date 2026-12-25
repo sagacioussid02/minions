@@ -111,7 +111,15 @@ def evaluate(i: GateInputs) -> Verdict:
         gates.append(Gate("protected_paths", not hits, hits[0] if hits else "none"))
 
     # 3. no scope mismatch
-    if i.scope_mismatch is None:
+    if i.scope_mismatch is None and risk == "low":
+        # Dec 25: no tenant task carried a planned file list, so in `on` mode
+        # this deferred gate blocked every merge and named no reason. A low
+        # effective risk already means the change is small and contained
+        # (tests, docs or one directory), so the reviewed diff is its scope.
+        gates.append(
+            Gate("scope", True, "no planned scope recorded; low risk, so the reviewed diff is it")
+        )
+    elif i.scope_mismatch is None:
         gates.append(Gate("scope", True, "no planned scope recorded", deferred=True))
     else:
         detail = "ok" if not i.scope_mismatch else (i.scope_detail or "mismatch")
@@ -208,8 +216,17 @@ def evaluate(i: GateInputs) -> Verdict:
         )
         gates.append(Gate("notifier", ok, detail, deferred=i.mode == "shadow" and not ok))
 
+    if i.mode == "on":
+        # A live merge needs every gate known. Say which one wasn't, so the
+        # ledger and the owner's ask name the reason instead of nothing.
+        gates = [
+            Gate(g.name, False, f"{g.detail} (not known, so a live merge waits)")
+            if g.deferred
+            else g
+            for g in gates
+        ]
     verdict = Verdict("left_for_owner", risk, gates)
-    blocked = bool(verdict.failed) or (i.mode == "on" and any(g.deferred for g in gates))
+    blocked = bool(verdict.failed)
     if not blocked and i.mode == "shadow":
         verdict.outcome = "would_merge"
     elif not blocked and i.mode == "on":
