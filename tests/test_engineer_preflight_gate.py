@@ -73,7 +73,7 @@ def _failing_report(step: str = "build") -> PreflightReport:
 def test_gate_passes_when_preflight_ok(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         "minions.working_tree.resolve_working_tree",
-        lambda manifest, cache_dir=None: tmp_path,
+        lambda manifest, cache_dir=None, **_kw: tmp_path,
         raising=False,
     )
     # The import lives inside the helper; patch where it's looked up.
@@ -100,7 +100,7 @@ def test_gate_passes_when_preflight_ok(monkeypatch: pytest.MonkeyPatch, tmp_path
 def test_gate_skips_silently_when_working_tree_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _raise(_m, cache_dir=None):
+    def _raise(_m, cache_dir=None, **_kw):
         raise RuntimeError("clone failed")
 
     monkeypatch.setattr(
@@ -129,7 +129,7 @@ def test_gate_returns_skip_when_no_api_key_for_retry(
 ) -> None:
     monkeypatch.setattr(
         "minions.working_tree.resolve_working_tree",
-        lambda manifest, cache_dir=None: tmp_path,
+        lambda manifest, cache_dir=None, **_kw: tmp_path,
         raising=False,
     )
     monkeypatch.setattr(
