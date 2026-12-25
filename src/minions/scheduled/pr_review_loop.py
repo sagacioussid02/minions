@@ -51,7 +51,9 @@ logger = logging.getLogger(__name__)
 # older checks are reviewed again once. 2: doc examples must import only what
 # the project exports (#613); build output isn't a false claim (#618).
 # 3: Go doc examples must use only what the package declares.
-REVIEW_CHECKS_VERSION = 3
+# 4: review notes are no longer "knowledge", and a prior concern the code
+# contradicts doesn't block; escalated change requests are reviewed again too.
+REVIEW_CHECKS_VERSION = 4
 
 
 OutcomeStatus = Literal[
@@ -1030,10 +1032,17 @@ def run_pr_review_loop(
                 head_sha: str | None = None
                 with suppress(Exception):
                     head_sha = github.get_pull_request(record.pr_number or 0).head_sha
+                # An escalated change request was made by the older checks too,
+                # and the repair loop has stopped on it, so nothing else would
+                # look at it again (ts-tally #6, Dec 25: blocked on a review
+                # note about another PR's branch).
                 stale_checks = (
                     record.review_status == "crew_approved"
-                    and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
-                )
+                    or (
+                        record.review_status == "changes_requested"
+                        and record.escalated_question_id is not None
+                    )
+                ) and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
                 if (
                     head_sha
                     and record.reviewed_head_sha

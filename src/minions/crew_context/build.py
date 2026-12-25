@@ -147,14 +147,25 @@ def _crew(m: Manifest) -> Section:
     return Section("crew", capped("crew", lines), source="the project's manifest crew")
 
 
+# Review notes are claims about one PR's head, not facts about the project.
+# Dec 25, ts-tally: PR #4 (never merged) renamed ``splitEqually`` to
+# ``splitEvenly`` and was approved; its review notes became "knowledge", and
+# every later reviewer of PR #6 requested changes because "crew learning
+# records confirm index.ts exports splitEvenly". It doesn't, on main. The
+# engineer's seat still learns from reviews through their themes
+# (``learning.reviews.guidance_text``).
+REVIEW_SOURCES = frozenset({"review", "pr_review"})
+
+
 def _knowledge(m: Manifest, src: ContextSources) -> Section:
     if src.learning is None:
         return Section("knowledge", missing=UNREADABLE.format(what="crew's learning"))
     records = [
         {"fact": r.fact, "role": r.role, "confidence": r.confidence,
          "created_at": r.created_at.isoformat()}
-        for r in src.learning.list_relevant(project=m.name, limit=50, include_global=False)
-    ]  # fmt: skip
+        for r in src.learning.list_relevant(project=m.name, limit=200, include_global=False)
+        if getattr(r, "source_type", None) not in REVIEW_SOURCES
+    ][:50]  # fmt: skip
     return Section("knowledge", L.knowledge_lines(records), source="agent learning records")
 
 
