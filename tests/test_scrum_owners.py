@@ -192,3 +192,23 @@ def test_hourly_scrums_do_not_escalate_a_fresh_blocker(tmp_path: Path) -> None:
     assert w.questions.list_all() == []
     w.scrum(now + 45 * H)  # held 48h
     assert len(w.questions.list_all()) == 1
+
+
+def test_a_scrum_that_would_repeat_the_last_one_writes_nothing(tmp_path: Path) -> None:
+    """Beta design rule 5: work over rituals. Same blockers and nothing new
+    since the last scrum means no ritual row and no feed entry."""
+    w = World(tmp_path)
+    w.failing_pr()
+    now = _now()
+    first = w.scrum(now)
+    assert first.status == "recorded"
+    rows = len(w.agile.list_rituals("demo-site"))
+    feed = w.activity.read_text().count("scrum_created")
+
+    again = w.scrum(now + 24 * H)
+    assert again.status == "unchanged"
+    assert len(w.agile.list_rituals("demo-site")) == rows
+    assert w.activity.read_text().count("scrum_created") == feed
+
+    w.failing_pr(number=8)  # something new happened
+    assert w.scrum(now + 48 * H).status == "recorded"

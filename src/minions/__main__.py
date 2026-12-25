@@ -2513,7 +2513,8 @@ def bootstrap_tenant(
         )
         rprint(
             f"\n[bold]Tenant bootstrap scrum[/bold] {tenant_id} — "
-            f"recorded {scrum_report.recorded}, errored {scrum_report.errored}"
+            f"recorded {scrum_report.recorded}, unchanged {scrum_report.unchanged}, "
+            f"errored {scrum_report.errored}"
         )
         for outcome in scrum_report.outcomes:
             if outcome.error:

@@ -218,6 +218,9 @@ class EngineerRunRecord(BaseModel):
     review_checks_version: int | None = None
     # beta R6: the escalation whose answer (owner's or crew's) the worker
     # has carried out, and how many extra repair rounds rulings granted.
+    # The PR head when the fix loop escalated; a ruling is carried out only
+    # while the PR is still at this head (beta design rule 5).
+    escalated_at_head: str | None = None
     ruling_applied_question_id: str | None = None
     ruling_applied_action: str | None = None
     ruling_applied_at: datetime | None = None
