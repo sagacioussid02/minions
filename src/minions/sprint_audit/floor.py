@@ -49,6 +49,7 @@ from minions.models.decision import DecisionStatus
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.questions.ask import ask, blocks_decision
 from minions.questions.merge_ask import ready_for_owner
+from minions.questions.sprint_review import already_filed, review_question, shipped_orders
 from minions.sprint_audit.close import candidates
 from minions.sprint_audit.rules import PrFile, SprintPR, judge_pr
 
@@ -408,8 +409,10 @@ def evaluate_floors(
     visits (the same candidates as the sprint audit). Never raises: a
     floor failure must not fail the sweep.
 
-    Writes one ``sprint_floor`` record per (sprint, verdict) and, for a
-    sprint closing below floor, files the one ``floor_waiver`` question.
+    Writes one ``sprint_floor`` record per (sprint, verdict); for a
+    sprint closing below floor, files the one ``floor_waiver`` question;
+    and for every closed sprint, files the one ``sprint_review`` owner
+    ask (D5) listing its shipped orders.
     Returns the results evaluated, in candidate order."""
     now = now or datetime.now(tz=UTC)
     seen_ids = existing_run_ids() if existing_run_ids is not None else set()
@@ -480,6 +483,8 @@ def evaluate_floors(
                 )
                 if not already:
                     save_question(waiver_question(result, decision=d, now=now))
+            if closed and not already_filed(questions, d.id):
+                save_question(review_question(shipped_orders(result, tasks), decision=d, now=now))
         except Exception:  # noqa: BLE001 - a floor failure never fails the sweep
             logger.warning("floor evaluation failed for sprint %s", d.id, exc_info=True)
             continue

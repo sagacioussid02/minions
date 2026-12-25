@@ -316,14 +316,16 @@ def test_sweep_records_once_and_files_one_waiver_on_below_floor_close() -> None:
     assert saved == []
 
     # Closed below floor, twice: the record is not rewritten (same run id)
-    # and exactly one waiver question is ever filed.
+    # and exactly one waiver question is ever filed — plus the one
+    # sprint_review ask every closed sprint files (delivery-floor D5).
     ended = SprintWindow(NOW - timedelta(hours=2), NOW - timedelta(hours=1))
     sweep(True, ended)
     sweep(True, ended)
     assert len(records) == 1
-    assert len(saved) == 1
-    waiver = saved[0]
-    assert waiver.kind == "floor_waiver" and waiver.related_decision_id == d.id
+    assert len(saved) == 2
+    assert len([q for q in saved if q.kind == "sprint_review"]) == 1
+    waiver = next(q for q in saved if q.kind == "floor_waiver")
+    assert waiver.related_decision_id == d.id
     assert "below its delivery floor" in waiver.question
     assert "0 crew-ready of a target of 1" in waiver.question
 
