@@ -16,6 +16,8 @@ rationale, acceptance criteria and subtasks:
   rejected or is still pending.
 - **File contents** (#328). "README.md says/decided X" where X is quoted or
   names a license: X must actually be in that file on the default branch.
+- **Symbols** (work-orders-plan-gate D2). An item that relies on a symbol
+  the default branch does not export and no item in the plan adds.
 
 The last two also run over the plan's goal, risks and discussion (the
 premise prose around the items), see ``premise_violations``.
@@ -27,10 +29,11 @@ then drops what still violates.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from minions.crews.api_surface import go_exports, is_source_path, py_exports, ts_exports
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.onboarding.profile import ProjectProfile
 
@@ -42,6 +45,10 @@ FileLookup = Callable[[str], str | None]
 RefState = Literal["open_issue", "closed_issue", "open_pr", "merged_pr", "closed_pr", "missing"]
 # number -> state, or None when it can't be read (unknown is never a violation)
 RefLookup = Callable[[int], RefState | None]
+
+# symbol name -> True (exists on the default branch), False (does not
+# exist), or None when it can't be determined (unknown is never a violation)
+SymbolLookup = Callable[[str], bool | None]
 
 SECTIONS: tuple[str, ...] = ("features", "bugs", "tech_debt", "ops", "docs")
 MAX_LOOKUPS = 10  # GitHub reads per plan, for numbers the profile doesn't know
@@ -378,13 +385,147 @@ def _fact_reasons(
     return reasons
 
 
+# ---- symbol gate (work-orders-plan-gate D2) ------------------------------------
+#
+# An item that says it relies on a symbol the repo does not have — and no
+# item in the plan adds — is an order the engineer cannot fulfil as
+# written (the ts-tally ``splitEvenly`` rename). Existence comes from an
+# injected SymbolLookup; unknown is never a violation, like every other
+# lookup in this file.
+
+MAX_SYMBOL_FILE_READS = 25  # default-branch files read per plan to build the surface
+
+
+def _plan_adds(plan: StructuredSprintPlan) -> set[str]:
+    """Every symbol any item or subtask in the plan declares it creates."""
+    adds: set[str] = set()
+
+    def walk(item: PlanItem) -> None:
+        adds.update(item.adds_symbols)
+        for sub in item.subtasks:
+            walk(sub)
+
+    for section in SECTIONS:
+        for item in getattr(plan, section):
+            walk(item)
+    return adds
+
+
+def _symbol_reasons(
+    item: PlanItem,
+    plan_adds: set[str],
+    lookup: SymbolLookup,
+    inherited: tuple[str, ...] = (),
+) -> list[str]:
+    """Symbol violations for one top-level item, subtasks included.
+
+    A subtask's effective symbols are its own plus its parent's (the
+    ``_texts`` recursion pattern); every reason is reported against the
+    top-level item, which is what ``drop_ungrounded`` keys on.
+    """
+    reasons: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: PlanItem, parent_symbols: tuple[str, ...]) -> None:
+        effective = parent_symbols + tuple(node.symbols)
+        for name in effective:
+            if name in plan_adds or name in seen:
+                continue
+            seen.add(name)
+            try:
+                exists = lookup(name)
+            except Exception:  # noqa: BLE001 - unknown, never a violation
+                exists = None
+            if exists is False:
+                reasons.append(
+                    f"relies on {name}, which does not exist on the default branch "
+                    "and no item in this plan adds it"
+                )
+        for sub in node.subtasks:
+            walk(sub, effective)
+
+    walk(item, inherited)
+    return reasons
+
+
+def surface_symbol_lookup(
+    read_file: FileLookup | None,
+    list_files: Callable[[], Iterable[str] | None] | None,
+) -> SymbolLookup | None:
+    """The production SymbolLookup: the default branch's public surface,
+    extracted with the ``api_surface`` extractors.
+
+    ``read_file`` is the same default-branch reader ``PlanFacts`` is built
+    on; ``list_files`` supplies the repo tree listing (the GitHub client's
+    ``list_files`` at the planning call sites — every production caller
+    has one, so no plan-derived file list is needed). The surface is
+    built lazily on the first lookup and cached: source files (per
+    ``api_surface.is_source_path``, test files excluded) are read in
+    sorted order, at most ``MAX_SYMBOL_FILE_READS`` per plan, mirroring
+    ``PlanFacts``' read cap. A name found in the scanned files exists;
+    a name not found is "does not exist" only when the scan was complete
+    — beyond the cap, or when any read failed, it is unknown (None).
+    Returns None (gate inert) when either source is unavailable.
+    """
+    if read_file is None or list_files is None:
+        return None
+    state: dict[str, object] = {}
+
+    def build() -> tuple[set[str], bool]:
+        if "surface" not in state:
+            surface: set[str] = set()
+            complete = True
+            try:
+                paths = list_files()
+            except Exception:  # noqa: BLE001 - unknown, never a violation
+                paths = None
+            if paths is None:
+                complete = False
+                paths = []
+            sources = sorted(p for p in paths if is_source_path(p))
+            if len(sources) > MAX_SYMBOL_FILE_READS:
+                complete = False
+                sources = sources[:MAX_SYMBOL_FILE_READS]
+            for path in sources:
+                try:
+                    content = read_file(path)
+                except Exception:  # noqa: BLE001 - unknown, never a violation
+                    content = None
+                if content is None:
+                    complete = False
+                    continue
+                if path.endswith(".py"):
+                    exports = py_exports(content, package_init=path.endswith("__init__.py"))
+                    if exports is None:
+                        complete = False
+                    else:
+                        surface.update(exports)
+                elif path.endswith((".go",)):
+                    surface.update(go_exports(content))
+                else:
+                    surface.update(ts_exports(content).named)
+            state["surface"] = surface
+            state["complete"] = complete
+        return state["surface"], state["complete"]  # type: ignore[return-value]
+
+    def lookup(name: str) -> bool | None:
+        surface, complete = build()
+        if name in surface:
+            return True
+        return False if complete else None
+
+    return lookup
+
+
 def grounding_violations(
     plan: StructuredSprintPlan,
     profile: ProjectProfile,
     lookup: RefLookup | None = None,
     facts: PlanFacts | None = None,
+    symbol_lookup: SymbolLookup | None = None,
 ) -> list[Violation]:
     refs = _Refs(profile, lookup)
+    plan_adds = _plan_adds(plan) if symbol_lookup is not None else set()
     out: list[Violation] = []
     for section in SECTIONS:
         for i, item in enumerate(getattr(plan, section)):
@@ -392,6 +533,9 @@ def grounding_violations(
                 out.append(Violation(section, i, item.title, reason))
             for reason in _fact_reasons(_sentences(item), facts, profile):
                 out.append(Violation(section, i, item.title, reason))
+            if symbol_lookup is not None:
+                for reason in _symbol_reasons(item, plan_adds, symbol_lookup):
+                    out.append(Violation(section, i, item.title, reason))
     return out
 
 

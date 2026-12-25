@@ -22,7 +22,14 @@ from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
-from minions.crews.plan_grounding import PLANNER_VERSION, FileLookup, PlanFacts, SprintFact
+from minions.crews.plan_grounding import (
+    PLANNER_VERSION,
+    FileLookup,
+    PlanFacts,
+    SprintFact,
+    SymbolLookup,
+    surface_symbol_lookup,
+)
 from minions.crews.planning import (
     PlanningNothingGroundedError,
     PlanningRefusedStaleError,
@@ -204,6 +211,22 @@ def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
         return text if isinstance(text, str) else None
 
     return lookup
+
+
+def _symbol_lookup(gh: object | None, branch: str) -> SymbolLookup | None:
+    """The default branch's public surface as a symbol lookup
+    (work-orders-plan-gate D2), built on the same GitHub client as
+    ``PlanFacts``: the tree listing from ``list_files`` and file contents
+    from ``get_text_file``. Without both reads the gate stays inert."""
+    list_files = getattr(gh, "list_files", None)
+    if list_files is None:
+        return None
+
+    def files() -> list[str] | None:
+        paths = list_files(branch=branch)
+        return paths if isinstance(paths, list) else None
+
+    return surface_symbol_lookup(_file_lookup(gh, branch), files)
 
 
 def _plan_permit(
@@ -611,6 +634,9 @@ def run_weekly_planning(
                             sprints=sprint_facts(store, manifest, engineer_runs_store),
                             read_file=_file_lookup(gh, manifest.source.default_branch),
                         ),
+                        # work-orders-plan-gate D2: the symbol gate reads
+                        # the same default branch through the same client.
+                        symbol_lookup=_symbol_lookup(gh, manifest.source.default_branch),
                         # #178: a live war room on this project steers the plan.
                         war_room=live_room_for(manifest.name, manifest.tenant_id),
                         # project-direction B5: items trace to a milestone.
