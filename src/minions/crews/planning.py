@@ -47,6 +47,7 @@ from minions.direction.planning import (
     enforce_milestones,
     milestone_violations,
 )
+from minions.kpis.steering import KpiStatus, kpi_context_block, kpi_violations
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
@@ -215,6 +216,7 @@ def run_planning_crew(
     audit_unavailable: bool = False,
     goal: SettledGoal | None = None,
     architecture_note: str = "",
+    kpi_statuses: Sequence[KpiStatus] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -236,6 +238,11 @@ def run_planning_crew(
     ``goal`` is the sprint's settled goal (ten-sprint-plan D6): the plan's
     goal is its text word for word, and an unconfirmed goal allows no
     high-risk item. None means the crew writes the goal, as before.
+
+    ``kpi_statuses`` are the project's targeted-KPI statuses
+    (delivery-floor-owner-feedback D7): the crew sees current vs target,
+    and the plan must name each off-target KPI in an item's ``kpi``.
+    None/empty means no KPI steering this run.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
@@ -258,6 +265,10 @@ def run_planning_crew(
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
     direction_note += architecture_note
+    # delivery-floor-owner-feedback D7: KPI targets steer the plan — the
+    # crew sees current vs target, and the plan rule below requires an
+    # item naming each off-target KPI.
+    kpi_note = kpi_context_block(kpi_statuses or [])
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -336,6 +347,7 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -355,6 +367,7 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
         )
 
     try:
@@ -395,6 +408,7 @@ def run_planning_crew(
         composition_violations.extend(milestone_violations(structured_plan, direction))
         composition_violations.extend(audit_violations(structured_plan, last_audit))
         composition_violations.extend(goal_violations(structured_plan, goal))
+        composition_violations.extend(kpi_violations(structured_plan, kpi_statuses or []))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -414,6 +428,7 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
         )
         if retried_text is not None:
             try:
@@ -590,6 +605,7 @@ def _sprint_context_block(
     today: date | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -632,6 +648,9 @@ def _sprint_context_block(
         out += "\n\n## Project direction\n" + direction
     if audit_head:
         out += audit_head + audit
+    if kpi_note:
+        # delivery-floor-owner-feedback D7: targeted KPIs, current vs target.
+        out += "\n\n## KPI targets\n" + kpi_note
     return out
 
 
@@ -647,6 +666,7 @@ def _run_debate_planning_pipeline(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -682,7 +702,10 @@ def _run_debate_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
+        sprint_number,
+        recent_sprints=recent_sprints,
+        direction_note=direction_note,
+        kpi_note=kpi_note,
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -798,6 +821,7 @@ def _run_debate_planning_pipeline(
                   "estimated_effort": "m",
                   "suggested_owner_role": "engineer",
                   "origin": "crew",
+                  "kpi": "rework_rate",
                   "files": ["src/tally.go"],
                   "symbols": ["NetBalances"],
                   "adds_symbols": ["FormatMoney"],
@@ -827,6 +851,10 @@ def _run_debate_planning_pipeline(
               - For items with estimated_effort 'l' or 'xl', break into 2-4
                 subtasks each (each subtask effort 's' or smaller). Cap total
                 subtasks across the whole plan at 8.
+              - Set "kpi" on every item: the key of the KPI (from the KPI
+                targets section, when present) that this item moves, or
+                "none" when it moves no KPI. Every KPI marked OFF TARGET
+                there must be named by at least one item.
               - Set "origin" on every item: "instruction" only when the item
                 directly carries out something the operator guidance above
                 actually asks for; "crew" when it comes from the pitches, the
@@ -943,6 +971,7 @@ def _run_legacy_planning_pipeline(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -963,7 +992,10 @@ def _run_legacy_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
+        sprint_number,
+        recent_sprints=recent_sprints,
+        direction_note=direction_note,
+        kpi_note=kpi_note,
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -999,7 +1031,8 @@ def _run_legacy_planning_pipeline(
             no markdown fences). discussion may be an empty list in this
             fallback path. Set each item's "origin" to "instruction" only
             when it directly carries out the operator guidance, otherwise
-            "crew".
+            "crew". Set each item's "kpi" to the key of the KPI it moves
+            (see the KPI targets section), or "none".
             {guidance_block}
         """),
         agent=mgr,
@@ -1041,6 +1074,7 @@ def _retry_manager_synthesis(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
     """One-shot corrective Manager call when the plan rules fail.
@@ -1082,7 +1116,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}
@@ -1091,7 +1125,8 @@ def _retry_manager_synthesis(
                 fixes the violations. Empty categories are allowed. No prose,
                 no fences. Keep each surviving item's "origin" stamp
                 ("instruction" only for items the operator guidance directly
-                asks for, otherwise "crew").
+                asks for, otherwise "crew") and its "kpi" (the KPI key it
+                moves, or "none").
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",

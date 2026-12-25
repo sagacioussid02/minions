@@ -611,6 +611,16 @@ def run_weekly_planning(
                 manifest.name,
                 gave_up=_audit_gave_up(store, manifest),
             )
+            # delivery-floor-owner-feedback D7: KPI targets steer the plan.
+            # Never blocks planning (kpi_statuses_for returns [] on failure).
+            kpi_statuses: list[Any] = []
+            with suppress(Exception):
+                from minions.kpis.steering import kpi_statuses_for
+                from minions.kpis.store_factory import make_kpi_store
+
+                kpi_statuses = kpi_statuses_for(
+                    make_kpi_store(), resolve_tenant(manifest.tenant_id), manifest.name
+                )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -644,6 +654,7 @@ def run_weekly_planning(
                         # sprint-audit D6: the last verdict and its reasons.
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
+                        kpi_statuses=kpi_statuses,
                         goal=goal,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(
