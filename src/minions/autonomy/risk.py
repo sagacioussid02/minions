@@ -40,16 +40,36 @@ def max_risk(a: str, b: str) -> str:
     return a if RISK_ORDER.get(a, 2) >= RISK_ORDER.get(b, 2) else b
 
 
+def changed_paths(f: Mapping[str, Any]) -> list[str]:
+    """Every path a changed-file record touches.
+
+    A rename touches two paths: the destination (``filename``) and the
+    source (``previous_filename``, as GitHub names it). Checking only the
+    destination let a protected file be renamed away past every gate
+    (Dot commercial audit Finding 1), so risk, scope and NOT checks all
+    go through this helper. A deletion touches its one path, which is
+    checked like any other — deleting a protected file is at least as
+    strict as modifying it.
+    """
+    paths: list[str] = []
+    for key in ("filename", "previous_filename"):
+        path = str(f.get(key) or "")
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def protected_hits(files: Files, extra_globs: Sequence[str] = ()) -> list[str]:
     """Changed paths that match a protected glob, as ``path (class)``."""
     extra = [("project", g, glob_to_regex(g)) for g in extra_globs]
     hits: list[str] = []
     for f in files:
-        path = repo_path(str(f.get("filename", "")))
-        for cls, _glob, rx in [*_PROTECTED, *extra]:
-            if rx.match(path):
-                hits.append(f"{path} ({cls})")
-                break
+        for raw in changed_paths(f):
+            path = repo_path(raw)
+            for cls, _glob, rx in [*_PROTECTED, *extra]:
+                if rx.match(path):
+                    hits.append(f"{path} ({cls})")
+                    break
     return hits
 
 
@@ -70,9 +90,7 @@ def risk_floor(
         reasons.append(f"{lines} lines changed (more than {MAX_LINES})")
     if reasons:
         return "high", reasons
-    source = [
-        str(f.get("filename", "")) for f in files if not _is_test_or_doc(str(f.get("filename", "")))
-    ]
+    source = [p for f in files for p in changed_paths(f) if not _is_test_or_doc(p)]
     dirs = {p.rsplit("/", 1)[0] if "/" in p else "" for p in source}
     if len(dirs) > 1:
         return "medium", [f"source files in {len(dirs)} directories"]
@@ -132,7 +150,8 @@ def scope_mismatch(planned: Sequence[str] | None, files: Files | None) -> bool |
 
     None when it cannot be told (no planned files recorded, or the PR's files
     are unreadable), which counts as unread, not as a match. A changed file is
-    in scope when it is a planned path or sits under a planned directory. Tests
+    in scope when it is a planned path or sits under a planned directory; a
+    rename must have BOTH its source and destination in scope. Tests
     and docs are allowed alongside planned code, but a PR that changes only
     tests and docs outside the plan is a mismatch.
     """
@@ -141,7 +160,7 @@ def scope_mismatch(planned: Sequence[str] | None, files: Files | None) -> bool |
     paths = [_norm(str(f)) for f in (planned or []) if _norm(str(f))]
     if not paths:
         return None
-    changed = [_norm(str(f.get("filename", ""))) for f in files]
+    changed = [_norm(p) for f in files for p in changed_paths(f)]
     changed = [c for c in changed if c]
     if not changed:
         return None
@@ -195,7 +214,7 @@ def not_violations(
     out: list[str] = []
     not_paths = work_order.get("not_paths")
     if isinstance(not_paths, list) and files:
-        changed = [_norm(str(f.get("filename", ""))) for f in files]
+        changed = [_norm(p) for f in files for p in changed_paths(f)]
         for entry in not_paths:
             entry = str(entry)
             if any(c and _not_path_hit(entry, c) for c in changed):
