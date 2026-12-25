@@ -217,6 +217,7 @@ def run_planning_crew(
     goal: SettledGoal | None = None,
     architecture_note: str = "",
     kpi_statuses: Sequence[KpiStatus] | None = None,
+    learning_note: str = "",
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -348,6 +349,7 @@ def run_planning_crew(
             recent_sprints=recent_sprints,
             direction_note=direction_note,
             kpi_note=kpi_note,
+            learning_note=learning_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -368,6 +370,7 @@ def run_planning_crew(
             recent_sprints=recent_sprints,
             direction_note=direction_note,
             kpi_note=kpi_note,
+            learning_note=learning_note,
         )
 
     try:
@@ -429,6 +432,7 @@ def run_planning_crew(
             recent_sprints=recent_sprints,
             direction_note=direction_note,
             kpi_note=kpi_note,
+            learning_note=learning_note,
         )
         if retried_text is not None:
             try:
@@ -606,6 +610,7 @@ def _sprint_context_block(
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
     kpi_note: str = "",
+    learning_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -651,6 +656,10 @@ def _sprint_context_block(
     if kpi_note:
         # delivery-floor-owner-feedback D7: targeted KPIs, current vs target.
         out += "\n\n## KPI targets\n" + kpi_note
+    if learning_note:
+        # delivery-floor-owner-feedback D8: what the crew has learned on
+        # this project, sprint-close outcome rows first.
+        out += "\n\n## Learning from past sprints\n" + learning_note
     return out
 
 
@@ -667,6 +676,7 @@ def _run_debate_planning_pipeline(
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
     kpi_note: str = "",
+    learning_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -706,6 +716,7 @@ def _run_debate_planning_pipeline(
         recent_sprints=recent_sprints,
         direction_note=direction_note,
         kpi_note=kpi_note,
+        learning_note=learning_note,
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -972,6 +983,7 @@ def _run_legacy_planning_pipeline(
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
     kpi_note: str = "",
+    learning_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -996,6 +1008,7 @@ def _run_legacy_planning_pipeline(
         recent_sprints=recent_sprints,
         direction_note=direction_note,
         kpi_note=kpi_note,
+        learning_note=learning_note,
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -1075,6 +1088,7 @@ def _retry_manager_synthesis(
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
     kpi_note: str = "",
+    learning_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
     """One-shot corrective Manager call when the plan rules fail.
@@ -1116,7 +1130,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}

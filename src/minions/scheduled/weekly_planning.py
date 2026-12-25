@@ -621,6 +621,25 @@ def run_weekly_planning(
                 kpi_statuses = kpi_statuses_for(
                     make_kpi_store(), resolve_tenant(manifest.tenant_id), manifest.name
                 )
+            # delivery-floor-owner-feedback D8: the planner reads the
+            # project's learning rows (both project keys, sprint-close
+            # rows first). Never blocks planning (learning_note_for
+            # returns "" on failure).
+            learning_note = ""
+            with suppress(Exception):
+                from minions.learning.sprint_close import learning_note_for
+                from minions.learning.store_factory import make_agent_learning_store
+
+                learning_note = learning_note_for(
+                    make_agent_learning_store(
+                        Path(__file__).resolve().parents[3]
+                        / "data"
+                        / "local"
+                        / "agent_learning.json"
+                    ),
+                    manifest.tenant_id,
+                    manifest.name,
+                )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -655,6 +674,7 @@ def run_weekly_planning(
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
                         kpi_statuses=kpi_statuses,
+                        learning_note=learning_note,
                         goal=goal,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(
