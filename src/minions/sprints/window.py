@@ -9,10 +9,10 @@ derived for every sprint from its Decision Record:
   resolved), falling back to ``created_at`` when none is recorded;
 - end = start + the project's effective ``planning_cadence_hours``.
 
-The effective cadence resolves through one function: a settings override
-when one is supplied, else the manifest's ``planning_cadence_hours``, else
-168 hours (one week). Task 1 always passes no override; task 8 wires the
-HQ project-settings value into that parameter.
+The effective cadence resolves through one function: the HQ
+project-settings value when one is set (delivery-floor D9, task 8 — read
+from the settings record via ``minions.settings.derive``), else the
+manifest's ``planning_cadence_hours``, else 168 hours (one week).
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from minions.models.decision import Decision
     from minions.models.manifest import Manifest
+    from minions.settings.model import ProjectSettings
 
 DEFAULT_CADENCE_HOURS = 168
 
@@ -43,8 +44,18 @@ class SprintWindow:
         return not self.is_open(now)
 
 
-def effective_cadence_hours(manifest: Manifest | None, settings_override: int | None = None) -> int:
-    """The cadence a sprint window uses: settings, else manifest, else 168."""
+def effective_cadence_hours(
+    manifest: Manifest | None,
+    settings_override: int | None = None,
+    settings: ProjectSettings | None = None,
+) -> int:
+    """The cadence a sprint window uses: settings, else manifest, else 168.
+
+    The settings step is the owner's HQ ``planning_cadence_hours`` (D9):
+    pass the project's settings record as ``settings``, or its value as
+    ``settings_override``; the record wins when both are given."""
+    if settings is not None and settings.planning_cadence_hours is not None:
+        return int(settings.planning_cadence_hours)
     if settings_override is not None:
         return int(settings_override)
     value = getattr(manifest, "planning_cadence_hours", None) if manifest is not None else None

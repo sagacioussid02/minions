@@ -259,6 +259,20 @@
     "permissions": {
       "$ref": "#/$defs/Permissions"
     },
+    "planning_cadence_hours": {
+      "anyOf": [
+        {
+          "maximum": 720,
+          "minimum": 24,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Planning Cadence Hours"
+    },
     "storage": {
       "$ref": "#/$defs/Storage"
     },

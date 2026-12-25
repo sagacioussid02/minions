@@ -431,6 +431,25 @@ def _escalate_blocked_run(
         return
 
 
+def _settings_cadence_hours(manifest: Manifest | None) -> int | None:
+    """The owner's HQ planning cadence for a project (delivery-floor D9),
+    read through the saved settings. Any failure — no store, unreadable
+    record — returns None, and the window resolver falls back to the
+    manifest's cadence, then 168."""
+    if manifest is None:
+        return None
+    try:
+        from minions.settings.derive import load_settings, settings_cadence_hours
+        from minions.settings.store_factory import make_settings_store
+
+        loaded = load_settings(make_settings_store(), manifest.tenant_id, manifest)
+        if loaded.source == "unreadable":
+            return None
+        return settings_cadence_hours(loaded.settings)
+    except Exception:  # noqa: BLE001 - the manifest fallback is the safe read
+        return None
+
+
 def _replan_available_for_blocked(
     *,
     decision: Decision,
@@ -451,7 +470,10 @@ def _replan_available_for_blocked(
         current = task_store.get(task.id) or task
         persisted = decision_store.get(decision.id) if decision_store is not None else None
         sprint = persisted or decision
-        window = sprint_window(sprint, effective_cadence_hours(manifest))
+        window = sprint_window(
+            sprint,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
         return replan_available(
             current,
             sprint,
@@ -1404,7 +1426,12 @@ def _close_launch_sprints(
         merged, close = _merged_lookup(manifest, open_github_client)
         try:
             tasks = task_store.list_by_decision(d.id)
-            window = sprint_window(d, effective_cadence_hours(manifest))
+            window = sprint_window(
+                d,
+                effective_cadence_hours(
+                    manifest, settings_override=_settings_cadence_hours(manifest)
+                ),
+            )
             payload = close_if_done(
                 d,
                 tasks,
@@ -1472,7 +1499,10 @@ def _audit_sprints(
         manifest = manifests_by_key.get((d.tenant_id, d.project))
         if manifest is None:
             return None
-        return sprint_window(d, effective_cadence_hours(manifest))
+        return sprint_window(
+            d,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
 
     try:
         audit_store = make_sprint_audit_store()
