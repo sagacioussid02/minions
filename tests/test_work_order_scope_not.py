@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import minions.__main__ as cli
 from minions.activity import ActivityEntry
 from minions.autonomy.conflicts import handle_conflicts
 from minions.autonomy.gates import HOLD_LABEL
@@ -238,3 +239,120 @@ def test_a_conflict_touching_a_not_path_is_held_and_named() -> None:
     assert gates["scope"]["passed"] is False
     assert "not_paths entry 'README.md'" in gates["scope"]["detail"]
     assert gh.labels_added == [HOLD_LABEL]
+
+
+# ---- the production api_diff wiring (__main__, task 6b)
+
+_BASE_PY = "def NetBalances():\n    return {}\n\n\ndef KeepMe():\n    return 1\n"
+_HEAD_PY = "def NetTotals():\n    return {}\n\n\ndef KeepMe():\n    return 1\n"
+
+
+class _DiffGH:
+    """One fake client speaking both surfaces production uses: the
+    autonomy pass's own PR reads and the api_diff builder's content
+    reads (merge base, contents at a ref, tree listing)."""
+
+    def __init__(self) -> None:
+        self.labels_added: list[str] = []
+        self.comments: list[str] = []
+        self.contents = {
+            ("src/tally.py", "base-sha"): _BASE_PY,
+            ("src/tally.py", "abc"): _HEAD_PY,
+        }
+
+    def __enter__(self) -> _DiffGH:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
+    def get_pull_request(self, n: int) -> PullRequest:
+        return PullRequest(
+            number=7, title="t", state="open", head="feat", head_sha="abc",
+            base="main", draft=False, html_url="u", labels=[],
+        )  # fmt: skip
+
+    def get_merge_base(self, *, base: str, head: str) -> str:
+        return "base-sha"
+
+    def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+        return [
+            {
+                "filename": "src/tally.py",
+                "status": "modified",
+                "additions": 2,
+                "deletions": 2,
+                "patch": "",
+            }
+        ]
+
+    def get_text_file(self, *, path: str, branch: str) -> str | None:
+        return self.contents.get((path, branch))
+
+    def list_files(self, *, branch: str) -> list[str]:
+        return ["src/tally.py", "README.md"]
+
+    def get_pr_check_status(self, n: int) -> tuple[str, None]:
+        return "success", None
+
+    def ensure_label(self, *, name: str, color: str, description: str = "") -> None:
+        return None
+
+    def add_labels(self, *, number: int, labels: list[str]) -> None:
+        self.labels_added.extend(labels)
+
+    def comment_on_pull_request(self, *, number: int, body: str) -> None:
+        self.comments.append(body)
+
+
+def test_api_diff_builder_sees_a_renamed_export_as_removed() -> None:
+    diff = cli._make_api_diff(lambda _p: _DiffGH())(_rec())
+    assert diff is not None
+    assert "src/tally.py: NetBalances" in diff.removed
+    assert "src/tally.py: KeepMe" in diff.verified
+
+
+def test_api_diff_builder_without_a_pr_number_is_none() -> None:
+    rec = _rec()
+    rec.pr_number = None
+    assert cli._make_api_diff(lambda _p: _DiffGH())(rec) is None
+
+
+def test_api_diff_builder_swallows_client_errors() -> None:
+    class _Boom(_DiffGH):
+        def get_pull_request(self, n: int) -> PullRequest:
+            raise RuntimeError("boom")
+
+    assert cli._make_api_diff(lambda _p: _Boom())(_rec()) is None
+
+    def _no_client(_p: str) -> None:
+        raise RuntimeError("no token")
+
+    assert cli._make_api_diff(_no_client)(_rec()) is None
+    assert cli._make_api_diff(lambda _p: None)(_rec()) is None
+
+
+def test_api_diff_builder_gives_up_on_huge_prs() -> None:
+    class _Many(_DiffGH):
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {"filename": f"src/m{i}.py", "status": "modified", "additions": 1, "deletions": 0}
+                for i in range(51)
+            ]
+
+    assert cli._make_api_diff(lambda _p: _Many())(_rec()) is None
+
+
+def test_api_diff_end_to_end_holds_a_pr_removing_a_not_symbol() -> None:
+    gh = _DiffGH()
+    report, events = _pass(
+        gh,
+        planned_work_order=lambda _r: _order(files=["src/tally.py"], not_symbols=["NetBalances"]),
+        api_diff=cli._make_api_diff(lambda _p: gh),
+    )
+    gate = _scope_gate(events)
+    assert gate["passed"] is False
+    assert "not_symbols entry 'NetBalances'" in gate["detail"]
+    assert report.left_for_owner == 1
+    assert gh.labels_added == [HOLD_LABEL]
+    assert "NetBalances" in gh.comments[0]

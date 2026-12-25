@@ -13,6 +13,7 @@ Subgroups:
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -2175,6 +2176,78 @@ def _open_github_client(manifest: Manifest, *, required: bool = True) -> GitHubC
     return GitHubClient(token=token, repo=repo)
 
 
+def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
+    """The PR's public-API diff (work-orders task 6b): base vs head surface
+    of its changed source files, or None when there are too many changed
+    source files to read in one pass.
+
+    Mirrors how the engineer verify loop builds the same diff
+    (``engineer/loop.py``): base contents are read at the PR's merge base
+    (falling back to the base branch), head contents and the tree at the
+    PR's head SHA. A deleted file's new content is "" so its exports
+    count as removed; a changed file whose head cannot be read is
+    skipped, never guessed.
+    """
+    from minions.crews.api_surface import diff_public_api, is_source_path
+
+    pr = gh.get_pull_request(pr_number)
+    head_ref = pr.head_sha or pr.head
+    if not head_ref:
+        return None
+    try:
+        base_ref = gh.get_merge_base(base=pr.base, head=head_ref) or pr.base
+    except Exception:  # noqa: BLE001 — no merge base: read at the base branch
+        base_ref = pr.base
+    files = gh.list_pull_request_files(pr_number, per_page=100)
+    source = [f for f in files if is_source_path(str(f.get("filename") or ""))]
+    if len(source) > 50:
+        return None
+    changed: list[tuple[str, str | None, str]] = []
+    for f in source:
+        path = str(f.get("filename") or "")
+        status = str(f.get("status") or "modified")
+        if status == "removed":
+            changed.append((path, gh.get_text_file(path=path, branch=base_ref), ""))
+            continue
+        head = gh.get_text_file(path=path, branch=head_ref)
+        if head is None:
+            continue
+        base = None if status == "added" else gh.get_text_file(path=path, branch=base_ref)
+        changed.append((path, base, head))
+    return diff_public_api(
+        changed=changed,
+        tree_paths=set(gh.list_files(branch=head_ref)),
+        read_tree_file=lambda p: gh.get_text_file(path=p, branch=head_ref),
+    )
+
+
+def _make_api_diff(open_github: Callable[[str], Any]) -> Callable[[Any], Any | None]:
+    """Build the ``api_diff`` callable the autonomy passes take
+    (work-orders task 6b): the production wiring for the work order's
+    ``not_symbols`` half, sibling to ``_planned_work_order`` in the PR
+    review sweep.
+
+    ``open_github`` maps a project name to its client, exactly as the
+    passes' own ``open_github`` does. Any failure — no PR number, no
+    client, an unreadable repo — returns None: the symbol half is
+    skipped, never guessed, and never raises into the pass.
+    """
+
+    def _api_diff(rec: Any) -> Any | None:
+        if getattr(rec, "pr_number", None) is None:
+            return None
+        try:
+            gh = open_github(rec.project)
+            if gh is None:
+                return None
+            with gh:
+                return _pr_api_diff(gh, rec.pr_number)
+        except Exception:  # noqa: BLE001 — an unreadable diff skips the symbol half
+            return None
+
+    return _api_diff
+
+
 @github_app.command("check")
 def github_check(project: str = typer.Argument(..., help="Project name (e.g., demo)")) -> None:
     """Verify GitHub connectivity for a project — fetches repo metadata + a few open issues."""
@@ -3113,6 +3186,11 @@ def worker(
             order = t.payload.get("work_order") if t is not None else None
             return order if isinstance(order, dict) else None
 
+        # work-orders task 6b: the production api_diff for the NOT gate —
+        # the passes' not_symbols half reads the PR's real API diff,
+        # computed through the same per-project client they open.
+        _api_diff = _make_api_diff(lambda p: _open_github_client(by_name[p], required=False))
+
         from minions.autonomy.merge_slot import MergeSlotStore
 
         merge_slots = MergeSlotStore(ENGINEER_RUNS_PATH.parent / "merge_slots.json")
@@ -3265,6 +3343,7 @@ def worker(
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
             planned_work_order=_planned_work_order,
+            api_diff=_api_diff,
             act=_act,
             merge_permit=_merge_permit,
             ask_owner=_ask_owner,
@@ -3340,6 +3419,7 @@ def worker(
                 frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
                 planned_files=_planned,
                 planned_work_order=_planned_work_order,
+                api_diff=_api_diff,
                 operator_commits=lambda gh, branch: _operator_commits(gh, branch),
                 queue_resolution=_queue_resolution,
                 save=runs.update,
