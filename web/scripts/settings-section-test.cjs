@@ -287,3 +287,56 @@ test("team: the change is checked and becomes the stored team", () => {
   const diff = settings.diffSettings(settings.defaultSettings(), next).map((d) => d.path);
   assert.equal(diff.join(","), "team.preset,team.engineers,team.manager,team.security,team.ui_healthchecker");
 });
+
+// delivery-floor task 8 (D9): the planning cadence.
+test("cadence: the schema generated from Python has the same bounds and path", () => {
+  const prop = schema.properties.planning_cadence_hours;
+  const integer = prop.anyOf.find((o) => o.type === "integer");
+  assert.equal(integer.minimum, 24);
+  assert.equal(integer.maximum, 720);
+  assert.equal(settings.PLANNING_CADENCE_MIN_HOURS, 24);
+  assert.equal(settings.PLANNING_CADENCE_MAX_HOURS, 720);
+  assert.ok(settings.TRACKED_PATHS.includes("planning_cadence_hours"));
+});
+
+test("cadence: a stored cadence is read back, an out-of-bounds one is not", () => {
+  assert.equal(settings.defaultSettings().planning_cadence_hours, null);
+  assert.equal(settings.normalize({}).planning_cadence_hours, null);
+  assert.equal(settings.normalize({ planning_cadence_hours: 72 }).planning_cadence_hours, 72);
+  assert.equal(settings.normalize({ planning_cadence_hours: 24 }).planning_cadence_hours, 24);
+  assert.equal(settings.normalize({ planning_cadence_hours: 720 }).planning_cadence_hours, 720);
+  for (const bad of [0, 23, 721, 72.5, "weekly", null]) {
+    assert.equal(settings.normalize({ planning_cadence_hours: bad }).planning_cadence_hours, null, String(bad));
+  }
+  // Derived settings carry the manifest's cadence when it is in bounds.
+  assert.equal(settings.deriveSettings({ planning_cadence_hours: 120 }, NOW).planning_cadence_hours, 120);
+  assert.equal(settings.deriveSettings({ planning_cadence_hours: 1 }, NOW).planning_cadence_hours, null);
+  assert.equal(settings.deriveSettings({}, NOW).planning_cadence_hours, null);
+});
+
+test("cadence: the change is checked and becomes the stored cadence", () => {
+  const change = { kind: "planning_cadence", planning_cadence_hours: 72 };
+  assert.ok(input.parseSettingsRequest({ project: "demo", version: 1, change }));
+  for (const bad of [
+    { ...change, planning_cadence_hours: 23 },
+    { ...change, planning_cadence_hours: 721 },
+    { ...change, planning_cadence_hours: 72.5 },
+    { ...change, planning_cadence_hours: "72" },
+    { ...change, extra: 1 },
+  ]) {
+    assert.equal(input.parseSettingsRequest({ project: "demo", version: 1, change: bad }), null, JSON.stringify(bad));
+  }
+  const base = settings.defaultSettings();
+  const next = input.applyChange(base, change, NOW);
+  assert.equal(next.planning_cadence_hours, 72);
+  assert.equal(next.permissions.merge, "owner_only");
+  const diff = settings.diffSettings(base, next).map((d) => d.path);
+  assert.equal(diff.join(","), "planning_cadence_hours");
+});
+
+test("cadence: the project page control renders and posts the change kind", () => {
+  const section = read("components/project/SettingsSection.tsx");
+  assert.match(section, /Planning cadence/);
+  assert.match(section, /sets the sprint window/);
+  assert.match(section, /kind: "planning_cadence", planning_cadence_hours: Number\(cadence\)/);
+});

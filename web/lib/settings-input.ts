@@ -6,7 +6,12 @@
  */
 
 import { z } from "zod";
-import { applyConsent, type ProjectSettings } from "./settings";
+import {
+  applyConsent,
+  PLANNING_CADENCE_MAX_HOURS,
+  PLANNING_CADENCE_MIN_HOURS,
+  type ProjectSettings,
+} from "./settings";
 
 export const MERGE_CHOICES = ["owner_only", "crew_low", "crew_low_medium"] as const;
 export const SPRINT_PLAN_CHOICES = ["owner_approves", "within_policy"] as const;
@@ -68,6 +73,15 @@ export const TeamChange = z
   .strict();
 export type TeamChange = z.infer<typeof TeamChange>;
 
+/** delivery-floor D9: the sprint window's length, in hours (24–720). */
+export const CadenceChange = z
+  .object({
+    kind: z.literal("planning_cadence"),
+    planning_cadence_hours: z.number().int().min(PLANNING_CADENCE_MIN_HOURS).max(PLANNING_CADENCE_MAX_HOURS),
+  })
+  .strict();
+export type CadenceChange = z.infer<typeof CadenceChange>;
+
 export const SettingsChange = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("merge"), merge: z.enum(MERGE_CHOICES) }),
   z.object({ kind: z.literal("sprint_plans"), sprint_plans: z.enum(SPRINT_PLAN_CHOICES) }),
@@ -79,6 +93,7 @@ export const SettingsChange = z.discriminatedUnion("kind", [
   }),
   IntentChange,
   TeamChange,
+  CadenceChange,
 ]);
 export type SettingsChange = z.infer<typeof SettingsChange>;
 
@@ -137,6 +152,9 @@ export function applyChange(s: ProjectSettings, change: SettingsChange, nowMs: n
           .map((g) => ({ sprint: g.sprint, text: g.text }))
           .sort((a, b) => a.sprint - b.sprint),
       };
+      return next;
+    case "planning_cadence":
+      next.planning_cadence_hours = change.planning_cadence_hours;
       return next;
     case "team":
       next.team = {

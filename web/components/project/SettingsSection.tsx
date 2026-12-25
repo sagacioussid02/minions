@@ -7,6 +7,8 @@ import { MERGE_CHOICES, RISKS, SPRINT_PLAN_CHOICES, type SettingsChange } from "
 import { historyActor } from "@/lib/history-actor";
 import {
   consentState,
+  PLANNING_CADENCE_MAX_HOURS,
+  PLANNING_CADENCE_MIN_HOURS,
   type LoadedSettings,
   type SettingsChangeLine,
 } from "@/lib/settings";
@@ -25,6 +27,7 @@ const PATH_LABEL: Record<string, string> = {
   "intent.vision": "Vision",
   "intent.targets": "Targets",
   "intent.sprint_goals": "Sprint goals",
+  planning_cadence_hours: "Planning cadence",
   "team.preset": "Team",
   "team.engineers": "Engineers",
   "team.manager": "Engineering Manager seat",
@@ -54,6 +57,7 @@ function said(path: string, v: unknown): string {
       ? v.map((g) => `sprint ${(g as { sprint: number }).sprint}: ${(g as { text: string }).text}`).join("; ")
       : "none";
   }
+  if (path === "planning_cadence_hours") return `${v} hours`;
   if (path === "intent.vision" && v === "") return "none";
   if (path === "team.preset") return (WORDS.team as Record<string, string>)[String(v)] ?? String(v);
   if (path.startsWith("team.") && typeof v === "boolean") return v ? "on" : "off";
@@ -91,6 +95,9 @@ export function SettingsSection({
     never: loaded?.settings.permissions.issues.never_auto_approve ?? [],
   }));
   const [newRule, setNewRule] = useState({ cls: "", max_risk: "low" as (typeof RISKS)[number], never: false });
+  const [cadence, setCadence] = useState(() =>
+    loaded?.settings.planning_cadence_hours ? String(loaded.settings.planning_cadence_hours) : "",
+  );
 
   if (!loaded) {
     return (
@@ -193,6 +200,41 @@ export function SettingsSection({
             </label>
           ))}
         </fieldset>
+      </Part>
+
+      <Part title="Planning cadence">
+        <div className="flex flex-wrap items-center gap-2 text-sm text-[var(--text-primary)]">
+          <input
+            type="number"
+            min={PLANNING_CADENCE_MIN_HOURS}
+            max={PLANNING_CADENCE_MAX_HOURS}
+            step={1}
+            value={cadence}
+            onChange={(e) => setCadence(e.target.value)}
+            aria-label="Planning cadence in hours"
+            className="w-24 rounded-md border border-[var(--line)] bg-transparent px-2 py-1 text-[var(--text-primary)]"
+          />
+          <span>hours</span>
+          <button
+            type="button"
+            className={btn}
+            disabled={
+              busy ||
+              !Number.isInteger(Number(cadence)) ||
+              Number(cadence) < PLANNING_CADENCE_MIN_HOURS ||
+              Number(cadence) > PLANNING_CADENCE_MAX_HOURS ||
+              Number(cadence) === loaded.settings.planning_cadence_hours
+            }
+            onClick={() => save({ kind: "planning_cadence", planning_cadence_hours: Number(cadence) })}
+          >
+            Save cadence
+          </button>
+        </div>
+        <p className="mt-1 text-xs text-[var(--text-muted)]">
+          This sets the sprint window: a sprint runs for this many hours from when its plan is approved.
+          {loaded.settings.planning_cadence_hours === null &&
+            " Not set: sprints use the project's manifest cadence, or one week when the manifest sets none."}
+        </p>
       </Part>
 
       <Part title="Storage">
