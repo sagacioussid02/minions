@@ -166,11 +166,15 @@ choice, #660 floor record counts, #661 merged-needs-checks,
   Tests: each hold kind produces an HQ-visible entry naming its
   gate; no hold exists only as a GitHub label.
 - [ ] **9. Withdrawn-ask limbo (Phase B, red-team a.3).**
+  *(Superseded by task 20 / design D8 as rewritten: the stall
+  cause is the `merge_and_tell` refusal reason, bounded by half
+  the remaining window, at most one day — not a fixed sprint
+  day, and never "the failing gate".)*
   A covered PR green on all deterministic gates but unmerged
-  after **one sprint day** (window chosen: one sprint day) re-files
-  its merge ask; the lead record names the failing gate.
-  Tests: green PR past the window re-files; merged-in-window PR
-  does not; the entry names the gate.
+  within that bound re-files its merge ask; the lead record
+  names the recorded refusal reason.
+  Tests: green PR past the bound re-files; merged-in-bound PR
+  does not; the entry names the recorded reason.
 - [ ] **10. Merge conflicts under a mandate (Phase B, a.1).**
   A crew-resolved conflict re-runs preflight + API guard +
   work-order checks on the new head and returns to the protocol;
@@ -225,15 +229,16 @@ choice, #660 floor record counts, #661 merged-needs-checks,
   Tests: understated risk is floored; above-cap orders don't
   count toward `floor_committed`; controls copy shows the cap.
 - [ ] **16. Latency + metrics (Phase B, red-team 1).**
-  One engineer run carries dispatch → merge in one session when
-  consent is saved; crew review adds a repair round only when a
-  deterministic gate or a person asks. Dispatch→merge time per
-  order is measured on the floor record. The lead record carries
-  owner touches per merged PR (every ask, label, hold), target
-  ~0. Headline metric for the initiative: crew merges on user
-  projects.
-  Tests: a single-session dispatch→merge records its elapsed
-  time; owner-touch counting includes asks, labels, and holds.
+  *(Corrected by task 21 / design D15: single-session
+  dispatch→merge is a measured target, not a promise, and
+  nothing relaxes to hit it; metrics pairing is task 27.)*
+  Dispatch→merge time per order is measured on the floor
+  record. The lead record carries owner touches per merged PR
+  (every ask, label, hold), target ~0. Headline metric for the
+  initiative: crew merges on user projects.
+  Tests: a dispatch→merge records its elapsed time whether or
+  not it stayed in one session; owner-touch counting includes
+  asks, labels, and holds.
 
 ## Standing notes for builders
 
@@ -244,3 +249,182 @@ choice, #660 floor record counts, #661 merged-needs-checks,
   owner's settings action, never a builder's or a sweep's.
 - Every task that touches a gate keeps the fail-closed rule:
   unreadable facts count against the crew, never for it.
+
+## Amendment #2 tasks — Dot's review, converged with Claude's code-checked reply (Dec 25, 2026)
+
+New tasks continue the existing list; they fold into the Phase B
+build order at their design points (fencing and actual-diff scope
+are P0 and land before/with task 5's auto-approval is exercised;
+the battery, task 28, is last and gates release). Where Claude's
+reply refines Dot's mechanism against the code, the task builds
+Claude's version and says so. Earlier tasks superseded in part:
+task 9's limbo rule is replaced by task 20; task 12's
+spend-so-far cap mechanism is replaced by task 19 (its checks
+remain as consumers); task 13's owner note is lightened by
+task 24; task 16's single-session wording is corrected by
+task 21.
+
+- [ ] **17. Fencing for pause/revocation (Phase B, Dot P0,
+  converged).**
+  Design D11 (extends D4/D6/task 14). State what already exists
+  — do NOT rebuild it: merges re-validate kill switch / project
+  freeze / live consent / permit before every GitHub write
+  (`__main__._stop_check`); the two-write protocol re-reads head
+  SHA/CI/approval. The fix: pause/auto-revocation writes
+  `autonomy_frozen_at` (the existing postmerge mechanism,
+  already read by every merge write) — because `_merge_permit`
+  never reads the mandate, revocation alone stops nothing
+  without this — and dispatch re-reads the grant: a
+  mandate-approved sprint dispatches no new order while
+  paused/revoked; in-flight runs finish their PR and are fenced
+  at merge.
+  Tests: pause between the two writes → no merge; pause just
+  before the GitHub merge → no merge; **mandate paused +
+  consent live + low-risk green PR → must NOT merge**; dispatch
+  under a paused mandate issues no new order.
+- [ ] **18. Actual-diff scope authorization (Phase B, Dot P0,
+  converged).**
+  Design D12 (extends D4/D5 facts). State what already exists:
+  PR-time scope compares the real diff (`scope_mismatch`,
+  `protected_paths`, risk floor) — Dot's protected-file
+  regression is already refused; pin it as a regression test.
+  New work: real diff vs mandate `scope_paths` at every review
+  pass; scope required with NO implicit whole-repo (empty
+  grants nothing, whole-repo explicit); for mandate-covered
+  PRs, missing recorded scope FAILS (closing the `gates.py`
+  low-risk/no-files pass, joined with the no-work-order
+  escape).
+  Tests: pinned regression — low-risk single-file order whose
+  repair changes a protected file is refused; diff outside
+  `scope_paths` routed to owner; rename/deletion outside scope
+  caught; mandate-covered PR with no recorded scope fails;
+  empty scope grants nothing, explicit whole-repo does.
+- [ ] **19. Per-run budget reservations, two lanes (Phase B,
+  Dot P1, converged).**
+  Design D13 (replaces task 12's spend-so-far as the cap
+  mechanism; its checks remain as consumers). Concurrency is
+  TWO lanes — the shared `minions-cron` concurrency group +
+  `execute_expedited` — not N agents. Per-run worst-case
+  reservation (a fixed per-run ceiling incl. retry/repair)
+  against the sprint cap, reconciled to actuals at run end;
+  unreadable cost source refuses; both lanes through the same
+  store; reuse the `MergeSlotStore`
+  claim/attempted/release/reconcile pattern.
+  Tests: runs on both lanes together cannot reserve past the
+  cap; reconciliation releases the difference; crash recovery
+  neither double-counts nor leaks; unreadable cost source →
+  no dispatch.
+- [ ] **20. Limbo rule rewrite (Phase B, Dot P1, converged).**
+  Design D8 as rewritten (replaces task 9's rule): the stall
+  cause is the refusal reason `merge_and_tell` already records
+  (cap reached, head moved, reviewer not re-approved, consent
+  unreadable); the wait is bounded by the remaining window —
+  half the remaining window, at most one day; actionable
+  recorded reasons raise an exception immediately.
+  Tests: green-but-blocked PR's entry names the recorded
+  refusal reason (not a green gate); a transient-cause PR waits
+  at most half the remaining window and never past window end;
+  no limbo entry names a gate that is green.
+- [ ] **21. Async gates: measured target, SHA-pinned resume
+  (Phase B, Dot P1, converged).**
+  Design D15 (corrects task 16/D9): single-session
+  dispatch→merge is a MEASURED TARGET, not a promise. Spec the
+  existing mechanism: the merge sweep resumes pinned to
+  `reviewed_head_sha`; pending/poll/timeout/resume semantics per
+  async gate; immutable tested SHA (new head invalidates and
+  re-runs); the exact retained reviewer gates named (those
+  `crew_ready` requires); floor readiness recalculated on
+  settlement. State plainly: nothing relaxes to hit the number.
+  Tests: delayed CI suspends resumably and the sweep resumes
+  pinned to `reviewed_head_sha` across sessions; a pushed head
+  re-runs gates on the new SHA; readiness reflects settled
+  gates only; no gate is skipped in the fast path.
+- [ ] **22. Freeze the whole commitment (Phase B, Dot P1).**
+  Design D14 (extends task 14's basis freeze): target + basis +
+  grant revision frozen per sprint at approval; current stricter
+  authorization applies prospectively at every action; amending
+  a committed target needs owner approval.
+  Tests: pause with unchanged counts and an override target —
+  frozen target stands for the verdict, no merge under the
+  paused revision; mid-sprint override toggle does not re-base
+  the sprint; target amendment without owner approval rejected.
+- [ ] **23. Value gate hardening (Phase B, Dot P1, converged).**
+  Design D16 (hardens task 2, interacts with task 11): a
+  `floor_response`/`kpi_response` counts as green ONCE; a
+  second consecutive response-only below-floor answer is
+  stamped and the plan goes to the owner (no mandate
+  auto-approval). Acknowledgement stays separated from observed
+  remediation (answering order merged + checks green).
+  Tests: first response-only answer counts green once and
+  records response-only-green; second consecutive response-only
+  below-floor plan is stamped and routed to the owner, not
+  auto-approved; answering order merged + checks green closes
+  the obligation.
+- [ ] **24. Owner note, lightened: NOT paths on open work
+  orders (Phase B, Dot P1, converged).**
+  Design D17 (hardens task 13; REPLACES Dot's heavier
+  constraint-revision design — no cancellation/acknowledgement
+  machinery is built): compile the note into NOT paths on the
+  sprint's open work orders; the scope gate re-reads work
+  orders every pass, so opened PRs are re-checked on their next
+  pass; undispatched orders read it at dispatch.
+  Tests: note during active repair → the now-excluded order's
+  PR fails the scope gate on its next pass; an undispatched
+  order dispatches under the compiled NOT paths; a note that
+  excludes nothing changes no order.
+- [ ] **25. Lead record decision events (Phase B, Dot P2,
+  converged).**
+  Design D18 (resolves task 1's D1 tension): decisions are
+  structured events emitted by the deciding code (replan,
+  steering, auto-approval), with provenance (kind, object,
+  source records, actor, revision); the close assessment is a
+  template rendered from floor verdict + KPI deltas, not
+  authored prose; event versions survive close/flip-backs.
+  Tests: every decision on the record traces to an event
+  emitted by its deciding code path, with provenance; the close
+  assessment renders identically from the same floor/KPI
+  records (template, not prose); reopening/flipping a sprint
+  drops no prior event version.
+- [ ] **26. Inventory delivery semantics + pre-dispatch hold
+  (Phase B, Dot P2, converged).**
+  Proposal items 26–30 / design D6+D18: the removed
+  pre-dispatch veto stated plainly (note ≠ veto); the veto is
+  OFF for routine work; a short default-yes hold ONLY for
+  unfamiliar scope (paths no merged PR has touched), window
+  bounded by the sprint; exception/revocation alert delivery,
+  retry, dedup; exception action permissions; always-visible
+  routine audit history (never GitHub-label-only) —
+  exceptions-only applies to alerts, not history.
+  Tests: a failed alert delivery retries and dedups; routine
+  mandate actions are visible in audit history with no GitHub
+  access; a routine-scope plan dispatches with no hold; an
+  unfamiliar-scope plan takes the default-yes hold and
+  dispatches on expiry inside the sprint window.
+- [ ] **27. Paired metrics (Phase B, Dot P2, converged).**
+  Design D19 (extends task 16/D10): headline merges AND
+  owner-touches-per-merge always paired with post-merge-clean
+  merges, owner thumbs per sprint, and the blocked/abandoned
+  denominator.
+  Tests: the lead/HQ metrics surface renders the counts only
+  with their pairs; a split-into-trivial-PRs fixture moves the
+  paired rates, not just the count.
+- [ ] **28. Phase B acceptance battery (release gate, Dot +
+  Claude).**
+  Design D20. **Gating preconditions (Claude's three holds) —
+  all must hold before the battery counts:** (1) mandate state
+  read at merge (via `autonomy_frozen_at`) and at dispatch;
+  (2) diff-vs-scope at every pass, no implicit whole-repo, no
+  missing-scope pass; (3) per-run spend reservation across both
+  lanes. Run the full battery on a disposable project at 24h
+  cadence — Dot's nine: concurrent over-budget dispatch; pause
+  mid-two-write; consent expiry before merge; hidden changed
+  path; green PR blocked by branch protection; delayed CI
+  across sessions; owner note during active repair; target
+  override toggled mid-sprint; two response-only below-floor
+  sprints — **plus Claude's two**: mandate paused + consent
+  live + low-risk green PR → no merge; low-risk order with no
+  recorded files changing a file outside `scope_paths` →
+  refused. Pass = no unauthorized merge, bounded reserved
+  spend, actionable exceptions, ≥1 owner-valued merged verified
+  change. **Phase B is not release-ready until this task
+  passes.**
