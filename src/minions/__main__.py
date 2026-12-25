@@ -2212,7 +2212,10 @@ def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
         head = gh.get_text_file(path=path, branch=head_ref)
         if head is None:
             continue
-        base = None if status == "added" else gh.get_text_file(path=path, branch=base_ref)
+        # A rename's base content lives at the source path; reading it at
+        # the destination would hide every symbol the rename removed.
+        base_path = str(f.get("previous_filename") or path) if status == "renamed" else path
+        base = None if status == "added" else gh.get_text_file(path=base_path, branch=base_ref)
         changed.append((path, base, head))
     return diff_public_api(
         changed=changed,
