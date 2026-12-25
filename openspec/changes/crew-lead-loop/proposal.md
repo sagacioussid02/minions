@@ -1,0 +1,236 @@
+# Crew lead loop: the PO owns the outcome
+
+## Why
+
+The work-orders change (#626–#636) made sprint items concrete and
+checked them against the repo before issue, at PR time, and again on
+`main` after merge. The floor change (#637–#651) gave every sprint a
+window, a delivery floor, automatic replans, and owner feedback the
+next plan must consume. The pieces of a working loop now exist. The
+loop still does not run like one, and the owner named why (Dec 25,
+2026):
+
+> "I like the way you handle this: check the project + find the rca or
+> feature or bug + do the coding + put a PR and merge it on your own
+> if that's approved + check what's landed and is it adding value.
+> You already do this efficiently. What's missing in my minions that
+> it has to go through a rigorous engineering and 100s of PRs? You
+> should know this and make minions work similarly."
+
+Muse's diagnosis, from the soul-problem discussion (Tasklane,
+Dec 24–25, 2026), in the order this change answers it:
+
+1. **No accountable owner per outcome.** The crew is a committee of
+   stateless runs — PO, PE, manager rituals — and nobody owns "this
+   project shipped this week" the way one worker owns a task
+   end-to-end. Learning rows now feed planning (#643) and the PO
+   replans blocked orders (#645), but ownership is still diffuse:
+   when a sprint lands below floor, the floor record says so and no
+   named role answers for it.
+2. **Gates sit inside every step because after-the-fact reporting
+   can't be trusted.** Muse works under boundary gates instead:
+   authorize scope once (a grant), act freely inside it, verify the
+   result, report exceptions. Minions already owns a boundary kernel
+   — `settings/permit.py:may()` with saved consent (#577) — but plan
+   approval still defaults to a per-plan owner click, and the one
+   auto-approval posture that exists (`within_policy`) excludes all
+   feature work, so in practice every real plan waits on the owner.
+3. **The crew's loop closes at activity; the named loop closes at
+   value.** Floor accounting (#642) and KPI close reports (#640) are
+   the first outcome metrics, and the feedback gate (#648) forces the
+   next plan to consume owner feedback — but nothing yet forces the
+   next plan to consume the *floor result itself*: a sprint can close
+   below floor and the next plan can be written as if it hadn't.
+4. **Loop latency.** A fix loop that closes in one sitting learns; the
+   crew's crosses cron cycles and owner queues. The floor is only
+   evaluated at close, so a sprint trending below floor is discovered
+   when nothing can be done about it. The replan (#645) steers when
+   an order *blocks*; nothing steers when the sprint is simply
+   *short*.
+
+**Key decision (Sidd, Dec 25, 2026): the crew lead is the project's
+Product Owner.** No new persona. The per-project PO — the existing
+role that owns planning, `po_judgment` replans and escalation
+rulings, and owner questions — gains outcome accountability and,
+under an owner-set mandate, bounded authority. The manager keeps
+rituals; the tech lead keeps engineering quality. What is new is the
+accountability and the authority, not a role.
+
+## What changes
+
+- **The PO owns the sprint outcome (Phase A).** A per-project,
+  per-sprint **lead record**: the PO's committed floor, running
+  in-window status, the decisions the PO took (replans, steering,
+  escalations), and a close assessment. Written as an activity record
+  by the sweeps that already visit the sprint, displayed in HQ next
+  to the floor line — a display of a record, never a recomputation.
+  When a sprint closes below floor, the lead record names the PO as
+  the owner of that result.
+- **The value check gates the next plan (Phase A).** Planning gains a
+  close-evidence block — the prior sprint's floor verdict and counts,
+  its KPI deltas, its `sprint_review` state, its lead close
+  assessment — and a consumption rule in the family the audit,
+  feedback, and KPI rules already established: a below-floor result
+  must be answered by an order or an explicit PO response in the
+  plan, or the plan takes its one corrective retry and then carries
+  the failure stamped, visibly, never silently dropped. (The KPI and
+  feedback instances of this pattern already shipped in the floor
+  change; this adds the floor-result instance and the combined
+  block. It does not duplicate them.)
+- **In-window steering (Phase A).** The floor sweep already visits
+  in-window sprints. On those visits the PO checks the trend: past
+  the window's midpoint with the basis count under half the target,
+  the PO may add one smaller, gate-passing, in-scope order (caps:
+  one steering addition per sprint) or record a below-floor-trend
+  exception on the lead record — visible to the owner immediately,
+  not at close. Blocked orders keep the #645 replan path, unchanged.
+- **Boundary authorization: the mandate (Phase B, opt-in per
+  project).** The owner sets a standing **mandate** in the project's
+  saved settings: scope paths, a per-sprint budget cap, an optional
+  floor-target override, and reliance on the saved merge consent.
+  Inside an active mandate, a sprint plan that passes every plan-time
+  gate, consumes the value check, stays in scope and within the cap,
+  and commits the floor is auto-approved by the PO under the mandate
+  — stamped as such on its Decision Record — feature work included.
+  The owner sees **exceptions only**: below-floor trend or close,
+  scope/NOT violations, budget breach, high-risk plans, post-merge
+  check failures. A pause on the mandate suspends it at the next
+  check; everything falls back to the project's underlying postures.
+  Outside mandate mode, nothing changes.
+
+## Impact inventory
+
+*Required by Sidd (Dec 25, 2026): every existing feature or flow this
+change touches, every gate, ask, or ritual it relaxes, bypasses, or
+removes, and anything it obsoletes — with what replaces it. Headline:
+**nothing is removed or obsoleted product-wide.** Mandate mode is
+opt-in per project; outside it, behaviour is today's. Inside mandate
+mode, two owner touchpoints are bypassed — items 1 and 2 — each with
+its replacement named.*
+
+### Relaxed or bypassed — inside mandate mode only
+
+1. **The owner's per-plan approval click.** Today:
+   `permissions.sprint_plans` defaults to `owner_approves`; the owner
+   approves each sprint plan's Decision Record in HQ, and the
+   `execute_approved` sweep runs what was approved. In mandate mode,
+   a plan meeting every mandate term is auto-approved by the PO and
+   stamped "approved under mandate" on the same Decision Record.
+   *Replaced by:* the mandate itself (owner-set, recorded in the
+   settings change history, pausable in one click), the exceptions
+   surface (item 8), and the sprint's floor record + `sprint_review`
+   at close. *Flagged widening:* the existing `within_policy` posture
+   auto-approves only plans with **no feature work** within budget;
+   mandate mode auto-approves feature work too, under stricter terms
+   (all plan-time gates green, value check consumed, in scope,
+   within cap, floor committed, no high-risk order). This is the
+   deliberate point of the change, stated plainly so it is not
+   mistaken for a quiet loosening.
+2. **Merge asks for mandate-covered PRs.** Today: a merge-ready PR
+   files a `merge_pr` owner question with reminders (#611), shows on
+   HQ's "ready for you to merge" line (#622), and the ask is
+   suppressed/resumed around unanswered change requests (#624). In
+   mandate mode, while the saved merge consent the mandate relies on
+   is active, covered PRs merge through the crew-ships two-write
+   protocol (#585) instead of asking. *Replaced by:* the protocol's
+   own rechecks (CI, approval, head SHA), the post-merge work-order
+   re-checks (#634), and exceptions — a PR the protocol cannot merge
+   still surfaces to the owner. When consent lapses or is paused, or
+   outside mandate mode, asks file exactly as today. (Checked: floor
+   accounting's "merge ask delivered" readiness signal already has a
+   merged-basis path for crew-merging projects; no change needed.)
+3. **Routine owner-question volume and notification digests.** In
+   mandate mode, questions the mandate already answers (in-scope,
+   in-budget, non-high-risk plan and merge steps) are not filed, so
+   the question digest emails (#625 format, #623 tenant routing)
+   carry exceptions only for mandate projects. *Replaced by:*
+   exception questions plus the lead record. No question kind is
+   removed; `merge_pr`, `floor_waiver`, and `sprint_review` keep
+   their owner-only, never-PO-judged, never-deadline-defaulted
+   semantics everywhere.
+
+### Touched, not relaxed
+
+4. **The permit seam.** `settings/permit.py:may()` and
+   `scheduled/weekly_planning.py:_plan_permit` gain mandate facts and
+   a mandate branch for `run_sprint_plan`. Every existing branch
+   keeps its semantics: `owner_approves`, `within_policy`,
+   `merge_pr` (high risk always comes to the owner, consent rules
+   unchanged), `file_issue`, and `approve_direction` (always the
+   owner's; a mandate never covers direction).
+5. **Floor target resolution.** `sprint_audit/floor.py:floor_target`
+   gains the mandate's owner-set override at the plug-in point its
+   own docstring names. Defaults (1 for a first sprint, 2 after) are
+   unchanged without a mandate.
+6. **Planning rules.** `crews/planning.py` gains the value-check
+   consumption rule (Phase A, all projects) in the existing
+   retry-then-stamp family alongside the audit, feedback, and KPI
+   rules. No existing rule is removed or weakened; the KPI and
+   feedback rules are built on, not duplicated.
+7. **The close and floor sweeps.** They gain the lead-record write
+   and the in-window steering check on visits they already make.
+   No sweep cadence changes; nothing they do today stops.
+8. **HQ surfaces.** The project page's sprint section displays the
+   lead record beside the floor line, and the settings page gains
+   mandate controls (`web/lib/settings-input.ts` change kinds,
+   `/api/settings`). Additive display of records only — no web-side
+   recomputation, per the one-source-of-truth rule. The Decisions
+   surface still shows every plan; mandate-approved plans carry
+   their stamp there.
+9. **PO judgment.** `questions/judgment.py` is unchanged in scope:
+   the PO judges what it judges today. The lead record *records*
+   PO decisions that already exist (replans, escalation rulings);
+   in mandate mode it additionally records plan auto-approvals. No
+   question kind becomes PO-judged that is not today.
+
+### Checked, untouched
+
+10. **Owner plan approval outside mandate mode** — unchanged; the
+    default posture remains `owner_approves`.
+11. **Sprint approval Decision Records** — not obsoleted. Every
+    sprint still has one; mandate mode changes whose approval is
+    recorded on it (the PO's, under the mandate, stamped), not its
+    existence. Execution by the `execute_approved` sweep is
+    unchanged.
+12. **Scrum and planning rituals** — the manager's rituals are
+    unchanged; this change adds no ritual and removes none.
+    (Ritual learning capture was already changed by #643, not here.)
+13. **Blocked-order owner questions** — the "Edit the plan so…"
+    class was already replaced by the #645 replan in the floor
+    change; this change does not touch that settlement.
+14. **The two-write merge protocol and autonomy gates** (#566/#585,
+    `autonomy/gates.py`, `autonomy/merge_slot.py`) — untouched.
+    Mandate mode routes merges through them; it never bypasses them.
+15. **Work-order plan-time gates** (symbol, executability,
+    completeness; #626–#636), **the scope/NOT gate** (#632/#633),
+    and **post-merge re-checks** (#634) — untouched. Mandate
+    auto-approval requires the plan-time gates green; it never
+    waives them. Post-merge check failures are an exception class.
+16. **Issue auto-filing policy** (`may()` `file_issue`,
+    never-auto-approve classes) — untouched.
+17. **The task-10 pilot allowlist** (`MINIONS_PILOT_ALLOWLIST`) —
+    untouched, and the two designs are not merged. The mandate pilot
+    and the task-10 pilot may be the same project; where both apply,
+    both must permit (the allowlist gates live merge enablement, the
+    mandate gates plan auto-approval).
+
+### Added
+
+18. **One question kind: `mandate_exception`** (Phase B) — filed
+    only when an exception needs an owner *decision* (the other
+    exceptions are record entries the owner reads). Owner-only:
+    never PO-judged, never deadline-defaulted, like `merge_pr` and
+    `floor_waiver`. No existing kind is removed or repurposed.
+
+## Out of scope
+
+- New personas or roles; the manager's rituals; the tech lead's
+  remit. The lead is the PO (Sidd's decision, above).
+- HQ redesign. The exceptions surface reuses the existing question
+  and decision surfaces plus the lead record's display.
+- The task-10 pilot's allowlist mechanics (item 17).
+- Making the planning scheduler fire on the settings cadence
+  (already out of scope in the floor change; unchanged here).
+- Any change to merge consent itself: the mandate *relies on* the
+  saved consent record (#577) and its 30-day renewal; it does not
+  fork or extend it.
