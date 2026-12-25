@@ -11,6 +11,10 @@ the next sprints. No field holds a date: sprints are numbers.
 ``team`` (team-presets D1) is the preset and the seats it resolved to. None
 means the owner has not chosen: the project keeps its current crew.
 
+``planning_cadence_hours`` (delivery-floor D9) is the owner's sprint-window
+length in hours, 24 to 720. None means the owner has not set one: the
+window resolver falls back to the manifest's cadence, then to 168.
+
 A missing record is never read as "allowed": ``may()`` treats it as
 ``owner_only`` and the page says "Not set up yet".
 """
@@ -207,11 +211,19 @@ class TeamSettings(_Strict):
         return cls(preset=preset, **PRESETS[preset])
 
 
+CADENCE_MIN_HOURS = 24
+CADENCE_MAX_HOURS = 720
+
+
 class ProjectSettings(_Strict):
     permissions: Permissions = Field(default_factory=Permissions)
     storage: Storage = Field(default_factory=Storage)
     intent: Intent = Field(default_factory=Intent)
     team: TeamSettings | None = None
+    # Delivery-floor D9: the sprint window's length, set by the owner in HQ.
+    planning_cadence_hours: int | None = Field(
+        default=None, ge=CADENCE_MIN_HOURS, le=CADENCE_MAX_HOURS
+    )
 
 
 class StoredSettings(BaseModel):
@@ -251,6 +263,7 @@ TRACKED_PATHS = (
     "intent.vision",
     "intent.targets",
     "intent.sprint_goals",
+    "planning_cadence_hours",
     "team.preset",
     "team.engineers",
     "team.manager",

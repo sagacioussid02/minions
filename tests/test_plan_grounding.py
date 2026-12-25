@@ -61,7 +61,13 @@ def test_confirming_ci_that_does_not_exist_is_ungrounded() -> None:
         title="Confirm CI pipeline is live and green on main",
         acceptance_criteria="A passing GitHub Actions run is visible on main.",
     )
-    assert _reasons(item) == ["assumes CI exists, but the repo has no CI workflow"]
+    # D3: "Confirm ..." with no recorded scope is also pure verification,
+    # and D4: it records no planned scope at all.
+    assert _reasons(item) == [
+        "assumes CI exists, but the repo has no CI workflow",
+        "pure verification with nothing to change (names no file, records no scope)",
+        "records no planned scope (files) and names no file it changes",
+    ]
 
 
 def test_closing_an_issue_that_is_already_closed_is_ungrounded() -> None:
@@ -86,7 +92,10 @@ def test_a_runbook_claiming_live_ci_and_required_checks_is_ungrounded() -> None:
         title="Write the release runbook",
         acceptance_criteria="Runbook explains the required status check that gates merges.",
     )
-    assert _reasons(item) == ["assumes CI exists, but the repo has no CI workflow"]
+    assert _reasons(item) == [
+        "assumes CI exists, but the repo has no CI workflow",
+        "records no planned scope (files) and names no file it changes",
+    ]
 
 
 # ---- what stays ------------------------------------------------------------
@@ -119,12 +128,14 @@ def test_working_an_open_issue_is_grounded() -> None:
 
 def test_mixed_stacks_flag_neither() -> None:
     profile = _profile(stack=StackFacts(kinds=["node", "python"]))
-    assert _reasons(PlanItem(title="Run npm test and pytest"), profile) == []
+    assert _reasons(PlanItem(title="Run npm test and pytest", files=["hello.py"]), profile) == []
 
 
 def test_unknown_stack_and_existing_ci_skip_those_checks() -> None:
     profile = _profile(stack=StackFacts(), has_ci=True)
-    assert _reasons(PlanItem(title="Keep CI green; run npm audit"), profile) == []
+    assert (
+        _reasons(PlanItem(title="Keep CI green; run npm audit", files=["hello.py"]), profile) == []
+    )
 
 
 # ---- references the profile doesn't know -------------------------------------
@@ -132,16 +143,27 @@ def test_unknown_stack_and_existing_ci_skip_those_checks() -> None:
 
 def test_a_number_github_does_not_know_is_ungrounded() -> None:
     lookup = {77: "missing", 78: "merged_pr", 79: None}.get
-    assert _reasons(PlanItem(title="Fix #77"), lookup=lookup) == ["#77 doesn't exist in the repo"]
-    assert _reasons(PlanItem(title="Land PR #78"), lookup=lookup) == [
+    assert _reasons(PlanItem(title="Fix #77", files=["hello.py"]), lookup=lookup) == [
+        "#77 doesn't exist in the repo"
+    ]
+    assert _reasons(PlanItem(title="Land PR #78", files=["hello.py"]), lookup=lookup) == [
         "treats PR #78 as pending, but it is already merged"
     ]
-    assert _reasons(PlanItem(title="Fix #79"), lookup=lookup) == []  # unreadable: not a fact
+    assert (
+        _reasons(PlanItem(title="Fix #79", files=["hello.py"]), lookup=lookup) == []
+    )  # unreadable: not a fact
 
 
 def test_without_github_facts_references_are_not_judged() -> None:
     profile = _profile(github_facts=False)
-    assert _reasons(PlanItem(title="Close issue #1"), profile, lookup=lambda _n: "missing") == []
+    assert (
+        _reasons(
+            PlanItem(title="Close issue #1", files=["hello.py"]),
+            profile,
+            lookup=lambda _n: "missing",
+        )
+        == []
+    )
 
 
 def test_lookups_are_capped_and_a_failing_lookup_is_unknown() -> None:
@@ -152,7 +174,7 @@ def test_lookups_are_capped_and_a_failing_lookup_is_unknown() -> None:
         raise RuntimeError("rate limited")
 
     title = " ".join(f"fix #{n}" for n in range(100, 100 + MAX_LOOKUPS + 5))
-    assert _reasons(PlanItem(title=title), lookup=lookup) == []
+    assert _reasons(PlanItem(title=title, files=["hello.py"]), lookup=lookup) == []
     assert len(calls) == MAX_LOOKUPS
 
 
@@ -162,7 +184,10 @@ def test_subtasks_are_checked_and_dropping_keeps_the_rest() -> None:
     plan = _plan(bad, good)
     kept, dropped = drop_ungrounded(plan, grounding_violations(plan, _profile()))
     assert [i.title for i in kept.features] == ["Add a changelog"]
-    assert dropped == ['"Contributor flow" (plans work on #1, which is already closed)']
+    assert dropped == [
+        '"Contributor flow" (plans work on #1, which is already closed; '
+        "records no planned scope (files) and names no file it changes)"
+    ]
 
 
 # ---- in the planning crew ------------------------------------------------------

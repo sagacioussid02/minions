@@ -50,7 +50,10 @@ logger = logging.getLogger(__name__)
 # Bump when the review's deterministic checks change, so approvals made by the
 # older checks are reviewed again once. 2: doc examples must import only what
 # the project exports (#613); build output isn't a false claim (#618).
-REVIEW_CHECKS_VERSION = 2
+# 3: Go doc examples must use only what the package declares.
+# 4: review notes are no longer "knowledge", and a prior concern the code
+# contradicts doesn't block; escalated change requests are reviewed again too.
+REVIEW_CHECKS_VERSION = 4
 
 
 OutcomeStatus = Literal[
@@ -207,8 +210,14 @@ def _doc_example_check(github: Any, record: EngineerRunRecord) -> list[str]:
         path: str
         content: str
 
+    def list_files() -> list[str] | None:
+        try:
+            return list(github.list_files(branch=branch))
+        except Exception:  # noqa: BLE001 - no file list: Go examples go unchecked
+            return None
+
     docs = [_Doc(p, c) for p in doc_paths if (c := read(p)) is not None]
-    return doc_example_violations(docs, read)
+    return doc_example_violations(docs, read, list_files)
 
 
 # Per-sweep cache populated inside ``run_pr_review_loop`` before each
@@ -1023,10 +1032,17 @@ def run_pr_review_loop(
                 head_sha: str | None = None
                 with suppress(Exception):
                     head_sha = github.get_pull_request(record.pr_number or 0).head_sha
+                # An escalated change request was made by the older checks too,
+                # and the repair loop has stopped on it, so nothing else would
+                # look at it again (ts-tally #6, Dec 25: blocked on a review
+                # note about another PR's branch).
                 stale_checks = (
                     record.review_status == "crew_approved"
-                    and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
-                )
+                    or (
+                        record.review_status == "changes_requested"
+                        and record.escalated_question_id is not None
+                    )
+                ) and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
                 if (
                     head_sha
                     and record.reviewed_head_sha
@@ -1398,6 +1414,18 @@ def _record_requirements(
     record.waiting_on = None if merged else req.waiting_on(reqs, held=held)
     if mode == "shadow":
         record.shadow_would_block = req.shadow_would_block(reqs)
+
+
+def held_pr(held: set[str], record: EngineerRunRecord) -> bool:
+    """A live question about this PR itself holds its crew merge.
+
+    Unlike ``_held``, a question about the PR's whole decision (a sprint)
+    does not: Dec 25, go-tally #3 passed every gate and sat unmerged because
+    the engineer had been stopped on another task of the same sprint, and
+    that question's own default says "other work goes on"."""
+    from minions.questions.ask import blocks_pr
+
+    return bool(record.pr_url and blocks_pr(record.pr_url) in held)
 
 
 def _held(held: set[str], record: EngineerRunRecord) -> bool:

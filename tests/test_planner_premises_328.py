@@ -83,10 +83,12 @@ README_CLAIM_ITEM = {
     "title": "Match the LICENSE to the README",
     "rationale": "README.md says the project uses the MIT license, so add MIT text.",
 }
+CHANGELOG_ITEM = {"title": "Add CHANGELOG.md for the demo site"}
 SPRINT_23 = {
     "goal": "Ship CI and the LICENSE approved in the Sprint 21 decision",
     "tech_debt": [LICENSE_ITEM, README_CLAIM_ITEM],
     "ops": [CI_ITEM],
+    "docs": [CHANGELOG_ITEM],
     "risks": ["LICENSE must match the license selected in the Sprint 21 Decision Record"],
     "discussion": [
         "Principal pushed the LICENSE citing the approved Sprint 21 Decision Record.",
@@ -128,7 +130,13 @@ def test_a_file_claim_is_checked_against_the_file() -> None:
 
 def test_a_merged_pr_mentioned_in_passing_is_not_planned_work() -> None:
     plan = StructuredSprintPlan.model_validate({"goal": "g", "ops": [CI_ITEM]})
-    assert grounding_violations(plan, _profile(), None, _facts()) == []
+    # The merged PR mentioned in passing draws no ref violation. The only
+    # violation is D3 executability: the CI file is the deliverable, and
+    # the engineer is forbidden to change it.
+    reasons = [v.reason for v in grounding_violations(plan, _profile(), None, _facts())]
+    assert reasons == [
+        "deliverable is on a path the engineer is forbidden to change: .github/workflows/ci.yml"
+    ]
     # Acting on the merged PR itself is still caught.
     redo = StructuredSprintPlan.model_validate(
         {"goal": "g", "ops": [{"title": "Finish PR #4 and merge it"}]}
@@ -179,23 +187,28 @@ def test_the_sprint_23_premises_never_reach_the_owner(monkeypatch: pytest.Monkey
 
     plan = decision.structured_plan
     assert plan is not None
-    titles = [i.title for i in plan.tech_debt + plan.ops]
-    assert titles == ["Add the GitHub Actions CI workflow"]  # CI kept, both premises gone
+    titles = [i.title for i in plan.tech_debt + plan.ops + plan.docs]
+    # Both premise items are gone, and the CI item is dropped too: under
+    # D3 its deliverable is a forbidden path. Only the grounded item is left.
+    assert titles == ["Add CHANGELOG.md for the demo site"]
     assert "Sprint 21" not in plan.goal
     assert all("Sprint 21" not in line for line in plan.risks + plan.discussion)
     # The goal cited Sprint 21 too, so it is rebuilt from what is left.
-    assert plan.goal == "Add the GitHub Actions CI workflow"
+    assert plan.goal == "Add CHANGELOG.md for the demo site"
     text = decision.diff_or_plan or ""
     assert "Sprint 21" not in text
     assert "MIT" not in text
-    assert "Dropped 2 ungrounded item(s)" in decision.rationale
+    assert "Dropped 3 ungrounded item(s)" in decision.rationale
     assert "Premises checked:" in decision.rationale
 
 
 def test_a_fixed_retry_goes_through_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed = {
-        "goal": "Add CI and re-propose a license for approval",
-        "ops": [CI_ITEM],
+        # The retry's replacement work must itself be executable: the CI
+        # item it originally carried is refused under D3, so the fixed plan
+        # carries a grounded item instead.
+        "goal": "Add a changelog and re-propose a license for approval",
+        "ops": [CHANGELOG_ITEM],
         "docs": [
             {
                 "title": "Propose a license in README.md",
@@ -341,8 +354,11 @@ def test_the_guard_and_scheduler_share_the_pending_rule() -> None:
 
 
 def test_a_drop_without_a_goal_premise_narrows_the_goal(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A grounded item rides along: under D3 the CI item drops as
+    # unexecutable alongside the README-claim item, and a plan with
+    # nothing left raises instead of narrowing.
     plan = {"goal": "Ship CI and the README license note", "ops": [CI_ITEM],
-            "docs": [README_CLAIM_ITEM]}  # fmt: skip
+            "docs": [README_CLAIM_ITEM, CHANGELOG_ITEM]}  # fmt: skip
     monkeypatch.setattr(planning, "_run_debate_planning_pipeline", lambda **_k: json.dumps(plan))
     monkeypatch.setattr(planning, "_retry_manager_synthesis", lambda **_k: None)
     decision = run_planning_crew(
@@ -354,5 +370,5 @@ def test_a_drop_without_a_goal_premise_narrows_the_goal(monkeypatch: pytest.Monk
     )
     assert decision.structured_plan is not None
     assert decision.structured_plan.goal.startswith(
-        "Ship CI and the README license note (narrowed: 1"
+        "Ship CI and the README license note (narrowed: 2"
     )

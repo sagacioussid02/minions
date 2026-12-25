@@ -30,10 +30,10 @@ const cron = load("lib/cron-schedule.ts", {
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
 const incidents = load("lib/incidents.ts", { "./time-format": load("lib/time-format.ts") });
-const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts") });
+const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts"), "./failure-events": load("lib/failure-events.ts") });
 const roles = load("lib/roles.ts");
 const errors = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": errors });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": errors });
 const vocab = load("lib/vocabulary.ts");
 const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
 const strip = load("components/home/NeedsYouStrip.tsx", {
@@ -109,7 +109,7 @@ test("an all-clear strip says so instead of rendering blanks", () => {
 
 test("Home reads as one feed: digest, pinned decision, events, then the rest", () => {
   const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
-  const order = ["<AwayDigest", "<PendingDecisions", 'id="activity"', "{!alerting && needsStrip}", "<details", "<Floor"]
+  const order = ["<AwayDigest", "<PendingDecisions", 'id="activity"', "{!alerting && needsStrip}", '<details className="group', "<Floor"]
     .map((s) => home.indexOf(s));
   assert.ok(order.every((i) => i > 0), "all sections present");
   assert.deepEqual([...order].sort((a, b) => a - b), order);

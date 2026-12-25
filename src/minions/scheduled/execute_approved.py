@@ -367,14 +367,21 @@ def _escalate_blocked_run(
     task: Task | None,
     reason: str,
     diagnostic: str | None = None,
+    *,
+    replan_available: bool = False,
 ) -> None:
     """File one owner question when a guardrail stops a sprint's work (#410).
 
     A sprint whose task is blocked would otherwise sit at "waiting for review"
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
+
+    Delivery-floor D4: while a PO replan is still available for the blocked
+    task (``replan_available``), no "Edit the plan so…" question is filed —
+    the replan replaces the order instead of making the block the owner's
+    homework. Once the replan is spent or has failed, filing resumes.
     """
-    if questions_store is None:
+    if questions_store is None or replan_available:
         return
     from minions.models.question import QuestionStatus
     from minions.questions.ask import ask, blocks_decision
@@ -422,6 +429,59 @@ def _escalate_blocked_run(
         )
     except Exception:  # noqa: BLE001 — the block is already recorded on the run
         return
+
+
+def _settings_cadence_hours(manifest: Manifest | None) -> int | None:
+    """The owner's HQ planning cadence for a project (delivery-floor D9),
+    read through the saved settings. Any failure — no store, unreadable
+    record — returns None, and the window resolver falls back to the
+    manifest's cadence, then 168."""
+    if manifest is None:
+        return None
+    try:
+        from minions.settings.derive import load_settings, settings_cadence_hours
+        from minions.settings.store_factory import make_settings_store
+
+        loaded = load_settings(make_settings_store(), manifest.tenant_id, manifest)
+        if loaded.source == "unreadable":
+            return None
+        return settings_cadence_hours(loaded.settings)
+    except Exception:  # noqa: BLE001 - the manifest fallback is the safe read
+        return None
+
+
+def _replan_available_for_blocked(
+    *,
+    decision: Decision,
+    task: Task | None,
+    task_store: TaskStoreLike | None,
+    decision_store: DecisionStore | None,
+    manifest: Manifest | None,
+) -> bool:
+    """Whether a PO replan can still replace this just-blocked task
+    (delivery-floor D4), which suppresses the guardrail owner question.
+    Any read failure means not available: the question files as before."""
+    if task is None or task_store is None or manifest is None:
+        return False
+    try:
+        from minions.crews.replan import replan_available
+        from minions.sprints.window import effective_cadence_hours, sprint_window
+
+        current = task_store.get(task.id) or task
+        persisted = decision_store.get(decision.id) if decision_store is not None else None
+        sprint = persisted or decision
+        window = sprint_window(
+            sprint,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
+        return replan_available(
+            current,
+            sprint,
+            list(task_store.list_by_decision(decision.id)),
+            window_open=window.is_open(),
+        )
+    except Exception:  # noqa: BLE001 - suppression is best-effort, filing is the fallback
+        return False
 
 
 def _blocking_question_ids(
@@ -1099,6 +1159,13 @@ def run_execute_approved(
                         task,
                         result.skip_reason or "engineer crew skipped",
                         diagnostic=diagnostic,
+                        replan_available=_replan_available_for_blocked(
+                            decision=decision,
+                            task=task,
+                            task_store=task_store,
+                            decision_store=store,
+                            manifest=manifest,
+                        ),
                     )
                 outcomes.append(
                     ExecuteOutcome(
@@ -1337,6 +1404,7 @@ def _close_launch_sprints(
     """
     from minions.launch.close import close_if_done
     from minions.launch.mode import LAUNCH_SPRINTS, launch_flag_on
+    from minions.sprints.window import effective_cadence_hours, sprint_window
 
     if not launch_flag_on():
         return 0
@@ -1358,11 +1426,18 @@ def _close_launch_sprints(
         merged, close = _merged_lookup(manifest, open_github_client)
         try:
             tasks = task_store.list_by_decision(d.id)
+            window = sprint_window(
+                d,
+                effective_cadence_hours(
+                    manifest, settings_override=_settings_cadence_hours(manifest)
+                ),
+            )
             payload = close_if_done(
                 d,
                 tasks,
                 merged,
                 extended=manifest.launch_extended,
+                window_open=window.is_open(),
                 read=_ledger_reader(d),
             )
             for t in tasks:
@@ -1388,6 +1463,7 @@ def _audit_sprints(
     """Audit sprints that have closed (openspec sprint-audit). Never raises."""
     from minions.sprint_audit.close import audit_closed_sprints
     from minions.sprint_audit.store_factory import make_sprint_audit_store
+    from minions.sprints.window import SprintWindow, effective_cadence_hours, sprint_window
 
     clients: dict[tuple[str | None, str], GitHubClient | None] = {}
 
@@ -1405,22 +1481,257 @@ def _audit_sprints(
         run = engineer_runs_store.get(str(d.id))
         return run.pr_number if run is not None else None
 
+    def kpi_values_for(d: Decision) -> list[Any]:
+        # delivery-floor-owner-feedback D7: the close report records each
+        # shipped order's KPI at window start vs latest. All values (from
+        # the epoch) so the start lookup can find the last day <= start.
+        from datetime import date as _date
+
+        from minions.kpis.store_factory import make_kpi_store
+        from minions.runs.api import resolve_tenant
+
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None:
+            return []
+        return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
+
+    def window_for(d: Decision) -> SprintWindow | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return sprint_window(
+            d,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
+
     try:
-        return len(
+        audit_store = make_sprint_audit_store()
+        count = len(
             audit_closed_sprints(
                 decisions=store.list_all(),
                 tasks_for=tasks_for,
                 github_for=github_for,
-                audit_store=make_sprint_audit_store(),
+                audit_store=audit_store,
                 decision_store=store,
                 decision_pr=decision_pr,
+                kpi_values_for=kpi_values_for,
+                window_for=window_for,
             )
         )
+        with suppress(Exception):
+            _evaluate_sprint_floors(
+                store=store,
+                task_store=task_store,
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+                audit_store=audit_store,
+            )
+        with suppress(Exception):
+            _replan_blocked_orders(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+            )
+        with suppress(Exception):
+            _learn_from_closed_sprints(
+                store=store,
+                task_store=task_store,
+                audit_store=audit_store,
+            )
+        return count
     finally:
         for c in clients.values():
             if c is not None:
                 with suppress(Exception):
                     c.close()
+
+
+def _evaluate_sprint_floors(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+    audit_store: Any,
+) -> int:
+    """Evaluate the delivery floor for closing and in-window sprints
+    (delivery-floor D2/D3). Never raises: a floor failure must not fail
+    the sweep. Returns how many sprints were evaluated."""
+    from pathlib import Path
+
+    from minions import activity
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.settings.derive import load_settings
+    from minions.settings.model import consent_state
+    from minions.settings.store_factory import make_settings_store
+    from minions.sprint_audit.floor import evaluate_floors, verdict_from_ledger
+
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    settings_store = make_settings_store()
+    runs_by_task = {
+        r.task_id: r for r in engineer_runs_store.list_all() if getattr(r, "task_id", None)
+    }
+    ledger = activity.read_events(["autonomous_action"])
+    recorded = {e.run_id for e in activity.read_events(["sprint_floor"])}
+
+    def verdict_for(d: Decision, pr_number: int, head_sha: str | None) -> Any:
+        entries = [
+            e
+            for e in ledger
+            if e.project == d.project and (d.tenant_id is None or e.tenant_id == d.tenant_id)
+        ]
+        return verdict_from_ledger(entries, pr_number, head_sha)
+
+    def crew_merging_for(d: Decision) -> bool | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        try:
+            loaded = load_settings(settings_store, d.tenant_id, manifest)
+        except Exception:  # noqa: BLE001 - unreadable settings never permit
+            return None
+        if loaded.source != "saved":
+            return False
+        perms = loaded.settings.permissions
+        return perms.merge != "owner_only" and consent_state(perms.consent) == "active"
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    results = evaluate_floors(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        github_for=github_for,
+        questions=questions,
+        save_question=questions_store.save,
+        run_for=lambda t: runs_by_task.get(str(t.id)),
+        verdict_for=verdict_for,
+        crew_merging_for=crew_merging_for,
+        is_closed=is_closed,
+        window_for=window_for,
+        existing_run_ids=lambda: recorded,
+        record=activity.append,
+    )
+    return len(results)
+
+
+def _replan_blocked_orders(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+) -> int:
+    """Replan blocked orders in in-window sprints (delivery-floor D4).
+
+    The sweep-side pass that sees blocked transitions: the engineer runs
+    above (and the machinery path) set tasks to ``blocked``; this pass,
+    in the same post-sweep position as the floor evaluation, replaces
+    each blocked order the PO can still replan. The gate facts are the
+    planning crew's own: the project profile built from the repo, the
+    default branch's symbol surface, ``#N`` states and file contents —
+    the same lookups ``weekly_planning`` hands ``grounding_violations``.
+    Never raises: a replan failure must not fail the sweep. Returns how
+    many blocked tasks were considered."""
+    from minions.crews.plan_grounding import PlanFacts
+    from minions.crews.refinement import create_task_for_item
+    from minions.crews.replan import evaluate_replans
+    from minions.onboarding import build_profile
+    from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+
+    def profile_for(d: Decision) -> Any:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return build_profile(manifest, github_client=github_for(d))
+
+    def branch_for(d: Decision) -> str:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        return manifest.source.default_branch if manifest is not None else "main"
+
+    outcomes = evaluate_replans(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        window_for=window_for,
+        profile_for=profile_for,
+        symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
+        ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
+        facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        create_task=lambda d, item, category: create_task_for_item(
+            d, item=item, category=category, task_store=task_store
+        ),
+        save_task=task_store.save,
+        save_decision=store.save,
+    )
+    return len(outcomes)
+
+
+def _learn_from_closed_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    audit_store: Any,
+) -> int:
+    """Write sprint-close learning rows for closed sprints (delivery-floor
+    D8). A sprint counts as closed when its sprint audit is written — the
+    same signal the floor sweep uses. One row per task, idempotent via
+    the learning store's save-unique dedupe; answered ``sprint_review``
+    questions supersede the affected rows with the owner's thumbs.
+    Never raises: a learning failure must not fail the sweep. Returns
+    how many sprints were written for."""
+    from pathlib import Path
+
+    from minions.learning.sprint_close import (
+        apply_sprint_review_thumbs,
+        write_sprint_close_learnings,
+    )
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.close import candidates
+
+    learning_store = make_agent_learning_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+    )
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    written = 0
+    for c in candidates(store.list_all()):
+        d = c.decision
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None or audit_store.for_decision(tenant, str(d.id)) is None:
+            continue
+        tasks = list(task_store.list_by_decision(d.id))
+        if not tasks:
+            continue
+        with suppress(Exception):
+            write_sprint_close_learnings(project=d.project, tasks=tasks, store=learning_store)
+            apply_sprint_review_thumbs(
+                project=d.project,
+                questions=[q for q in questions if q.project == d.project],
+                tasks=tasks,
+                store=learning_store,
+            )
+            written += 1
+    return written
 
 
 def _compute_kpis(

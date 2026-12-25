@@ -13,6 +13,7 @@ Subgroups:
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -2175,6 +2176,78 @@ def _open_github_client(manifest: Manifest, *, required: bool = True) -> GitHubC
     return GitHubClient(token=token, repo=repo)
 
 
+def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
+    """The PR's public-API diff (work-orders task 6b): base vs head surface
+    of its changed source files, or None when there are too many changed
+    source files to read in one pass.
+
+    Mirrors how the engineer verify loop builds the same diff
+    (``engineer/loop.py``): base contents are read at the PR's merge base
+    (falling back to the base branch), head contents and the tree at the
+    PR's head SHA. A deleted file's new content is "" so its exports
+    count as removed; a changed file whose head cannot be read is
+    skipped, never guessed.
+    """
+    from minions.crews.api_surface import diff_public_api, is_source_path
+
+    pr = gh.get_pull_request(pr_number)
+    head_ref = pr.head_sha or pr.head
+    if not head_ref:
+        return None
+    try:
+        base_ref = gh.get_merge_base(base=pr.base, head=head_ref) or pr.base
+    except Exception:  # noqa: BLE001 — no merge base: read at the base branch
+        base_ref = pr.base
+    files = gh.list_pull_request_files(pr_number, per_page=100)
+    source = [f for f in files if is_source_path(str(f.get("filename") or ""))]
+    if len(source) > 50:
+        return None
+    changed: list[tuple[str, str | None, str]] = []
+    for f in source:
+        path = str(f.get("filename") or "")
+        status = str(f.get("status") or "modified")
+        if status == "removed":
+            changed.append((path, gh.get_text_file(path=path, branch=base_ref), ""))
+            continue
+        head = gh.get_text_file(path=path, branch=head_ref)
+        if head is None:
+            continue
+        base = None if status == "added" else gh.get_text_file(path=path, branch=base_ref)
+        changed.append((path, base, head))
+    return diff_public_api(
+        changed=changed,
+        tree_paths=set(gh.list_files(branch=head_ref)),
+        read_tree_file=lambda p: gh.get_text_file(path=p, branch=head_ref),
+    )
+
+
+def _make_api_diff(open_github: Callable[[str], Any]) -> Callable[[Any], Any | None]:
+    """Build the ``api_diff`` callable the autonomy passes take
+    (work-orders task 6b): the production wiring for the work order's
+    ``not_symbols`` half, sibling to ``_planned_work_order`` in the PR
+    review sweep.
+
+    ``open_github`` maps a project name to its client, exactly as the
+    passes' own ``open_github`` does. Any failure — no PR number, no
+    client, an unreadable repo — returns None: the symbol half is
+    skipped, never guessed, and never raises into the pass.
+    """
+
+    def _api_diff(rec: Any) -> Any | None:
+        if getattr(rec, "pr_number", None) is None:
+            return None
+        try:
+            gh = open_github(rec.project)
+            if gh is None:
+                return None
+            with gh:
+                return _pr_api_diff(gh, rec.pr_number)
+        except Exception:  # noqa: BLE001 — an unreadable diff skips the symbol half
+            return None
+
+    return _api_diff
+
+
 @github_app.command("check")
 def github_check(project: str = typer.Argument(..., help="Project name (e.g., demo)")) -> None:
     """Verify GitHub connectivity for a project — fetches repo metadata + a few open issues."""
@@ -3059,9 +3132,25 @@ def worker(
         # tenant's execute job runs. Before, nothing in the hosted path
         # dispatched a repair at all.
         from minions.crews.repair_lease import RepairLeaseStore
+
+        # Beta R6: the owner's answer to a merge ask is carried out first, so
+        # written feedback becomes a repair in this same pass.
+        from minions.questions.merge_answers import apply_merge_answers
         from minions.questions.rulings import apply_pr_rulings
         from minions.scheduled.fix_decision import queue_tenant_repairs
 
+        merge_answers = apply_merge_answers(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            engineer_runs_store=runs,
+            open_github=lambda p: (
+                _open_github_client(by_name[p], required=False) if p in by_name else None
+            ),
+        )
+        for o in merge_answers:
+            if o.status != "skipped":
+                typer.echo(f"merge answer {o.project} #{o.pr_number}: {o.status} ({o.reason})")
         # Beta R6: an answered escalation is carried out before the repair
         # queue runs, so "another round" is picked up in the same pass.
         rulings = apply_pr_rulings(
@@ -3100,6 +3189,23 @@ def worker(
             t = make_task_store(TASKS_PATH).get(rec.task_id)
             files = (t.payload.get("files") if t is not None else None) or None
             return [str(f) for f in files] if isinstance(files, list) else None
+
+        def _planned_work_order(rec: Any) -> dict[str, Any] | None:
+            # work-orders D6: sibling to _planned — the task's work order
+            # (payload["work_order"], stamped by refinement), whose NOT
+            # fields the scope gate enforces in review/conflicts.
+            if not rec.task_id:
+                return None
+            from minions.tasks.store_factory import make_task_store
+
+            t = make_task_store(TASKS_PATH).get(rec.task_id)
+            order = t.payload.get("work_order") if t is not None else None
+            return order if isinstance(order, dict) else None
+
+        # work-orders task 6b: the production api_diff for the NOT gate —
+        # the passes' not_symbols half reads the PR's real API diff,
+        # computed through the same per-project client they open.
+        _api_diff = _make_api_diff(lambda p: _open_github_client(by_name[p], required=False))
 
         from minions.autonomy.merge_slot import MergeSlotStore
 
@@ -3236,6 +3342,12 @@ def worker(
                 why_not_crew=_merge_ask_reason(why),
             )
 
+        from minions.questions.store_factory import make_question_store as _mqs
+        from minions.scheduled.pr_review_loop import held_pr, held_scopes
+
+        # Read once per pass: a live question about a PR holds its merge (D2).
+        # A question about its whole sprint doesn't (see held_pr).
+        held_now = held_scopes(_mqs(QUESTIONS_PATH))
         shadow = shadow_pass(
             tenant_id=tenant,
             records=[r for r in runs.list_all() if r.tenant_id == tenant and r.project in by_name],
@@ -3252,9 +3364,12 @@ def worker(
             merges_today=_merges_today,
             daily_cap=lambda p: by_name[p].autonomy_daily_cap,
             planned_files=_planned,
+            planned_work_order=_planned_work_order,
+            api_diff=_api_diff,
             act=_act,
             merge_permit=_merge_permit,
             ask_owner=_ask_owner,
+            held=lambda rec: held_pr(held_now, rec),
         )
         notify = lambda subject, body: _send_to_tenant(tenant_id, subject, body)  # noqa: E731
 
@@ -3326,6 +3441,8 @@ def worker(
                 consent=_consent,
                 frozen=lambda p: by_name[p].autonomy_frozen_at is not None,
                 planned_files=_planned,
+                planned_work_order=_planned_work_order,
+                api_diff=_api_diff,
                 operator_commits=lambda gh, branch: _operator_commits(gh, branch),
                 queue_resolution=_queue_resolution,
                 save=runs.update,
@@ -4295,8 +4412,10 @@ def cron_post_deploy_verify(
     N <img src> URLs on the home page. On any failure files a
     risk=high revert Decision (deduped per sha).
     """
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.deployments.store_factory import make_deployment_store
     from minions.scheduled.post_deploy_verify import run_post_deploy_verify
+    from minions.tasks.store_factory import make_task_store
 
     report = run_post_deploy_verify(
         projects_dir=PROJECTS_DIR,
@@ -4306,6 +4425,10 @@ def cron_post_deploy_verify(
         open_github_client=_open_github_client,
         dry_run=dry_run,
         projects=[project] if project else None,
+        # work-orders-plan-gate task 7: re-run merged work orders' checks
+        # on main (skipped by the sweep itself on dry runs).
+        runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        task_store=make_task_store(TASKS_PATH),
     )
     rprint(
         f"\n[bold]Post-deploy verify[/bold] — "

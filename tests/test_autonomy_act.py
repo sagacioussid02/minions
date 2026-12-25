@@ -115,8 +115,26 @@ def test_a_failed_notification_pauses_merges_until_one_lands() -> None:
 
 def test_a_freeze_and_an_unread_scope_stop_a_merge() -> None:
     assert "freeze" in _failed(freeze_active=True)
-    assert evaluate(_inputs(scope_mismatch=None)).outcome == "left_for_owner"
+    # Medium risk with no planned scope: unknown, so a live merge waits, and
+    # the gate says so instead of passing silently.
+    assert "scope" in _failed(scope_mismatch=None, planner_risk="medium")
     assert "scope" in _failed(scope_mismatch=True)
+
+
+def test_a_low_risk_pr_with_no_planned_scope_can_merge() -> None:
+    """Dec 25: no tenant task had a planned file list, so the deferred scope
+    gate blocked every live merge (wordtally #6) and named no reason. Low
+    risk means small and contained: the reviewed diff is the scope."""
+    v = evaluate(_inputs(scope_mismatch=None))
+    assert v.outcome == "merge"
+    scope = next(g for g in v.gates if g.name == "scope")
+    assert scope.passed and not scope.deferred and "low risk" in scope.detail
+
+
+def test_in_on_mode_an_unknown_gate_is_named_as_the_reason() -> None:
+    v = evaluate(_inputs(notifier_verified=None))
+    assert v.outcome == "left_for_owner"
+    assert [g.name for g in v.failed] == ["notifier"]
 
 
 # ---- the merge itself
@@ -239,6 +257,8 @@ def _pass(
     rec.reviewers = [
         PRReviewerAssignment(role="ttl", agent_id="a", display_name="A", status="approved")
     ]
+    for key, value in extra.pop("rec_attrs", {}).items():
+        setattr(rec, key, value)
 
     class GH:
         def __enter__(self) -> GH:
@@ -399,3 +419,21 @@ def test_the_review_loop_only_reviews_its_own_tenants_prs(
         open_github_client=open_github, allow_merge=False,
     )  # fmt: skip
     assert opened == [None]  # the founder cron never touches a tenant's PRs
+
+
+def test_on_mode_never_merges_a_pr_someone_asked_to_change_on_github() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a changes-requested PR must not merge")
+
+    report, events, _ = _pass("on", act=act, rec_attrs={"gh_review_state": "changes_requested"})
+    assert report.merged == 0 and report.left_for_owner == 1
+    hold = [g for g in events[0].extra["gates"] if g["gate"] == "owner_hold"][0]
+    assert hold["passed"] is False and "changes requested" in hold["detail"]
+
+
+def test_on_mode_never_merges_a_pr_a_live_question_holds() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a held PR must not merge")
+
+    report, _, _ = _pass("on", act=act, held=lambda _r: True)
+    assert report.merged == 0 and report.left_for_owner == 1

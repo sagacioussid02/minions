@@ -181,6 +181,7 @@ def refine_decision(
                                 parent_title=item.title,
                                 parent_priority=item.war_room_priority,
                                 parent_wave=item.wave,
+                                parent_kpi=item.kpi,
                                 item=sub,
                                 category=category,
                                 decision=decision,
@@ -203,6 +204,30 @@ def refine_decision(
     return created
 
 
+def create_task_for_item(
+    decision: Decision,
+    *,
+    item: PlanItem,
+    category: TaskCategory,
+    task_store: TaskStoreLike,
+    open_load: dict[str, int] | None = None,
+) -> Task:
+    """Create ONE Task from a PlanItem on a decision that already has tasks.
+
+    The single-item counterpart of :func:`refine_decision` (which is
+    whole-plan and idempotent): the delivery-floor replan appends its
+    replacement order through this, so a replanned order becomes a Task
+    by exactly the path a planned item takes."""
+    return _create_task_for_item(
+        parent_title=None,
+        item=item,
+        category=category,
+        decision=decision,
+        open_load=open_load if open_load is not None else task_store.count_open_by_owner(),
+        task_store=task_store,
+    )
+
+
 def _create_task_for_item(
     *,
     parent_title: str | None,
@@ -210,6 +235,7 @@ def _create_task_for_item(
     category: TaskCategory,
     parent_priority: str | None = None,
     parent_wave: int | None = None,
+    parent_kpi: str | None = None,
     decision: Decision,
     open_load: dict[str, int],
     task_store: TaskStoreLike,
@@ -235,9 +261,33 @@ def _create_task_for_item(
     # #178 D5: the planned files decide which P0/P1 tasks may run in parallel.
     if item.files:
         payload["files"] = list(item.files)
+    # work-orders-plan-gate D1: carry the full work order onto the Task in
+    # one read (files included), next to the existing payload["files"].
+    if (
+        item.files
+        or item.symbols
+        or item.adds_symbols
+        or item.checks
+        or item.not_paths
+        or item.not_symbols
+    ):
+        payload["work_order"] = {
+            "files": list(item.files),
+            "symbols": list(item.symbols),
+            "adds_symbols": list(item.adds_symbols),
+            "checks": [check.model_dump() for check in item.checks],
+            "not_paths": list(item.not_paths),
+            "not_symbols": list(item.not_symbols),
+        }
     wave = item.wave if item.wave is not None else parent_wave
     if wave is not None:
         payload["wave"] = wave
+    # delivery-floor-owner-feedback D7: the KPI the order moves, so the
+    # sprint-close report can record that KPI's change for shipped orders.
+    # A subtask inherits its parent's KPI when it names none of its own.
+    kpi = item.kpi or parent_kpi
+    if kpi:
+        payload["kpi"] = kpi
     task = Task(
         decision_id=decision.id,
         project=decision.project,

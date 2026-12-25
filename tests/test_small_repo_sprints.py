@@ -122,20 +122,32 @@ def test_vague_and_extra_items_are_dropped_and_named(monkeypatch: pytest.MonkeyP
     assert any("at most 2 items (got 4)" in v for v in violations)  # type: ignore[union-attr]
     plan = decision.structured_plan
     assert plan is not None
+    # D3: the CI item is dropped as a forbidden-path deliverable, so the
+    # CHANGELOG item survives under the cap instead of being capped out.
     assert [i.title for i in plan.features + plan.ops + plan.docs] == [
         "Add hello_test.py with pytest",
-        "Add .github/workflows/ci.yml",
+        "Add CHANGELOG.md",
     ]
-    assert '"Stand up a contributor journey" (names no file it changes)' in decision.rationale
-    assert '"Add CHANGELOG.md" (over the 2-item cap for a small repo)' in decision.rationale
+    assert (
+        '"Stand up a contributor journey" (records no planned scope (files) '
+        "and names no file it changes)"
+    ) in decision.rationale
+    assert (
+        '"Add .github/workflows/ci.yml" (deliverable is on a path the engineer '
+        "is forbidden to change: .github/workflows/ci.yml)"
+    ) in decision.rationale
 
 
-def test_a_busy_repo_keeps_the_category_floor(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, object] = {}
+def test_a_busy_repo_has_no_category_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    # work-orders-plan-gate D4: the composition floor is gone for every
+    # repo — a single grounded docs item is a valid plan, no retry.
+    calls: list[object] = []
     busy = _profile(open_issues=[IssueRef(number=9, title="Add a changelog")])
     monkeypatch.setattr(
         planning, "_run_debate_planning_pipeline", lambda **_k: _json(docs=["Add CHANGELOG.md"])
     )
-    monkeypatch.setattr(planning, "_retry_manager_synthesis", lambda **k: seen.update(k))
-    run_planning_crew(_manifest(), dry_run=False, api_key="k", profile=busy)
-    assert any("needs ≥1 feature" in v for v in seen["violations"])  # type: ignore[union-attr]
+    monkeypatch.setattr(planning, "_retry_manager_synthesis", lambda **k: calls.append(k))
+    decision = run_planning_crew(_manifest(), dry_run=False, api_key="k", profile=busy)
+    assert calls == []
+    assert decision.structured_plan is not None
+    assert decision.structured_plan.total_items() == 1

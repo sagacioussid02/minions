@@ -22,7 +22,14 @@ from minions.budget import evaluate as evaluate_budget
 from minions.budget import maybe_notify
 from minions.config.portfolio import PortfolioConfig
 from minions.crews.devils_advocate import attach_critique, should_critique
-from minions.crews.plan_grounding import PLANNER_VERSION, FileLookup, PlanFacts, SprintFact
+from minions.crews.plan_grounding import (
+    PLANNER_VERSION,
+    FileLookup,
+    PlanFacts,
+    SprintFact,
+    SymbolLookup,
+    surface_symbol_lookup,
+)
 from minions.crews.planning import (
     PlanningNothingGroundedError,
     PlanningRefusedStaleError,
@@ -204,6 +211,22 @@ def _file_lookup(gh: object | None, branch: str) -> FileLookup | None:
         return text if isinstance(text, str) else None
 
     return lookup
+
+
+def _symbol_lookup(gh: object | None, branch: str) -> SymbolLookup | None:
+    """The default branch's public surface as a symbol lookup
+    (work-orders-plan-gate D2), built on the same GitHub client as
+    ``PlanFacts``: the tree listing from ``list_files`` and file contents
+    from ``get_text_file``. Without both reads the gate stays inert."""
+    list_files = getattr(gh, "list_files", None)
+    if list_files is None:
+        return None
+
+    def files() -> list[str] | None:
+        paths = list_files(branch=branch)
+        return paths if isinstance(paths, list) else None
+
+    return surface_symbol_lookup(_file_lookup(gh, branch), files)
 
 
 def _plan_permit(
@@ -588,6 +611,50 @@ def run_weekly_planning(
                 manifest.name,
                 gave_up=_audit_gave_up(store, manifest),
             )
+            # delivery-floor-owner-feedback D7: KPI targets steer the plan.
+            # Never blocks planning (kpi_statuses_for returns [] on failure).
+            kpi_statuses: list[Any] = []
+            with suppress(Exception):
+                from minions.kpis.steering import kpi_statuses_for
+                from minions.kpis.store_factory import make_kpi_store
+
+                kpi_statuses = kpi_statuses_for(
+                    make_kpi_store(), resolve_tenant(manifest.tenant_id), manifest.name
+                )
+            # delivery-floor-owner-feedback D8: the planner reads the
+            # project's learning rows (both project keys, sprint-close
+            # rows first). Never blocks planning (learning_note_for
+            # returns "" on failure).
+            learning_note = ""
+            with suppress(Exception):
+                from minions.learning.sprint_close import learning_note_for
+                from minions.learning.store_factory import make_agent_learning_store
+
+                learning_note = learning_note_for(
+                    make_agent_learning_store(
+                        Path(__file__).resolve().parents[3]
+                        / "data"
+                        / "local"
+                        / "agent_learning.json"
+                    ),
+                    manifest.tenant_id,
+                    manifest.name,
+                )
+            # delivery-floor-owner-feedback D6: the plan must consume the
+            # owner's feedback from the latest answered sprint_review.
+            # Never blocks planning (feedback_items_for returns [] on
+            # failure).
+            feedback_items: list[Any] = []
+            with suppress(Exception):
+                from minions.questions import make_question_store
+                from minions.questions.feedback import feedback_items_for
+
+                feedback_items = feedback_items_for(
+                    make_question_store(
+                        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+                    ),
+                    manifest.name,
+                )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -611,6 +678,9 @@ def run_weekly_planning(
                             sprints=sprint_facts(store, manifest, engineer_runs_store),
                             read_file=_file_lookup(gh, manifest.source.default_branch),
                         ),
+                        # work-orders-plan-gate D2: the symbol gate reads
+                        # the same default branch through the same client.
+                        symbol_lookup=_symbol_lookup(gh, manifest.source.default_branch),
                         # #178: a live war room on this project steers the plan.
                         war_room=live_room_for(manifest.name, manifest.tenant_id),
                         # project-direction B5: items trace to a milestone.
@@ -618,6 +688,9 @@ def run_weekly_planning(
                         # sprint-audit D6: the last verdict and its reasons.
                         last_audit=last_audit,
                         audit_unavailable=audit_unavailable,
+                        kpi_statuses=kpi_statuses,
+                        learning_note=learning_note,
+                        feedback=feedback_items,
                         goal=goal,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(

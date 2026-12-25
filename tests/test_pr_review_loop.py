@@ -570,3 +570,95 @@ def test_an_approval_from_current_checks_stands(tmp_path: Path) -> None:
     after = runs.get(str(decision.id))
     assert after is not None and after.reviewed_head_sha == "aaa111"
     assert after.review_status == "crew_approved"
+
+
+def _asked_changes() -> Any:
+    from minions.crews.engineer_runs_store import PRReviewerAssignment
+
+    return PRReviewerAssignment(
+        role="ttl",
+        agent_id="ttl@x",
+        display_name="TTL",
+        status="changes_requested",
+        verdict="request_changes",
+        comment_posted_at=datetime.now(tz=UTC),
+    )
+
+
+def test_an_escalated_change_request_from_older_checks_is_reviewed_again(tmp_path: Path) -> None:
+    """ts-tally #6, Dec 25: the crew kept asking for changes on a correct PR
+    because of a review note about another PR's branch, and the repair loop
+    had stopped. A verdict from older checks is redone, whichever way it went."""
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    rec = _run_record(str(decision.id), pr_number=9)
+    rec.review_status = "changes_requested"
+    rec.reviewed_head_sha = "aaa111"
+    rec.review_checks_version = 3
+    rec.escalated_question_id = "00000000-0000-4000-8000-0000000000e6"
+    rec.reviewers = [_asked_changes()]
+    _save_record(runs, rec)
+    runs.update(rec)
+
+    class _HeadGH(_FakeGH):
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": "aaa111"})
+
+    gh = _HeadGH({9: ("success", None)})
+    run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+    after = runs.get(str(decision.id))
+    assert after is not None
+    assert after.review_status == "crew_approved"
+
+
+def test_a_change_request_the_repair_loop_is_working_on_is_left_alone(tmp_path: Path) -> None:
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    rec = _run_record(str(decision.id), pr_number=9)
+    rec.review_status = "changes_requested"
+    rec.reviewed_head_sha = "aaa111"
+    rec.review_checks_version = 3
+    rec.reviewers = [_asked_changes()]
+    _save_record(runs, rec)
+    runs.update(rec)
+
+    class _HeadGH(_FakeGH):
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": "aaa111"})
+
+    gh = _HeadGH({9: ("success", None)})
+    run_pr_review_loop(
+        projects_dir=PROJECTS_DIR,
+        store=decisions,
+        engineer_runs_store=runs,
+        open_github_client=lambda _m: gh,
+        in_place_dispatch="fix_decision",
+    )
+    after = runs.get(str(decision.id))
+    assert after is not None
+    assert after.review_status == "changes_requested"
+
+
+def test_only_a_question_about_the_pr_itself_holds_its_crew_merge() -> None:
+    """go-tally #3, Dec 25: every gate passed, and the merge waited on a
+    question about another task of the same sprint."""
+    from minions.questions.ask import blocks_decision, blocks_pr
+    from minions.scheduled.pr_review_loop import held_pr
+
+    rec = _run_record("00000000-0000-4000-8000-000000000003", pr_number=3)
+    assert rec.pr_url
+    assert held_pr({blocks_pr(rec.pr_url)}, rec)
+    assert not held_pr({blocks_decision(rec.decision_id)}, rec)
+    assert not held_pr(set(), rec)

@@ -22,9 +22,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from minions.activity import ActivityEntry
-from minions.autonomy.gates import Gate, Mode, Verdict
+from minions.autonomy.gates import HOLD_LABEL, Gate, Mode, Verdict
+from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
-from minions.autonomy.risk import max_risk, risk_floor, scope_mismatch
+from minions.autonomy.risk import max_risk, not_violations, risk_floor, scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
 from minions.settings.derive import ConsentRead
 
@@ -77,6 +78,9 @@ def handle_conflicts(
     consent: Callable[[str], ConsentRead | str | None],
     frozen: Callable[[str], bool | None],
     planned_files: Callable[[EngineerRunRecord], list[str] | None],
+    # work-orders D6: sibling callables, as in review.shadow_pass.
+    planned_work_order: Callable[[EngineerRunRecord], dict[str, Any] | None] = lambda _r: None,
+    api_diff: Callable[[EngineerRunRecord], Any | None] = lambda _r: None,
     operator_commits: Callable[[Any, str], bool | None],
     queue_resolution: Callable[[EngineerRunRecord, str], Any],
     save: Callable[[EngineerRunRecord], Any],
@@ -104,9 +108,24 @@ def handle_conflicts(
                     continue  # already looked at; nothing has moved since
                 files = gh.list_pull_request_files(rec.pr_number, per_page=100)
                 owner_commits = operator_commits(gh, pr.head)
+                planned = planned_files(rec)
+                order = planned_work_order(rec)
+                if planned is None and isinstance(order, dict):
+                    order_files = order.get("files")
+                    if isinstance(order_files, list) and order_files:
+                        planned = [str(f) for f in order_files]
+                diff = api_diff(rec)
+                violations = not_violations(
+                    order if isinstance(order, dict) else None,
+                    files,
+                    removed=getattr(diff, "removed", None),
+                )
+                if violations and HOLD_LABEL not in list(getattr(pr, "labels", None) or []):
+                    # Same hold the assertion guard uses (#620).
+                    hold_pr(gh, rec.pr_number, violations)
             floor, why = risk_floor(
                 files,
-                scope_mismatch=bool(scope_mismatch(planned_files(rec), files)),
+                scope_mismatch=bool(scope_mismatch(planned, files)) or bool(violations),
                 extra_globs=extra_globs(rec.project),
             )
             risk = max_risk(planner_risk(rec.decision_id), floor)
@@ -130,6 +149,7 @@ def handle_conflicts(
                 gates=[
                     Gate("risk", risk == "low", f"{risk} (floor {floor}: {why[0]})"),
                     Gate("decision", outcome != "left_for_owner", reason),
+                    *([Gate("scope", False, "; ".join(violations))] if violations else []),
                 ],
             )
             record_activity(
