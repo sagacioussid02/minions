@@ -53,7 +53,9 @@ from minions.war_room.priority import GITHUB_LABELS, PRIORITIES, WarRoomPriority
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from minions.crews.work_order_checks import CheckResult
     from minions.models.manifest import Manifest
+    from minions.models.sprint_plan import WorkCheck
     from minions.models.task import Task as SprintTask
 
 
@@ -116,6 +118,11 @@ class EngineerOutput(BaseModel):
     # prompt. Set by the run after parsing, never by the model; None when the
     # output didn't come from a prompt this run built (an override, a dry run).
     read_in_full: list[str] | None = Field(default=None, exclude=True)
+    # work-orders-plan-gate D5: rendered per-check results of the task's
+    # work order, evaluated by the claim gate against the PR head. Set by
+    # the run after the gate, never by the model; None when the task
+    # carries no work order (or the gate never ran).
+    work_order_check_results: list[str] | None = Field(default=None, exclude=True)
 
 
 class EngineerResult(BaseModel):
@@ -160,6 +167,11 @@ class EngineerResult(BaseModel):
     # #290: false claims the deterministic check found in the docs and PR
     # body before the PR opened (after the engineer's one retry).
     claim_violations: list[str] = Field(default_factory=list)
+    # work-orders-plan-gate D5: the task's work-order checks as evaluated
+    # at PR time by the claim gate, rendered "check: status — detail".
+    # An "unknown" entry is recorded here and never counts as a pass;
+    # empty when the task carries no work order.
+    work_order_checks: list[str] = Field(default_factory=list)
     # #427: public-API removals / dangling re-exports the API guard found
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
@@ -531,11 +543,27 @@ PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
 
 
 def claim_violations(
-    files: list[FilePatch], pr_body: str, github: GitHubClient, branch: str
+    files: list[FilePatch],
+    pr_body: str,
+    github: GitHubClient,
+    branch: str,
+    *,
+    work_order_checks: list[WorkCheck] | None = None,
+    check_results_out: list[CheckResult] | None = None,
 ) -> list[str] | None:
     """False claims in the docs and PR body, against the repo as it would
     be after merging (#290). None when the repo tree can't be read: unknown,
-    not clean."""
+    not clean.
+
+    When the run's task carries a work order (``work_order_checks``), its
+    DONE WHEN checks are evaluated against the same post-merge snapshot
+    (work-orders-plan-gate D5): a failed check is a claim violation here,
+    and every result is appended to ``check_results_out`` so the caller
+    can record the unknowns on the run — an unknown is never a pass.
+    Test checks get no evidence provider at this site: the claim gate
+    runs before preflight and before the PR exists, so no test-run
+    record for this head exists yet and they evaluate to unknown.
+    """
     from minions.crews.pr_reviewer import _is_doc_file, find_unverifiable_claims
 
     try:
@@ -592,6 +620,20 @@ def claim_violations(
 
     with suppress(Exception):
         found = [*found, *doc_example_violations(files, _read_after_merge)]
+
+    if work_order_checks:
+        from minions.crews.work_order_checks import check_failures, evaluate_work_order_checks
+
+        try:
+            results = evaluate_work_order_checks(
+                work_order_checks, read_file=_read_after_merge, files=repo_files
+            )
+        except Exception:  # noqa: BLE001 - a broken check never crashes the gate
+            logger.warning("work-order check evaluation failed", exc_info=True)
+            results = []
+        if check_results_out is not None:
+            check_results_out.extend(results)
+        found = [*found, *check_failures(results)]
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
@@ -651,6 +693,31 @@ def _format_claims(violations: list[str]) -> str:
     return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
 
 
+def _work_order_checks_for(task: SprintTask | None) -> list[WorkCheck]:
+    """The task's work-order DONE WHEN checks (work-orders-plan-gate D1/D5).
+
+    Refinement stamps them as dicts under ``payload["work_order"]["checks"]``;
+    an entry that no longer parses is dropped, like every other malformed
+    work-order field. No task / no order / no checks → empty: the claim
+    gate then behaves exactly as it did before work orders.
+    """
+    if task is None:
+        return []
+    order = task.payload.get("work_order")
+    if not isinstance(order, dict):
+        return []
+    raw = order.get("checks")
+    if not isinstance(raw, list):
+        return []
+    from minions.models.sprint_plan import WorkCheck
+
+    out: list[WorkCheck] = []
+    for entry in raw:
+        with suppress(Exception):
+            out.append(WorkCheck.model_validate(entry))
+    return out
+
+
 def _run_claim_gate(
     *,
     decision: Decision,
@@ -671,8 +738,23 @@ def _run_claim_gate(
     when the repo tree couldn't be read (unchecked). A second failure
     opens no PR: a claim about CI, protection or files the repo lacks is
     false today, whatever later sprints plan.
+
+    The task's work-order checks ride the same gate (work-orders-plan-gate
+    D5): a failed check is a claim violation like any other, and every
+    check result — pass, fail or unknown — is rendered onto the returned
+    output's ``work_order_check_results`` for the run record.
     """
-    violations = claim_violations(allowed_files, output.pr_body, github, base_branch)
+    order_checks = _work_order_checks_for(task)
+    check_results: list[CheckResult] = []
+    violations = claim_violations(
+        allowed_files,
+        output.pr_body,
+        github,
+        base_branch,
+        work_order_checks=order_checks,
+        check_results_out=check_results,
+    )
+    output.work_order_check_results = [r.render() for r in check_results]
     if not violations:
         return output, allowed_files, violations, None
     logger.warning("claim check failed for %s: %s", decision.id, "; ".join(violations))
@@ -710,7 +792,16 @@ def _run_claim_gate(
         )
     if not retry_files:
         return output, allowed_files, violations, "claim-check retry produced no allowed files"
-    again = claim_violations(retry_files, retry.pr_body, github, base_branch)
+    retry_results: list[CheckResult] = []
+    again = claim_violations(
+        retry_files,
+        retry.pr_body,
+        github,
+        base_branch,
+        work_order_checks=order_checks,
+        check_results_out=retry_results,
+    )
+    retry.work_order_check_results = [r.render() for r in retry_results]
     if not again:
         return retry, retry_files, again, None
     return (
@@ -1146,6 +1237,7 @@ def run_engineer_crew(
     # Claim gate (#290): the docs and PR body may only state what the repo
     # makes true. Before preflight, so a retried file set is preflighted too.
     claims: list[str] | None = None
+    wo_check_results: list[str] = []
     if not dry_run:
         output, allowed_files, claims, claim_skip = _run_claim_gate(
             decision=decision,
@@ -1170,8 +1262,12 @@ def run_engineer_crew(
                 skip_reason=claim_skip,
                 skip_reason_code="guardrail_claims",
                 claim_violations=claims or [],
+                work_order_checks=list(output.work_order_check_results or []),
                 dry_run=False,
             )
+    # The claim gate's work-order check results (work-orders-plan-gate
+    # D5), carried onto every later run record from this run.
+    wo_check_results = list(output.work_order_check_results or [])
 
     # Rule 3 safety net: a retry above must not have rewritten a file it
     # couldn't see whole either.
@@ -1189,6 +1285,7 @@ def run_engineer_crew(
                         "nothing was pushed"
                     ),
                     skip_reason_code=UNREAD_FILE,
+                    work_order_checks=wo_check_results,
                     dry_run=False,
                 )
 
@@ -1244,6 +1341,7 @@ def run_engineer_crew(
                 skipped=True,
                 skip_reason=preflight_skip,
                 skip_reason_code="preflight_failed",
+                work_order_checks=wo_check_results,
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
@@ -1288,6 +1386,7 @@ def run_engineer_crew(
                 skip_reason=api_skip,
                 skip_reason_code="guardrail_public_api",
                 api_violations=api_violations,
+                work_order_checks=wo_check_results,
                 dry_run=False,
                 preflight_attempted=bool(preflight_state["attempted"]),
                 preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
@@ -1464,6 +1563,7 @@ def run_engineer_crew(
             api_diff=api_diff,
             owner_agent_id=eng_min.name,
             held_assertions=held_assertions,
+            work_order_checks=wo_check_results,
         )
 
 
@@ -1558,6 +1658,7 @@ def _run_engineer_live_path(
     api_diff: ApiSurfaceDiff | None = None,
     owner_agent_id: str | None = None,
     held_assertions: list[str] | None = None,
+    work_order_checks: list[str] | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
 
@@ -1781,6 +1882,7 @@ def _run_engineer_live_path(
         preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
         held_assertions=held,
+        work_order_checks=list(work_order_checks or []),
     )
 
 
