@@ -135,7 +135,9 @@ class QuestionRecord(BaseModel):
     # ten-sprint-plan D5: a question about one sprint's goal. Its default is
     # the PO's draft; past its deadline the CTO, PO and PE settle it when
     # planning needs it (never the PO judgment meeting).
-    kind: Literal["sprint_goal", "architecture"] | None = None
+    # merge_pr (beta design rule 4): a crew-approved, green PR left for the
+    # owner to merge. Asked at once, reminded, never judged or dropped.
+    kind: Literal["sprint_goal", "architecture", "merge_pr"] | None = None
     goal_sprint: int | None = None
     war_room_escalated_at: datetime | None = None
     # question-overlays D2: the work this question holds up, and only that

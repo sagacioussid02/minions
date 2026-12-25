@@ -206,3 +206,51 @@ def test_dry_runs_and_plan_less_decisions_are_ignored(tmp_path: Path) -> None:
         now=NOW,
     )
     assert result.checked == 0 and sent.mail == []
+
+
+def test_a_waiting_proposal_is_reminded_again_every_72h(tmp_path: Path) -> None:
+    """Beta design rule 4: ideate's proposal got one nudge at 48h (Dec 22),
+    then nothing while it kept waiting."""
+    from minions.scheduled.proposal_lifecycle import NUDGE_REPEAT
+
+    sent = _Sent()
+    d = _proposal(GOOD, age=NUDGE_AFTER + timedelta(hours=1))
+    store = DecisionStore(tmp_path / "decisions.json")
+    store.save(d)
+
+    def run(now: datetime) -> Any:
+        return run_proposal_lifecycle(
+            store.list_by_status(DecisionStatus.PENDING),
+            context_for=lambda _d: ProposalContext(profile=_profile()),
+            store=store,
+            notify=sent.notify,
+            record=sent.record,
+            now=now,
+        )
+
+    assert len(run(NOW).nudged) == 1
+    assert run(NOW + NUDGE_REPEAT - timedelta(hours=1)).nudged == []
+    assert len(run(NOW + NUDGE_REPEAT).nudged) == 1
+    assert len(sent.mail) == 2
+
+
+def test_an_undelivered_reminder_is_tried_again(tmp_path: Path) -> None:
+    d = _proposal(GOOD, age=NUDGE_AFTER + timedelta(hours=1))
+    store = DecisionStore(tmp_path / "decisions.json")
+    store.save(d)
+    events: list[str] = []
+
+    def broken(_s: str, _b: str) -> None:
+        raise RuntimeError("smtp down")
+
+    result = run_proposal_lifecycle(
+        [d],
+        context_for=lambda _d: ProposalContext(profile=_profile()),
+        store=store,
+        notify=broken,
+        record=lambda e, *_a: events.append(e),
+        now=NOW,
+    )
+    assert result.nudged == []
+    kept = store.get(d.id)
+    assert kept is not None and not (kept.__pydantic_extra__ or {}).get("age_nudged_at")

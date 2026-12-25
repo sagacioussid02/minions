@@ -368,3 +368,56 @@ def test_a_direction_question_past_its_deadline_is_left_to_the_direction_meeting
     report = w.sweep(T0, judge=True)
     assert w.queued == [] and report.dropped == []
     assert w.get(q).status is QuestionStatus.ASKED
+
+
+# --- beta design rule 4: merge asks and goal reminders ---------------------------
+
+
+def test_merge_ask_is_asked_at_once_reminded_and_never_judged_or_dropped() -> None:
+    q = _q(
+        'PR #6 "fix: countWords" is ready for you to merge.',
+        kind="merge_pr",
+        status=QuestionStatus.OPEN,
+        created_at=T0,
+        related_pr_url="https://github.com/duetclaude/wordtally/pull/6",
+    )
+    w = _World(q)
+    w.prs[q.related_pr_url] = "open"  # type: ignore[index]
+
+    r = w.sweep(T0)
+    saved = w.get(q)
+    assert r.asked == [str(q.id)] and len(w.emails) == 1
+    assert saved.status is QuestionStatus.ASKED and saved.authority == "owner"
+    assert saved.decide_at is None
+
+    w.sweep(T0 + 24 * H)
+    w.sweep(T0 + 72 * H)
+    assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
+    for now in (T0 + 100 * H, T0 + 300 * H):
+        w.sweep(now, judge=True)
+    assert w.queued == []
+    assert w.get(q).status is QuestionStatus.ASKED
+
+    w.prs[q.related_pr_url] = "merged"  # type: ignore[index]
+    w.sweep(T0 + 301 * H)
+    assert w.get(q).status is QuestionStatus.WITHDRAWN
+
+
+def test_sprint_goal_past_its_deadline_is_still_reminded() -> None:
+    """hello-minions, Dec 18: the goal question's deadline was 30 minutes
+    after it was asked, and the sweep skipped it from then on, so the owner
+    heard nothing more while planning waited on it."""
+    q = _q(
+        "Is this the goal for sprint 25?",
+        kind="sprint_goal",
+        status=QuestionStatus.ASKED,
+        asked_at=T0,
+        authority="po",
+        decide_at=T0 + 0.5 * H,
+    )
+    w = _World(q)
+    w.sweep(T0 + 24 * H, judge=True)
+    assert w.get(q).nudges_sent == 1 and len(w.emails) == 1
+    w.sweep(T0 + 72 * H, judge=True)
+    assert w.get(q).nudges_sent == 2
+    assert w.queued == []  # still settled by planning, never the PO meeting

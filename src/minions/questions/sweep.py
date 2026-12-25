@@ -271,7 +271,7 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
-                    and q.kind not in ("sprint_goal", "architecture")
+                    and q.kind not in ("sprint_goal", "architecture", "merge_pr")
                     and waited < clocks.adopt_after
                 ):
                     continue
@@ -290,13 +290,17 @@ def run_question_sweep(
                     report.withdrawn.append(str(q.id))
                 continue
 
-            if q.decide_at is not None and now >= q.decide_at:
-                if q.direction_id is not None or q.kind == "sprint_goal":
-                    # The direction meeting takes its default as an assumption
-                    # when it revises; no PO judgment, no drop (project-direction B3).
-                    # A sprint goal is settled by the CTO, PO and PE when planning
-                    # needs it (ten-sprint-plan D5).
-                    continue
+            # The direction meeting takes its default as an assumption when it
+            # revises; no PO judgment, no drop (project-direction B3). A sprint
+            # goal is settled by the CTO, PO and PE when planning needs it
+            # (ten-sprint-plan D5). Neither skips its reminders any more: the
+            # hello-minions goal question went silent 30 minutes after it was
+            # asked, while the planning it waited on was blocked (beta R4).
+            no_deadline_action = q.direction_id is not None or q.kind in (
+                "sprint_goal",
+                "merge_pr",
+            )
+            if q.decide_at is not None and now >= q.decide_at and not no_deadline_action:
                 if q.authority == "owner":
                     q.status = QuestionStatus.DROPPED
                     q.dropped_reason = (
@@ -432,6 +436,16 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         q.nudges_sent = 0
         q.authority = "po"
         q.decide_at = now + timedelta(days=7)
+        return
+    if q.kind == "merge_pr":
+        # Beta design rule 4: merging is the owner's call. No deadline, so no
+        # PO judgment and no drop: it is reminded, and withdrawn when the PR
+        # merges or closes.
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "owner"
+        q.decide_at = None
         return
     if q.kind == "sprint_goal":
         # Asked at once; its deadline was set when it was filed (D5).
