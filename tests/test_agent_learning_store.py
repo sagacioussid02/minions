@@ -127,9 +127,23 @@ def test_pm_answers_emit_candidate_learning(tmp_path: Path) -> None:
 
 def test_rituals_emit_candidate_learning(tmp_path: Path) -> None:
     agile = AgileStore(tmp_path / "agile.json")
-    ritual = AgileRitualRecord(
+    # delivery-floor-owner-feedback D8: scrum rituals are no longer
+    # captured as learning (hourly restatements are noise).
+    scrum = AgileRitualRecord(
         project="demo_four",
         ritual="scrum",
+        period_start=datetime.now(UTC) - timedelta(days=1),
+        period_end=datetime.now(UTC),
+        summary="Reviewed deployment evidence.",
+        blockers=["Need access to hosting provider"],
+        next_actions=["PE verifies repo config"],
+    )
+    agile.save_ritual(scrum)
+    assert AgentLearningStore(tmp_path / "agent_learning.json").list_all() == []
+
+    ritual = AgileRitualRecord(
+        project="demo_four",
+        ritual="sprint_planning",
         period_start=datetime.now(UTC) - timedelta(days=1),
         period_end=datetime.now(UTC),
         summary="Reviewed deployment evidence.",

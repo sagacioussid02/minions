@@ -1454,6 +1454,12 @@ def _audit_sprints(
                 window_for=window_for,
                 audit_store=audit_store,
             )
+        with suppress(Exception):
+            _learn_from_closed_sprints(
+                store=store,
+                task_store=task_store,
+                audit_store=audit_store,
+            )
         return count
     finally:
         for c in clients.values():
@@ -1537,6 +1543,58 @@ def _evaluate_sprint_floors(
         record=activity.append,
     )
     return len(results)
+
+
+def _learn_from_closed_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    audit_store: Any,
+) -> int:
+    """Write sprint-close learning rows for closed sprints (delivery-floor
+    D8). A sprint counts as closed when its sprint audit is written — the
+    same signal the floor sweep uses. One row per task, idempotent via
+    the learning store's save-unique dedupe; answered ``sprint_review``
+    questions supersede the affected rows with the owner's thumbs.
+    Never raises: a learning failure must not fail the sweep. Returns
+    how many sprints were written for."""
+    from pathlib import Path
+
+    from minions.learning.sprint_close import (
+        apply_sprint_review_thumbs,
+        write_sprint_close_learnings,
+    )
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.close import candidates
+
+    learning_store = make_agent_learning_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+    )
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    written = 0
+    for c in candidates(store.list_all()):
+        d = c.decision
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None or audit_store.for_decision(tenant, str(d.id)) is None:
+            continue
+        tasks = list(task_store.list_by_decision(d.id))
+        if not tasks:
+            continue
+        with suppress(Exception):
+            write_sprint_close_learnings(project=d.project, tasks=tasks, store=learning_store)
+            apply_sprint_review_thumbs(
+                project=d.project,
+                questions=[q for q in questions if q.project == d.project],
+                tasks=tasks,
+                store=learning_store,
+            )
+            written += 1
+    return written
 
 
 def _compute_kpis(
