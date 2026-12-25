@@ -222,6 +222,12 @@ class EngineerRunRecord(BaseModel):
     # while the PR is still at this head (beta design rule 5).
     escalated_at_head: str | None = None
     ruling_applied_question_id: str | None = None
+    # beta R6: the merge ask whose answer was carried out (questions/
+    # merge_answers.py), and the owner's written feedback, which the repair
+    # plan quotes as binding.
+    merge_answer_applied_question_id: str | None = None
+    merge_answer_applied_at: datetime | None = None
+    owner_feedback: str | None = None
     ruling_applied_action: str | None = None
     ruling_applied_at: datetime | None = None
     rounds_granted_by_crew: int = 0
