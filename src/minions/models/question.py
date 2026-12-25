@@ -140,7 +140,9 @@ class QuestionRecord(BaseModel):
     # planning needs it (never the PO judgment meeting).
     # merge_pr (beta design rule 4): a crew-approved, green PR left for the
     # owner to merge. Asked at once, reminded, never judged or dropped.
-    kind: Literal["sprint_goal", "architecture", "merge_pr"] | None = None
+    # floor_waiver (delivery-floor D3): a sprint closed below its delivery
+    # floor; only the owner's own answer can waive it. Same exclusions.
+    kind: Literal["sprint_goal", "architecture", "merge_pr", "floor_waiver"] | None = None
     goal_sprint: int | None = None
     war_room_escalated_at: datetime | None = None
     # question-overlays D2: the work this question holds up, and only that

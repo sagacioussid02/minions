@@ -271,7 +271,7 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
-                    and q.kind not in ("sprint_goal", "architecture", "merge_pr")
+                    and q.kind not in ("sprint_goal", "architecture", "merge_pr", "floor_waiver")
                     and waited < clocks.adopt_after
                 ):
                     continue
@@ -299,6 +299,7 @@ def run_question_sweep(
             no_deadline_action = q.direction_id is not None or q.kind in (
                 "sprint_goal",
                 "merge_pr",
+                "floor_waiver",
             )
             if q.decide_at is not None and now >= q.decide_at and not no_deadline_action:
                 if q.authority == "owner":
@@ -441,6 +442,16 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         # Beta design rule 4: merging is the owner's call. No deadline, so no
         # PO judgment and no drop: it is reminded, and withdrawn when the PR
         # merges or closes.
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "owner"
+        q.decide_at = None
+        return
+    if q.kind == "floor_waiver":
+        # Delivery-floor D3: waiving a sprint's floor is the owner's act or
+        # it does not exist. Like merge_pr: no deadline, no PO judgment, no
+        # drop — asked at once and reminded until the owner answers.
         q.status = QuestionStatus.ASKED
         q.asked_at = now
         q.nudges_sent = 0
