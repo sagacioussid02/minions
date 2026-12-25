@@ -24,6 +24,14 @@ NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 @pytest.fixture(autouse=True)
 def _flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINIONS_LAUNCH", "on")
+    # Launch work now fails closed when no operator daily cap is set
+    # (audit Finding 4a), so give these launch-budget tests a configured,
+    # unreached operator cap with zero cohort spend.
+    from minions.launch import operator_cap as oc
+
+    monkeypatch.setenv(oc.USD_ENV, "1000")
+    monkeypatch.setattr(oc, "read_day_totals", lambda _since: oc.DayTotals(0.0, 0))
+    oc._cache.update(at=0.0, key=None, status=None)
 
 
 def _manifest(**over: Any) -> Any:
