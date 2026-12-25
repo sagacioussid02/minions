@@ -61,7 +61,11 @@ def test_confirming_ci_that_does_not_exist_is_ungrounded() -> None:
         title="Confirm CI pipeline is live and green on main",
         acceptance_criteria="A passing GitHub Actions run is visible on main.",
     )
-    assert _reasons(item) == ["assumes CI exists, but the repo has no CI workflow"]
+    # D3: "Confirm ..." with no recorded scope is also pure verification.
+    assert _reasons(item) == [
+        "assumes CI exists, but the repo has no CI workflow",
+        "pure verification with nothing to change (names no file, records no scope)",
+    ]
 
 
 def test_closing_an_issue_that_is_already_closed_is_ungrounded() -> None:

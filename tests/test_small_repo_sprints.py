@@ -122,12 +122,17 @@ def test_vague_and_extra_items_are_dropped_and_named(monkeypatch: pytest.MonkeyP
     assert any("at most 2 items (got 4)" in v for v in violations)  # type: ignore[union-attr]
     plan = decision.structured_plan
     assert plan is not None
+    # D3: the CI item is dropped as a forbidden-path deliverable, so the
+    # CHANGELOG item survives under the cap instead of being capped out.
     assert [i.title for i in plan.features + plan.ops + plan.docs] == [
         "Add hello_test.py with pytest",
-        "Add .github/workflows/ci.yml",
+        "Add CHANGELOG.md",
     ]
     assert '"Stand up a contributor journey" (names no file it changes)' in decision.rationale
-    assert '"Add CHANGELOG.md" (over the 2-item cap for a small repo)' in decision.rationale
+    assert (
+        '"Add .github/workflows/ci.yml" (deliverable is on a path the engineer '
+        "is forbidden to change: .github/workflows/ci.yml)"
+    ) in decision.rationale
 
 
 def test_a_busy_repo_keeps_the_category_floor(monkeypatch: pytest.MonkeyPatch) -> None:
