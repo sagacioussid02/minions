@@ -408,10 +408,10 @@ def _escalate(
             f"Branch: {record.branch_name}\n"
             f"Repair attempts used: {record.followup_attempts}/{MAX_REVIEW_ROUNDS_PER_PR}\n"
             f"Review passes so far: {record.review_round}\n\n"
-            "Suggested actions:\n"
-            "  - merge after manual fix\n"
-            "  - close the PR and let the next sprint replan\n"
-            "  - reset the review round / retry counters to allow another fix"
+            "Reply with one of:\n"
+            "  - another round: reset the repair counters for one more automatic fix\n"
+            "  - close it: close the PR and let the next sprint replan\n"
+            "  - leave it: keep it open; you merge or fix it yourself"
         ),
         related_decision_id=record.decision_id,
         related_pr_url=record.pr_url,

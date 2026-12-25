@@ -3058,8 +3058,19 @@ def worker(
         # tenant's execute job runs. Before, nothing in the hosted path
         # dispatched a repair at all.
         from minions.crews.repair_lease import RepairLeaseStore
+        from minions.questions.rulings import apply_pr_rulings
         from minions.scheduled.fix_decision import queue_tenant_repairs
 
+        # Beta R6: an answered escalation is carried out before the repair
+        # queue runs, so "another round" is picked up in the same pass.
+        rulings = apply_pr_rulings(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            manifests_by_name=by_name,
+            questions_store=make_question_store(QUESTIONS_PATH),
+            engineer_runs_store=runs,
+            open_github=lambda m: _open_github_client(m, required=False),
+        )
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3337,7 +3348,9 @@ def worker(
             f"reviewed {len(loop.outcomes)} PR(s), assigned {loop.assigned}, "
             f"reviewed {loop.reviewed}; repairs queued {repair_counts['dispatched']}, "
             f"waiting {repair_counts['leased']}, escalated {repair_counts['escalated']}, "
-            f"parked {repair_counts['parked']}; autonomy ({autonomy_mode()}): {shadow.line()}; "
+            f"parked {repair_counts['parked']}; "
+            f"rulings applied {sum(1 for r in rulings if r.status == 'applied')}; "
+            f"autonomy ({autonomy_mode()}): {shadow.line()}; "
             f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 
