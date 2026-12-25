@@ -204,6 +204,30 @@ def refine_decision(
     return created
 
 
+def create_task_for_item(
+    decision: Decision,
+    *,
+    item: PlanItem,
+    category: TaskCategory,
+    task_store: TaskStoreLike,
+    open_load: dict[str, int] | None = None,
+) -> Task:
+    """Create ONE Task from a PlanItem on a decision that already has tasks.
+
+    The single-item counterpart of :func:`refine_decision` (which is
+    whole-plan and idempotent): the delivery-floor replan appends its
+    replacement order through this, so a replanned order becomes a Task
+    by exactly the path a planned item takes."""
+    return _create_task_for_item(
+        parent_title=None,
+        item=item,
+        category=category,
+        decision=decision,
+        open_load=open_load if open_load is not None else task_store.count_open_by_owner(),
+        task_store=task_store,
+    )
+
+
 def _create_task_for_item(
     *,
     parent_title: str | None,
