@@ -32,6 +32,7 @@ from minions.crews.plan_goal import enforce_goal, goal_note, goal_violations
 from minions.crews.plan_grounding import (
     PlanFacts,
     RefLookup,
+    SymbolLookup,
     cap_items,
     drop_ungrounded,
     drop_ungrounded_premises,
@@ -202,6 +203,7 @@ def run_planning_crew(
     ref_lookup: RefLookup | None = None,
     war_room: WarRoom | None = None,
     plan_facts: PlanFacts | None = None,
+    symbol_lookup: SymbolLookup | None = None,
     max_items: int | None = None,
     exempt_small: bool = False,
     grounded_first_draft: bool = False,
@@ -383,7 +385,9 @@ def run_planning_crew(
             # corrective retry; what still contradicts them is dropped below.
             composition_violations.extend(
                 str(v)
-                for v in grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
+                for v in grounding_violations(
+                    structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
+                )
             )
         # #328: the premise prose around the items (goal, risks, discussion)
         # is checked against the same facts.
@@ -438,7 +442,9 @@ def run_planning_crew(
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
     if profile is not None:
-        violations = grounding_violations(structured_plan, profile, ref_lookup, plan_facts)
+        violations = grounding_violations(
+            structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
+        )
         if small:
             violations += small_repo_violations(structured_plan)
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
@@ -799,6 +805,12 @@ def _run_debate_planning_pipeline(
                   "estimated_effort": "m",
                   "suggested_owner_role": "engineer",
                   "origin": "crew",
+                  "files": ["src/tally.go"],
+                  "symbols": ["NetBalances"],
+                  "adds_symbols": ["FormatMoney"],
+                  "checks": ["exports FormatMoney", "test passes TestFormatMoney"],
+                  "not_paths": [],
+                  "not_symbols": ["NetBalances"],
                   "subtasks": []
                 }}
               ],
@@ -830,6 +842,18 @@ def _run_debate_planning_pipeline(
                 never mark an item "instruction" that the guidance does not
                 ask for.
               - estimated_effort must be one of xs, s, m, l, xl.
+              - Every executable item is a work order — populate its fields:
+                "files" lists the repo paths the item will change;
+                "symbols" lists the existing repo identifiers (functions,
+                exports, types) the item relies on; "adds_symbols" lists
+                the identifiers the item creates; "not_paths" and
+                "not_symbols" list what the item must not touch (paths it
+                must not change, symbols it must not remove or rename).
+              - "checks" is the item's DONE WHEN, written ONLY in this
+                fixed vocabulary, one string per check: "exports <Symbol>",
+                "test passes <TestName>", "file contains <path> <text>",
+                "base tests pass". Never write a check as free prose —
+                anything outside the vocabulary is dropped.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
               - Empty arrays are fine for sections with no real items.

@@ -11,6 +11,7 @@ See openspec/changes/sprint-tasks-memory/ for the full design.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -26,6 +27,100 @@ PlanOrigin = Literal["instruction", "crew"]
 # ten-sprint-plan D6: where the sprint's goal came from.
 GoalSource = Literal["owner", "confirmed", "unconfirmed"]
 ItemRisk = Literal["low", "medium", "high"]
+# work-orders-plan-gate D1: the fixed DONE WHEN vocabulary. A check the
+# planner writes outside this vocabulary is dropped, never a failed plan.
+WorkCheckKind = Literal["exports", "test_passes", "file_contains", "base_tests_pass"]
+
+
+class WorkCheck(BaseModel):
+    """One machine-checkable DONE WHEN entry from the fixed vocabulary.
+
+    ``arg`` is the symbol name (exports), the test name (test_passes) or
+    the path (file_contains, with the expected content in ``text``).
+    ``base_tests_pass`` takes neither.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    kind: WorkCheckKind
+    arg: str = ""
+    text: str = ""
+
+
+_CHECK_KIND_ALIASES = {
+    "export": "exports",
+    "exports": "exports",
+    "test_passes": "test_passes",
+    "testpasses": "test_passes",
+    "file_contains": "file_contains",
+    "filecontains": "file_contains",
+    "base_tests_pass": "base_tests_pass",
+    "base_test_pass": "base_tests_pass",
+}
+
+_BASE_TESTS_RE = re.compile(r"^base[_\s-]*tests?[_\s-]*pass(?:es)?$", re.IGNORECASE)
+_EXPORTS_RE = re.compile(r"^exports?\s*:?\s+(.+)$", re.IGNORECASE)
+_TEST_PASSES_RE = re.compile(r"^test[_\s-]+pass(?:es)?\s*:?\s+(.+)$", re.IGNORECASE)
+_FILE_CONTAINS_RE = re.compile(r"^file[_\s-]+contains?\s*:?\s+(\S+)\s+(.+)$", re.IGNORECASE)
+
+
+def _parse_check_string(raw: str) -> WorkCheck | None:
+    """Coerce one planner-written check string, or None if unparseable."""
+    s = raw.strip()
+    if not s:
+        return None
+    if _BASE_TESTS_RE.match(s):
+        return WorkCheck(kind="base_tests_pass")
+    m = _EXPORTS_RE.match(s)
+    if m:
+        return WorkCheck(kind="exports", arg=m.group(1).strip())
+    m = _TEST_PASSES_RE.match(s)
+    if m:
+        return WorkCheck(kind="test_passes", arg=m.group(1).strip())
+    m = _FILE_CONTAINS_RE.match(s)
+    if m:
+        return WorkCheck(kind="file_contains", arg=m.group(1).strip(), text=m.group(2).strip())
+    return None
+
+
+def _coerce_work_check(entry: object) -> WorkCheck | None:
+    """Coerce one checks entry (string / dict / WorkCheck); None = drop it."""
+    if isinstance(entry, WorkCheck):
+        return entry
+    if isinstance(entry, str):
+        return _parse_check_string(entry)
+    if isinstance(entry, dict):
+        kind_raw = str(entry.get("kind") or "").strip().lower().replace(" ", "_").replace("-", "_")
+        kind = _CHECK_KIND_ALIASES.get(kind_raw)
+        if kind is None:
+            # A dict whose kind is written as a full string form
+            # ("exports FormatMoney") may still parse as a check string.
+            return _parse_check_string(str(entry.get("kind") or ""))
+        arg = str(entry.get("arg") or "").strip()
+        text = str(entry.get("text") or "").strip()
+        if kind == "base_tests_pass":
+            return WorkCheck(kind="base_tests_pass")
+        if kind == "file_contains":
+            if arg and not text and " " in arg:
+                arg, text = arg.split(None, 1)
+            if not arg or not text:
+                return None
+            return WorkCheck(kind="file_contains", arg=arg, text=text)
+        if not arg:
+            return None
+        return WorkCheck(kind=kind, arg=arg)  # type: ignore[arg-type]
+    return None
+
+
+def render_work_check(check: WorkCheck) -> str:
+    """Render a check back to its compact string form for markdown."""
+    if check.kind == "exports":
+        return f"exports {check.arg}"
+    if check.kind == "test_passes":
+        return f"test passes {check.arg}"
+    if check.kind == "file_contains":
+        return f"file contains {check.arg}: {check.text}"
+    return "base tests pass"
 
 
 class PlanItem(BaseModel):
@@ -74,6 +169,16 @@ class PlanItem(BaseModel):
     # ten-sprint-plan D5: the item's risk, stated by the crew. Required in
     # spirit when the sprint goal is unconfirmed (no high-risk work then).
     risk: ItemRisk | None = None
+    # work-orders-plan-gate D1: the work order. `files` above is the IN
+    # field; these are the rest of the order — identifiers the item relies
+    # on existing, identifiers it creates, the fixed-vocabulary DONE WHEN
+    # checks, and the NOT field (paths / symbols the diff must not touch).
+    # All optional: plans written before this change parse with empties.
+    symbols: list[str] = Field(default_factory=list)
+    adds_symbols: list[str] = Field(default_factory=list)
+    checks: list[WorkCheck] = Field(default_factory=list)
+    not_paths: list[str] = Field(default_factory=list)
+    not_symbols: list[str] = Field(default_factory=list)
 
     @field_validator("risk", mode="before")
     @classmethod
@@ -103,10 +208,10 @@ class PlanItem(BaseModel):
             return None
         return n if n >= 1 else None
 
-    @field_validator("files", mode="before")
+    @field_validator("files", "symbols", "adds_symbols", "not_paths", "not_symbols", mode="before")
     @classmethod
     def _files_list(cls, v: object) -> object:
-        """A bad files value is dropped, not fatal (it only enables fan-out)."""
+        """A bad list value is dropped, not fatal (files only enables fan-out)."""
         if v is None:
             return []
         if isinstance(v, str):
@@ -114,6 +219,29 @@ class PlanItem(BaseModel):
         if isinstance(v, list):
             return [str(f).strip() for f in v if str(f).strip()]
         return []
+
+    @field_validator("checks", mode="before")
+    @classmethod
+    def _checks_list(cls, v: object) -> object:
+        """Checks outside the fixed vocabulary are dropped, never fatal.
+
+        The planner may write a check as a string ("exports FormatMoney",
+        "test passes TestFormatMoney", "file contains tally.go
+        FormatMoney", "base tests pass"), as a structured dict, or as a
+        WorkCheck; anything that does not coerce is dropped.
+        """
+        if v is None:
+            return []
+        if isinstance(v, (str, dict, WorkCheck)):
+            v = [v]
+        if not isinstance(v, list):
+            return []
+        out: list[WorkCheck] = []
+        for entry in v:
+            parsed = _coerce_work_check(entry)
+            if parsed is not None:
+                out.append(parsed)
+        return out
 
     @field_validator("war_room_priority", mode="before")
     @classmethod
@@ -228,6 +356,20 @@ class StructuredSprintPlan(BaseModel):
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:
                     lines.append(f"  - _done when_: {item.acceptance_criteria}")
+                # work-orders-plan-gate D1: the owner reads the same order
+                # the engineer gets — print it under the item when present.
+                if item.files:
+                    lines.append(f"  - _scope_: {', '.join(item.files)}")
+                if item.symbols:
+                    lines.append(f"  - _relies on_: {', '.join(item.symbols)}")
+                if item.adds_symbols:
+                    lines.append(f"  - _adds_: {', '.join(item.adds_symbols)}")
+                if item.checks:
+                    rendered = ", ".join(render_work_check(c) for c in item.checks)
+                    lines.append(f"  - _done when (checked)_: {rendered}")
+                not_entries = list(item.not_paths) + list(item.not_symbols)
+                if not_entries:
+                    lines.append(f"  - _not_: {', '.join(not_entries)}")
             lines.append("")
         if self.risks:
             lines.append("### Risks")
