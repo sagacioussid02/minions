@@ -71,6 +71,17 @@ class _DroppedConnectionError(Exception):
         self.error = error
 
 
+class NoTenantRecipientError(RuntimeError):
+    """A tenant's mail has no address to go to; it is never sent elsewhere."""
+
+
+def _is_founder(tenant_id: str) -> bool:
+    from minions.tenants import founder_tenant_id
+
+    founder = founder_tenant_id()
+    return founder is not None and founder == tenant_id
+
+
 class GmailNotifier:
     """Sends approval and resolution emails via Gmail SMTP."""
 
@@ -94,21 +105,27 @@ class GmailNotifier:
 
     def _recipient_for(self, decision: Decision) -> str:
         """Tenant decisions notify the real customer; founder decisions keep
-        the fixed ``self.recipient``. Never blocks a send: any lookup failure
-        (missing CLERK_SECRET_KEY, Clerk API error, DB unreachable, etc.)
-        falls back to ``self.recipient`` (the operator/portfolio owner this
-        notifier was constructed with) — GmailNotifier has no per-project
-        ``manifest.owner`` to fall back to, only its own fixed recipient.
+        the fixed ``self.recipient``.
+
+        Beta design rule 4: a tenant's mail never goes to the operator. When
+        the tenant's address can't be looked up (missing CLERK_SECRET_KEY,
+        Clerk error, DB unreachable), the send fails with
+        :class:`NoTenantRecipientError` instead of redirecting a customer's
+        proposal to the operator's inbox. The approval service records the
+        failure on the Decision, so HQ says the owner wasn't told.
         """
-        if decision.tenant_id is not None:
+        if decision.tenant_id is not None and not _is_founder(str(decision.tenant_id)):
             from minions.notify.clerk_users import get_tenant_email
 
             try:
                 email = get_tenant_email(decision.tenant_id)
-            except Exception:  # noqa: BLE001 — never let notify fail on this
-                email = None
-            if email:
-                return email
+            except Exception as e:  # noqa: BLE001 — reported as the send's failure
+                raise NoTenantRecipientError(
+                    f"no address for tenant {decision.tenant_id}: {type(e).__name__}"
+                ) from e
+            if not email:
+                raise NoTenantRecipientError(f"no address for tenant {decision.tenant_id}")
+            return email
         return self.recipient
 
     # ---- Notifier Protocol ----
