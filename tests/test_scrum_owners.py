@@ -175,3 +175,40 @@ def test_branch_protection_stays_the_owners_action(tmp_path: Path) -> None:
     out = w.scrum(now)
     assert w.questions.list_all() == []
     assert any("You: review and merge PR #9" in a for a in out.next_actions)
+
+
+def test_hourly_scrums_do_not_escalate_a_fresh_blocker(tmp_path: Path) -> None:
+    """Beta design rule 5: at minionsy's hourly cadence a PR blocker became a
+    PO question after two scrums (about 2h) and a paid judgment after three.
+    Escalation now waits for the blocker to hold the work for 48h."""
+    w = World(tmp_path)
+    w.failing_pr()
+    now = _now()
+    for hours_ago in (3, 2, 1, 0):
+        w.scrum(now - hours_ago * H)
+    assert w.questions.list_all() == []
+
+    w.scrum(now + 44 * H)  # first seen at now - 3h: held 47h
+    assert w.questions.list_all() == []
+    w.scrum(now + 45 * H)  # held 48h
+    assert len(w.questions.list_all()) == 1
+
+
+def test_a_scrum_that_would_repeat_the_last_one_writes_nothing(tmp_path: Path) -> None:
+    """Beta design rule 5: work over rituals. Same blockers and nothing new
+    since the last scrum means no ritual row and no feed entry."""
+    w = World(tmp_path)
+    w.failing_pr()
+    now = _now()
+    first = w.scrum(now)
+    assert first.status == "recorded"
+    rows = len(w.agile.list_rituals("demo-site"))
+    feed = w.activity.read_text().count("scrum_created")
+
+    again = w.scrum(now + 24 * H)
+    assert again.status == "unchanged"
+    assert len(w.agile.list_rituals("demo-site")) == rows
+    assert w.activity.read_text().count("scrum_created") == feed
+
+    w.failing_pr(number=8)  # something new happened
+    assert w.scrum(now + 48 * H).status == "recorded"

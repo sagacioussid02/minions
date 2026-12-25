@@ -9,6 +9,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect, unscoped
+from minions.db.tolerant import parse_rows
 from minions.models.agile import AgileRitualRecord, PMAnswerRecord
 
 
@@ -85,12 +86,13 @@ class PostgresAgileStore:
                     (project,),
                 )
             rows = cur.fetchall()
-        return [
-            AgileRitualRecord.model_validate(
+        return parse_rows(
+            "agile_rituals",
+            rows,
+            lambda row: AgileRitualRecord.model_validate(
                 row[0] if isinstance(row[0], dict) else json.loads(row[0])
-            )
-            for row in rows
-        ]
+            ),
+        )
 
     def get_ritual(self, record_id: UUID | str) -> AgileRitualRecord | None:
         self._ensure_tables()

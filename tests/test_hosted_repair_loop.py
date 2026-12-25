@@ -39,6 +39,7 @@ from minions.scheduled.fix_decision import (
     FIX_DECISION_ROLE,
     gh_review_state_of,
     mark_in_place_repair,
+    note_repair_held,
     queue_tenant_repairs,
     repair_triggers,
 )
@@ -394,3 +395,60 @@ def test_another_reviewers_approval_does_not_hide_a_standing_request() -> None:
     }
     assert gh_review_state_of([OWNER_REVIEW, other_ok]) == "changes_requested"
     assert repair_triggers(_record(), [OWNER_REVIEW, other_ok], "8ea3daf") == ["review:6472922291"]
+
+
+def test_a_pushed_repair_clears_the_lease_holder(tmp_path: Path) -> None:
+    """repair_lease_holder stayed "fix_decision" forever on wordtally #5 and
+    ts-tally #3/#5, long after their repairs finished."""
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    runs.update(_record(review_status="changes_requested", repair_lease_holder="fix_decision"))
+    repair = runs.save(
+        EngineerResult(
+            decision_id="00000000-0000-4000-8000-00000000f1f2",
+            project="wordtally",
+            completed_at=T0,
+            pr_url="https://github.com/duetclaude/wordtally/pull/5",
+            pr_number=5,
+        ),
+        project="wordtally",
+        tenant_id=TENANT,
+    )
+    mark_in_place_repair(runs, repair=repair)
+    original = runs.get(DECISION)
+    assert original is not None and original.repair_lease_holder is None
+
+
+def test_a_held_repair_releases_the_pr_and_the_loop_tries_again(tmp_path: Path) -> None:
+    """A repair whose checks were red pushes nothing; the PR is released and
+    the next review pass files one more attempt (bounded by the cap)."""
+    gh = _FakeGH(reviews=[OWNER_REVIEW])
+    _, decisions, runs = _queue(tmp_path, gh, _record())
+    fix = next(d for d in decisions.list_all() if d.proposer_role == FIX_DECISION_ROLE)
+    decisions.update_status(fix.id, DecisionStatus.EXECUTED)
+    held = runs.save(
+        EngineerResult(
+            decision_id=str(fix.id),
+            project="wordtally",
+            completed_at=T0,
+            skipped=True,
+            skip_reason="preflight failed on step 'test'",
+            skip_reason_code="preflight_failed",
+        ),
+        project="wordtally",
+        tenant_id=TENANT,
+    )
+    original = note_repair_held(runs, repair=held, pr_number=5)
+    assert original is not None and original.repair_lease_holder is None
+    saved_held = runs.get(str(fix.id))
+    assert saved_held is not None and saved_held.repair_of_decision_id == DECISION
+    again = queue_tenant_repairs(
+        tenant_id=TENANT,
+        records=runs.list_all(),
+        manifests_by_name={"wordtally": _manifest()},  # type: ignore[dict-item]
+        store=decisions,
+        engineer_runs_store=runs,
+        lease_store=RepairLeaseStore(tmp_path / "leases2.json"),
+        open_github=lambda _m: gh,  # type: ignore[arg-type,return-value]
+        now=datetime(2026, 12, 23, 6, 0, tzinfo=UTC),
+    )
+    assert [o.status for o in again] == ["dispatched"]

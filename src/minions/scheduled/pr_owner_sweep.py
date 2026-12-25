@@ -816,11 +816,10 @@ def _escalate(
             f"Last CI conclusion: {record.ci_conclusion}\n"
             f"Followup attempts: {record.followup_attempts}\n"
             f"Last followup at: {record.last_followup_at}\n\n"
-            "Suggested actions:\n"
-            "  - merge after manual fix\n"
-            "  - close the PR and let the next sprint replan\n"
-            "  - extend flow_control.max_retries_per_pr and re-run "
-            "`minions cron pr-owner-sweep`"
+            "Reply with one of:\n"
+            "  - another round: reset the repair counters for one more automatic fix\n"
+            "  - close it: close the PR and let the next sprint replan\n"
+            "  - leave it: keep it open; you merge or fix it yourself"
         ),
         related_decision_id=None,
         related_pr_url=record.pr_url,

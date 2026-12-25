@@ -271,7 +271,7 @@ def run_question_sweep(
                 if (
                     q.status is QuestionStatus.OPEN
                     and q.direction_id is None
-                    and q.kind not in ("sprint_goal", "architecture")
+                    and q.kind not in ("sprint_goal", "architecture", "merge_pr")
                     and waited < clocks.adopt_after
                 ):
                     continue
@@ -290,13 +290,17 @@ def run_question_sweep(
                     report.withdrawn.append(str(q.id))
                 continue
 
-            if q.decide_at is not None and now >= q.decide_at:
-                if q.direction_id is not None or q.kind == "sprint_goal":
-                    # The direction meeting takes its default as an assumption
-                    # when it revises; no PO judgment, no drop (project-direction B3).
-                    # A sprint goal is settled by the CTO, PO and PE when planning
-                    # needs it (ten-sprint-plan D5).
-                    continue
+            # The direction meeting takes its default as an assumption when it
+            # revises; no PO judgment, no drop (project-direction B3). A sprint
+            # goal is settled by the CTO, PO and PE when planning needs it
+            # (ten-sprint-plan D5). Neither skips its reminders any more: the
+            # hello-minions goal question went silent 30 minutes after it was
+            # asked, while the planning it waited on was blocked (beta R4).
+            no_deadline_action = q.direction_id is not None or q.kind in (
+                "sprint_goal",
+                "merge_pr",
+            )
+            if q.decide_at is not None and now >= q.decide_at and not no_deadline_action:
                 if q.authority == "owner":
                     q.status = QuestionStatus.DROPPED
                     q.dropped_reason = (
@@ -433,6 +437,16 @@ def _adopt(q: QuestionRecord, now: datetime, clocks: Clocks) -> None:
         q.authority = "po"
         q.decide_at = now + timedelta(days=7)
         return
+    if q.kind == "merge_pr":
+        # Beta design rule 4: merging is the owner's call. No deadline, so no
+        # PO judgment and no drop: it is reminded, and withdrawn when the PR
+        # merges or closes.
+        q.status = QuestionStatus.ASKED
+        q.asked_at = now
+        q.nudges_sent = 0
+        q.authority = "owner"
+        q.decide_at = None
+        return
     if q.kind == "sprint_goal":
         # Asked at once; its deadline was set when it was filed (D5).
         q.status = QuestionStatus.ASKED
@@ -496,47 +510,93 @@ def _entry(q: QuestionRecord, event: Event, tenant_id: str, now: datetime) -> Ac
 
 
 # ---- email ---------------------------------------------------------------------
+#
+# The owner's digest is a quick read, not an essay: short lines, one idea
+# per line, in a fixed order. Prose is cleaned before it is capped — raw
+# record ids are stripped (an id belongs only in the Answer command, where
+# it can be pasted) and whitespace is collapsed — and each block carries
+# exactly one "If you don't answer" line: the record's own default when it
+# has one, else the composer's consequence for its case. Never both.
+
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_UUID_RE = re.compile(rf"\b{_UUID}\b")
+# A "label: <id>;" pair loses the label too — the id was its whole value.
+_LABELLED_ID_RE = re.compile(rf"\b[\w-]+:\s*{_UUID}\s*;\s*")
+
+QUESTION_CAP = 200
+SHORT_CAP = 160
 
 
 def _day(when: datetime) -> str:
     return f"{when:%a %b} {when.day}"
 
 
+def _clean(text: str, cap: int) -> str:
+    """One short line from LLM prose: ids out, whitespace collapsed, and
+    capped — at a sentence boundary when one falls inside the cap, else
+    hard-cut with an ellipsis."""
+    text = _LABELLED_ID_RE.sub("", text)
+    text = _UUID_RE.sub("", text)
+    text = " ".join(text.split())
+    text = re.sub(r"\(\s*\)", " ", text)  # parens left empty by a stripped id
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)  # space before punctuation
+    text = re.sub(r"([a-z]):;", r"\1:", text)  # "decision: ;" after an id strip
+    text = " ".join(text.split()).strip(" ,;")
+    if len(text) <= cap:
+        return text
+    cut = text[:cap]
+    boundary = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if boundary >= cap * 3 // 5:
+        return cut[: boundary + 1]
+    space = cut.rfind(" ")
+    if space >= cap - 20:  # don't saw a word in half when a gap is near
+        cut = cut[:space]
+    return cut.rstrip(" ,;:") + "…"
+
+
 def _what_next(q: QuestionRecord) -> str:
-    deadline = _day(q.decide_at) if q.decide_at else "soon"
+    """The one-sentence consequence of silence, for the block's "If you
+    don't answer" line. The deadline itself rides in the headline, so it
+    is not repeated here."""
     if q.direction_id is not None:
         return (
-            f"If you don't answer by {deadline}, the crew goes ahead on its default "
-            "and lists it as an assumption in the direction you approve."
+            "the crew goes ahead on its default and lists it as an assumption "
+            "in the direction you approve."
         )
     if q.kind == "sprint_goal":
         return (
-            f"If you don't answer by {deadline}, or the sprint is planned first, the CTO, "
-            "PO and PE choose the goal. That sprint then holds no high-risk work, and its "
-            "plan says the goal was not confirmed."
+            "if the sprint is planned first, the CTO, PO and PE choose the goal; "
+            "that sprint then holds no high-risk work, and its plan says the goal "
+            "was not confirmed."
         )
     if q.authority == "owner":
-        return (
-            f"High risk ({q.risk_reason}): no one on the crew decides this. "
-            f"If you don't answer by {deadline}, it is dropped and you're told what that leaves undone."
-        )
+        return "it is dropped and you're told what that leaves undone."
     return (
-        f"If you don't answer by {deadline}, the Product Owner decides after a devil's "
-        "advocate challenges it. You'll be told, and you can override."
+        "the Product Owner decides after a devil's advocate challenges it. "
+        "You'll be told, and you can override."
     )
 
 
-def _block(q: QuestionRecord) -> list[str]:
-    lines = [f"[{q.project}] {asker_line(q)}", f"  {q.question.strip()[:300]}"]
+def question_block(q: QuestionRecord) -> list[str]:
+    """One question as compact email lines, in reading order. Shared by
+    the sweep digest and the escalation email (service.escalate_question)."""
+    headline = f"[{q.project}] {asker_line(q)}"
+    if q.decide_at is not None:
+        headline += f" — answer by {_day(q.decide_at)}"
+    lines = [headline, f"  {_clean(q.question, QUESTION_CAP)}"]
     if q.why:
-        lines.append(f"  Why: {q.why.strip()[:300]}")
+        lines.append(f"  Why: {_clean(q.why, SHORT_CAP)}")
     if q.default_answer:
-        lines.append(f"  If you don't answer: {q.default_answer.strip()[:300]}")
+        lines.append(f"  If you don't answer: {_clean(q.default_answer, QUESTION_CAP)}")
+    else:
+        lines.append(f"  If you don't answer: {_what_next(q)}")
+    if q.authority == "owner":
+        reason = re.sub(r"^owner-only topic:\s*", "", (q.risk_reason or "owner-only").strip())
+        lines.append(f"  High risk (owner-only: {reason}): no one on the crew decides this.")
     if q.related_pr_url:
         lines.append(f"  PR: {q.related_pr_url}")
     if q.context:
-        ctx = " ".join(q.context.split())
-        lines.append(f"  Context: {ctx[:300]}{'…' if len(ctx) > 300 else ''}")
+        lines.append(f"  Context: {_clean(q.context, SHORT_CAP)}")
     lines.append(f'  Answer: HQ → Crew → Questions, or `minions questions answer {q.id} -a "..."`')
     return lines
 
@@ -561,15 +621,15 @@ def compose_email(mail: _Mail, now: datetime) -> tuple[str, str]:
             continue
         lines += [f"{title} ({len(qs)})", "=" * (len(title) + len(str(len(qs))) + 3), ""]
         for q in qs:
-            lines += _block(q)
-            lines += [f"  {_what_next(q)}", ""]
+            lines += question_block(q)
+            lines += [""]
     if mail.dropped:
         lines += [f"Dropped ({len(mail.dropped)})", "=" * 11, ""]
         for q in mail.dropped:
             lines += [
-                f"[{q.project}] {q.question.strip()[:300]}",
+                f"[{q.project}] {_clean(q.question, QUESTION_CAP)}",
                 f"  Why: {q.dropped_reason}",
-                "  The work waiting on this answer won't go ahead. To reopen it, answer it in "
+                "  The work waiting on this answer won't go ahead. To reopen: answer in "
                 f'HQ → Crew → Questions or run `minions questions answer {q.id} -a "..."`.',
                 "",
             ]
