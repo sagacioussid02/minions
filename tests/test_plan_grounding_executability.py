@@ -16,6 +16,7 @@ FORBIDDEN_CI = (
     "deliverable is on a path the engineer is forbidden to change: .github/workflows/ci.yml"
 )
 PURE_VERIFICATION = "pure verification with nothing to change (names no file, records no scope)"
+NO_SCOPE = "records no planned scope (files) and names no file it changes"
 
 
 def _profile() -> ProjectProfile:
@@ -96,7 +97,8 @@ def test_decision_record_item_is_refused() -> None:
         title="Decide and record formatMoney output format contract "
         "(Decision Record before implementation)"
     )
-    assert _reasons(item) == ["deliverable is a sign-off, not a change: decision record"]
+    # No files recorded and no file named: the D4 completeness rule fires too.
+    assert _reasons(item) == ["deliverable is a sign-off, not a change: decision record", NO_SCOPE]
 
 
 def test_sign_off_in_acceptance_criteria_is_refused() -> None:
@@ -149,17 +151,17 @@ def test_a_decision_record_created_in_acceptance_is_refused() -> None:
 
 def test_confirm_tsc_passes_is_refused() -> None:
     item = PlanItem(title="Confirm tsc passes")
-    assert _reasons(item) == [PURE_VERIFICATION]
+    assert _reasons(item) == [PURE_VERIFICATION, NO_SCOPE]
 
 
 def test_verify_branch_protection_is_refused() -> None:
     item = PlanItem(title="Verify branch protection")
-    assert _reasons(item) == [PURE_VERIFICATION]
+    assert _reasons(item) == [PURE_VERIFICATION, NO_SCOPE]
 
 
 def test_reverify_with_no_scope_is_refused() -> None:
     item = PlanItem(title="Re-verify the release checklist")
-    assert _reasons(item) == [PURE_VERIFICATION]
+    assert _reasons(item) == [PURE_VERIFICATION, NO_SCOPE]
 
 
 # ---- passes ---------------------------------------------------------------------

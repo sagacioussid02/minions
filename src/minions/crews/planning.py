@@ -38,7 +38,6 @@ from minions.crews.plan_grounding import (
     drop_ungrounded_premises,
     grounding_violations,
     premise_violations,
-    small_repo_violations,
 )
 from minions.direction.model import DirectionRecord
 from minions.direction.planning import (
@@ -87,14 +86,18 @@ class PlanningRefusedStaleError(RuntimeError):
 
 
 def _small_repo_rules(plan: StructuredSprintPlan) -> list[str]:
-    """The retry's instructions for a small repo (#299 D4)."""
-    out = [str(v) for v in small_repo_violations(plan)]
+    """The retry's instructions for a small repo (#299 D4).
+
+    The per-item scope rule that used to be applied here via
+    ``small_repo_violations`` now lives in the grounding pass for every
+    repo (work-orders-plan-gate D4); what remains is the small-repo cap.
+    """
     if plan.total_items() > SMALL_REPO_CAP:
-        out.append(
+        return [
             f"small repo: propose at most {SMALL_REPO_CAP} items (got {plan.total_items()}); "
             "leave categories empty rather than fill them"
-        )
-    return out
+        ]
+    return []
 
 
 class PlanningNothingGroundedError(RuntimeError):
@@ -367,15 +370,10 @@ def run_planning_crew(
         composition_violations.append("the sprint is not valid structured JSON")
     else:
         composition_violations.extend(_plan_actionability_violations(structured_plan))
-        owner_goal = goal is not None and goal.source in ("owner", "confirmed")
-        if not composition_violations and not small and not owner_goal:
-            # #299 D4: a small repo's cap overrides the category floor, so
-            # the floor can't force invented items back in. First-user test
-            # M2: neither can an owner's sprint goal — the floor turned
-            # "Sprint 0: fix the bug and add CLI tests" into a sprint led by
-            # the feature the owner had put in Sprint 1 ("re-introduced now
-            # ... because the sprint plan requires at least one feature").
-            composition_violations.extend(structured_plan.validate_composition())
+        # work-orders-plan-gate D4: there is no category composition floor
+        # any more — sections may be empty. What replaces it is the
+        # work-order contract, enforced per item by the grounding pass
+        # below (an executable item must record its planned scope).
         if grounded_first_draft and structured_plan.features:
             composition_violations.append("omit features without an owner brief")
         if small:
@@ -432,12 +430,6 @@ def run_planning_crew(
                     dropped=["No actionable structured plan without an owner brief."],
                 )
             raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
-        if not small and (remaining := structured_plan.validate_composition()):
-            logger.warning(
-                "sprint composition still invalid after retry for %s: %s — submitting grounded items",
-                project,
-                "; ".join(remaining),
-            )
     if structured_plan is None:
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
@@ -445,8 +437,9 @@ def run_planning_crew(
         violations = grounding_violations(
             structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
         )
-        if small:
-            violations += small_repo_violations(structured_plan)
+        # The no-planned-scope rule lives in grounding_violations for every
+        # repo now (work-orders D4), so the small-repo pass is not applied
+        # again here — that would flag the same items twice.
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
         if small:
             structured_plan, over = cap_items(structured_plan, SMALL_REPO_CAP)
@@ -856,7 +849,8 @@ def _run_debate_planning_pipeline(
                 anything outside the vocabulary is dropped.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
-              - Empty arrays are fine for sections with no real items.
+              - Empty arrays are fine for sections with no real items —
+                never invent an item to fill a category.
         """),
         agent=mgr,
         expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
@@ -1049,7 +1043,7 @@ def _retry_manager_synthesis(
     direction_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
-    """One-shot corrective Manager call when composition rules fail.
+    """One-shot corrective Manager call when the plan rules fail.
 
     Returns the new raw text on success, or None on failure.
     """
@@ -1064,10 +1058,12 @@ def _retry_manager_synthesis(
         category_rule = (
             "Leave features empty; only propose repo-grounded maintenance."
             if grounded_first_draft
-            else "Aim for at least one feature, one tech debt, one ops, one docs, "
-            "and one or two bugs, where grounded work exists. An empty category "
-            "is better than an item added to fill it; never pull work the owner "
-            "put in a later sprint, and never cross the owner's non-goals."
+            else "Sections may be empty — never invent items to fill a "
+            "category, never pull work the owner put in a later sprint, and "
+            "never cross the owner's non-goals. Every item must be a "
+            "grounded work order: it records the files it changes, the "
+            "symbols it relies on or adds, and checks written only in the "
+            "fixed vocabulary."
         )
         corrective = Task(
             description=textwrap.dedent(f"""\
