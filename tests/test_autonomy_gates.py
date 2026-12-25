@@ -278,3 +278,20 @@ def test_branch_moving_after_approval_triggers_a_fresh_review(tmp_path: Path) ->
     rec = runs.get(str(d.id))
     assert rec is not None and rec.reviewed_head_sha == "sha2"
     assert rec.review_status == "crew_approved"
+
+
+def test_github_changes_requested_holds_the_merge() -> None:
+    # ts-tally #3 (Dec 25): a person asked for changes on GitHub, the crew
+    # had approved the head, and the gates would have let it merge.
+    assert _failed(changes_requested=True) == ["owner_hold"]
+    v = evaluate(_inputs(changes_requested=True))
+    assert "changes requested on GitHub" in [g.detail for g in v.gates if g.name == "owner_hold"]
+
+
+def test_a_live_question_on_the_pr_holds_the_merge() -> None:
+    assert _failed(held_by_question=True) == ["owner_hold"]
+
+
+def test_unread_reviews_or_questions_fail_closed() -> None:
+    assert _failed(changes_requested=None) == ["owner_hold"]
+    assert _failed(held_by_question=None) == ["owner_hold"]

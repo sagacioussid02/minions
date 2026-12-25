@@ -50,7 +50,8 @@ logger = logging.getLogger(__name__)
 # Bump when the review's deterministic checks change, so approvals made by the
 # older checks are reviewed again once. 2: doc examples must import only what
 # the project exports (#613); build output isn't a false claim (#618).
-REVIEW_CHECKS_VERSION = 2
+# 3: Go doc examples must use only what the package declares.
+REVIEW_CHECKS_VERSION = 3
 
 
 OutcomeStatus = Literal[
@@ -207,8 +208,14 @@ def _doc_example_check(github: Any, record: EngineerRunRecord) -> list[str]:
         path: str
         content: str
 
+    def list_files() -> list[str] | None:
+        try:
+            return list(github.list_files(branch=branch))
+        except Exception:  # noqa: BLE001 - no file list: Go examples go unchecked
+            return None
+
     docs = [_Doc(p, c) for p in doc_paths if (c := read(p)) is not None]
-    return doc_example_violations(docs, read)
+    return doc_example_violations(docs, read, list_files)
 
 
 # Per-sweep cache populated inside ``run_pr_review_loop`` before each

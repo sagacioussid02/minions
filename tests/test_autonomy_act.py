@@ -239,6 +239,8 @@ def _pass(
     rec.reviewers = [
         PRReviewerAssignment(role="ttl", agent_id="a", display_name="A", status="approved")
     ]
+    for key, value in extra.pop("rec_attrs", {}).items():
+        setattr(rec, key, value)
 
     class GH:
         def __enter__(self) -> GH:
@@ -399,3 +401,21 @@ def test_the_review_loop_only_reviews_its_own_tenants_prs(
         open_github_client=open_github, allow_merge=False,
     )  # fmt: skip
     assert opened == [None]  # the founder cron never touches a tenant's PRs
+
+
+def test_on_mode_never_merges_a_pr_someone_asked_to_change_on_github() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a changes-requested PR must not merge")
+
+    report, events, _ = _pass("on", act=act, rec_attrs={"gh_review_state": "changes_requested"})
+    assert report.merged == 0 and report.left_for_owner == 1
+    hold = [g for g in events[0].extra["gates"] if g["gate"] == "owner_hold"][0]
+    assert hold["passed"] is False and "changes requested" in hold["detail"]
+
+
+def test_on_mode_never_merges_a_pr_a_live_question_holds() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a held PR must not merge")
+
+    report, _, _ = _pass("on", act=act, held=lambda _r: True)
+    assert report.merged == 0 and report.left_for_owner == 1

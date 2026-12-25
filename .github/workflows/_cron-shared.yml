@@ -108,6 +108,12 @@ jobs:
           # LLM failover (#225): steps 2 and 4 of the provider cascade.
           MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
           MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew merging on the tenant fleet. A project's crew merges only when
+          # its owner chose a crew merge option in HQ settings (saved, active
+          # consent) and every autonomy gate passes; this is the fleet switch
+          # over all of them. Unset is on. Set the repo variable to "off" to
+          # stop every crew merge, or "shadow" to only record what would merge.
+          MINIONS_AUTONOMY: ${{ vars.MINIONS_AUTONOMY || 'on' }}
           # Crew initiative kill switch (#337): set the repo variable to "off".
           MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
           # Principal Engineer architecture suggestions (leadership-kpis D4): a dry run
