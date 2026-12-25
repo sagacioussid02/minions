@@ -2687,6 +2687,7 @@ def worker(
             projects=projects,
             questions_store=make_question_store(QUESTIONS_PATH),
             alert_operator=_alert_operator,
+            assign_backlog=True,
         )
 
     def _tenant_projects(tenant_id: object) -> list[str]:

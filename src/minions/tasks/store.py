@@ -86,13 +86,16 @@ class TaskStore:
         return [t for t in self.list_all() if t.owner_agent_id == owner_agent_id]
 
     def count_open_by_owner(self) -> dict[str, int]:
-        """Owner load — count of non-terminal tasks per agent_id.
+        """Owner load — tasks an agent still has to build, per agent_id.
 
         Used by the refinement crew's round-robin to break ties when
-        multiple agents share a role.
+        multiple agents share a role. A task in ``review`` is not counted:
+        its PR is built and waits on reviewers or the owner, and counting it
+        let three PRs waiting on an owner nobody told park every new task
+        (ts-tally, Dec 17-24). Open PRs are bounded by ``max_open_prs``.
         """
         out: dict[str, int] = {}
         for t in self.list_all():
-            if t.status in ("queued", "in_progress", "review"):
+            if t.status in ("queued", "in_progress"):
                 out[t.owner_agent_id] = out.get(t.owner_agent_id, 0) + 1
         return out

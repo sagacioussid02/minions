@@ -46,9 +46,18 @@ class AssignBacklogReport(BaseModel):
 def run_assign_backlog_tasks(
     *,
     task_store: TaskStoreLike,
+    projects: set[str] | None = None,
 ) -> AssignBacklogReport:
+    """Assign ``unassigned`` tasks, limited to ``projects`` (display names)
+    when given: the tenant execute job assigns its own projects' backlog
+    right before it dispatches, so a freed agent picks work up the same
+    hour instead of waiting for a twice-weekly cron."""
     started = datetime.now(tz=UTC).isoformat()
-    unassigned = [t for t in task_store.list_all() if t.status == "unassigned"]
+    unassigned = [
+        t
+        for t in task_store.list_all()
+        if t.status == "unassigned" and (projects is None or t.project in projects)
+    ]
     outcomes: list[AssignmentOutcome] = []
     if not unassigned:
         return AssignBacklogReport(

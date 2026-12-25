@@ -959,3 +959,39 @@ def test_held_in_place_repair_closes_the_attempt_and_asks_no_one(tmp_path: Path)
     assert held is not None and held.skipped is True
     assert questions.list_all() == []
     assert [o.reason_code for o in report.outcomes] == ["preflight_failed"]
+
+
+def test_execute_assigns_the_backlog_before_it_dispatches(tmp_path: Path) -> None:
+    """Beta design rule 5: an unassigned task becomes queued in the same pass
+    that dispatches, instead of waiting for a cron the hosted path never runs."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _decision("Demo")
+    store.save(decision)
+    waiting = _task(decision, "Add the changelog")
+    waiting.owner_agent_id = None
+    waiting.owner_display_name = None
+    waiting.status = "unassigned"
+    tasks.save(waiting)
+
+    ran: list[str] = []
+
+    def runner(d: Decision, manifest: Any, **kw: Any) -> EngineerResult:
+        ran.append(kw["task"].title if kw.get("task") else "")
+        return EngineerResult(decision_id=str(d.id), pr_url="https://x/pull/1", dry_run=False)
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+        assign_backlog=True,
+        max_runs=1,
+    )
+
+    assert ran == ["Add the changelog"]
+    assert tasks.get(waiting.id).status != "unassigned"  # type: ignore[union-attr]
