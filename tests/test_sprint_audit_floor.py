@@ -126,8 +126,123 @@ def test_merged_counts_and_trivial_counts_neither() -> None:
     d = decision(2)
     t1, t2 = task(d, 7), task(d, 8)
     prs = [SprintPR(7, True, CODE, str(t1.id)), SprintPR(8, True, TINY, str(t2.id))]
-    r = compute([t1, t2], prs, {})
+    # The merged PR's PR-time checks passed (its signal says so).
+    r = compute([t1, t2], prs, {7: ready_signals(), 8: ready_signals()})
     assert (r.crew_ready, r.merged, r.waiting_on_owner) == (1, 1, 0)
+
+
+def test_merged_pr_with_failed_or_unread_pr_time_checks_not_counted() -> None:
+    # Red-team hole 3a: a PR the crew merged after failing its PR-time
+    # work-order checks must not count toward the floor — and neither
+    # must one whose check outcome cannot be read.
+    d = decision(2)
+    t = task(d, 7, checks=1)
+    pr = SprintPR(7, True, CODE, str(t.id))
+    for sig in (
+        ready_signals(checks_pass=False),  # a recorded check failed
+        ready_signals(checks_pass=None),  # checks unread: never counts
+    ):
+        r = compute([t], [pr], {7: sig}, crew_merging=True)
+        assert (r.crew_ready, r.merged) == (0, 0), sig
+        assert r.verdict == "below_floor"
+    # No signal entry at all: also not counted.
+    r = compute([t], [pr], {}, crew_merging=True)
+    assert (r.crew_ready, r.merged) == (0, 0)
+
+
+def test_merged_pr_removed_after_post_merge_failure_record() -> None:
+    # Red-team hole 3b: the post-merge sweep's work_order_check_failed
+    # record (a failure Decision + activity record, stamped on the run)
+    # removes a merged PR that was counted.
+    from minions.sprint_audit.floor import work_order_post_merge_failed
+
+    d = decision(2)
+    t = task(d, 7, checks=1)
+    pr = SprintPR(7, True, CODE, str(t.id))
+    r = compute([t], [pr], {7: ready_signals()}, crew_merging=True)
+    assert (r.crew_ready, r.merged) == (1, 1)
+    r = compute([t], [pr], {7: ready_signals(post_merge_failed=True)}, crew_merging=True)
+    assert (r.crew_ready, r.merged) == (0, 0)
+    assert r.verdict == "below_floor"
+    # The run stamps the post-merge sweep leaves are that record.
+    failed_run = SimpleNamespace(
+        work_order_failure_decision_id="dec-1", work_order_checked_key="sha:failed"
+    )
+    assert work_order_post_merge_failed(failed_run) is True
+    assert work_order_post_merge_failed(
+        SimpleNamespace(work_order_failure_decision_id="dec-1", work_order_checked_key=None)
+    )
+    assert work_order_post_merge_failed(
+        SimpleNamespace(work_order_failure_decision_id=None, work_order_checked_key="sha:failed")
+    )
+    passed_run = SimpleNamespace(
+        work_order_failure_decision_id=None, work_order_checked_key="sha:pass"
+    )
+    assert work_order_post_merge_failed(passed_run) is False
+    assert work_order_post_merge_failed(None) is False
+
+
+def test_zero_check_order_does_not_count_as_checks_passed() -> None:
+    # Red-team hole 3c: a work order with zero checks passed nothing —
+    # "nothing to fail" must not count as crew_ready.
+    d = decision(2)
+    t = task(d, 7)
+    t.payload["work_order"] = {"checks": []}
+    assert work_order_checks_pass(t, None) is not True
+    assert work_order_checks_pass(t, SimpleNamespace(work_order_check_results=[])) is not True
+    # Through the floor computation: the PR is not crew-ready.
+    pr = SprintPR(7, False, CODE, str(t.id))
+    sig = ready_signals(checks_pass=work_order_checks_pass(t, None))
+    r = compute([t], [pr], {7: sig})
+    assert r.crew_ready == 0
+    # A task with no work order at all still has nothing to fail.
+    assert work_order_checks_pass(task(d, 8), None) is True
+
+
+def test_sweep_merged_counts_only_with_checks_passed_then_removed_on_post_merge_failure() -> None:
+    # End to end through evaluate_floors: the run record is the signal
+    # source for both the PR-time outcome and the post-merge failure.
+    d = decision(1)
+    t = task(d, 7, checks=1)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    run = SimpleNamespace(
+        work_order_check_results=["exports X0: pass — ok"],
+        work_order_failure_decision_id=None,
+        work_order_checked_key=None,
+    )
+
+    def sweep() -> list[Any]:
+        return evaluate_floors(
+            decisions=[d],
+            tasks_for=lambda _d: [t],
+            github_for=lambda _d: GH({7: (True, "abc123")}),
+            questions=[],
+            save_question=saved.append,
+            run_for=lambda _t: run,
+            verdict_for=lambda _d, _n, _h: verdict(),
+            crew_merging_for=lambda _d: True,
+            is_closed=lambda _d, _t: False,
+            window_for=lambda _d: window,
+            existing_run_ids=lambda: {e.run_id for e in records},
+            record=records.append,
+            now=NOW,
+        )
+
+    results = sweep()
+    assert (results[0].merged, results[0].verdict) == (1, "met")
+    # The PR-time check line turns to a fail: the merged PR stops counting.
+    run.work_order_check_results = ["exports X0: fail — missing"]
+    results = sweep()
+    assert (results[0].merged, results[0].verdict) == (0, "below_floor")
+    # Checks pass again at PR time, but the post-merge re-check failed
+    # and stamped the run: the PR is removed again.
+    run.work_order_check_results = ["exports X0: pass — ok"]
+    run.work_order_failure_decision_id = "dec-9"
+    run.work_order_checked_key = "merge-sha:failed"
+    results = sweep()
+    assert (results[0].merged, results[0].verdict) == (0, "below_floor")
 
 
 def test_target_first_sprint_one_then_two() -> None:
