@@ -188,8 +188,9 @@ def test_no_work_order_keeps_todays_deferred_scope() -> None:
     gh = _GH([SRC])
     _report, events = _pass(gh)  # no planned files, no work order
     gate = _scope_gate(events)
-    assert gate["passed"] is True and gate["deferred"] is True
-    assert gate["detail"] == "no planned scope recorded"
+    # Low risk with no plan: the reviewed diff is the scope (Dec 25).
+    assert gate["passed"] is True and gate["deferred"] is False
+    assert gate["detail"].startswith("no planned scope recorded")
     assert gh.labels_added == [] and gh.comments == []
 
 
