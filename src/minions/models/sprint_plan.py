@@ -176,9 +176,26 @@ class PlanItem(BaseModel):
     # All optional: plans written before this change parse with empties.
     symbols: list[str] = Field(default_factory=list)
     adds_symbols: list[str] = Field(default_factory=list)
+    # delivery-floor-owner-feedback D7: the key of the KPI this order
+    # moves, or None ("none" from the planner). Optional: plans written
+    # before this change parse with None.
+    kpi: str | None = None
     checks: list[WorkCheck] = Field(default_factory=list)
     not_paths: list[str] = Field(default_factory=list)
     not_symbols: list[str] = Field(default_factory=list)
+
+    @field_validator("kpi", mode="before")
+    @classmethod
+    def _kpi_text(cls, v: object) -> object:
+        """A KPI key as text; "none", blank or malformed means no KPI.
+
+        The planner writes the key it moves or "none"; anything that is
+        not a usable key string is dropped, never a failed plan.
+        """
+        if not isinstance(v, str):
+            return None
+        s = v.strip()
+        return s if s and s.lower() != "none" else None
 
     @field_validator("risk", mode="before")
     @classmethod
@@ -332,6 +349,8 @@ class StructuredSprintPlan(BaseModel):
                 owner = f" → {item.suggested_owner_role}" if item.suggested_owner_role else ""
                 label = f"{item.war_room_priority.upper()} " if item.war_room_priority else ""
                 lines.append(f"- {label}**{item.title}** [{item.estimated_effort}]{owner}")
+                if item.kpi:
+                    lines.append(f"  - _kpi_: {item.kpi}")
                 if item.rationale:
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:

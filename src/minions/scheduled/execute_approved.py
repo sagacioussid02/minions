@@ -1409,6 +1409,20 @@ def _audit_sprints(
         run = engineer_runs_store.get(str(d.id))
         return run.pr_number if run is not None else None
 
+    def kpi_values_for(d: Decision) -> list[Any]:
+        # delivery-floor-owner-feedback D7: the close report records each
+        # shipped order's KPI at window start vs latest. All values (from
+        # the epoch) so the start lookup can find the last day <= start.
+        from datetime import date as _date
+
+        from minions.kpis.store_factory import make_kpi_store
+        from minions.runs.api import resolve_tenant
+
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None:
+            return []
+        return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
+
     def window_for(d: Decision) -> SprintWindow | None:
         manifest = manifests_by_key.get((d.tenant_id, d.project))
         if manifest is None:
@@ -1424,6 +1438,7 @@ def _audit_sprints(
                 audit_store=make_sprint_audit_store(),
                 decision_store=store,
                 decision_pr=decision_pr,
+                kpi_values_for=kpi_values_for,
                 window_for=window_for,
             )
         )

@@ -181,6 +181,7 @@ def refine_decision(
                                 parent_title=item.title,
                                 parent_priority=item.war_room_priority,
                                 parent_wave=item.wave,
+                                parent_kpi=item.kpi,
                                 item=sub,
                                 category=category,
                                 decision=decision,
@@ -210,6 +211,7 @@ def _create_task_for_item(
     category: TaskCategory,
     parent_priority: str | None = None,
     parent_wave: int | None = None,
+    parent_kpi: str | None = None,
     decision: Decision,
     open_load: dict[str, int],
     task_store: TaskStoreLike,
@@ -256,6 +258,12 @@ def _create_task_for_item(
     wave = item.wave if item.wave is not None else parent_wave
     if wave is not None:
         payload["wave"] = wave
+    # delivery-floor-owner-feedback D7: the KPI the order moves, so the
+    # sprint-close report can record that KPI's change for shipped orders.
+    # A subtask inherits its parent's KPI when it names none of its own.
+    kpi = item.kpi or parent_kpi
+    if kpi:
+        payload["kpi"] = kpi
     task = Task(
         decision_id=decision.id,
         project=decision.project,

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from minions.kpis.steering import kpi_changes
 from minions.launch.close import is_closable
 from minions.models.decision import Decision, DecisionStatus
 from minions.runs.api import load_run, resolve_tenant, start_run
@@ -30,6 +31,7 @@ from minions.sprint_audit.rules import PlannedTask, PrFile, SprintPR, audit_spri
 from minions.sprint_audit.store import ClosedBy, SprintAuditStoreLike, StoredAudit
 
 if TYPE_CHECKING:
+    from minions.kpis.model import KpiValue
     from minions.models.task import Task
     from minions.runs.api import RunHandle
     from minions.sprints.window import SprintWindow
@@ -177,6 +179,64 @@ def _run(tenant: str, d: Decision) -> RunHandle:
     )  # fmt: skip
 
 
+def _shipped_kpi_keys(d: Decision, tasks: Sequence[Task], prs: Sequence[SprintPR]) -> list[str]:
+    """KPI keys named by shipped (merged) orders, in task order.
+
+    A task is shipped when its PR merged (per ``prs``) or it is ``done``
+    (the Task status for a merged PR). Its KPI comes from
+    ``payload["kpi"]`` (stamped by refinement from the plan item), with a
+    fallback to the plan item of the same title for tasks created before
+    the stamp existed.
+    """
+    merged_ids = {p.task_id for p in prs if p.merged and p.task_id}
+    plan_kpis: dict[str, str] = {}
+    if d.structured_plan is not None:
+        for section in (
+            d.structured_plan.features,
+            d.structured_plan.bugs,
+            d.structured_plan.tech_debt,
+            d.structured_plan.ops,
+            d.structured_plan.docs,
+        ):
+            for item in section:
+                if item.kpi:
+                    plan_kpis[item.title] = item.kpi
+    keys: list[str] = []
+    for t in tasks:
+        if str(t.id) not in merged_ids and t.status != "done":
+            continue
+        kpi = t.payload.get("kpi")
+        if not isinstance(kpi, str) or not kpi.strip():
+            title = t.title.split("] ", 1)[-1] if t.title.startswith("[") else t.title
+            kpi = plan_kpis.get(title) or plan_kpis.get(t.title)
+        if isinstance(kpi, str) and kpi.strip() and kpi.strip() not in keys:
+            keys.append(kpi.strip())
+    return keys
+
+
+def _kpi_changes_for(
+    d: Decision,
+    tasks: Sequence[Task],
+    prs: Sequence[SprintPR],
+    kpi_values_for: Callable[[Decision], Sequence[KpiValue]] | None,
+) -> list[dict[str, Any]]:
+    """The close report's KPI changes (D7); [] when unreadable or unnamed."""
+    if kpi_values_for is None:
+        return []
+    keys = _shipped_kpi_keys(d, tasks, prs)
+    if not keys:
+        return []
+    try:
+        values = kpi_values_for(d)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read KPI values for sprint %s", d.id, exc_info=True)
+        return []
+    # Window start (D1/D7): the decision's approval timestamp
+    # (resolved_at) when recorded, else its creation time.
+    start = (d.resolved_at or d.created_at).date()
+    return kpi_changes(keys, list(values), start)
+
+
 def audit_closed_sprints(
     *,
     decisions: Iterable[Decision],
@@ -187,6 +247,7 @@ def audit_closed_sprints(
     decision_pr: Callable[[Decision], int | None] = lambda _d: None,
     window_for: Callable[[Decision], SprintWindow | None] | None = None,
     max_audits: int = MAX_PER_SWEEP,
+    kpi_values_for: Callable[[Decision], Sequence[KpiValue]] | None = None,
 ) -> list[StoredAudit]:
     """Audit every closed, unaudited sprint among the newest ones. Never raises."""
     written: list[StoredAudit] = []
@@ -254,6 +315,7 @@ def audit_closed_sprints(
                 decision_id=str(d.id),
                 sprint_number=d.sprint_number,
                 closed_by=why,
+                kpi_changes=_kpi_changes_for(d, tasks, prs, kpi_values_for),
             )  # fmt: skip
         )
         run.note(f"{result.verdict}: " + " ".join(r.text for r in result.reasons))
