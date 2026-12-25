@@ -38,6 +38,7 @@ class GateInputs:
     owner_must_merge: bool
     freeze_active: bool | None = False
     scope_mismatch: bool | None = None  # None: no planned scope recorded yet
+    scope_detail: str | None = None  # why the scope gate failed (e.g. the NOT entry hit)
     budget_ok: bool | None = None  # None: unreadable, which fails the gate
     notifier_verified: bool | None = None  # None: not read (deferred)
     consent: str | None = None  # "none" | "active" | "expired" | "paused"; None: not read
@@ -108,7 +109,8 @@ def evaluate(i: GateInputs) -> Verdict:
     if i.scope_mismatch is None:
         gates.append(Gate("scope", True, "no planned scope recorded", deferred=True))
     else:
-        gates.append(Gate("scope", not i.scope_mismatch, "mismatch" if i.scope_mismatch else "ok"))
+        detail = "ok" if not i.scope_mismatch else (i.scope_detail or "mismatch")
+        gates.append(Gate("scope", not i.scope_mismatch, detail))
 
     # 4. CI succeeded
     gates.append(Gate("ci", i.ci_conclusion == "success", str(i.ci_conclusion or "unknown")))

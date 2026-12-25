@@ -14,9 +14,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from minions.activity import ActivityEntry
-from minions.autonomy.gates import Gate, GateInputs, Mode, evaluate
+from minions.autonomy.gates import HOLD_LABEL, Gate, GateInputs, Mode, evaluate
+from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
-from minions.autonomy.risk import scope_mismatch
+from minions.autonomy.risk import not_violations, scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
 from minions.settings.derive import ConsentRead
 
@@ -61,6 +62,14 @@ def shadow_pass(
     merges_today: Callable[[str], int | None] = lambda _p: None,
     daily_cap: Callable[[str], int] = lambda _p: 10,
     planned_files: Callable[[EngineerRunRecord], list[str] | None] = lambda _r: None,
+    # work-orders D6: the task's payload["work_order"] dict, sibling to
+    # planned_files. Its "files" are the planned scope when planned_files
+    # has none; its NOT fields are enforced below.
+    planned_work_order: Callable[[EngineerRunRecord], dict[str, Any] | None] = lambda _r: None,
+    # An ApiSurfaceDiff for the PR, when the caller has one. None (the
+    # default: the autonomy pass does not compute one) skips the
+    # not_symbols half — a symbol removal is never guessed.
+    api_diff: Callable[[EngineerRunRecord], Any | None] = lambda _r: None,
     act: Callable[[EngineerRunRecord, Any, Any, Any], str] | None = None,
     merge_permit: Callable[[EngineerRunRecord, str], Any] | None = None,
     # Beta design rule 4: a PR the gates leave for the owner, but that is
@@ -84,6 +93,27 @@ def shadow_pass(
                 pr = gh.get_pull_request(number)
                 files = _safe(gh.list_pull_request_files, number, per_page=100)
                 ci, _ = _safe(gh.get_pr_check_status, number) or (None, None)
+            planned = _safe(planned_files, rec)
+            order = _safe(planned_work_order, rec)
+            if planned is None and isinstance(order, dict):
+                order_files = order.get("files")
+                if isinstance(order_files, list) and order_files:
+                    planned = [str(f) for f in order_files]
+            diff = _safe(api_diff, rec)
+            violations = not_violations(
+                order if isinstance(order, dict) else None,
+                files,
+                removed=getattr(diff, "removed", None),
+            )
+            mismatch = scope_mismatch(planned, files)
+            if violations:
+                mismatch = True
+                # Same hold the assertion guard uses (#620): the
+                # needs-approval label + a comment naming the NOT entry.
+                # Skipped when the label is already on the PR, so a
+                # later pass does not comment again.
+                if HOLD_LABEL not in list(pr.labels or []):
+                    hold_pr(gh, number, violations)
             raw_consent = _safe(consent, rec.project)
             if isinstance(raw_consent, ConsentRead):
                 # Record the read state on the run record (D1): the stop,
@@ -111,7 +141,8 @@ def shadow_pass(
                     notify_failed=_safe(notify_failed, rec.project),
                     merges_today=_safe(merges_today, rec.project) if mode == "on" else None,
                     daily_cap=_safe(daily_cap, rec.project) or 10,
-                    scope_mismatch=scope_mismatch(_safe(planned_files, rec), files),
+                    scope_mismatch=mismatch,
+                    scope_detail="; ".join(violations) if violations else None,
                     extra_globs=extra_globs(rec.project),
                 )
             )
