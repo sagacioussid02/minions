@@ -3132,9 +3132,25 @@ def worker(
         # tenant's execute job runs. Before, nothing in the hosted path
         # dispatched a repair at all.
         from minions.crews.repair_lease import RepairLeaseStore
+
+        # Beta R6: the owner's answer to a merge ask is carried out first, so
+        # written feedback becomes a repair in this same pass.
+        from minions.questions.merge_answers import apply_merge_answers
         from minions.questions.rulings import apply_pr_rulings
         from minions.scheduled.fix_decision import queue_tenant_repairs
 
+        merge_answers = apply_merge_answers(
+            tenant_id=tenant,
+            records=runs.list_all(),
+            questions_store=make_question_store(QUESTIONS_PATH),
+            engineer_runs_store=runs,
+            open_github=lambda p: (
+                _open_github_client(by_name[p], required=False) if p in by_name else None
+            ),
+        )
+        for o in merge_answers:
+            if o.status != "skipped":
+                typer.echo(f"merge answer {o.project} #{o.pr_number}: {o.status} ({o.reason})")
         # Beta R6: an answered escalation is carried out before the repair
         # queue runs, so "another round" is picked up in the same pass.
         rulings = apply_pr_rulings(
