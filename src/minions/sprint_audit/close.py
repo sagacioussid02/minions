@@ -1,8 +1,10 @@
 """Close sprints and audit them (openspec sprint-audit task 3, design D5).
 
-A sprint closes when every task has merged, been cancelled or been blocked,
-or when a later sprint's plan for the same project is approved, whichever
-comes first. Each closed sprint is audited once. Only a project's two newest
+A sprint closes when every task has ended, when a later sprint's plan for
+the same project is approved, or — once the caller supplies the sprint's
+window (delivery-floor D1) — when that window ends, whichever comes first.
+Inside its window a blocked task does not end a sprint. Each closed sprint
+is audited once. Only a project's two newest
 sprints are considered, so turning the audit on does not re-judge history.
 
 The only I/O is GitHub reads (did a PR merge, which files it changed). A
@@ -30,6 +32,7 @@ from minions.sprint_audit.store import ClosedBy, SprintAuditStoreLike, StoredAud
 if TYPE_CHECKING:
     from minions.models.task import Task
     from minions.runs.api import RunHandle
+    from minions.sprints.window import SprintWindow
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +80,33 @@ def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
 
 
 def closed_by(
-    tasks: Sequence[Task], merged: Callable[[Task], bool | None], later_plan_approved: bool
+    tasks: Sequence[Task],
+    merged: Callable[[Task], bool | None],
+    later_plan_approved: bool,
+    *,
+    window_open: bool | None = None,
 ) -> ClosedBy | None:
-    if is_closable(tasks, merged):
+    """Why this sprint closed, or None while it is still running.
+
+    With no window (``window_open=None``, the legacy default) the reasons
+    are exactly the pre-timebox ones. With a window, a sprint whose tasks
+    all ended under the in-window rules is ``all_tasks_ended``; a later
+    approved plan still closes it as ``next_plan_approved``; and once the
+    window has ended a sprint in any other state closes as
+    ``window_ended``.
+    """
+    if window_open is None:
+        if is_closable(tasks, merged):
+            return "all_tasks_ended"
+        if later_plan_approved:
+            return "next_plan_approved"
+        return None
+    if is_closable(tasks, merged, window_open=True):
         return "all_tasks_ended"
     if later_plan_approved:
         return "next_plan_approved"
+    if window_open is False and tasks:
+        return "window_ended"
     return None
 
 
@@ -161,6 +185,7 @@ def audit_closed_sprints(
     audit_store: SprintAuditStoreLike,
     decision_store: Any | None = None,
     decision_pr: Callable[[Decision], int | None] = lambda _d: None,
+    window_for: Callable[[Decision], SprintWindow | None] | None = None,
     max_audits: int = MAX_PER_SWEEP,
 ) -> list[StoredAudit]:
     """Audit every closed, unaudited sprint among the newest ones. Never raises."""
@@ -192,7 +217,13 @@ def audit_closed_sprints(
             except Exception:  # noqa: BLE001
                 return None
 
-        why = closed_by(tasks, merged, c.later_plan_approved)
+        window = window_for(d) if window_for is not None else None
+        why = closed_by(
+            tasks,
+            merged,
+            c.later_plan_approved,
+            window_open=window.is_open() if window is not None else None,
+        )
         if why is None:
             continue
         run = _run(tenant, d)

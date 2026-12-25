@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from minions.sprint_audit.rules import RULES_VERSION, SprintAudit, Verdict
 
-ClosedBy = Literal["all_tasks_ended", "next_plan_approved"]
+ClosedBy = Literal["all_tasks_ended", "next_plan_approved", "window_ended"]
 
 
 class StoredAudit(BaseModel):

@@ -33,11 +33,41 @@ def run_id_for(decision_id: object) -> str:
     return f"sprint-close-{decision_id}"
 
 
-def is_closable(tasks: Sequence[Task], merged: Callable[[Task], bool | None]) -> bool:
-    """Every task is merged, cancelled or blocked (nothing left to wait for)."""
+def _superseded(task: Task) -> bool:
+    """A task a replan replaced (delivery-floor D4): its payload names the
+    replacement in ``replanned_by``."""
+    return bool(task.payload.get("replanned_by"))
+
+
+def is_closable(
+    tasks: Sequence[Task],
+    merged: Callable[[Task], bool | None],
+    *,
+    window_open: bool | None = None,
+) -> bool:
+    """Has this sprint ended?
+
+    With no window (``window_open=None``, the legacy default) the behaviour
+    is exactly what it was before the timebox: every task merged, cancelled
+    or blocked counts as ended.
+
+    While the window is still open (``window_open=True``), ``blocked`` does
+    NOT count as ended — a blocked order is work a replan may still replace.
+    Ended is only: done, cancelled, superseded by a replan
+    (``payload["replanned_by"]``), or in review with its PR merged.
+
+    Once the window has ended (``window_open=False``) the sprint is closable
+    whatever state its tasks are in.
+    """
     if not tasks:
         return False
+    if window_open is False:
+        return True
     for t in tasks:
+        if window_open is True and _superseded(t):
+            continue
+        if window_open is True and t.status == "blocked":
+            return False
         if t.status in _ENDED:
             continue
         if t.status == "review" and t.pr_number is not None and merged(t) is True:
@@ -85,8 +115,9 @@ def build_summary(
                     "reason": str(reason) if reason else "blocked; no reason was recorded",
                 }
             )
-        else:  # cancelled
-            slipped.append({"title": title, "reason": "cancelled"})
+        else:  # cancelled, or still open when the window ended the sprint
+            reason = "cancelled" if t.status == "cancelled" else t.status
+            slipped.append({"title": title, "reason": reason})
 
     n = decision.sprint_number
     nxt = settings_for(n, extended=extended) if isinstance(n, int) else None
@@ -141,11 +172,16 @@ def close_if_done(
     merged: Callable[[Task], bool | None],
     *,
     extended: bool = False,
+    window_open: bool | None = None,
     write: Callable[[ActivityEntry], None] = activity.append,
     read: Callable[[], list[ActivityEntry]] | None = None,
 ) -> dict[str, Any] | None:
-    """Write the summary once the sprint has ended; None when not ready or already written."""
-    if not is_closable(tasks, merged):
+    """Write the summary once the sprint has ended; None when not ready or already written.
+
+    ``window_open`` is forwarded to :func:`is_closable`; leaving it unset
+    keeps the pre-timebox behaviour.
+    """
+    if not is_closable(tasks, merged, window_open=window_open):
         return None
     log = (
         read()
