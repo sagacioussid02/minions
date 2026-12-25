@@ -913,3 +913,85 @@ def test_engineer_skip_outcome_carries_the_classified_code(tmp_path: Path) -> No
     assert outcome.status == "skipped"
     assert outcome.reason_code == "guardrail_claims"
     assert report.skips_by_reason() == {"guardrail_claims": 1}
+
+
+def test_held_in_place_repair_closes_the_attempt_and_asks_no_one(tmp_path: Path) -> None:
+    """A repair whose checks were red pushed nothing (beta design rule 2).
+    The fix decision is closed so the repair loop can try again under its
+    cap; it is not left APPROVED (which read as "repair queued" forever),
+    re-run every sweep, or turned into an owner question."""
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    questions = QuestionStore(tmp_path / "q.json")
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    project = list(manifests.keys())[0]
+    fix = _decision(project, summary="Fix changes requested on PR #99")
+    fix.__pydantic_extra__["existing_pr_number"] = 99  # type: ignore[index]
+    fix.__pydantic_extra__["existing_pr_branch"] = "minions/eng/some-feature"  # type: ignore[index]
+    store.save(fix)
+
+    def runner(decision: Decision, manifest: Any, **kw: Any) -> EngineerResult:
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="preflight failed on step 'test' after 1 correction attempts",
+            skip_reason_code="preflight_failed",
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+        questions_store=questions,
+    )
+
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status == DecisionStatus.EXECUTED
+    held = runs.get(str(fix.id))
+    assert held is not None and held.skipped is True
+    assert questions.list_all() == []
+    assert [o.reason_code for o in report.outcomes] == ["preflight_failed"]
+
+
+def test_execute_assigns_the_backlog_before_it_dispatches(tmp_path: Path) -> None:
+    """Beta design rule 5: an unassigned task becomes queued in the same pass
+    that dispatches, instead of waiting for a cron the hosted path never runs."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _decision("Demo")
+    store.save(decision)
+    waiting = _task(decision, "Add the changelog")
+    waiting.owner_agent_id = None
+    waiting.owner_display_name = None
+    waiting.status = "unassigned"
+    tasks.save(waiting)
+
+    ran: list[str] = []
+
+    def runner(d: Decision, manifest: Any, **kw: Any) -> EngineerResult:
+        ran.append(kw["task"].title if kw.get("task") else "")
+        return EngineerResult(decision_id=str(d.id), pr_url="https://x/pull/1", dry_run=False)
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+        assign_backlog=True,
+        max_runs=1,
+    )
+
+    assert ran == ["Add the changelog"]
+    assert tasks.get(waiting.id).status != "unassigned"  # type: ignore[union-attr]

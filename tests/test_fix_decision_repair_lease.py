@@ -373,10 +373,12 @@ def test_second_request_during_active_lease_files_nothing(tmp_path: Path) -> Non
 # --- the cap -------------------------------------------------------------------
 
 
-def test_third_changes_requested_review_escalates_to_owner(tmp_path: Path) -> None:
-    """MAX_REVIEW_ROUNDS_PER_PR = 2 rounds are consumed; the third
-    changes-requested review dispatches nothing and escalates."""
-    runs, decisions, questions, leases, rec = _stores(tmp_path, _record(review_round=2))
+def test_two_repair_attempts_escalate_to_owner(tmp_path: Path) -> None:
+    """Two repair attempts are the cap: the next changes-requested review
+    dispatches nothing and escalates."""
+    runs, decisions, questions, leases, rec = _stores(
+        tmp_path, _record(review_round=2, followup_attempts=2)
+    )
     gh = _FakeGH()
     outcome = _dispatch(
         runs=runs, decisions=decisions, questions=questions, leases=leases, rec=rec, gh=gh
@@ -386,8 +388,20 @@ def test_third_changes_requested_review_escalates_to_owner(tmp_path: Path) -> No
     assert _fix_decisions(decisions) == []
     assert len(questions.list_all()) == 1
     q = questions.list_all()[0]
-    assert "Review rounds used: 2/2" in (q.context or "")
+    assert "Repair attempts used: 2/2" in (q.context or "")
     assert leases.active("minionsy/ts-tally", 3, now=T0) is None
+    assert rec.escalated_at_head == "head-1"  # the ruling is pinned to this head
+
+
+def test_review_passes_alone_do_not_end_the_fix_loop(tmp_path: Path) -> None:
+    """wordtally #5: review_round reached 2 after ONE repair, because review
+    passes also bump it. Only repair attempts count toward the cap."""
+    runs, decisions, questions, leases, rec = _stores(
+        tmp_path, _record(review_round=2, followup_attempts=1)
+    )
+    outcome = _dispatch(runs=runs, decisions=decisions, questions=questions, leases=leases, rec=rec)
+    assert outcome.status == "dispatched"
+    assert len(_fix_decisions(decisions)) == 1
 
 
 def test_retry_cap_also_ends_the_fix_loop(tmp_path: Path) -> None:

@@ -58,6 +58,8 @@ NO_ALLOWED_CHANGES = "no_allowed_changes"
 GUARDRAIL_CLAIMS = "guardrail_claims"
 PREFLIGHT_FAILED = "preflight_failed"
 GUARDRAIL_PUBLIC_API = "guardrail_public_api"
+# Beta design rule 3: an update to a file the model never read whole.
+UNREAD_FILE = "unread_file"
 TARGET_BRANCH_MISSING = "target_branch_missing"
 BRANCH_HAS_OPERATOR_COMMITS = "branch_has_operator_commits"
 HELD_FOR_HUMAN = "held_for_human"
@@ -93,6 +95,7 @@ SkipReasonCode = Literal[
     "guardrail_claims",
     "preflight_failed",
     "guardrail_public_api",
+    "unread_file",
     "target_branch_missing",
     "branch_has_operator_commits",
     "held_for_human",
@@ -117,6 +120,7 @@ _PROSE_CODES: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"file allowlist rejected|claim-check retry produced files outside"),
         GUARDRAIL_ALLOWLIST,
     ),
+    (re.compile(r"without reading it whole|hadn't read whole"), UNREAD_FILE),
     (re.compile(r"claim check|claim-check"), GUARDRAIL_CLAIMS),
     (re.compile(r"public[- ]api|api guard", re.IGNORECASE), GUARDRAIL_PUBLIC_API),
     (re.compile(r"preflight", re.IGNORECASE), PREFLIGHT_FAILED),
@@ -245,6 +249,7 @@ __all__ = [
     "ENGINEER_SKIPPED",
     "GUARDRAIL_ALLOWLIST",
     "GUARDRAIL_CLAIMS",
+    "UNREAD_FILE",
     "GUARDRAIL_PUBLIC_API",
     "HELD_FOR_HUMAN",
     "NO_ALLOWED_CHANGES",

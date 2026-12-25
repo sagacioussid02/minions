@@ -43,19 +43,29 @@ class TenantSweepReport(BaseModel):
 def list_tenant_projects(tenant_id: str | None = None) -> dict[str, list[str]]:
     """``{tenant_id: [project, ...]}`` from ``tenant_projects``.
 
-    Limited to ``tenant_id`` when given. The founder's projects live on disk,
-    not in this table, so the founder never appears here.
+    Limited to ``tenant_id`` when given. The founder's projects are in this
+    table too (``founder_projects`` backfill), but the org repo's fleet runs
+    them until the worker owns the founder (``MINIONS_FOUNDER_ON_WORKER``),
+    so they are left out until then: two fleets must never claim the same
+    decision.
     """
+    from minions.tenants import founder_on_worker
+
+    include_founder = founder_on_worker()
     with connect() as conn, conn.cursor() as cur:
         if tenant_id is None:
             cur.execute(
-                "SELECT tenant_id, project FROM tenant_projects ORDER BY tenant_id, project"
+                "SELECT tp.tenant_id, tp.project FROM tenant_projects tp "
+                "JOIN tenants t ON t.tenant_id = tp.tenant_id "
+                "WHERE NOT t.founder OR %s ORDER BY tp.tenant_id, tp.project",
+                (include_founder,),
             )
         else:
             cur.execute(
-                "SELECT tenant_id, project FROM tenant_projects WHERE tenant_id = %s "
-                "ORDER BY project",
-                (tenant_id,),
+                "SELECT tp.tenant_id, tp.project FROM tenant_projects tp "
+                "JOIN tenants t ON t.tenant_id = tp.tenant_id "
+                "WHERE tp.tenant_id = %s AND (NOT t.founder OR %s) ORDER BY tp.project",
+                (tenant_id, include_founder),
             )
         rows = cur.fetchall()
     out: dict[str, list[str]] = {}

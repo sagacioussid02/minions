@@ -94,6 +94,9 @@ jobs:
           # The founder's own workspace: its questions go to the operator
           # address above, every other workspace's to its own owner.
           MINIONS_FOUNDER_TENANT_ID: ${{ secrets.MINIONS_FOUNDER_TENANT_ID }}
+          # One fleet per database (beta design rule 1): "1" once the org
+          # repo's schedules are off, and the tenant worker runs the founder.
+          MINIONS_FOUNDER_ON_WORKER: ${{ vars.MINIONS_FOUNDER_ON_WORKER }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}
