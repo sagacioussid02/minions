@@ -175,7 +175,7 @@ function succeededJob(overrides = {}) {
   };
 }
 
-test("R6: the panel header shows the queue counts, and the list is labelled recent", () => {
+test("R6: the panel header shows the queue counts, and the list says it holds active jobs and recent history", () => {
   const html = renderToStaticMarkup(
     React.createElement(panel.JobsPanel, {
       jobs: [succeededJob()],
@@ -186,7 +186,8 @@ test("R6: the panel header shows the queue counts, and the list is labelled rece
   assert.match(html, /All 99/, "the header counts the whole queue, not the one-row window");
   assert.match(html, /Succeeded 42/);
   assert.match(html, /Failed 3/);
-  assert.match(html, />recent</, "the list itself is labelled recent");
+  // #607: the list holds every active job plus recent history, and says so.
+  assert.match(html, />active \+ recent history</, "the list says what it holds");
 });
 
 test("R6: without queue counts the panel falls back to counting the list", () => {
