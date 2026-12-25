@@ -1337,6 +1337,7 @@ def _close_launch_sprints(
     """
     from minions.launch.close import close_if_done
     from minions.launch.mode import LAUNCH_SPRINTS, launch_flag_on
+    from minions.sprints.window import effective_cadence_hours, sprint_window
 
     if not launch_flag_on():
         return 0
@@ -1358,11 +1359,13 @@ def _close_launch_sprints(
         merged, close = _merged_lookup(manifest, open_github_client)
         try:
             tasks = task_store.list_by_decision(d.id)
+            window = sprint_window(d, effective_cadence_hours(manifest))
             payload = close_if_done(
                 d,
                 tasks,
                 merged,
                 extended=manifest.launch_extended,
+                window_open=window.is_open(),
                 read=_ledger_reader(d),
             )
             for t in tasks:
@@ -1388,6 +1391,7 @@ def _audit_sprints(
     """Audit sprints that have closed (openspec sprint-audit). Never raises."""
     from minions.sprint_audit.close import audit_closed_sprints
     from minions.sprint_audit.store_factory import make_sprint_audit_store
+    from minions.sprints.window import SprintWindow, effective_cadence_hours, sprint_window
 
     clients: dict[tuple[str | None, str], GitHubClient | None] = {}
 
@@ -1405,6 +1409,12 @@ def _audit_sprints(
         run = engineer_runs_store.get(str(d.id))
         return run.pr_number if run is not None else None
 
+    def window_for(d: Decision) -> SprintWindow | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return sprint_window(d, effective_cadence_hours(manifest))
+
     try:
         return len(
             audit_closed_sprints(
@@ -1414,6 +1424,7 @@ def _audit_sprints(
                 audit_store=make_sprint_audit_store(),
                 decision_store=store,
                 decision_pr=decision_pr,
+                window_for=window_for,
             )
         )
     finally:
