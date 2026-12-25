@@ -526,6 +526,7 @@ def run_execute_approved(
     war_room_store: WarRoomStoreLike | None = None,
     questions_store: QuestionStoreLike | None = None,
     alert_operator: Callable[[str, str], None] | None = None,
+    assign_backlog: bool = False,
 ) -> ExecuteApprovedReport:
     """Iterate approved Decisions and run the engineer crew on each.
 
@@ -578,6 +579,16 @@ def run_execute_approved(
     # lookup would let one tenant's approved decision execute against the
     # other tenant's manifest/repo.
     manifests_by_key = {(m.tenant_id, m.name): m for m in manifests.values()}
+    if assign_backlog and task_store is not None and not dry_run:
+        # Beta design rule 5: assignment happens where dispatch happens.
+        # Unassigned tasks used to wait for the assign-backlog cron, which
+        # does not run on the hosted path, so they never became queued.
+        from minions.scheduled.assign_backlog_tasks import run_assign_backlog_tasks
+
+        with suppress(Exception):
+            run_assign_backlog_tasks(
+                task_store=task_store, projects={m.name for m in manifests.values()}
+            )
     approved = store.list_by_status(DecisionStatus.APPROVED)
     if only_expedited:
         approved = [d for d in approved if d.expedited]
@@ -987,6 +998,48 @@ def run_execute_approved(
                         project=decision.project,
                         status="error",
                         reason=why,
+                    )
+                )
+                continue
+
+            if result.skipped and existing_pr_number is not None and not dry_run:
+                # An in-place repair the engineer held back (its checks were
+                # red on the PR head, the branch moved, ...): nothing was
+                # pushed. Close this attempt so the repair loop can try again
+                # under its attempt cap, or escalate at the cap. Left
+                # APPROVED, the PR's trigger would read "repair is queued"
+                # forever and nothing would move.
+                from minions.scheduled.fix_decision import note_repair_held
+
+                with suppress(Exception):
+                    held_run = engineer_runs_store.save(
+                        result,
+                        project=manifest.name,
+                        tenant_id=manifest.tenant_id,
+                        repo=manifest.source.repo,
+                    )
+                    note_repair_held(
+                        engineer_runs_store, repair=held_run, pr_number=existing_pr_number
+                    )
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.status = DecisionStatus.EXECUTED
+                    with suppress(Exception):
+                        store.save(persisted)
+                if task_run is not None:
+                    task_run.fail(
+                        "engineer",
+                        "work",
+                        (result.skip_reason or "repair held back")[:300],
+                    )
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=result.skip_reason or "repair held back; nothing pushed",
+                        reason_code=classify_engineer_skip(result),
+                        reason_detail=result.skip_reason,
                     )
                 )
                 continue

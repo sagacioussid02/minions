@@ -98,14 +98,18 @@ def test_cadence_bounds_are_inclusive(hours: int) -> None:
     ("raw", "expected"),
     [
         ({}, 168),
-        ({"planning_cadence_hours": 1}, 1),
+        # Beta design rule 5: rituals run at most daily (minionsy had 1).
+        ({"planning_cadence_hours": 1}, 24),
+        ({"scrum_cadence_hours": 1}, 24),
+        ({"planning_cadence_hours": 30}, 30),
         ({"planning_cadence_hours": 0}, 168),
         ({"planning_cadence_hours": "abc"}, 168),
         ({"planning_cadence_hours": 9999}, 168),
     ],
 )
 def test_the_loader_falls_back_on_bad_stored_values(raw: dict[str, Any], expected: int) -> None:
-    assert cadence_hours(raw, "planning_cadence_hours") == expected
+    name = next(iter(raw), "planning_cadence_hours")
+    assert cadence_hours(raw, name) == expected
 
 
 # ---- recurrence ------------------------------------------------------------

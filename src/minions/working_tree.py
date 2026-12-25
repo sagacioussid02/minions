@@ -44,6 +44,7 @@ def resolve_working_tree(
     *,
     cache_dir: Path,
     token: str | None = None,
+    ref: str | None = None,
 ) -> Path:
     """Return a real local directory for ``manifest``'s working tree.
 
@@ -56,6 +57,11 @@ def resolve_working_tree(
     tenant manifests get their GitHub App installation token, the rest get
     the operator chain (env var → AWS Secrets Manager → ``gh auth token``).
     Public-repo clones still work when no token is available.
+
+    ``ref`` checks out another branch (detached) after the default branch
+    is fetched: an in-place repair verifies its patches against the PR's
+    own head, never against the default branch. Only for clones, so a
+    ``source.path`` working tree is never moved off its branch.
     """
     src = manifest.source
 
@@ -91,11 +97,22 @@ def resolve_working_tree(
         # every later fetch authenticates with a dead token and 403s
         # forever. Re-point origin at the freshly built URL first.
         _run(["git", "-C", str(target), "remote", "set-url", "origin", url], check=False)
-        _run(["git", "-C", str(target), "fetch", "--depth=1", "origin", branch])
-        _run(["git", "-C", str(target), "reset", "--hard", f"origin/{branch}"])
-        # In case the default branch changed name upstream, point HEAD at the
-        # newly-fetched ref so further `git log` calls work.
-        _run(["git", "-C", str(target), "checkout", branch], check=False)
+        # The original single-branch clone tracks only its original branch.
+        # Explicitly fetch the requested remote ref, including after a default
+        # branch change, and reset that local branch to the fetched commit.
+        remote_ref = f"refs/remotes/origin/{branch}"
+        _run(
+            [
+                "git",
+                "-C",
+                str(target),
+                "fetch",
+                "--depth=1",
+                "origin",
+                f"+refs/heads/{branch}:{remote_ref}",
+            ]
+        )
+        _run(["git", "-C", str(target), "checkout", "--force", "-B", branch, remote_ref])
     else:
         _run(
             [
@@ -109,6 +126,13 @@ def resolve_working_tree(
                 str(target),
             ]
         )
+
+    if ref and ref != branch:
+        _run(["git", "-C", str(target), "fetch", "--depth=1", "origin", ref])
+        _run(["git", "-C", str(target), "checkout", "--detach", "--force", "FETCH_HEAD"])
+        # Files an earlier preflight wrote are untracked; drop them so the
+        # checkout is the PR head and nothing else (ignored caches stay).
+        _run(["git", "-C", str(target), "clean", "-fd"], check=False)
 
     return target
 

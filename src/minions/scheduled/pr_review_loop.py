@@ -153,6 +153,7 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
         pr_files = _LLM_CONTEXT.get((record.decision_id, "files"), [])
         prior_comments = _LLM_CONTEXT.get((record.decision_id, "comments"), [])
         repo_files = _LLM_CONTEXT.get((record.decision_id, "repo_files"))
+        doc_violations = _LLM_CONTEXT.get((record.decision_id, "doc_violations")) or []
         return run_pr_review(
             role=reviewer.role,
             decision=decision,
@@ -164,9 +165,45 @@ def _make_llm_review_builder(api_key: str | None) -> ReviewBuilder:
             ci_details_url=details_url,
             repo_files=repo_files,
             api_key=api_key,
+            extra_violations=doc_violations,
         )
 
     return _builder
+
+
+def _doc_example_check(github: Any, record: EngineerRunRecord) -> list[str]:
+    """Doc-example import violations at the PR's head (beta R7)."""
+    from dataclasses import dataclass
+
+    from minions.crews.doc_examples import doc_example_violations
+
+    branch = record.branch_name
+    if not branch:
+        return []
+    files = _LLM_CONTEXT.get((record.decision_id, "files")) or []
+    doc_paths = [
+        str(f.get("filename"))
+        for f in files
+        if str(f.get("filename", "")).lower().endswith((".md", ".mdx", ".rst", ".markdown"))
+        and f.get("status") != "removed"
+    ]
+    if not doc_paths:
+        return []
+
+    def read(path: str) -> str | None:
+        try:
+            text = github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
+            return None
+        return text if isinstance(text, str) else None
+
+    @dataclass
+    class _Doc:
+        path: str
+        content: str
+
+    docs = [_Doc(p, c) for p in doc_paths if (c := read(p)) is not None]
+    return doc_example_violations(docs, read)
 
 
 # Per-sweep cache populated inside ``run_pr_review_loop`` before each
@@ -1045,6 +1082,13 @@ def run_pr_review_loop(
                 with suppress(Exception):
                     _LLM_CONTEXT[(record.decision_id, "repo_files")] = github.list_files(
                         branch=github.get_default_branch()
+                    )
+                # Beta R7 (ts-tally #4): doc examples may only import what the
+                # project exports at the PR head. Deterministic, so a reviewer
+                # can't approve past it.
+                with suppress(Exception):
+                    _LLM_CONTEXT[(record.decision_id, "doc_violations")] = _doc_example_check(
+                        github, record
                     )
 
                 comments_posted = 0
