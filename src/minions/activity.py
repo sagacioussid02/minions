@@ -167,6 +167,9 @@ Event = Literal[
     # it no longer holds, and the one nudge when an undecided one has aged.
     "proposal_withdrawn",
     "proposal_aged",
+    # work-orders-plan-gate task 7: a merged work order's check failed — or
+    # could not be verified — when re-run on main by the post-deploy sweep.
+    "work_order_check_failed",
 ]
 
 
