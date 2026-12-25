@@ -4389,8 +4389,10 @@ def cron_post_deploy_verify(
     N <img src> URLs on the home page. On any failure files a
     risk=high revert Decision (deduped per sha).
     """
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
     from minions.deployments.store_factory import make_deployment_store
     from minions.scheduled.post_deploy_verify import run_post_deploy_verify
+    from minions.tasks.store_factory import make_task_store
 
     report = run_post_deploy_verify(
         projects_dir=PROJECTS_DIR,
@@ -4400,6 +4402,10 @@ def cron_post_deploy_verify(
         open_github_client=_open_github_client,
         dry_run=dry_run,
         projects=[project] if project else None,
+        # work-orders-plan-gate task 7: re-run merged work orders' checks
+        # on main (skipped by the sweep itself on dry runs).
+        runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+        task_store=make_task_store(TASKS_PATH),
     )
     rprint(
         f"\n[bold]Post-deploy verify[/bold] — "

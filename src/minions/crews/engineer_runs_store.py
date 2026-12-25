@@ -233,6 +233,19 @@ class EngineerRunRecord(BaseModel):
     # sweep, used to phrase the next prompt + the operator handoff.
     last_failure_kind: str | None = None  # "ci_failure" | "merge_conflict" | None
 
+    # work-orders-plan-gate task 7: the post-merge re-evaluation of the
+    # run's work-order checks on main, written by the post-deploy sweep.
+    # ``work_order_check_results`` holds the rendered per-check lines from
+    # the latest evaluation; ``work_order_checked_key`` is
+    # "<merge_sha>:pass" / "<merge_sha>:failed" once an evaluation reached
+    # a terminal verdict for that merge (a pending evaluation — checks
+    # unknown, no main test record yet — leaves it unset so the next
+    # sweep re-checks). ``work_order_failure_decision_id`` is the first
+    # owner-visible failure Decision filed for this run, when one was.
+    work_order_check_results: list[str] = Field(default_factory=list)
+    work_order_checked_key: str | None = None
+    work_order_failure_decision_id: str | None = None
+
 
 def check_pr_url(result: EngineerResult, *, project: str, repo: str | None) -> str | None:
     """Flag a saved run whose PR URL isn't on the project's repo (#169).
