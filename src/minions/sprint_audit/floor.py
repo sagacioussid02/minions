@@ -32,7 +32,8 @@ every sprint that closes and every in-window sprint gets one
 per sprint + verdict + counts, so an unchanged floor writes nothing
 twice but changed counts always write a fresh record). A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
-(D3); only the owner's own affirmative answer to it waives the floor.
+(D3); only the owner's own explicit ``Waive`` choice on it waives the
+floor — free text alone never does (``questions/floor_waiver.py``).
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from minions.activity import ActivityEntry
 from minions.models.decision import DecisionStatus
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.questions.ask import ask, blocks_decision
+from minions.questions.floor_waiver import parse_floor_waiver_answer, waiver_choice
 from minions.questions.merge_ask import ready_for_owner
 from minions.questions.sprint_review import already_filed, review_question, shipped_orders
 from minions.sprint_audit.close import candidates
@@ -170,38 +172,27 @@ def merge_ask_delivered(
     return False
 
 
-_NEGATED_WAIVE = re.compile(
-    r"\b(?:not|no|never|don'?t|do not|won'?t)\b[^.]{0,40}\bwaiv", re.IGNORECASE
-)
-_AFFIRM = re.compile(
-    r"\b(?:waive|waived|waiving|yes|approve|approved|grant|granted|ok|okay)\b", re.IGNORECASE
-)
-
-
 def answer_waives(answer: str | None) -> bool:
     """Whether an owner's answer grants the waiver.
 
-    Affirmative words grant; a negated waiver ("do not waive") never does,
-    however many affirmative words surround it. Anything unclear does not
-    waive — the verdict stays below_floor and the owner can answer again
-    in plain words."""
-    text = (answer or "").strip()
-    if not text:
-        return False
-    if _NEGATED_WAIVE.search(text):
-        return False
-    if text.lower().startswith("no"):
-        return False
-    return bool(_AFFIRM.search(text))
+    Only the explicit ``Waive`` choice grants it (see
+    ``questions/floor_waiver.py``): the answer must start with that
+    option. A "yes" or "ok" anywhere in free text — "Yes, have them
+    redo FormatMoney first" — is an instruction to do other work, not
+    a waiver, and never waives."""
+    return parse_floor_waiver_answer(answer)["choice"] == "waive"
 
 
 def waiver_reason(questions: Iterable[QuestionRecord], decision_id: object) -> str | None:
     """The owner's waiver reason for this sprint, or None when not waived.
 
-    A waiver exists only as the owner's own affirmative answer to the
-    sprint's ``floor_waiver`` question: status ANSWERED (a PO judgment
-    lands as DECIDED instead) and ``answered_by`` the owner. The reason
-    carried is the owner's answer text."""
+    A waiver exists only as the owner's own answer to the sprint's
+    ``floor_waiver`` question: status ANSWERED (a PO judgment lands as
+    DECIDED instead) and ``answered_by`` the owner, carrying the
+    explicit ``Waive`` choice (the pinned approval revision parsed at
+    answer time, or the same strict parse of the answer text). The
+    reason carried is the reason field after the choice — falling back
+    to the full answer text when the owner gave no separate reason."""
     for q in questions:
         if q.kind != FLOOR_WAIVER:
             continue
@@ -211,8 +202,9 @@ def waiver_reason(questions: Iterable[QuestionRecord], decision_id: object) -> s
             continue
         if (q.answered_by or "") not in OWNER_ANSWERED_BY:
             continue
-        if answer_waives(q.answer):
-            return (q.answer or "").strip()[:500]
+        choice = waiver_choice(q)
+        if choice["choice"] == "waive":
+            return (choice["reason"] or (q.answer or "").strip())[:500]
     return None
 
 
@@ -346,8 +338,10 @@ def waiver_question(
             f"{basis_count} {unit} of a target of {result.target} "
             f"({result.crew_ready} ready, {result.merged} merged, "
             f"{result.waiting_on_owner} waiting on you). "
-            "Waive the floor for this sprint? Reply with a reason to waive, "
-            "or tell the crew what to do instead."
+            "Waive the floor for this sprint? Answer with one explicit choice: "
+            "'Waive: <reason>' to waive it, or 'Don't waive: <what the crew "
+            "should do instead>' to keep it. An answer that does not start "
+            "with one of those choices does not waive the floor."
         ),
         why=(
             "Every sprint must deliver at least its floor, so a shortfall is "

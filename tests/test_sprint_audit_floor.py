@@ -165,7 +165,7 @@ def waiver_q(d: Decision, **kw: Any) -> QuestionRecord:
         "kind": "floor_waiver",
         "related_decision_id": d.id,
         "status": QuestionStatus.ANSWERED,
-        "answer": "Waive it — the owner was away that week.",
+        "answer": "Waive: the owner was away that week.",
         "answered_by": "operator",
         "answered_at": NOW,
     }
@@ -175,7 +175,7 @@ def waiver_q(d: Decision, **kw: Any) -> QuestionRecord:
 
 def test_waiver_only_from_the_owners_affirmative_answer() -> None:
     d = decision(2)
-    assert waiver_reason([waiver_q(d)], d.id) == "Waive it — the owner was away that week."
+    assert waiver_reason([waiver_q(d)], d.id) == "the owner was away that week."
     # A PO-judged answer is DECIDED with the PO as answered_by: never a waiver.
     assert waiver_reason([waiver_q(d, answered_by="product_owner")], d.id) is None
     assert (
@@ -193,12 +193,94 @@ def test_waiver_only_from_the_owners_affirmative_answer() -> None:
 
 
 def test_answer_waives_parsing() -> None:
-    assert answer_waives("Waive it, reason: holidays")
-    assert answer_waives("yes, waive")
+    # Only the explicit Waive choice, at the start of the answer, waives.
+    assert answer_waives("Waive: holidays")
+    assert answer_waives("Waive — holidays")
+    assert not answer_waives("yes, waive")
     assert not answer_waives("Do not waive")
+    assert not answer_waives("Don't waive: replan it")
     assert not answer_waives("No")
     assert not answer_waives("")
     assert not answer_waives(None)
+
+
+def test_waiver_free_text_instructions_never_waive() -> None:
+    # Red-team hole 4: answers the old question wording invited — a
+    # "yes"/"ok" plus an instruction to do other work — waived by accident.
+    d = decision(2)
+    for text in (
+        "Yes, have them redo FormatMoney first",
+        "ok but replan the CI item",
+        "Yes",
+        "ok",
+        "Approved, ship the rest instead",
+    ):
+        assert not answer_waives(text), text
+        assert waiver_reason([waiver_q(d, answer=text)], d.id) is None, text
+    t = task(d, 7)
+    r = compute(
+        [t],
+        [SprintPR(7, False, CODE, str(t.id))],
+        {},
+        questions=[waiver_q(d, answer="Yes, have them redo FormatMoney first")],
+        decision=d,
+    )
+    assert r.verdict == "below_floor" and r.waiver_reason is None
+
+
+def test_waiver_explicit_choices() -> None:
+    d = decision(2)
+    # Explicit Waive with a reason waives; the reason is the separate field.
+    q = waiver_q(d, answer="Waive: the owner was away that week.")
+    assert waiver_reason([q], d.id) == "the owner was away that week."
+    # Explicit Don't waive does not, whatever follows it.
+    q = waiver_q(d, answer="Don't waive: replan the CI item instead.")
+    assert waiver_reason([q], d.id) is None
+    q = waiver_q(d, answer="Do not waive — ship it next sprint.")
+    assert waiver_reason([q], d.id) is None
+
+
+def test_waiver_pinned_revision_wins_over_free_text() -> None:
+    # The choice parsed at answer time (approval_revision) is what the
+    # floor reads; the raw answer text alone is never re-interpreted.
+    d = decision(2)
+    q = waiver_q(
+        d,
+        answer="redo FormatMoney first",
+        approval_revision={"choice": "waive", "reason": "owner away"},
+    )
+    assert waiver_reason([q], d.id) == "owner away"
+    q = waiver_q(
+        d,
+        answer="Waive: holidays",
+        approval_revision={"choice": "dont_waive", "reason": "replan instead"},
+    )
+    assert waiver_reason([q], d.id) is None
+
+
+def test_answer_question_pins_the_floor_waiver_choice(tmp_path: Any) -> None:
+    # answer_question parses a floor_waiver answer ONCE into the pinned
+    # approval_revision shape, exactly as it does for sprint_review.
+    from minions.questions.service import answer_question
+    from minions.questions.store import QuestionStore
+
+    store = QuestionStore(tmp_path / "questions.json")
+    d = decision(2)
+    q = waiver_q(d, status=QuestionStatus.OPEN, answer=None, answered_by=None, answered_at=None)
+    store.save(q)
+    answered = answer_question(
+        q.id, store=store, answer="Yes, have them redo FormatMoney first", answered_by="operator"
+    )
+    assert answered.approval_revision == {"choice": None, "reason": ""}
+    assert waiver_reason([answered], d.id) is None
+
+    q2 = waiver_q(d, status=QuestionStatus.OPEN, answer=None, answered_by=None, answered_at=None)
+    store.save(q2)
+    answered2 = answer_question(
+        q2.id, store=store, answer="Waive: owner was away", answered_by="operator"
+    )
+    assert answered2.approval_revision == {"choice": "waive", "reason": "owner was away"}
+    assert waiver_reason([answered2], d.id) == "owner was away"
 
 
 def test_work_order_checks_pass_reads_the_run_record() -> None:
