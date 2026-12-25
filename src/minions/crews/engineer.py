@@ -1586,7 +1586,7 @@ def _held_assertions(
     review_pr: int | None,
 ) -> list[str]:
     """Rule 2: existing assertions this change drops without being asked."""
-    from minions.crews.assertion_guard import assertion_changes, may_change_tests
+    from minions.crews.assertion_guard import combined_findings, may_change_tests
 
     feedback = ""
     if review_pr is not None:
@@ -1601,7 +1601,7 @@ def _held_assertions(
         return None
 
     try:
-        return assertion_changes(((f.path, f.content) for f in files), read_base)
+        return combined_findings(((f.path, f.content) for f in files), read_base)
     except Exception:  # noqa: BLE001 - an unreadable base never blocks the run
         logger.warning("assertion check failed", exc_info=True)
         return []
