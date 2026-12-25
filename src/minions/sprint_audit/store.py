@@ -33,6 +33,11 @@ class StoredAudit(BaseModel):
     verdict: Verdict
     reasons: list[dict[str, Any]]
     prs: list[dict[str, Any]]
+    # delivery-floor-owner-feedback D7: per KPI named by a shipped order,
+    # {"kpi", "start", "start_day", "latest", "latest_day"} — the value at
+    # window start and the latest value. Empty for audits before this
+    # change and for sprints whose shipped orders named no KPI.
+    kpi_changes: list[dict[str, Any]] = Field(default_factory=list)
     closed_by: ClosedBy
     rules_version: str = RULES_VERSION
     created_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
@@ -48,6 +53,7 @@ class StoredAudit(BaseModel):
         sprint_number: int | None,
         closed_by: ClosedBy,
         now: datetime | None = None,
+        kpi_changes: list[dict[str, Any]] | None = None,
     ) -> StoredAudit:
         return cls(
             tenant_id=tenant_id,
@@ -57,6 +63,7 @@ class StoredAudit(BaseModel):
             verdict=audit.verdict,
             reasons=[{**asdict(r), "prs": list(r.prs)} for r in audit.reasons],
             prs=[{**asdict(p), "classes": list(p.classes)} for p in audit.prs],
+            kpi_changes=list(kpi_changes or []),
             closed_by=closed_by,
             created_at=now or datetime.now(tz=UTC),
         )
