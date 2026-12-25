@@ -146,6 +146,11 @@ class EngineerRunRecord(BaseModel):
     # (task 6) reads these; missing counts are a no-op there.
     suite_counts_base: SuiteCounts | None = None
     suite_counts_head: SuiteCounts | None = None
+    # pr-claims-verification task 6 (D6): the head SHA those counts were
+    # measured on. The merge recheck trusts the counts only when this
+    # equals the SHA being merged; None (runs that predate the field)
+    # or a mismatch makes the counts read as missing there.
+    tested_sha: str | None = None
     # engineer-loop D1: the self-verification of the PR at this head SHA.
     verified_head_sha: str | None = None
     verification_ok: bool | None = None
@@ -330,6 +335,7 @@ class EngineerRunStore:
             preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
             suite_counts_base=getattr(result, "suite_counts_base", None),
             suite_counts_head=getattr(result, "suite_counts_head", None),
+            tested_sha=getattr(result, "tested_sha", None),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

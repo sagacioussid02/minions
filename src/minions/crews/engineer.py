@@ -198,6 +198,11 @@ class EngineerResult(BaseModel):
     # unrecorded, never zero and never a verified pass.
     suite_counts_base: SuiteCounts | None = None
     suite_counts_head: SuiteCounts | None = None
+    # pr-claims-verification task 6 (D6): the head SHA the preflight
+    # counts above were measured on (preflight's ``tested_sha``). The
+    # merge recheck trusts the counts only when this equals the SHA
+    # being merged; a mismatch makes the counts read as missing.
+    tested_sha: str | None = None
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -2005,6 +2010,7 @@ def run_engineer_crew(
                 skipped=True,
                 skip_reason=preflight_skip,
                 skip_reason_code="preflight_failed",
+                tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 work_order_checks=wo_check_results,
                 dry_run=False,
                 preflight_attempted=True,
@@ -2051,6 +2057,7 @@ def run_engineer_crew(
                 skipped=True,
                 skip_reason=api_skip,
                 skip_reason_code="guardrail_public_api",
+                tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 api_violations=api_violations,
                 work_order_checks=wo_check_results,
                 dry_run=False,
@@ -2397,6 +2404,7 @@ def _run_engineer_live_path(
                     skipped=True,
                     skip_reason=str(moved),
                     skip_reason_code="repair_head_moved",
+                    tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
                     dry_run=False,
                     base_test_checks=_base_test_lines(base_test_result),
                     suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
@@ -2588,6 +2596,7 @@ def _run_engineer_live_path(
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
         base_test_checks=_base_test_lines(base_test_result),
+        tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
         suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
         suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
     )

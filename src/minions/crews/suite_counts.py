@@ -142,4 +142,44 @@ def parse_suite_counts(output: str | None) -> SuiteCounts | None:
     return None
 
 
-__all__ = ["SuiteCounts", "parse_suite_counts"]
+def skipped_count_failure(
+    base: SuiteCounts | None,
+    head: SuiteCounts | None,
+    *,
+    tested_sha: str | None,
+    merging_sha: str | None,
+    justified: bool,
+) -> str | None:
+    """The merge recheck's counts step (D6): a failure line, or ``None``.
+
+    Fails only when every input is present and trusted:
+
+    - both counts are recorded — missing counts are a no-op, never a
+      block on a guess (unknown is not a verified pass either; it is
+      simply not this step's call);
+    - the counts were measured on the SHA being merged
+      (``tested_sha == merging_sha``) — counts from another head are
+      treated as missing, because the PR-time hold from tasks 4/5 is
+      the check for that head and this step is the SHA-matched
+      backstop;
+    - ``head.skipped > base.skipped``; and
+    - the increase is not justified by the task/review evidence (the
+      caller decides that with ``may_change_tests``).
+
+    The failure line names both counts, in D6's words. ``total`` is
+    recorded on the counts for future use; D6 defines no total rule,
+    so none is enforced here.
+    """
+    if base is None or head is None:
+        return None
+    if not tested_sha or not merging_sha or tested_sha != merging_sha:
+        return None
+    if justified or head.skipped <= base.skipped:
+        return None
+    return (
+        f"suite skipped count rose from {base.skipped} (base) to {head.skipped} (head); "
+        "the work order did not ask for tests to be skipped"
+    )
+
+
+__all__ = ["SuiteCounts", "parse_suite_counts", "skipped_count_failure"]

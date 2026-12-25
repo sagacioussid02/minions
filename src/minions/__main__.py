@@ -3202,6 +3202,56 @@ def worker(
             order = t.payload.get("work_order") if t is not None else None
             return order if isinstance(order, dict) else None
 
+        def _counts_evidence(rec: Any) -> list[str]:
+            # pr-claims-verification task 6 (D6): the record's reachable
+            # task/order text — the evidence may_change_tests reads for
+            # the engineer-side holds (the decision's own text, the
+            # task's work order, the owner's recorded feedback). Anything
+            # unreadable contributes no text, so an increase with no
+            # reachable justification reads as unjustified.
+            texts: list[str] = []
+            try:
+                d = _store().get(rec.decision_id)
+            except Exception:  # noqa: BLE001 - unreadable is no evidence
+                d = None
+            if d is not None:
+                texts.extend(
+                    str(x)
+                    for x in (
+                        getattr(d, "summary", None),
+                        getattr(d, "rationale", None),
+                        getattr(d, "diff_or_plan", None),
+                    )
+                    if x
+                )
+            if rec.task_id:
+                try:
+                    from minions.tasks.store_factory import make_task_store
+
+                    t = make_task_store(TASKS_PATH).get(rec.task_id)
+                except Exception:  # noqa: BLE001 - unreadable is no evidence
+                    t = None
+                if t is not None:
+                    texts.extend(
+                        str(x)
+                        for x in (
+                            getattr(t, "title", None),
+                            getattr(t, "description", None),
+                            getattr(t, "acceptance_criteria", None),
+                        )
+                        if x
+                    )
+                    texts.append(str(t.payload))
+            try:
+                order = _planned_work_order(rec)
+            except Exception:  # noqa: BLE001 - unreadable is no evidence
+                order = None
+            if order:
+                texts.append(str(order))
+            if getattr(rec, "owner_feedback", None):
+                texts.append(str(rec.owner_feedback))
+            return texts
+
         # work-orders task 6b: the production api_diff for the NOT gate —
         # the passes' not_symbols half reads the PR's real API diff,
         # computed through the same per-project client they open.
@@ -3263,6 +3313,37 @@ def worker(
                     )
                 if rec.reviewers and not all(r.status == "approved" for r in rec.reviewers):
                     return False, "not every assigned reviewer still approves at the recheck"
+                # pr-claims-verification task 6 (D6): the skipped-count
+                # delta, after the existing steps. Both counts on the
+                # record and an unjustified increase fail the recheck
+                # naming both counts, and merge_and_tell hands the PR
+                # to the owner. Missing counts — or counts measured on
+                # a different head than the SHA being merged — are a
+                # no-op: the merge proceeds exactly as before.
+                from minions.crews.assertion_guard import may_change_tests
+                from minions.crews.suite_counts import skipped_count_failure
+
+                base_counts = getattr(rec, "suite_counts_base", None)
+                head_counts = getattr(rec, "suite_counts_head", None)
+                # The evidence read touches the stores, so it only runs
+                # when a SHA-matched increase is actually at stake.
+                justified = bool(
+                    base_counts is not None
+                    and head_counts is not None
+                    and head_counts.skipped > base_counts.skipped
+                    and getattr(rec, "tested_sha", None)
+                    and getattr(rec, "tested_sha", None) == sha
+                    and may_change_tests(*_counts_evidence(rec))
+                )
+                counts_failure = skipped_count_failure(
+                    base_counts,
+                    head_counts,
+                    tested_sha=getattr(rec, "tested_sha", None),
+                    merging_sha=sha,
+                    justified=justified,
+                )
+                if counts_failure is not None:
+                    return False, counts_failure
                 return True, None
 
             return check

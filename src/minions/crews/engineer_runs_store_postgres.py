@@ -142,6 +142,7 @@ class PostgresEngineerRunStore:
             preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
             suite_counts_base=getattr(result, "suite_counts_base", None),
             suite_counts_head=getattr(result, "suite_counts_head", None),
+            tested_sha=getattr(result, "tested_sha", None),
             # The JSON store's default: without it no run had an owner, so no
             # crew member's profile showed the work (#335).
             owner_agent_id=result.owner_agent_id or f"engineer@{project}",
