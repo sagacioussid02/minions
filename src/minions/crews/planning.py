@@ -53,6 +53,12 @@ from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
 from minions.onboarding.profile import SMALL_REPO_CAP
+from minions.questions.feedback import (
+    FeedbackItem,
+    feedback_context_block,
+    feedback_violations,
+    stamp_feedback,
+)
 from minions.sprint_audit.planning import audit_note, audit_violations, stamp_audit
 from minions.sprint_audit.store import StoredAudit
 from minions.war_room.models import WarRoom
@@ -218,6 +224,7 @@ def run_planning_crew(
     architecture_note: str = "",
     kpi_statuses: Sequence[KpiStatus] | None = None,
     learning_note: str = "",
+    feedback: Sequence[FeedbackItem] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -244,6 +251,12 @@ def run_planning_crew(
     (delivery-floor-owner-feedback D7): the crew sees current vs target,
     and the plan must name each off-target KPI in an item's ``kpi``.
     None/empty means no KPI steering this run.
+
+    ``feedback`` is the project's owner feedback from its latest
+    answered sprint_review (delivery-floor-owner-feedback D6): the crew
+    sees every item, and the plan must consume each one — an item's
+    ``addresses_feedback`` naming it, or a PO response in the plan's
+    ``feedback_responses``. None/empty means no feedback gate this run.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
@@ -270,6 +283,11 @@ def run_planning_crew(
     # crew sees current vs target, and the plan rule below requires an
     # item naming each off-target KPI.
     kpi_note = kpi_context_block(kpi_statuses or [])
+    # delivery-floor-owner-feedback D6: the owner's sprint_review
+    # feedback steers the plan the same way — seen in context, consumed
+    # by the plan rule below, stamped when still unconsumed.
+    feedback_items = list(feedback or [])
+    feedback_note = feedback_context_block(feedback_items)
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -328,6 +346,7 @@ def run_planning_crew(
             dry.structured_plan, _ = enforce_goal(
                 dry.structured_plan, goal, direction=direction, sprint_number=sprint_number
             )
+            dry.structured_plan = stamp_feedback(dry.structured_plan, feedback_items)
         return dry
 
     if api_key is None:
@@ -350,6 +369,7 @@ def run_planning_crew(
             direction_note=direction_note,
             kpi_note=kpi_note,
             learning_note=learning_note,
+            feedback_note=feedback_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -371,6 +391,7 @@ def run_planning_crew(
             direction_note=direction_note,
             kpi_note=kpi_note,
             learning_note=learning_note,
+            feedback_note=feedback_note,
         )
 
     try:
@@ -412,6 +433,7 @@ def run_planning_crew(
         composition_violations.extend(audit_violations(structured_plan, last_audit))
         composition_violations.extend(goal_violations(structured_plan, goal))
         composition_violations.extend(kpi_violations(structured_plan, kpi_statuses or []))
+        composition_violations.extend(feedback_violations(structured_plan, feedback_items))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -433,6 +455,7 @@ def run_planning_crew(
             direction_note=direction_note,
             kpi_note=kpi_note,
             learning_note=learning_note,
+            feedback_note=feedback_note,
         )
         if retried_text is not None:
             try:
@@ -493,6 +516,7 @@ def run_planning_crew(
             logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
     structured_plan = stamp_audit(structured_plan, last_audit)
+    structured_plan = stamp_feedback(structured_plan, feedback_items)
     structured_plan, goal_notes = enforce_goal(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
@@ -611,6 +635,7 @@ def _sprint_context_block(
     direction_note: str = "",
     kpi_note: str = "",
     learning_note: str = "",
+    feedback_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -660,6 +685,10 @@ def _sprint_context_block(
         # delivery-floor-owner-feedback D8: what the crew has learned on
         # this project, sprint-close outcome rows first.
         out += "\n\n## Learning from past sprints\n" + learning_note
+    if feedback_note:
+        # delivery-floor-owner-feedback D6: the owner's sprint_review
+        # feedback; every item must be consumed by the plan.
+        out += "\n\n## Owner feedback\n" + feedback_note
     return out
 
 
@@ -677,6 +706,7 @@ def _run_debate_planning_pipeline(
     direction_note: str = "",
     kpi_note: str = "",
     learning_note: str = "",
+    feedback_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -717,6 +747,7 @@ def _run_debate_planning_pipeline(
         direction_note=direction_note,
         kpi_note=kpi_note,
         learning_note=learning_note,
+        feedback_note=feedback_note,
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -833,6 +864,7 @@ def _run_debate_planning_pipeline(
                   "suggested_owner_role": "engineer",
                   "origin": "crew",
                   "kpi": "rework_rate",
+                  "addresses_feedback": [],
                   "files": ["src/tally.go"],
                   "symbols": ["NetBalances"],
                   "adds_symbols": ["FormatMoney"],
@@ -846,6 +878,7 @@ def _run_debate_planning_pipeline(
               "tech_debt": [],
               "ops": [],
               "docs": [],
+              "feedback_responses": {{}},
               "risks":     [ "short string per risk" ],
               "discussion": [
                 "PO raised the mobile add-to-cart item; Principal agreed it ships first.",
@@ -866,6 +899,12 @@ def _run_debate_planning_pipeline(
                 targets section, when present) that this item moves, or
                 "none" when it moves no KPI. Every KPI marked OFF TARGET
                 there must be named by at least one item.
+              - Consume EVERY item in the Owner feedback section: name its
+                id in the "addresses_feedback" list of the item that does
+                the work (a repair id wants a repair order), or answer it
+                in the top-level "feedback_responses" map (id → one line
+                on why it is not being done). The owner reads both in the
+                proposal.
               - Set "origin" on every item: "instruction" only when the item
                 directly carries out something the operator guidance above
                 actually asks for; "crew" when it comes from the pitches, the
@@ -984,6 +1023,7 @@ def _run_legacy_planning_pipeline(
     direction_note: str = "",
     kpi_note: str = "",
     learning_note: str = "",
+    feedback_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -1009,6 +1049,7 @@ def _run_legacy_planning_pipeline(
         direction_note=direction_note,
         kpi_note=kpi_note,
         learning_note=learning_note,
+        feedback_note=feedback_note,
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -1045,7 +1086,9 @@ def _run_legacy_planning_pipeline(
             fallback path. Set each item's "origin" to "instruction" only
             when it directly carries out the operator guidance, otherwise
             "crew". Set each item's "kpi" to the key of the KPI it moves
-            (see the KPI targets section), or "none".
+            (see the KPI targets section), or "none". Consume every Owner
+            feedback item: name its id in an item's "addresses_feedback",
+            or answer it in the plan's "feedback_responses" map.
             {guidance_block}
         """),
         agent=mgr,
@@ -1089,6 +1132,7 @@ def _retry_manager_synthesis(
     direction_note: str = "",
     kpi_note: str = "",
     learning_note: str = "",
+    feedback_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
     """One-shot corrective Manager call when the plan rules fail.
@@ -1130,7 +1174,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note, feedback_note=feedback_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}
@@ -1140,7 +1184,10 @@ def _retry_manager_synthesis(
                 no fences. Keep each surviving item's "origin" stamp
                 ("instruction" only for items the operator guidance directly
                 asks for, otherwise "crew") and its "kpi" (the KPI key it
-                moves, or "none").
+                moves, or "none"). Keep each surviving item's
+                "addresses_feedback" ids and the plan's
+                "feedback_responses" entries — every Owner feedback item
+                must stay consumed.
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",

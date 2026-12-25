@@ -38,7 +38,18 @@ export type ProjectSettings = {
   intent: Intent;
   // team-presets D1: the preset and its resolved seats; null until the owner chooses.
   team: TeamSettings | null;
+  // delivery-floor D9: the sprint window's length in hours; null until the owner sets one.
+  planning_cadence_hours: number | null;
 };
+
+export const PLANNING_CADENCE_MIN_HOURS = 24;
+export const PLANNING_CADENCE_MAX_HOURS = 720;
+
+/** A stored planning cadence, or null when it is missing or outside 24–720. */
+export function normalizeCadence(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= PLANNING_CADENCE_MIN_HOURS && n <= PLANNING_CADENCE_MAX_HOURS ? n : null;
+}
 
 export type TeamPreset = "lean" | "full";
 export type TeamSettings = {
@@ -127,6 +138,7 @@ export function defaultSettings(): ProjectSettings {
     storage: { mode: "minions_default" },
     intent: emptyIntent(),
     team: null,
+    planning_cadence_hours: null,
   };
 }
 
@@ -173,6 +185,7 @@ export function deriveSettings(manifest: Record<string, unknown>, nowMs: number)
   s.permissions.issues.never_auto_approve = rules("never_auto_approve")
     .map((r) => ({ cls: String(r.class ?? r.cls ?? "") }))
     .filter((r) => r.cls);
+  s.planning_cadence_hours = normalizeCadence(manifest.planning_cadence_hours);
   return s;
 }
 
@@ -194,10 +207,16 @@ function normalizeIntent(raw: unknown): Intent {
 export function normalize(raw: unknown): ProjectSettings {
   const s = defaultSettings();
   const doc = raw as
-    | { permissions?: Partial<ProjectSettings["permissions"]>; intent?: unknown; team?: unknown }
+    | {
+        permissions?: Partial<ProjectSettings["permissions"]>;
+        intent?: unknown;
+        team?: unknown;
+        planning_cadence_hours?: unknown;
+      }
     | null;
   s.intent = normalizeIntent(doc?.intent);
   s.team = normalizeTeam(doc?.team);
+  s.planning_cadence_hours = normalizeCadence(doc?.planning_cadence_hours);
   const p = doc?.permissions;
   if (!p) return s;
   return {
@@ -205,6 +224,7 @@ export function normalize(raw: unknown): ProjectSettings {
     storage: { mode: "minions_default" },
     intent: s.intent,
     team: s.team,
+    planning_cadence_hours: s.planning_cadence_hours,
     permissions: {
       ...s.permissions,
       ...p,
@@ -266,6 +286,7 @@ export const TRACKED_PATHS = [
   "intent.vision",
   "intent.targets",
   "intent.sprint_goals",
+  "planning_cadence_hours",
   "team.preset",
   "team.engineers",
   "team.manager",
