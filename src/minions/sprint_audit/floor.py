@@ -31,10 +31,16 @@ Unknown is never ready: any signal that cannot be read counts against
 readiness, never for it.
 
 The sweep half (``evaluate_floors``) runs in the sprint-audit/close sweep:
-every sprint that closes and every in-window sprint gets one
-``sprint_floor`` activity record per verdict and counts (run id stable
-per sprint + verdict + counts, so an unchanged floor writes nothing
-twice but changed counts always write a fresh record). A sprint that
+every sprint that closes and every in-window sprint gets a
+``sprint_floor`` activity record whenever its floor state differs from
+the sprint's LATEST existing floor record — the comparison tuple is
+(verdict, basis, closed, crew_ready, merged, target, waiver_reason), so
+a verdict that flips away and back, a basis change, or the sprint
+closing each writes a fresh record even when verdict and counts are
+identical to an older record, while an unchanged floor writes nothing.
+Record ids are a per-sprint sequence: ``sprint-floor-{decision}-{n}``
+where ``n`` is the count of prior floor records for that decision
+(0-based: the first record is ``-0``). A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
 (D3); only the owner's own explicit ``Waive`` choice on it waives the
 floor — free text alone never does (``questions/floor_waiver.py``).
@@ -308,20 +314,53 @@ def compute_floor(
     )
 
 
-def run_id_for(decision_id: object, result: FloorResult) -> str:
-    """One floor record per sprint, verdict AND counts.
+# The dedupe comparison tuple, in order: everything about a floor record
+# that a reader (HQ's latest-record read, the crew-lead lead record) can
+# act on. ``waiting_on_owner`` is derived from crew_ready - merged, so it
+# needs no slot of its own.
+FloorTuple = tuple[Any, Any, Any, Any, Any, Any, Any]
 
-    The counts ride in the id: while the verdict is unchanged but the
-    counts move (the owner merges one of two ready PRs), a fresh record
-    is written instead of the stale one standing; and a verdict that
-    flips away and back (met → below_floor → met) writes a fresh record
-    for the second ``met`` whenever the counts differ from the first.
-    A record with identical verdict and counts keeps the same id, so an
-    unchanged floor still writes nothing twice."""
+
+def floor_tuple(result: FloorResult, *, closed: bool) -> FloorTuple:
+    """The comparison tuple for a freshly computed floor."""
     return (
-        f"sprint-floor-{decision_id}-{result.verdict}"
-        f"-{result.crew_ready}-{result.merged}-{result.target}"
+        result.verdict,
+        result.basis,
+        closed,
+        result.crew_ready,
+        result.merged,
+        result.target,
+        result.waiver_reason,
     )
+
+
+def floor_tuple_of(entry: ActivityEntry) -> FloorTuple:
+    """The comparison tuple of a stored floor record, from its ``extra``.
+
+    ``waiver_reason`` is only stamped on the record when one exists, so a
+    missing key reads as None — the same value an unwaived result carries."""
+    extra = entry.extra or {}
+    return (
+        extra.get("verdict"),
+        extra.get("basis"),
+        extra.get("closed"),
+        extra.get("crew_ready"),
+        extra.get("merged"),
+        extra.get("target"),
+        extra.get("waiver_reason"),
+    )
+
+
+def run_id_for(decision_id: object, sequence: int) -> str:
+    """The id of a sprint's ``sequence``-th floor record (0-based).
+
+    ``sequence`` is the count of prior floor records for the decision, so
+    ids never repeat within a sprint no matter how the floor state moves:
+    a verdict that flips away and back (met → below_floor → met on a
+    consent toggle, counts identical throughout) still gets a fresh id
+    for the second ``met``, instead of colliding with the first record
+    and leaving HQ showing the stale ``below_floor`` one."""
+    return f"sprint-floor-{decision_id}-{sequence}"
 
 
 def floor_entry(
@@ -332,6 +371,7 @@ def floor_entry(
     decision_id: object,
     sprint_number: int | None,
     closed: bool,
+    sequence: int,
     now: datetime | None = None,
 ) -> ActivityEntry:
     extra: dict[str, Any] = {
@@ -349,7 +389,7 @@ def floor_entry(
     return ActivityEntry(
         timestamp=now or datetime.now(tz=UTC),
         event=EVENT,
-        run_id=run_id_for(decision_id, result),
+        run_id=run_id_for(decision_id, sequence),
         crew="sprint_audit",
         project=project,
         decision_id=str(decision_id),
@@ -446,7 +486,7 @@ def evaluate_floors(
     crew_merging_for: Callable[[Decision], bool | None],
     is_closed: Callable[[Decision, Sequence[Task]], bool],
     window_for: Callable[[Decision], SprintWindow | None] | None = None,
-    existing_run_ids: Callable[[], set[str]] | None = None,
+    floor_history: Callable[[object], Sequence[ActivityEntry]] | None = None,
     record: Callable[[ActivityEntry], Any],
     now: datetime | None = None,
 ) -> list[FloorResult]:
@@ -454,13 +494,25 @@ def evaluate_floors(
     visits (the same candidates as the sprint audit). Never raises: a
     floor failure must not fail the sweep.
 
-    Writes one ``sprint_floor`` record per (sprint, verdict, counts); for a
-    sprint closing below floor, files the one ``floor_waiver`` question;
+    Writes a ``sprint_floor`` record only when the sprint's floor state
+    differs from its latest existing record (see ``floor_tuple``);
+    ``floor_history`` supplies, per decision id, that sprint's prior
+    floor records oldest first (the activity store's ``read_events``
+    order), and records written during this sweep join the history so a
+    sprint visited twice in one sweep still dedupes. For a sprint
+    closing below floor, files the one ``floor_waiver`` question;
     and for every closed sprint, files the one ``sprint_review`` owner
     ask (D5) listing its shipped orders.
     Returns the results evaluated, in candidate order."""
     now = now or datetime.now(tz=UTC)
-    seen_ids = existing_run_ids() if existing_run_ids is not None else set()
+    histories: dict[str, list[ActivityEntry]] = {}
+
+    def prior_for(decision_id: object) -> list[ActivityEntry]:
+        key = str(decision_id)
+        if key not in histories:
+            histories[key] = list(floor_history(decision_id)) if floor_history is not None else []
+        return histories[key]
+
     results: list[FloorResult] = []
     all_decisions = list(decisions)
     # The project's first sprint is its lowest sprint number with an
@@ -509,18 +561,20 @@ def evaluate_floors(
                 crew_merging=crew_merging_for(d),
             )
             results.append(result)
-            entry = floor_entry(
-                result,
-                tenant_id=d.tenant_id,
-                project=d.project,
-                decision_id=d.id,
-                sprint_number=d.sprint_number,
-                closed=closed,
-                now=now,
-            )
-            if entry.run_id not in seen_ids:
+            prior = prior_for(d.id)
+            if not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
+                entry = floor_entry(
+                    result,
+                    tenant_id=d.tenant_id,
+                    project=d.project,
+                    decision_id=d.id,
+                    sprint_number=d.sprint_number,
+                    closed=closed,
+                    sequence=len(prior),
+                    now=now,
+                )
                 record(entry)
-                seen_ids.add(entry.run_id)
+                prior.append(entry)
             if closed and result.verdict == "below_floor":
                 already = any(
                     q.kind == FLOOR_WAIVER and str(q.related_decision_id) == str(d.id)

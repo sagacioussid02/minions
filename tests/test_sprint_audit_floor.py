@@ -26,6 +26,14 @@ from minions.sprints.window import SprintWindow
 
 T = "11111111-1111-1111-1111-111111111111"
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+
+
+def history_for(records: list[ActivityEntry]) -> Any:
+    """The ``floor_history`` seam over a test's shared record list: the
+    records for one decision, oldest first, as the activity store reads."""
+    return lambda decision_id: [e for e in records if e.decision_id == str(decision_id)]
+
+
 CODE = (PrFile("src/a.py", 40, 2, "@@\n+x"),)
 TINY = (PrFile("src/a.py", 1, 0, "@@\n+x"),)
 
@@ -225,7 +233,7 @@ def test_sweep_merged_counts_only_with_checks_passed_then_removed_on_post_merge_
             crew_merging_for=lambda _d: True,
             is_closed=lambda _d, _t: False,
             window_for=lambda _d: window,
-            existing_run_ids=lambda: {e.run_id for e in records},
+            floor_history=history_for(records),
             record=records.append,
             now=NOW,
         )
@@ -499,7 +507,7 @@ def test_sweep_records_once_and_files_one_waiver_on_below_floor_close() -> None:
             crew_merging_for=lambda _d: False,
             is_closed=lambda _d, _t: closed,
             window_for=lambda _d: window,
-            existing_run_ids=lambda: {e.run_id for e in records},
+            floor_history=history_for(records),
             record=records.append,
             now=NOW,
         )
@@ -512,13 +520,17 @@ def test_sweep_records_once_and_files_one_waiver_on_below_floor_close() -> None:
     assert [e.event for e in records] == [EVENT]
     assert saved == []
 
-    # Closed below floor, twice: the record is not rewritten (same run id)
-    # and exactly one waiver question is ever filed — plus the one
-    # sprint_review ask every closed sprint files (delivery-floor D5).
+    # Closed below floor, twice: the first close writes ONE more record —
+    # ``closed`` is in the comparison tuple, so the closed=true state must
+    # not be lost to the in-window record — the second close writes
+    # nothing, and exactly one waiver question is ever filed — plus the
+    # one sprint_review ask every closed sprint files (delivery-floor D5).
     ended = SprintWindow(NOW - timedelta(hours=2), NOW - timedelta(hours=1))
     sweep(True, ended)
     sweep(True, ended)
-    assert len(records) == 1
+    assert len(records) == 2
+    assert records[1].run_id == f"sprint-floor-{d.id}-1"
+    assert records[1].extra is not None and records[1].extra["closed"] is True
     assert len(saved) == 2
     assert len([q for q in saved if q.kind == "sprint_review"]) == 1
     waiver = next(q for q in saved if q.kind == "floor_waiver")
@@ -546,51 +558,48 @@ def test_sweep_idempotent_records_across_runs() -> None:
             crew_merging_for=lambda _d: False,
             is_closed=lambda _d, _t: False,
             window_for=lambda _d: window,
-            existing_run_ids=lambda: {e.run_id for e in records},
+            floor_history=history_for(records),
             record=records.append,
             now=NOW,
         )
-    assert len(records) == 1  # same verdict and counts: nothing written twice
-    assert records[0].run_id == f"sprint-floor-{d.id}-met-1-0-1"
+    assert len(records) == 1  # unchanged floor state: nothing written twice
+    assert records[0].run_id == f"sprint-floor-{d.id}-0"
     assert records[0].extra is not None
     assert records[0].extra["crew_ready"] == 1 and records[0].extra["target"] == 1
     assert saved == []  # met, and not closed: no waiver ask
 
 
-def test_run_id_carries_the_counts() -> None:
-    from minions.sprint_audit.floor import FloorResult, run_id_for
+def test_run_id_is_the_prior_record_count() -> None:
+    from minions.sprint_audit.floor import run_id_for
+
+    # 0-based sequence: the first record for a decision is -0, and every
+    # later record takes the count of the ones before it — ids never
+    # repeat within a sprint, whatever the floor state does.
+    assert run_id_for("d1", 0) == "sprint-floor-d1-0"
+    assert run_id_for("d1", 1) == "sprint-floor-d1-1"
+    assert run_id_for("d1", 2) != run_id_for("d1", 0)
+
+
+def test_floor_tuple_covers_basis_closed_and_waiver() -> None:
+    from minions.sprint_audit.floor import FloorResult, floor_entry, floor_tuple, floor_tuple_of
 
     base = FloorResult(crew_ready=2, merged=0, waiting_on_owner=2, target=2,
                        basis="crew_ready", verdict="below_floor")  # fmt: skip
-    assert run_id_for("d1", base) == "sprint-floor-d1-below_floor-2-0-2"
-    # Same verdict, any count moving: a different id.
-    for changed in (
-        FloorResult(
-            crew_ready=1,
-            merged=0,
-            waiting_on_owner=1,
-            target=2,
-            basis="crew_ready",
-            verdict="below_floor",
-        ),  # fmt: skip
-        FloorResult(
-            crew_ready=2,
-            merged=1,
-            waiting_on_owner=1,
-            target=2,
-            basis="crew_ready",
-            verdict="below_floor",
-        ),  # fmt: skip
-        FloorResult(
-            crew_ready=2,
-            merged=0,
-            waiting_on_owner=2,
-            target=3,
-            basis="crew_ready",
-            verdict="below_floor",
-        ),  # fmt: skip
-    ):
-        assert run_id_for("d1", changed) != run_id_for("d1", base)
+    entry = floor_entry(
+        base, tenant_id=T, project="demo", decision_id="d1", sprint_number=2,
+        closed=False, sequence=0, now=NOW,
+    )  # fmt: skip
+    # A stored record round-trips to the same tuple it was written from.
+    assert floor_tuple_of(entry) == floor_tuple(base, closed=False)
+    # Basis, closed and waiver_reason each move the tuple on their own,
+    # with verdict and counts identical.
+    assert floor_tuple(base, closed=True) != floor_tuple(base, closed=False)
+    merged_basis = FloorResult(crew_ready=2, merged=0, waiting_on_owner=2, target=2,
+                               basis="merged", verdict="below_floor")  # fmt: skip
+    assert floor_tuple(merged_basis, closed=False) != floor_tuple(base, closed=False)
+    waived = FloorResult(crew_ready=2, merged=0, waiting_on_owner=2, target=2,
+                         basis="crew_ready", verdict="waived", waiver_reason="owner away")  # fmt: skip
+    assert floor_tuple(waived, closed=False) != floor_tuple(base, closed=False)
 
 
 def _floor_sweep(
@@ -613,7 +622,7 @@ def _floor_sweep(
         crew_merging_for=lambda _d: False,
         is_closed=lambda _d, _t: False,
         window_for=lambda _d: window,
-        existing_run_ids=lambda: {e.run_id for e in records},
+        floor_history=history_for(records),
         record=records.append,
         now=NOW,
     )
@@ -623,7 +632,7 @@ def test_sweep_changed_counts_same_verdict_writes_a_fresh_record() -> None:
     # Red-team hole 2: the verdict stays met while the counts move —
     # the owner merges one of the 2 ready PRs, and HQ must not keep
     # showing the stale "2 waiting on you": the second sweep writes a
-    # new record because the counts are in its id.
+    # new record because its state differs from the latest record.
     d = decision(1)  # target 1
     t1, t2 = task(d, 7), task(d, 8)
     records: list[ActivityEntry] = []
@@ -664,6 +673,109 @@ def test_sweep_met_below_met_writes_a_fresh_met_record() -> None:
     assert len(records) == 3
 
 
+def _state_sweep(
+    records: list[ActivityEntry],
+    saved: list[QuestionRecord],
+    qs: list[QuestionRecord],
+    d: Decision,
+    tasks: list[Task],
+    gh_prs: dict[int, tuple[bool, str]],
+    *,
+    crew_merging: bool,
+    closed: bool = False,
+) -> list[Any]:
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    return evaluate_floors(
+        decisions=[d],
+        tasks_for=lambda _d: tasks,
+        github_for=lambda _d: GH(gh_prs),
+        questions=qs,
+        save_question=saved.append,
+        run_for=lambda _t: None,
+        verdict_for=lambda _d, _n, _h: verdict(),
+        crew_merging_for=lambda _d: crew_merging,
+        is_closed=lambda _d, _t: closed,
+        window_for=lambda _d: window,
+        floor_history=history_for(records),
+        record=records.append,
+        now=NOW,
+    )
+
+
+def test_sweep_consent_toggle_flip_back_writes_a_third_record() -> None:
+    # Red-team hole 2 (rework): verdict + counts + target identical, only
+    # the basis moves — met on crew_ready, below_floor when the consent
+    # toggle flips the basis to merged, met again when it flips back.
+    # The counts-in-the-id scheme wrote nothing the third time and HQ
+    # kept showing the stale below_floor record; dedupe against the
+    # LATEST record writes all three.
+    d = decision(1)  # target 1
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    gh = {7: (False, "abc123")}
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False)
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=True)
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False)
+    assert len(records) == 3
+    assert [e.run_id for e in records] == [f"sprint-floor-{d.id}-{n}" for n in range(3)]
+    seen = [
+        (e.extra["verdict"], e.extra["basis"], e.extra["crew_ready"], e.extra["merged"])
+        for e in records
+        if e.extra is not None
+    ]
+    assert seen == [
+        ("met", "crew_ready", 1, 0),
+        ("below_floor", "merged", 1, 0),
+        ("met", "crew_ready", 1, 0),
+    ]
+    # The latest record is the second met — that is what HQ reads.
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "met"
+
+
+def test_sweep_close_with_identical_counts_writes_the_closed_record() -> None:
+    # Red-team hole 2 (rework): ``closed`` was not in the old id, so an
+    # in-window record followed by a close with identical counts never
+    # wrote the closed=true record the crew-lead lead record needs.
+    d = decision(1)  # target 1
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    gh = {7: (False, "abc123")}
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False, closed=False)
+    assert len(records) == 1
+    assert records[0].extra is not None and records[0].extra["closed"] is False
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False, closed=True)
+    assert len(records) == 2
+    assert records[1].run_id == f"sprint-floor-{d.id}-1"
+    assert records[1].extra is not None and records[1].extra["closed"] is True
+    assert records[1].extra["verdict"] == records[0].extra["verdict"]  # type: ignore[index]
+    # A further sweep at the same closed state writes nothing.
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False, closed=True)
+    assert len(records) == 2
+
+
+def test_sweep_basis_change_alone_writes_a_fresh_record() -> None:
+    # Red-team hole 2 (rework): verdict AND counts identical, only the
+    # basis label changes — the latest record must not keep the stale
+    # basis. One merged PR: crew_ready == merged == 1, so both bases met.
+    d = decision(1)  # target 1
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    gh = {7: (True, "abc123")}
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=False)
+    _state_sweep(records, saved, qs, d, [t], gh, crew_merging=True)
+    assert len(records) == 2
+    assert records[0].extra is not None and records[0].extra["basis"] == "crew_ready"
+    assert records[1].extra is not None and records[1].extra["basis"] == "merged"
+    assert records[1].extra["verdict"] == "met"
+    assert (records[1].extra["crew_ready"], records[1].extra["merged"]) == (1, 1)
+
+
 def test_sweep_never_raises_on_a_broken_sprint() -> None:
     d = decision(1)
 
@@ -681,7 +793,7 @@ def test_sweep_never_raises_on_a_broken_sprint() -> None:
         crew_merging_for=lambda _d: None,
         is_closed=lambda _d, _t: False,
         window_for=None,
-        existing_run_ids=lambda: set(),
+        floor_history=lambda _decision_id: [],
         record=lambda e: None,
         now=NOW,
     )

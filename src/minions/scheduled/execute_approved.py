@@ -1585,7 +1585,13 @@ def _evaluate_sprint_floors(
         r.task_id: r for r in engineer_runs_store.list_all() if getattr(r, "task_id", None)
     }
     ledger = activity.read_events(["autonomous_action"])
-    recorded = {e.run_id for e in activity.read_events(["sprint_floor"])}
+    # Prior floor records, oldest first (read_events order): the floor
+    # sweep dedupes each sprint against its LATEST record and sequences
+    # new record ids by the count of prior ones.
+    floor_records = activity.read_events(["sprint_floor"])
+
+    def floor_history(decision_id: object) -> list[Any]:
+        return [e for e in floor_records if e.decision_id == str(decision_id)]
 
     def verdict_for(d: Decision, pr_number: int, head_sha: str | None) -> Any:
         entries = [
@@ -1623,7 +1629,7 @@ def _evaluate_sprint_floors(
         crew_merging_for=crew_merging_for,
         is_closed=is_closed,
         window_for=window_for,
-        existing_run_ids=lambda: recorded,
+        floor_history=floor_history,
         record=activity.append,
     )
     return len(results)
