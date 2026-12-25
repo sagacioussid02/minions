@@ -353,11 +353,118 @@ def test_sweep_idempotent_records_across_runs() -> None:
             record=records.append,
             now=NOW,
         )
-    assert len(records) == 1  # same verdict: nothing written twice
-    assert records[0].run_id == f"sprint-floor-{d.id}-met"
+    assert len(records) == 1  # same verdict and counts: nothing written twice
+    assert records[0].run_id == f"sprint-floor-{d.id}-met-1-0-1"
     assert records[0].extra is not None
     assert records[0].extra["crew_ready"] == 1 and records[0].extra["target"] == 1
     assert saved == []  # met, and not closed: no waiver ask
+
+
+def test_run_id_carries_the_counts() -> None:
+    from minions.sprint_audit.floor import FloorResult, run_id_for
+
+    base = FloorResult(crew_ready=2, merged=0, waiting_on_owner=2, target=2,
+                       basis="crew_ready", verdict="below_floor")  # fmt: skip
+    assert run_id_for("d1", base) == "sprint-floor-d1-below_floor-2-0-2"
+    # Same verdict, any count moving: a different id.
+    for changed in (
+        FloorResult(
+            crew_ready=1,
+            merged=0,
+            waiting_on_owner=1,
+            target=2,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+        FloorResult(
+            crew_ready=2,
+            merged=1,
+            waiting_on_owner=1,
+            target=2,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+        FloorResult(
+            crew_ready=2,
+            merged=0,
+            waiting_on_owner=2,
+            target=3,
+            basis="crew_ready",
+            verdict="below_floor",
+        ),  # fmt: skip
+    ):
+        assert run_id_for("d1", changed) != run_id_for("d1", base)
+
+
+def _floor_sweep(
+    records: list[ActivityEntry],
+    saved: list[QuestionRecord],
+    qs: list[QuestionRecord],
+    d: Decision,
+    tasks: list[Task],
+    gh_prs: dict[int, tuple[bool, str]],
+) -> list[Any]:
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+    return evaluate_floors(
+        decisions=[d],
+        tasks_for=lambda _d: tasks,
+        github_for=lambda _d: GH(gh_prs),
+        questions=qs,
+        save_question=saved.append,
+        run_for=lambda _t: None,
+        verdict_for=lambda _d, _n, _h: verdict(),
+        crew_merging_for=lambda _d: False,
+        is_closed=lambda _d, _t: False,
+        window_for=lambda _d: window,
+        existing_run_ids=lambda: {e.run_id for e in records},
+        record=records.append,
+        now=NOW,
+    )
+
+
+def test_sweep_changed_counts_same_verdict_writes_a_fresh_record() -> None:
+    # Red-team hole 2: the verdict stays met while the counts move —
+    # the owner merges one of the 2 ready PRs, and HQ must not keep
+    # showing the stale "2 waiting on you": the second sweep writes a
+    # new record because the counts are in its id.
+    d = decision(1)  # target 1
+    t1, t2 = task(d, 7), task(d, 8)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7), merge_ask_q(8)]
+    _floor_sweep(records, saved, qs, d, [t1, t2], {7: (False, "abc123"), 8: (False, "abc123")})
+    assert len(records) == 1
+    assert records[0].extra is not None and records[0].extra["waiting_on_owner"] == 2
+    assert records[0].extra["verdict"] == "met"
+    _floor_sweep(records, saved, qs, d, [t1, t2], {7: (True, "abc123"), 8: (False, "abc123")})
+    assert len(records) == 2
+    assert records[1].run_id != records[0].run_id
+    assert records[1].extra is not None and records[1].extra["merged"] == 1
+    assert records[1].extra["waiting_on_owner"] == 1
+    assert records[1].extra["verdict"] == "met"
+
+
+def test_sweep_met_below_met_writes_a_fresh_met_record() -> None:
+    # Red-team hole 2: met -> below_floor -> met must not be lost to the
+    # first met record's id; the return to met (with the merged count
+    # moved meanwhile) writes a fresh met record.
+    d = decision(1)  # target 1
+    t = task(d, 7)
+    records: list[ActivityEntry] = []
+    saved: list[QuestionRecord] = []
+    qs: list[QuestionRecord] = [merge_ask_q(7)]
+    _floor_sweep(records, saved, qs, d, [t], {7: (False, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "met"
+    first_met_id = records[-1].run_id
+    # The merge ask is withdrawn: the PR is no longer ready -> below.
+    qs[:] = [merge_ask_q(7, status=QuestionStatus.WITHDRAWN)]
+    _floor_sweep(records, saved, qs, d, [t], {7: (False, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "below_floor"
+    # The owner merges the PR: back to met, merged count now 1.
+    _floor_sweep(records, saved, qs, d, [t], {7: (True, "abc123")})
+    assert records[-1].extra is not None and records[-1].extra["verdict"] == "met"
+    assert records[-1].run_id != first_met_id
+    assert len(records) == 3
 
 
 def test_sweep_never_raises_on_a_broken_sprint() -> None:
