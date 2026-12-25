@@ -5,8 +5,10 @@ exactly one Question Record of kind ``sprint_review`` for the sprint,
 related to the sprint's decision. Its ``filed_snapshot`` lists the
 shipped orders — merged orders, plus crew-ready-but-unmerged orders
 when the floor basis for the sprint is ``crew_ready`` — as
-``{"orders": [{task_id, title, pr_number, pr_url}, ...]}``, so the
-answer binds to exactly those orders. The question text is the compact
+``{"orders": [{task_id, title, pr_number, pr_url}, ...]}`` (a replan
+replacement also carries ``partial: True``, from its task's
+``replan_partial`` payload marker, and its line in the ask is marked
+"(partial)"), so the answer binds to exactly those orders. The question text is the compact
 ask: per shipped order a thumbs up/down request, plus one
 "look into next: …" line. Delivery, reminders and HQ display are the
 question machinery's, unchanged.
@@ -68,14 +70,19 @@ def shipped_orders(result: FloorResult, tasks: Sequence[Task]) -> list[dict[str,
         task = by_pr.get(n)
         if task is None:
             continue
-        orders.append(
-            {
-                "task_id": str(task.id),
-                "title": task.title,
-                "pr_number": n,
-                "pr_url": task.pr_url,
-            }
-        )
+        entry: dict[str, Any] = {
+            "task_id": str(task.id),
+            "title": task.title,
+            "pr_number": n,
+            "pr_url": task.pr_url,
+        }
+        # A replan replacement delivers only part of its original order;
+        # its task carries the marker the replan stamps at creation, and
+        # the listing carries it through so the owner reviews it as
+        # partial, not as the full original promise.
+        if task.payload.get("replan_partial"):
+            entry["partial"] = True
+        orders.append(entry)
     return orders
 
 
@@ -97,7 +104,8 @@ def review_question(
     lines = [f"Sprint {decision.sprint_number} shipped {len(orders)} order(s). Your take?"]
     for o in orders:
         ref = f"PR #{o['pr_number']}" if o.get("pr_number") is not None else "no PR"
-        lines.append(f"- {o['title']} ({ref}): 👍 or 👎?")
+        partial = " (partial)" if o.get("partial") else ""
+        lines.append(f"- {o['title']} ({ref}){partial}: 👍 or 👎?")
     lines.append("Look into next: …")
     q = ask(
         project=decision.project,

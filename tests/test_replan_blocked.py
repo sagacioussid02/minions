@@ -167,7 +167,9 @@ def test_gate_failing_replacement_not_appended_and_not_retried(tmp_path: Path) -
                 "files": ["src/a.py"],
                 "symbols": ["Ghost", "Other"],
                 "adds_symbols": [],
-                "checks": [],
+                # A surviving check: a replacement that ends with zero
+                # checks is refused before the gates ever run.
+                "checks": [{"kind": "base_tests_pass", "arg": "", "text": ""}],
                 "not_paths": [],
                 "not_symbols": [],
             },
@@ -338,6 +340,112 @@ def test_owner_question_filed_after_replan_failed(tmp_path: Path) -> None:
         ),
     )
     assert len(questions.list_all()) == 1
+
+
+def test_narrowing_never_drops_a_check_directly(tmp_path: Path) -> None:
+    # Single-file order, two checks, nothing else to drop: the old code
+    # dropped the LAST check (here the failing one). Narrowing may only
+    # drop files/symbols, so there is nothing to narrow — refused.
+    d = _decision()
+    task = _blocked(
+        d,
+        blocked_reason="the claim check failed",
+        work_order={
+            "files": ["src/a.py"],
+            "symbols": [],
+            "adds_symbols": [],
+            "checks": [
+                {"kind": "base_tests_pass", "arg": "", "text": ""},
+                {"kind": "file_contains", "arg": "src/a.py", "text": "claim"},
+            ],
+            "not_paths": [],
+            "not_symbols": [],
+        },
+    )
+    assert narrowed_item(task) is None
+
+
+def test_narrowing_drops_an_added_symbol_and_only_its_own_check(tmp_path: Path) -> None:
+    # The failing check verifies MakeWidget; narrowing drops the other
+    # added symbol (ExtraWidget) and only the check that verifies it.
+    # The failing check stays — the bar is not lowered.
+    d = _decision()
+    task = _blocked(
+        d,
+        blocked_reason="the MakeWidget check failed",
+        work_order={
+            "files": ["src/a.py"],
+            "symbols": [],
+            "adds_symbols": ["MakeWidget", "ExtraWidget"],
+            "checks": [
+                {"kind": "exports", "arg": "MakeWidget", "text": ""},
+                {"kind": "exports", "arg": "ExtraWidget", "text": ""},
+            ],
+            "not_paths": [],
+            "not_symbols": [],
+        },
+    )
+    item = narrowed_item(task)
+    assert item is not None
+    assert item.adds_symbols == ["MakeWidget"]
+    assert [(c.kind, c.arg) for c in item.checks] == [("exports", "MakeWidget")]
+
+
+def test_narrowing_refused_when_it_would_end_with_zero_checks(tmp_path: Path) -> None:
+    # Dropping src/b.py takes the order's only check with it (the check
+    # verifies that file): the replacement would be checkless, and a
+    # checkless order counts as passing elsewhere — refused.
+    d = _decision()
+    task = _blocked(
+        d,
+        work_order={
+            "files": ["src/a.py", "src/b.py"],
+            "symbols": [],
+            "adds_symbols": [],
+            "checks": [{"kind": "file_contains", "arg": "src/b.py", "text": "widget"}],
+            "not_paths": [],
+            "not_symbols": [],
+        },
+    )
+    assert narrowed_item(task) is None
+    # And through the full attempt: failed, nothing appended.
+    w = World(tmp_path)
+    original = w.tasks.save(_blocked(w.decision, work_order=task.payload["work_order"]))
+    outcome = w.attempt(original)
+    assert outcome.status == "failed"
+    assert len(w.tasks.list_by_decision(w.decision.id)) == 1
+
+
+def test_replacement_is_partial_in_title_criteria_and_payload(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    original = w.tasks.save(
+        _blocked(
+            w.decision,
+            work_order={
+                "files": ["src/a.py"],
+                "symbols": [],
+                "adds_symbols": ["MakeWidget", "ExtraWidget"],
+                "checks": [
+                    {"kind": "exports", "arg": "MakeWidget", "text": ""},
+                    {"kind": "exports", "arg": "ExtraWidget", "text": ""},
+                ],
+                "not_paths": [],
+                "not_symbols": [],
+            },
+        )
+    )
+    outcome = w.attempt(original)
+    assert outcome.status == "replanned"
+    replacement = w.tasks.get(outcome.replacement_id or "")
+    assert replacement is not None
+    assert replacement.title.startswith("Replan (partial):")
+    assert replacement.title == "Replan (partial): Add the widget"
+    # Criteria describe the narrowed scope, not the original promise.
+    assert replacement.acceptance_criteria != original.acceptance_criteria
+    assert "MakeWidget" in replacement.acceptance_criteria
+    assert "ExtraWidget" not in replacement.acceptance_criteria
+    # The partial marker the sprint_review listing reads.
+    assert replacement.payload["replan_partial"] is True
 
 
 def test_evaluate_replans_never_raises_on_a_broken_sprint(tmp_path: Path) -> None:

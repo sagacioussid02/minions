@@ -5,8 +5,16 @@ open, the PO replaces it with ONE smaller order instead of asking the owner
 to edit the plan. The replacement is derived deterministically from the
 blocked task's own work order (``payload["work_order"]``): the file the
 blocked reason names (or, failing that, the last planned file) is dropped,
-or — for a single-file order — one recorded check / added symbol / relied-on
-symbol is dropped, and the effort steps down one level. No LLM call is made.
+or — for a single-file order — one added symbol / relied-on symbol is
+dropped, and the effort steps down one level. No LLM call is made.
+Checks are never dropped directly: a check leaves the order only when
+the file or symbol it verifies leaves with it, and a replacement that
+would end with zero checks is refused outright (no replacement) — a
+checkless order counts as passing elsewhere, so narrowing must never
+lower the bar that way. Every replacement is partial by construction:
+its title says so (``Replan (partial): …``) and its acceptance criteria
+are rewritten to the narrowed scope instead of repeating the original
+order's promise.
 The narrowed item must pass the full plan-time gate set
 (``plan_grounding.grounding_violations``, symbol and executability rules
 included) before it is appended as a task on the same decision, through the
@@ -17,7 +25,10 @@ Bookkeeping:
 * the original gets ``payload["replanned_by"]`` = the replacement task id
   (a superseded task counts as ended for ``launch/close.is_closable``
   inside its window, and toward neither floor count);
-* the replacement gets ``payload["replan_of"]`` = the original task id;
+* the replacement gets ``payload["replan_of"]`` = the original task id
+  and ``payload["replan_partial"]`` = True, which the sprint_review
+  shipped-order listing (``questions/sprint_review.shipped_orders``)
+  carries through so the owner sees the order as partial;
 * caps live on the decision (its extra fields, the store pattern the
   machinery-attempt counters use): ``replans`` = ``{"total": n,
   "by_order": {task_id: n}}`` — at most one replan per order, two per
@@ -53,7 +64,12 @@ from minions.crews.plan_grounding import (
     SymbolLookup,
     grounding_violations,
 )
-from minions.models.sprint_plan import PlanItem, StructuredSprintPlan, WorkCheck
+from minions.models.sprint_plan import (
+    PlanItem,
+    StructuredSprintPlan,
+    WorkCheck,
+    render_work_check,
+)
 
 if TYPE_CHECKING:
     from minions.models.decision import Decision
@@ -186,15 +202,45 @@ def _scope_size(files: list[str], symbols: list[str], adds: list[str], checks: l
     return len(files) + len(symbols) + len(adds) + len(checks)
 
 
+def _check_kind_arg(check: Any) -> tuple[str, str]:
+    """A recorded check's (kind, arg), whatever shape it was stored in."""
+    if isinstance(check, WorkCheck):
+        return check.kind, check.arg
+    if isinstance(check, dict):
+        return str(check.get("kind") or ""), str(check.get("arg") or "")
+    if isinstance(check, str):
+        parsed = PlanItem.model_validate({"title": "x", "checks": [check]}).checks
+        if parsed:
+            return parsed[0].kind, parsed[0].arg
+    return "", ""
+
+
+def _check_references_dropped(
+    check: Any, dropped_files: Sequence[str], dropped_symbols: Sequence[str]
+) -> bool:
+    """Whether a check verifies a dropped file or symbol — the only way
+    a check may leave an order. ``file_contains`` verifies its file;
+    ``exports`` / ``test_passes`` verify their named symbol/test."""
+    kind, arg = _check_kind_arg(check)
+    if kind == "file_contains":
+        return arg in dropped_files
+    if kind in ("exports", "test_passes"):
+        return arg in dropped_symbols
+    return False
+
+
 def narrowed_item(task: Task) -> PlanItem | None:
     """The strictly smaller PlanItem derived from the blocked task's work
-    order, or None when nothing can be dropped without emptying the order.
+    order, or None when nothing can be dropped without lowering the bar.
 
-    Deterministic narrowing: drop the file the blocked reason names when
-    the order has another file to keep (else drop the last planned file);
-    for a single-file order drop one recorded check, else one added
-    symbol, else one relied-on symbol. Checks that belong to a dropped
-    file or a dropped added symbol go with it. The effort steps down."""
+    Deterministic narrowing drops scope, never checks: drop the file
+    the blocked reason names when the order has another file to keep
+    (else drop the last planned file); for a single-file order drop one
+    added symbol, else one relied-on symbol. A check leaves only when
+    the file or symbol it verifies was dropped. A replacement that
+    would end with zero checks is refused (None): a checkless order
+    counts as passing elsewhere, so it would lower the bar to nothing.
+    The effort steps down."""
     order = _work_order(task)
     files = _str_list(order.get("files")) or _str_list(task.payload.get("files"))
     if not files:
@@ -208,39 +254,24 @@ def narrowed_item(task: Task) -> PlanItem | None:
         task.payload.get("blocked_reason") or task.payload.get("merge_blocked_reason") or ""
     )
     dropped_files: list[str] = []
+    dropped_symbols: list[str] = []
     if len(files) >= 2:
         named = [f for f in files if f in reason]
         drop = named[-1] if named and len(named) < len(files) else files[-1]
         dropped_files = [drop]
         files = [f for f in files if f != drop]
-    if dropped_files:
-        checks = [
-            c
-            for c in checks
-            if not (
-                isinstance(c, dict)
-                and c.get("kind") == "file_contains"
-                and str(c.get("arg") or "") in dropped_files
-            )
-        ]
-    elif len(checks) > 1:
-        checks = checks[:-1]
     elif adds:
-        dropped_symbol = adds[-1]
+        dropped_symbols = [adds[-1]]
         adds = adds[:-1]
-        checks = [
-            c
-            for c in checks
-            if not (
-                isinstance(c, dict)
-                and c.get("kind") == "exports"
-                and str(c.get("arg") or "") == dropped_symbol
-            )
-        ]
     elif symbols:
+        dropped_symbols = [symbols[-1]]
         symbols = symbols[:-1]
-    elif checks:
-        checks = []
+    else:
+        return None
+    if dropped_files or dropped_symbols:
+        checks = [
+            c for c in checks if not _check_references_dropped(c, dropped_files, dropped_symbols)
+        ]
     if _scope_size(files, symbols, adds, checks) >= before:
         return None
 
@@ -253,16 +284,37 @@ def narrowed_item(task: Task) -> PlanItem | None:
             parsed_checks.extend(parsed)
         elif isinstance(c, str):
             parsed_checks.extend(PlanItem.model_validate({"title": "x", "checks": [c]}).checks)
+    if not parsed_checks:
+        # Narrowing must never produce a checkless order: with no checks
+        # left there is nothing left to verify, and a checkless order
+        # counts as passing elsewhere.
+        return None
+
+    scope_bits: list[str] = []
+    if files:
+        scope_bits.append("files: " + ", ".join(files))
+    if adds:
+        scope_bits.append("adds: " + ", ".join(adds))
+    if symbols:
+        scope_bits.append("relies on: " + ", ".join(symbols))
+    criteria = (
+        f"Partial replacement for the blocked order '{task.title}': only part "
+        "of the original scope remains. "
+        + ("Remaining scope — " + "; ".join(scope_bits) + ". " if scope_bits else "")
+        + "Done when the remaining checks pass: "
+        + ", ".join(render_work_check(c) for c in parsed_checks)
+        + "."
+    )
 
     kpi = task.payload.get("kpi")
     wave = task.payload.get("wave")
     return PlanItem(
-        title=f"Replan: {task.title}",
+        title=f"Replan (partial): {task.title}",
         rationale=(
             "A smaller replacement for a blocked sprint order, narrowed to "
             "the part of the original scope that remains possible."
         ),
-        acceptance_criteria=task.acceptance_criteria,
+        acceptance_criteria=criteria,
         estimated_effort=_EFFORT_DOWN.get(task.estimated_effort, "s"),  # type: ignore[arg-type]
         suggested_owner_role=task.owner_role,
         files=files,
@@ -370,6 +422,7 @@ def attempt_replan(
 
     replacement = create_task(decision, item, task.category)
     replacement.payload["replan_of"] = str(task.id)
+    replacement.payload["replan_partial"] = True
     save_task(replacement)
     task.payload["replanned_by"] = str(replacement.id)
     task.payload[ATTEMPT_KEY] = {
