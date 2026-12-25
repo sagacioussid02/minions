@@ -1002,6 +1002,48 @@ def run_execute_approved(
                 )
                 continue
 
+            if result.skipped and existing_pr_number is not None and not dry_run:
+                # An in-place repair the engineer held back (its checks were
+                # red on the PR head, the branch moved, ...): nothing was
+                # pushed. Close this attempt so the repair loop can try again
+                # under its attempt cap, or escalate at the cap. Left
+                # APPROVED, the PR's trigger would read "repair is queued"
+                # forever and nothing would move.
+                from minions.scheduled.fix_decision import note_repair_held
+
+                with suppress(Exception):
+                    held_run = engineer_runs_store.save(
+                        result,
+                        project=manifest.name,
+                        tenant_id=manifest.tenant_id,
+                        repo=manifest.source.repo,
+                    )
+                    note_repair_held(
+                        engineer_runs_store, repair=held_run, pr_number=existing_pr_number
+                    )
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.status = DecisionStatus.EXECUTED
+                    with suppress(Exception):
+                        store.save(persisted)
+                if task_run is not None:
+                    task_run.fail(
+                        "engineer",
+                        "work",
+                        (result.skip_reason or "repair held back")[:300],
+                    )
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=result.skip_reason or "repair held back; nothing pushed",
+                        reason_code=classify_engineer_skip(result),
+                        reason_detail=result.skip_reason,
+                    )
+                )
+                continue
+
             if result.skipped:
                 reason = result.skip_reason or "engineer crew skipped"
                 guardrail = bool(result.claim_violations or result.api_violations)
