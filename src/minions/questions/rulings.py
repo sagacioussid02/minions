@@ -118,6 +118,13 @@ def ruling_of(q: QuestionRecord) -> tuple[PrAction | None, str]:
     if q.status is QuestionStatus.DROPPED:
         # High risk, owner silent: nothing merges and the PR stays open.
         return "leave", "crew"
+    if q.status is QuestionStatus.ASKED and q.recommendation == _UNCLEAR:
+        # An answer an earlier sweep couldn't read and put back to the owner.
+        # Read it again, so a reading added since (AaaG #32, Dec 26: "make the
+        # changes then merge it") applies without the owner answering twice.
+        action = parse_pr_action(q.answer)
+        if action is not None:
+            return action, "owner"
     return None, ""
 
 
