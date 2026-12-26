@@ -501,6 +501,7 @@ def evaluate_floors(
     floor_history: Callable[[object], Sequence[ActivityEntry]] | None = None,
     record: Callable[[ActivityEntry], Any],
     now: datetime | None = None,
+    has_terminal_receipt: Callable[[Decision], bool] | None = None,
 ) -> list[FloorResult]:
     """Evaluate the floor for every closing and in-window sprint the sweep
     visits (the same candidates as the sprint audit). Never raises: a
@@ -574,7 +575,13 @@ def evaluate_floors(
             )
             results.append(result)
             prior = prior_for(d.id)
-            if not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
+            # D-D4 immutability: once the terminal close receipt exists,
+            # no sweep writes a further sprint_floor record for the
+            # sprint — a late merge appends a fulfillment record on the
+            # close pass's channel, it never rewrites the receipt.
+            if has_terminal_receipt is not None and has_terminal_receipt(d):
+                pass  # the result stands; only the record write is barred
+            elif not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
                 entry = floor_entry(
                     result,
                     tenant_id=d.tenant_id,

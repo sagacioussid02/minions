@@ -63,6 +63,7 @@ from minions.jobs.models import (
     proposal_check_key,
     ritual_key,
     site_sentry_key,
+    sprint_close_key,
 )
 from minions.jobs.store import JobStore
 from minions.launch.mode import LaunchSettings, settings_for
@@ -97,6 +98,20 @@ DEFAULT_CADENCE_HOURS = 168
 MIN_PLANNING_CADENCE_HOURS = CADENCE_MIN_HOURS
 # Scrum is a ritual: it runs at most once a day, whatever a manifest says.
 MIN_RITUAL_CADENCE_HOURS = 24
+
+
+@dataclass(frozen=True)
+class SprintCloseDue:
+    """One due close-pass visit for one sprint (clean-sprint-unblock D-D1):
+    materialized from the sprint's frozen window (or the window derived
+    from its approval time + the resolved cadence, until the close job
+    persists the freeze). ``visit`` is midpoint / end / grace."""
+
+    tenant_id: UUID
+    project: str
+    decision_id: str
+    visit: str
+    run_at: datetime
 
 
 @dataclass(frozen=True)
@@ -143,6 +158,8 @@ class ProjectInput:
     # is the one the dossier decision gates.
     ever_proposed: bool = False
     launch_brief_ready: bool = False
+    # Dedicated close pass (D-D1): this project's due close visits.
+    close_due: tuple[SprintCloseDue, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -526,6 +543,41 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             now=now,
         )
 
+    for p in inputs.projects:
+        # Dedicated close pass (D-D1): one job per (sprint, visit), from
+        # the frozen window — NOT the pr_review ticker. ``enqueue``
+        # dedupes on the active dedupe key, so re-materializing while a
+        # visit is pending is a no-op; no catch-up burst is fired: the
+        # visits are the ordinary due times, and a backlog drains over
+        # successive visits under the close pass's per-visit bound.
+        for due in p.close_due:
+            job = store.enqueue(
+                Job(
+                    tenant_id=due.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SPRINT_CLOSE,
+                    run_at=due.run_at,
+                    dedupe_key=sprint_close_key(
+                        due.tenant_id, p.project, due.decision_id, due.visit
+                    ),
+                    payload={
+                        "source": SCHEDULER_SOURCE,
+                        "decision_id": due.decision_id,
+                        "visit": due.visit,
+                    },
+                    created_at=now,
+                )
+            )
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=due.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SPRINT_CLOSE,
+                    action="enqueued" if job.run_at == due.run_at else "kept",
+                    run_at=job.run_at,
+                )
+            )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -892,6 +944,67 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         )
         with_dossier = {(r[0], r[1]) for r in cur.fetchall()}
 
+    # Dedicated close pass (D-D1): due visits per project, from each
+    # sprint's frozen window when one is on the decision's payload, else
+    # the window derived from its approval time + the resolved cadence.
+    # Sprints that already carry a terminal close receipt are done.
+    close_due_by_project: dict[tuple[Any, str], list[SprintCloseDue]] = {}
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT tenant_id, project, id, resolved_at, created_at,
+                       payload->>'close_window_start', payload->>'close_window_end'
+                FROM decisions
+                WHERE status IN ('approved', 'executed') AND sprint_number IS NOT NULL
+                  AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+                """
+            )
+            close_rows = cur.fetchall()
+            try:
+                cur.execute("SELECT tenant_id, project, decision_id FROM sprint_close_terminal")
+                closed_sprints = {(r[0], r[1], str(r[2])) for r in cur.fetchall()}
+            except Exception:  # noqa: BLE001 - table lands with migration 0058
+                closed_sprints = set()
+    except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
+        close_rows = []
+        closed_sprints = set()
+    cadence_by_project: dict[tuple[Any, str], int] = {}
+    for tenant_id, project, _created_at, manifest_json in project_rows:
+        raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
+        cadence_by_project[(tenant_id, raw0.get("name") or project)] = effective_cadence_hours(
+            raw0,
+            settings_override=None,
+        )
+    if close_rows:
+        from minions.sprint_audit.close_pass import due_times as _close_due_times
+        from minions.sprints.window import SprintWindow as _SprintWindow
+
+        for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
+            if (tid, proj, str(did)) in closed_sprints:
+                continue
+            try:
+                if fstart and fend:
+                    window = _SprintWindow(
+                        start=datetime.fromisoformat(fstart), end=datetime.fromisoformat(fend)
+                    )
+                else:
+                    start = resolved_at or created_at
+                    hours = cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
+                    window = _SprintWindow(start=start, end=start + timedelta(hours=hours))
+                for visit, run_at in _close_due_times(window).items():
+                    close_due_by_project.setdefault((tid, proj), []).append(
+                        SprintCloseDue(
+                            tenant_id=tid,
+                            project=proj,
+                            decision_id=str(did),
+                            visit=visit,
+                            run_at=run_at,
+                        )
+                    )
+            except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
+                continue
+
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
     store = settings_store
@@ -933,6 +1046,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
                 ever_proposed=(tenant_id, name) in ever_proposed,
                 launch_brief_ready=has_saved_brief(raw),
+                close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
             )
         )
         if tenant_id not in tenant_ids:

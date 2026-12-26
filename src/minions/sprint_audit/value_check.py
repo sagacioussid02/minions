@@ -86,6 +86,10 @@ class CloseEvidence:
     # predecessor with a floor_response and no addresses_floor order —
     # i.e. the response-counts-as-green token (D16) is already spent.
     prior_response_only: bool = False
+    # The terminal close receipt's id this evidence binds to (D-C1 /
+    # D-D4): floor and lead evidence must name the SAME receipt id; a
+    # lead record linked to a different revision is not evidence.
+    terminal_receipt_id: str | None = None
 
     @property
     def verdict(self) -> str | None:
@@ -360,6 +364,9 @@ def evidence_from_records(
         if isinstance(lead_deltas, list) and lead_deltas
         else tuple(dict(d) for d in kpi_deltas)
     )
+    receipt_id = (floor_entry.extra or {}).get("terminal_receipt_id") or extra.get(
+        "terminal_receipt_id"
+    )
     review = extra.get("sprint_review")
     if not isinstance(review, str) or not review:
         review = sprint_review_state(decision=decision, questions=list(questions))
@@ -372,6 +379,7 @@ def evidence_from_records(
         sprint_review=review,
         close_assessment=assessment if isinstance(assessment, str) and assessment else None,
         prior_response_only=prior_response_only,
+        terminal_receipt_id=receipt_id if isinstance(receipt_id, str) else None,
     )
 
 
