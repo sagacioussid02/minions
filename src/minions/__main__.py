@@ -3082,7 +3082,11 @@ def worker(
         from minions import activity
         from minions.activity import append as append_activity
         from minions.autonomy.act import merge_and_tell
-        from minions.autonomy.conflicts import conflict_resolution_pending, handle_conflicts
+        from minions.autonomy.conflicts import (
+            conflict_resolution_executed,
+            conflict_resolution_pending,
+            handle_conflicts,
+        )
         from minions.autonomy.consent import notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
@@ -3577,13 +3581,19 @@ def worker(
                 resolution_pending=lambda rec: conflict_resolution_pending(
                     _store().list_all(), project=rec.project, pr_number=rec.pr_number
                 ),
+                resolution_executed=lambda rec: conflict_resolution_executed(
+                    _store().list_all(), project=rec.project, pr_number=rec.pr_number
+                ),
+                prior_entries=activity.read_events(
+                    ["autonomous_action"], project=name, tenant_id=tenant
+                ),
                 save=runs.update,
                 record_activity=append_activity,
                 notify=notify,
                 set_notify_failed=_set_failed(name),
             )
             for k, v in got_c.items():
-                conflicts[k] += v
+                conflicts[k] = conflicts.get(k, 0) + v
 
         watched = {"green": 0, "red": 0, "waiting": 0, "unknown": 0}
         for name, m in by_name.items():

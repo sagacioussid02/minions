@@ -250,12 +250,16 @@ def _conflicts(gh: _CGH, rec: EngineerRunRecord, **kw: Any) -> dict[str, Any]:
     return {"counts": counts, "queued": queued, "log": log, "mails": mails, "saved": saved}
 
 
-def test_a_low_risk_conflict_is_resolved_logged_and_told() -> None:
+def test_a_low_risk_conflict_is_queued_logged_as_attempt_and_told() -> None:
     rec = _rec()
     r = _conflicts(_CGH(), rec)
-    assert r["queued"] == ["d1"] and r["counts"]["resolve"] == 1
+    assert r["queued"] == ["d1"] and r["counts"]["resolve_attempted"] == 1
+    # Ledger-truth: queueing records the attempt, never the result — the
+    # "resolve" row waits for a re-read that finds the PR clean.
+    assert r["counts"]["resolve"] == 0
     extra = r["log"][0].extra
-    assert extra["action"] == "conflict_resolution" and extra["outcome"] == "resolve"
+    assert extra["action"] == "conflict_resolution" and extra["outcome"] == "resolve_attempted"
+    assert extra["attempt_key"] == "h1:b1"
     assert extra["shadow"] is False and extra["undo"]
     assert len(r["mails"]) == 1
     assert rec.conflict_blocked_key == "h1:b1"
@@ -360,7 +364,8 @@ def test_an_executed_conflict_decision_allows_a_requeue_once_the_head_moves() ->
     filed[0].status = DecisionStatus.EXECUTED
     gh.head_sha = "h2"  # the executed resolution pushed; the PR is still dirty
     second = _conflicts(gh, rec, resolution_pending=pending)
-    assert second["queued"] == ["d1"] and second["counts"]["resolve"] == 1
+    assert second["queued"] == ["d1"] and second["counts"]["resolve_attempted"] == 1
+    assert second["counts"]["resolve"] == 0
 
 
 def test_a_failed_owner_notice_after_a_resolution_is_flagged() -> None:
