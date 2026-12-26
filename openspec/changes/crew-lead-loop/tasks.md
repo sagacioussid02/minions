@@ -44,8 +44,13 @@ recorded.
   list; close assessment carries the floor verdict and names the PO
   on a below-floor close. Web tests: the record renders from a
   fixture.
+  Merge record: PR #675 (squash `efe17b0`), merged Dec 25, 2026.
 - [x] **2. The value check: floor-result consumption (Phase A).**
-  *(Merge record: pending — coordinator to finalize on merge.)*
+  *(Merge record: PR #681, squash `750748c`, merged Dec 25, 2026.
+  Built D2 + the Phase A half of D16 — a floor/KPI response counts
+  green once; a second consecutive response-only below-floor plan is
+  stamped response-only. The mandate-routing half of D16 is Phase B
+  task 23.)*
   Design D2: planning context gains the close-evidence block (prior
   sprint's floor verdict/counts from the `sprint_floor` record, KPI
   deltas from the close report, `sprint_review` state, the lead
@@ -60,7 +65,10 @@ recorded.
   unanswered → stamped, not dropped; answered by order or PO
   response → passes; waived prior → inert; no prior sprint → inert.
 - [x] **3. In-window steering (Phase A).**
-  *(Merge record: pending — coordinator to finalize on merge.)*
+  *(Merge record: PR #682, squash `598bb80`, merged Dec 26, 2026.
+  The remaining-window budget check owns an effort→hours table in
+  `sprint_audit/steering.py` (`EFFORT_HOURS`) — no such mapping
+  existed elsewhere in the codebase.)*
   Design D3: on the floor sweep's in-window visits, when the window
   is past midpoint and the basis count is under half the target,
   the PO appends at most one steering order — drawn from owner
@@ -74,6 +82,18 @@ recorded.
   candidate is not appended and the trend exception is recorded;
   cap of one per sprint enforced across sweeps; no steering after
   window end; no owner question filed mid-window.
+
+  **Phase A close-out (Dec 26, 2026).** Tasks 1–3 are merged:
+  #675 (lead record), #681 (value check), #682 (in-window
+  steering). The D11 correction — the mandate keeps its own state,
+  never `autonomy_frozen_at` — landed as PR #676 between them.
+  Known Phase A readings: task 1's owner-touches count covers
+  question records only (holds/labels have no record source), and
+  the below-floor-trend exception is a structured lead-record
+  decision (the exceptions surface is Phase B task 6). Phase B
+  (tasks 4–28) stays gated on Phase A evidence: one full live
+  sprint with a lead record, a value-check verdict, and a steering
+  check recorded.
 - [ ] **4. The mandate record + HQ settings (Phase B).**
   Design D4: `ProjectSettings` gains `mandate` (`enabled`,
   `paused`, `scope_paths`, `budget_cap_usd`, `floor_target`) with
