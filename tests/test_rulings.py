@@ -89,7 +89,12 @@ def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
 
 
 def _apply(
-    runs: EngineerRunStore, questions: QuestionStore, gh: _GH, *, dry_run: bool = False
+    runs: EngineerRunStore,
+    questions: QuestionStore,
+    gh: _GH,
+    *,
+    dry_run: bool = False,
+    settings_for: Any = None,
 ) -> list[Any]:
     return apply_pr_rulings(
         tenant_id=TENANT,
@@ -100,6 +105,7 @@ def _apply(
         open_github=lambda _m: gh,  # type: ignore[arg-type,return-value]
         now=T0,
         dry_run=dry_run,
+        settings_for=settings_for,
     )
 
 
@@ -125,8 +131,11 @@ def test_written_answers_map_to_one_action(text: str, action: str | None) -> Non
 def test_model_values_are_normalized() -> None:
     assert normalize_pr_action("Another round") == "another_round"
     assert normalize_pr_action("CLOSE") == "close"
-    assert normalize_pr_action("merge") is None
-    assert Proposal(decision="x", pr_action="merge").pr_action is None
+    # D-A1: "merge" is a typed action only — normalize (the structured
+    # path) accepts it; parse_pr_action (the prose path) never returns it.
+    assert normalize_pr_action("merge") == "merge"
+    assert normalize_pr_action("merge_pr") == "merge"
+    assert Proposal(decision="x", pr_action="merge").pr_action == "merge"
     assert Proposal(decision="x", pr_action="leave").pr_action == "leave"
 
 
@@ -364,3 +373,168 @@ def test_an_owner_instruction_is_another_round_with_their_words(tmp_path: Path) 
     assert out[0].status == "applied" and out[0].action == "another_round"
     after = runs.get(rec.decision_id)
     assert after is not None and after.owner_feedback == words
+
+
+# ---- clean-sprint-unblock PR-A: merge rulings (D-A) ----------------------------
+
+
+class _MergeGH(_HeadGH):
+    """A GitHub fake that records any direct merge-path write, so a test
+    can prove the ruling itself never merges, approves or marks ready."""
+
+    def __init__(self, head: str) -> None:
+        super().__init__(head)
+        self.merged: list[int] = []
+        self.readied: list[int] = []
+
+    def merge_pull_request(self, *, number: int, **kw: Any) -> bool:
+        self.merged.append(number)
+        return True
+
+    def mark_pull_request_ready(self, *, number: int) -> None:
+        self.readied.append(number)
+
+
+def _merge_settings(merge: str = "crew_low_medium", consent: bool = True) -> Any:
+    from minions.settings.model import Consent, Permissions, ProjectSettings
+
+    return ProjectSettings(
+        permissions=Permissions(
+            merge=merge,  # type: ignore[arg-type]
+            consent=Consent.granted(T0) if consent else None,
+        )
+    )
+
+
+def _merge_question(**kw: Any) -> QuestionRecord:
+    fields: dict[str, Any] = {
+        "decision": "Merge the PR as it is",
+        "pr_action": "merge",
+        "risk": "low",
+    }
+    fields.update(kw)
+    return _question(QuestionStatus.DECIDED, **fields)
+
+
+def test_prose_merge_decision_produces_no_merge_ruling(tmp_path: Path) -> None:
+    """Dot's probe 1, prose half: "Merge the PR as it is" as decision text
+    with no typed action is not a merge ruling (D-A1)."""
+    from minions.questions.rulings import parse_pr_action, ruling_of
+
+    assert parse_pr_action("Merge the PR as it is") is None
+    q = _question(QuestionStatus.DECIDED, decision="Merge the PR as it is")
+    assert ruling_of(q) == (None, "crew")
+
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+    assert out[0].action != "merge" and gh.merged == []
+
+
+def test_typed_merge_ruling_applies_and_routes_without_merging(tmp_path: Path) -> None:
+    """Dot's probe 1, typed half + D-A3: scoped PR, ruled head, consent
+    covering the risk → applied; counters and the crew-round count are
+    unchanged (the cap does not block a merge either: the record already
+    spent its crew round), and the PR is routed to the review/gate path
+    with no direct GitHub merge from the ruling."""
+    from minions.questions.rulings import ruling_of
+
+    q = _merge_question()
+    assert ruling_of(q) == ("merge", "crew")
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head="aaa1111", rounds_granted_by_crew=1,
+        owner_must_merge=True, merge_blocked_reason="escalated",
+    )  # fmt: skip
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert [o.status for o in out] == ["applied"] and out[0].action == "merge"
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.escalated_question_id is None and after.escalated_at_head is None
+    assert after.repair_lease_holder is None
+    assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
+    assert after.rounds_granted_by_crew == 1  # NOT spent by a merge ruling
+    assert after.ruling_applied_action == "merge"
+    # Routed, not merged: back into the exact-head review entry of the
+    # crew-merge path, the owner-merge hold lifted, and the only GitHub
+    # write is the comment the other actions also post.
+    assert after.review_status == "not_started" and after.owner_must_merge is False
+    assert gh.merged == [] and gh.readied == [] and gh.closed == []
+    assert "Merge ruling applied" in gh.comments[0]
+    assert _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings()) == []
+
+
+def test_merge_ruling_after_the_head_moved_is_reasked(tmp_path: Path) -> None:
+    q = _merge_question()
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("bbb2222")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert out[0].status == "reasked" and out[0].action == "merge"
+    assert gh.merged == []
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ASKED
+
+
+@pytest.mark.parametrize(
+    "settings_for",
+    [
+        lambda _r, _q: _merge_settings(merge="crew_low"),  # medium risk is above the cap
+        lambda _r, _q: _merge_settings(consent=False),  # no active consent
+        lambda _r, _q: None,  # no saved settings
+    ],
+)
+def test_merge_ruling_the_consent_does_not_cover_is_left_to_the_owner(
+    tmp_path: Path, settings_for: Any
+) -> None:
+    """D-A2 consent failure: not applied, no re-ask loop — the question
+    stays DECIDED for the owner and the PR falls back to the ordinary
+    merge_pr ask."""
+    q = _merge_question(risk="medium")
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=settings_for)
+
+    assert out[0].status == "waiting" and out[0].action == "merge"
+    assert "left to the owner" in out[0].reason
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.escalated_question_id == str(q.id)  # not cleared, not applied
+    assert after.ruling_applied_question_id is None
+    assert after.followup_attempts == 2 and after.review_round == 3
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.DECIDED  # never re-asked
+    assert gh.merged == [] and gh.comments == []
+
+
+def test_merge_ruling_with_unreadable_settings_is_not_applied(tmp_path: Path) -> None:
+    def boom(_r: Any, _q: Any) -> Any:
+        raise RuntimeError("settings store down")
+
+    q = _merge_question()
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=boom)
+
+    assert out[0].status == "waiting" and out[0].action == "merge"
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.escalated_question_id == str(q.id)
+    assert gh.merged == []
+
+
+def test_merge_ruling_scoped_to_another_pr_is_reasked(tmp_path: Path) -> None:
+    q = _merge_question(related_pr_number=9)
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert out[0].status == "reasked" and gh.merged == []
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ASKED
+    assert "#9" in (back.recommendation or "")
