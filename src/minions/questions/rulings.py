@@ -66,7 +66,11 @@ _ALIASES: dict[str, PrAction] = {
 
 _ANOTHER = re.compile(
     r"\b(reset|retry|try again|another (?:fix |repair |review )?(?:round|try|attempt)"
-    r"|one more (?:round|try|attempt|fix))\b",
+    r"|one more (?:round|try|attempt|fix)"
+    # Dec 26, AaaG #32: "Make the changes then and merge it then".
+    r"|make (?:the |these |those )?(?:changes|fixes)"
+    r"|fix the (?:issues|comments|review)"
+    r"|address (?:the |these |those )?(?:comments|changes|review|feedback))\b",
     re.IGNORECASE,
 )
 _CLOSE = re.compile(
@@ -163,6 +167,24 @@ def _head_moved(
     return head if head and head != pinned else None
 
 
+def _same_text(a: str | None, b: str | None) -> bool:
+    def norm(t: str | None) -> str:
+        return re.sub(r"\W+", " ", (t or "").lower()).strip()
+
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _defers_to_po(q: QuestionRecord) -> bool:
+    """The owner answered with the question's default, which leaves the
+    decision to the Product Owner. Also true for such an answer that an
+    earlier sweep put back to the owner as unclear."""
+    if not _same_text(q.answer, q.default_answer):
+        return False
+    if q.status is QuestionStatus.ANSWERED:
+        return True
+    return q.status is QuestionStatus.ASKED and q.recommendation == _UNCLEAR
+
+
 def _reask(q: QuestionRecord, *, reason: str, now: datetime) -> None:
     q.status = QuestionStatus.ASKED
     q.authority = "owner"
@@ -223,6 +245,20 @@ def apply_pr_rulings(
             q = questions_store.get(qid)
             if q is None:
                 out("waiting", "escalation question not found")
+                continue
+            if _defers_to_po(q):
+                # The owner picked the default, which says the Product Owner
+                # decides. Hand it to the PO's judgment now instead of asking
+                # the owner again (Dec 26: twin #120/#121 sat re-asked).
+                if not dry_run:
+                    q.status = QuestionStatus.ASKED
+                    q.authority = "po"
+                    q.decide_at = now
+                    q.judgment_queued_at = None
+                    q.escalation_reason = "You left this to the Product Owner."
+                    q.recommendation = None
+                    questions_store.save(q)
+                out("waiting", "the owner left it to the Product Owner", by="owner")
                 continue
             action, by = ruling_of(q)
             if not by:
