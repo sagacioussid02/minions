@@ -118,7 +118,9 @@ const RITUAL: Record<string, { title: string; next: string | null; href: string 
 
 /** Recurring checks, collapsed to one row per kind and project. */
 const CHECK: Record<string, { title: string; every: string }> = {
-  site_sentry: { title: "Site checks", every: "every 10 minutes" },
+  // A site_sentry job is also used for deployment discovery without a URL.
+  // The pending job gives the next run, not evidence of active monitoring.
+  site_sentry: { title: "Site checks", every: "every 10 minutes when monitoring; discovery every 6 hours otherwise" },
   pr_review: { title: "PR review passes", every: "about every hour while PRs are open" },
   pr_sync: { title: "PR status sync", every: "about every hour while PRs are open" },
   initiative: { title: "The crew looks for new work", every: "about once a day" },
@@ -218,7 +220,7 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
           who: "crew",
           next: null,
           source: "the job queue",
-          href: null,
+          href: j.kind === "site_sentry" ? "/hq/sentry" : null,
           every: check.every,
         });
       }
@@ -290,7 +292,7 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
         who: "owner",
         next: high ? "The question closes and you are told" : "The crew decides; you can override it",
         source: "the question's deadline",
-        href: "/hq/crew#questions",
+        href: input.founder ? "/admin#questions" : "/hq/decisions#questions",
       });
     }
     const askedAt = ms(q.asked_at);
@@ -305,7 +307,7 @@ export function buildUpcoming(input: UpcomingInput, now: Date, horizonDays: numb
         who: "owner",
         next: "An email reminder",
         source: "the question sweep's reminder schedule",
-        href: "/hq/crew#questions",
+        href: input.founder ? "/admin#questions" : "/hq/decisions#questions",
       });
     }
   }
