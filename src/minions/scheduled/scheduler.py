@@ -66,6 +66,7 @@ from minions.launch.onboard import (
     has_saved_brief,
 )
 from minions.models.manifest import Manifest
+from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 
 logger = logging.getLogger(__name__)
@@ -84,7 +85,10 @@ PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
 DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
-# Scrum and planning run at most once a day, whatever a manifest says.
+# Planning is work, not a ritual: its recurrence follows the manifest
+# cadence down to the canonical 1h minimum from the settings model.
+MIN_PLANNING_CADENCE_HOURS = CADENCE_MIN_HOURS
+# Scrum is a ritual: it runs at most once a day, whatever a manifest says.
 MIN_RITUAL_CADENCE_HOURS = 24
 
 
@@ -579,11 +583,13 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 # ---- inputs from the database --------------------------------------------------
 
 
-def cadence_hours(raw: dict[str, Any], name: str) -> int:
+def cadence_hours(raw: dict[str, Any], name: str, floor: int = MIN_RITUAL_CADENCE_HOURS) -> int:
     """A project's cadence from its stored manifest, defaulting to weekly.
 
     An out-of-range value falls back to the default with a warning instead
-    of dropping the project from scheduling.
+    of dropping the project from scheduling. A valid value below ``floor``
+    is raised to it: the caller picks the floor, because planning and scrum
+    are floored differently (see the call sites in ``load_scheduler_inputs``).
     """
     value = raw.get(name)
     if value is None:
@@ -598,18 +604,20 @@ def cadence_hours(raw: dict[str, Any], name: str) -> int:
     if not lo <= hours <= hi:
         logger.warning("invalid %s=%r; using %d", name, value, DEFAULT_CADENCE_HOURS)
         return DEFAULT_CADENCE_HOURS
-    if hours < MIN_RITUAL_CADENCE_HOURS:
+    if hours < floor:
         # Beta design rule 5: minionsy's manifests said 1, so each project
         # ran 168 scrums a week and paid for judgment meetings within hours
-        # of a PR blocker. Rituals run at most daily; work isn't ritual-bound.
+        # of a PR blocker. That blowup was scrums — rituals keep the daily
+        # floor. Planning is work, not a ritual, so its call site passes
+        # the 1h floor and planning follows the manifest cadence.
         logger.warning(
             "%s=%d is below the %dh floor; using %d",
             name,
             hours,
-            MIN_RITUAL_CADENCE_HOURS,
-            MIN_RITUAL_CADENCE_HOURS,
+            floor,
+            floor,
         )
-        return MIN_RITUAL_CADENCE_HOURS
+        return floor
     return hours
 
 
@@ -824,7 +832,9 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 tenant_id=tenant_id,
                 project=project,
                 created_at=created_at,
-                planning_cadence_hours=cadence_hours(raw, "planning_cadence_hours"),
+                planning_cadence_hours=cadence_hours(
+                    raw, "planning_cadence_hours", floor=MIN_PLANNING_CADENCE_HOURS
+                ),
                 scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
                 pending_proposal_sprint=pending.get((tenant_id, name)),
                 last_proposal_resolved_at=resolved.get((tenant_id, name)),
