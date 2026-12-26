@@ -1,7 +1,7 @@
 """Planning cadence in HQ settings (delivery-floor task 8, design D9).
 
 ``ProjectSettings.planning_cadence_hours`` is the owner's sprint-window
-length: an integer within 24–720, or None when unset. The window resolver's
+length: an integer within 1–720, or None when unset. The window resolver's
 effective cadence reads settings → manifest → 168.
 """
 
@@ -45,13 +45,13 @@ def test_cadence_defaults_to_unset() -> None:
     assert ProjectSettings().planning_cadence_hours is None
 
 
-@pytest.mark.parametrize("hours", [24, 72, 168, 720])
+@pytest.mark.parametrize("hours", [1, 2, 24, 72, 168, 720])
 def test_cadence_bounds_are_inclusive(hours: int) -> None:
     assert ProjectSettings(planning_cadence_hours=hours).planning_cadence_hours == hours
 
 
-@pytest.mark.parametrize("hours", [0, 1, 23, 721, 9999, -24])
-def test_cadence_outside_24_to_720_is_rejected(hours: int) -> None:
+@pytest.mark.parametrize("hours", [0, -1, -24, 721, 9999])
+def test_cadence_outside_1_to_720_is_rejected(hours: int) -> None:
     with pytest.raises(ValidationError):
         ProjectSettings(planning_cadence_hours=hours)
 
@@ -105,10 +105,11 @@ def test_derived_settings_carry_the_manifest_cadence() -> None:
     assert settings_cadence_hours(ProjectSettings()) is None
 
 
-def test_derived_settings_leave_a_sub_daily_manifest_cadence_unset() -> None:
-    # The manifest allows 1h; the settings bounds start at 24h (D9), so the
-    # derived record carries no cadence and the resolver reads the manifest.
-    assert derived_settings(_manifest(1), NOW).planning_cadence_hours is None
+@pytest.mark.parametrize("cadence", [1, 2])
+def test_derived_settings_carry_a_sub_daily_manifest_cadence(cadence: int) -> None:
+    # The manifest allows 1h and the settings bounds now start at 1h (D9),
+    # so a sub-daily manifest cadence carries into the derived record.
+    assert derived_settings(_manifest(cadence), NOW).planning_cadence_hours == cadence
 
 
 def test_load_settings_exposes_a_saved_cadence(tmp_path: Path) -> None:
