@@ -32,6 +32,7 @@ from minions.crews.skip_reasons import (
     DRY_RUN_DECISION,
     OPEN_PR_CAP,
     PLATFORM_INCIDENT_ELSEWHERE,
+    PR_ALREADY_CLOSED,
     RUN_ALREADY_EXISTS,
     SOURCE_NOT_GITHUB,
     TASKS_NOT_QUEUED,
@@ -567,6 +568,25 @@ def _record_dispatch_skip(
         logger.warning("could not record dispatch skip for %s", decision.id, exc_info=True)
 
 
+def _live_pr_terminal_state(github: Any, pr_number: int) -> str | None:
+    """``"merged"`` / ``"closed"`` when the PR is finished on GitHub, else None.
+
+    A failed read also returns None: an unreadable PR is not evidence it
+    finished, so the caller falls through to the existing execution path
+    (whose own machinery-failure handling covers a broken client).
+    """
+    try:
+        pr = github.get_pull_request(pr_number)
+    except Exception:  # noqa: BLE001 — a failed read proves nothing
+        logger.warning("live PR state check failed for #%s", pr_number, exc_info=True)
+        return None
+    if getattr(pr, "merged", False):
+        return "merged"
+    if getattr(pr, "state", None) == "closed":
+        return "closed"
+    return None
+
+
 def run_execute_approved(
     *,
     projects_dir: Path,
@@ -1013,25 +1033,36 @@ def run_execute_approved(
                     ],
                 )
             )
+            dead_pr_state: str | None = None
+            result: EngineerResult | None = None
             try:
                 if task is not None and not dry_run:
                     task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
                 with github, activate(task_run) if task_run is not None else nullcontext():
-                    result = runner(
-                        decision,
-                        manifest,
-                        github=github,
-                        dry_run=dry_run,
-                        api_key=api_key,
-                        cost_log_path=cost_log_path,
-                        task=task,
-                        target_branch=target_branch,
-                        existing_pr_number=existing_pr_number,
-                        retry_attempt=retry_attempt,
-                        is_conflict_resolution=is_conflict_resolution,
-                        is_review_response=is_review_response,
-                        output_override=output_override,
-                    )
+                    if existing_pr_number is not None and not dry_run:
+                        # Zombie guard: filing checked only the stored
+                        # record's pr_state; the PR may have merged or
+                        # closed while this in-place decision queued.
+                        # Re-read its live state — a finished PR makes
+                        # the repair moot. A failed read returns None
+                        # and execution proceeds exactly as before.
+                        dead_pr_state = _live_pr_terminal_state(github, existing_pr_number)
+                    if dead_pr_state is None:
+                        result = runner(
+                            decision,
+                            manifest,
+                            github=github,
+                            dry_run=dry_run,
+                            api_key=api_key,
+                            cost_log_path=cost_log_path,
+                            task=task,
+                            target_branch=target_branch,
+                            existing_pr_number=existing_pr_number,
+                            retry_attempt=retry_attempt,
+                            is_conflict_resolution=is_conflict_resolution,
+                            is_review_response=is_review_response,
+                            output_override=output_override,
+                        )
             except BudgetBreachError as e:
                 if task_run is not None:
                     task_run.wait("external", f"Over budget: {e}"[:200])
@@ -1062,6 +1093,49 @@ def run_execute_approved(
                 )
                 continue
 
+            if dead_pr_state is not None:
+                # The PR finished while this repair queued: skip execution
+                # and close the decision/run out terminally with the reason
+                # recorded. No engineer run is saved, so this never counts
+                # as a repair attempt (followup_attempts untouched).
+                reason = (
+                    f"PR #{existing_pr_number} is {dead_pr_state} on GitHub; "
+                    "the in-place repair is moot and was not run"
+                )
+                if task_run is not None:
+                    task_run.fail("engineer", "work", reason[:300])
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=PR_ALREADY_CLOSED,
+                    detail=reason,
+                    tasks=[task] if task is not None else [],
+                    task_store=task_store,
+                    decision_store=store,
+                )
+                if task is not None and task_store is not None:
+                    with suppress(Exception):
+                        blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                        blocked.payload["blocked_reason"] = reason
+                        blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
+                        task_store.save(blocked)  # type: ignore[union-attr]
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.status = DecisionStatus.EXECUTED
+                    with suppress(Exception):
+                        store.save(persisted)
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=reason,
+                        reason_code=PR_ALREADY_CLOSED,
+                        reason_detail=reason,
+                    )
+                )
+                continue
+
+            assert result is not None  # a dead PR continued above
             if result.skipped and existing_pr_number is not None and not dry_run:
                 # An in-place repair the engineer held back (its checks were
                 # red on the PR head, the branch moved, ...): nothing was
@@ -1201,8 +1275,20 @@ def run_execute_approved(
                     # review at its new head (first-user test B3).
                     from minions.scheduled.fix_decision import mark_in_place_repair
 
+                    repaired_original = None
                     with suppress(Exception):
-                        mark_in_place_repair(engineer_runs_store, repair=saved_run)
+                        repaired_original = mark_in_place_repair(
+                            engineer_runs_store, repair=saved_run
+                        )
+                    if repaired_original is not None and task_run is not None:
+                        # The repair succeeded and its row was stripped of
+                        # the PR, so nothing downstream will ever move this
+                        # run again: close it here, like every other
+                        # outcome closes its run. (The mirror also maps a
+                        # stripped repair row to succeeded; this covers the
+                        # mark being suppressed or failing partway.)
+                        with suppress(Exception):
+                            task_run.succeed()
 
                 if task is not None:
                     with suppress(Exception):
