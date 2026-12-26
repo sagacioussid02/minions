@@ -2188,6 +2188,7 @@ def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
     count as removed; a changed file whose head cannot be read is
     skipped, never guessed.
     """
+    from minions.autonomy.risk import changed_paths
     from minions.crews.api_surface import diff_public_api, is_source_path
 
     pr = gh.get_pull_request(pr_number)
@@ -2199,7 +2200,10 @@ def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
     except Exception:  # noqa: BLE001 — no merge base: read at the base branch
         base_ref = pr.base
     files = gh.list_pull_request_files(pr_number, per_page=100)
-    source = [f for f in files if is_source_path(str(f.get("filename") or ""))]
+    # An entry counts when EITHER path is a source path: a source file
+    # renamed to a non-source path (docs/, tests/, a .txt extension) is
+    # still a source change — every export it held leaves the surface.
+    source = [f for f in files if any(is_source_path(p) for p in changed_paths(f))]
     if len(source) > 50:
         return None
     changed: list[tuple[str, str | None, str]] = []
@@ -2209,6 +2213,17 @@ def _pr_api_diff(gh: Any, pr_number: int) -> Any | None:
         if status == "removed":
             changed.append((path, gh.get_text_file(path=path, branch=base_ref), ""))
             continue
+        if status == "renamed":
+            prev = str(f.get("previous_filename") or "")
+            if prev and is_source_path(prev) and not is_source_path(path):
+                # Renamed OUT of the source surface: the file's content
+                # now lives at a non-source destination, so in the
+                # source surface the file is gone — label the entry
+                # with the source path (so base and head are parsed as
+                # the same surface) and give it an empty head, exactly
+                # as for a removed file, so its exports count as removed.
+                changed.append((prev, gh.get_text_file(path=prev, branch=base_ref), ""))
+                continue
         head = gh.get_text_file(path=path, branch=head_ref)
         if head is None:
             continue
