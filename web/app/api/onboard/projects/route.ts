@@ -13,6 +13,7 @@ import {
   createProjectValidated,
   exceedsProjectCap,
   listProjectConnections,
+  SANDBOX_LIFETIME_BUDGET_USD,
   validateManifestShape,
 } from "@/lib/tenant-projects";
 
@@ -116,7 +117,6 @@ export async function POST(req: NextRequest) {
 
   // Free-tier lifetime limits remain separate from the budgets the owner set.
   const isSandbox = tenant.plan === "free";
-  const SANDBOX_LIFETIME_BUDGET_USD = 2.0;
 
   // Build and shape-validate every manifest BEFORE writing any of them,
   // so a bad entry can never leave a partial batch behind; the writes
