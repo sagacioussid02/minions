@@ -371,6 +371,13 @@ class StructuredSprintPlan(BaseModel):
     floor_answer: str | None = None
     floor_unaddressed: list[str] = Field(default_factory=list)
     floor_response_only: bool = False
+    # clean-sprint-unblock PR-C (D-D5 third state): stamped by planning
+    # when this plan's predecessor sprint has no VERIFIED terminal
+    # close receipt (unverified / legacy-unknown / fallback-released).
+    # "prior close unverified" — never indistinguishable from a first
+    # sprint, which carries neither field.
+    prior_close_unverified: bool = False
+    prior_close_stamp: str = ""
 
     @field_validator("floor_response", mode="before")
     @classmethod
