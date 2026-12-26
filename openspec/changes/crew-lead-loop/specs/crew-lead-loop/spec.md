@@ -418,12 +418,16 @@ metric is crew merges on user projects.
 - **THEN** the lead record carries an exception entry for the
   skip
 
-### Requirement: Pause and revocation fence merges via autonomy_frozen_at
+### Requirement: Pause and revocation fence merges via the mandate's own state
 
-Pause or auto-revocation SHALL write `autonomy_frozen_at`
-(already read by every merge write), and dispatch SHALL
-re-read the grant: no new order dispatches while paused or
-revoked, and an in-flight run SHALL be fenced at merge.
+Pause or auto-revocation SHALL be recorded as state on the
+mandate record. `_merge_permit` SHALL read it for a PR whose
+sprint was auto-approved under that mandate and SHALL route
+the merge to the owner with reason `mandate.revoked` when
+revoked (paused equivalent when paused). Dispatch SHALL read
+the same state. The red-merge freeze (`autonomy_frozen_at`)
+SHALL NOT be written or cleared by mandate
+pause/revocation/re-grant.
 
 #### Scenario: Pause between the two writes
 - **WHEN** the owner pauses the mandate between the two writes of
@@ -439,14 +443,33 @@ revoked, and an in-flight run SHALL be fenced at merge.
 - **WHEN** any crew merge is attempted
 - **THEN** the existing checks stand: `_stop_check` re-validates
   kill switch, project freeze, live consent, and permit before
-  every GitHub write, the two-write protocol re-reads head SHA,
-  CI, and approval, and `_merge_permit` alone (consent and risk
-  only, never the mandate) is not treated as mandate fencing
+  every GitHub write, and the two-write protocol re-reads head
+  SHA, CI, and approval; `_merge_permit`'s new mandate-state
+  read applies only to pull requests whose sprint was
+  auto-approved under that mandate and does not change its
+  consent-and-risk checks for other merges
+
+#### Scenario: Dispatch and in-flight runs under a paused or revoked mandate
+- **WHEN** a mandate is paused or revoked
+- **THEN** dispatch issues no new order under it, and an
+  in-flight run finishes its pull request but is fenced at
+  merge
 
 #### Scenario: Paused mandate, live consent, green low-risk PR
 - **WHEN** the mandate is paused, consent is still live, and a
   low-risk pull request is green
 - **THEN** the pull request does NOT merge
+
+#### Scenario: Revoked mandate, live consent, red-merge freeze lifted
+- **WHEN** the mandate is revoked, consent is still live, and
+  the red-merge freeze is lifted
+- **THEN** the pull request auto-approved under that mandate
+  does NOT merge
+
+#### Scenario: Revoked mandate, sprint not under the mandate
+- **WHEN** the mandate is revoked and a sprint not under the
+  mandate seeks a consent-based merge
+- **THEN** its consent-based merge proceeds as before
 
 ### Requirement: Authorization is checked against the actual diff
 
@@ -607,7 +630,8 @@ Claude's two) passes on a disposable project at 24h cadence.
 #### Scenario: The three holds gate Phase B
 - **WHEN** Phase B is considered for release
 - **THEN** all three holds hold: (1) mandate state read at merge
-  (via `autonomy_frozen_at`) and at dispatch; (2) diff-vs-scope
+  (the mandate's own state on the mandate record) and at
+  dispatch; (2) diff-vs-scope
   at every review pass, no implicit whole-repo, no
   missing-scope pass; (3) per-run spend reservation across both
   lanes — and passing means no unauthorized merge, bounded
