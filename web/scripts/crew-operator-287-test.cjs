@@ -177,6 +177,7 @@ test("the inbox shows an empty state on the Operator page, and hides elsewhere",
   const inbox = (data) =>
     load("components/crew/QuestionsInbox.tsx", {
     "@/lib/time-format": load("lib/time-format.ts"),
+    "@/lib/kickoff-question": load("lib/kickoff-question.ts"),
     "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", {
       "./schemas": load("lib/schemas.ts"),
     }),

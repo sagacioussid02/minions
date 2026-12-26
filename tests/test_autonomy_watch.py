@@ -7,9 +7,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from minions.activity import ActivityEntry
-from minions.autonomy.conflicts import decide, handle_conflicts
+from minions.autonomy.conflicts import conflict_resolution_pending, decide, handle_conflicts
 from minions.autonomy.postmerge import merges_to_check, watch_merges
 from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.models.decision import Decision, DecisionStatus, DecisionType
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 LOW_FILES = [{"filename": "src/app.py", "additions": 3, "deletions": 1, "patch": "+x"}]
@@ -299,6 +300,67 @@ def test_closed_dry_run_and_unreadable_prs_are_left_alone() -> None:
     assert _conflicts(_CGH(), closed)["log"] == []
     r = _conflicts(_CGH(), _rec(), open_github=lambda _p: None)
     assert r["counts"]["errors"] == 1 and r["queued"] == []
+
+
+def _conflict_decision(status: DecisionStatus) -> Decision:
+    return Decision(
+        project="demo",
+        tenant_id="t1",
+        type=DecisionType.BUG,
+        summary="Resolve the merge conflict on PR #7",
+        rationale="r",
+        diff_or_plan="plan",
+        risk="low",
+        proposer_role="conflict_resolution",
+        proposer_agent_id="conflict_resolution@demo",
+        proposer_display_name="Conflict resolver",
+        status=status,
+        **{"existing_pr_number": 7, "existing_pr_branch": "br", "conflict_resolution": True},
+    )
+
+
+class _MovingGH(_CGH):
+    def __init__(self) -> None:
+        super().__init__()
+        self.head_sha = "h1"
+
+    def get_pull_request(self, n: int) -> Any:
+        return SimpleNamespace(
+            mergeable_state=self.state, head_sha=self.head_sha, head="br", base="main"
+        )
+
+
+def _pending_from(filed: list[Decision]) -> Any:
+    def pending(r: EngineerRunRecord) -> bool:
+        return conflict_resolution_pending(filed, project=r.project, pr_number=r.pr_number)
+
+    return pending
+
+
+def test_a_pending_conflict_decision_blocks_a_duplicate() -> None:
+    filed = [_conflict_decision(DecisionStatus.APPROVED)]
+    r = _conflicts(_CGH(), _rec(), resolution_pending=_pending_from(filed))
+    assert r["queued"] == [] and r["mails"] == []
+    # A decision for another PR, or one already executed, does not block.
+    other = _conflict_decision(DecisionStatus.APPROVED)
+    other.__pydantic_extra__["existing_pr_number"] = 8  # type: ignore[index]
+    assert not conflict_resolution_pending([other], project="demo", pr_number=7)
+    done = _conflict_decision(DecisionStatus.EXECUTED)
+    assert not conflict_resolution_pending([done], project="demo", pr_number=7)
+
+
+def test_an_executed_conflict_decision_allows_a_requeue_once_the_head_moves() -> None:
+    filed = [_conflict_decision(DecisionStatus.APPROVED)]
+    pending = _pending_from(filed)
+    gh = _MovingGH()
+    rec = _rec()
+    first = _conflicts(gh, rec, resolution_pending=pending)
+    assert first["queued"] == []  # the filed decision is still unexecuted
+
+    filed[0].status = DecisionStatus.EXECUTED
+    gh.head_sha = "h2"  # the executed resolution pushed; the PR is still dirty
+    second = _conflicts(gh, rec, resolution_pending=pending)
+    assert second["queued"] == ["d1"] and second["counts"]["resolve"] == 1
 
 
 def test_a_failed_owner_notice_after_a_resolution_is_flagged() -> None:

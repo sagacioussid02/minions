@@ -52,6 +52,11 @@ def capture_ritual(
 ) -> list[AgentLearningRecord]:
     if not capture_enabled():
         return []
+    # delivery-floor-owner-feedback D8: scrum rituals are not captured —
+    # the hourly scrum restatement rows are noise (~1,300 rows, mostly
+    # restatements). The skip lives here so every caller inherits it.
+    if record.ritual == "scrum":
+        return []
     kind: LearningKind = "risk" if record.blockers else "process"
     fact = _compact(
         " ".join(

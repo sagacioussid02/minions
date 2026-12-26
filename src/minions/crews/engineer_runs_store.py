@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from minions.crews.engineer import EngineerResult
 from minions.crews.skip_reasons import classify_engineer_skip
+from minions.crews.suite_counts import SuiteCounts
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,18 @@ class EngineerRunRecord(BaseModel):
     # dropped as inapplicable to the project), rendered one per line.
     # Empty for runs that predate the field.
     preflight_adjustments: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 5 (D5): suite counts from the run's
+    # preflight — base (unpatched tree) and head (patched tree). Either
+    # may be None: unrecorded (no parseable summary, or the head counts
+    # never parsed so no base pass was attempted). The merge recheck
+    # (task 6) reads these; missing counts are a no-op there.
+    suite_counts_base: SuiteCounts | None = None
+    suite_counts_head: SuiteCounts | None = None
+    # pr-claims-verification task 6 (D6): the head SHA those counts were
+    # measured on. The merge recheck trusts the counts only when this
+    # equals the SHA being merged; None (runs that predate the field)
+    # or a mismatch makes the counts read as missing there.
+    tested_sha: str | None = None
     # engineer-loop D1: the self-verification of the PR at this head SHA.
     verified_head_sha: str | None = None
     verification_ok: bool | None = None
@@ -222,6 +235,12 @@ class EngineerRunRecord(BaseModel):
     # while the PR is still at this head (beta design rule 5).
     escalated_at_head: str | None = None
     ruling_applied_question_id: str | None = None
+    # beta R6: the merge ask whose answer was carried out (questions/
+    # merge_answers.py), and the owner's written feedback, which the repair
+    # plan quotes as binding.
+    merge_answer_applied_question_id: str | None = None
+    merge_answer_applied_at: datetime | None = None
+    owner_feedback: str | None = None
     ruling_applied_action: str | None = None
     ruling_applied_at: datetime | None = None
     rounds_granted_by_crew: int = 0
@@ -232,6 +251,19 @@ class EngineerRunRecord(BaseModel):
     # Cached classification of the last failure observed by the owner
     # sweep, used to phrase the next prompt + the operator handoff.
     last_failure_kind: str | None = None  # "ci_failure" | "merge_conflict" | None
+
+    # work-orders-plan-gate task 7: the post-merge re-evaluation of the
+    # run's work-order checks on main, written by the post-deploy sweep.
+    # ``work_order_check_results`` holds the rendered per-check lines from
+    # the latest evaluation; ``work_order_checked_key`` is
+    # "<merge_sha>:pass" / "<merge_sha>:failed" once an evaluation reached
+    # a terminal verdict for that merge (a pending evaluation — checks
+    # unknown, no main test record yet — leaves it unset so the next
+    # sweep re-checks). ``work_order_failure_decision_id`` is the first
+    # owner-visible failure Decision filed for this run, when one was.
+    work_order_check_results: list[str] = Field(default_factory=list)
+    work_order_checked_key: str | None = None
+    work_order_failure_decision_id: str | None = None
 
 
 def check_pr_url(result: EngineerResult, *, project: str, repo: str | None) -> str | None:
@@ -301,6 +333,9 @@ class EngineerRunStore:
             owner_agent_id=owner,
             pr_url_unverified=check_pr_url(result, project=project, repo=repo),
             preflight_adjustments=list(getattr(result, "preflight_adjustments", None) or []),
+            suite_counts_base=getattr(result, "suite_counts_base", None),
+            suite_counts_head=getattr(result, "suite_counts_head", None),
+            tested_sha=getattr(result, "tested_sha", None),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

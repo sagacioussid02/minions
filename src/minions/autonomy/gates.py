@@ -12,7 +12,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from minions.autonomy.risk import Files, max_risk, protected_hits, risk_floor, scan_secrets
+from minions.autonomy.risk import (
+    Files,
+    max_risk,
+    only_tests_or_docs,
+    protected_hits,
+    risk_floor,
+    scan_secrets,
+)
 
 Mode = Literal["shadow", "on", "off"]
 Outcome = Literal["would_merge", "merge", "left_for_owner"]
@@ -38,6 +45,7 @@ class GateInputs:
     owner_must_merge: bool
     freeze_active: bool | None = False
     scope_mismatch: bool | None = None  # None: no planned scope recorded yet
+    scope_detail: str | None = None  # why the scope gate failed (e.g. the NOT entry hit)
     budget_ok: bool | None = None  # None: unreadable, which fails the gate
     notifier_verified: bool | None = None  # None: not read (deferred)
     consent: str | None = None  # "none" | "active" | "expired" | "paused"; None: not read
@@ -45,6 +53,11 @@ class GateInputs:
     daily_cap: int = 10
     notify_failed: bool | None = None  # an autonomous step's notification failed
     extra_globs: Sequence[str] = ()
+    # A person's "Request changes" on GitHub this head hasn't answered, and a
+    # live question that holds this PR (question-overlays D2). None: unread,
+    # which fails the gate.
+    changes_requested: bool | None = False
+    held_by_question: bool | None = False
 
 
 @dataclass(frozen=True)
@@ -105,10 +118,25 @@ def evaluate(i: GateInputs) -> Verdict:
         gates.append(Gate("protected_paths", not hits, hits[0] if hits else "none"))
 
     # 3. no scope mismatch
-    if i.scope_mismatch is None:
-        gates.append(Gate("scope", True, "no planned scope recorded", deferred=True))
+    if i.scope_mismatch is None and risk == "low" and files and only_tests_or_docs(files):
+        # Dec 25 (#656): no tenant task carried a planned file list, so in
+        # `on` mode this deferred gate blocked every merge. A PR that changes
+        # only tests and docs can't change what the product does, so with no
+        # plan the reviewed diff is its scope. Source code is different: a
+        # small change is not an authorized one (GPT Sol audit Finding 2), so
+        # an unplanned source change stays unknown and a live merge waits for
+        # the owner (who gets the merge ask).
+        gates.append(
+            Gate("scope", True, "no planned scope recorded; tests and docs only, so the diff is it")
+        )
+    elif i.scope_mismatch is None:
+        detail = "no planned scope recorded"
+        if risk == "low":
+            detail += "; it changes source code, which needs a planned file list to merge alone"
+        gates.append(Gate("scope", True, detail, deferred=True))
     else:
-        gates.append(Gate("scope", not i.scope_mismatch, "mismatch" if i.scope_mismatch else "ok"))
+        detail = "ok" if not i.scope_mismatch else (i.scope_detail or "mismatch")
+        gates.append(Gate("scope", not i.scope_mismatch, detail))
 
     # 4. CI succeeded
     gates.append(Gate("ci", i.ci_conclusion == "success", str(i.ci_conclusion or "unknown")))
@@ -131,6 +159,12 @@ def evaluate(i: GateInputs) -> Verdict:
     # 6. no hold label and the owner is not required to merge
     if i.labels is None:
         gates.append(Gate("owner_hold", False, "labels unreadable"))
+    elif i.changes_requested is None or i.held_by_question is None:
+        gates.append(Gate("owner_hold", False, "reviews or questions unreadable"))
+    elif i.changes_requested:
+        gates.append(Gate("owner_hold", False, "changes requested on GitHub"))
+    elif i.held_by_question:
+        gates.append(Gate("owner_hold", False, "a live question about this PR holds it"))
     else:
         held = HOLD_LABEL in i.labels or i.owner_must_merge
         gates.append(Gate("owner_hold", not held, "owner must merge" if held else "none"))
@@ -195,8 +229,17 @@ def evaluate(i: GateInputs) -> Verdict:
         )
         gates.append(Gate("notifier", ok, detail, deferred=i.mode == "shadow" and not ok))
 
+    if i.mode == "on":
+        # A live merge needs every gate known. Say which one wasn't, so the
+        # ledger and the owner's ask name the reason instead of nothing.
+        gates = [
+            Gate(g.name, False, f"{g.detail} (not known, so a live merge waits)")
+            if g.deferred
+            else g
+            for g in gates
+        ]
     verdict = Verdict("left_for_owner", risk, gates)
-    blocked = bool(verdict.failed) or (i.mode == "on" and any(g.deferred for g in gates))
+    blocked = bool(verdict.failed)
     if not blocked and i.mode == "shadow":
         verdict.outcome = "would_merge"
     elif not blocked and i.mode == "on":

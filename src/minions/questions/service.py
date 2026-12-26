@@ -17,7 +17,10 @@ from uuid import UUID
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.notify.base import Notifier
 from minions.questions.attribution import asker_line
+from minions.questions.floor_waiver import FLOOR_WAIVER, parse_floor_waiver_answer
+from minions.questions.sprint_review import SPRINT_REVIEW, parse_sprint_review_answer
 from minions.questions.store_factory import QuestionStoreLike
+from minions.questions.sweep import question_block
 from minions.questions.view import (
     approval_currency_reason,
     capture_approval_revision,
@@ -72,6 +75,22 @@ def answer_question(
     q.answered_at = now
     q.approval_stale_reason = None
     capture_approval_revision(q, runs=runs)  # type: ignore[arg-type]
+    if q.kind == SPRINT_REVIEW:
+        # Delivery-floor D5: a sprint_review answer is parsed ONCE, here
+        # where it is recorded, into the pinned shape task 7's learning
+        # supersede reads — per-order thumbs keyed by task id plus the
+        # look-into text — replacing the standard approval revision.
+        # Parsing never raises on an owner answer.
+        orders = (q.filed_snapshot or {}).get("orders") or []
+        q.approval_revision = parse_sprint_review_answer(answer, orders)
+    if q.kind == FLOOR_WAIVER:
+        # Delivery-floor D3: a floor_waiver answer is parsed ONCE, here
+        # where it is recorded, into the pinned explicit-choice shape
+        # the floor computation reads — {"choice", "reason"} — replacing
+        # the standard approval revision. Free text alone never waives:
+        # only an answer starting with the explicit Waive option parses
+        # to a waiver. Parsing never raises on an owner answer.
+        q.approval_revision = parse_floor_waiver_answer(answer)
     store.save(q)
     return q
 
@@ -123,21 +142,13 @@ def escalate_question(
     who = asker_line(q)
     body_lines = [
         f"Project: {q.project}",
-        who,
         f"Target:  {q.target_role} — could not resolve, escalated to you",
-        "",
-        f"Question: {q.question}",
     ]
-    if q.why:
-        body_lines += [f"Why: {q.why}"]
-    if q.default_answer:
-        body_lines += [f"If you don't answer: {q.default_answer}"]
-    if q.context:
-        body_lines += ["", "Context:", q.context]
-    if q.related_pr_url:
-        body_lines += ["", f"Related PR: {q.related_pr_url}"]
     if reason:
-        body_lines += ["", f"Escalation reason: {reason}"]
+        body_lines.append(f"Escalation reason: {reason}")
+    # The same compact block the sweep digest uses: a quick read, one
+    # "If you don't answer" line, ids only in the Answer command.
+    body_lines += question_block(q)
 
     notifier.notify_text(
         subject=f"[minions/{q.project}] {who}: {q.question[:60]}",

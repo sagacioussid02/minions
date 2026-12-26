@@ -1,8 +1,14 @@
 """Close sprints and audit them (openspec sprint-audit task 3, design D5).
 
-A sprint closes when every task has merged, been cancelled or been blocked,
-or when a later sprint's plan for the same project is approved, whichever
-comes first. Each closed sprint is audited once. Only a project's two newest
+A sprint closes when every task has ended, when a later sprint's plan for
+the same project is approved, or — once the caller supplies the sprint's
+window (delivery-floor D1) — when that window ends, whichever comes first.
+Inside its window a blocked task does not end a sprint, and inside its
+window a later plan closes it early only when the OWNER approved that
+plan (red-team hole 5): a plan the PO or the autopilot approved does not
+cut the sprint's own window — and its replans — short. Once the window
+has ended the later plan's approver no longer matters. Each closed sprint
+is audited once. Only a project's two newest
 sprints are considered, so turning the audit on does not re-judge history.
 
 The only I/O is GitHub reads (did a PR merge, which files it changed). A
@@ -20,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from minions.kpis.steering import kpi_changes
 from minions.launch.close import is_closable
 from minions.models.decision import Decision, DecisionStatus
 from minions.runs.api import load_run, resolve_tenant, start_run
@@ -28,8 +35,10 @@ from minions.sprint_audit.rules import PlannedTask, PrFile, SprintPR, audit_spri
 from minions.sprint_audit.store import ClosedBy, SprintAuditStoreLike, StoredAudit
 
 if TYPE_CHECKING:
+    from minions.kpis.model import KpiValue
     from minions.models.task import Task
     from minions.runs.api import RunHandle
+    from minions.sprints.window import SprintWindow
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +63,55 @@ class PullRequests(Protocol):
 class Candidate:
     decision: Decision
     later_plan_approved: bool
+    later_plan_approved_by_owner: bool = False
+
+
+# Who counts as the owner when a Decision's approval is attributed, mirroring
+# sprint_audit/floor.py's OWNER_ANSWERED_BY for question answers: the owner's
+# own actions are recorded as "operator" (the CLI / HQ approval path) or
+# "owner". A crew role — the PO ("product_owner"), the autopilot, any agent
+# role — is never the owner.
+OWNER_APPROVAL_ACTORS = frozenset({"operator", "owner"})
+
+# Payload keys (Decision allows extras, and other writers stamp them) that
+# can carry who approved a Decision.
+_APPROVER_KEYS = ("approved_by", "resolved_by", "answered_by", "decided_by")
+
+# Markers in ``resolved_reason`` that attribute an approval to machinery,
+# never to the owner: every crew/autopilot approval path in the codebase
+# stamps one of these (initiative AUTO_REASON / DEFAULT_YES_REASON,
+# sentry AUTO_REASON, the PR review loop's and the repair lease's
+# "auto-approved …", the conflict resolver's "autonomous: …"). An owner's
+# approval through ``decisions approve`` carries no reason or the owner's
+# own words — never these markers.
+_NON_OWNER_REASON_MARKERS = ("crew:", "auto-approved", "autonomous:", "site-sentry:")
+
+
+def approved_by_owner(decision: Decision) -> bool:
+    """Whether this Decision's approval was the owner's own act. Fail closed.
+
+    Decision has no typed approver field, so the attribution is read from
+    what approval paths actually record, in order:
+
+    * an explicit approver stamp in the payload extras
+      (``approved_by`` / ``resolved_by`` / ``answered_by`` / ``decided_by``)
+      decides outright — only "operator"/"owner" is the owner;
+    * a ``resolved_reason`` carrying a crew/autopilot marker (see
+      ``_NON_OWNER_REASON_MARKERS``) is a machinery approval, not the owner's;
+    * anything else — no stamp, no marker — is the owner's approval path:
+      the only remaining way a Decision becomes APPROVED is the operator's
+      own ``decisions approve`` / HQ approval, which records no crew marker.
+
+    A record that positively attributes the approval to anyone else, or to
+    machinery, is therefore never an owner approval.
+    """
+    extra = decision.__pydantic_extra__ or {}
+    for key in _APPROVER_KEYS:
+        who = extra.get(key)
+        if isinstance(who, str) and who.strip():
+            return who.strip().lower() in OWNER_APPROVAL_ACTORS
+    reason = (decision.resolved_reason or "").lower()
+    return not any(marker in reason for marker in _NON_OWNER_REASON_MARKERS)
 
 
 def run_id_for(decision_id: object) -> UUID:
@@ -72,17 +130,54 @@ def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
         sprints.sort(key=lambda d: (d.sprint_number, d.created_at))
         newest = sprints[-NEWEST_SPRINTS:]
         top = max(d.sprint_number for d in sprints if d.sprint_number is not None)
-        out.extend(Candidate(d, (d.sprint_number or 0) < top) for d in newest)
+        for d in newest:
+            later = [x for x in sprints if (x.sprint_number or 0) > (d.sprint_number or 0)]
+            out.append(
+                Candidate(
+                    d,
+                    (d.sprint_number or 0) < top,
+                    later_plan_approved_by_owner=any(approved_by_owner(x) for x in later),
+                )
+            )
     return out
 
 
 def closed_by(
-    tasks: Sequence[Task], merged: Callable[[Task], bool | None], later_plan_approved: bool
+    tasks: Sequence[Task],
+    merged: Callable[[Task], bool | None],
+    later_plan_approved: bool,
+    *,
+    window_open: bool | None = None,
+    later_plan_approved_by_owner: bool = False,
 ) -> ClosedBy | None:
-    if is_closable(tasks, merged):
+    """Why this sprint closed, or None while it is still running.
+
+    With no window (``window_open=None``, the legacy default) the reasons
+    are exactly the pre-timebox ones. With a window, a sprint whose tasks
+    all ended under the in-window rules is ``all_tasks_ended``; a later
+    approved plan still closes it as ``next_plan_approved``; and once the
+    window has ended a sprint in any other state closes as
+    ``window_ended``.
+
+    While the window is still open, ``next_plan_approved`` additionally
+    requires the later plan to have been approved by the owner
+    (``later_plan_approved_by_owner``): a PO- or autopilot-approved next
+    plan does not close this sprint early. Once the window has ended the
+    approver no longer matters — the close is recorded as
+    ``next_plan_approved`` exactly as before, ahead of ``window_ended``.
+    """
+    if window_open is None:
+        if is_closable(tasks, merged):
+            return "all_tasks_ended"
+        if later_plan_approved:
+            return "next_plan_approved"
+        return None
+    if is_closable(tasks, merged, window_open=True):
         return "all_tasks_ended"
-    if later_plan_approved:
+    if later_plan_approved and (window_open is False or later_plan_approved_by_owner):
         return "next_plan_approved"
+    if window_open is False and tasks:
+        return "window_ended"
     return None
 
 
@@ -153,6 +248,64 @@ def _run(tenant: str, d: Decision) -> RunHandle:
     )  # fmt: skip
 
 
+def _shipped_kpi_keys(d: Decision, tasks: Sequence[Task], prs: Sequence[SprintPR]) -> list[str]:
+    """KPI keys named by shipped (merged) orders, in task order.
+
+    A task is shipped when its PR merged (per ``prs``) or it is ``done``
+    (the Task status for a merged PR). Its KPI comes from
+    ``payload["kpi"]`` (stamped by refinement from the plan item), with a
+    fallback to the plan item of the same title for tasks created before
+    the stamp existed.
+    """
+    merged_ids = {p.task_id for p in prs if p.merged and p.task_id}
+    plan_kpis: dict[str, str] = {}
+    if d.structured_plan is not None:
+        for section in (
+            d.structured_plan.features,
+            d.structured_plan.bugs,
+            d.structured_plan.tech_debt,
+            d.structured_plan.ops,
+            d.structured_plan.docs,
+        ):
+            for item in section:
+                if item.kpi:
+                    plan_kpis[item.title] = item.kpi
+    keys: list[str] = []
+    for t in tasks:
+        if str(t.id) not in merged_ids and t.status != "done":
+            continue
+        kpi = t.payload.get("kpi")
+        if not isinstance(kpi, str) or not kpi.strip():
+            title = t.title.split("] ", 1)[-1] if t.title.startswith("[") else t.title
+            kpi = plan_kpis.get(title) or plan_kpis.get(t.title)
+        if isinstance(kpi, str) and kpi.strip() and kpi.strip() not in keys:
+            keys.append(kpi.strip())
+    return keys
+
+
+def _kpi_changes_for(
+    d: Decision,
+    tasks: Sequence[Task],
+    prs: Sequence[SprintPR],
+    kpi_values_for: Callable[[Decision], Sequence[KpiValue]] | None,
+) -> list[dict[str, Any]]:
+    """The close report's KPI changes (D7); [] when unreadable or unnamed."""
+    if kpi_values_for is None:
+        return []
+    keys = _shipped_kpi_keys(d, tasks, prs)
+    if not keys:
+        return []
+    try:
+        values = kpi_values_for(d)
+    except Exception:  # noqa: BLE001
+        logger.warning("could not read KPI values for sprint %s", d.id, exc_info=True)
+        return []
+    # Window start (D1/D7): the decision's approval timestamp
+    # (resolved_at) when recorded, else its creation time.
+    start = (d.resolved_at or d.created_at).date()
+    return kpi_changes(keys, list(values), start)
+
+
 def audit_closed_sprints(
     *,
     decisions: Iterable[Decision],
@@ -161,7 +314,9 @@ def audit_closed_sprints(
     audit_store: SprintAuditStoreLike,
     decision_store: Any | None = None,
     decision_pr: Callable[[Decision], int | None] = lambda _d: None,
+    window_for: Callable[[Decision], SprintWindow | None] | None = None,
     max_audits: int = MAX_PER_SWEEP,
+    kpi_values_for: Callable[[Decision], Sequence[KpiValue]] | None = None,
 ) -> list[StoredAudit]:
     """Audit every closed, unaudited sprint among the newest ones. Never raises."""
     written: list[StoredAudit] = []
@@ -192,7 +347,14 @@ def audit_closed_sprints(
             except Exception:  # noqa: BLE001
                 return None
 
-        why = closed_by(tasks, merged, c.later_plan_approved)
+        window = window_for(d) if window_for is not None else None
+        why = closed_by(
+            tasks,
+            merged,
+            c.later_plan_approved,
+            window_open=window.is_open() if window is not None else None,
+            later_plan_approved_by_owner=c.later_plan_approved_by_owner,
+        )
         if why is None:
             continue
         run = _run(tenant, d)
@@ -223,6 +385,7 @@ def audit_closed_sprints(
                 decision_id=str(d.id),
                 sprint_number=d.sprint_number,
                 closed_by=why,
+                kpi_changes=_kpi_changes_for(d, tasks, prs, kpi_values_for),
             )  # fmt: skip
         )
         run.note(f"{result.verdict}: " + " ".join(r.text for r in result.reasons))

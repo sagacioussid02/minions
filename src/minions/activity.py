@@ -167,6 +167,16 @@ Event = Literal[
     # it no longer holds, and the one nudge when an undecided one has aged.
     "proposal_withdrawn",
     "proposal_aged",
+    # work-orders-plan-gate task 7: a merged work order's check failed — or
+    # could not be verified — when re-run on main by the post-deploy sweep.
+    "work_order_check_failed",
+    # delivery-floor D2: one floor evaluation per sprint and verdict —
+    # crew_ready / merged / waiting_on_owner against the sprint's target.
+    "sprint_floor",
+    # crew-lead-loop task 1 (D1): the PO's lead record per sprint —
+    # commitment, status copied from the floor record, structured
+    # decisions, and the templated close assessment.
+    "sprint_lead",
 ]
 
 

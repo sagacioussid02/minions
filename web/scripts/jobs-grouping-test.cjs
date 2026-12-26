@@ -102,3 +102,32 @@ test("the panel shows one grouped row, the counts, and the next run first", () =
   // The next run keeps its own row in the list as well as the banner.
   assert.equal((html.match(/data-job-status="pending"/g) ?? []).length, 1);
 });
+
+
+test("recent job query includes all queued and running work beyond the history window", async () => {
+  const calls = [];
+  const olderPlanning = job({
+    id: "older-plan", kind: "weekly_planning", status: "pending",
+    last_error: null, pinned: false, attempts: 0, finished_at: null,
+    run_at: "2026-12-08T12:30:00Z",
+  });
+  const newerReview = job({
+    id: "newer-review", kind: "pr_sync", status: "pending",
+    last_error: null, pinned: false, attempts: 0, finished_at: null,
+    run_at: "2026-12-08T13:00:00Z",
+  });
+  const jobs = await q.recentJobs(async (strings, ...values) => {
+    calls.push({ text: strings.join("?"), values });
+    return calls.length === 1 ? [newerReview, olderPlanning] : [];
+  }, "tenant-a", 20);
+  const query = calls[0].text;
+  assert.match(query, /WITH recent_ids AS \([\s\S]+?j\.tenant_id = \?::uuid[\s\S]+?ORDER BY j\.created_at DESC, j\.id DESC\s+LIMIT \?\s+\)/);
+  assert.match(query, /FROM jobs j\s+WHERE j\.tenant_id = \?::uuid[\s\S]+?j\.status IN \('pending', 'running'\)\s+OR j\.id IN \(SELECT id FROM recent_ids\)/);
+  assert.deepEqual(calls[0].values, ["tenant-a", 20, "tenant-a"]);
+  assert.equal(q.nextRun(jobs).id, "older-plan");
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs, now: NOW }));
+  assert.match(html, /active \+ recent history/);
+  assert.match(html, /Pending 2/);
+  assert.equal((html.match(/data-job-status="pending"/g) ?? []).length, 2);
+  assert.match(html, /Next run: [\s\S]*Sprint planning/);
+});

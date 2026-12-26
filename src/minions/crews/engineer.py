@@ -43,6 +43,7 @@ from minions.budget import evaluate as evaluate_budget
 from minions.cost import clear_attribution, set_attribution
 from minions.crews.api_surface import ApiSurfaceDiff
 from minions.crews.skip_reasons import UNREAD_FILE
+from minions.crews.suite_counts import SuiteCounts
 from minions.github.client import GitHubClient, GitHubError
 from minions.github.reconcile import AmbiguousOutcomeError
 from minions.models.decision import Decision, DecisionStatus
@@ -53,7 +54,10 @@ from minions.war_room.priority import GITHUB_LABELS, PRIORITIES, WarRoomPriority
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from minions.crews.base_test_check import BaseTestResult
+    from minions.crews.work_order_checks import CheckResult
     from minions.models.manifest import Manifest
+    from minions.models.sprint_plan import WorkCheck
     from minions.models.task import Task as SprintTask
 
 
@@ -116,6 +120,16 @@ class EngineerOutput(BaseModel):
     # prompt. Set by the run after parsing, never by the model; None when the
     # output didn't come from a prompt this run built (an override, a dry run).
     read_in_full: list[str] | None = Field(default=None, exclude=True)
+    # work-orders-plan-gate D5: rendered per-check results of the task's
+    # work order, evaluated by the claim gate against the PR head. Set by
+    # the run after the gate, never by the model; None when the task
+    # carries no work order (or the gate never ran).
+    work_order_check_results: list[str] | None = Field(default=None, exclude=True)
+    # pr-claims-verification task 4: rendered lines of the base-test
+    # verdict (crews/base_test_check.py), evaluated by the run against
+    # the base tree. Set by the run, never by the model; None when the
+    # check never ran.
+    base_test_check_results: list[str] | None = Field(default=None, exclude=True)
 
 
 class EngineerResult(BaseModel):
@@ -160,6 +174,11 @@ class EngineerResult(BaseModel):
     # #290: false claims the deterministic check found in the docs and PR
     # body before the PR opened (after the engineer's one retry).
     claim_violations: list[str] = Field(default_factory=list)
+    # work-orders-plan-gate D5: the task's work-order checks as evaluated
+    # at PR time by the claim gate, rendered "check: status — detail".
+    # An "unknown" entry is recorded here and never counts as a pass;
+    # empty when the task carries no work order.
+    work_order_checks: list[str] = Field(default_factory=list)
     # #427: public-API removals / dangling re-exports the API guard found
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
@@ -168,6 +187,22 @@ class EngineerResult(BaseModel):
     # neither the task nor the review asked for. Non-empty means the PR was
     # labelled minions:needs-approval and the owner was told which ones.
     held_assertions: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 4: the base-test verdict as rendered
+    # lines, beside work_order_checks. An "unknown" entry is recorded
+    # here and never counts as a pass; empty when the check never ran.
+    base_test_checks: list[str] = Field(default_factory=list)
+    # pr-claims-verification task 5 (D5): suite counts parsed from the
+    # preflight test step — head counts from the patched tree's run,
+    # base counts from one counts-only run on the unpatched base tree
+    # (attempted only when the head counts parsed). Either may be None:
+    # unrecorded, never zero and never a verified pass.
+    suite_counts_base: SuiteCounts | None = None
+    suite_counts_head: SuiteCounts | None = None
+    # pr-claims-verification task 6 (D6): the head SHA the preflight
+    # counts above were measured on (preflight's ``tested_sha``). The
+    # merge recheck trusts the counts only when this equals the SHA
+    # being merged; a mismatch makes the counts read as missing.
+    tested_sha: str | None = None
     # Sticky owner agent id (e.g. ``engineer@Demo``) — the seat that opened
     # the PR is accountable for it for the PR's lifetime. The owner sweep
     # re-dispatches THIS exact agent on retry.
@@ -308,6 +343,12 @@ def _run_preflight_gate(
         # own claims about its gates.
         "steps": [],
         "tested_sha": None,
+        # Suite counts (pr-claims-verification task 5, D5): head parsed
+        # from the most recent gate run's test step; base from one
+        # counts-only pass over the unpatched tree, attempted only when
+        # the head counts parsed. None = unrecorded.
+        "suite_counts_head": None,
+        "suite_counts_base": None,
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
@@ -344,6 +385,21 @@ def _run_preflight_gate(
     adjustments_seen: list[str] = [a.describe() for a in profile.adjustments]
     state["adjustments"] = adjustments_seen
 
+    # Suite counts, base side (task 5): one counts-only pass over the
+    # unpatched base tree, attempted at most once per gate run and only
+    # when the head counts parsed — an unparseable head summary means
+    # no base pass is attempted at all.
+    base_counts_attempted = False
+
+    def _ensure_base_counts() -> None:
+        nonlocal base_counts_attempted
+        if base_counts_attempted or state["suite_counts_head"] is None:
+            return
+        base_counts_attempted = True
+        state["suite_counts_base"] = _run_base_suite_counts(
+            manifest=manifest, repo_clone=repo_clone, config=config
+        )
+
     def _persist(report_adjustments: list) -> None:
         for adjustment in report_adjustments:
             with suppress(Exception):
@@ -372,9 +428,21 @@ def _run_preflight_gate(
             state["steps"] = [
                 {"step": s.step, "command": s.command, "ok": s.ok} for s in report.steps
             ]
+            # Head suite counts from this attempt's test step (task 5):
+            # the most recent gate run is the head that would be pushed,
+            # so its counts replace any earlier attempt's.
+            from minions.crews.suite_counts import parse_suite_counts
+
+            test_step = next((s for s in report.steps if s.step == "test"), None)
+            state["suite_counts_head"] = (
+                parse_suite_counts(f"{test_step.stdout_tail}\n{test_step.stderr_tail}")
+                if test_step is not None
+                else None
+            )
             if report.ok:
                 state["ok"] = True
                 state["retries"] = attempts
+                _ensure_base_counts()
                 return files, state, None
 
             failed = report.failed_step
@@ -386,6 +454,7 @@ def _run_preflight_gate(
         if api_key is None:
             state["ok"] = False
             state["retries"] = attempts
+            _ensure_base_counts()
             if pending_rejected:
                 return (
                     files,
@@ -406,6 +475,7 @@ def _run_preflight_gate(
         if attempts >= MAX_PREFLIGHT_CORRECTIONS:
             state["ok"] = False
             state["retries"] = attempts
+            _ensure_base_counts()
             if pending_rejected:
                 return (
                     files,
@@ -447,9 +517,618 @@ def _run_preflight_gate(
             continue
         if not retry_allowed:
             state["ok"] = False
+            _ensure_base_counts()
             return files, state, "preflight retry produced no allowed files"
         files = retry_allowed
         pending_rejected = []
+
+
+# ---------------------------------------------------------------------------
+# Suite counts, base side (pr-claims-verification task 5, design D5)
+# ---------------------------------------------------------------------------
+
+
+def _run_base_suite_counts(
+    *,
+    manifest: Manifest,
+    repo_clone: Any,
+    config: Any,
+) -> SuiteCounts | None:
+    """One counts-only test step run on the unpatched base tree.
+
+    ``repo_clone`` is the working tree the preflight gate resolved at
+    the base ref — preflight applies the run's patches only to its own
+    scratch copy, so this tree is still unpatched. The profile's test
+    step runs once on a scratch copy of it, under preflight's timeout
+    and network posture, and its output is parsed with the same parser
+    as the head counts. Any failure to make the run (no test step,
+    disabled config, tool error) returns None: base counts unrecorded,
+    never invented.
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    from minions.crews.suite_counts import parse_suite_counts
+    from minions.preflight.runner import _populate_scratch, _run_step
+
+    if not getattr(config, "enabled", False) or not getattr(config, "test", None):
+        return None
+    scratch = Path(tempfile.mkdtemp(prefix="minions-base-counts-"))
+    try:
+        _populate_scratch(repo_clone, scratch)
+        result = _run_step(
+            step="test",
+            command=config.test,
+            scratch=scratch,
+            timeout=config.timeout_seconds,
+            network=config.network,
+        )
+        return parse_suite_counts(f"{result.stdout_tail}\n{result.stderr_tail}")
+    except Exception:  # noqa: BLE001 — an unmade run is unrecorded, not a crash
+        logger.warning("suite-counts base pass failed", exc_info=True)
+        return None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Base-test production runner (pr-claims-verification task 4, design D4)
+#
+# The evaluator in crews/base_test_check.py is pure and takes an injected
+# runner; this is the production runner it injects in a real engineer
+# run, built beside _run_preflight_gate from the same machinery: the
+# working tree resolved at the base ref (the branch the run read from —
+# the default branch for a fresh PR, the PR's own branch for an in-place
+# repair, whose change set is then re-evaluated against that head), only
+# the test-file patches applied on a scratch copy, and the profile's
+# test step run scoped to the changed test files under preflight's
+# timeout and network posture.
+#
+# RED-TEAM ADAPTATION (Claude P4, accepted): where the profile's test
+# step is a direct pytest / vitest / go test invocation, the scoped
+# command carries a machine-readable reporter so an assertion failure is
+# distinguishable from any other failure — pytest --junitxml (a
+# testcase's <failure> is an assertion, <error> is an error), vitest
+# --reporter=json with --outputFile (per-test status; a suite that fails
+# with no per-test results is an error for that file's candidates), and
+# go test -json (per-test fail events; a package build failure errors
+# every candidate). Where the step's shape cannot carry the reporter
+# flags (a chained or scripted command), the runner falls back to the
+# spec's log-line parsing of the step's output.
+# ---------------------------------------------------------------------------
+
+_BASE_TEST_REPORT_PYTEST = ".minions-base-junit.xml"
+_BASE_TEST_REPORT_VITEST = ".minions-base-vitest.json"
+_BASE_TEST_REPORT_GO = ".minions-base-go.jsonl"
+
+
+def _base_test_lines(result: BaseTestResult | None) -> list[str]:
+    """The verdict as rendered lines for the run record ([] when not run)."""
+    if result is None:
+        return []
+    from minions.crews.base_test_check import rendered_lines
+
+    return rendered_lines(result)
+
+
+def _work_order_adds_symbols_for(task: SprintTask | None) -> list[str]:
+    """The work order's ``adds_symbols`` (for the unknown-reason record).
+
+    Same carrier as the checks: ``payload["work_order"]["adds_symbols"]``.
+    Anything malformed is dropped, like every other work-order field.
+    """
+    if task is None:
+        return []
+    order = task.payload.get("work_order")
+    if not isinstance(order, dict):
+        return []
+    raw = order.get("adds_symbols")
+    if not isinstance(raw, list):
+        return []
+    return [s for s in raw if isinstance(s, str) and s]
+
+
+def _base_test_changes(
+    github: GitHubClient,
+    files: list[FilePatch],
+    *,
+    read_branch: str,
+) -> list[Any]:
+    """The whole change set as TestFileChanges (head vs base content).
+
+    Base content is read from ``read_branch`` — the branch the run
+    branched from. An update whose base cannot be read is recorded with
+    base == head, so it contributes no candidates: unverified, never
+    invented evidence.
+    """
+    from minions.crews.base_test_check import TestFileChange
+
+    changes: list[Any] = []
+    for f in files:
+        base: str | None = None
+        if f.operation == "update":
+            with suppress(Exception):
+                base = github.get_text_file(path=f.path, branch=read_branch)
+            if base is None:
+                base = f.content
+        changes.append(TestFileChange(path=f.path, head=f.content, base=base))
+    return changes
+
+
+def _run_base_test_check(
+    *,
+    github: GitHubClient,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    read_branch: str,
+    task: SprintTask | None,
+    target_branch: str | None = None,
+    run_on_base: Callable[[list[str]], Any] | None = None,
+) -> Any:
+    """Compute the base-test verdict for this run's change set.
+
+    ``run_on_base`` is the injected runner (tests pass a fake); when it
+    is None the production runner is built. Any failure in the wiring
+    itself is an ``unknown`` verdict, never a crash and never a pass.
+    In-place (repair) runs call this with their own change set and
+    ``read_branch`` set to the PR branch, so the verdict is recomputed
+    for the repair, not inherited from the original run.
+    """
+    from minions.crews.base_test_check import BaseTestResult, evaluate_base_tests
+
+    try:
+        changes = _base_test_changes(github, allowed_files, read_branch=read_branch)
+        runner = run_on_base
+        if runner is None:
+            runner = _make_base_test_runner(
+                manifest=manifest,
+                decision=decision,
+                allowed_files=allowed_files,
+                changes=changes,
+                target_branch=target_branch,
+            )
+        return evaluate_base_tests(
+            changes,
+            checks=_work_order_checks_for(task),
+            run_on_base=runner,
+            adds_symbols=_work_order_adds_symbols_for(task),
+        )
+    except Exception:  # noqa: BLE001 — a broken check is unknown, never a pass
+        logger.warning("base-test check failed to run", exc_info=True)
+        return BaseTestResult(
+            "unknown",
+            "the base-test check could not run, so the new tests are unverified",
+        )
+
+
+def _make_base_test_runner(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    changes: list[Any],
+    target_branch: str | None,
+) -> Callable[[list[str]], Any] | None:
+    """The production BaseRunner: run the new tests on the base tree.
+
+    Lazy: nothing is resolved or executed until the evaluator calls the
+    runner (exempt and candidate-less change sets never call it). The
+    runner returns None whenever the run cannot be made — no test step,
+    checkout failure, missing tool, unparseable output — which the
+    evaluator records as unknown.
+    """
+    from minions.crews.api_surface import is_test_path
+    from minions.crews.base_test_check import extract_candidates
+
+    patches_by_path = {f.path: f for f in allowed_files}
+    candidates_by_file: dict[str, list[str]] = {}
+    for change in changes:
+        if is_test_path(change.path):
+            names = extract_candidates([change])
+            if names:
+                candidates_by_file[change.path] = names
+
+    def run_on_base(files: list[str]) -> Any:
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from minions.preflight.adjustments_store import default_store
+        from minions.preflight.profile import derive_profile
+        from minions.preflight.runner import _apply_patches, _populate_scratch, _run_step
+        from minions.working_tree import resolve_working_tree
+
+        test_patches = [patches_by_path[p] for p in files if p in patches_by_path]
+        if not test_patches:
+            return None
+        try:
+            cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
+            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
+        except Exception:  # noqa: BLE001 — no base tree, no run
+            logger.warning("base-test runner: could not resolve base tree", exc_info=True)
+            return None
+        try:
+            profile = derive_profile(
+                manifest=manifest,
+                repo_root=repo_clone,
+                decision=decision,
+                store=default_store(),
+            )
+            config = profile.to_config(manifest.preflight)
+        except Exception:  # noqa: BLE001 — no profile, no test step to run
+            logger.warning("base-test runner: could not derive profile", exc_info=True)
+            return None
+        if not config.enabled or not config.test:
+            return None
+        scoped = _scoped_base_test_command(config.test, [f.path for f in test_patches])
+        if scoped is None:
+            return None
+        scratch = Path(tempfile.mkdtemp(prefix="minions-base-test-"))
+        try:
+            _populate_scratch(repo_clone, scratch)
+            _apply_patches(test_patches, scratch)
+            result = _run_step(
+                step="test",
+                command=scoped.command,
+                scratch=scratch,
+                timeout=config.timeout_seconds,
+                network=config.network,
+            )
+            output = f"{result.stdout_tail}\n{result.stderr_tail}"
+            if scoped.reporter == "pytest-junit":
+                report = scratch / _BASE_TEST_REPORT_PYTEST
+                if not report.exists():
+                    return None
+                return _parse_pytest_junitxml(report.read_text(errors="replace"))
+            if scoped.reporter == "vitest-json":
+                report = scratch / _BASE_TEST_REPORT_VITEST
+                if not report.exists():
+                    return None
+                return _parse_vitest_json(
+                    report.read_text(errors="replace"),
+                    candidates_by_file=candidates_by_file,
+                )
+            if scoped.reporter == "go-json":
+                report = scratch / _BASE_TEST_REPORT_GO
+                if not report.exists():
+                    return None
+                all_candidates = [n for names in candidates_by_file.values() for n in names]
+                return _parse_go_test_json(
+                    report.read_text(errors="replace"),
+                    candidates=all_candidates,
+                    fallback_output=output,
+                )
+            return _parse_scoped_output_fallback(output, scoped.stack)
+        except Exception:  # noqa: BLE001 — an unmade run is unknown, not a crash
+            logger.warning("base-test runner failed", exc_info=True)
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    return run_on_base
+
+
+class _ScopedCommand:
+    """A test-step command scoped to files, with its parse strategy."""
+
+    def __init__(self, command: str, stack: str, reporter: str) -> None:
+        self.command = command
+        self.stack = stack
+        self.reporter = reporter
+
+
+def _detect_test_stack(command: str) -> str | None:
+    c = command.lower()
+    if "pytest" in c:
+        return "pytest"
+    if "vitest" in c:
+        return "vitest"
+    if re.search(r"\bgo\s+test\b", c):
+        return "go"
+    if "jest" in c:
+        return "jest"
+    return None
+
+
+def _go_packages(files: list[str]) -> list[str]:
+    """The go packages holding ``files``: ``./<dir>`` per directory."""
+    packages: list[str] = []
+    for path in files:
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        package = f"./{parent}" if parent else "."
+        if package not in packages:
+            packages.append(package)
+    return packages
+
+
+def _scoped_base_test_command(test_command: str, files: list[str]) -> _ScopedCommand | None:
+    """Scope the profile's test step to the changed test files.
+
+    Returns the command to run, the stack, and the reporter strategy:
+    a machine-readable reporter when the step is a direct invocation
+    that can carry the flags (the red-team adaptation named above),
+    otherwise ``fallback`` log-line parsing of the plain scoped run.
+    None when no stack is recognisable at all.
+    """
+    import shlex
+
+    stack = _detect_test_stack(test_command)
+    if stack is None or not files:
+        return None
+    quoted = " ".join(shlex.quote(f) for f in files)
+    try:
+        tokens = shlex.split(test_command)
+    except ValueError:
+        tokens = []
+    chained = any(sep in test_command for sep in ("&&", ";", "|", ">", "<", "`", "$("))
+    has_reporter = any(
+        flag in test_command for flag in ("--junitxml", "--reporter", "--outputFile", " -json")
+    )
+    direct = False
+    if tokens and not chained:
+        if stack == "pytest":
+            direct = "pytest" in tokens or any(
+                tokens[i : i + 2] == ["-m", "pytest"] for i in range(len(tokens) - 1)
+            )
+        elif stack == "vitest":
+            direct = "vitest" in tokens
+        elif stack == "go":
+            direct = tokens[:2] == ["go", "test"]
+    if direct and not has_reporter:
+        if stack == "pytest":
+            return _ScopedCommand(
+                f"{test_command} --junitxml={_BASE_TEST_REPORT_PYTEST} {quoted}",
+                stack,
+                "pytest-junit",
+            )
+        if stack == "vitest":
+            command = test_command
+            if "run" not in tokens:
+                command = test_command.replace("vitest", "vitest run", 1)
+            return _ScopedCommand(
+                f"{command} --reporter=json --outputFile={_BASE_TEST_REPORT_VITEST} {quoted}",
+                stack,
+                "vitest-json",
+            )
+        if stack == "go":
+            packages = " ".join(shlex.quote(p) for p in _go_packages(files))
+            return _ScopedCommand(
+                f"{test_command} -json {packages} > {_BASE_TEST_REPORT_GO}",
+                stack,
+                "go-json",
+            )
+    # Fallback: the spec's scoped log-line run (D4 step 4).
+    if stack == "pytest":
+        return _ScopedCommand(f"{test_command} -rf {quoted}", stack, "fallback")
+    if stack in ("vitest", "jest"):
+        return _ScopedCommand(f"{test_command} {quoted}", stack, "fallback")
+    if stack == "go":
+        packages = " ".join(shlex.quote(p) for p in _go_packages(files))
+        return _ScopedCommand(f"{test_command} -v {packages}", stack, "fallback")
+    return None
+
+
+def _parse_pytest_junitxml(text: str) -> Any:
+    """Per-test outcomes from pytest's JUnit XML.
+
+    A testcase's ``<failure>`` child is an assertion failure; an
+    ``<error>`` child is an error (collection/import/setup), recorded
+    with its text. Anything unparseable returns None.
+    """
+    import xml.etree.ElementTree as ET
+
+    from minions.crews.base_test_check import BaseRun
+
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    seen = False
+    for case in root.iter("testcase"):
+        name = case.get("name")
+        if not name:
+            continue
+        seen = True
+        failure = case.find("failure")
+        error = case.find("error")
+        if failure is not None:
+            failed.append(name)
+        elif error is not None:
+            errored[name] = ((error.get("message") or "") + "\n" + (error.text or ""))[:500]
+        elif case.find("skipped") is None:
+            passed.append(name)
+    if not seen:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -> Any:
+    """Per-test outcomes from vitest's JSON reporter.
+
+    ``assertionResults`` carry each test's status: ``failed`` is an
+    assertion failure (vitest's JSON does not separate assertion from
+    other per-test failures; suite-level failures — a file that could
+    not even run — arrive as a failed ``testResults`` entry with no
+    assertion results and are recorded as errors for that file's
+    candidates). Unparseable output returns None.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    suites = data.get("testResults") if isinstance(data, dict) else None
+    if not isinstance(suites, list):
+        return None
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    seen = False
+    for suite in suites:
+        if not isinstance(suite, dict):
+            continue
+        results = suite.get("assertionResults")
+        if isinstance(results, list) and results:
+            for entry in results:
+                if not isinstance(entry, dict):
+                    continue
+                title = entry.get("title")
+                if not isinstance(title, str) or not title:
+                    continue
+                seen = True
+                status = entry.get("status")
+                if status == "passed":
+                    passed.append(title)
+                elif status == "failed":
+                    failed.append(title)
+            continue
+        if suite.get("status") == "failed":
+            suite_path = str(suite.get("name") or "")
+            message = str(suite.get("message") or "test file failed to run")[:500]
+            for path, names in candidates_by_file.items():
+                if suite_path.endswith(path):
+                    seen = True
+                    for name in names:
+                        errored[name] = message
+    if not seen:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: str = "") -> Any:
+    """Per-test outcomes from ``go test -json``.
+
+    A test's ``fail`` action is an assertion failure (its output rides
+    along as the record). A package-level ``fail`` with a build/setup
+    failure in the output — or no test events at all on a failed run —
+    errors every candidate: the tests never executed. Output with no
+    parseable events returns None.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    failed: list[str] = []
+    passed: list[str] = []
+    outputs: dict[str, list[str]] = {}
+    package_output: list[str] = []
+    package_failed = False
+    seen_event = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or "Action" not in event:
+            continue
+        seen_event = True
+        action = event.get("Action")
+        test = event.get("Test")
+        output = event.get("Output") or ""
+        if action == "output":
+            if isinstance(test, str) and test:
+                outputs.setdefault(test, []).append(str(output))
+            else:
+                package_output.append(str(output))
+        elif action == "fail" and isinstance(test, str) and test:
+            if test not in failed:
+                failed.append(test)
+        elif action == "pass" and isinstance(test, str) and test:
+            if test not in passed:
+                passed.append(test)
+        elif action == "fail" and not test:
+            package_failed = True
+    if not seen_event:
+        return None
+    combined = "".join(package_output) + fallback_output
+    build_failed = "build failed" in combined or "setup failed" in combined
+    errored: dict[str, str] = {}
+    if candidates and (build_failed or (package_failed and not failed and not passed)):
+        evidence = ("".join(package_output) or fallback_output)[:500]
+        errored = dict.fromkeys(candidates, evidence)
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+_GO_FALLBACK_RE = re.compile(r"^---\s+(FAIL|PASS):\s+(\w+)", re.MULTILINE)
+_PYTEST_FALLBACK_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)", re.MULTILINE)
+_VITEST_FALLBACK_RE = re.compile(r"^\s*[✓✔]\s+(.+?)\s*$|^\s*[×✕]\s+(.+?)\s*$", re.MULTILINE)
+
+
+def _parse_scoped_output_fallback(output: str, stack: str) -> Any:
+    """The spec's log-line parsing (D4), when no reporter could be carried.
+
+    pytest ``-rf`` FAILED/ERROR lines, ``go test -v`` --- FAIL/PASS
+    lines, vitest/jest ✓/× listing lines. Nothing recognised → None →
+    the verdict is unknown.
+    """
+    from minions.crews.base_test_check import BaseRun
+
+    failed: list[str] = []
+    passed: list[str] = []
+    errored: dict[str, str] = {}
+    if stack == "go":
+        for verdict, name in _GO_FALLBACK_RE.findall(output):
+            (failed if verdict == "FAIL" else passed).append(name)
+    elif stack == "pytest":
+        for kind, nodeid in _PYTEST_FALLBACK_RE.findall(output):
+            name = nodeid.split("::")[-1]
+            if kind == "FAILED":
+                failed.append(name)
+            else:
+                errored[name] = f"pytest reported ERROR for {nodeid}"
+    elif stack in ("vitest", "jest"):
+        for passed_name, failed_name in _VITEST_FALLBACK_RE.findall(output):
+            if passed_name:
+                passed.append(passed_name.strip())
+            elif failed_name:
+                failed.append(failed_name.strip())
+    if not failed and not passed and not errored:
+        return None
+    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+
+
+def base_test_hold_comment(result: Any) -> str:
+    """The hold comment for a base-test fail: the tests that passed on base."""
+    from minions.crews.assertion_guard import MAX_LISTED
+
+    passed = list(result.passed_on_base)
+    shown = passed[:MAX_LISTED]
+    more = len(passed) - len(shown)
+    lines = "\n".join(f"- `{name}`" for name in shown)
+    tail = f"\n- and {more} more" if more > 0 else ""
+    return (
+        "⏸️ **Held for your approval: new tests pass without the change**\n\n"
+        "These new tests were run against the base code (before this change) "
+        "and passed there too, so they do not test what this pull request "
+        "changes. This pull request won't be merged automatically.\n\n"
+        f"{lines}{tail}\n\n"
+        "Merge it if the tests are still worth having, or request changes "
+        "so the tests fail on the old code first."
+    )
+
+
+def _hold_for_base_tests(github: GitHubClient, number: int, result: Any) -> None:
+    """Label the PR so nothing merges it automatically, and say why.
+
+    The same ensure-label + comment path as _hold_for_changed_assertions.
+    """
+    from minions.crews.assertion_guard import HOLD_LABEL
+
+    try:
+        github.ensure_label(
+            name=HOLD_LABEL, color="d93f0b", description="Waiting for the owner's approval"
+        )
+        github.add_labels(number=number, labels=[HOLD_LABEL])
+        github.comment_on_pull_request(number=number, body=base_test_hold_comment(result))
+    except Exception:  # noqa: BLE001 - logged; the run record still names the hold
+        logger.warning("could not hold PR #%s for base-test fail", number, exc_info=True)
 
 
 class RepairHeadMovedError(RuntimeError):
@@ -531,11 +1210,27 @@ PR_BODY_NAME = "PR description.md"  # the PR body, checked like a doc file
 
 
 def claim_violations(
-    files: list[FilePatch], pr_body: str, github: GitHubClient, branch: str
+    files: list[FilePatch],
+    pr_body: str,
+    github: GitHubClient,
+    branch: str,
+    *,
+    work_order_checks: list[WorkCheck] | None = None,
+    check_results_out: list[CheckResult] | None = None,
 ) -> list[str] | None:
     """False claims in the docs and PR body, against the repo as it would
     be after merging (#290). None when the repo tree can't be read: unknown,
-    not clean."""
+    not clean.
+
+    When the run's task carries a work order (``work_order_checks``), its
+    DONE WHEN checks are evaluated against the same post-merge snapshot
+    (work-orders-plan-gate D5): a failed check is a claim violation here,
+    and every result is appended to ``check_results_out`` so the caller
+    can record the unknowns on the run — an unknown is never a pass.
+    Test checks get no evidence provider at this site: the claim gate
+    runs before preflight and before the PR exists, so no test-run
+    record for this head exists yet and they evaluate to unknown.
+    """
     from minions.crews.pr_reviewer import _is_doc_file, find_unverifiable_claims
 
     try:
@@ -592,6 +1287,25 @@ def claim_violations(
 
     with suppress(Exception):
         found = [*found, *doc_example_violations(files, _read_after_merge)]
+
+    if work_order_checks:
+        from minions.crews.work_order_checks import check_failures, evaluate_work_order_checks
+
+        try:
+            # The post-merge tree: the repo's files plus the ones this patch
+            # creates. Without the new ones an `exports` check on a symbol
+            # the patch adds in a new file always failed (go-tally
+            # FormatMoney in format_money.go, Sprint 0 and Sprint 1, Dec 26).
+            after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
+            results = evaluate_work_order_checks(
+                work_order_checks, read_file=_read_after_merge, files=after_merge
+            )
+        except Exception:  # noqa: BLE001 - a broken check never crashes the gate
+            logger.warning("work-order check evaluation failed", exc_info=True)
+            results = []
+        if check_results_out is not None:
+            check_results_out.extend(results)
+        found = [*found, *check_failures(results)]
     return [v.replace(f"`{PR_BODY_NAME}`", "The PR description") for v in found]
 
 
@@ -651,6 +1365,31 @@ def _format_claims(violations: list[str]) -> str:
     return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
 
 
+def _work_order_checks_for(task: SprintTask | None) -> list[WorkCheck]:
+    """The task's work-order DONE WHEN checks (work-orders-plan-gate D1/D5).
+
+    Refinement stamps them as dicts under ``payload["work_order"]["checks"]``;
+    an entry that no longer parses is dropped, like every other malformed
+    work-order field. No task / no order / no checks → empty: the claim
+    gate then behaves exactly as it did before work orders.
+    """
+    if task is None:
+        return []
+    order = task.payload.get("work_order")
+    if not isinstance(order, dict):
+        return []
+    raw = order.get("checks")
+    if not isinstance(raw, list):
+        return []
+    from minions.models.sprint_plan import WorkCheck
+
+    out: list[WorkCheck] = []
+    for entry in raw:
+        with suppress(Exception):
+            out.append(WorkCheck.model_validate(entry))
+    return out
+
+
 def _run_claim_gate(
     *,
     decision: Decision,
@@ -671,8 +1410,23 @@ def _run_claim_gate(
     when the repo tree couldn't be read (unchecked). A second failure
     opens no PR: a claim about CI, protection or files the repo lacks is
     false today, whatever later sprints plan.
+
+    The task's work-order checks ride the same gate (work-orders-plan-gate
+    D5): a failed check is a claim violation like any other, and every
+    check result — pass, fail or unknown — is rendered onto the returned
+    output's ``work_order_check_results`` for the run record.
     """
-    violations = claim_violations(allowed_files, output.pr_body, github, base_branch)
+    order_checks = _work_order_checks_for(task)
+    check_results: list[CheckResult] = []
+    violations = claim_violations(
+        allowed_files,
+        output.pr_body,
+        github,
+        base_branch,
+        work_order_checks=order_checks,
+        check_results_out=check_results,
+    )
+    output.work_order_check_results = [r.render() for r in check_results]
     if not violations:
         return output, allowed_files, violations, None
     logger.warning("claim check failed for %s: %s", decision.id, "; ".join(violations))
@@ -710,7 +1464,16 @@ def _run_claim_gate(
         )
     if not retry_files:
         return output, allowed_files, violations, "claim-check retry produced no allowed files"
-    again = claim_violations(retry_files, retry.pr_body, github, base_branch)
+    retry_results: list[CheckResult] = []
+    again = claim_violations(
+        retry_files,
+        retry.pr_body,
+        github,
+        base_branch,
+        work_order_checks=order_checks,
+        check_results_out=retry_results,
+    )
+    retry.work_order_check_results = [r.render() for r in retry_results]
     if not again:
         return retry, retry_files, again, None
     return (
@@ -1146,6 +1909,7 @@ def run_engineer_crew(
     # Claim gate (#290): the docs and PR body may only state what the repo
     # makes true. Before preflight, so a retried file set is preflighted too.
     claims: list[str] | None = None
+    wo_check_results: list[str] = []
     if not dry_run:
         output, allowed_files, claims, claim_skip = _run_claim_gate(
             decision=decision,
@@ -1170,8 +1934,12 @@ def run_engineer_crew(
                 skip_reason=claim_skip,
                 skip_reason_code="guardrail_claims",
                 claim_violations=claims or [],
+                work_order_checks=list(output.work_order_check_results or []),
                 dry_run=False,
             )
+    # The claim gate's work-order check results (work-orders-plan-gate
+    # D5), carried onto every later run record from this run.
+    wo_check_results = list(output.work_order_check_results or [])
 
     # Rule 3 safety net: a retry above must not have rewritten a file it
     # couldn't see whole either.
@@ -1189,6 +1957,7 @@ def run_engineer_crew(
                         "nothing was pushed"
                     ),
                     skip_reason_code=UNREAD_FILE,
+                    work_order_checks=wo_check_results,
                     dry_run=False,
                 )
 
@@ -1211,6 +1980,8 @@ def run_engineer_crew(
         "adjustments": [],
         "steps": [],
         "tested_sha": None,
+        "suite_counts_head": None,
+        "suite_counts_base": None,
     }
     if (
         not dry_run
@@ -1244,6 +2015,8 @@ def run_engineer_crew(
                 skipped=True,
                 skip_reason=preflight_skip,
                 skip_reason_code="preflight_failed",
+                tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
+                work_order_checks=wo_check_results,
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
@@ -1252,6 +2025,8 @@ def run_engineer_crew(
                 preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
+                suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
+                suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
 
     # Public-API guard (#427): the final change set's exported surface
@@ -1287,7 +2062,9 @@ def run_engineer_crew(
                 skipped=True,
                 skip_reason=api_skip,
                 skip_reason_code="guardrail_public_api",
+                tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 api_violations=api_violations,
+                work_order_checks=wo_check_results,
                 dry_run=False,
                 preflight_attempted=bool(preflight_state["attempted"]),
                 preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
@@ -1296,6 +2073,8 @@ def run_engineer_crew(
                 preflight_failure_command=preflight_state["command"],  # type: ignore[arg-type]
                 preflight_retries=int(preflight_state["retries"] or 0),
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
+                suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
+                suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
 
     # In-place mode: caller supplied an existing branch (typically from
@@ -1432,6 +2211,26 @@ def run_engineer_crew(
         review_pr=existing_pr_number if is_review_response else None,
     )
 
+    # Base-test check (pr-claims-verification task 4): the run's new
+    # tests are run against the base tree; the verdict is recorded on
+    # the run record beside the work-order check results, and a fail
+    # holds the PR after it exists (inside the live path). In-place
+    # runs recompute it for their own change set against the PR head.
+    base_test_result: BaseTestResult | None = None
+    if not dry_run:
+        base_test_result = _run_base_test_check(
+            github=github,
+            manifest=manifest,
+            decision=decision,
+            allowed_files=allowed_files,
+            read_branch=read_branch,
+            task=task,
+            target_branch=target_branch,
+        )
+        from minions.crews.base_test_check import rendered_lines as _base_rendered
+
+        output.base_test_check_results = _base_rendered(base_test_result)
+
     with crew_run(
         crew="engineer",
         project=manifest.name,
@@ -1464,6 +2263,8 @@ def run_engineer_crew(
             api_diff=api_diff,
             owner_agent_id=eng_min.name,
             held_assertions=held_assertions,
+            work_order_checks=wo_check_results,
+            base_test_result=base_test_result,
         )
 
 
@@ -1486,7 +2287,7 @@ def _held_assertions(
     review_pr: int | None,
 ) -> list[str]:
     """Rule 2: existing assertions this change drops without being asked."""
-    from minions.crews.assertion_guard import assertion_changes, may_change_tests
+    from minions.crews.assertion_guard import combined_findings, may_change_tests
 
     feedback = ""
     if review_pr is not None:
@@ -1501,7 +2302,7 @@ def _held_assertions(
         return None
 
     try:
-        return assertion_changes(((f.path, f.content) for f in files), read_base)
+        return combined_findings(((f.path, f.content) for f in files), read_base)
     except Exception:  # noqa: BLE001 - an unreadable base never blocks the run
         logger.warning("assertion check failed", exc_info=True)
         return []
@@ -1558,6 +2359,8 @@ def _run_engineer_live_path(
     api_diff: ApiSurfaceDiff | None = None,
     owner_agent_id: str | None = None,
     held_assertions: list[str] | None = None,
+    work_order_checks: list[str] | None = None,
+    base_test_result: BaseTestResult | None = None,
 ) -> EngineerResult:
     """Live-path body — extracted so the activity bracket above is one block.
 
@@ -1606,7 +2409,11 @@ def _run_engineer_live_path(
                     skipped=True,
                     skip_reason=str(moved),
                     skip_reason_code="repair_head_moved",
+                    tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
                     dry_run=False,
+                    base_test_checks=_base_test_lines(base_test_result),
+                    suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
+                    suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
                 )
         else:
             for f in allowed_files:
@@ -1690,6 +2497,17 @@ def _run_engineer_live_path(
     hold_target = existing_pr_number if in_place else pr_number
     if held and hold_target is not None:
         _hold_for_changed_assertions(github, hold_target, held)
+
+    # Base-test hold (task 4): only a fail holds — the PR's new tests
+    # passed on base, so they do not test the change. Pass, unknown and
+    # exempt never hold. Applied here, after the PR exists (or, in
+    # place, after the repair commit landed on the existing PR).
+    if (
+        base_test_result is not None
+        and base_test_result.status == "fail"
+        and hold_target is not None
+    ):
+        _hold_for_base_tests(github, hold_target, base_test_result)
 
     # §3.4 — operator-review notifier comment. Distinct from the TTL code review
     # below: this is a one-paragraph briefing for the human, posted whether or
@@ -1781,6 +2599,11 @@ def _run_engineer_live_path(
         preflight_adjustments=list((preflight_state or {}).get("adjustments") or []),
         owner_agent_id=owner_agent_id,
         held_assertions=held,
+        work_order_checks=list(work_order_checks or []),
+        base_test_checks=_base_test_lines(base_test_result),
+        tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
+        suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]
+        suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
     )
 
 

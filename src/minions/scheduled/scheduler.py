@@ -30,6 +30,12 @@ enqueues follow-ups (A3).
 
 ``materialize_jobs`` does no I/O beyond the job store. ``load_scheduler_inputs``
 reads everything else in one unscoped pass.
+
+* **One cadence resolver** (clean-sprint-unblock D-B): the planning
+  cadence a project is scheduled with is resolved by
+  ``sprints/window.py:effective_cadence_hours`` — saved HQ settings,
+  else the manifest, else 168 — the same value the sprint window uses,
+  so recurrence and the window can never disagree.
 """
 
 from __future__ import annotations
@@ -66,7 +72,9 @@ from minions.launch.onboard import (
     has_saved_brief,
 )
 from minions.models.manifest import Manifest
+from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
+from minions.sprints.window import effective_cadence_hours
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +92,10 @@ PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
 DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
-# Scrum and planning run at most once a day, whatever a manifest says.
+# Planning is work, not a ritual: its recurrence follows the manifest
+# cadence down to the canonical 1h minimum from the settings model.
+MIN_PLANNING_CADENCE_HOURS = CADENCE_MIN_HOURS
+# Scrum is a ritual: it runs at most once a day, whatever a manifest says.
 MIN_RITUAL_CADENCE_HOURS = 24
 
 
@@ -579,11 +590,16 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 # ---- inputs from the database --------------------------------------------------
 
 
-def cadence_hours(raw: dict[str, Any], name: str) -> int:
+def cadence_hours(raw: dict[str, Any], name: str, floor: int = MIN_RITUAL_CADENCE_HOURS) -> int:
     """A project's cadence from its stored manifest, defaulting to weekly.
 
     An out-of-range value falls back to the default with a warning instead
-    of dropping the project from scheduling.
+    of dropping the project from scheduling. A valid value below ``floor``
+    is raised to it: the caller picks the floor, because rituals are
+    floored differently from planning. Planning no longer reads through
+    here — ``load_scheduler_inputs`` resolves it through
+    ``effective_cadence_hours`` (D-B); this reader remains for scrum and
+    the other ritual cadences.
     """
     value = raw.get(name)
     if value is None:
@@ -598,18 +614,20 @@ def cadence_hours(raw: dict[str, Any], name: str) -> int:
     if not lo <= hours <= hi:
         logger.warning("invalid %s=%r; using %d", name, value, DEFAULT_CADENCE_HOURS)
         return DEFAULT_CADENCE_HOURS
-    if hours < MIN_RITUAL_CADENCE_HOURS:
+    if hours < floor:
         # Beta design rule 5: minionsy's manifests said 1, so each project
         # ran 168 scrums a week and paid for judgment meetings within hours
-        # of a PR blocker. Rituals run at most daily; work isn't ritual-bound.
+        # of a PR blocker. That blowup was scrums — rituals keep the daily
+        # floor. Planning is work, not a ritual: its resolver
+        # (``effective_cadence_hours``) applies the 1h floor instead.
         logger.warning(
             "%s=%d is below the %dh floor; using %d",
             name,
             hours,
-            MIN_RITUAL_CADENCE_HOURS,
-            MIN_RITUAL_CADENCE_HOURS,
+            floor,
+            floor,
         )
-        return MIN_RITUAL_CADENCE_HOURS
+        return floor
     return hours
 
 
@@ -676,10 +694,72 @@ def launch_counted(raw: dict[str, Any], row: tuple[int, int | None] | None) -> i
     return row[0] if row else 0
 
 
-def load_scheduler_inputs() -> SchedulerInputs:
+def _default_settings_store() -> Any | None:
+    """The settings store the Python side already uses, or None.
+
+    Any failure to build it reads as no store (and therefore no saved
+    override), never as an error into scheduling."""
+    try:
+        from minions.settings.store_factory import make_settings_store
+
+        return make_settings_store()
+    except Exception:  # noqa: BLE001 - no store means no override, by design
+        return None
+
+
+def _saved_cadence_override(
+    store: Any | None, tenant_id: UUID, project_name: str, raw: dict[str, Any]
+) -> Any:
+    """The project's saved HQ planning cadence, as a raw value, or None.
+
+    Read through ``settings/derive.py`` (``load_settings`` +
+    ``settings_cadence_hours``), the fail-closed read
+    ``execute_approved._settings_cadence_hours`` is the model for: only a
+    *saved* record is an override — a derived record is the manifest in
+    disguise and the resolver reads the manifest itself — and an
+    unreadable record is *no override*, never a loosened read. The value
+    is returned unvalidated; ``effective_cadence_hours`` decides whether
+    it is usable and falls through to the manifest when it is not.
+    A stored manifest too sparse to validate falls back to a direct
+    store read under the project's name, with the same fail-closed rule.
+    """
+    if store is None:
+        return None
+    try:
+        manifest = Manifest.model_validate(raw)
+    except Exception:  # noqa: BLE001 - a sparse stored manifest is not fatal
+        manifest = None
+    if manifest is not None:
+        try:
+            from minions.settings.derive import load_settings, settings_cadence_hours
+
+            loaded = load_settings(store, str(tenant_id), manifest)
+        except Exception:  # noqa: BLE001 - unreadable means no override
+            return None
+        if loaded.source != "saved":
+            return None
+        return settings_cadence_hours(loaded.settings)
+    try:
+        stored = store.get(str(tenant_id), project_name)
+    except Exception:  # noqa: BLE001 - unreadable means no override
+        return None
+    if stored is None:
+        return None
+    settings = getattr(stored, "settings", stored)
+    if isinstance(settings, dict):
+        return settings.get("planning_cadence_hours")
+    return getattr(settings, "planning_cadence_hours", None)
+
+
+def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants). The founder is excluded unless the
-    worker owns it (``MINIONS_FOUNDER_ON_WORKER``, beta design rule 1)."""
+    worker owns it (``MINIONS_FOUNDER_ON_WORKER``, beta design rule 1).
+
+    Each project's planning cadence is filled from the one resolver
+    (``effective_cadence_hours``: saved settings → manifest → 168),
+    reading the saved settings per tenant project through
+    ``settings_store`` (default: the factory's store)."""
     from minions.db.connection import connect
     from minions.tenants import founder_on_worker
 
@@ -814,17 +894,30 @@ def load_scheduler_inputs() -> SchedulerInputs:
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
+    store = settings_store
+    store_resolved = settings_store is not None
     for tenant_id, project, created_at, manifest_json in project_rows:
         raw = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
         # Jobs are keyed by the tenant_projects slug, but decisions record the
         # manifest's display name, and the two can differ.
         name = raw.get("name") or project
+        if not store_resolved:
+            # Built lazily, once, and only when a project actually needs
+            # its saved settings read; a failure leaves store as None.
+            store = _default_settings_store()
+            store_resolved = True
         projects.append(
             ProjectInput(
                 tenant_id=tenant_id,
                 project=project,
                 created_at=created_at,
-                planning_cadence_hours=cadence_hours(raw, "planning_cadence_hours"),
+                # The one resolver (D-B): saved HQ cadence, else the
+                # manifest's, else 168 — the same value the sprint
+                # window resolves for this project.
+                planning_cadence_hours=effective_cadence_hours(
+                    raw,
+                    settings_override=_saved_cadence_override(store, tenant_id, name, raw),
+                ),
                 scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
                 pending_proposal_sprint=pending.get((tenant_id, name)),
                 last_proposal_resolved_at=resolved.get((tenant_id, name)),

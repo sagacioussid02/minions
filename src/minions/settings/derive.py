@@ -27,6 +27,8 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from minions.settings.model import (
+    CADENCE_MAX_HOURS,
+    CADENCE_MIN_HOURS,
     CONSENT_DAYS,
     AutoApproveIssue,
     Consent,
@@ -84,8 +86,26 @@ def derived_settings(m: Manifest, now: datetime | None = None) -> ProjectSetting
             sprint_plans="owner_approves",
             issues=issues,
             consent=consent,
-        )
+        ),
+        planning_cadence_hours=_manifest_cadence(m),
     )
+
+
+def _manifest_cadence(m: Manifest) -> int | None:
+    """The manifest's cadence as a settings value (delivery-floor D9): the
+    manifest's own value when it sits inside the settings bounds, else None
+    (the window resolver then falls back to the manifest itself, then 168)."""
+    value = getattr(m, "planning_cadence_hours", None)
+    if isinstance(value, int) and CADENCE_MIN_HOURS <= value <= CADENCE_MAX_HOURS:
+        return value
+    return None
+
+
+def settings_cadence_hours(settings: ProjectSettings | None) -> int | None:
+    """The planning cadence a settings record carries (delivery-floor D9):
+    the owner's HQ value when one is set, else None. This is the settings
+    step of the window resolver's settings → manifest → 168 chain."""
+    return settings.planning_cadence_hours if settings is not None else None
 
 
 @dataclass(frozen=True)

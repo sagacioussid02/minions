@@ -217,8 +217,8 @@ function JobGroupLine({ g, now, blocked }: { g: JobGroup; now: Date; blocked?: s
  * stays listed as "Failed · recovered" with when it succeeded since, and
  * leaves the Failed count (#266).
  *
- * The list is the recent window (pinned dead ∪ latest runs); the header
- * counts are the whole queue's, from jobQueueCounts, when the caller
+ * The list is all active jobs plus recent history (including pinned dead
+ * jobs); the header counts are the whole queue's, from jobQueueCounts, when the caller
  * provides them (RCA-2 R6) — counting the window labelled window counts
  * as totals, and they flapped between loads.
  */
@@ -248,9 +248,9 @@ export function JobsPanel({
     <section id="jobs" aria-label="Jobs" className="flex scroll-mt-16 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Jobs</h2>
-        {/* RCA-2 R6: the list below is the recent window; the counts in
+        {/* RCA-2 R6: the list below is active jobs plus recent history; the counts in
             the filter header are the whole queue's. Say which is which. */}
-        <span className="text-[10px] text-[var(--text-muted)]">recent</span>
+        <span className="text-[10px] text-[var(--text-muted)]">active + recent history</span>
         <div className="ml-auto flex flex-wrap gap-1" role="group" aria-label="Filter jobs by status">
           {FILTERS.filter((f) => f.key === "all" || (counts[f.key] ?? 0) > 0).map((f) => (
             <button
@@ -283,7 +283,11 @@ export function JobsPanel({
             </div>
           )}
           {groups.length === 0 ? (
-            <p className="text-sm text-[var(--text-muted)]">No jobs with this status.</p>
+            <p className="text-sm text-[var(--text-muted)]">
+              {(counts[filter] ?? 0) > 0
+                ? "No jobs with this status in the visible history."
+                : "No jobs with this status."}
+            </p>
           ) : (
             <ul className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
               {groups.map((g) => (
@@ -296,3 +300,4 @@ export function JobsPanel({
     </section>
   );
 }
+

@@ -27,6 +27,7 @@ function load(file, imports = {}) {
 const stub = new Proxy({}, { get: () => () => ({}) });
 const inbox = load("components/crew/QuestionsInbox.tsx", {
     "@/lib/time-format": load("lib/time-format.ts"),
+    "@/lib/kickoff-question": load("lib/kickoff-question.ts"),
     "@/lib/decisions-inbox": load("lib/decisions-inbox.ts", {
       "./schemas": load("lib/schemas.ts"),
     }),
@@ -40,7 +41,7 @@ const inbox = load("components/crew/QuestionsInbox.tsx", {
 });
 const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 
 const NOW = new Date("2026-12-10T12:00:00Z");
 const base = { id: "q1", project: "demo-site", question: "Which flow ships first?", status: "asked" };

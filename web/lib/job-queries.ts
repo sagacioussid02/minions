@@ -213,11 +213,21 @@ export function describeRitualStates(states: RitualState[], now: Date = new Date
 }
 
 /**
- * The tenant's recent jobs for the Jobs panel, with dead jobs pinned at the
- * top until a later job of the same kind and project succeeds.
+ * All active jobs plus the recent history window, with unrecovered dead
+ * jobs pinned. Old queued/running work must not disappear behind frequent
+ * short-lived jobs.
  */
 export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise<JobRow[]> {
   const recent = (await db`
+    WITH recent_ids AS (
+      SELECT j.id FROM jobs j
+      WHERE j.tenant_id = ${tenantId}::uuid
+        -- Keep routine successful site checks out of the history (#262).
+        AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
+      -- Batch jobs can share created_at; keep the stable id tiebreak.
+      ORDER BY j.created_at DESC, j.id DESC
+      LIMIT ${limit}
+    )
     SELECT j.id::text, j.kind, j.project, j.status, j.run_at, j.attempts, j.max_attempts,
            j.outcome, j.last_error, j.created_at, j.finished_at,
            -- #266: a dead job that the same kind and project has since
@@ -235,15 +245,10 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
            ) END AS recovered_at
     FROM jobs j
     WHERE j.tenant_id = ${tenantId}::uuid
-      -- A site check succeeds every 10 minutes; listing them would push every
-      -- ritual off the panel (#262). Failed and pending ones still show, and
-      -- the Sentry page has the samples.
-      AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
-    -- Batch-enqueued jobs share a created_at; without the id tiebreak the
-    -- LIMIT window's membership is execution-dependent, so the panel's
-    -- status counts changed between loads of an unchanged queue.
+      -- Active work is always visible; only history is windowed.
+      AND (j.status IN ('pending', 'running')
+        OR j.id IN (SELECT id FROM recent_ids))
     ORDER BY j.created_at DESC, j.id DESC
-    LIMIT ${limit}
   `) as Array<Record<string, unknown>>;
   const dead = (await db`
     SELECT d.id::text, d.kind, d.project, d.status, d.run_at, d.attempts, d.max_attempts,
@@ -397,7 +402,7 @@ export function jobStatusCounts(jobs: JobRow[]): Record<string, number> {
 
 /**
  * Header counts over the tenant's WHOLE queue (RCA-2 R6), keyed like
- * jobStatusCounts. The panel's list is a stitched window (pinned dead ∪
+ * jobStatusCounts. The panel's list is a stitched window (pinned dead ∪ active ∪
  * latest 20) read by two statements at two instants; counting that
  * window labelled window counts as queue totals, and the counts flapped
  * between loads of an unchanged queue. One aggregate statement = every
@@ -475,3 +480,4 @@ export function jobNote(
   if (j.outcome) return { text: j.outcome, detail: null, truncated: false, isError: false };
   return null;
 }
+

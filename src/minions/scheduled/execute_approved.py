@@ -32,6 +32,7 @@ from minions.crews.skip_reasons import (
     DRY_RUN_DECISION,
     OPEN_PR_CAP,
     PLATFORM_INCIDENT_ELSEWHERE,
+    PR_ALREADY_CLOSED,
     RUN_ALREADY_EXISTS,
     SOURCE_NOT_GITHUB,
     TASKS_NOT_QUEUED,
@@ -367,14 +368,21 @@ def _escalate_blocked_run(
     task: Task | None,
     reason: str,
     diagnostic: str | None = None,
+    *,
+    replan_available: bool = False,
 ) -> None:
     """File one owner question when a guardrail stops a sprint's work (#410).
 
     A sprint whose task is blocked would otherwise sit at "waiting for review"
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
+
+    Delivery-floor D4: while a PO replan is still available for the blocked
+    task (``replan_available``), no "Edit the plan so…" question is filed —
+    the replan replaces the order instead of making the block the owner's
+    homework. Once the replan is spent or has failed, filing resumes.
     """
-    if questions_store is None:
+    if questions_store is None or replan_available:
         return
     from minions.models.question import QuestionStatus
     from minions.questions.ask import ask, blocks_decision
@@ -422,6 +430,59 @@ def _escalate_blocked_run(
         )
     except Exception:  # noqa: BLE001 — the block is already recorded on the run
         return
+
+
+def _settings_cadence_hours(manifest: Manifest | None) -> int | None:
+    """The owner's HQ planning cadence for a project (delivery-floor D9),
+    read through the saved settings. Any failure — no store, unreadable
+    record — returns None, and the window resolver falls back to the
+    manifest's cadence, then 168."""
+    if manifest is None:
+        return None
+    try:
+        from minions.settings.derive import load_settings, settings_cadence_hours
+        from minions.settings.store_factory import make_settings_store
+
+        loaded = load_settings(make_settings_store(), manifest.tenant_id, manifest)
+        if loaded.source == "unreadable":
+            return None
+        return settings_cadence_hours(loaded.settings)
+    except Exception:  # noqa: BLE001 - the manifest fallback is the safe read
+        return None
+
+
+def _replan_available_for_blocked(
+    *,
+    decision: Decision,
+    task: Task | None,
+    task_store: TaskStoreLike | None,
+    decision_store: DecisionStore | None,
+    manifest: Manifest | None,
+) -> bool:
+    """Whether a PO replan can still replace this just-blocked task
+    (delivery-floor D4), which suppresses the guardrail owner question.
+    Any read failure means not available: the question files as before."""
+    if task is None or task_store is None or manifest is None:
+        return False
+    try:
+        from minions.crews.replan import replan_available
+        from minions.sprints.window import effective_cadence_hours, sprint_window
+
+        current = task_store.get(task.id) or task
+        persisted = decision_store.get(decision.id) if decision_store is not None else None
+        sprint = persisted or decision
+        window = sprint_window(
+            sprint,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
+        return replan_available(
+            current,
+            sprint,
+            list(task_store.list_by_decision(decision.id)),
+            window_open=window.is_open(),
+        )
+    except Exception:  # noqa: BLE001 - suppression is best-effort, filing is the fallback
+        return False
 
 
 def _blocking_question_ids(
@@ -505,6 +566,25 @@ def _record_dispatch_skip(
                 decision_store.save(persisted)
     except Exception:  # noqa: BLE001
         logger.warning("could not record dispatch skip for %s", decision.id, exc_info=True)
+
+
+def _live_pr_terminal_state(github: Any, pr_number: int) -> str | None:
+    """``"merged"`` / ``"closed"`` when the PR is finished on GitHub, else None.
+
+    A failed read also returns None: an unreadable PR is not evidence it
+    finished, so the caller falls through to the existing execution path
+    (whose own machinery-failure handling covers a broken client).
+    """
+    try:
+        pr = github.get_pull_request(pr_number)
+    except Exception:  # noqa: BLE001 — a failed read proves nothing
+        logger.warning("live PR state check failed for #%s", pr_number, exc_info=True)
+        return None
+    if getattr(pr, "merged", False):
+        return "merged"
+    if getattr(pr, "state", None) == "closed":
+        return "closed"
+    return None
 
 
 def run_execute_approved(
@@ -953,25 +1033,36 @@ def run_execute_approved(
                     ],
                 )
             )
+            dead_pr_state: str | None = None
+            result: EngineerResult | None = None
             try:
                 if task is not None and not dry_run:
                     task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
                 with github, activate(task_run) if task_run is not None else nullcontext():
-                    result = runner(
-                        decision,
-                        manifest,
-                        github=github,
-                        dry_run=dry_run,
-                        api_key=api_key,
-                        cost_log_path=cost_log_path,
-                        task=task,
-                        target_branch=target_branch,
-                        existing_pr_number=existing_pr_number,
-                        retry_attempt=retry_attempt,
-                        is_conflict_resolution=is_conflict_resolution,
-                        is_review_response=is_review_response,
-                        output_override=output_override,
-                    )
+                    if existing_pr_number is not None and not dry_run:
+                        # Zombie guard: filing checked only the stored
+                        # record's pr_state; the PR may have merged or
+                        # closed while this in-place decision queued.
+                        # Re-read its live state — a finished PR makes
+                        # the repair moot. A failed read returns None
+                        # and execution proceeds exactly as before.
+                        dead_pr_state = _live_pr_terminal_state(github, existing_pr_number)
+                    if dead_pr_state is None:
+                        result = runner(
+                            decision,
+                            manifest,
+                            github=github,
+                            dry_run=dry_run,
+                            api_key=api_key,
+                            cost_log_path=cost_log_path,
+                            task=task,
+                            target_branch=target_branch,
+                            existing_pr_number=existing_pr_number,
+                            retry_attempt=retry_attempt,
+                            is_conflict_resolution=is_conflict_resolution,
+                            is_review_response=is_review_response,
+                            output_override=output_override,
+                        )
             except BudgetBreachError as e:
                 if task_run is not None:
                     task_run.wait("external", f"Over budget: {e}"[:200])
@@ -1002,6 +1093,49 @@ def run_execute_approved(
                 )
                 continue
 
+            if dead_pr_state is not None:
+                # The PR finished while this repair queued: skip execution
+                # and close the decision/run out terminally with the reason
+                # recorded. No engineer run is saved, so this never counts
+                # as a repair attempt (followup_attempts untouched).
+                reason = (
+                    f"PR #{existing_pr_number} is {dead_pr_state} on GitHub; "
+                    "the in-place repair is moot and was not run"
+                )
+                if task_run is not None:
+                    task_run.fail("engineer", "work", reason[:300])
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=PR_ALREADY_CLOSED,
+                    detail=reason,
+                    tasks=[task] if task is not None else [],
+                    task_store=task_store,
+                    decision_store=store,
+                )
+                if task is not None and task_store is not None:
+                    with suppress(Exception):
+                        blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                        blocked.payload["blocked_reason"] = reason
+                        blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
+                        task_store.save(blocked)  # type: ignore[union-attr]
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.status = DecisionStatus.EXECUTED
+                    with suppress(Exception):
+                        store.save(persisted)
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=reason,
+                        reason_code=PR_ALREADY_CLOSED,
+                        reason_detail=reason,
+                    )
+                )
+                continue
+
+            assert result is not None  # a dead PR continued above
             if result.skipped and existing_pr_number is not None and not dry_run:
                 # An in-place repair the engineer held back (its checks were
                 # red on the PR head, the branch moved, ...): nothing was
@@ -1099,6 +1233,13 @@ def run_execute_approved(
                         task,
                         result.skip_reason or "engineer crew skipped",
                         diagnostic=diagnostic,
+                        replan_available=_replan_available_for_blocked(
+                            decision=decision,
+                            task=task,
+                            task_store=task_store,
+                            decision_store=store,
+                            manifest=manifest,
+                        ),
                     )
                 outcomes.append(
                     ExecuteOutcome(
@@ -1134,8 +1275,20 @@ def run_execute_approved(
                     # review at its new head (first-user test B3).
                     from minions.scheduled.fix_decision import mark_in_place_repair
 
+                    repaired_original = None
                     with suppress(Exception):
-                        mark_in_place_repair(engineer_runs_store, repair=saved_run)
+                        repaired_original = mark_in_place_repair(
+                            engineer_runs_store, repair=saved_run
+                        )
+                    if repaired_original is not None and task_run is not None:
+                        # The repair succeeded and its row was stripped of
+                        # the PR, so nothing downstream will ever move this
+                        # run again: close it here, like every other
+                        # outcome closes its run. (The mirror also maps a
+                        # stripped repair row to succeeded; this covers the
+                        # mark being suppressed or failing partway.)
+                        with suppress(Exception):
+                            task_run.succeed()
 
                 if task is not None:
                     with suppress(Exception):
@@ -1337,6 +1490,7 @@ def _close_launch_sprints(
     """
     from minions.launch.close import close_if_done
     from minions.launch.mode import LAUNCH_SPRINTS, launch_flag_on
+    from minions.sprints.window import effective_cadence_hours, sprint_window
 
     if not launch_flag_on():
         return 0
@@ -1358,11 +1512,18 @@ def _close_launch_sprints(
         merged, close = _merged_lookup(manifest, open_github_client)
         try:
             tasks = task_store.list_by_decision(d.id)
+            window = sprint_window(
+                d,
+                effective_cadence_hours(
+                    manifest, settings_override=_settings_cadence_hours(manifest)
+                ),
+            )
             payload = close_if_done(
                 d,
                 tasks,
                 merged,
                 extended=manifest.launch_extended,
+                window_open=window.is_open(),
                 read=_ledger_reader(d),
             )
             for t in tasks:
@@ -1388,6 +1549,7 @@ def _audit_sprints(
     """Audit sprints that have closed (openspec sprint-audit). Never raises."""
     from minions.sprint_audit.close import audit_closed_sprints
     from minions.sprint_audit.store_factory import make_sprint_audit_store
+    from minions.sprints.window import SprintWindow, effective_cadence_hours, sprint_window
 
     clients: dict[tuple[str | None, str], GitHubClient | None] = {}
 
@@ -1405,22 +1567,530 @@ def _audit_sprints(
         run = engineer_runs_store.get(str(d.id))
         return run.pr_number if run is not None else None
 
+    def kpi_values_for(d: Decision) -> list[Any]:
+        # delivery-floor-owner-feedback D7: the close report records each
+        # shipped order's KPI at window start vs latest. All values (from
+        # the epoch) so the start lookup can find the last day <= start.
+        from datetime import date as _date
+
+        from minions.kpis.store_factory import make_kpi_store
+        from minions.runs.api import resolve_tenant
+
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None:
+            return []
+        return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
+
+    def window_for(d: Decision) -> SprintWindow | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return sprint_window(
+            d,
+            effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
+        )
+
     try:
-        return len(
+        audit_store = make_sprint_audit_store()
+        count = len(
             audit_closed_sprints(
                 decisions=store.list_all(),
                 tasks_for=tasks_for,
                 github_for=github_for,
-                audit_store=make_sprint_audit_store(),
+                audit_store=audit_store,
                 decision_store=store,
                 decision_pr=decision_pr,
+                kpi_values_for=kpi_values_for,
+                window_for=window_for,
             )
         )
+        with suppress(Exception):
+            _evaluate_sprint_floors(
+                store=store,
+                task_store=task_store,
+                engineer_runs_store=engineer_runs_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+                audit_store=audit_store,
+            )
+        with suppress(Exception):
+            _replan_blocked_orders(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+            )
+        with suppress(Exception):
+            _steer_in_window_sprints(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+                audit_store=audit_store,
+            )
+        with suppress(Exception):
+            _learn_from_closed_sprints(
+                store=store,
+                task_store=task_store,
+                audit_store=audit_store,
+            )
+        with suppress(Exception):
+            _evaluate_sprint_leads(
+                store=store,
+                task_store=task_store,
+                tasks_for=tasks_for,
+                audit_store=audit_store,
+            )
+        return count
     finally:
         for c in clients.values():
             if c is not None:
                 with suppress(Exception):
                     c.close()
+
+
+def _evaluate_sprint_floors(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    engineer_runs_store: EngineerRunStore,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+    audit_store: Any,
+) -> int:
+    """Evaluate the delivery floor for closing and in-window sprints
+    (delivery-floor D2/D3). Never raises: a floor failure must not fail
+    the sweep. Returns how many sprints were evaluated."""
+    from pathlib import Path
+
+    from minions import activity
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.settings.derive import load_settings
+    from minions.settings.model import consent_state
+    from minions.settings.store_factory import make_settings_store
+    from minions.sprint_audit.floor import evaluate_floors, verdict_from_ledger
+
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    settings_store = make_settings_store()
+    runs_by_task = {
+        r.task_id: r for r in engineer_runs_store.list_all() if getattr(r, "task_id", None)
+    }
+    ledger = activity.read_events(["autonomous_action"])
+    # Prior floor records, oldest first (read_events order): the floor
+    # sweep dedupes each sprint against its LATEST record and sequences
+    # new record ids by the count of prior ones.
+    floor_records = activity.read_events(["sprint_floor"])
+
+    def floor_history(decision_id: object) -> list[Any]:
+        return [e for e in floor_records if e.decision_id == str(decision_id)]
+
+    def verdict_for(d: Decision, pr_number: int, head_sha: str | None) -> Any:
+        entries = [
+            e
+            for e in ledger
+            if e.project == d.project and (d.tenant_id is None or e.tenant_id == d.tenant_id)
+        ]
+        return verdict_from_ledger(entries, pr_number, head_sha)
+
+    def crew_merging_for(d: Decision) -> bool | None:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        try:
+            loaded = load_settings(settings_store, d.tenant_id, manifest)
+        except Exception:  # noqa: BLE001 - unreadable settings never permit
+            return None
+        if loaded.source != "saved":
+            return False
+        perms = loaded.settings.permissions
+        return perms.merge != "owner_only" and consent_state(perms.consent) == "active"
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    results = evaluate_floors(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        github_for=github_for,
+        questions=questions,
+        save_question=questions_store.save,
+        run_for=lambda t: runs_by_task.get(str(t.id)),
+        verdict_for=verdict_for,
+        crew_merging_for=crew_merging_for,
+        is_closed=is_closed,
+        window_for=window_for,
+        floor_history=floor_history,
+        record=activity.append,
+    )
+    return len(results)
+
+
+def _evaluate_sprint_leads(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    tasks_for: Callable[[Decision], list[Task]],
+    audit_store: Any,
+) -> int:
+    """Write the crew-lead record for the sprints the floor sweep just
+    visited (crew-lead-loop task 1, D1). Runs after the floor, replan
+    and learning passes so the record assembles from their records:
+    status copied from the sprint's latest ``sprint_floor`` record,
+    decisions from the tasks/questions (plus any decision entries the
+    replan path emitted this sweep), KPI deltas from the close audit,
+    learning facts from the sprint-close learning rows. Never raises.
+    Returns how many sprints were evaluated."""
+    from pathlib import Path
+
+    from minions import activity
+    from minions.learning.sprint_close import SOURCE_TYPE as LEARNING_SOURCE
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.lead import evaluate_leads, floor_result_from_entry
+
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    floor_records = activity.read_events(["sprint_floor"])
+    lead_records = activity.read_events(["sprint_lead"])
+    try:
+        learning_rows = make_agent_learning_store(
+            Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+        ).list_all()
+    except Exception:  # noqa: BLE001 - learning rows are a read, never a blocker
+        learning_rows = []
+
+    def floor_for(d: Decision) -> Any:
+        entries = [e for e in floor_records if e.decision_id == str(d.id)]
+        return floor_result_from_entry(entries[-1]) if entries else None
+
+    def lead_history(decision_id: object) -> list[Any]:
+        return [e for e in lead_records if e.decision_id == str(decision_id)]
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    def kpi_deltas_for(d: Decision) -> list[Any]:
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None:
+            return []
+        audit = audit_store.for_decision(tenant, str(d.id))
+        return list(audit.kpi_changes) if audit is not None else []
+
+    def learning_facts_for(_d: Decision, tasks: list[Task]) -> list[str]:
+        ids = {str(t.id) for t in tasks}
+        return [
+            r.fact for r in learning_rows if r.source_type == LEARNING_SOURCE and r.source_id in ids
+        ]
+
+    results = evaluate_leads(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        floor_for=floor_for,
+        questions=questions,
+        is_closed=is_closed,
+        lead_history=lead_history,
+        kpi_deltas_for=kpi_deltas_for,
+        learning_facts_for=learning_facts_for,
+        record=activity.append,
+    )
+    return len(results)
+
+
+def _replan_blocked_orders(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+) -> int:
+    """Replan blocked orders in in-window sprints (delivery-floor D4).
+
+    The sweep-side pass that sees blocked transitions: the engineer runs
+    above (and the machinery path) set tasks to ``blocked``; this pass,
+    in the same post-sweep position as the floor evaluation, replaces
+    each blocked order the PO can still replan. The gate facts are the
+    planning crew's own: the project profile built from the repo, the
+    default branch's symbol surface, ``#N`` states and file contents —
+    the same lookups ``weekly_planning`` hands ``grounding_violations``.
+    Never raises: a replan failure must not fail the sweep. Returns how
+    many blocked tasks were considered."""
+    from minions import activity
+    from minions.crews.plan_grounding import PlanFacts
+    from minions.crews.refinement import create_task_for_item
+    from minions.crews.replan import evaluate_replans
+    from minions.onboarding import build_profile
+    from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+    from minions.sprint_audit.lead import append_decision_entry
+
+    # The replan path emits its decisions onto the sprint's lead record
+    # (crew-lead-loop D18); the history is read once and kept current
+    # in-memory so a second replan in the same sweep dedupes.
+    lead_records = activity.read_events(["sprint_lead"])
+
+    def record_decision_for(d: Decision) -> Any:
+        def record(decision_event: Any) -> Any:
+            entry = append_decision_entry(
+                record=activity.append,
+                history=[e for e in lead_records if e.decision_id == str(d.id)],
+                tenant_id=d.tenant_id,
+                project=d.project,
+                decision_id=d.id,
+                sprint_number=d.sprint_number,
+                decision_event=decision_event,
+            )
+            if entry is not None:
+                lead_records.append(entry)
+            return entry
+
+        return record
+
+    def profile_for(d: Decision) -> Any:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is None:
+            return None
+        return build_profile(manifest, github_client=github_for(d))
+
+    def branch_for(d: Decision) -> str:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        return manifest.source.default_branch if manifest is not None else "main"
+
+    outcomes = evaluate_replans(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        window_for=window_for,
+        profile_for=profile_for,
+        symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
+        ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
+        facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        create_task=lambda d, item, category: create_task_for_item(
+            d, item=item, category=category, task_store=task_store
+        ),
+        save_task=task_store.save,
+        save_decision=store.save,
+        record_decision_for=record_decision_for,
+    )
+    return len(outcomes)
+
+
+def _steer_in_window_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+    audit_store: Any,
+) -> int:
+    """Steer in-window sprints trending below floor (crew-lead-loop
+    task 3, D3). Runs after the floor and replan passes: the floor
+    result is read from the sprint's latest ``sprint_floor`` record,
+    blocked orders have had their replan chance, and the lead pass
+    after this one absorbs the steering decisions into the sprint's
+    lead record. Candidates are drawn deterministically from the
+    project's owner goals (the saved settings' intent: standing
+    targets and later-sprint goals) and its backlog (the profile's
+    open issues — the same sources the planner draws from); the gate
+    facts are the planning crew's own lookups, as in the replan pass.
+    Never raises: a steering failure must not fail the sweep. Returns
+    how many sprints the trigger fired on."""
+    import re
+
+    from minions import activity
+    from minions.crews.plan_grounding import PlanFacts
+    from minions.crews.refinement import create_task_for_item
+    from minions.models.sprint_plan import PlanItem
+    from minions.onboarding import build_profile
+    from minions.runs.api import resolve_tenant
+    from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+    from minions.settings.derive import load_settings
+    from minions.settings.store_factory import make_settings_store
+    from minions.sprint_audit.lead import append_decision_entry, floor_result_from_entry
+    from minions.sprint_audit.steering import SteeringCandidate, evaluate_steering
+
+    floor_records = activity.read_events(["sprint_floor"])
+    lead_records = activity.read_events(["sprint_lead"])
+    settings_store = make_settings_store()
+    profiles: dict[tuple[str | None, str], Any] = {}
+
+    def profile_for(d: Decision) -> Any:
+        key = (d.tenant_id, d.project)
+        if key not in profiles:
+            manifest = manifests_by_key.get(key)
+            profiles[key] = (
+                build_profile(manifest, github_client=github_for(d))
+                if manifest is not None
+                else None
+            )
+        return profiles[key]
+
+    def floor_for(d: Decision) -> Any:
+        entries = [e for e in floor_records if e.decision_id == str(d.id)]
+        return floor_result_from_entry(entries[-1]) if entries else None
+
+    def record_decision_for(d: Decision) -> Any:
+        def record(decision_event: Any) -> Any:
+            entry = append_decision_entry(
+                record=activity.append,
+                history=[e for e in lead_records if e.decision_id == str(d.id)],
+                tenant_id=d.tenant_id,
+                project=d.project,
+                decision_id=d.id,
+                sprint_number=d.sprint_number,
+                decision_event=decision_event,
+            )
+            if entry is not None:
+                lead_records.append(entry)
+            return entry
+
+        return record
+
+    _file_token = re.compile(r"(?<![\w@])(?:[\w.-]+/)*[\w-]+\.[a-z]{1,5}\b")
+
+    def candidates_for(d: Decision) -> list[SteeringCandidate]:
+        out: list[SteeringCandidate] = []
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is not None:
+            try:
+                loaded = load_settings(settings_store, d.tenant_id, manifest)
+                intent = loaded.settings.intent
+                goals = list(intent.targets) + [
+                    g.text
+                    for g in intent.sprint_goals
+                    if d.sprint_number is None or g.sprint > d.sprint_number
+                ]
+            except Exception:  # noqa: BLE001 - unread goals draw nothing
+                goals = []
+            for text in goals:
+                out.append(
+                    SteeringCandidate(
+                        item=PlanItem(
+                            title=text,
+                            rationale="Owner goal drawn for in-window steering",
+                            acceptance_criteria=text,
+                            estimated_effort="s",
+                            files=_file_token.findall(text),
+                        ),
+                        source="owner_goal",
+                        source_ref=text,
+                    )
+                )
+        profile = profile_for(d)
+        if profile is not None:
+            for issue in profile.open_issues:
+                out.append(
+                    SteeringCandidate(
+                        item=PlanItem(
+                            title=issue.title,
+                            rationale=f"Backlog: open issue #{issue.number}",
+                            acceptance_criteria=issue.title,
+                            estimated_effort="s",
+                            files=_file_token.findall(issue.title),
+                        ),
+                        source="backlog",
+                        source_ref=f"#{issue.number}",
+                    )
+                )
+        return out
+
+    def branch_for(d: Decision) -> str:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        return manifest.source.default_branch if manifest is not None else "main"
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    outcomes = evaluate_steering(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        window_for=window_for,
+        floor_for=floor_for,
+        candidates_for=candidates_for,
+        profile_for=profile_for,
+        symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
+        ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
+        facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        is_closed=is_closed,
+        create_task=lambda d, item, category: create_task_for_item(
+            d, item=item, category=category, task_store=task_store
+        ),
+        save_task=task_store.save,
+        save_decision=store.save,
+        record_decision_for=record_decision_for,
+    )
+    return len(outcomes)
+
+
+def _learn_from_closed_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    audit_store: Any,
+) -> int:
+    """Write sprint-close learning rows for closed sprints (delivery-floor
+    D8). A sprint counts as closed when its sprint audit is written — the
+    same signal the floor sweep uses. One row per task, idempotent via
+    the learning store's save-unique dedupe; answered ``sprint_review``
+    questions supersede the affected rows with the owner's thumbs.
+    Never raises: a learning failure must not fail the sweep. Returns
+    how many sprints were written for."""
+    from pathlib import Path
+
+    from minions.learning.sprint_close import (
+        apply_sprint_review_thumbs,
+        write_sprint_close_learnings,
+    )
+    from minions.learning.store_factory import make_agent_learning_store
+    from minions.questions import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.close import candidates
+
+    learning_store = make_agent_learning_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+    )
+    questions_store = make_question_store(
+        Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+    )
+    questions = questions_store.list_all()
+    written = 0
+    for c in candidates(store.list_all()):
+        d = c.decision
+        tenant = resolve_tenant(d.tenant_id)
+        if tenant is None or audit_store.for_decision(tenant, str(d.id)) is None:
+            continue
+        tasks = list(task_store.list_by_decision(d.id))
+        if not tasks:
+            continue
+        with suppress(Exception):
+            write_sprint_close_learnings(project=d.project, tasks=tasks, store=learning_store)
+            apply_sprint_review_thumbs(
+                project=d.project,
+                questions=[q for q in questions if q.project == d.project],
+                tasks=tasks,
+                store=learning_store,
+            )
+            written += 1
+    return written
 
 
 def _compute_kpis(

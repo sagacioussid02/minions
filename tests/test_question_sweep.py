@@ -351,7 +351,9 @@ def test_a_direction_question_is_asked_at_once_with_a_72_hour_window() -> None:
     assert "Product Owner, Project team asks" in body
     assert "Why: The vision depends on it." in body
     assert "If you don't answer: Solo developers." in body
-    assert "the crew goes ahead on its default" in body
+    # The record's default is the one consequence line; the composer's
+    # direction text is not appended as a second "if you don't answer".
+    assert body.count("If you don't answer") == 1
 
 
 def test_a_direction_question_past_its_deadline_is_left_to_the_direction_meeting() -> None:
@@ -401,6 +403,32 @@ def test_merge_ask_is_asked_at_once_reminded_and_never_judged_or_dropped() -> No
     w.prs[q.related_pr_url] = "merged"  # type: ignore[index]
     w.sweep(T0 + 301 * H)
     assert w.get(q).status is QuestionStatus.WITHDRAWN
+
+
+def test_floor_waiver_is_asked_at_once_reminded_and_never_judged_or_dropped() -> None:
+    """Delivery-floor D3: a waiver is the owner's act or it does not exist —
+    the same exclusions as merge_pr."""
+    q = _q(
+        "Sprint 1 closed below its delivery floor: 0 crew-ready of a target of 1. Waive it?",
+        kind="floor_waiver",
+        status=QuestionStatus.OPEN,
+        created_at=T0,
+    )
+    w = _World(q)
+
+    r = w.sweep(T0)
+    saved = w.get(q)
+    assert r.asked == [str(q.id)] and len(w.emails) == 1
+    assert saved.status is QuestionStatus.ASKED and saved.authority == "owner"
+    assert saved.decide_at is None
+
+    w.sweep(T0 + 24 * H)
+    w.sweep(T0 + 72 * H)
+    assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
+    for now in (T0 + 100 * H, T0 + 300 * H):
+        w.sweep(now, judge=True)
+    assert w.queued == []
+    assert w.get(q).status is QuestionStatus.ASKED
 
 
 def test_sprint_goal_past_its_deadline_is_still_reminded() -> None:

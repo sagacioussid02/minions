@@ -375,6 +375,17 @@ def _fix_decision_plan(record: EngineerRunRecord, *, review_id: str | None) -> s
         "instead of pushing. The pushed new head needs fresh review + CI "
         "before merge.",
     ]
+    if record.owner_feedback:
+        quoted = "\n".join(f"> {line}" for line in record.owner_feedback.strip().splitlines())
+        lines += [
+            "",
+            "## The owner's answer (binding)",
+            "",
+            "The owner answered the merge ask with this. Address every point, or say "
+            "in the PR body exactly which point you could not address and why.",
+            "",
+            quoted,
+        ]
     return "\n".join(lines)
 
 
@@ -463,6 +474,8 @@ def note_repair_pushed(record: EngineerRunRecord, *, new_head_sha: str | None) -
     record.last_followup_at = record.creator_response_posted_at
     # The repair this lease was taken for is done.
     record.repair_lease_holder = None
+    # The owner's feedback was this repair's to answer; the new head asks the owner again.
+    record.owner_feedback = None
 
 
 def note_repair_held(

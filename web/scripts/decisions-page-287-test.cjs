@@ -136,7 +136,7 @@ test("Decisions links a brief request separately from sprint approvals", async (
   ]).default());
   assert.match(html, /First sprint planning needs a launch brief for trail/);
   assert.match(html, /href="\/hq#launch-setup"/);
-  assert.match(html, /Nothing waiting on your approval\./);
+  assert.match(html, /No work waiting on your approval\./);
 });
 
 function crewQuestions(data) {

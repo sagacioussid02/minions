@@ -2,18 +2,21 @@
 
 Per-project budgets do not bound the operator's own cost across a cohort:
 launch cadence multiplies LLM calls and GitHub Actions minutes by the number of
-projects in launch. Two optional thresholds cover all of them for one UTC day:
+projects in launch. Two thresholds cover all of them for one UTC day:
 
 * ``MINIONS_OPERATOR_DAILY_CAP_USD``: LLM spend by launch projects.
 * ``MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES``: Actions minutes the worker spent
   on launch projects' jobs.
 
-A threshold that is not set is not enforced (and the status says so). When
-either is reached, launch spend and autonomy pause everywhere until the next
-UTC day or until the operator raises it. A project that is not in launch is
-never paused by this: ``budget.evaluate`` only consults it for launch
-projects. If a threshold is set but the day's total cannot be read, launch
-holds rather than guess, and the reason says that.
+At least one threshold must be set to a positive, finite number. If neither
+is set, or a set value is not a positive finite number, launch work holds
+(fails closed) and the status says why — an unset or misconfigured cap never
+silently means "unlimited". When either threshold is reached, launch spend
+and autonomy pause everywhere until the next UTC day or until the operator
+raises it. A project that is not in launch is never paused by this:
+``budget.evaluate`` only consults it for launch projects. If a threshold is
+set but the day's total cannot be read, launch holds rather than guess, and
+the reason says that.
 
 Actions minutes are an estimate, and labelled as one: the worker records how
 long each job ran and which Actions run hosted it, so a run's minutes are its
@@ -36,18 +39,51 @@ MINUTES_ENV = "MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES"
 CACHE_SECONDS = 60.0
 
 
-def _positive(raw: str | None) -> float | None:
-    try:
-        n = float((raw or "").strip())
-    except ValueError:
+class CapConfigError(ValueError):
+    """A cap env var is set but is not a positive, finite number."""
+
+
+def _cap_problem(name: str, value: float) -> str | None:
+    """Why ``value`` cannot be a cap, or None if it can."""
+    if not math.isfinite(value):
+        return f"{name} must be a finite number, got {value!r}"
+    if value <= 0:
+        return f"{name} must be positive, got {value!r}"
+    return None
+
+
+def _parse(name: str, raw: str | None) -> float | None:
+    """One cap value: None when unset/blank, else a positive finite number.
+
+    A set-but-invalid value raises :class:`CapConfigError` instead of being
+    silently treated as "no cap" — that silent path disabled the cap.
+    """
+    if raw is None or not raw.strip():
         return None
-    return n if n > 0 else None
+    try:
+        n = float(raw.strip())
+    except ValueError:
+        raise CapConfigError(f"{name}={raw!r} is not a number") from None
+    if problem := _cap_problem(name, n):
+        raise CapConfigError(problem)
+    return n
 
 
 def caps(env: Mapping[str, str] | None = None) -> tuple[float | None, float | None]:
-    """``(usd_cap, actions_minutes_cap)``; None where not set or not a positive number."""
+    """``(usd_cap, actions_minutes_cap)``; None where not set.
+
+    Raises :class:`CapConfigError` where a value is set but invalid
+    (not a number, not positive, or not finite — ``inf``/``nan`` included).
+    """
     e = env if env is not None else os.environ
-    return _positive(e.get(USD_ENV)), _positive(e.get(MINUTES_ENV))
+    return _parse(USD_ENV, e.get(USD_ENV)), _parse(MINUTES_ENV, e.get(MINUTES_ENV))
+
+
+def _config_error_status(day: str, problem: str) -> CapStatus:
+    """A fail-closed status for an unset or misconfigured cap."""
+    s = CapStatus(day=day, usd_cap=None, minutes_cap=None, config_error=problem)
+    s.reasons.append(f"the operator daily cap is not enforceable ({problem}), so launch work holds")
+    return s
 
 
 def day_start(now: datetime) -> datetime:
@@ -68,17 +104,24 @@ class CapStatus:
     llm_usd: float | None = None
     actions_minutes: int | None = None
     error: str | None = None
+    config_error: str | None = None
     reasons: list[str] = field(default_factory=list)
 
     @property
     def enforced(self) -> bool:
-        return self.usd_cap is not None or self.minutes_cap is not None
+        return (
+            self.usd_cap is not None
+            or self.minutes_cap is not None
+            or self.config_error is not None
+        )
 
     @property
     def reached(self) -> bool:
         return bool(self.reasons)
 
     def line(self) -> str:
+        if self.config_error is not None:
+            return f"{self.day}: no enforceable operator daily cap ({self.config_error}); launch work paused"
         if not self.enforced:
             return "no operator daily cap set"
         parts = []
@@ -101,8 +144,13 @@ def evaluate_cap(
     error: str | None = None,
 ) -> CapStatus:
     s = CapStatus(day=day, usd_cap=usd_cap, minutes_cap=minutes_cap, error=error)
+    for name, cap in ((USD_ENV, usd_cap), (MINUTES_ENV, minutes_cap)):
+        if cap is not None and (problem := _cap_problem(name, cap)):
+            return _config_error_status(day, problem)
     if usd_cap is None and minutes_cap is None:
-        return s
+        return _config_error_status(
+            day, f"no operator daily cap set ({USD_ENV} / {MINUTES_ENV} are both unset)"
+        )
     if totals is None:
         s.reasons.append("the operator's daily total could not be read, so launch work holds")
         return s
@@ -171,11 +219,15 @@ def status(
     use_cache: bool = True,
 ) -> CapStatus:
     """Today's status. Cached for a minute per process, because every budget
-    check on a launch project asks."""
+    check on a launch project asks. Display paths may use the cache; the
+    enforcement path (:func:`pause_reason`) never does."""
     now = now or datetime.now(tz=UTC)
-    usd_cap, minutes_cap = caps(env)
     start = day_start(now)
     day = start.date().isoformat()
+    try:
+        usd_cap, minutes_cap = caps(env)
+    except CapConfigError as e:
+        return _config_error_status(day, str(e))
     key = (day, usd_cap, minutes_cap)
     if use_cache and _cache["key"] == key and time.monotonic() - _cache["at"] < CACHE_SECONDS:
         return _cache["status"]  # type: ignore[no-any-return]
@@ -198,9 +250,19 @@ def status(
     return result
 
 
-def pause_reason(now: datetime | None = None) -> str | None:
-    """Why launch work is paused right now, or None."""
-    s = status(now)
+def pause_reason(
+    now: datetime | None = None,
+    *,
+    reader: Callable[[datetime], DayTotals] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Why launch work is paused right now, or None.
+
+    This is the enforcement path (budget evaluation, merge/dispatch gates),
+    so it always reads fresh totals — never the minute-long display cache,
+    which could let spend run past the cap for up to ``CACHE_SECONDS``.
+    """
+    s = status(now, reader=reader, env=env, use_cache=False)
     return "; ".join(s.reasons) if s.reached else None
 
 

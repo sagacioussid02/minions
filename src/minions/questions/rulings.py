@@ -16,10 +16,19 @@ carries it out:
 * ``close`` — the PR is closed with a comment and the run is marked closed.
 * ``leave`` — nothing changes; the PR stays open for the owner, who merges or
   closes it by hand.
+* ``merge`` — a crew (PO) ruling only, producible only as the typed
+  ``pr_action`` on a DECIDED question (never parsed from prose). It clears
+  the escalation without resetting the attempt counters and routes the PR
+  into the ordinary crew-merge path (exact-head review, CI and the
+  budget / consent / hold / lease gates, ending in the two-write merge
+  protocol). It is applied only when the scoped PR, the ruled head and
+  the saved crew-merge consent all check out at apply time.
 
 An owner's answer that names none of these, or names more than one, is put
 back to the owner with a note saying what the worker can do. Nothing here
-ever merges or approves anything.
+ever approves anything, and the ``merge`` ruling itself makes no GitHub
+merge, approval or ready-marking call: the merge path does that, behind
+its own gates.
 """
 
 from __future__ import annotations
@@ -43,8 +52,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-PrAction = Literal["another_round", "close", "leave"]
-PR_ACTIONS: tuple[PrAction, ...] = ("another_round", "close", "leave")
+PrAction = Literal["another_round", "close", "leave", "merge"]
+PR_ACTIONS: tuple[PrAction, ...] = ("another_round", "close", "leave", "merge")
 
 # The crew may grant one extra round per PR; after that only the owner can.
 CREW_ROUNDS_PER_PR = 1
@@ -59,6 +68,8 @@ _ALIASES: dict[str, PrAction] = {
     "reset": "another_round",
     "close": "close",
     "close_pr": "close",
+    "merge": "merge",
+    "merge_pr": "merge",
     "leave": "leave",
     "leave_open": "leave",
     "keep_open": "leave",
@@ -66,17 +77,25 @@ _ALIASES: dict[str, PrAction] = {
 
 _ANOTHER = re.compile(
     r"\b(reset|retry|try again|another (?:fix |repair |review )?(?:round|try|attempt)"
-    r"|one more (?:round|try|attempt|fix))\b",
+    r"|one more (?:round|try|attempt|fix)"
+    # Dec 26, AaaG #32: "Make the changes then and merge it then".
+    r"|make (?:the |these |those )?(?:changes|fixes)"
+    r"|fix the (?:issues|comments|review)"
+    r"|address (?:the |these |those )?(?:comments|changes|review|feedback))\b",
     re.IGNORECASE,
 )
 _CLOSE = re.compile(
     r"(?:^\s*close\b|\bclose (?:it|the pr|this pr|this|that pr|the pull request)\b"
-    r"|\babandon\b)",
+    r"|\babandon\b|\bclosed (?:it|this|that)\b)",
     re.IGNORECASE,
 )
 _LEAVE = re.compile(
     r"\b(leave it|leave the pr|keep (?:it )?open|i'?ll (?:merge|fix|handle|look)"
     r"|merge (?:it )?(?:myself|manually|by hand)|let me (?:merge|fix|handle))\b",
+    re.IGNORECASE,
+)
+_INSTRUCTION = re.compile(
+    r"\b(fix|fixes|change|update|upgrade|bump|address|resolve|patch|remove|rename)\b",
     re.IGNORECASE,
 )
 _NEGATED = re.compile(r"\b(?:don'?t|do not|never|no)\s+\w+", re.IGNORECASE)
@@ -91,7 +110,12 @@ def normalize_pr_action(value: Any) -> PrAction | None:
 
 
 def parse_pr_action(text: str | None) -> PrAction | None:
-    """The action a written answer asks for; None when unclear or several."""
+    """The action a written answer asks for; None when unclear or several.
+
+    Deliberately has no ``merge`` pattern (clean-sprint-unblock D-A1):
+    merge wording in prose — "Merge the PR as it is" — yields no ruling.
+    A merge ruling exists only as the typed ``pr_action`` a structured
+    proposal carries (``normalize_pr_action``)."""
     if not text:
         return None
     plain = _NEGATED.sub(" ", text)
@@ -104,16 +128,41 @@ def parse_pr_action(text: str | None) -> PrAction | None:
     return found[0] if len(found) == 1 else None
 
 
+def parse_owner_answer(text: str | None) -> PrAction | None:
+    """An owner's written answer: an action it names, or, when it names none
+    but says what to fix (Dec 26, twin #120: "Security scan is failing so
+    you need to fix that first"), another round with their words as the
+    repair's brief. A crew decision never takes this reading."""
+    action = parse_pr_action(text)
+    if action is not None or not text:
+        return action
+    plain = _NEGATED.sub(" ", text)
+    if any(p.search(plain) for p in (_ANOTHER, _CLOSE, _LEAVE)):
+        return None  # several actions named: unclear
+    return "another_round" if _INSTRUCTION.search(plain) else None
+
+
 def ruling_of(q: QuestionRecord) -> tuple[PrAction | None, str]:
-    """(action, who) for a settled escalation; (None, "") while it waits."""
+    """(action, who) for a settled escalation; (None, "") while it waits.
+
+    ``merge`` is returned only here and only from the typed field:
+    ``parse_pr_action`` never returns it, and an owner's answer is read
+    through ``parse_owner_answer``, which never returns it either."""
     if q.status is QuestionStatus.DECIDED:
         action = normalize_pr_action(q.pr_action) or parse_pr_action(q.decision)
         return action, "crew"
     if q.status is QuestionStatus.ANSWERED:
-        return parse_pr_action(q.answer), "owner"
+        return parse_owner_answer(q.answer), "owner"
     if q.status is QuestionStatus.DROPPED:
         # High risk, owner silent: nothing merges and the PR stays open.
         return "leave", "crew"
+    if q.status is QuestionStatus.ASKED and q.recommendation == _UNCLEAR:
+        # An answer an earlier sweep couldn't read and put back to the owner.
+        # Read it again, so a reading added since (AaaG #32, Dec 26: "make the
+        # changes then merge it") applies without the owner answering twice.
+        action = parse_owner_answer(q.answer)
+        if action is not None:
+            return action, "owner"
     return None, ""
 
 
@@ -145,14 +194,13 @@ _MOVED = (
 )
 
 
-def _head_moved(
+def _current_head(
     record: EngineerRunRecord,
     manifest: Manifest | None,
     open_github: Callable[[Manifest], GitHubClient | None],
 ) -> str | None:
-    """The PR's current head when it differs from the escalated one."""
-    pinned = record.escalated_at_head
-    if not pinned or manifest is None or record.pr_number is None:
+    """The PR's current head, or None when it cannot be read."""
+    if manifest is None or record.pr_number is None:
         return None
     github = open_github(manifest)
     if github is None:
@@ -160,7 +208,83 @@ def _head_moved(
     head: str | None = None
     with suppress(Exception), github:
         head = github.get_pull_request(record.pr_number).head_sha
+    return head or None
+
+
+def _head_moved(
+    record: EngineerRunRecord,
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+) -> str | None:
+    """The PR's current head when it differs from the escalated one."""
+    pinned = record.escalated_at_head
+    if not pinned:
+        return None
+    head = _current_head(record, manifest, open_github)
     return head if head and head != pinned else None
+
+
+def _scoped_pr_number(q: QuestionRecord) -> int | None:
+    """The PR number a question is scoped to, when it names one exactly:
+    its parsed ``related_pr_number``, a ``/pull/<n>`` URL, or a ``pr:``
+    blocks scope carrying one. None when the question names no PR — the
+    escalation's run record is then the scope."""
+    if q.related_pr_number is not None:
+        return q.related_pr_number
+    for text in (q.related_pr_url, q.blocks if q.blocks and q.blocks.startswith("pr:") else None):
+        if text:
+            m = re.search(r"/pull/(\d+)", text)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _merge_permit_denial(
+    q: QuestionRecord,
+    record: EngineerRunRecord,
+    settings_for: Callable[[EngineerRunRecord, QuestionRecord], Any] | None,
+) -> str | None:
+    """Why the saved consent does not permit a crew merge of this PR, or
+    None when it does (clean-sprint-unblock D-A2, precondition 3).
+
+    The settings are re-read at apply time through ``settings_for`` the
+    way ``judgment._permit_allows_merge`` loads them: any load failure,
+    a missing record, or a non-active consent denies (fail-closed). The
+    ruling's risk is the question's recorded risk; an unknown risk reads
+    as high inside ``may()``, and high is never crew-mergeable."""
+    from minions.settings.permit import ActionContext, may
+
+    if settings_for is None:
+        return "no saved project settings could be loaded for the merge ruling"
+    try:
+        settings = settings_for(record, q)
+    except Exception as e:  # noqa: BLE001 - an unreadable record never loosens a gate
+        return f"the project's saved settings could not be read ({type(e).__name__})"
+    if settings is None:
+        return "the project has no saved settings permitting a crew merge"
+    try:
+        permit = may(settings, "merge_pr", ActionContext(effective_risk=q.risk))
+    except Exception as e:  # noqa: BLE001 - a permit error never loosens a gate
+        return f"the crew-merge permit could not be read ({type(e).__name__})"
+    return None if permit.allowed else str(permit.reason)
+
+
+def _same_text(a: str | None, b: str | None) -> bool:
+    def norm(t: str | None) -> str:
+        return re.sub(r"\W+", " ", (t or "").lower()).strip()
+
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def _defers_to_po(q: QuestionRecord) -> bool:
+    """The owner answered with the question's default, which leaves the
+    decision to the Product Owner. Also true for such an answer that an
+    earlier sweep put back to the owner as unclear."""
+    if not _same_text(q.answer, q.default_answer):
+        return False
+    if q.status is QuestionStatus.ANSWERED:
+        return True
+    return q.status is QuestionStatus.ASKED and q.recommendation == _UNCLEAR
 
 
 def _reask(q: QuestionRecord, *, reason: str, now: datetime) -> None:
@@ -184,6 +308,7 @@ def apply_pr_rulings(
     open_github: Callable[[Manifest], GitHubClient | None],
     now: datetime | None = None,
     dry_run: bool = False,
+    settings_for: Callable[[EngineerRunRecord, QuestionRecord], Any] | None = None,
 ) -> list[RulingOutcome]:
     """Carry out the answer to each escalated open PR's question."""
     from minions.crews.skip_reasons import close_episode
@@ -224,6 +349,20 @@ def apply_pr_rulings(
             if q is None:
                 out("waiting", "escalation question not found")
                 continue
+            if _defers_to_po(q):
+                # The owner picked the default, which says the Product Owner
+                # decides. Hand it to the PO's judgment now instead of asking
+                # the owner again (Dec 26: twin #120/#121 sat re-asked).
+                if not dry_run:
+                    q.status = QuestionStatus.ASKED
+                    q.authority = "po"
+                    q.decide_at = now
+                    q.judgment_queued_at = None
+                    q.escalation_reason = "You left this to the Product Owner."
+                    q.recommendation = None
+                    questions_store.save(q)
+                out("waiting", "the owner left it to the Product Owner", by="owner")
+                continue
             action, by = ruling_of(q)
             if not by:
                 out("waiting", f"escalation is {q.status.value}")
@@ -263,8 +402,51 @@ def apply_pr_rulings(
                 if not dry_run:
                     _reask(q, reason=_MOVED.format(head=moved[:7]), now=now)
                     questions_store.save(q)
-                out("reasked", f"the PR moved to {moved[:7]} since the escalation", by=by)
+                out("reasked", f"the PR moved to {moved[:7]} since the escalation",
+                    action=action, by=by)  # fmt: skip
                 continue
+            if action == "merge":
+                # D-A2: the merge preconditions are re-read now, at apply
+                # time — scoped PR, ruled head, saved consent. A moved head
+                # was re-asked above; the failures named here deny.
+                scoped = _scoped_pr_number(q)
+                if scoped is not None and scoped != record.pr_number:
+                    reason = (
+                        f"The merge ruling was made about PR #{scoped}, but this "
+                        f"escalation is for PR #{record.pr_number}. Should the crew "
+                        "merge this one, or leave it for you?"
+                    )
+                    if not dry_run:
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                    out("reasked", f"the ruling scoped PR #{scoped}, not #{record.pr_number}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                pinned = record.escalated_at_head
+                current = _current_head(record, manifest, open_github) if pinned else None
+                if not pinned or current is None or current != pinned:
+                    reason = (
+                        "The pull request's current head could not be checked against "
+                        "the head this merge was decided on. Should it get another "
+                        "repair round, be closed, or be left for you?"
+                    )
+                    if not dry_run:
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                    out("reasked", "the ruled head could not be verified at apply time",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                denial = _merge_permit_denial(q, record, settings_for)
+                if denial is not None:
+                    # Consent is the owner's to renew and re-asking cannot
+                    # renew it: no re-ask loop. The escalation is left as it
+                    # stands and the PR falls back to the owner's ordinary
+                    # merge_pr ask path.
+                    out("waiting",
+                        f"merge ruling not applied: {denial}; the PR is left to "
+                        "the owner through the ordinary merge ask",
+                        action=action, by=by)  # fmt: skip
+                    continue
             if dry_run:
                 out("applied", "dry run", action=action, by=by)
                 continue
@@ -295,6 +477,9 @@ def apply_pr_rulings(
                 close_episode(record)
                 if by == "crew":
                     record.rounds_granted_by_crew += 1
+                elif q.answer and normalize_pr_action(q.answer) is None:
+                    # The owner's own words go into the repair's plan.
+                    record.owner_feedback = q.answer
                 github = open_github(manifest) if manifest is not None else None
                 if github is not None:
                     with suppress(Exception), github:
@@ -304,6 +489,36 @@ def apply_pr_rulings(
                                 "🔁 **Another repair round**\n\n"
                                 "Decided on the escalation: the repair counters are reset "
                                 "and the crew picks this pull request up again."
+                            ),
+                        )
+            elif action == "merge":
+                # D-A3: clear the escalation with another_round's clearing
+                # set, minus the reset — no followup_attempts / review_round
+                # zeroing, no rounds_granted_by_crew increment (above, the
+                # crew-round cap does not guard merges either). Then route:
+                # the PR re-enters the ordinary crew-merge path, whose
+                # entry is a fresh exact-head review, so it is queued for
+                # review again and any owner-merge hold from the escalation
+                # is lifted. This branch makes no GitHub merge, approval or
+                # ready-marking call — the merge path's gates and the
+                # two-write protocol do that, or refuse and record why.
+                record.escalated_question_id = None
+                record.escalated_at_head = None
+                record.repair_lease_holder = None
+                close_episode(record)
+                record.owner_must_merge = False
+                record.merge_blocked_reason = None
+                record.review_status = "not_started"
+                github = open_github(manifest) if manifest is not None else None
+                if github is not None:
+                    with suppress(Exception), github:
+                        github.comment_on_pull_request(
+                            number=record.pr_number,
+                            body=(
+                                "🔀 **Merge ruling applied**\n\n"
+                                "Decided on the escalation: this pull request re-enters "
+                                "the crew merge path — exact-head review, CI and the "
+                                "merge gates decide whether it merges."
                             ),
                         )
             record.ruling_applied_question_id = str(qid)
@@ -324,6 +539,7 @@ __all__ = [
     "RulingOutcome",
     "apply_pr_rulings",
     "normalize_pr_action",
+    "parse_owner_answer",
     "parse_pr_action",
     "ruling_of",
 ]
