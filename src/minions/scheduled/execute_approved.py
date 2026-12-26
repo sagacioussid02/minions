@@ -1539,6 +1539,16 @@ def _audit_sprints(
                 window_for=window_for,
             )
         with suppress(Exception):
+            _steer_in_window_sprints(
+                store=store,
+                task_store=task_store,
+                manifests_by_key=manifests_by_key,
+                github_for=github_for,
+                tasks_for=tasks_for,
+                window_for=window_for,
+                audit_store=audit_store,
+            )
+        with suppress(Exception):
             _learn_from_closed_sprints(
                 store=store,
                 task_store=task_store,
@@ -1785,6 +1795,156 @@ def _replan_blocked_orders(
         symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
         ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
         facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        create_task=lambda d, item, category: create_task_for_item(
+            d, item=item, category=category, task_store=task_store
+        ),
+        save_task=task_store.save,
+        save_decision=store.save,
+        record_decision_for=record_decision_for,
+    )
+    return len(outcomes)
+
+
+def _steer_in_window_sprints(
+    *,
+    store: DecisionStore,
+    task_store: TaskStoreLike,
+    manifests_by_key: dict[tuple[str | None, str], Manifest],
+    github_for: Callable[[Decision], Any],
+    tasks_for: Callable[[Decision], list[Task]],
+    window_for: Callable[[Decision], Any],
+    audit_store: Any,
+) -> int:
+    """Steer in-window sprints trending below floor (crew-lead-loop
+    task 3, D3). Runs after the floor and replan passes: the floor
+    result is read from the sprint's latest ``sprint_floor`` record,
+    blocked orders have had their replan chance, and the lead pass
+    after this one absorbs the steering decisions into the sprint's
+    lead record. Candidates are drawn deterministically from the
+    project's owner goals (the saved settings' intent: standing
+    targets and later-sprint goals) and its backlog (the profile's
+    open issues — the same sources the planner draws from); the gate
+    facts are the planning crew's own lookups, as in the replan pass.
+    Never raises: a steering failure must not fail the sweep. Returns
+    how many sprints the trigger fired on."""
+    import re
+
+    from minions import activity
+    from minions.crews.plan_grounding import PlanFacts
+    from minions.crews.refinement import create_task_for_item
+    from minions.models.sprint_plan import PlanItem
+    from minions.onboarding import build_profile
+    from minions.runs.api import resolve_tenant
+    from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, _symbol_lookup
+    from minions.settings.derive import load_settings
+    from minions.settings.store_factory import make_settings_store
+    from minions.sprint_audit.lead import append_decision_entry, floor_result_from_entry
+    from minions.sprint_audit.steering import SteeringCandidate, evaluate_steering
+
+    floor_records = activity.read_events(["sprint_floor"])
+    lead_records = activity.read_events(["sprint_lead"])
+    settings_store = make_settings_store()
+    profiles: dict[tuple[str | None, str], Any] = {}
+
+    def profile_for(d: Decision) -> Any:
+        key = (d.tenant_id, d.project)
+        if key not in profiles:
+            manifest = manifests_by_key.get(key)
+            profiles[key] = (
+                build_profile(manifest, github_client=github_for(d))
+                if manifest is not None
+                else None
+            )
+        return profiles[key]
+
+    def floor_for(d: Decision) -> Any:
+        entries = [e for e in floor_records if e.decision_id == str(d.id)]
+        return floor_result_from_entry(entries[-1]) if entries else None
+
+    def record_decision_for(d: Decision) -> Any:
+        def record(decision_event: Any) -> Any:
+            entry = append_decision_entry(
+                record=activity.append,
+                history=[e for e in lead_records if e.decision_id == str(d.id)],
+                tenant_id=d.tenant_id,
+                project=d.project,
+                decision_id=d.id,
+                sprint_number=d.sprint_number,
+                decision_event=decision_event,
+            )
+            if entry is not None:
+                lead_records.append(entry)
+            return entry
+
+        return record
+
+    _file_token = re.compile(r"(?<![\w@])(?:[\w.-]+/)*[\w-]+\.[a-z]{1,5}\b")
+
+    def candidates_for(d: Decision) -> list[SteeringCandidate]:
+        out: list[SteeringCandidate] = []
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        if manifest is not None:
+            try:
+                loaded = load_settings(settings_store, d.tenant_id, manifest)
+                intent = loaded.settings.intent
+                goals = list(intent.targets) + [
+                    g.text
+                    for g in intent.sprint_goals
+                    if d.sprint_number is None or g.sprint > d.sprint_number
+                ]
+            except Exception:  # noqa: BLE001 - unread goals draw nothing
+                goals = []
+            for text in goals:
+                out.append(
+                    SteeringCandidate(
+                        item=PlanItem(
+                            title=text,
+                            rationale="Owner goal drawn for in-window steering",
+                            acceptance_criteria=text,
+                            estimated_effort="s",
+                            files=_file_token.findall(text),
+                        ),
+                        source="owner_goal",
+                        source_ref=text,
+                    )
+                )
+        profile = profile_for(d)
+        if profile is not None:
+            for issue in profile.open_issues:
+                out.append(
+                    SteeringCandidate(
+                        item=PlanItem(
+                            title=issue.title,
+                            rationale=f"Backlog: open issue #{issue.number}",
+                            acceptance_criteria=issue.title,
+                            estimated_effort="s",
+                            files=_file_token.findall(issue.title),
+                        ),
+                        source="backlog",
+                        source_ref=f"#{issue.number}",
+                    )
+                )
+        return out
+
+    def branch_for(d: Decision) -> str:
+        manifest = manifests_by_key.get((d.tenant_id, d.project))
+        return manifest.source.default_branch if manifest is not None else "main"
+
+    def is_closed(d: Decision, _tasks: Any) -> bool:
+        tenant = resolve_tenant(d.tenant_id)
+        return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
+
+    outcomes = evaluate_steering(
+        decisions=store.list_all(),
+        tasks_for=tasks_for,
+        window_for=window_for,
+        floor_for=floor_for,
+        candidates_for=candidates_for,
+        profile_for=profile_for,
+        symbol_lookup_for=lambda d: _symbol_lookup(github_for(d), branch_for(d)),
+        ref_lookup_for=lambda d: _ref_lookup(github_for(d)),
+        facts_for=lambda d: PlanFacts(read_file=_file_lookup(github_for(d), branch_for(d))),
+        is_closed=is_closed,
         create_task=lambda d, item, category: create_task_for_item(
             d, item=item, category=category, task_store=task_store
         ),

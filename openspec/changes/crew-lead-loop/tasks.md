@@ -59,7 +59,8 @@ recorded.
   Tests: below-floor prior + no answer → violation → retry; still
   unanswered → stamped, not dropped; answered by order or PO
   response → passes; waived prior → inert; no prior sprint → inert.
-- [ ] **3. In-window steering (Phase A).**
+- [x] **3. In-window steering (Phase A).**
+  *(Merge record: pending — coordinator to finalize on merge.)*
   Design D3: on the floor sweep's in-window visits, when the window
   is past midpoint and the basis count is under half the target,
   the PO appends at most one steering order — drawn from owner

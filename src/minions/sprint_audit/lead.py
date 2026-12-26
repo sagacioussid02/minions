@@ -145,6 +145,53 @@ def lead_decision_for_replan(
     )
 
 
+def lead_decision_for_steering(*, task_id: str, source: str, source_ref: str = "") -> LeadDecision:
+    """The decision the steering pass (sprint_audit/steering.py, D3)
+    emits when it appends its one steering order. The object matches
+    what :func:`decisions_from_records` derives from the appended
+    task's ``steering`` payload stamps, so the two routes dedupe."""
+    obj: dict[str, Any] = {"task_id": task_id, "source": source}
+    if source_ref:
+        obj["source_ref"] = source_ref
+    return LeadDecision(
+        kind="steering_addition",
+        object=obj,
+        source_records=(f"task:{task_id}",),
+        actor=PO_ACTOR,
+    )
+
+
+def lead_decision_for_steering_declined(*, reason: str) -> LeadDecision:
+    """The steering pass's declined decision (D3): the trigger fired
+    but no steering order was appended, with the reason."""
+    return LeadDecision(
+        kind="steering_declined",
+        object={"reason": reason[:500]},
+        source_records=(),
+        actor=PO_ACTOR,
+    )
+
+
+def lead_decision_for_trend_exception(
+    *, reason: str, basis: str, basis_count: int, target: int
+) -> LeadDecision:
+    """The below-floor-trend exception (D3): the sprint is trending
+    below its floor at midpoint and no steering action was available.
+    A lead-record entry, visible immediately — never an owner question
+    mid-window."""
+    return LeadDecision(
+        kind="below_floor_trend_exception",
+        object={
+            "reason": reason[:500],
+            "basis": basis,
+            "basis_count": basis_count,
+            "target": target,
+        },
+        source_records=(),
+        actor=PO_ACTOR,
+    )
+
+
 def lead_decision_for_ruling(*, question: QuestionRecord) -> LeadDecision:
     """The decision the PO judgment path (questions/judgment.py) emits
     when its ruling lands on a question."""
@@ -227,6 +274,14 @@ def decisions_from_records(
                     original_task_id=str(original),
                     replacement_task_id=str(t.id),
                     project=decision.project,
+                )
+            )
+        if t.payload.get("steering"):
+            out.append(
+                lead_decision_for_steering(
+                    task_id=str(t.id),
+                    source=str(t.payload.get("steering_source") or ""),
+                    source_ref=str(t.payload.get("steering_source_ref") or ""),
                 )
             )
     for q in questions:
