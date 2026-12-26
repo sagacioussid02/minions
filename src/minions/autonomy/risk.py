@@ -97,6 +97,14 @@ def risk_floor(
     return "low", ["tests, docs or one directory"]
 
 
+def only_tests_or_docs(files: Files) -> bool:
+    """True when every path the diff touches (both sides of a rename) is a
+    test or a doc. Such a diff can't change what the product does, so it is
+    the one kind that may crew-merge with no planned file list."""
+    paths = [p for f in files for p in changed_paths(f)]
+    return bool(paths) and all(_is_test_or_doc(p) for p in paths)
+
+
 def _is_test_or_doc(path: str) -> bool:
     p = path.lower()
     return (
