@@ -490,22 +490,33 @@ def test_merge_ruling_after_the_head_moved_is_reasked(tmp_path: Path) -> None:
 def test_merge_ruling_the_consent_does_not_cover_is_left_to_the_owner(
     tmp_path: Path, settings_for: Any
 ) -> None:
-    """D-A2 consent failure: not applied, no re-ask loop — the question
-    stays DECIDED for the owner and the PR falls back to the ordinary
-    merge_pr ask."""
+    """D-A6 (Amendment 1 / A2) consent failure: the merge is not applied
+    and no re-ask is filed — but the escalation IS cleared (D-A3 set +
+    ruling stamp), so the PR is not stranded and falls back to the
+    owner's ordinary merge_pr ask. Counters and the crew-round count
+    are untouched, and the PR is not routed (review_status /
+    owner_must_merge unchanged)."""
     q = _merge_question(risk="medium")
-    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head="aaa1111",
+        repair_lease_holder="fix_decision", rounds_granted_by_crew=1,
+        owner_must_merge=True, review_status="crew_approved",
+    )  # fmt: skip
     gh = _MergeGH("aaa1111")
 
     out = _apply(runs, questions, gh, settings_for=settings_for)
 
     assert out[0].status == "waiting" and out[0].action == "merge"
-    assert "left to the owner" in out[0].reason
+    assert out[0].reason == "consent does not cover merge at medium"
     after = runs.get(rec.decision_id)
     assert after is not None
-    assert after.escalated_question_id == str(q.id)  # not cleared, not applied
-    assert after.ruling_applied_question_id is None
-    assert after.followup_attempts == 2 and after.review_round == 3
+    assert after.escalated_question_id is None  # cleared, not stranded
+    assert after.escalated_at_head is None and after.repair_lease_holder is None
+    assert after.ruling_applied_question_id == str(q.id)  # the ruling stamp
+    assert after.ruling_applied_action == "merge"
+    assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
+    assert after.rounds_granted_by_crew == 1  # NOT spent
+    assert after.review_status == "crew_approved" and after.owner_must_merge is True
     back = questions.get(q.id)
     assert back is not None and back.status is QuestionStatus.DECIDED  # never re-asked
     assert gh.merged == [] and gh.comments == []
@@ -522,9 +533,66 @@ def test_merge_ruling_with_unreadable_settings_is_not_applied(tmp_path: Path) ->
     out = _apply(runs, questions, gh, settings_for=boom)
 
     assert out[0].status == "waiting" and out[0].action == "merge"
+    assert out[0].reason == "consent does not cover merge at low"
     after = runs.get(rec.decision_id)
-    assert after is not None and after.escalated_question_id == str(q.id)
+    assert after is not None and after.escalated_question_id is None  # cleared (D-A6)
+    assert after.followup_attempts == 2 and after.review_round == 3
     assert gh.merged == []
+
+
+def test_consent_revoked_after_a_merge_ruling_files_one_merge_ask(
+    tmp_path: Path,
+) -> None:
+    """D-A6 acceptance (Amendment 1 / A2): consent revoked after a
+    DECIDED merge ruling → the apply pass clears the escalation with
+    counters/rounds untouched and a waiting outcome carrying the
+    consent reason; the ordinary merge-ask entry then files exactly
+    ONE live ``merge_pr`` ask for that PR+head, and no re-ask question
+    was created."""
+    from types import SimpleNamespace
+
+    from minions.models.question import LIVE_STATUSES
+    from minions.questions.merge_ask import MERGE_ASK, ensure_merge_ask
+
+    q = _merge_question(risk="medium")
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head="aaa1111",
+        repair_lease_holder="fix_decision", rounds_granted_by_crew=1,
+    )  # fmt: skip
+    gh = _MergeGH("aaa1111")
+
+    # Consent revoked: the saved settings carry no active consent.
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings(consent=False))
+
+    assert out[0].status == "waiting" and out[0].action == "merge"
+    assert out[0].reason == "consent does not cover merge at medium"
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.escalated_question_id is None and after.escalated_at_head is None
+    assert after.repair_lease_holder is None
+    assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
+    assert after.rounds_granted_by_crew == 1  # NOT spent
+    assert gh.merged == [] and gh.comments == []
+
+    # The ordinary path (the merge-ask entry the review pass uses)
+    # now files the ask — twice called, one live ask, idempotent.
+    pr = SimpleNamespace(head_sha="aaa1111", title="Fix the tally")
+    first = ensure_merge_ask(after, pr, store=questions, now=T0)
+    again = ensure_merge_ask(after, pr, store=questions, now=T0)
+    assert first is not None and again is not None and again.id == first.id
+
+    live_asks = [
+        x
+        for x in questions.list_all()
+        if x.kind == MERGE_ASK and x.related_pr_url == after.pr_url and x.status in LIVE_STATUSES
+    ]
+    assert len(live_asks) == 1
+    assert live_asks[0].context == "merge-ready:aaa1111"
+    # No re-ask: the only questions are the DECIDED ruling question and
+    # the one merge ask; the ruling question was never put back to ASKED.
+    assert len(questions.list_all()) == 2
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.DECIDED
 
 
 def test_merge_ruling_scoped_to_another_pr_is_reasked(tmp_path: Path) -> None:

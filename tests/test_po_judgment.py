@@ -371,6 +371,31 @@ def test_gate_stands_for_a_prose_merge_without_a_typed_action() -> None:
     assert r.outcome == "escalated" and r.reason == GATE_REASON
 
 
+def test_unbound_question_typed_merge_proposal_escalates_despite_live_consent() -> None:
+    # D-A5 (Amendment 1 / A1): a question with NO PR facts (no
+    # related_pr_*, no pr: blocks, kind not merge_pr) cannot be bound
+    # by the proposal itself — a typed pr_action="merge" plus live
+    # saved consent still escalates with the owner-action stop, is
+    # never DECIDED, and _permit_allows_merge is False. The legacy
+    # proposal-fallback helper is gone, so no caller can reintroduce
+    # model self-binding.
+    assert not hasattr(jm, "is_pr_bound")
+    q = _q()
+    assert q.related_pr_url is None and q.related_pr_repo is None
+    assert q.related_pr_number is None and not (q.blocks or "").startswith("pr:")
+    assert q.kind != "merge_pr"
+    assert jm.is_pr_bound_facts(q) is False
+    prop = jm.Proposal(decision="Merge the PR as it is.", pr_action="merge")
+    assert prop.pr_action == "merge"
+    assert jm._permit_allows_merge(lambda _q: _consent_settings(), q, prop, "low") is False
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="low", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, q, settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
 def test_cto_step_approving_a_sprint_is_owner_only() -> None:
     from minions.questions.judgment import hold_cto
 
