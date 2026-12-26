@@ -12,7 +12,7 @@ the next sprints. No field holds a date: sprints are numbers.
 means the owner has not chosen: the project keeps its current crew.
 
 ``planning_cadence_hours`` (delivery-floor D9) is the owner's sprint-window
-length in hours, 24 to 720. None means the owner has not set one: the
+length in hours, 1 to 720. None means the owner has not set one: the
 window resolver falls back to the manifest's cadence, then to 168.
 
 A missing record is never read as "allowed": ``may()`` treats it as
@@ -211,7 +211,7 @@ class TeamSettings(_Strict):
         return cls(preset=preset, **PRESETS[preset])
 
 
-CADENCE_MIN_HOURS = 24
+CADENCE_MIN_HOURS = 1
 CADENCE_MAX_HOURS = 720
 
 
