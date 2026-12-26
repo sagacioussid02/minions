@@ -330,3 +330,18 @@ def test_the_default_answer_goes_to_the_po_judgment(tmp_path: Path) -> None:
     assert after.status is QuestionStatus.ASKED and after.authority == "po"
     assert after.decide_at is not None and after.judgment_queued_at is None
     assert gh.comments == [] and gh.closed == []
+
+
+def test_an_answer_put_back_as_unclear_is_read_again(tmp_path: Path) -> None:
+    """Dec 26, AaaG #32: "Make the changes then and merge it then" was put back
+    to the owner as unclear before the parser could read it."""
+    from minions.questions.rulings import _UNCLEAR, ruling_of
+
+    q = _question(
+        QuestionStatus.ASKED,
+        answer="Make the changes then and merge it then",
+        recommendation=_UNCLEAR,
+    )
+    assert ruling_of(q) == ("another_round", "owner")
+    q.answer = "hmm, not sure"
+    assert ruling_of(q) == (None, "")  # still unclear: it waits, no second re-ask
