@@ -2708,6 +2708,7 @@ def worker(
         make_proposal_check_handler,
         make_scrum_handler,
         make_site_sentry_handler,
+        make_sprint_close_handler,
         pending_sprint_proposal,
         planned_by_job,
         run_worker_once,
@@ -2974,6 +2975,26 @@ def worker(
             call=call,
             now=datetime.now(tz=UTC),
             dry_run=False,
+        )
+
+    def _sprint_close(job: Any) -> str:
+        """One dedicated close-pass visit (clean-sprint-unblock D-D)."""
+        from minions.models.manifest import load_active_manifests
+        from minions.scheduled.sprint_close import run_sprint_close_visit
+
+        tenant = str(job.tenant_id)
+        manifests = load_active_manifests(PROJECTS_DIR)
+        manifests_by_key = {(m.tenant_id, m.name): m for m in manifests.values()}
+        return run_sprint_close_visit(
+            store=_store(),
+            task_store=make_task_store(TASKS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            manifests_by_key=manifests_by_key,
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            tenant_id=tenant,
+            project=job.project or "",
+            decision_id=str(job.payload.get("decision_id") or ""),
+            visit=str(job.payload.get("visit") or "end"),
         )
 
     def _proposal_check(tenant_id: UUID) -> str:
@@ -3633,6 +3654,7 @@ def worker(
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
             JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+            JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
             JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
             JobKind.SITE_SENTRY: make_site_sentry_handler(
                 run=_site_sentry, run_deploy=_site_deploy_check

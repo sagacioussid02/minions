@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 MAX_PER_SWEEP = 5
 ATTEMPTS_KEY = "sprint_audit_attempts"
+# Retained for import compatibility only: no longer a coverage rule.
+# ``candidates`` returns every eligible sprint (D-D6).
 NEWEST_SPRINTS = 2
 _LIVE = (DecisionStatus.APPROVED, DecisionStatus.EXECUTED)
 
@@ -120,7 +122,13 @@ def run_id_for(decision_id: object) -> UUID:
 
 
 def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
-    """The newest sprints of each project, each with whether a later plan is approved."""
+    """ALL eligible sprints of each project (D-D6), oldest first.
+
+    The newest-two cap is removed as a coverage rule: every approved /
+    executed sprint-numbered decision is a candidate, ordered so a
+    backlog drains in sprint order. Callers bound how many they visit
+    per sweep (``MAX_PER_SWEEP`` / the close pass's fair per-visit cap);
+    that bound is a rate limit, not a coverage limit."""
     by_project: dict[tuple[str | None, str], list[Decision]] = {}
     for d in decisions:
         if isinstance(d.sprint_number, int) and d.status in _LIVE:
@@ -128,9 +136,8 @@ def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
     out: list[Candidate] = []
     for sprints in by_project.values():
         sprints.sort(key=lambda d: (d.sprint_number, d.created_at))
-        newest = sprints[-NEWEST_SPRINTS:]
         top = max(d.sprint_number for d in sprints if d.sprint_number is not None)
-        for d in newest:
+        for d in sprints:
             later = [x for x in sprints if (x.sprint_number or 0) > (d.sprint_number or 0)]
             out.append(
                 Candidate(
@@ -139,6 +146,7 @@ def candidates(decisions: Iterable[Decision]) -> list[Candidate]:
                     later_plan_approved_by_owner=any(approved_by_owner(x) for x in later),
                 )
             )
+    out.sort(key=lambda c: (c.decision.sprint_number or 0, c.decision.created_at))
     return out
 
 
