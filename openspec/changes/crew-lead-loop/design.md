@@ -390,7 +390,7 @@ Dispatch→merge time per order is measured on the floor record.
   label, and hold counts — target ~0.
 - **Dispatch→merge time per order** (D9), on the floor record.
 
-## D11. Fencing: pause and revocation stop merges via `autonomy_frozen_at` (Dot P0, converged)
+## D11. Fencing: pause and revocation stop merges via the mandate's own state (Dot P0, converged; mechanism corrected Dec 25)
 
 Extends D4/D6's auto-revocation and kill switch.
 
@@ -410,21 +410,51 @@ by `crew_low` consent alone, so D6's auto-revocation ("drops
 back to owner merges until the owner re-grants") stops nothing
 unless it also changes something `_stop_check` reads.
 
-**The fix, using what exists.** Pause and auto-revocation
-**write `autonomy_frozen_at`** — the existing postmerge
-mechanism (`autonomy/postmerge.py` already sets it on a red
-merge commit, and every merge write already reads it). And
-**dispatch re-reads the grant**: a sprint approved under a
-mandate dispatches **no new order** while that mandate is
-paused or revoked, until the owner re-approves. A run already
-in flight **can finish its PR; the fence stops it at merge**.
-Nothing already merged is recalled (unchanged from D6).
+**The fix: the mandate keeps its own state.** Pause and
+auto-revocation are recorded as **state on the mandate record
+itself** — not in `autonomy_frozen_at`. `_merge_permit` reads
+that state **only for a PR whose sprint was auto-approved
+under that mandate**: if the mandate is revoked, the merge
+goes to the owner with reason code `mandate.revoked`; if it
+is paused, the merge likewise goes to the owner with the
+paused equivalent reason code. **Dispatch reads the same
+field**: a sprint approved under a mandate dispatches **no
+new order** while that mandate is paused or revoked, until
+the owner re-approves. A run already in flight **can finish
+its PR; the fence stops it at merge**. Nothing already merged
+is recalled (unchanged from D6).
 
-**Acceptance tests (required):** pause landing between the two
-writes, and pause just before the GitHub merge — in both, no
-merge occurs. Plus Claude's test, also in task 28's battery:
-**mandate paused + consent still live + low-risk green PR must
-NOT merge.**
+**Why not `autonomy_frozen_at`.** That field sits on the
+manifest with a single `autonomy_frozen_reason`, and HQ's
+`lift_freeze` (`web/lib/autonomy.ts`) nulls both, whatever
+caused the freeze — so lifting a red-merge freeze would
+un-revoke a mandate, and re-granting a mandate that clears
+the freeze would wipe a red-merge freeze. It also fences
+too much: `_merge_permit` and `_stop_check` refuse **every**
+crew merge while frozen, including `crew_low`-consent merges
+unrelated to the mandate, whereas D6 says revocation "drops
+back to owner merges until re-grant" — a freeze drops the
+project further than that. The red-merge freeze
+(`autonomy_frozen_at`, postmerge) therefore **keeps its own
+meaning and its own clear and is NOT written by mandate
+pause/revocation**. Owner pause is unchanged and already
+fenced separately: the owner's pause sets `autonomy_paused`,
+which makes consent not live (`consent.py`), and
+`_stop_check` reads that before each write — so the
+"mandate paused + consent live" case below only arises for a
+mandate-specific pause or an auto-revocation, which is
+exactly what the mandate's own state covers.
+
+**Acceptance tests (required):** mandate pause/revocation
+landing between the two writes, and mandate pause/revocation
+just before the GitHub merge — in both, no merge occurs.
+Plus Claude's test, also in task 28's battery: **mandate
+paused + consent still live + low-risk green PR must NOT
+merge.** Plus Claude's two tests from the Dec 25 code
+re-check: **(a) mandate revoked, consent live, red-merge
+freeze lifted: no crew merge** for the mandate PR; and
+**(b) mandate revoked, a consent-only sprint not under the
+mandate: still merges as before.**
 
 ## D12. Actual-diff scope: diff vs mandate `scope_paths` at every pass (Dot P0, converged)
 
@@ -599,8 +629,8 @@ A count without its pair is not a reportable result.
 
 **Gating preconditions — Claude's three holds.** Phase B does
 not proceed until all three hold:
-1. **Mandate state read at merge (via `autonomy_frozen_at`,
-   D11) and at dispatch.**
+1. **Mandate state — the mandate's own state on the mandate
+   record (D11) — read at merge and at dispatch.**
 2. **Diff vs `scope_paths` at every review pass, with no
    implicit whole-repo and no pass for missing scope (D12).**
 3. **Per-run spend reservation across both lanes (D13).**
@@ -628,14 +658,21 @@ Amendment #2 does not silently pick a side where the two
 reviewers still differ. The disagreements and the positions
 this spec takes:
 
-- **Fencing mechanism.** *Still open in form, converged in
+- **Fencing mechanism.** *Form settled by Claude's code
+  re-check (Dec 25, Tasklane comment 16b4715d); converged in
   effect.* Dot: outstanding merge **intent-invalidation
-  records** on pause/revocation. Claude: **fence at write time**
-  via `autonomy_frozen_at`, which every merge write already
-  reads — no new intent record. **This spec takes Claude's**:
-  D11 fences at the write; no intent-invalidation record is
-  built. Both agree on the outcome (a paused mandate merges
-  nothing) and on the acceptance tests.
+  records** on pause/revocation — still not built. Claude's
+  earlier **fence at write time** via `autonomy_frozen_at`
+  form was **withdrawn by Claude himself** on re-checking the
+  code: the field is shared with the red-merge freeze (one
+  reason, one clear via HQ `lift_freeze`) and blocks
+  non-mandate merges. **This spec now takes the corrected
+  form**: mandate-record state read by `_merge_permit` for
+  mandate PRs only (D11) — a supersession of the earlier
+  `autonomy_frozen_at` form, recorded here rather than
+  silently edited. The outcome both agreed on (a
+  paused/revoked mandate merges nothing of its own) is
+  unchanged, as are the acceptance tests.
 - **Owner note.** *Disagreement, resolved for the lighter
   design.* Dot: immutable **constraint-revision machinery**
   bound to dispatch and merge, with suspension/revalidation
