@@ -338,10 +338,16 @@ def find_unverifiable_claims(
     is GitHub's ``protected`` flag for ``branch``; None (unknown) skips
     the branch-protection check.
     """
+    from minions.autonomy.risk import changed_paths
+
     merged: set[str] = set(repo_files)
     for f in pr_files:
-        name = f.get("filename")
-        if isinstance(name, str) and name and f.get("status") != "removed":
+        if f.get("status") == "removed":
+            continue
+        # Both paths of a rename count as existing: the destination is
+        # where the file now lives, and a renamed doc's old path still
+        # counts as existing for the doc-link check.
+        for name in changed_paths(f):
             merged.add(name)
 
     violations: list[str] = []
