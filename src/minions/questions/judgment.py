@@ -41,6 +41,9 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from minions.models.question import QuestionRecord, QuestionStatus, Risk
 from minions.questions.rulings import PrAction, normalize_pr_action
 from minions.questions.view import capture_approval_revision
+from minions.settings.model import ProjectSettings
+from minions.settings.permit import ActionContext
+from minions.settings.permit import may as _permit_may
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +75,56 @@ _NEGATED = re.compile(
 def acts_around_gates(text: str) -> bool:
     """True when ``text`` proposes merging or approving something."""
     return bool(_GATE_ACTIONS.search(_NEGATED.sub(" ", text)))
+
+
+ESCALATION_FLOOR = timedelta(hours=4)
+ESCALATION_CAP = timedelta(hours=96)
+
+
+def escalation_deadline(cadence: timedelta | None) -> timedelta:
+    """How long an escalated question waits for the owner before it is
+    dropped: half the project's sprint cadence, clamped to [4h, 96h].
+    No cadence (or a non-positive one) keeps the historic 96h default."""
+    if cadence is None or cadence <= timedelta(0):
+        return ESCALATION_CAP
+    return max(ESCALATION_FLOOR, min(ESCALATION_CAP, cadence / 2))
+
+
+def is_pr_bound(q: QuestionRecord, proposal: Proposal | None = None) -> bool:
+    """True when the question is bound to a pull request: it carries a PR
+    link/reference (``related_pr_url``, the parsed ``related_pr_repo`` /
+    ``related_pr_number`` pair), a ``pr:`` blocks scope, the ``merge_pr``
+    kind, or — when a proposal is in hand — a structured ``pr_action``."""
+    if q.related_pr_url or q.related_pr_repo or q.related_pr_number is not None:
+        return True
+    if q.blocks and q.blocks.startswith("pr:"):
+        return True
+    if q.kind == "merge_pr":
+        return True
+    return proposal is not None and proposal.pr_action is not None
+
+
+def _permit_allows_merge(
+    settings_for: Callable[[QuestionRecord], ProjectSettings | None] | None,
+    q: QuestionRecord,
+    proposal: Proposal | None,
+    risk: str,
+) -> bool:
+    """True only when the question is PR-bound and the project's saved
+    crew-merge permit allows a ``merge_pr`` at ``risk``. Any failure to
+    load settings, or a missing permit, denies (today's behaviour)."""
+    if settings_for is None or not is_pr_bound(q, proposal):
+        return False
+    try:
+        settings = settings_for(q)
+    except Exception:  # noqa: BLE001 - an unreadable record never loosens a gate
+        return False
+    if settings is None:
+        return False
+    try:
+        return _permit_may(settings, "merge_pr", ActionContext(effective_risk=risk)).allowed
+    except Exception:  # noqa: BLE001 - a permit error never loosens a gate
+        return False
 
 
 def _env_float(name: str, default: float) -> float:
@@ -520,6 +573,7 @@ def hold_meeting(
     floor: Risk | None = None,
     cap_usd: float | None = None,
     corrections: list[str] | None = None,
+    settings_for: Callable[[QuestionRecord], ProjectSettings | None] | None = None,
 ) -> MeetingResult:
     """Run the three seats. Never raises for a model's content; a provider
     outage propagates so the job retries."""
@@ -580,7 +634,7 @@ def hold_meeting(
     risk = max_risk(floor, proposal.risk, ruling.risk)  # the judge can only raise it
     reason_bits = [r for r in (ruling.risk_reason, proposal.risk_reason) if r]
     acts = " ".join([proposal.decision, *proposal.follow_ups])
-    if acts_around_gates(acts):
+    if acts_around_gates(acts) and not _permit_allows_merge(settings_for, q, proposal, risk):
         return stop("the decision would merge or approve something; only the owner may",
                     "high", proposal=proposal, challenge=challenge, ruling=ruling,
                     risk_reason="merges or approvals are the owner's")  # fmt: skip
@@ -607,6 +661,7 @@ def hold_cto(
     worst_case_usd: Callable[[str], float],
     floor: Risk | None = None,
     cap_usd: float | None = None,
+    settings_for: Callable[[QuestionRecord], ProjectSettings | None] | None = None,
 ) -> MeetingResult:
     """The CTO's step after an escalated meeting (D5): a lower-risk step the
     judge re-scores with the same rubric, or a recommendation to the owner.
@@ -662,7 +717,11 @@ def hold_cto(
             else (note or "No lower-risk step; the owner decides."),
         )  # fmt: skip
     )
-    if not step or acts_around_gates(" ".join([step, *reply.follow_ups])):
+    if not step:
+        return to_owner(meeting.reason, None, note)
+    if acts_around_gates(" ".join([step, *reply.follow_ups])) and not _permit_allows_merge(
+        settings_for, q, meeting.proposal, max_risk(floor, "medium")
+    ):
         return to_owner(meeting.reason, None, note)
 
     proposal = Proposal(
@@ -825,6 +884,10 @@ class JudgmentDeps:
     # record (structured decision, D18). None = not wired; the lead
     # sweep still derives the ruling from the question record itself.
     record_lead_decision: Callable[[Any], Any] | None = None
+    # The question project's saved settings, for the crew-merge permit
+    # consult in the meeting/CTO gate check. Default None = no settings
+    # known, so the gate stop stands exactly as before.
+    settings_for: Callable[[QuestionRecord], ProjectSettings | None] = lambda _q: None
 
 
 class WaitForBudgetError(RuntimeError):
@@ -861,7 +924,7 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
         state = deps.state_for(q)
         result = hold_meeting(
             q, state=state, call=deps.call, worst_case_usd=deps.worst_case_usd,
-            floor=floor, corrections=corrections,
+            floor=floor, corrections=corrections, settings_for=deps.settings_for,
         )  # fmt: skip
         if result.outcome == "escalated" and result.failure_kind != "machinery":
             # No CTO step after a machinery failure: there is no meeting
@@ -869,6 +932,7 @@ def run_judgment(question_id: str, *, deps: JudgmentDeps, now: datetime) -> str:
             result = hold_cto(
                 q, result, state=state, call=deps.call,
                 worst_case_usd=deps.worst_case_usd, floor=floor,
+                settings_for=deps.settings_for,
             )  # fmt: skip
     apply_result(
         q,
