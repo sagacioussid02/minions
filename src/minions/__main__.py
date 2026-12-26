@@ -3847,6 +3847,37 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
     q = store.get(question_id)
     project = q.project if q is not None else ""
 
+    def _settings_for(question: Any) -> Any:
+        """The question project's *saved* settings, or None. Best-effort:
+        any load failure reads as no settings, so the PO meeting's gate
+        stop stands exactly as before (fail-closed, never derived)."""
+        try:
+            from minions.settings.store_factory import make_settings_store
+
+            stored = make_settings_store().get(tid, question.project)
+            return stored.settings if stored is not None else None
+        except Exception:  # noqa: BLE001 - settings are best-effort here
+            return None
+
+    def _owner_deadline() -> Any:
+        """The escalation deadline scaled to this project's sprint
+        cadence (settings -> manifest -> 168h, via the window resolver),
+        or None when the cadence cannot be resolved at all — the caller
+        then leaves JudgmentDeps' 96h default standing."""
+        try:
+            from datetime import timedelta
+
+            from minions.config.portfolio_per_tenant import load_tenant_manifests
+            from minions.questions.judgment import escalation_deadline
+            from minions.sprints.window import effective_cadence_hours
+
+            manifest = load_tenant_manifests().get(f"{tid}:{project}") if project else None
+            settings = _settings_for(q) if q is not None else None
+            hours = effective_cadence_hours(manifest, settings=settings)
+            return escalation_deadline(timedelta(hours=hours))
+        except Exception:  # noqa: BLE001 - resolution failure keeps the default
+            return None
+
     def _state(question: Any) -> str:
         try:
             runs = make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(question.project)
@@ -3860,6 +3891,7 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
             question, tenant_id=tid, questions=store.list_all(), decisions=decisions, runs=runs
         )
 
+    _deadline = _owner_deadline()
     deps = JudgmentDeps(
         get=store.get,
         save=store.save,
@@ -3877,6 +3909,8 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
         corrections_for=_question_corrections,
         runs_for=lambda q: make_engineer_runs_store(ENGINEER_RUNS_PATH),
         record_lead_decision=_lead_decision_recorder(tid, question_id),
+        settings_for=_settings_for,
+        **({"owner_deadline": _deadline} if _deadline is not None else {}),
     )
     return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
 

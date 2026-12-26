@@ -252,6 +252,138 @@ def test_still_unreadable_after_the_retry_is_a_machinery_failure() -> None:
     assert r.machinery_error is not None and "still not json" in r.machinery_error
 
 
+PR_URL = "https://github.com/acme-labs/demo-site/pull/4"
+GATE_REASON = "the decision would merge or approve something; only the owner may"
+
+
+def _consent_settings(merge: str = "crew_low_medium", consent: bool = True) -> Any:
+    from minions.settings.model import Consent, Permissions, ProjectSettings
+
+    return ProjectSettings(
+        permissions=Permissions(
+            merge=merge,  # type: ignore[arg-type]
+            consent=Consent.granted(NOW) if consent else None,
+        )
+    )
+
+
+def _pr_q(**kw: Any) -> QuestionRecord:
+    return _q(related_pr_url=PR_URL, blocks=f"pr:{PR_URL}", **kw)
+
+
+def test_gate_released_by_crew_merge_permit_for_a_pr_bound_question() -> None:
+    # (i) consent-on settings + PR-bound + low risk: the PO may decide.
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="low")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "decided" and r.risk == "low"
+
+
+def test_gate_released_at_medium_risk_with_crew_low_medium() -> None:
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="medium")],
+        DA: [challenge()], JUDGE: [ruling("medium")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "decided" and r.risk == "medium"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        _consent_settings(merge="owner_only"),  # owner merges everything
+        _consent_settings(consent=False),  # crew option but no consent
+        _consent_settings(merge="crew_low"),  # crew_low does not cover medium
+    ],
+)
+def test_gate_stands_when_the_permit_denies(settings: Any) -> None:
+    # (ii) owner_only / no-consent / risk above the crew cap: exact old stop.
+    risk = "medium" if settings.permissions.merge == "crew_low" else "low"
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk=risk)],
+        DA: [challenge()], JUDGE: [ruling(risk)],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: settings)
+    assert r.outcome == "escalated" and r.reason == GATE_REASON and r.risk == "high"
+
+
+def test_gate_stands_without_settings() -> None:
+    # (iii) settings_for returns None (and when it is not wired at all).
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.")], DA: [challenge()], JUDGE: [ruling()],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: None)
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+    seats2 = Seats(**{
+        PO: [proposal("Merge the PR as it is.")], DA: [challenge()], JUDGE: [ruling()],
+    })  # fmt: skip
+    r2 = meet(seats2, _pr_q())
+    assert r2.outcome == "escalated" and r2.reason == GATE_REASON
+
+
+def test_gate_stands_at_high_risk_even_with_consent() -> None:
+    # (iv) may() never allows high risk, consent or not.
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="high")],
+        DA: [challenge()], JUDGE: [ruling("high")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated" and r.reason == GATE_REASON and r.risk == "high"
+
+
+def test_gate_stands_for_a_question_not_bound_to_a_pr() -> None:
+    # Consent alone does not release a direction/sprint approval.
+    seats = Seats(**{
+        PO: [proposal("Approve the sprint proposal so work can start.")],
+        DA: [challenge()], JUDGE: [ruling()],
+    })  # fmt: skip
+    r = meet(seats, _q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
+def test_cto_step_gate_consults_the_permit_too() -> None:
+    from minions.questions.judgment import hold_cto
+
+    meeting = jm.MeetingResult("escalated", "judge escalated", "medium", "rubric")
+    cto = json.dumps({"step": "Merge the PR as it is.", "rationale": "it is green"})
+    seats = Seats(**{CTO: [cto], JUDGE: [ruling("low")]})
+    r = hold_cto(
+        _pr_q(), meeting, state="", call=seats, worst_case_usd=lambda _s: 0.05,
+        settings_for=lambda _q: _consent_settings(),
+    )  # fmt: skip
+    assert r.outcome == "decided" and r.decided_by == CTO
+    seats2 = Seats(**{CTO: [cto]})
+    r2 = hold_cto(
+        _pr_q(), meeting, state="", call=seats2, worst_case_usd=lambda _s: 0.05,
+        settings_for=lambda _q: None,
+    )  # fmt: skip
+    assert r2.outcome == "escalated" and JUDGE not in seats2.calls
+
+
+@pytest.mark.parametrize(
+    ("cadence", "expected"),
+    [
+        (timedelta(hours=168), timedelta(hours=84)),
+        (timedelta(hours=1), timedelta(hours=4)),  # floor
+        (timedelta(hours=720), timedelta(hours=96)),  # cap
+        (None, timedelta(hours=96)),
+        (timedelta(hours=8), timedelta(hours=4)),
+        (timedelta(hours=192), timedelta(hours=96)),
+    ],
+)
+def test_escalation_deadline_scales_with_cadence(cadence: Any, expected: Any) -> None:
+    assert jm.escalation_deadline(cadence) == expected
+
+
+def test_apply_result_uses_the_scaled_owner_deadline() -> None:
+    q = _q()
+    result = jm.MeetingResult("escalated", "some reason", "medium", "rubric")
+    jm.apply_result(q, result, now=NOW, run_id="r1", owner_deadline=timedelta(hours=4))
+    assert q.status is QuestionStatus.ASKED and q.decide_at == NOW + 4 * H
+
+
 def test_max_risk() -> None:
     assert max_risk(None, "low") == "low"
     assert max_risk("medium", "low", "high") == "high"
@@ -262,11 +394,23 @@ def test_max_risk() -> None:
 
 
 class Workspace:
-    def __init__(self, q: QuestionRecord, seats: Seats, spent: tuple[int, float] = (0, 0.0)):
+    def __init__(
+        self,
+        q: QuestionRecord,
+        seats: Seats,
+        spent: tuple[int, float] = (0, 0.0),
+        owner_deadline: timedelta | None = None,
+        settings_for: Any = None,
+    ):
         self.q = q
         self.saved: list[QuestionRecord] = []
         self.emails: list[tuple[str, str]] = []
         self.turns: list[tuple[str, list[jm.Turn]]] = []
+        extra: dict[str, Any] = {}
+        if owner_deadline is not None:
+            extra["owner_deadline"] = owner_deadline
+        if settings_for is not None:
+            extra["settings_for"] = settings_for
         self.deps = JudgmentDeps(
             get=lambda _id: self.q.model_copy(deep=True),
             save=lambda q: self.saved.append(q.model_copy(deep=True)),
@@ -276,6 +420,7 @@ class Workspace:
             spent_today=lambda _now: spent,
             send=lambda s, b: self.emails.append((s, b)),
             record_turns=lambda run, _q, turns: self.turns.append((run, turns)),
+            **extra,
         )
 
     def run(self) -> str:
@@ -324,6 +469,27 @@ def test_escalated_question_goes_back_to_the_owner_with_a_fresh_clock() -> None:
             queue_judgment=lambda _t, r: queued.append(str(r.id)),
         )  # fmt: skip
     assert rows[q.id].status is QuestionStatus.DROPPED and queued == []
+
+
+def test_escalated_question_uses_a_scaled_deps_deadline() -> None:
+    no_step = json.dumps({"step": "", "options": ["A"], "pick": "A"})
+    seats = Seats(**{
+        PO: [proposal(), proposal()], DA: [challenge("oppose"), challenge("oppose")],
+        CTO: [no_step],
+    })  # fmt: skip
+    w = Workspace(_q(), seats, owner_deadline=timedelta(hours=4))
+    w.run()
+    assert w.saved[-1].decide_at == NOW + 4 * H
+
+
+def test_run_judgment_decides_a_pr_merge_under_the_permit() -> None:
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="low")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    w = Workspace(_pr_q(), seats, settings_for=lambda _q: _consent_settings())
+    out = w.run()
+    assert out.startswith("decided") and w.saved[-1].status is QuestionStatus.DECIDED
 
 
 def test_cto_costs_as_an_option_keyed_dict_are_coerced() -> None:
