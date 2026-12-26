@@ -280,3 +280,53 @@ def test_a_ruling_at_the_same_head_is_carried_out(tmp_path: Path) -> None:
     gh = _HeadGH("aaa1111")
     assert _apply(runs, questions, gh)[0].status == "applied"
     assert gh.closed == [5]
+
+
+def test_the_owner_picking_the_default_hands_the_pr_to_the_po(tmp_path: Path) -> None:
+    """Dec 26, twin #120/#121: the owner picked the default ("the Product
+    Owner decides at the deadline"), and the sweep asked them again."""
+    from minions.questions.rulings import _UNCLEAR, _defers_to_po
+
+    default = (
+        "Nothing merges. The PR stays open, the Product Owner decides at the "
+        "deadline what to do with it, and you're told."
+    )
+    q = QuestionRecord(
+        project="twin",
+        asker_role="crew",
+        asker_agent_id="crew@twin",
+        target_role="owner",
+        question="PR #120 — changes requested again.",
+        default_answer=default,
+        answer=default,
+        status=QuestionStatus.ANSWERED,
+    )
+    assert _defers_to_po(q)
+    q.status = QuestionStatus.ASKED
+    q.recommendation = _UNCLEAR  # an earlier sweep put it back to the owner
+    assert _defers_to_po(q)
+    q.answer = "another round"
+    assert not _defers_to_po(q)
+
+
+def test_make_the_changes_means_another_round() -> None:
+    from minions.questions.rulings import parse_pr_action
+
+    assert parse_pr_action("Make the changes then and merge it then") == "another_round"
+    assert parse_pr_action("please fix the comments") == "another_round"
+    assert parse_pr_action("leave it, I'll fix it") == "leave"
+
+
+def test_the_default_answer_goes_to_the_po_judgment(tmp_path: Path) -> None:
+    default = "Nothing merges. The PO decides at the deadline."
+    q = _question(QuestionStatus.ANSWERED, answer=default, default_answer=default)
+    runs, questions, _rec = _setup(tmp_path, q)
+    gh = _GH()
+
+    out = _apply(runs, questions, gh)
+    assert out[0].status == "waiting"
+    after = questions.get(q.id)
+    assert after is not None
+    assert after.status is QuestionStatus.ASKED and after.authority == "po"
+    assert after.decide_at is not None and after.judgment_queued_at is None
+    assert gh.comments == [] and gh.closed == []
