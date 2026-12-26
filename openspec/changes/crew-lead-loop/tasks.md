@@ -44,7 +44,8 @@ recorded.
   list; close assessment carries the floor verdict and names the PO
   on a below-floor close. Web tests: the record renders from a
   fixture.
-- [ ] **2. The value check: floor-result consumption (Phase A).**
+- [x] **2. The value check: floor-result consumption (Phase A).**
+  *(Merge record: pending — coordinator to finalize on merge.)*
   Design D2: planning context gains the close-evidence block (prior
   sprint's floor verdict/counts from the `sprint_floor` record, KPI
   deltas from the close report, `sprint_review` state, the lead

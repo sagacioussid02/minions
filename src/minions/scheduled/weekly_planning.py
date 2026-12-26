@@ -655,6 +655,42 @@ def run_weekly_planning(
                     ),
                     manifest.name,
                 )
+            # crew-lead-loop D2: the plan must consume the prior sprint's
+            # floor result. The close evidence is assembled from records
+            # only — the sprint_floor record, the sprint_lead record
+            # (KPI deltas from the close report, sprint_review state, the
+            # lead close assessment) and the Decisions themselves (for
+            # the D16 response-only chain). Never blocks planning
+            # (close_evidence_for returns None on failure).
+            close_evidence = None
+            with suppress(Exception):
+                from minions import activity as _activity
+                from minions.questions import make_question_store
+                from minions.sprint_audit.value_check import close_evidence_for
+
+                _questions = make_question_store(
+                    Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
+                ).list_all()
+
+                def _kpi_deltas_for(d: Any) -> list[Any]:
+                    tenant = resolve_tenant(d.tenant_id)
+                    if tenant is None or sprint_audit_store is None:
+                        return []
+                    with suppress(Exception):
+                        audit = sprint_audit_store.for_decision(tenant, str(d.id))
+                        return list(audit.kpi_changes) if audit is not None else []
+                    return []
+
+                close_evidence = close_evidence_for(
+                    decisions=store.list_all(),
+                    floor_entries=_activity.read_events(["sprint_floor"], project=manifest.name),
+                    lead_entries=_activity.read_events(["sprint_lead"], project=manifest.name),
+                    questions=_questions,
+                    kpi_deltas_for=_kpi_deltas_for,
+                    current_sprint_number=sprint_number,
+                    project=manifest.name,
+                    tenant_id=manifest.tenant_id,
+                )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -691,6 +727,7 @@ def run_weekly_planning(
                         kpi_statuses=kpi_statuses,
                         learning_note=learning_note,
                         feedback=feedback_items,
+                        close_evidence=close_evidence,
                         goal=goal,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(
