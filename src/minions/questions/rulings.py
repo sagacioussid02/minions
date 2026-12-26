@@ -438,13 +438,31 @@ def apply_pr_rulings(
                     continue
                 denial = _merge_permit_denial(q, record, settings_for)
                 if denial is not None:
-                    # Consent is the owner's to renew and re-asking cannot
-                    # renew it: no re-ask loop. The escalation is left as it
-                    # stands and the PR falls back to the owner's ordinary
-                    # merge_pr ask path.
+                    # Consent failure (D-A6, Amendment 1 / A2): consent is
+                    # the owner's to renew and re-asking cannot renew it, so
+                    # no re-ask is filed — but leaving the escalation set
+                    # would strand the PR (pr_owner_sweep would keep
+                    # reporting "awaiting operator answer" and the ordinary
+                    # merge_pr ask would never be filed). Clear the
+                    # escalation exactly as an applied merge ruling does
+                    # (D-A3 clearing set + close_episode + the ruling
+                    # stamp), WITHOUT zeroing the attempt counters,
+                    # WITHOUT spending a crew round, and WITHOUT routing
+                    # the PR (no review_status reset, no owner_must_merge
+                    # change): the ordinary path owns it from here.
+                    logger.info("merge ruling for %s not applied: %s", record.pr_url, denial)
+                    if not dry_run:
+                        record.escalated_question_id = None
+                        record.escalated_at_head = None
+                        record.repair_lease_holder = None
+                        close_episode(record)
+                        record.ruling_applied_question_id = str(qid)
+                        record.ruling_applied_action = action
+                        record.ruling_applied_at = now
+                        engineer_runs_store.update(record)
+                    effective_risk = q.risk if q.risk in ("low", "medium", "high") else "high"
                     out("waiting",
-                        f"merge ruling not applied: {denial}; the PR is left to "
-                        "the owner through the ordinary merge ask",
+                        f"consent does not cover merge at {effective_risk}",
                         action=action, by=by)  # fmt: skip
                     continue
             if dry_run:

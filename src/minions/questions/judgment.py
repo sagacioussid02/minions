@@ -124,20 +124,6 @@ def escalation_deadline(cadence: timedelta | None) -> timedelta:
     return max(ESCALATION_FLOOR, min(ESCALATION_CAP, cadence / 2))
 
 
-def is_pr_bound(q: QuestionRecord, proposal: Proposal | None = None) -> bool:
-    """True when the question is bound to a pull request: it carries a PR
-    link/reference (``related_pr_url``, the parsed ``related_pr_repo`` /
-    ``related_pr_number`` pair), a ``pr:`` blocks scope, the ``merge_pr``
-    kind, or — when a proposal is in hand — a structured ``pr_action``."""
-    if q.related_pr_url or q.related_pr_repo or q.related_pr_number is not None:
-        return True
-    if q.blocks and q.blocks.startswith("pr:"):
-        return True
-    if q.kind == "merge_pr":
-        return True
-    return proposal is not None and proposal.pr_action is not None
-
-
 def is_pr_bound_facts(q: QuestionRecord) -> bool:
     """True when the question itself is bound to a pull request, from its
     own facts only (a PR link/reference, a ``pr:`` blocks scope, or the
