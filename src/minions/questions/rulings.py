@@ -75,16 +75,12 @@ _ANOTHER = re.compile(
 )
 _CLOSE = re.compile(
     r"(?:^\s*close\b|\bclose (?:it|the pr|this pr|this|that pr|the pull request)\b"
-    r"|\babandon\b|\bclosed (?:it|this|that)\b)",
+    r"|\babandon\b)",
     re.IGNORECASE,
 )
 _LEAVE = re.compile(
     r"\b(leave it|leave the pr|keep (?:it )?open|i'?ll (?:merge|fix|handle|look)"
     r"|merge (?:it )?(?:myself|manually|by hand)|let me (?:merge|fix|handle))\b",
-    re.IGNORECASE,
-)
-_INSTRUCTION = re.compile(
-    r"\b(fix|fixes|change|update|upgrade|bump|address|resolve|patch|remove|rename)\b",
     re.IGNORECASE,
 )
 _NEGATED = re.compile(r"\b(?:don'?t|do not|never|no)\s+\w+", re.IGNORECASE)
@@ -112,27 +108,13 @@ def parse_pr_action(text: str | None) -> PrAction | None:
     return found[0] if len(found) == 1 else None
 
 
-def parse_owner_answer(text: str | None) -> PrAction | None:
-    """An owner's written answer: an action it names, or, when it names none
-    but says what to fix (Dec 26, twin #120: "Security scan is failing so
-    you need to fix that first"), another round with their words as the
-    repair's brief. A crew decision never takes this reading."""
-    action = parse_pr_action(text)
-    if action is not None or not text:
-        return action
-    plain = _NEGATED.sub(" ", text)
-    if any(p.search(plain) for p in (_ANOTHER, _CLOSE, _LEAVE)):
-        return None  # several actions named: unclear
-    return "another_round" if _INSTRUCTION.search(plain) else None
-
-
 def ruling_of(q: QuestionRecord) -> tuple[PrAction | None, str]:
     """(action, who) for a settled escalation; (None, "") while it waits."""
     if q.status is QuestionStatus.DECIDED:
         action = normalize_pr_action(q.pr_action) or parse_pr_action(q.decision)
         return action, "crew"
     if q.status is QuestionStatus.ANSWERED:
-        return parse_owner_answer(q.answer), "owner"
+        return parse_pr_action(q.answer), "owner"
     if q.status is QuestionStatus.DROPPED:
         # High risk, owner silent: nothing merges and the PR stays open.
         return "leave", "crew"
@@ -140,7 +122,7 @@ def ruling_of(q: QuestionRecord) -> tuple[PrAction | None, str]:
         # An answer an earlier sweep couldn't read and put back to the owner.
         # Read it again, so a reading added since (AaaG #32, Dec 26: "make the
         # changes then merge it") applies without the owner answering twice.
-        action = parse_owner_answer(q.answer)
+        action = parse_pr_action(q.answer)
         if action is not None:
             return action, "owner"
     return None, ""
@@ -356,9 +338,6 @@ def apply_pr_rulings(
                 close_episode(record)
                 if by == "crew":
                     record.rounds_granted_by_crew += 1
-                elif q.answer and normalize_pr_action(q.answer) is None:
-                    # The owner's own words go into the repair's plan.
-                    record.owner_feedback = q.answer
                 github = open_github(manifest) if manifest is not None else None
                 if github is not None:
                     with suppress(Exception), github:
@@ -388,7 +367,6 @@ __all__ = [
     "RulingOutcome",
     "apply_pr_rulings",
     "normalize_pr_action",
-    "parse_owner_answer",
     "parse_pr_action",
     "ruling_of",
 ]

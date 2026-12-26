@@ -961,6 +961,166 @@ def test_held_in_place_repair_closes_the_attempt_and_asks_no_one(tmp_path: Path)
     assert [o.reason_code for o in report.outcomes] == ["preflight_failed"]
 
 
+def _github_returning_pr(pr: Any) -> Any:
+    def factory(_manifest: Any) -> Any:
+        class _Client:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                return None
+
+            def get_pull_request(self, _number: int) -> Any:
+                if isinstance(pr, BaseException):
+                    raise pr
+                return pr
+
+        return _Client()
+
+    return factory
+
+
+def _in_place_fix(store: DecisionStore, project: str) -> Decision:
+    fix = _decision(project, summary="Fix changes requested on PR #99")
+    fix.__pydantic_extra__["existing_pr_number"] = 99  # type: ignore[index]
+    fix.__pydantic_extra__["existing_pr_branch"] = "minions/eng/some-feature"  # type: ignore[index]
+    store.save(fix)
+    return fix
+
+
+def _run_in_place_fix(
+    tmp_path: Path, github_factory: Any
+) -> tuple[Any, Decision, DecisionStore, EngineerRunStore, list[str]]:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    manifests = load_active_manifests(PROJECTS_DIR)
+    fix = _in_place_fix(store, list(manifests.keys())[0])
+    calls: list[str] = []
+
+    def runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=github_factory,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+    )
+    return report, fix, store, runs, calls
+
+
+def test_a_repair_for_a_merged_pr_is_skipped_and_closed_out(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, store, runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=True, state="closed"))
+    )
+    assert calls == []  # the engineer never ran
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped" and outcome.reason_code == "pr_already_closed"
+    assert "merged" in (outcome.reason or "")
+    assert runs.get(str(fix.id)) is None  # no run record: not a repair attempt
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status is DecisionStatus.EXECUTED
+    stamp = (saved.model_extra or {}).get("last_dispatch_skip") or {}
+    assert stamp.get("code") == "pr_already_closed" and "merged" in stamp.get("reason", "")
+
+
+def test_a_repair_for_a_closed_pr_is_skipped_and_closed_out(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, store, runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=False, state="closed"))
+    )
+    assert calls == []
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped" and outcome.reason_code == "pr_already_closed"
+    assert "closed" in (outcome.reason or "")
+    assert runs.get(str(fix.id)) is None
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status is DecisionStatus.EXECUTED
+
+
+def test_a_repair_for_an_open_pr_executes_as_before(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, _store, _runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=False, state="open"))
+    )
+    assert calls == [str(fix.id)] and report.executed == 1
+
+
+def test_a_failed_live_pr_check_falls_through_to_execution(tmp_path: Path) -> None:
+    report, fix, _store, _runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(RuntimeError("api down"))
+    )
+    assert calls == [str(fix.id)] and report.executed == 1
+
+
+def test_a_successful_in_place_repair_closes_its_task_run(tmp_path: Path, monkeypatch: Any) -> None:
+    """The stalled-at-resume leak, end to end: the repair succeeds, its
+    row is stripped of the PR, and its task run must end terminal —
+    not flipped back to running by the mirror."""
+    from minions.runs.mirror import MirroredEngineerRunStore, task_run_id
+    from minions.runs.store import RunStore
+
+    tenant = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", tenant)
+    store = DecisionStore(tmp_path / "decisions.json")
+    run_store = RunStore(tmp_path / "runs.json")
+    runs = MirroredEngineerRunStore(EngineerRunStore(tmp_path / "eng.json"), run_store)
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    manifest = list(manifests.values())[0]
+    runs.save(
+        EngineerResult(
+            decision_id="orig-decision",
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            branch_name="minions/eng/some-feature",
+            dry_run=False,
+        ),
+        project=manifest.name,
+        tenant_id=None,
+    )
+    fix = _in_place_fix(store, list(manifests.keys())[0])
+
+    def runner(decision: Decision, _manifest: Any, **_kw: Any) -> EngineerResult:
+        return EngineerResult(
+            decision_id=str(decision.id),
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            branch_name="minions/eng/some-feature",
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+    )
+
+    assert report.executed == 1
+    repair = runs.get(str(fix.id))
+    assert repair is not None and repair.pr_url is None
+    assert repair.repair_of_decision_id == "orig-decision"
+    run = run_store.get(tenant, task_run_id(tenant, str(fix.id), None))
+    assert run is not None and run.state == "succeeded"
+
+
 def test_execute_assigns_the_backlog_before_it_dispatches(tmp_path: Path) -> None:
     """Beta design rule 5: an unassigned task becomes queued in the same pass
     that dispatches, instead of waiting for a cron the hosted path never runs."""

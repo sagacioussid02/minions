@@ -199,6 +199,44 @@ def test_the_task_run_is_opened_before_the_engineer_and_retried_after_a_failure(
     assert any(e.status == "retried" for e in runs.events(T, again.id))
 
 
+def test_a_stripped_repair_record_succeeds_its_task_run_not_resumes_it(
+    stores: tuple[MirroredEngineerRunStore, RunStore],
+) -> None:
+    """The stalled-at-resume leak: a successful in-place repair's row is
+    stripped of its PR (mark_in_place_repair), and mirroring that PR-less
+    row used to flip its task run back to running — forever."""
+    eng, runs = stores
+    eng.save(
+        EngineerResult(decision_id="d2", task_id="t2", pr_url=URL, pr_number=12),
+        project="demo", tenant_id=T,
+    )  # fmt: skip
+    task_id = task_run_id(T, "d2", "t2")
+    task = runs.get(T, task_id)
+    assert task is not None and task.state == "waiting"
+
+    rec = eng.get("d2")
+    assert rec is not None
+    rec.repair_of_decision_id = "d1"
+    rec.pr_url = None
+    rec.pr_number = None
+    eng.update(rec)
+
+    task = runs.get(T, task_id)
+    assert task is not None and task.state == "succeeded"
+    assert not any(e.status == "resumed" for e in runs.events(T, task_id))
+
+
+def test_a_pr_less_record_without_a_repair_marker_is_still_running(
+    stores: tuple[MirroredEngineerRunStore, RunStore],
+) -> None:
+    """An ordinary engineer record with no PR yet is work in flight: the
+    PR-less → running mapping the repair fix narrowed must keep serving it."""
+    eng, runs = stores
+    eng.update(_rec(decision_id="d3", task_id="t3", pr_url=None, pr_number=None))
+    task = runs.get(T, task_run_id(T, "d3", "t3"))
+    assert task is not None and task.state == "running"
+
+
 def test_mirroring_never_breaks_the_write(tmp_path: Path) -> None:
     class Broken:
         def __getattr__(self, _n: str) -> Any:

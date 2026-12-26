@@ -345,22 +345,3 @@ def test_an_answer_put_back_as_unclear_is_read_again(tmp_path: Path) -> None:
     assert ruling_of(q) == ("another_round", "owner")
     q.answer = "hmm, not sure"
     assert ruling_of(q) == (None, "")  # still unclear: it waits, no second re-ask
-
-
-def test_an_owner_instruction_is_another_round_with_their_words(tmp_path: Path) -> None:
-    """Dec 26, twin #120: "Security scan is failing so you need to fix that first"."""
-    from minions.questions.rulings import parse_owner_answer, parse_pr_action
-
-    words = "Security scan is failing so you need to fix that first"
-    assert parse_owner_answer(words) == "another_round"
-    assert parse_pr_action(words) is None  # a crew decision doesn't read it so
-    assert parse_owner_answer("Closed this one") == "close"
-    assert parse_owner_answer("leave it, I'll fix it") == "leave"
-    assert parse_owner_answer("looks fine to me") is None
-
-    q = _question(QuestionStatus.ANSWERED, answer=words)
-    runs, questions, rec = _setup(tmp_path, q)
-    out = _apply(runs, questions, _GH())
-    assert out[0].status == "applied" and out[0].action == "another_round"
-    after = runs.get(rec.decision_id)
-    assert after is not None and after.owner_feedback == words
