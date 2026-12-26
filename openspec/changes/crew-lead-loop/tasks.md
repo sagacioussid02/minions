@@ -270,18 +270,26 @@ task 21.
   — do NOT rebuild it: merges re-validate kill switch / project
   freeze / live consent / permit before every GitHub write
   (`__main__._stop_check`); the two-write protocol re-reads head
-  SHA/CI/approval. The fix: pause/auto-revocation writes
-  `autonomy_frozen_at` (the existing postmerge mechanism,
-  already read by every merge write) — because `_merge_permit`
-  never reads the mandate, revocation alone stops nothing
-  without this — and dispatch re-reads the grant: a
-  mandate-approved sprint dispatches no new order while
-  paused/revoked; in-flight runs finish their PR and are fenced
-  at merge.
+  SHA/CI/approval. The fix: pause/auto-revocation is recorded
+  as the mandate's own state on the mandate record — because
+  `_merge_permit` never reads the mandate, revocation alone
+  stops nothing without this — and `_merge_permit` reads that
+  state only for PRs whose sprint was auto-approved under that
+  mandate: revoked/paused → the merge goes to the owner with
+  reason code `mandate.revoked` (paused equivalent). Dispatch
+  reads the same field: a mandate-approved sprint dispatches
+  no new order while paused/revoked; in-flight runs finish
+  their PR and are fenced at merge. The red-merge freeze
+  (`autonomy_frozen_at`) is untouched — not written or cleared
+  by mandate pause/revocation/re-grant.
   Tests: pause between the two writes → no merge; pause just
   before the GitHub merge → no merge; **mandate paused +
   consent live + low-risk green PR → must NOT merge**; dispatch
-  under a paused mandate issues no new order.
+  under a paused mandate issues no new order; **(a) mandate
+  revoked, consent live, red-merge freeze lifted → no crew
+  merge for the mandate PR**; **(b) mandate revoked, a
+  consent-only sprint not under the mandate → still merges as
+  before**.
 - [ ] **18. Actual-diff scope authorization (Phase B, Dot P0,
   converged).**
   Design D12 (extends D4/D5 facts). State what already exists:
@@ -412,7 +420,8 @@ task 21.
   Claude).**
   Design D20. **Gating preconditions (Claude's three holds) —
   all must hold before the battery counts:** (1) mandate state
-  read at merge (via `autonomy_frozen_at`) and at dispatch;
+  read at merge and at dispatch (the mandate's own state on
+  the mandate record, D11);
   (2) diff-vs-scope at every pass, no implicit whole-repo, no
   missing-scope pass; (3) per-run spend reservation across both
   lanes. Run the full battery on a disposable project at 24h

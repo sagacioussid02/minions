@@ -158,12 +158,16 @@ Claude's three holds as gating preconditions.**
   (`__main__._stop_check`), and the two-write protocol re-reads
   head SHA/CI/approval. The real gap: `_merge_permit` never reads
   the mandate, so mandate revocation alone stops nothing. Fix:
-  pause/auto-revocation writes `autonomy_frozen_at` (the existing
-  postmerge mechanism, already read by every merge write), and
-  dispatch re-reads the grant — no new order dispatches while
+  pause/auto-revocation is recorded as the mandate's own state
+  on the mandate record; `_merge_permit` reads it only for PRs
+  whose sprint was auto-approved under that mandate
+  (revoked/paused → merge goes to the owner, reason
+  `mandate.revoked` / paused equivalent), and dispatch reads
+  the same field — no new order dispatches while
   paused/revoked; in-flight runs finish their PR and are fenced
-  at merge. Acceptance: mandate paused + consent live + low-risk
-  green PR must NOT merge.
+  at merge. The red-merge freeze (`autonomy_frozen_at`) is not
+  written by mandate pause/revocation. Acceptance: mandate
+  paused + consent live + low-risk green PR must NOT merge.
 - **Actual-diff scope (Dot P0, converged, design D12).** What
   already exists: PR-time scope compares the real diff
   (`scope_mismatch`, `protected_paths`, risk floor); Dot's
