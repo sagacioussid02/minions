@@ -274,7 +274,7 @@ def _pr_q(**kw: Any) -> QuestionRecord:
 def test_gate_released_by_crew_merge_permit_for_a_pr_bound_question() -> None:
     # (i) consent-on settings + PR-bound + low risk: the PO may decide.
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.", risk="low")],
+        PO: [proposal("Merge the PR as it is.", risk="low", pr_action="merge")],
         DA: [challenge()], JUDGE: [ruling("low")],
     })  # fmt: skip
     r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
@@ -283,7 +283,7 @@ def test_gate_released_by_crew_merge_permit_for_a_pr_bound_question() -> None:
 
 def test_gate_released_at_medium_risk_with_crew_low_medium() -> None:
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.", risk="medium")],
+        PO: [proposal("Merge the PR as it is.", risk="medium", pr_action="merge")],
         DA: [challenge()], JUDGE: [ruling("medium")],
     })  # fmt: skip
     r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
@@ -302,7 +302,7 @@ def test_gate_stands_when_the_permit_denies(settings: Any) -> None:
     # (ii) owner_only / no-consent / risk above the crew cap: exact old stop.
     risk = "medium" if settings.permissions.merge == "crew_low" else "low"
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.", risk=risk)],
+        PO: [proposal("Merge the PR as it is.", risk=risk, pr_action="merge")],
         DA: [challenge()], JUDGE: [ruling(risk)],
     })  # fmt: skip
     r = meet(seats, _pr_q(), settings_for=lambda _q: settings)
@@ -312,12 +312,12 @@ def test_gate_stands_when_the_permit_denies(settings: Any) -> None:
 def test_gate_stands_without_settings() -> None:
     # (iii) settings_for returns None (and when it is not wired at all).
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.")], DA: [challenge()], JUDGE: [ruling()],
+        PO: [proposal("Merge the PR as it is.", pr_action="merge")], DA: [challenge()], JUDGE: [ruling()],
     })  # fmt: skip
     r = meet(seats, _pr_q(), settings_for=lambda _q: None)
     assert r.outcome == "escalated" and r.reason == GATE_REASON
     seats2 = Seats(**{
-        PO: [proposal("Merge the PR as it is.")], DA: [challenge()], JUDGE: [ruling()],
+        PO: [proposal("Merge the PR as it is.", pr_action="merge")], DA: [challenge()], JUDGE: [ruling()],
     })  # fmt: skip
     r2 = meet(seats2, _pr_q())
     assert r2.outcome == "escalated" and r2.reason == GATE_REASON
@@ -326,7 +326,7 @@ def test_gate_stands_without_settings() -> None:
 def test_gate_stands_at_high_risk_even_with_consent() -> None:
     # (iv) may() never allows high risk, consent or not.
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.", risk="high")],
+        PO: [proposal("Merge the PR as it is.", risk="high", pr_action="merge")],
         DA: [challenge()], JUDGE: [ruling("high")],
     })  # fmt: skip
     r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
@@ -340,14 +340,59 @@ def test_gate_stands_for_a_question_not_bound_to_a_pr() -> None:
         DA: [challenge()], JUDGE: [ruling()],
     })  # fmt: skip
     r = meet(seats, _q(), settings_for=lambda _q: _consent_settings())
+    # D-A4 narrowed the reason: an approval stop names the approval.
+    assert r.outcome == "escalated"
+    assert r.reason == "the decision would approve something; only the owner may"
+
+
+def test_approve_a_sprint_proposal_on_a_pr_question_is_owner_only() -> None:
+    # Dot's probe 2 (clean-sprint-unblock D-A4): a PR reference on the
+    # question plus saved crew-merge consent must not let an approval
+    # through — approving a sprint proposal is the owner's alone, even
+    # when the proposal carries a typed merge action for another purpose.
+    seats = Seats(**{
+        PO: [proposal("Approve the entire next sprint proposal", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling()],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated"
+    assert r.reason == "the decision would approve something; only the owner may"
+
+
+def test_gate_stands_for_a_prose_merge_without_a_typed_action() -> None:
+    # D-A4: the permit clears only a typed pr_action="merge" on the bound
+    # PR. Merge wording in the decision prose, with live consent, is not
+    # enough — that is the prose/typed asymmetry of D-A1 at the stop.
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="low")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
     assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
+def test_cto_step_approving_a_sprint_is_owner_only() -> None:
+    from minions.questions.judgment import hold_cto
+
+    meeting = jm.MeetingResult("escalated", "judge escalated", "medium", "rubric")
+    cto = json.dumps(
+        {"step": "Approve the sprint proposal so work can start.", "rationale": "unblocks"}
+    )
+    seats = Seats(**{CTO: [cto]})
+    r = hold_cto(
+        _pr_q(), meeting, state="", call=seats, worst_case_usd=lambda _s: 0.05,
+        settings_for=lambda _q: _consent_settings(),
+    )  # fmt: skip
+    assert r.outcome == "escalated" and JUDGE not in seats.calls
 
 
 def test_cto_step_gate_consults_the_permit_too() -> None:
     from minions.questions.judgment import hold_cto
 
     meeting = jm.MeetingResult("escalated", "judge escalated", "medium", "rubric")
-    cto = json.dumps({"step": "Merge the PR as it is.", "rationale": "it is green"})
+    cto = json.dumps(
+        {"step": "Merge the PR as it is.", "rationale": "it is green", "pr_action": "merge"}
+    )
     seats = Seats(**{CTO: [cto], JUDGE: [ruling("low")]})
     r = hold_cto(
         _pr_q(), meeting, state="", call=seats, worst_case_usd=lambda _s: 0.05,
@@ -484,7 +529,7 @@ def test_escalated_question_uses_a_scaled_deps_deadline() -> None:
 
 def test_run_judgment_decides_a_pr_merge_under_the_permit() -> None:
     seats = Seats(**{
-        PO: [proposal("Merge the PR as it is.", risk="low")],
+        PO: [proposal("Merge the PR as it is.", risk="low", pr_action="merge")],
         DA: [challenge()], JUDGE: [ruling("low")],
     })  # fmt: skip
     w = Workspace(_pr_q(), seats, settings_for=lambda _q: _consent_settings())

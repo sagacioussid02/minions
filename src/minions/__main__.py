@@ -3169,8 +3169,16 @@ def worker(
         for o in merge_answers:
             if o.status != "skipped":
                 typer.echo(f"merge answer {o.project} #{o.pr_number}: {o.status} ({o.reason})")
+
         # Beta R6: an answered escalation is carried out before the repair
         # queue runs, so "another round" is picked up in the same pass.
+        def _ruling_settings(rec: Any, _q: Any) -> Any:
+            # D-A2: a merge ruling reads the project's *saved* settings
+            # only (never derived); a load failure propagates into
+            # apply_pr_rulings, which denies the ruling fail-closed.
+            stored = settings_store.get(tenant, rec.project)
+            return stored.settings if stored is not None else None
+
         rulings = apply_pr_rulings(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3178,6 +3186,7 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             engineer_runs_store=runs,
             open_github=lambda m: _open_github_client(m, required=False),
+            settings_for=_ruling_settings,
         )
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
