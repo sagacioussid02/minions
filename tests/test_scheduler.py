@@ -18,6 +18,8 @@ from minions.jobs.fake import FakeJobStore
 from minions.models.manifest import Manifest
 from minions.scheduled.scheduler import (
     ANALYSIS_WAITING_REASON,
+    MIN_PLANNING_CADENCE_HOURS,
+    MIN_RITUAL_CADENCE_HOURS,
     SCHEDULER_SOURCE,
     ProjectInput,
     SchedulerInputs,
@@ -98,8 +100,11 @@ def test_cadence_bounds_are_inclusive(hours: int) -> None:
     ("raw", "expected"),
     [
         ({}, 168),
-        # Beta design rule 5: rituals run at most daily (minionsy had 1).
-        ({"planning_cadence_hours": 1}, 24),
+        # Planning is work: it follows the manifest cadence down to 1h.
+        # Scrum is a ritual: beta design rule 5 keeps its daily floor
+        # (minionsy had 1 and ran 168 scrums a week).
+        ({"planning_cadence_hours": 1}, 1),
+        ({"planning_cadence_hours": 2}, 2),
         ({"scrum_cadence_hours": 1}, 24),
         ({"planning_cadence_hours": 30}, 30),
         ({"planning_cadence_hours": 0}, 168),
@@ -109,7 +114,12 @@ def test_cadence_bounds_are_inclusive(hours: int) -> None:
 )
 def test_the_loader_falls_back_on_bad_stored_values(raw: dict[str, Any], expected: int) -> None:
     name = next(iter(raw), "planning_cadence_hours")
-    assert cadence_hours(raw, name) == expected
+    # Mirror the load_scheduler_inputs call sites: planning gets the 1h
+    # floor, scrum keeps the ritual floor.
+    floor = (
+        MIN_PLANNING_CADENCE_HOURS if name == "planning_cadence_hours" else MIN_RITUAL_CADENCE_HOURS
+    )
+    assert cadence_hours(raw, name, floor=floor) == expected
 
 
 # ---- recurrence ------------------------------------------------------------
@@ -126,6 +136,50 @@ def test_first_occurrence_is_due_one_interval_after_creation() -> None:
     assert planning.payload == {"source": SCHEDULER_SOURCE}
     (scrum,) = _active(store, JobKind.SCRUM)
     assert scrum.run_at == created + timedelta(hours=168)
+
+
+def _project_from_manifest(
+    *, planning: int | None = None, scrum: int | None = None
+) -> ProjectInput:
+    """A project as load_scheduler_inputs builds it from a stored manifest."""
+    raw: dict[str, Any] = {}
+    if planning is not None:
+        raw["planning_cadence_hours"] = planning
+    if scrum is not None:
+        raw["scrum_cadence_hours"] = scrum
+    return _project(
+        planning_cadence_hours=cadence_hours(
+            raw, "planning_cadence_hours", floor=MIN_PLANNING_CADENCE_HOURS
+        ),
+        scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
+    )
+
+
+@pytest.mark.parametrize(("manifest_hours", "expected_hours"), [(168, 168), (1, 1), (2, 2)])
+def test_next_planning_follows_the_manifest_planning_cadence(
+    manifest_hours: int, expected_hours: int
+) -> None:
+    """Dot's #686 proof: a completed planning job recurs after the manifest
+    planning cadence, not after a floored 24h."""
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
+    _finish(store, JobKind.WEEKLY_PLANNING, NOW)
+
+    materialize_jobs(store, _inputs(_project_from_manifest(planning=manifest_hours)), NOW)
+
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == NOW + timedelta(hours=expected_hours)
+
+
+def test_next_scrum_keeps_the_daily_floor_below_a_daily_manifest_cadence() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.SCRUM, run_at=NOW))
+    _finish(store, JobKind.SCRUM, NOW)
+
+    materialize_jobs(store, _inputs(_project_from_manifest(scrum=1)), NOW)
+
+    (scrum,) = _active(store, JobKind.SCRUM)
+    assert scrum.run_at == NOW + timedelta(hours=24)
 
 
 def test_hourly_cadence_is_stable_across_repeated_calls() -> None:

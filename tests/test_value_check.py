@@ -10,6 +10,7 @@ import pytest
 
 from minions.crews import planning
 from minions.crews.planning import _sprint_context_block, run_planning_crew
+from minions.goals.settle import SettledGoal
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.manifest import load_manifest
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
@@ -340,6 +341,93 @@ def test_latest_evidence_spends_the_response_only_token() -> None:
     assert ev2 is not None and ev2.prior_response_only is False
 
 
+# --- terminal receipts only: provisional snapshots are not evidence -------------------
+
+
+def _evidence_for(decisions_: list[Decision], entries: list[Any], current: int = 4) -> Any:
+    return latest_close_evidence(
+        decisions=decisions_,
+        floor_entries=entries,
+        current_sprint_number=current,
+        project="demo",
+        tenant_id=T,
+    )
+
+
+def test_latest_evidence_in_window_below_after_closed_met_is_none() -> None:
+    # (a) Sprint 2 closed met; sprint 3's latest record is an in-window
+    # below-floor snapshot (closed=false) → sprint 4 gets NO evidence:
+    # the snapshot is not a closed miss, and there is no fallback to
+    # sprint 2 either.
+    d2, d3 = decision(2), decision(3)
+    f2, _ = _records(d2, floor(verdict="met", crew_ready=2), closed=True)
+    f3, _ = _records(d3, floor(), closed=False)
+    assert _evidence_for([d2, d3], [f2, f3]) is None
+
+
+def test_latest_evidence_in_window_met_after_closed_below_is_none() -> None:
+    # (b) Reverse fixture: sprint 2 closed below floor; sprint 3's
+    # in-window snapshot reads met (closed=false) → still inert.
+    d2, d3 = decision(2), decision(3)
+    f2, _ = _records(d2, floor(), closed=True)
+    f3, _ = _records(d3, floor(verdict="met", crew_ready=2), closed=False)
+    assert _evidence_for([d2, d3], [f2, f3]) is None
+
+
+def test_latest_evidence_terminal_met_after_closed_below_binds_to_prior() -> None:
+    # (c) Sprint 2 closed below; sprint 3 closed met → evidence is
+    # sprint 3's terminal met (terminal binding still works).
+    d2, d3 = decision(2), decision(3)
+    f2, _ = _records(d2, floor(), closed=True)
+    f3, _ = _records(d3, floor(verdict="met", crew_ready=2), closed=True)
+    ev = _evidence_for([d2, d3], [f2, f3])
+    assert ev is not None and ev.sprint_number == 3 and ev.verdict == "met"
+
+
+def test_latest_evidence_terminal_below_floor_still_produces_evidence() -> None:
+    # (e) A below-floor TERMINAL prior still obliges the next plan.
+    d2, d3 = decision(2), decision(3)
+    f2, _ = _records(d2, floor(verdict="met", crew_ready=2), closed=True)
+    f3, _ = _records(d3, floor(), closed=True)
+    ev = _evidence_for([d2, d3], [f2, f3])
+    assert ev is not None and ev.sprint_number == 3 and ev.verdict == "below_floor"
+    assert ev.needs_answer is True
+
+
+def test_latest_evidence_missing_close_on_prior_is_none() -> None:
+    # The immediate prior sprint has no floor entry at all (missing
+    # close) → inert, with no fallback to sprint 2's closed miss.
+    d2, d3 = decision(2), decision(3)
+    f2, _ = _records(d2, floor(), closed=True)
+    assert _evidence_for([d2, d3], [f2]) is None
+
+
+def test_latest_evidence_uses_latest_terminal_entry_not_later_snapshot() -> None:
+    # Sprint 3 wrote an in-window snapshot, then its terminal receipt:
+    # the terminal receipt is the evidence.
+    d3 = decision(3)
+    f_snap, _ = _records(d3, floor(), closed=False)
+    f_term = floor_entry(
+        floor(verdict="met", crew_ready=2), tenant_id=T, project="demo",
+        decision_id=d3.id, sprint_number=3, closed=True, sequence=1, now=NOW,
+    )  # fmt: skip
+    ev = _evidence_for([d3], [f_snap, f_term])
+    assert ev is not None and ev.sprint_number == 3 and ev.verdict == "met"
+
+
+def test_latest_evidence_response_only_token_needs_terminal_before() -> None:
+    # D16: sprint 3's plan was response-only, but the sprint before it
+    # (sprint 2) has only an in-window below-floor snapshot — no
+    # terminal receipt — so the once-only token is NOT spent.
+    d2, d3 = decision(2), decision(3)
+    d3.structured_plan = _plan(PlanItem(title="x"), floor_response="one-off, no order needed")
+    d3.structured_plan = stamp_floor(d3.structured_plan, evidence(sprint_number=2))
+    f2, _ = _records(d2, floor(), closed=False)
+    f3, _ = _records(d3, floor(), closed=True)
+    ev = _evidence_for([d2, d3], [f2, f3])
+    assert ev is not None and ev.prior_response_only is False
+
+
 # --- the planning pipeline: violation → retry → stamp --------------------------------
 
 
@@ -402,6 +490,35 @@ def test_response_only_retry_on_second_consecutive_is_stamped(
     assert plan is not None and plan.floor_response_only is True
     assert decision.diff_or_plan is not None
     assert "response-only" in decision.diff_or_plan
+
+
+def test_goal_enforcement_stripping_floor_order_restamps_against_final_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Dot's fixture at the real entry point: the retry returns one
+    # high-risk addresses_floor order plus one unrelated low-risk doc,
+    # under an UNCONFIRMED goal with a prior closed below-floor close.
+    # enforce_goal strips the high-risk order, so the persisted stamp
+    # must be taken against the final retained plan — not claim
+    # floor_answer="order" for an order the plan no longer contains.
+    text = (
+        '{"goal":"g","features":[{"title":"Make up the shortfall",'
+        '"addresses_floor":3,"risk":"high"}],'
+        '"docs":[{"title":"Unrelated docs","risk":"low"}]}'
+    )
+    manifest, _seen = _crew(monkeypatch, text, text)
+    goal = SettledGoal(sprint=4, text="g", source="unconfirmed")
+    decision = run_planning_crew(
+        manifest, dry_run=False, api_key="test", close_evidence=evidence(), goal=goal
+    )
+    plan = decision.structured_plan
+    assert plan is not None
+    assert plan.total_items() == 1
+    assert plan.docs[0].title == "Unrelated docs"
+    assert plan.features == []
+    assert plan.floor_answer != "order"
+    assert plan.floor_answer == "unanswered"
+    assert plan.floor_unaddressed == [UNANSWERED_STAMP]
 
 
 def test_no_close_evidence_means_no_gate(monkeypatch: pytest.MonkeyPatch) -> None:
