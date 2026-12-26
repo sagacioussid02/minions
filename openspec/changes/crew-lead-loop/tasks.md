@@ -44,7 +44,13 @@ recorded.
   list; close assessment carries the floor verdict and names the PO
   on a below-floor close. Web tests: the record renders from a
   fixture.
-- [ ] **2. The value check: floor-result consumption (Phase A).**
+  Merge record: PR #675 (squash `efe17b0`), merged Dec 25, 2026.
+- [x] **2. The value check: floor-result consumption (Phase A).**
+  *(Merge record: PR #681, squash `750748c`, merged Dec 25, 2026.
+  Built D2 + the Phase A half of D16 — a floor/KPI response counts
+  green once; a second consecutive response-only below-floor plan is
+  stamped response-only. The mandate-routing half of D16 is Phase B
+  task 23.)*
   Design D2: planning context gains the close-evidence block (prior
   sprint's floor verdict/counts from the `sprint_floor` record, KPI
   deltas from the close report, `sprint_review` state, the lead
@@ -58,7 +64,11 @@ recorded.
   Tests: below-floor prior + no answer → violation → retry; still
   unanswered → stamped, not dropped; answered by order or PO
   response → passes; waived prior → inert; no prior sprint → inert.
-- [ ] **3. In-window steering (Phase A).**
+- [x] **3. In-window steering (Phase A).**
+  *(Merge record: PR #682, squash `598bb80`, merged Dec 26, 2026.
+  The remaining-window budget check owns an effort→hours table in
+  `sprint_audit/steering.py` (`EFFORT_HOURS`) — no such mapping
+  existed elsewhere in the codebase.)*
   Design D3: on the floor sweep's in-window visits, when the window
   is past midpoint and the basis count is under half the target,
   the PO appends at most one steering order — drawn from owner
@@ -72,6 +82,18 @@ recorded.
   candidate is not appended and the trend exception is recorded;
   cap of one per sprint enforced across sweeps; no steering after
   window end; no owner question filed mid-window.
+
+  **Phase A close-out (Dec 26, 2026).** Tasks 1–3 are merged:
+  #675 (lead record), #681 (value check), #682 (in-window
+  steering). The D11 correction — the mandate keeps its own state,
+  never `autonomy_frozen_at` — landed as PR #676 between them.
+  Known Phase A readings: task 1's owner-touches count covers
+  question records only (holds/labels have no record source), and
+  the below-floor-trend exception is a structured lead-record
+  decision (the exceptions surface is Phase B task 6). Phase B
+  (tasks 4–28) stays gated on Phase A evidence: one full live
+  sprint with a lead record, a value-check verdict, and a steering
+  check recorded.
 - [ ] **4. The mandate record + HQ settings (Phase B).**
   Design D4: `ProjectSettings` gains `mandate` (`enabled`,
   `paused`, `scope_paths`, `budget_cap_usd`, `floor_target`) with
@@ -270,18 +292,26 @@ task 21.
   — do NOT rebuild it: merges re-validate kill switch / project
   freeze / live consent / permit before every GitHub write
   (`__main__._stop_check`); the two-write protocol re-reads head
-  SHA/CI/approval. The fix: pause/auto-revocation writes
-  `autonomy_frozen_at` (the existing postmerge mechanism,
-  already read by every merge write) — because `_merge_permit`
-  never reads the mandate, revocation alone stops nothing
-  without this — and dispatch re-reads the grant: a
-  mandate-approved sprint dispatches no new order while
-  paused/revoked; in-flight runs finish their PR and are fenced
-  at merge.
+  SHA/CI/approval. The fix: pause/auto-revocation is recorded
+  as the mandate's own state on the mandate record — because
+  `_merge_permit` never reads the mandate, revocation alone
+  stops nothing without this — and `_merge_permit` reads that
+  state only for PRs whose sprint was auto-approved under that
+  mandate: revoked/paused → the merge goes to the owner with
+  reason code `mandate.revoked` (paused equivalent). Dispatch
+  reads the same field: a mandate-approved sprint dispatches
+  no new order while paused/revoked; in-flight runs finish
+  their PR and are fenced at merge. The red-merge freeze
+  (`autonomy_frozen_at`) is untouched — not written or cleared
+  by mandate pause/revocation/re-grant.
   Tests: pause between the two writes → no merge; pause just
   before the GitHub merge → no merge; **mandate paused +
   consent live + low-risk green PR → must NOT merge**; dispatch
-  under a paused mandate issues no new order.
+  under a paused mandate issues no new order; **(a) mandate
+  revoked, consent live, red-merge freeze lifted → no crew
+  merge for the mandate PR**; **(b) mandate revoked, a
+  consent-only sprint not under the mandate → still merges as
+  before**.
 - [ ] **18. Actual-diff scope authorization (Phase B, Dot P0,
   converged).**
   Design D12 (extends D4/D5 facts). State what already exists:
@@ -412,7 +442,8 @@ task 21.
   Claude).**
   Design D20. **Gating preconditions (Claude's three holds) —
   all must hold before the battery counts:** (1) mandate state
-  read at merge (via `autonomy_frozen_at`) and at dispatch;
+  read at merge and at dispatch (the mandate's own state on
+  the mandate record, D11);
   (2) diff-vs-scope at every pass, no implicit whole-repo, no
   missing-scope pass; (3) per-run spend reservation across both
   lanes. Run the full battery on a disposable project at 24h

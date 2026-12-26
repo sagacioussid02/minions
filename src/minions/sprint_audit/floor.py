@@ -40,7 +40,10 @@ closing each writes a fresh record even when verdict and counts are
 identical to an older record, while an unchanged floor writes nothing.
 Record ids are a per-sprint sequence: ``sprint-floor-{decision}-{n}``
 where ``n`` is the count of prior floor records for that decision
-(0-based: the first record is ``-0``). A sprint that
+read at sweep time (0-based: the first record is ``-0``). Two
+overlapping sweeps can read the same count and write the same id —
+activity_log has no unique key, so both rows land; that is harmless
+because readers take the newest record by ts. A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
 (D3); only the owner's own explicit ``Waive`` choice on it waives the
 floor — free text alone never does (``questions/floor_waiver.py``).
@@ -354,12 +357,16 @@ def floor_tuple_of(entry: ActivityEntry) -> FloorTuple:
 def run_id_for(decision_id: object, sequence: int) -> str:
     """The id of a sprint's ``sequence``-th floor record (0-based).
 
-    ``sequence`` is the count of prior floor records for the decision, so
-    ids never repeat within a sprint no matter how the floor state moves:
-    a verdict that flips away and back (met → below_floor → met on a
-    consent toggle, counts identical throughout) still gets a fresh id
-    for the second ``met``, instead of colliding with the first record
-    and leaving HQ showing the stale ``below_floor`` one."""
+    ``sequence`` is the count of prior floor records for the decision
+    read at sweep time. Within a single sweep that gives a fresh id
+    when a verdict flips away and back (met → below_floor → met on a
+    consent toggle, counts identical throughout), instead of colliding
+    with the first record and leaving HQ showing the stale
+    ``below_floor`` one. But ids CAN repeat: two overlapping sweeps
+    (minions-cron and minions-expedited both run execute-approved) can
+    read the same prior-record count and write the same id, and
+    activity_log has no unique key, so both rows land. That is
+    harmless because readers take the newest record by ts."""
     return f"sprint-floor-{decision_id}-{sequence}"
 
 

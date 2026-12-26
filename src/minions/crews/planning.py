@@ -61,6 +61,12 @@ from minions.questions.feedback import (
 )
 from minions.sprint_audit.planning import audit_note, audit_violations, stamp_audit
 from minions.sprint_audit.store import StoredAudit
+from minions.sprint_audit.value_check import (
+    CloseEvidence,
+    close_evidence_block,
+    floor_violations,
+    stamp_floor,
+)
 from minions.war_room.models import WarRoom
 from minions.war_room.priority import brief_block, enforce_labels, highest, label_violations
 
@@ -225,6 +231,7 @@ def run_planning_crew(
     kpi_statuses: Sequence[KpiStatus] | None = None,
     learning_note: str = "",
     feedback: Sequence[FeedbackItem] | None = None,
+    close_evidence: CloseEvidence | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -257,6 +264,15 @@ def run_planning_crew(
     sees every item, and the plan must consume each one — an item's
     ``addresses_feedback`` naming it, or a PO response in the plan's
     ``feedback_responses``. None/empty means no feedback gate this run.
+
+    ``close_evidence`` is the prior sprint's close evidence
+    (crew-lead-loop D2): floor verdict/counts from its ``sprint_floor``
+    record, KPI deltas from the close report, ``sprint_review`` state
+    and the lead close assessment. The crew sees it, and the plan must
+    answer a below-floor prior — an item's ``addresses_floor`` naming
+    it, or the plan's ``floor_response`` — under the same
+    retry-then-stamp rule as feedback. None means no prior sprint (or
+    no readable floor record): the value check is inert.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
@@ -288,6 +304,10 @@ def run_planning_crew(
     # by the plan rule below, stamped when still unconsumed.
     feedback_items = list(feedback or [])
     feedback_note = feedback_context_block(feedback_items)
+    # crew-lead-loop D2: the prior sprint's floor result steers the plan
+    # the same way — seen in context (the close-evidence block), consumed
+    # by the value-check rule below, stamped when still unanswered.
+    floor_note = close_evidence_block(close_evidence)
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -347,6 +367,7 @@ def run_planning_crew(
                 dry.structured_plan, goal, direction=direction, sprint_number=sprint_number
             )
             dry.structured_plan = stamp_feedback(dry.structured_plan, feedback_items)
+            dry.structured_plan = stamp_floor(dry.structured_plan, close_evidence)
         return dry
 
     if api_key is None:
@@ -370,6 +391,7 @@ def run_planning_crew(
             kpi_note=kpi_note,
             learning_note=learning_note,
             feedback_note=feedback_note,
+            floor_note=floor_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -392,6 +414,7 @@ def run_planning_crew(
             kpi_note=kpi_note,
             learning_note=learning_note,
             feedback_note=feedback_note,
+            floor_note=floor_note,
         )
 
     try:
@@ -434,6 +457,7 @@ def run_planning_crew(
         composition_violations.extend(goal_violations(structured_plan, goal))
         composition_violations.extend(kpi_violations(structured_plan, kpi_statuses or []))
         composition_violations.extend(feedback_violations(structured_plan, feedback_items))
+        composition_violations.extend(floor_violations(structured_plan, close_evidence))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -456,6 +480,7 @@ def run_planning_crew(
             kpi_note=kpi_note,
             learning_note=learning_note,
             feedback_note=feedback_note,
+            floor_note=floor_note,
         )
         if retried_text is not None:
             try:
@@ -517,6 +542,7 @@ def run_planning_crew(
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
     structured_plan = stamp_audit(structured_plan, last_audit)
     structured_plan = stamp_feedback(structured_plan, feedback_items)
+    structured_plan = stamp_floor(structured_plan, close_evidence)
     structured_plan, goal_notes = enforce_goal(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
@@ -636,6 +662,7 @@ def _sprint_context_block(
     kpi_note: str = "",
     learning_note: str = "",
     feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -689,6 +716,10 @@ def _sprint_context_block(
         # delivery-floor-owner-feedback D6: the owner's sprint_review
         # feedback; every item must be consumed by the plan.
         out += "\n\n## Owner feedback\n" + feedback_note
+    if floor_note:
+        # crew-lead-loop D2: the prior sprint's close evidence; a
+        # below-floor result must be answered by the plan.
+        out += "\n\n## Prior sprint close evidence\n" + floor_note
     return out
 
 
@@ -707,6 +738,7 @@ def _run_debate_planning_pipeline(
     kpi_note: str = "",
     learning_note: str = "",
     feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -748,6 +780,7 @@ def _run_debate_planning_pipeline(
         kpi_note=kpi_note,
         learning_note=learning_note,
         feedback_note=feedback_note,
+        floor_note=floor_note,
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -865,6 +898,7 @@ def _run_debate_planning_pipeline(
                   "origin": "crew",
                   "kpi": "rework_rate",
                   "addresses_feedback": [],
+                  "addresses_floor": null,
                   "files": ["src/tally.go"],
                   "symbols": ["NetBalances"],
                   "adds_symbols": ["FormatMoney"],
@@ -879,6 +913,7 @@ def _run_debate_planning_pipeline(
               "ops": [],
               "docs": [],
               "feedback_responses": {{}},
+              "floor_response": "",
               "risks":     [ "short string per risk" ],
               "discussion": [
                 "PO raised the mobile add-to-cart item; Principal agreed it ships first.",
@@ -905,6 +940,12 @@ def _run_debate_planning_pipeline(
                 in the top-level "feedback_responses" map (id → one line
                 on why it is not being done). The owner reads both in the
                 proposal.
+              - Answer the Prior sprint close evidence section: if the
+                prior sprint closed below floor, name its sprint number
+                in the "addresses_floor" field of the item that addresses
+                the shortfall, or answer it in the top-level
+                "floor_response" (one line on why no order is being
+                raised). The owner reads both in the proposal.
               - Set "origin" on every item: "instruction" only when the item
                 directly carries out something the operator guidance above
                 actually asks for; "crew" when it comes from the pitches, the
@@ -1024,6 +1065,7 @@ def _run_legacy_planning_pipeline(
     kpi_note: str = "",
     learning_note: str = "",
     feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -1050,6 +1092,7 @@ def _run_legacy_planning_pipeline(
         kpi_note=kpi_note,
         learning_note=learning_note,
         feedback_note=feedback_note,
+        floor_note=floor_note,
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -1088,7 +1131,10 @@ def _run_legacy_planning_pipeline(
             "crew". Set each item's "kpi" to the key of the KPI it moves
             (see the KPI targets section), or "none". Consume every Owner
             feedback item: name its id in an item's "addresses_feedback",
-            or answer it in the plan's "feedback_responses" map.
+            or answer it in the plan's "feedback_responses" map. Answer a
+            below-floor prior sprint (see the close evidence section):
+            name its sprint number in an item's "addresses_floor", or
+            answer it in the plan's "floor_response".
             {guidance_block}
         """),
         agent=mgr,
@@ -1133,6 +1179,7 @@ def _retry_manager_synthesis(
     kpi_note: str = "",
     learning_note: str = "",
     feedback_note: str = "",
+    floor_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
     """One-shot corrective Manager call when the plan rules fail.
@@ -1174,7 +1221,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note, feedback_note=feedback_note)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note, feedback_note=feedback_note, floor_note=floor_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}
@@ -1187,7 +1234,9 @@ def _retry_manager_synthesis(
                 moves, or "none"). Keep each surviving item's
                 "addresses_feedback" ids and the plan's
                 "feedback_responses" entries — every Owner feedback item
-                must stay consumed.
+                must stay consumed. Keep each surviving item's
+                "addresses_floor" and the plan's "floor_response" — a
+                below-floor prior sprint must stay answered.
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
