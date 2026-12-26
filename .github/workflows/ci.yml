@@ -96,7 +96,9 @@ jobs:
 
       # -rs lists skips, and the grep fails the job if the database test was
       # skipped, so a broken connection can't pass as green.
+      # shell: bash turns on pipefail, so a pytest failure isn't hidden by tee.
       - name: Two-tenant isolation test
+        shell: bash
         run: |
           pytest tests/test_tenant_isolation.py -q -rs | tee isolation.log
           ! grep -q "SKIPPED" isolation.log
