@@ -229,6 +229,28 @@ def test_passing_exports_check_adds_no_violation() -> None:
     assert _statuses(results) == ["pass"]
 
 
+def test_exports_check_sees_a_symbol_in_a_new_file() -> None:
+    """go-tally Sprint 0 and Sprint 1 (Dec 26): FormatMoney lives in a new
+    file, format_money.go, and the check only scanned the repo's existing
+    files, so it failed every time."""
+    patch = FilePatch(
+        path="format_money.go",
+        operation="create",
+        content='package tally\n\nfunc FormatMoney(cents int) string { return "" }\n',
+    )
+    results: list[CheckResult] = []
+    found = claim_violations(
+        [patch],
+        "Adds FormatMoney.",
+        _GitHub(),  # type: ignore[arg-type]
+        "main",
+        work_order_checks=[WorkCheck(kind="exports", arg="FormatMoney")],
+        check_results_out=results,
+    )
+    assert found == []
+    assert _statuses(results) == ["pass"]
+
+
 def test_unknown_test_check_is_recorded_not_a_violation() -> None:
     patch = FilePatch(path="README.md", operation="update", content="# demo\n")
     results: list[CheckResult] = []
