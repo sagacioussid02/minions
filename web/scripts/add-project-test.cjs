@@ -191,6 +191,17 @@ test("the free plan's sandbox lifetime cap matches onboarding; paid plans get no
   assert.equal("sandbox_budget_usd" in paid.manifest, false);
 });
 
+test("a free tester's project gets a $5 lifetime cap, from one shared constant", () => {
+  assert.equal(tp.SANDBOX_LIFETIME_BUDGET_USD, 5);
+  // Onboarding Step B must use the shared value, not a copy of its own.
+  const route = fs.readFileSync(
+    path.join(__dirname, "..", "app/api/onboard/projects/route.ts"),
+    "utf8",
+  );
+  assert.doesNotMatch(route, /const SANDBOX_LIFETIME_BUDGET_USD\s*=/);
+  assert.match(route, /SANDBOX_LIFETIME_BUDGET_USD,\s*\n[^}]*\} from "@\/lib\/tenant-projects"/);
+});
+
 test("a slug collision with a different repo suffixes instead of clobbering", () => {
   const other = { ...HELLO, project: "ledgerline", repo: "minionsy/other" };
   const r = plan({ connections: [HELLO, other] });
