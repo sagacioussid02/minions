@@ -19,7 +19,12 @@ deltas from the close report (carried on the lead record, whose
 (``sprint_lead``). :func:`latest_close_evidence` picks the prior
 sprint — the project's highest-numbered approved/executed sprint
 below the one being planned that carries a floor record — and reads
-its latest floor and lead records.
+its latest floor and lead records. Only a **terminal** floor receipt
+counts as evidence: the immediate prior sprint must have a floor
+record with ``extra["closed"] is True``. An in-window snapshot
+(``closed`` false) is provisional — it is never evidence, and it does
+not let the check fall back to an older sprint's receipt either; a
+prior sprint with no terminal receipt makes the check inert.
 
 **The rule.** A prior sprint that closed ``below_floor`` (and was
 not waived — a ``waived`` verdict IS the owner's answer) must be
@@ -308,8 +313,19 @@ floor_context_block = close_evidence_block
 # ---- assembling the evidence from records -----------------------------------------
 
 
-def _latest_entry(entries: Sequence[ActivityEntry], decision_id: object) -> ActivityEntry | None:
-    mine = [e for e in entries if e.decision_id == str(decision_id)]
+def _latest_terminal_entry(
+    entries: Sequence[ActivityEntry], decision_id: object
+) -> ActivityEntry | None:
+    """The decision's latest TERMINAL floor receipt, or None.
+
+    A floor entry is terminal only when its ``extra["closed"]`` is
+    exactly True; an in-window snapshot (``closed`` false or missing)
+    is provisional and never counts as close evidence."""
+    mine = [
+        e
+        for e in entries
+        if e.decision_id == str(decision_id) and (e.extra or {}).get("closed") is True
+    ]
     return mine[-1] if mine else None
 
 
@@ -391,10 +407,14 @@ def latest_close_evidence(
 
     The prior sprint is the project's highest-numbered approved or
     executed sprint below ``current_sprint_number`` (or the highest
-    overall when that is unknown) that carries a floor record. None
-    for a first sprint or when no prior floor record can be read —
-    the value check is then inert. Never raises on malformed records:
-    an unreadable floor record yields no evidence."""
+    overall when that is unknown). Evidence exists only when THAT
+    sprint carries a terminal floor receipt (``extra["closed"]`` is
+    True) that parses: a prior sprint whose floor records are all
+    in-window snapshots (pending close), or that has no floor record
+    at all (missing close), yields None — the value check is inert
+    and never falls back to an older sprint's evidence. None for a
+    first sprint too. Never raises on malformed records: an
+    unreadable terminal receipt yields no evidence."""
     candidates = [
         d
         for d in decisions
@@ -405,28 +425,27 @@ def latest_close_evidence(
         and (current_sprint_number is None or d.sprint_number < current_sprint_number)
     ]
     candidates.sort(key=lambda d: d.sprint_number or 0)
-    with_floor: list[tuple[Decision, ActivityEntry]] = []
-    for d in candidates:
-        entry = _latest_entry(floor_entries, d.id)
-        if entry is not None and floor_result_from_entry(entry) is not None:
-            with_floor.append((d, entry))
-    if not with_floor:
+    if not candidates:
         return None
-    prior, prior_entry = with_floor[-1]
+    prior = candidates[-1]
+    prior_entry = _latest_terminal_entry(floor_entries, prior.id)
+    if prior_entry is None or floor_result_from_entry(prior_entry) is None:
+        return None
     # D16: the once-only token is spent when the prior sprint's plan
     # was a response-only answer to the sprint before it, and that
-    # sprint also closed below floor.
+    # sprint also closed below floor. The sprint before the prior
+    # counts only on ITS terminal receipt; without one there is no
+    # spent token.
     prior_response_only = False
-    if len(with_floor) >= 2:
-        before, before_entry = with_floor[-2]
-        before_floor = floor_result_from_entry(before_entry)
+    if len(candidates) >= 2:
+        before_entry = _latest_terminal_entry(floor_entries, candidates[-2].id)
+        before_floor = floor_result_from_entry(before_entry) if before_entry is not None else None
         prior_response_only = _plan_was_response_only(
             prior.structured_plan,
             predecessor_below_floor=bool(
                 before_floor is not None and before_floor.verdict == "below_floor"
             ),
         )
-        del before
     lead_for_prior = [e for e in lead_entries if e.decision_id == str(prior.id)]
     return evidence_from_records(
         decision=prior,
