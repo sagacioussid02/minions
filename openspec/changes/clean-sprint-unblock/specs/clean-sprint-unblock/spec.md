@@ -110,6 +110,33 @@ receipt.
 - **THEN** sprint N+1 planning is released (subject to its own
   approval for dispatch)
 
+#### Scenario: Open PR alone after a verified receipt (Amendment 1 / A7)
+- **WHEN** sprint N has a verified terminal close receipt and one
+  of its PRs is still open
+- **THEN** the open PR alone does NOT block sprint N+1 planning;
+  only capacity, duplicate and approval constraints apply —
+  while BEFORE any verified terminal receipt exists, sprint N's
+  window blocks planning
+
+#### Scenario: Partial close is not a release (Amendment 1 / A7)
+- **WHEN** the floor stage succeeded but the lead stage is dead,
+  so floor + audit + lead are not linked in ONE committed
+  terminal receipt
+- **THEN** planning is NOT released
+
+#### Scenario: Audit row of any rules_version (Amendment 1 / A3)
+- **WHEN** sprint N's audit row was written under an older
+  `rules_version` than the current one
+- **THEN** the release check accepts it; it does not re-block
+  planning at a rules bump
+
+#### Scenario: Legacy sprint (Amendment 1 / A7)
+- **WHEN** a sprint closed before the close-receipt machinery
+  existed and has no frozen approval-time evidence
+- **THEN** its evidence is marked UNKNOWN — current settings are
+  never reconstructed as its historical evidence — and it is
+  released only through the bounded, owner-reviewed legacy path
+
 #### Scenario: Missing predecessor close
 - **WHEN** a project with a sprint N plans sprint N+1 and sprint N
   has no terminal receipt
@@ -161,7 +188,13 @@ empty task list.
 floor receipt, written at close, SHALL be immutable: it freezes
 GitHub merge times ≤ the close cutoff, each counted PR's exact
 head, approval and check facts, and the consent/basis as-of the
-cutoff. After it exists, no sweep SHALL write a further
+cutoff. (Amendment 1 / A10: head/check/approval/consent as-of the
+cutoff SHALL come from timestamped immutable events or pinned
+snapshots; a grace-visit read of current GitHub/HQ state SHALL
+NOT establish an earlier revoked grant or moved head — absent
+such evidence the field is `unverified`. The receipt SHALL record
+the exact merge SHA and the original reviewed head SEPARATELY,
+so a late or squash merge cannot back-date delivery.) After it exists, no sweep SHALL write a further
 `sprint_floor` record for that sprint. The lead record and the
 value check SHALL bind to the terminal receipt by its id. A late
 merge SHALL be recorded only as an append-only
@@ -232,8 +265,18 @@ the owner through the ordinary merge-ask path.
 #### Scenario: Consent does not cover the risk
 - **WHEN** a merge ruling exists for a PR whose effective risk is
   above the saved consent's crew cap, or consent is not active
-- **THEN** the ruling is not applied and the PR goes to the owner
-  as a merge ask
+- **THEN** the ruling is not applied, the escalation is CLEARED
+  exactly as for an applied ruling (no counter reset, no
+  crew-round spend — Amendment 1 / A2, superseding the earlier
+  "escalation left as it stands" wording), a
+  `RulingOutcome(action="merge", status="waiting", reason="consent does not cover merge at <risk>")`
+  is recorded, and the ordinary path files the `merge_pr` ask
+
+#### Scenario: Consent revoked after the ruling (Amendment 1 / A2)
+- **WHEN** consent is revoked after a merge ruling and the ruling
+  reaches the apply pass
+- **THEN** within one review pass exactly one live `merge_pr` ask
+  exists for that PR+head and no re-ask is filed
 
 #### Scenario: Settings unreadable
 - **WHEN** the project's settings cannot be read at apply time
@@ -293,7 +336,17 @@ A new dispatch under a plan SHALL require the plan's own
 approval, available capacity (carried work counted as spent), and
 a transactional unique active claim on the work — one active
 claim per work identity, taken so that two claimants cannot both
-win. The duplicate guard SHALL cover the same task id claimed
+win. (Amendment 1 / A8: `MergeSlotStore` SHALL NOT be the
+implementation template — known concurrent last-slot race #588,
+load/check/save, unreadable ⇒ empty. The claim SHALL be
+tenant/project-scoped, durable, transactional and unique, carry
+a fencing token + holder identity checked at side effects AND at
+commit, apply TTL only to untouched claims, reconcile
+lost/uncertain external writes before reacquire, make
+side-effect + receipt atomic or idempotently reconcilable, and
+reserve capacity atomically across DISTINCT identities too.
+Concurrency acceptance SHALL run as independent processes against
+a real DB, not only fake stores.) The duplicate guard SHALL cover the same task id claimed
 twice and a new-title duplicate (same repo issue, or same
 recorded scope/files identity, under a different title). The
 scheduler and the worker precheck SHALL call one shared
@@ -304,6 +357,12 @@ predicate for whether work may dispatch now.
   concurrently, or a worker restarts and retries a dispatch
 - **THEN** exactly one claim wins, exactly one dispatch's
   external effects occur, and the loser records the lost claim
+
+#### Scenario: Final-slot race across distinct identities (Amendment 1 / A8)
+- **WHEN** two distinct work identities race for the last unit of
+  dispatch capacity, in independent processes against a real DB
+- **THEN** exactly one reserves the capacity and the other is
+  refused
 
 #### Scenario: Same issue, new title
 - **WHEN** a new plan item names a different title for an issue
@@ -319,10 +378,13 @@ predicate for whether work may dispatch now.
 ### Requirement: A carried PR merging in a later sprint credits its own sprint
 
 A carried PR that merges inside sprint N's window SHALL be
-credited exactly once, to sprint N−1's append-only fulfillment
-record (PR, head at merge, merge time); it SHALL count 0 toward
-sprint N's floor, and SHALL count as capacity already spent in
-sprint N's plan until it merges or the owner disposes of it.
+credited exactly once, to the append-only fulfillment record of
+the immutable ORIGINAL decision the work belongs to (Amendment 1
+/ A9 — never "N−1" arithmetic; a carry-over can span N−2 or
+earlier) (PR, head at merge, merge time); it SHALL count 0
+toward sprint N's floor, and SHALL count as capacity already
+spent in sprint N's plan until it merges or the owner disposes
+of it.
 
 #### Scenario: Acceptance shape — held PR, running task, late credit
 - **WHEN** S1 closes with one PR held and another task's work
@@ -377,14 +439,37 @@ sprint concurrently.
 ### Requirement: Each close stage writes one idempotent receipt
 
 Per exact sprint and frozen window, each close stage SHALL write
-at most one stage receipt keyed (decision, window, stage),
-carrying its outcome (`evaluated`, `declined`, `added` or
-`missed`, as the stage's vocabulary applies) and its reason.
+at most one stage receipt keyed (tenant, project, decision,
+window, PHASE, stage) — PHASE ∈ {midpoint, terminal}, and
+midpoint receipts SHALL NEVER satisfy terminal keys (Amendment 1
+/ A6) — carrying its outcome (`evaluated`, `declined`, `added`,
+`missed`, `failed` or `unverified`, as the stage's vocabulary
+applies; Amendment 1 / A4) and its reason. EVERY stage SHALL have
+receipts: audit, learning and lead take evaluated/declined +
+failed; floor/replan/steer/waiver/review take theirs as already
+assigned. A stage whose latest receipt is `failed` SHALL NOT
+satisfy the idempotence key — it re-runs at the grace visit, and
+a `failed` receipt is not terminal; end + grace visits retry the
+SAME terminal key.
 Writing a receipt SHALL require no LLM call. A stage with a
 receipt SHALL NOT run again for that window; a chain that
 completes partially SHALL resume at the first stage without a
 receipt, without duplicating the `floor_waiver` or
 `sprint_review` questions or any stage's records.
+
+#### Scenario: Midpoint receipts do not satisfy the terminal key (Amendment 1 / A6)
+- **WHEN** a midpoint visit has written provisional floor + lead
+  receipts and the window-end visit runs
+- **THEN** the end visit writes DISTINCT terminal floor + linked
+  lead receipts despite the existing midpoint receipts, and
+  repeat/grace visits duplicate nothing
+
+#### Scenario: Scheduler down across midpoint and end (Amendment 1 / A6)
+- **WHEN** the scheduler is down across both the midpoint and the
+  window end and later recovers
+- **THEN** the terminal close still runs on recovery under the
+  same terminal key, and a midpoint visit arriving after the
+  window end records `missed` and adds no work
 
 #### Scenario: Chain fails at steering, grace visit retries
 - **WHEN** a close completes audit and floor, then fails at the
@@ -409,6 +494,17 @@ SHALL proceed.
   the stage and step, its attempt is counted, and other tenants'
   sprints close normally
 
+#### Scenario: Audit give-up writes an unverified close receipt (Amendment 1 / A3)
+- **WHEN** the audit stage exhausts `MAX_ATTEMPTS = 3` GitHub read
+  failures for a sprint
+- **THEN** the close pass writes a terminal UNVERIFIED close
+  receipt that does NOT release planning, plus exactly ONE owner
+  question ("GitHub couldn't be read for Sprint N; release
+  planning anyway?"), and only the owner's affirmative answer
+  releases planning; while retries remain, the per-visit/
+  per-stage FAILURE receipt is the record, and an unverified
+  close never releases planning on its own
+
 #### Scenario: Stage raises inside the old suppress wrappers
 - **WHEN** any stage of the chain raises
 - **THEN** a failure receipt exists for that sprint and stage;
@@ -424,6 +520,13 @@ diff's actual classification under `sprint_audit/rules.py:judge_pr`
 sprint they belong to, including an owner's answer on an
 escalation about that sprint's PR that lands during a later
 sprint.
+
+#### Scenario: Machinery block is not a crew failure (Amendment 1 / A11)
+- **WHEN** a work order was blocked by machinery (e.g. the #697
+  exports-checker bug that blocked go-tally's FormatMoney)
+- **THEN** the close report and the floor/lead learning rows
+  record it apart from crew errors, and it is NOT learned as an
+  engineer/crew failure
 
 #### Scenario: Doc-only PR under a feature title
 - **WHEN** a PR merged under a cents-fix order's title changes
@@ -481,3 +584,35 @@ sprint's lead record.
 - **WHEN** a ruling lands on a question whose decision is not a
   sprint decision of the project
 - **THEN** no sprint lead record gains an entry for it
+
+### Requirement: The legacy proposal-binding helper cannot reintroduce self-binding (Amendment 1 / A1)
+
+PR-A as merged binds the permit path on question facts only
+(`judgment._permit_allows_merge` → `is_pr_bound_facts(q)`), and
+`apply_pr_rulings` compares the ruling's scoped PR against the
+record's PR at apply time (mismatch → re-ask). The legacy
+`judgment.is_pr_bound(q, proposal)` helper, which treats a
+proposal's `pr_action` as binding, SHALL be removed or stripped
+of the proposal fallback (PR-A2). It has no remaining src
+callers today; this is defense-in-depth.
+
+#### Scenario: Unbound question, typed merge proposal
+- **WHEN** a question is not bound to a PR and a proposal carries
+  a typed `pr_action="merge"`
+- **THEN** the meeting escalates — it cannot bind its own
+  question
+
+### Requirement: A dead engineer run does not starve the close (Amendment 1 / A5)
+
+The close pass SHALL be independent of engineer-run success: a
+blocked or dead engineer run SHALL NOT stop the close records
+(floor/lead) being written. (Live evidence: go-tally Sprint 0
+closed 18:02 UTC Dec 26; the execute job died at 18:03 on a
+blocked engineer run and no `sprint_floor`/`sprint_lead` was
+ever written.)
+
+#### Scenario: Engineer run dies before the close records
+- **WHEN** an engineer run is blocked or dead in the interval in
+  which a sprint's close falls due
+- **THEN** the floor and lead close records are still written by
+  the close pass
