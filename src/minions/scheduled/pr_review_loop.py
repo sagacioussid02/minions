@@ -1057,6 +1057,23 @@ def run_pr_review_loop(
                     record.crew_approved_at = None
                     record.reviewed_head_sha = None
                     record.merge_attempted_at = None
+                elif (
+                    head_sha
+                    and not dry_run
+                    and record.review_status == "reviewing"
+                    and record.reviewers
+                    and all(r.comment_posted_at is not None for r in record.reviewers)
+                    and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
+                ):
+                    # Every reviewer posted, none approved or asked for
+                    # changes, so nothing would ever move this PR. twin #116
+                    # and #117 sat like this from Nov 16: the old fleet's
+                    # reviewer calls failed and recorded a bare comment. Once
+                    # per checks version, review again from the start.
+                    record.reviewers = []
+                    record.review_status = "not_started"
+                    record.merge_attempted_at = None
+                    record.review_checks_version = REVIEW_CHECKS_VERSION
 
                 if loop_mode != "off" and head_sha:
                     # engineer-loop D1: verify the pushed code once per head.
