@@ -66,10 +66,20 @@ hold at apply time, re-read then, not at decision time:
 When any precondition fails, the ruling is **not** applied and the
 escalation is re-asked to the owner with the failing precondition
 named (the existing `_reask` shape) — except a consent failure,
-which leaves the PR with the owner through the ordinary
-`merge_pr` ask path rather than a re-ask loop: consent is the
-owner's to renew, and re-asking cannot renew it. Outcomes land in
-the existing `RulingOutcome` shape with `action="merge"`.
+handled by D-A6 below. Outcomes land in the existing
+`RulingOutcome` shape with `action="merge"`.
+
+> **Amendment 1 / A2 — superseded wording.** The earlier
+> judgment-call-2 wording, that on a consent failure the
+> escalation is left as it stands, is **superseded and
+> withdrawn**. As merged, PR-A's consent-denial branch in
+> `rulings.py` records outcome `waiting` and leaves
+> `record.escalated_question_id` set; while it is set,
+> `pr_owner_sweep` returns "awaiting operator answer on
+> escalation" and `fix_decision` skips the record, so the
+> ordinary `merge_pr` ask is never filed — a silent stall,
+> confirmed against `main` at `6d4f4c4`. D-A6 is the replacement
+> settlement.
 
 ### D-A3. Applying a merge ruling: clear, do not reset; route, do not merge
 
@@ -131,6 +141,39 @@ splits:
 - The CTO step (`hold_cto`) takes the same split: its lower-risk
   step is checked against the same two branches, not the old
   combined one.
+
+### D-A5. Amendment 1 / A1: `is_pr_bound` residuals (PR-A2)
+
+Verified state at `6d4f4c4`: PR-A as merged already binds the
+permit path on question facts only
+(`judgment._permit_allows_merge` → `is_pr_bound_facts(q)`), and
+`rulings.apply_pr_rulings` compares the ruling's scoped PR
+against the record's PR at apply time (mismatch → re-ask). Two
+residuals remain, both carried by the new build item **PR-A2**:
+
+- (a) the legacy `judgment.is_pr_bound(q, proposal)` helper still
+  treats a proposal's `pr_action` as binding. It SHALL be removed
+  or stripped of the proposal fallback, so no future caller can
+  reintroduce model self-binding. It has no remaining src callers
+  today — this is defense-in-depth, stated as such.
+- (b) the missing test SHALL be pinned: an unbound question + a
+  typed merge proposal → escalates (the meeting cannot bind its
+  own question).
+
+### D-A6. Amendment 1 / A2: consent failure clears, then the ordinary ask
+
+On consent failure, the merge branch **clears the escalation
+exactly as D-A3** — the `another_round` clearing set
+(`escalated_question_id`, `escalated_at_head`,
+`repair_lease_holder`, `close_episode`), with **no counter reset**
+(`followup_attempts` / `review_round` are not zeroed) and **no
+crew-round spend** (`rounds_granted_by_crew` is not incremented)
+— records
+`RulingOutcome(action="merge", status="waiting", reason="consent does not cover merge at <risk>")`,
+and the ordinary path then files the `merge_pr` ask. Acceptance
+(pinned in PR-A2): consent revoked after the ruling → within one
+review pass, exactly one live `merge_pr` ask exists for that
+PR+head and no re-ask is filed.
 
 ## D-B. One cadence resolver for the window and for recurrence
 
@@ -220,6 +263,21 @@ so planning stays blocked on it, visibly, until the close pass
 (D-D) writes one — including the failure-receipt case, which is
 not a release (D-D4).
 
+**Amendment 1 / A7 precision.** BEFORE a verified terminal close
+receipt exists, the old sprint's window blocks planning. AFTER
+it exists, an old open PR alone is NOT a planning blocker — only
+capacity, duplicate and approval constraints apply. Release
+requires floor + audit + lead **linked in one committed terminal
+receipt**: a partial floor success with a dead lead stage is NOT
+a release. The release check accepts the sprint's audit row of
+**ANY `rules_version`** (rows are unique per
+tenant/decision/rules_version; requiring the current version
+would re-block every project at the next rules bump).
+**Legacy sprints** (closed before this machinery, no frozen
+approval-time evidence): their evidence is marked **UNKNOWN** —
+current settings are never reconstructed as historical
+evidence — and they get a bounded, owner-reviewed release path.
+
 First sprint: no predecessor exists, and planning is inert
 exactly as the value check is inert today — but "no predecessor"
 is a fact about sprint numbering (there is no sprint N for this
@@ -261,11 +319,22 @@ as opposed to a carried PR continuing) requires all of:
    gates compute it (open-PR cap, budget/operator cap), with
    carried work counted as already spent (D-C4).
 3. **A transactional unique active claim** on the work: one
-   active claim per work identity, taken transactionally (the
-   `autonomy/merge_slot.py:MergeSlotStore` claim pattern — a
-   single load-check-save in which the second claimant re-reads
-   and loses — lifted to a store with a uniqueness guarantee, not
-   a check-then-act in two sweeps).
+   active claim per work identity, taken transactionally.
+   **Amendment 1 / A8: `MergeSlotStore` is explicitly NOT the
+   implementation template** — it has a known concurrent
+   last-slot race (#588), is load/check/save, and reads
+   unreadable as empty. The claim used here (and by PR-D's close
+   pass, D-D2) is: tenant/project-scoped, durable, transactional
+   and unique; it carries a **fencing token + holder identity
+   checked at side effects AND at commit**; **TTL applies only
+   to untouched claims**; lost/uncertain external writes are
+   **reconciled before reacquire**; side-effect + receipt are
+   **atomic or idempotently reconcilable** (crash after the
+   waiver/task/queue write, before the receipt); and capacity is
+   reserved **atomically across DISTINCT identities too**
+   (same-task uniqueness tests miss final-slot races).
+   Acceptance: concurrency tests run as independent processes
+   against a real DB, not only fake stores.
 
 The duplicate guard covers both shapes of double dispatch:
 
@@ -289,17 +358,20 @@ its run records the lost claim as its outcome.
 
 When a carried PR merges inside sprint N's window:
 
-- the merge is credited to sprint **N−1's** fulfillment: an
-  append-only fulfillment record on sprint N−1 (the D-D
-  fulfillment/correction channel), naming the PR, its head at
-  merge, and the merge time. Sprint N−1's terminal floor receipt
-  does not change (D-D4); the fulfillment record is how the
-  credit is visible without rewriting history;
+- **Amendment 1 / A9:** the merge is credited to the immutable
+  **ORIGINAL decision** the work belongs to — never "N−1"
+  arithmetic (a carry-over can span N−2 or earlier): an
+  append-only fulfillment record on that original sprint (the
+  D-D fulfillment/correction channel), naming the PR, its head
+  at merge, and the merge time. That sprint's terminal floor
+  receipt does not change (D-D4); the fulfillment record is how
+  the credit is visible without rewriting history;
 - it counts **0** toward sprint N's floor — it is not in sprint
   N's `crew_ready` / `merged` counts, however
   `sprint_audit/floor.py:compute_floor` gathers PRs (a PR belongs
   to the sprint of its task's decision, and a carried task's
-  decision is sprint N−1's);
+  decision is its ORIGINAL decision — N−1 in this shape, but
+  possibly earlier);
 - it counts as **capacity already spent** in sprint N's plan:
   the carried work occupies dispatch capacity in N until it
   merges or the owner disposes of it, and the plan's capacity
@@ -315,7 +387,9 @@ S1 holds a PR with another task still running → S2 does not plan
 until S1's terminal receipt exists, and dispatches nothing until
 S2's own approval; overlapping/restarted workers produce no
 duplicate dispatch; S1's PR merging during S2 credits S1's
-fulfillment exactly once and S2's floor not at all.
+fulfillment exactly once and S2's floor not at all (S1 is the
+ORIGINAL decision in this shape; in general the credit follows
+the original decision, per A9, not N−1 arithmetic).
 
 ## D-D. The dedicated close pass
 
@@ -361,9 +435,12 @@ replan (`floor.py:evaluate_floors`, `crews/replan.py`) → steer
 (`sprint_audit/steering.py`) → learning (floor D8's close writer)
 → lead (`sprint_audit/lead.py:evaluate_leads`).
 
-The claim is the D-C3 claim pattern at close scope: transactional,
-one active holder, a second claimant (a restarted job, an
-overlapping `execute_approved` run) loses and records the loss.
+The claim is the D-C3 claim at close scope (Amendment 1 / A8:
+NOT `MergeSlotStore` — tenant/project-scoped, durable,
+transactional, unique, fenced, with holder identity checked at
+side effects and at commit): one active holder, a second
+claimant (a restarted job, an overlapping `execute_approved`
+run) loses and records the loss.
 The old path shares or goes: the close sections inside
 `execute_approved._audit_sprints` either take the same claim
 (and skip, visibly, when they cannot) or are removed in favour of
@@ -372,14 +449,25 @@ the close job. There is no configuration in which both write.
 ### D-D3. Stage receipts: idempotent, cheap, resumable
 
 Per exact sprint/window, each stage writes **one receipt**: a
-record keyed (decision, frozen window, stage) carrying the
-stage's outcome from the chain's own vocabulary —
-`due → evaluated | declined | added | missed` (the floor is
-*evaluated*; a waiver or review ask is *added*, or *declined*
-when its already-filed check or its preconditions say no; a
-steering stage *adds* its order or *declines*; a sprint the
-close finds with nothing dispatched is *missed*, D-E(a)) — plus
-the reason and the ids of what it wrote. Receipt writing is
+record keyed **(tenant, project, decision, window, PHASE, stage)**
+— **Amendment 1 / A6:** the key gains PHASE ∈ {midpoint,
+terminal}; midpoint receipts never satisfy terminal keys; end +
+grace visits retry the SAME terminal key — carrying the stage's
+outcome from the chain's own vocabulary —
+`due → evaluated | declined | added | missed | failed | unverified`
+(**Amendment 1 / A4:** `failed` and `unverified` are added; a
+stage whose latest receipt is `failed` does NOT satisfy the
+idempotence key — it re-runs at the grace visit; a `failed`
+receipt is not terminal). The floor is *evaluated*; a waiver or
+review ask is *added*, or *declined* when its already-filed
+check or its preconditions say no; a steering stage *adds* its
+order or *declines*; a sprint the close finds with nothing
+dispatched is *missed*, D-E(a). **Every stage gets receipts:**
+audit, learning and lead take evaluated/declined + failed, and
+floor/replan/steer/waiver/review take theirs as already
+assigned, so no stage is invisible. A midpoint visit that
+arrives after the window end records `missed` and never adds
+work. Receipts carry the reason and the ids of what they wrote. Receipt writing is
 bookkeeping over facts the stage already computed: **no LLM call
 is made to write a receipt**.
 
@@ -422,6 +510,20 @@ Acceptance shape: GitHub access broken for one tenant → that
 tenant's sprint carries a visible failed receipt naming the step;
 every other tenant closes normally.
 
+**Amendment 1 / A3 — release-receipt exits.** The audit's
+give-up is an exit that must still write: `sprint_audit/close.py`
+stops after `MAX_ATTEMPTS = 3` GitHub read failures and today
+writes no audit row — under "floor receipt + audit row" that
+project could never plan again. After give-up the close pass
+writes a **terminal UNVERIFIED close receipt that does NOT
+release planning**, plus **exactly ONE owner question** ("GitHub
+couldn't be read for Sprint N; release planning anyway?"); only
+the owner's affirmative answer releases. One receipt kind per
+broken-GitHub case, precisely: the per-visit/per-stage **FAILURE
+receipt** (above) is the record while retries remain; the
+terminal **UNVERIFIED close receipt** is the give-up end state.
+An unverified close NEVER releases planning on its own.
+
 **The immutable at-close floor.** The floor receipt written at
 close is **terminal and frozen**. It freezes, as of the close
 cutoff (the frozen window's end):
@@ -435,6 +537,14 @@ cutoff (the frozen window's end):
 - the target, basis and verdict, and the consent/basis **as-of**
   the cutoff (the saved-settings consent state the basis was
   read from).
+- **Amendment 1 / A10 — evidence as-of:** head/check/approval/
+  consent as-of the cutoff SHALL come from timestamped immutable
+  events or pinned snapshots; a grace-visit read of current
+  GitHub/HQ state cannot establish an earlier revoked grant or
+  moved head — absent such evidence the field is `unverified`.
+  The at-close receipt records the exact **merge SHA** and the
+  **original reviewed head SEPARATELY**, so a late or squash
+  merge cannot back-date delivery.
 
 After the terminal receipt exists, `evaluate_floors` writes no
 further `sprint_floor` record for that sprint: the re-sweep that
@@ -508,6 +618,27 @@ the ordinary due times, it does not fire extra jobs to drain at
 once. The cap is a rate limit, not a coverage limit: every
 eligible sprint is eventually visited, which the newest-two rule
 could not say.
+
+### D-D7. Amendment 1 / A5: a dead engineer run must not starve the close
+
+Live evidence: go-tally Sprint 0 closed 18:02 UTC Dec 26
+(`next_plan_approved`); the execute job died at 18:03 on a
+blocked engineer run and NO `sprint_floor`/`sprint_lead` was
+ever written, because today's writers sit after the engineer
+work in the same sweep. **Acceptance criterion for PR-D (in
+addition to the dedicated-job design above):** a blocked or
+dead engineer run must not stop the close records (floor/lead)
+being written — the close pass is independent of engineer-run
+success.
+
+### D-D8. Amendment 1 / A11: machinery blocks are not crew failures
+
+A work order blocked by machinery — e.g. the #697
+exports-checker bug that blocked go-tally's FormatMoney — must
+NOT be learned as an engineer/crew failure in floor/lead
+learning rows. Machinery blocks are recorded **apart from crew
+errors** in the learning stage and in the per-order close
+report, so the next plan does not learn from a false cause.
 
 ## D-E. Sub-items
 

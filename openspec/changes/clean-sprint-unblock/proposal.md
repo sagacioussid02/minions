@@ -103,9 +103,116 @@ checked for this change:
 This change is the conditional-GO batch from the three-way review
 of that evidence (Dot's conditional GO, Tasklane `be7a7693`;
 Claude's additions, Tasklane `41aca6dd` and `5fbb264c`). It is a
-spec only: five build PRs (PR-A…PR-E, tasks.md) follow it in order.
+spec only: the build PRs (PR-A…PR-E, tasks.md) follow it in order.
+PR-A has since merged (#698); Amendment 1 below adds PR-A2 and
+reorders the remaining builds (see the Amendments note).
 
 ## Amendments
+
+### Amendment 1 (fast-pass clarifications on #696)
+
+Amends this change in place, following the #662/#664 amendment
+precedent: the original D-structure stands, the affected sections
+are amended, and this note names the sources. Sources: Claude's
+fast-pass clarifications, Tasklane `0ea23ede` and `53eccd44`;
+Dot's fast-pass clarifications, Tasklane `4280cea4` and
+`0a5aad46` — all on #696. The code facts they rest on were
+verified against `main` at `6d4f4c4` (spec #696 + PR-A #698
+merged) before this amendment was written.
+
+- **A1 — `is_pr_bound` residuals → new build PR-A2.** PR-A as
+  merged already binds the permit path on question facts only
+  (`judgment._permit_allows_merge` → `is_pr_bound_facts(q)`) and
+  `rulings.apply_pr_rulings` compares the ruling's scoped PR
+  against the record's PR at apply time (mismatch → re-ask). Two
+  residuals remain and are recorded as PR-A2 (design D-A): the
+  legacy `judgment.is_pr_bound(q, proposal)` helper, which still
+  treats a proposal's `pr_action` as binding and must be removed
+  or stripped of the proposal fallback (defense-in-depth — it has
+  no remaining src callers today), and the missing pinned test
+  that an unbound question + a typed merge proposal escalates.
+- **A2 — consent-gap fallback strands the PR (confirmed defect in
+  merged PR-A) → PR-A2.** On consent failure the merge branch now
+  CLEARS the escalation exactly as D-A3 (no counter reset, no
+  crew-round spend), records
+  `RulingOutcome(action="merge", status="waiting", reason="consent does not cover merge at <risk>")`,
+  and the ordinary path then files the `merge_pr` ask. This
+  **supersedes** the earlier judgment-call-2 wording that the
+  escalation is left as it stands on a consent failure — that
+  wording is withdrawn (see design D-A2/D-A3).
+- **A3 — release-receipt exits.** An audit give-up writes a
+  terminal UNVERIFIED close receipt that does NOT release
+  planning, plus exactly one owner release question; only the
+  owner's affirmative answer releases. One receipt kind per
+  broken-GitHub case (per-visit/per-stage FAILURE receipt while
+  retries remain; terminal UNVERIFIED close receipt at give-up);
+  an unverified close never releases planning on its own. The
+  release check accepts the sprint's audit row of ANY
+  `rules_version`.
+- **A4 — stage vocabulary.** Stage-receipt outcomes gain `failed`
+  and `unverified`; a stage whose latest receipt is `failed` does
+  NOT satisfy the idempotence key and re-runs at the grace visit.
+  EVERY stage gets receipts (audit, learning and lead take
+  evaluated/declined + failed; floor/replan/steer/waiver/review
+  as already assigned), so no stage is invisible.
+- **A5 — dead engineer run must not starve the close.** New PR-D
+  acceptance: a blocked or dead engineer run must not stop the
+  close records (floor/lead) being written; the close pass is
+  independent of engineer-run success (live evidence: go-tally
+  Sprint 0, below).
+- **A6 — receipt key gains PHASE.** The receipt key is
+  (tenant, project, decision, window, PHASE, stage), phase ∈
+  {midpoint, terminal}; midpoint receipts never satisfy terminal
+  keys. End + grace visits retry the SAME terminal key; a
+  `failed` receipt is not terminal. A midpoint visit arriving
+  after window end records `missed` and never adds work.
+- **A7 — D-C1 precision + rollout reorder.** Before a verified
+  terminal close receipt exists, the old sprint's window blocks
+  planning; after it, an old open PR alone is NOT a planning
+  blocker — only capacity, duplicate and approval constraints
+  apply. Release requires floor + audit + lead LINKED IN ONE
+  committed terminal receipt (partial floor success with a dead
+  lead stage is NOT a release). Legacy sprints' frozen
+  approval-time evidence is marked UNKNOWN — never reconstructed
+  from current settings — with a bounded, owner-reviewed release
+  path. **Rollout: PR-D lands BEFORE PR-C** switches the planning
+  predicate (the shadow/dark alternative for PR-C is recorded but
+  not chosen); build order is now
+  PR-A → PR-A2 → PR-B → PR-D → PR-C → PR-E.
+- **A8 — claims are NOT `MergeSlotStore`.** `MergeSlotStore` is
+  explicitly NOT the implementation template for the D-C/D-D
+  claim (known concurrent last-slot race, #588; load/check/save;
+  unreadable ⇒ empty). The claim is tenant/project-scoped,
+  durable, transactional and unique, with a fencing token +
+  holder identity checked at side effects AND at commit, TTL
+  only on untouched claims, reconciliation of lost/uncertain
+  external writes before reacquire, atomic-or-idempotently-
+  reconcilable side-effect + receipt, and capacity reserved
+  atomically across DISTINCT identities too. Acceptance:
+  concurrency tests as independent processes against a real DB,
+  not only fake stores.
+- **A9 — carry-over credit = ORIGINAL decision.** Credit always
+  goes to the immutable ORIGINAL decision the work belongs to,
+  never "N−1" arithmetic (a carry-over can span N−2 or earlier).
+- **A10 — evidence as-of.** Head/check/approval/consent as-of the
+  cutoff must come from timestamped immutable events or pinned
+  snapshots; a grace-visit read of current state cannot establish
+  an earlier revoked grant or moved head — absent such evidence
+  the field is `unverified`. The at-close receipt records the
+  exact merge SHA and the original reviewed head SEPARATELY.
+- **A11 — machinery blocks are not crew failures.** A work order
+  blocked by machinery (e.g. the #697 exports-checker bug that
+  blocked go-tally's FormatMoney) must NOT be learned as an
+  engineer/crew failure in floor/lead learning rows; machinery
+  blocks are recorded apart from crew errors.
+
+### Follow-ups (recorded, not part of this batch)
+
+- **#697 residual (Dot).** The exports surface scan is capped at
+  200 source files and appends new paths after existing ones, so
+  on large repos a valid new-file export can still be rejected;
+  unverified ≠ passed. Follow-up only — no fix is specced here.
+
 
 This change amends merged changes; it does not replace them. Each
 item names the change whose semantics it changes:
@@ -159,6 +266,12 @@ item names the change whose semantics it changes:
   action: a PR reference is authority for nothing; only a typed
   merge action on that exact PR can use the merge permit, and
   approving a decision, proposal or sprint stays owner-only.
+  *(Amendment 1 / A1–A2: PR-A as merged already binds the permit
+  path on question facts only; PR-A2 removes or strips the legacy
+  `is_pr_bound(q, proposal)` proposal fallback, pins the
+  unbound-question test, and fixes the consent-gap fallback so a
+  consent failure clears the escalation per D-A3 and the ordinary
+  `merge_pr` ask is filed — see design D-A.)*
 - **D-B. One cadence resolver.** One function resolves saved
   override → manifest → 168 (launch override explicit, applied
   after, as today in `scheduler.py:effective_cadence` /
@@ -181,9 +294,19 @@ item names the change whose semantics it changes:
   claim, capacity, and the new plan's own approval, guarded
   against duplicate task ids *and* new-title/same-issue/scope
   duplicates, through one predicate the scheduler and the worker
-  precheck share. A carried PR merging inside Sprint N credits
-  Sprint N−1's append-only fulfillment record, not Sprint N's
-  floor, and counts as capacity already spent in Sprint N's plan.
+  precheck share.   A carried PR merging inside Sprint N credits the immutable
+  ORIGINAL decision the work belongs to (Amendment 1 / A9 —
+  never "N−1" arithmetic; a carry-over can span N−2 or earlier),
+  not Sprint N's floor, and counts as capacity already spent in
+  Sprint N's plan. *(Amendment 1 / A7: before a verified terminal
+  close receipt exists the old sprint's window blocks planning;
+  after it, an old open PR alone is NOT a blocker — only
+  capacity, duplicate and approval constraints apply. Release
+  requires floor + audit + lead linked in ONE committed terminal
+  receipt. Legacy sprints' evidence is UNKNOWN, with a bounded,
+  owner-reviewed release path. Amendment 1 / A8: the dispatch
+  and close claims are NOT `MergeSlotStore` — see design
+  D-C3/D-D2.)*
 - **D-D. A dedicated close pass, with receipts that cannot be
   rewritten.** A lightweight tenant/project due job, scheduled
   from the window **frozen at approval** (midpoint + margin,
@@ -209,7 +332,16 @@ item names the change whose semantics it changes:
   unverified" — never indistinguishable from a first sprint. The
   close report is per-order: each merged PR checked against its
   work order, and owner touches recorded on the sprint they
-  belong to.
+  belong to. *(Amendment 1 / A3–A6, A10–A11: stage outcomes gain
+  `failed`/`unverified` and every stage gets receipts; the
+  receipt key gains PHASE ∈ {midpoint, terminal}; an audit
+  give-up writes a terminal UNVERIFIED close receipt that does
+  not release planning plus exactly one owner release question;
+  cutoff evidence must be as-of timestamped events/snapshots,
+  with merge SHA and original reviewed head recorded separately;
+  machinery blocks are recorded apart from crew errors and never
+  learned as crew failures; and a blocked or dead engineer run
+  must not stop the floor/lead close records being written.)*
 - **D-E. Two sub-items.** (a) A zero-work/skipped sprint closes at
   the canonical close path as missed / zero dispatched, with the
   approved plan's expected orders and the skip/control reason,
@@ -238,6 +370,9 @@ item names the change whose semantics it changes:
   corrected by this change; late merges against already-closed
   sprints append fulfillment records under the new rule from the
   build that lands it.
+- The #697 exports-scan residual (200-file cap, new paths
+  appended after existing ones): a recorded follow-up only (see
+  the Amendment 1 follow-ups above); no fix is in this batch.
 - The Phase B mandate (crew-lead-loop tasks 4–28): untouched. A
   merge ruling under D-A is a ruling on an escalated PR, not a
   mandate auto-approval, and grants no standing authority.
