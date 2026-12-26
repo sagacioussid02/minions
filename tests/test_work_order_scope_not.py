@@ -376,6 +376,92 @@ def test_api_diff_builder_sees_a_renamed_export_as_removed() -> None:
     assert "src/tally.py: KeepMe" in diff.verified
 
 
+def test_api_diff_builder_sees_a_rename_out_of_source_as_removed() -> None:
+    # Regression (Claude re-check 1271d311): a source file renamed to a
+    # non-source path never reached the guard when the filter looked
+    # only at the destination — every export it held disappeared with
+    # no API finding. A pure rename (content byte-identical at the
+    # destination) must still count its exports as removed.
+    class _RenamedOut(_DiffGH):
+        def __init__(self) -> None:
+            super().__init__()
+            self.contents[("docs/tally.py.txt", "abc")] = _BASE_PY
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "docs/tally.py.txt",
+                    "previous_filename": "src/tally.py",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["docs/tally.py.txt", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedOut())(_rec())
+    assert diff is not None
+    assert "src/tally.py: NetBalances" in diff.removed
+    assert "src/tally.py: KeepMe" in diff.removed
+
+
+def test_api_diff_builder_rename_between_source_paths_still_works() -> None:
+    # Control: a rename from one source path to another keeps the
+    # normal path — base read at the old path, head at the new one.
+    class _RenamedWithin(_DiffGH):
+        def __init__(self) -> None:
+            super().__init__()
+            self.contents[("src/totals.py", "abc")] = _HEAD_PY
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "src/totals.py",
+                    "previous_filename": "src/tally.py",
+                    "status": "renamed",
+                    "additions": 2,
+                    "deletions": 2,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["src/totals.py", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedWithin())(_rec())
+    assert diff is not None
+    assert "src/totals.py: NetBalances" in diff.removed
+    assert "src/totals.py: KeepMe" in diff.verified
+
+
+def test_api_diff_builder_non_source_rename_produces_no_finding() -> None:
+    # Control: a rename touching no source path on either side is not
+    # a source change at all.
+    class _RenamedDocs(_DiffGH):
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "docs/guide.md",
+                    "previous_filename": "docs/old-guide.md",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["docs/guide.md", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedDocs())(_rec())
+    assert diff is not None
+    assert diff.removed == []
+    assert diff.checked is False
+
+
 def test_api_diff_builder_without_a_pr_number_is_none() -> None:
     rec = _rec()
     rec.pr_number = None

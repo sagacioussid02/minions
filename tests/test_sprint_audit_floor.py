@@ -207,6 +207,44 @@ def test_zero_check_order_does_not_count_as_checks_passed() -> None:
     assert work_order_checks_pass(task(d, 8), None) is True
 
 
+def test_sentry_incident_task_keeps_legacy_floor_treatment_pin() -> None:
+    # DELIBERATE PIN (Claude re-check 16b4715d — do not "fix" casually):
+    # src/minions/sentry/incidents.py builds its Task WITHOUT a
+    # payload["work_order"] key (payload carries only the incident
+    # fields below), so in the floor computation it keeps the legacy
+    # "nothing to fail" treatment — work_order_checks_pass returns
+    # True — that #663 deliberately ended for stamped (work-order)
+    # tasks. This test pins that current behavior exactly as the
+    # incident task is shaped today; if incidents.py starts stamping
+    # a work order, or the floor's no-work-order branch changes, this
+    # pin is supposed to trip so the change is made deliberately.
+    d = decision(2)
+    incident_task = Task(
+        decision_id=d.id,
+        project=d.project,
+        category="bug",
+        title="Site Sentry: /health failing",
+        description="Site Sentry incident: /health returns 500, expected 200.",
+        acceptance_criteria="The /health check passes on the production URL.",
+        owner_role="engineer",
+        estimated_effort="s",
+        status="queued",
+        payload={
+            "site_incident_id": "11111111-2222-3333-4444-555555555555",
+            "check_path": "/health",
+            "url": "https://example.com",
+        },
+    )  # fmt: skip
+    assert "work_order" not in incident_task.payload
+    # Legacy outcome at the signal: nothing to fail counts as passing.
+    assert work_order_checks_pass(incident_task, None) is True
+    # And through the floor computation: its PR counts as crew-ready.
+    pr = SprintPR(7, False, CODE, str(incident_task.id))
+    sig = ready_signals(checks_pass=work_order_checks_pass(incident_task, None))
+    r = compute([incident_task], [pr], {7: sig})
+    assert r.crew_ready == 1
+
+
 def test_sweep_merged_counts_only_with_checks_passed_then_removed_on_post_merge_failure() -> None:
     # End to end through evaluate_floors: the run record is the signal
     # source for both the PR-time outcome and the post-merge failure.
