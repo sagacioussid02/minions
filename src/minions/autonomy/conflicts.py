@@ -27,11 +27,40 @@ from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import max_risk, not_violations, risk_floor, scope_mismatch
 from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.models.decision import Decision, DecisionStatus
 from minions.settings.derive import ConsentRead
 
 logger = logging.getLogger(__name__)
 
 ACTION = "conflict_resolution"
+CONFLICT_DECISION_ROLE = "conflict_resolution"
+
+
+def conflict_resolution_pending(
+    decisions: Sequence[Decision], *, project: str, pr_number: int | None
+) -> bool:
+    """A conflict-resolution decision for this PR is already queued.
+
+    Decision-level dedupe (in the spirit of
+    ``fix_decision._existing_fix_decision``): the per-record
+    ``conflict_blocked_key`` only stamps the record that queued, and each
+    executed resolution spawns a fresh record born with the key unset —
+    so without this check every hourly pass mints another "Resolve the
+    merge conflict" decision for the same PR while one is still
+    pending/approved. Once that decision has executed, this returns
+    False and a still-dirty PR may queue again.
+    """
+    if pr_number is None:
+        return False
+    for d in decisions:
+        if d.project != project or d.proposer_role != CONFLICT_DECISION_ROLE:
+            continue
+        if d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED):
+            continue
+        extras = getattr(d, "model_extra", None) or {}
+        if extras.get("existing_pr_number") == pr_number:
+            return True
+    return False
 
 
 def decide(
@@ -83,6 +112,9 @@ def handle_conflicts(
     api_diff: Callable[[EngineerRunRecord], Any | None] = lambda _r: None,
     operator_commits: Callable[[Any, str], bool | None],
     queue_resolution: Callable[[EngineerRunRecord, str], Any],
+    # Decision-level dedupe: True when a conflict-resolution decision for
+    # this record's PR is already pending/approved (unexecuted).
+    resolution_pending: Callable[[EngineerRunRecord], bool] = lambda _r: False,
     save: Callable[[EngineerRunRecord], Any],
     record_activity: Callable[[ActivityEntry], None],
     notify: Callable[[str, str], None],
@@ -139,7 +171,8 @@ def handle_conflicts(
                 frozen=frozen(rec.project),
                 owner_commits=owner_commits,
             )
-            if outcome == "resolve":
+            already_queued = outcome == "resolve" and resolution_pending(rec)
+            if outcome == "resolve" and not already_queued:
                 queue_resolution(rec, risk)
             rec.conflict_blocked_key = key
             save(rec)
@@ -175,7 +208,7 @@ def handle_conflicts(
                 )
             )
             counts[outcome] += 1
-            if outcome == "resolve":
+            if outcome == "resolve" and not already_queued:
                 try:
                     notify(
                         f"[minions] The crew is resolving a conflict on PR #{rec.pr_number}",
