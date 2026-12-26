@@ -105,7 +105,7 @@ def build_close_deps(
     from minions.runs.api import resolve_tenant
     from minions.scheduled import execute_approved as ea
     from minions.sprint_audit.close import audit_closed_sprints, gave_up
-    from minions.sprint_audit.floor import floor_result_from_entry
+    from minions.sprint_audit.lead import floor_result_from_entry
     from minions.sprint_audit.store_factory import make_sprint_audit_store
     from minions.sprints.window import SprintWindow, effective_cadence_hours, sprint_window
 
