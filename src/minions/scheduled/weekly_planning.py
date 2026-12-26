@@ -749,6 +749,83 @@ def run_weekly_planning(
                     **(decision.__pydantic_extra__ or {}),
                     "planner_version": PLANNER_VERSION,
                 }
+                # PR-C item 5: a plan whose predecessor has no VERIFIED
+                # terminal receipt is stamped "prior close unverified"
+                # on the plan AND the decision record — never
+                # indistinguishable from a first sprint. Records only;
+                # a read failure stamps nothing and blocks nothing.
+                if decision.structured_plan is not None:
+                    with suppress(Exception):
+                        from minions.questions import make_question_store as _mqs
+                        from minions.scheduled.sprint_close import make_close_stores
+                        from minions.sprint_audit.gate_release import (
+                            PlanningFacts,
+                            may_plan_next,
+                            stamp_prior_close,
+                        )
+
+                        _pred = None
+                        for _d in store.list_all():
+                            if (
+                                _d.project == manifest.name
+                                and isinstance(_d.sprint_number, int)
+                                and sprint_number is not None
+                                and _d.sprint_number < sprint_number
+                                and getattr(_d.status, "value", _d.status)
+                                in ("approved", "executed")
+                                and (_pred is None or _d.sprint_number > _pred.sprint_number)
+                            ):
+                                _pred = _d
+                        if _pred is not None:
+                            _terminal = make_close_stores()[2].terminal_for(
+                                tenant_id=manifest.tenant_id or "",
+                                project=manifest.name,
+                                decision_id=str(_pred.id),
+                            )
+                            _tenant = resolve_tenant(_pred.tenant_id)
+                            _audit = (
+                                sprint_audit_store is not None
+                                and _tenant is not None
+                                and sprint_audit_store.for_decision(_tenant, str(_pred.id))
+                                is not None
+                            )
+                            _lead_id = (
+                                close_evidence.terminal_receipt_id
+                                if close_evidence is not None
+                                and close_evidence.decision_id == str(_pred.id)
+                                else None
+                            )
+                            _qs = _mqs(
+                                Path(__file__).resolve().parents[3]
+                                / "data"
+                                / "local"
+                                / "questions.json"
+                            ).list_all()
+                            from minions.sprint_audit.gate_release import (
+                                owner_answer_releases as _oar,
+                            )
+
+                            _verdict = may_plan_next(
+                                PlanningFacts(
+                                    tenant_id=manifest.tenant_id or "",
+                                    project=manifest.name,
+                                    predecessor=_pred,
+                                    in_flight=False,
+                                    terminal=_terminal,
+                                    audit_exists=bool(_audit),
+                                    lead_receipt_id=_lead_id,
+                                    owner_released=_oar(_qs, _pred.id),
+                                )
+                            )
+                            decision.structured_plan = stamp_prior_close(
+                                decision.structured_plan, _verdict
+                            )
+                            if _verdict.stamp is not None:
+                                decision.__pydantic_extra__ = {
+                                    **(decision.__pydantic_extra__ or {}),
+                                    "prior_close_unverified": True,
+                                    "prior_close_stamp": _verdict.stamp,
+                                }
             except PlanningNothingGroundedError as nothing:
                 if plan_run is not None:
                     plan_run.fail(

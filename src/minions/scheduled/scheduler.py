@@ -160,6 +160,13 @@ class ProjectInput:
     launch_brief_ready: bool = False
     # Dedicated close pass (D-D1): this project's due close visits.
     close_due: tuple[SprintCloseDue, ...] = ()
+    # Planning gate release (PR-C, D-C1): the in-flight predecessor has
+    # a COMMITTED, LINKED terminal receipt (floor + audit + lead), or
+    # the owner released planning over its unverified close. Read by
+    # load_scheduler_inputs from stored records only; both default
+    # False, which is exactly the pre-PR-C behavior.
+    prior_close_verified: bool = False
+    prior_owner_released: bool = False
 
 
 @dataclass(frozen=True)
@@ -256,7 +263,13 @@ def effective_cadence(p: ProjectInput) -> tuple[int, int]:
 
 
 def planning_blocker(p: ProjectInput) -> str | None:
-    """Why the project must not plan now, or None."""
+    """Why the project must not plan now, or None.
+
+    The in-flight branch delegates to the ONE shared predicate
+    (``sprint_audit/gate_release.may_plan_next``, PR-C): a committed
+    terminal receipt — or the owner's release over an unverified
+    close — releases planning even while an old PR is still open;
+    without one, the pre-existing in-flight block stands verbatim."""
     if p.pending_proposal_sprint is not None:
         return f"waiting on approval of {describe_pending(p.pending_proposal_sprint)}"
     if launch_settings(p) is not None:
@@ -266,6 +279,23 @@ def planning_blocker(p: ProjectInput) -> str | None:
             return f"waiting on Sprint {p.launch_unexecuted_sprint} to start (approved, not run)"
         return None
     if p.in_flight_sprint is not None:
+        from minions.sprint_audit.gate_release import PlanningFacts, may_plan_next
+
+        # planning_blocker is pure over ProjectInput's fields: the
+        # loader already resolved the receipt linkage from stored
+        # records into prior_close_verified / prior_owner_released.
+        verdict = may_plan_next(
+            PlanningFacts(
+                tenant_id=str(p.tenant_id),
+                project=p.project,
+                predecessor_sprint=p.in_flight_sprint,
+                in_flight=True,
+                verified_release=p.prior_close_verified,
+                owner_released=p.prior_owner_released,
+            )
+        )
+        if verdict.allowed:
+            return None
         return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
     return None
 
@@ -1005,6 +1035,76 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
                 continue
 
+    # Planning gate release (PR-C): for each in-flight predecessor,
+    # resolve — from stored records ONLY (no GitHub calls) — whether a
+    # committed, linked terminal receipt releases planning, and
+    # whether the owner released it over an unverified close. Any
+    # read failure leaves both False: the pre-existing in-flight
+    # block, visibly, for that project only.
+    prior_close_verified: dict[tuple[Any, str], bool] = {}
+    prior_owner_released: dict[tuple[Any, str], bool] = {}
+    if in_flight:
+        try:
+            with connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT tenant_id, project, id, sprint_number FROM decisions "
+                    "WHERE status IN ('approved', 'executed') AND sprint_number IS NOT NULL"
+                )
+                pred_ids: dict[tuple[Any, str], str] = {}
+                for tid, proj, did, snum in cur.fetchall():
+                    if in_flight.get((tid, proj)) == snum:
+                        pred_ids[(tid, proj)] = str(did)
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, payload FROM sprint_close_terminal"
+                )
+                terminals = {(r[0], r[1], str(r[2])): r[3] for r in cur.fetchall()}
+                cur.execute("SELECT DISTINCT tenant_id, decision_id FROM sprint_audits")
+                audit_ids = {(str(r[0]), str(r[1])) for r in cur.fetchall()}
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, stage, outcome "
+                    "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
+                )
+                lead_ok: dict[tuple[Any, str, str], bool] = {}
+                for tid, proj, did, stage, outcome in cur.fetchall():
+                    if stage == "lead":
+                        lead_ok[(tid, proj, str(did))] = outcome in (
+                            "evaluated",
+                            "declined",
+                            "added",
+                            "missed",
+                            "unverified",
+                        )
+                cur.execute("SELECT payload FROM questions")
+                qrows = cur.fetchall()
+            from minions.models.question import QuestionRecord
+            from minions.sprint_audit.gate_release import owner_answer_releases
+
+            questions: list[QuestionRecord] = []
+            for (payload,) in qrows:
+                try:
+                    data = payload if isinstance(payload, dict) else json.loads(payload)
+                    questions.append(QuestionRecord.model_validate(data))
+                except Exception:  # noqa: BLE001 - one bad row releases nothing
+                    continue
+            for key, did in pred_ids.items():
+                payload = terminals.get((key[0], key[1], did))
+                data = (
+                    payload
+                    if isinstance(payload, dict)
+                    else (json.loads(payload) if payload else {})
+                )
+                verified = bool(
+                    data.get("kind") == "floor"
+                    and data.get("releases_planning") is True
+                    and (str(key[0]), did) in audit_ids
+                    and lead_ok.get((key[0], key[1], did)) is True
+                )
+                prior_close_verified[key] = verified
+                prior_owner_released[key] = owner_answer_releases(questions, did)
+        except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
+            prior_close_verified = {}
+            prior_owner_released = {}
+
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
     store = settings_store
@@ -1045,6 +1145,8 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 has_dossier=(tenant_id, name) in with_dossier,
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
                 ever_proposed=(tenant_id, name) in ever_proposed,
+                prior_close_verified=prior_close_verified.get((tenant_id, name), False),
+                prior_owner_released=prior_owner_released.get((tenant_id, name), False),
                 launch_brief_ready=has_saved_brief(raw),
                 close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
             )
