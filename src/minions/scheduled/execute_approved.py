@@ -1582,6 +1582,11 @@ def _audit_sprints(
         return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
 
     def window_for(d: Decision) -> SprintWindow | None:
+        from minions.sprint_audit.close_pass import frozen_window
+
+        frozen = frozen_window(d)
+        if frozen is not None:
+            return frozen
         manifest = manifests_by_key.get((d.tenant_id, d.project))
         if manifest is None:
             return None
@@ -1590,11 +1595,53 @@ def _audit_sprints(
             effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
         )
 
+    # Single writer (clean-sprint-unblock D-D2): the close sections below
+    # run only for sprints whose ONE close claim this sweep acquires;
+    # a sprint whose claim is held (by the dedicated close pass or
+    # another sweep) is skipped VISIBLY, never written concurrently.
+    from datetime import UTC as _UTC
+    from datetime import datetime as _datetime
+
+    from minions.scheduled.sprint_close import FilteredStore, make_close_stores
+
+    _receipts, _claims, _terminal = make_close_stores()
+    _holder = f"execute_approved:{__import__('os').getpid()}"
+    _now = _datetime.now(tz=_UTC)
+    claimed: list[Decision] = []
+    held_claims: list[Any] = []
+    for _d in store.list_all():
+        if not isinstance(_d.sprint_number, int) or _d.status not in (
+            DecisionStatus.APPROVED,
+            DecisionStatus.EXECUTED,
+        ):
+            claimed.append(_d)  # not a close candidate; the stages ignore it
+            continue
+        _w = window_for(_d)
+        _claim = _claims.acquire(
+            tenant_id=_d.tenant_id or "",
+            project=_d.project,
+            decision_id=str(_d.id),
+            window_start=_w.start if _w is not None else _d.created_at,
+            holder=_holder,
+            now=_now,
+        )
+        if _claim is None:
+            logger.warning(
+                "close claim held for sprint %s (%s); execute_approved close sections skip it",
+                _d.sprint_number,
+                _d.id,
+            )
+            continue
+        _claims.mark_touched(_claim)
+        held_claims.append(_claim)
+        claimed.append(_d)
+    close_store = FilteredStore(store, claimed)
+
     try:
         audit_store = make_sprint_audit_store()
         count = len(
             audit_closed_sprints(
-                decisions=store.list_all(),
+                decisions=claimed,
                 tasks_for=tasks_for,
                 github_for=github_for,
                 audit_store=audit_store,
@@ -1606,7 +1653,7 @@ def _audit_sprints(
         )
         with suppress(Exception):
             _evaluate_sprint_floors(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 engineer_runs_store=engineer_runs_store,
                 manifests_by_key=manifests_by_key,
@@ -1617,7 +1664,7 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _replan_blocked_orders(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 manifests_by_key=manifests_by_key,
                 github_for=github_for,
@@ -1626,7 +1673,7 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _steer_in_window_sprints(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 manifests_by_key=manifests_by_key,
                 github_for=github_for,
@@ -1636,19 +1683,22 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _learn_from_closed_sprints(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 audit_store=audit_store,
             )
         with suppress(Exception):
             _evaluate_sprint_leads(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 tasks_for=tasks_for,
                 audit_store=audit_store,
             )
         return count
     finally:
+        for _claim in held_claims:
+            with suppress(Exception):
+                _claims.release(_claim)
         for c in clients.values():
             if c is not None:
                 with suppress(Exception):
@@ -1721,7 +1771,16 @@ def _evaluate_sprint_floors(
         tenant = resolve_tenant(d.tenant_id)
         return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
 
+    from minions.scheduled.sprint_close import make_close_stores
+
+    _t_terminal = make_close_stores()[2]
     results = evaluate_floors(
+        has_terminal_receipt=lambda d: (
+            _t_terminal.terminal_for(
+                tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+            )
+            is not None
+        ),
         decisions=store.list_all(),
         tasks_for=tasks_for,
         github_for=github_for,
@@ -2081,8 +2140,13 @@ def _learn_from_closed_sprints(
         tasks = list(task_store.list_by_decision(d.id))
         if not tasks:
             continue
+        # A11 / D-D8: machinery-blocked orders are recorded apart (on the
+        # close report), never learned as crew failures.
+        from minions.sprint_audit.close_pass import is_machinery_block
+
+        learnable = [t for t in tasks if not (t.status == "blocked" and is_machinery_block(t))]
         with suppress(Exception):
-            write_sprint_close_learnings(project=d.project, tasks=tasks, store=learning_store)
+            write_sprint_close_learnings(project=d.project, tasks=learnable, store=learning_store)
             apply_sprint_review_thumbs(
                 project=d.project,
                 questions=[q for q in questions if q.project == d.project],

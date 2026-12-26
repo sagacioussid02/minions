@@ -572,6 +572,19 @@ def make_proposal_check_handler(*, check: Callable[[UUID], str]) -> Handler:
     return handle
 
 
+def make_sprint_close_handler(*, run: Callable[[Job], str]) -> Handler:
+    """Run one dedicated close-pass visit (clean-sprint-unblock D-D).
+
+    The job's payload names the decision and the visit (midpoint / end /
+    grace). A close failure is the pass's own failure receipt, not a job
+    failure: the handler returns the pass's summary line."""
+
+    def handle(job: Job) -> str | None:
+        return run(job)
+
+    return handle
+
+
 def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
     """Sync the tenant's PR states. Any per-PR error fails the job (#233).
 
