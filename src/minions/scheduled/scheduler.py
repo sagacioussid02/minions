@@ -842,6 +842,23 @@ def _saved_cadence_override(
     return getattr(settings, "planning_cadence_hours", None)
 
 
+def closed_close_sprints(
+    terminal_rows: Iterable[tuple[Any, ...]],
+    lead_outcomes: dict[tuple[Any, str, str], str],
+) -> set[tuple[Any, str, str]]:
+    """Sprints whose close is finished: a terminal receipt, and for a
+    floor receipt a satisfied terminal lead stage too. An unverified
+    terminal close ends the chain on its own (it releases nothing)."""
+    from minions.sprint_audit.close_pass import SATISFYING_OUTCOMES
+
+    out: set[tuple[Any, str, str]] = set()
+    for tid, proj, did, kind in terminal_rows:
+        key = (tid, proj, str(did))
+        if kind != "floor" or lead_outcomes.get(key) in SATISFYING_OUTCOMES:
+            out.add(key)
+    return out
+
+
 def finished_close_keys(rows: Iterable[tuple[str, datetime]], now: datetime) -> set[str]:
     """The close visits that count as done, from (dedupe_key, last
     finished_at) rows of finished sprint_close jobs.
@@ -1077,8 +1094,22 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             )
             finished_keys = finished_close_keys(cur.fetchall(), datetime.now(tz=UTC))
             try:
-                cur.execute("SELECT tenant_id, project, decision_id FROM sprint_close_terminal")
-                closed_sprints = {(r[0], r[1], str(r[2])) for r in cur.fetchall()}
+                # A sprint is done once its terminal receipt is written AND
+                # its close chain finished: the floor stage writes the
+                # terminal receipt, so a later stage that failed (the lead,
+                # which planning release waits on) must still be visited.
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, kind FROM sprint_close_terminal"
+                )
+                terminal_rows = cur.fetchall()
+                cur.execute(
+                    "SELECT DISTINCT ON (tenant_id, project, decision_id) "
+                    "tenant_id, project, decision_id, outcome FROM sprint_close_receipts "
+                    "WHERE phase = 'terminal' AND stage = 'lead' "
+                    "ORDER BY tenant_id, project, decision_id, seq DESC"
+                )
+                lead_outcomes = {(r[0], r[1], str(r[2])): r[3] for r in cur.fetchall()}
+                closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
             except Exception:  # noqa: BLE001 - table lands with migration 0058
                 closed_sprints = set()
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler

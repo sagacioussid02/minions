@@ -1276,11 +1276,30 @@ def run_close_visit(
     phase_hint: Phase = "midpoint" if visit == "midpoint" else "terminal"
 
     def has_terminal(d: Decision) -> bool:
-        return (
-            deps.terminal.terminal_for(
-                tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+        """Closed: a terminal receipt, and for a floor receipt a satisfied
+        terminal lead stage. The floor stage writes the terminal receipt,
+        so a later stage that failed is resumed on the next visit instead
+        of being dropped with the sprint (planning release waits on the
+        lead stage)."""
+        receipt = deps.terminal.terminal_for(
+            tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+        )
+        if receipt is None:
+            return False
+        if receipt.kind != "floor":
+            return True
+        window = window_for(d)
+        if window is None:
+            return True
+        return receipt_satisfies(
+            deps.receipts.latest(
+                tenant_id=d.tenant_id or "",
+                project=d.project,
+                decision_id=str(d.id),
+                window_start=window.start,
+                phase="terminal",
+                stage="lead",
             )
-            is not None
         )
 
     candidates = eligible_candidates(decisions, has_terminal=has_terminal, per_visit=deps.per_visit)

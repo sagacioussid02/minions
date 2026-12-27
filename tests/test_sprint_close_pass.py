@@ -789,3 +789,43 @@ def test_legacy_backfill_marks_unknown_and_files_one_question() -> None:
         now=WINDOW.end + timedelta(days=2),
     )
     assert len(saved) == 1
+
+
+# ---- a stage that fails after the terminal receipt is resumed (Dec 27) --------
+
+
+def _floor_receipt(ctx: cp.CloseContext) -> cp.TerminalReceipt:
+    d = ctx.decision
+    return cp.TerminalReceipt(
+        id=f"term-{d.id}", tenant_id=d.tenant_id or "", project=d.project,
+        decision_id=str(d.id), sprint_number=d.sprint_number, cutoff=ctx.window.end,
+    )  # fmt: skip
+
+
+def test_a_stage_failing_after_the_terminal_receipt_resumes_next_visit() -> None:
+    calls: dict[str, int] = {}
+    deps = deps_for(
+        stages=counting_stages(calls, fail_at="steer"), terminal_receipt_for=_floor_receipt
+    )
+    d = decision(1)
+    first = visit(deps, [d], "end", WINDOW.end + timedelta(minutes=1))
+    assert first.terminal_written  # the floor stage wrote it
+    assert "lead" not in calls  # the chain stopped at steer
+    # The stage is fixed; the grace visit still sees this sprint and
+    # resumes at steer, without rerunning audit or floor.
+    deps.stages["steer"] = counting_stages(calls)["steer"]
+    second = visit(deps, [d], "grace", WINDOW.end + timedelta(minutes=40))
+    assert second.visited == [str(d.id)]
+    assert calls["audit"] == 1 and calls["floor"] == 1
+    assert calls["lead"] == 1
+    # Once the lead stage is satisfied the sprint is closed for good.
+    third = visit(deps, [d], "grace", WINDOW.end + timedelta(hours=2))
+    assert third.visited == []
+
+
+def test_closed_close_sprints_waits_for_the_lead_stage() -> None:
+    from minions.scheduled.scheduler import closed_close_sprints
+
+    rows = [(T, "demo", "d1", "floor"), (T, "demo", "d2", "floor"), (T, "demo", "d3", "unverified")]
+    leads = {(T, "demo", "d1"): "evaluated", (T, "demo", "d2"): "failed"}
+    assert closed_close_sprints(rows, leads) == {(T, "demo", "d1"), (T, "demo", "d3")}
