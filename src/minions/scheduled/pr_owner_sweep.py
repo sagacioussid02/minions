@@ -390,6 +390,7 @@ def _process_one(
                 )
                 if not dry_run:
                     record.escalated_question_id = question_id
+                    record.owner_must_merge_escalation_id = question_id  # PR-A3: hold provenance
                     with suppress(Exception):
                         engineer_runs_store.update(record)
                 return OwnerSweepOutcome(
@@ -549,6 +550,9 @@ def _process_one(
                     )
                     if not dry_run:
                         record.escalated_question_id = question_id
+                        record.owner_must_merge_escalation_id = (
+                            question_id  # PR-A3: hold provenance
+                        )
                         with suppress(Exception):
                             engineer_runs_store.update(record)
                     _release_lease()
@@ -725,6 +729,7 @@ def _resolve_conflict(
         body += "\n\n" + analysis.render()
     if update.resolved_files:
         record.owner_must_merge = True
+        record.owner_must_merge_escalation_id = None  # PR-A3: a conflict hold, not the escalation's
         engineer_runs_store.update(record)
         files = "\n".join(f"- `{f}`" for f in update.resolved_files)
         body += f"\n\nBoth sides had changed these, so please look them over and merge it yourself:\n{files}"

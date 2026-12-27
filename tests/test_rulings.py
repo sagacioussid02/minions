@@ -407,10 +407,18 @@ def _merge_settings(merge: str = "crew_low_medium", consent: bool = True) -> Any
 
 
 def _merge_question(**kw: Any) -> QuestionRecord:
+    # PR-A3: a merge ruling binds to the question's canonical PR identity
+    # (repo + number across its stored facts) — the fixture question is
+    # bound to the record's PR, duetclaude/wordtally#5.
+    url = "https://github.com/duetclaude/wordtally/pull/5"
     fields: dict[str, Any] = {
         "decision": "Merge the PR as it is",
         "pr_action": "merge",
         "risk": "low",
+        "related_pr_url": url,
+        "related_pr_repo": "duetclaude/wordtally",
+        "related_pr_number": 5,
+        "blocks": f"pr:{url}",
     }
     fields.update(kw)
     return _question(QuestionStatus.DECIDED, **fields)
@@ -444,6 +452,7 @@ def test_typed_merge_ruling_applies_and_routes_without_merging(tmp_path: Path) -
     runs, questions, rec = _setup(
         tmp_path, q, escalated_at_head="aaa1111", rounds_granted_by_crew=1,
         owner_must_merge=True, merge_blocked_reason="escalated",
+        owner_must_merge_escalation_id=str(q.id),  # PR-A3: escalation-owned hold
     )  # fmt: skip
     gh = _MergeGH("aaa1111")
 
@@ -596,7 +605,8 @@ def test_consent_revoked_after_a_merge_ruling_files_one_merge_ask(
 
 
 def test_merge_ruling_scoped_to_another_pr_is_reasked(tmp_path: Path) -> None:
-    q = _merge_question(related_pr_number=9)
+    url9 = "https://github.com/duetclaude/wordtally/pull/9"
+    q = _merge_question(related_pr_number=9, related_pr_url=url9, blocks=f"pr:{url9}")
     runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _MergeGH("aaa1111")
 
@@ -606,3 +616,138 @@ def test_merge_ruling_scoped_to_another_pr_is_reasked(tmp_path: Path) -> None:
     back = questions.get(q.id)
     assert back is not None and back.status is QuestionStatus.ASKED
     assert "#9" in (back.recommendation or "")
+
+
+# ---- clean-sprint-unblock PR-A3: canonical scope + hold provenance ------------
+
+
+def test_merge_ruling_for_another_repo_same_number_is_denied(tmp_path: Path) -> None:
+    """PR-A3 (Dot's re-probe): number-only scope routed another repo's
+    ruling onto the local PR #5. The canonical identity includes the
+    repo: other/repo#5 does not apply to duetclaude/wordtally#5, and the
+    denial names both repos."""
+    url = "https://github.com/other/repo/pull/5"
+    q = _merge_question(related_pr_url=url, related_pr_repo="other/repo", blocks=f"pr:{url}")
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert out[0].status == "reasked" and out[0].action == "merge" and gh.merged == []
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.escalated_question_id == str(q.id)  # not applied
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ASKED
+    assert "other/repo" in (back.recommendation or "")
+    assert "duetclaude/wordtally" in (back.recommendation or "")
+
+
+def test_merge_ruling_with_contradictory_pr_identity_is_denied(tmp_path: Path) -> None:
+    """PR-A3: the stored fields disagree (parsed number 5, URL number 9):
+    denied at apply with the contradiction named — never silently
+    resolved by picking one field."""
+    q = _merge_question(
+        related_pr_url="https://github.com/duetclaude/wordtally/pull/9",
+        blocks="pr:https://github.com/duetclaude/wordtally/pull/9",
+    )
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert out[0].status == "reasked" and gh.merged == []
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.escalated_question_id == str(q.id)
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ASKED
+    reason = back.recommendation or ""
+    assert "#5" in reason and "#9" in reason
+
+
+def test_merge_ruling_with_no_pr_scope_does_not_apply_or_loop(tmp_path: Path) -> None:
+    """PR-A3: absent scope (no PR identity on the question) → the merge
+    ruling does NOT apply. Like the consent denial it clears the
+    escalation without routing and falls back to the owner's ordinary
+    path — no re-ask, so it cannot loop on every sweep."""
+    q = _merge_question(
+        related_pr_url=None, related_pr_repo=None, related_pr_number=None, blocks=None
+    )
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head="aaa1111",
+        owner_must_merge=True, review_status="crew_approved",
+    )  # fmt: skip
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert out[0].status == "waiting" and out[0].action == "merge"
+    assert "no PR" in out[0].reason and gh.merged == [] and gh.comments == []
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.escalated_question_id is None  # cleared, not stranded
+    assert after.ruling_applied_question_id == str(q.id)
+    assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
+    assert after.review_status == "crew_approved" and after.owner_must_merge is True  # NOT routed
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.DECIDED  # never re-asked
+    assert _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings()) == []
+
+
+def test_routed_merge_preserves_an_independent_owner_hold(tmp_path: Path) -> None:
+    """PR-A3 pin: a valid bound typed merge routes (escalation cleared,
+    review re-entered) but an independent owner hold — set for an
+    uncertain merge outcome, with no escalation provenance — and its
+    reason SURVIVE, as does another holder's repair lease."""
+    q = _merge_question()
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head="aaa1111",
+        owner_must_merge=True,
+        merge_blocked_reason="merge response lost; outcome unproven",
+        repair_lease_holder="another-holder",
+    )  # fmt: skip
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
+
+    assert [o.status for o in out] == ["applied"] and out[0].action == "merge"
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.escalated_question_id is None and after.review_status == "not_started"
+    assert after.owner_must_merge is True
+    assert after.merge_blocked_reason == "merge response lost; outcome unproven"
+    assert after.repair_lease_holder == "another-holder"
+    assert gh.merged == []
+
+
+def test_consent_cleared_pr_not_merge_ready_names_the_failed_prerequisite(
+    tmp_path: Path,
+) -> None:
+    """PR-A3 Fix 4: after a consent denial clears the escalation, the
+    ordinary merge-ask surface on a PR that is NOT independently
+    merge-ready files no misleading "ready" ask and records the precise
+    failed prerequisite on the run record."""
+    from types import SimpleNamespace
+
+    from minions.autonomy.gates import Gate
+    from minions.questions.merge_ask import MERGE_ASK, surface_merge_ask
+
+    q = _merge_question(risk="medium")
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _MergeGH("aaa1111")
+    out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings(consent=False))
+    assert out[0].status == "waiting"  # consent-cleared, ordinary path owns it
+
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.escalated_question_id is None
+    verdict = SimpleNamespace(
+        gates=[
+            Gate("ci", False, "checks failing"),
+            Gate("reviewers_on_sha", True, "ok"),
+            Gate("secret_scan", True, "ok"),
+        ]
+    )
+    pr = SimpleNamespace(head_sha="aaa1111", title="Fix the tally")
+    assert surface_merge_ask(after, pr, verdict, store=questions, now=T0) is None
+    assert after.merge_blocked_reason is not None
+    assert "ci" in after.merge_blocked_reason and "checks failing" in after.merge_blocked_reason
+    assert [x for x in questions.list_all() if x.kind == MERGE_ASK] == []

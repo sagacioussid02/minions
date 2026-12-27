@@ -455,6 +455,9 @@ def _escalate(
             )
     if questions_store is not None:
         record.escalated_question_id = str(question.id)
+        # PR-A3: this escalation owns any owner-merge hold standing
+        # under it until an independent setter clears this marker.
+        record.owner_must_merge_escalation_id = str(question.id)
     return str(question.id)
 
 

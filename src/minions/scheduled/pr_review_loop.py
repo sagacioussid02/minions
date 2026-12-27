@@ -1251,6 +1251,9 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            record.owner_must_merge_escalation_id = (
+                                question_id  # PR-A3: hold provenance
+                            )
                         record.merge_blocked_reason = (
                             f"review_round cap of {MAX_REVIEW_ROUNDS_PER_PR} exceeded; "
                             "operator must intervene"
@@ -1289,6 +1292,9 @@ def run_pr_review_loop(
                     if not permit.allowed:
                         # The settings say the owner merges this one: hand it over.
                         record.owner_must_merge = True
+                        record.owner_must_merge_escalation_id = (
+                            None  # PR-A3: a permit hold, not the escalation's
+                        )
                         record.merge_blocked_reason = permit.reason
                         record.merge_refused_by = permit.setting
                         if not dry_run and record.human_handoff_posted_at is None:

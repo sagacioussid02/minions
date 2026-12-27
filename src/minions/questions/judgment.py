@@ -68,7 +68,7 @@ RISK_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
 # is bound to; approving a decision, proposal or sprint is owner-only
 # always, whatever PR the question happens to reference.
 _GATE_ACTIONS = re.compile(
-    r"\b(?:merge|merging|merged|approve|approving|approved)\b[^.\n]{0,40}"
+    r"\b(?:merge|merging|merged|approve|approving|approved|authorize|authorizing|authorized)\b[^.\n]{0,40}"
     r"\b(?:pr|pull request|decision|proposal|sprint|it|this|the change)\b"
     r"|\bauto[- ]?merge\b",
     re.IGNORECASE,
@@ -80,14 +80,14 @@ _MERGE_ACTIONS = re.compile(
     re.IGNORECASE,
 )
 _APPROVE_ACTIONS = re.compile(
-    r"\b(?:approve|approving|approved)\b[^.\n]{0,40}"
+    r"\b(?:approve|approving|approved|authorize|authorizing|authorized)\b[^.\n]{0,40}"
     r"\b(?:pr|pull request|decision|proposal|sprint|it|this|the change)\b",
     re.IGNORECASE,
 )
 # "close it without merging", "do not approve": refusals, not actions.
 _NEGATED = re.compile(
     r"\b(?:without|not|never|no|don't|do not|instead of|rather than)\s+"
-    r"(?:auto[- ]?)?(?:merg|approv)\w*",
+    r"(?:auto[- ]?)?(?:merg|approv|authori[sz])\w*",
     re.IGNORECASE,
 )
 
@@ -182,11 +182,22 @@ def _gate_stop_reason(
     An approval is owner-only always — no PR reference, no saved consent
     and no typed ``pr_action`` clears it. A merge clears only through
     ``_permit_allows_merge`` (typed merge action on the exact bound PR,
-    permit allowing at ``risk``)."""
+    permit allowing at ``risk``).
+
+    The typed action is the authority surface, not the prose (PR-A3):
+    whenever the proposal carries a typed ``pr_action="merge"``, the
+    permit is consulted whatever the decision prose says — neutral
+    wording ("send this back through the review path") cannot route a
+    merge past the permit, the binding or the consent by staying vague.
+    Approval-kind intent in the prose ("authorize the next sprint
+    proposal") stays owner-only even alongside a typed merge."""
     kinds = gate_action_kinds(text)
     if "approve" in kinds:
         return _APPROVE_REASON
-    if "merge" in kinds and not _permit_allows_merge(settings_for, q, proposal, risk):
+    typed_merge = proposal is not None and proposal.pr_action == "merge"
+    if (typed_merge or "merge" in kinds) and not _permit_allows_merge(
+        settings_for, q, proposal, risk
+    ):
         return _GATE_REASON
     return None
 
@@ -816,7 +827,14 @@ def hold_cto(
             settings_for=settings_for,
             q=q,
             proposal=step_proposal,
-            risk=max_risk(floor, "medium"),
+            # PR-A3: the permit consult uses the meeting's FINAL judged
+            # risk — the same effective risk hold_meeting computed
+            # (max of the floor, the PO's call and the judge's ruling,
+            # carried on ``meeting.risk``) — not merely the floor
+            # (``q.risk``). A step typed "merge" after a meeting judged
+            # high does not clear a consent cap the judged risk exceeds,
+            # even when the floor alone would pass.
+            risk=max_risk(floor, meeting.risk, "medium"),
         )
         is not None
     ):
