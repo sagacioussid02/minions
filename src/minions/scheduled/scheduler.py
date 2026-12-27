@@ -848,21 +848,51 @@ def _saved_cadence_override(
     return getattr(settings, "planning_cadence_hours", None)
 
 
+def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[str, str, str]:
+    """One sprint's key across tables, as text.
+
+    ``decisions.tenant_id`` is a uuid column, while the close tables
+    (``sprint_close_terminal``, ``sprint_close_receipts``) store it as
+    text, so the driver hands back a UUID from one and a str from the
+    other. Keyed raw, the two never compare equal: no sprint was ever
+    seen as closed (its grace visit reran hourly for good) and no
+    planning release ever matched (Dec 27)."""
+    return (str(tenant_id), project, str(decision_id))
+
+
 def closed_close_sprints(
     terminal_rows: Iterable[tuple[Any, ...]],
     lead_outcomes: dict[tuple[Any, str, str], str],
-) -> set[tuple[Any, str, str]]:
+) -> set[tuple[str, str, str]]:
     """Sprints whose close is finished: a terminal receipt, and for a
     floor receipt a satisfied terminal lead stage too. An unverified
     terminal close ends the chain on its own (it releases nothing)."""
     from minions.sprint_audit.close_pass import SATISFYING_OUTCOMES
 
-    out: set[tuple[Any, str, str]] = set()
+    leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
+    out: set[tuple[str, str, str]] = set()
     for tid, proj, did, kind in terminal_rows:
-        key = (tid, proj, str(did))
-        if kind != "floor" or lead_outcomes.get(key) in SATISFYING_OUTCOMES:
+        key = sprint_key(tid, proj, did)
+        if kind != "floor" or leads.get(key) in SATISFYING_OUTCOMES:
             out.add(key)
     return out
+
+
+def close_releases_planning(payload: object, *, audited: bool, lead_satisfied: bool) -> bool:
+    """Whether a predecessor's stored terminal receipt releases planning:
+    a floor receipt that says so, an audit row, and a satisfied lead."""
+    if isinstance(payload, dict):
+        data: dict[str, Any] = payload
+    elif isinstance(payload, str | bytes) and payload:
+        data = json.loads(payload)
+    else:
+        data = {}
+    return bool(
+        data.get("kind") == "floor"
+        and data.get("releases_planning") is True
+        and audited
+        and lead_satisfied
+    )
 
 
 def finished_close_keys(rows: Iterable[tuple[str, datetime]], now: datetime) -> set[str]:
@@ -903,9 +933,10 @@ def close_dues(
     from minions.sprint_audit.close_pass import due_times as _close_due_times
     from minions.sprints.window import SprintWindow as _SprintWindow
 
+    closed = {sprint_key(*k) for k in closed_sprints}
     out: dict[tuple[Any, str], list[SprintCloseDue]] = {}
     for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
-        if (tid, proj, str(did)) in closed_sprints:
+        if sprint_key(tid, proj, did) in closed:
             continue
         try:
             if fstart and fend:
@@ -1158,17 +1189,17 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 cur.execute(
                     "SELECT tenant_id, project, decision_id, payload FROM sprint_close_terminal"
                 )
-                terminals = {(r[0], r[1], str(r[2])): r[3] for r in cur.fetchall()}
+                terminals = {sprint_key(r[0], r[1], r[2]): r[3] for r in cur.fetchall()}
                 cur.execute("SELECT DISTINCT tenant_id, decision_id FROM sprint_audits")
                 audit_ids = {(str(r[0]), str(r[1])) for r in cur.fetchall()}
                 cur.execute(
                     "SELECT tenant_id, project, decision_id, stage, outcome "
                     "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
                 )
-                lead_ok: dict[tuple[Any, str, str], bool] = {}
+                lead_ok: dict[tuple[str, str, str], bool] = {}
                 for tid, proj, did, stage, outcome in cur.fetchall():
                     if stage == "lead":
-                        lead_ok[(tid, proj, str(did))] = outcome in (
+                        lead_ok[sprint_key(tid, proj, did)] = outcome in (
                             "evaluated",
                             "declined",
                             "added",
@@ -1188,19 +1219,11 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 except Exception:  # noqa: BLE001 - one bad row releases nothing
                     continue
             for key, did in pred_ids.items():
-                payload = terminals.get((key[0], key[1], did))
-                data = (
-                    payload
-                    if isinstance(payload, dict)
-                    else (json.loads(payload) if payload else {})
+                prior_close_verified[key] = close_releases_planning(
+                    terminals.get(sprint_key(key[0], key[1], did)),
+                    audited=(str(key[0]), did) in audit_ids,
+                    lead_satisfied=lead_ok.get(sprint_key(key[0], key[1], did)) is True,
                 )
-                verified = bool(
-                    data.get("kind") == "floor"
-                    and data.get("releases_planning") is True
-                    and (str(key[0]), did) in audit_ids
-                    and lead_ok.get((key[0], key[1], did)) is True
-                )
-                prior_close_verified[key] = verified
                 prior_owner_released[key] = owner_answer_releases(questions, did)
         except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
             prior_close_verified = {}
