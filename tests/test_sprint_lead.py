@@ -458,3 +458,105 @@ def test_a_ruling_on_a_direction_question_is_not_a_sprint_decision() -> None:
         extra_decisions=[lead_decision_for_ruling(question=q)],
     )  # fmt: skip
     assert not any(x.kind == "ruling" for x in snap.decisions)
+
+
+# ---- #712: lead attribution binds on the exact identity chain only -------------
+
+
+def test_cross_project_question_and_run_never_reach_a_sprints_lead_record() -> None:
+    # Dot's fixture probe: sprint A (demo) has a task PR #7; project B
+    # (other) has its own decided question about ITS PR #7 and an
+    # engineer run that applied it. The production caller passes ALL
+    # questions and runs — A's lead record must contain nothing from B.
+    import json
+
+    a = decision(2)
+    b = decision(3, project="other")
+    a_q = _pr_ruling(a)
+    b_q = question(
+        b, project="other", status=QuestionStatus.DECIDED, decided_by="product_owner",
+        decision="Merge it.", pr_action="merge", related_pr_number=7,
+        related_pr_repo="o/other", related_pr_url="https://github.com/o/other/pull/7",
+    )  # fmt: skip
+    b_run = _run(
+        b, 7, project="other", pr_url="https://github.com/o/other/pull/7",
+        escalated_at_head="badhead", ruling_applied_question_id=str(b_q.id),
+        ruling_applied_action="merge",
+    )  # fmt: skip
+    records: list[ActivityEntry] = []
+    out = evaluate_leads(
+        decisions=[a],
+        tasks_for=lambda _d: [task(a, 7)],
+        floor_for=lambda _d: floor(),
+        questions=[a_q, b_q],
+        is_closed=lambda _d, _t: False,
+        lead_history=lambda _id: [],
+        record=records.append,
+        now=NOW,
+        runs=[b_run],
+    )
+    assert len(out) == 1
+    snap = out[0]
+    rulings = [x for x in snap.decisions if x.kind == "ruling"]
+    assert len(rulings) == 1
+    assert rulings[0].object["question_id"] == str(a_q.id)
+    assert rulings[0].source_records == (f"question:{a_q.id}",)
+    assert rulings[0].object["outcome"] != "applied"
+    blob = json.dumps([x.to_dict() for x in snap.decisions])
+    assert "o/other" not in blob  # no B repo
+    assert "badhead" not in blob  # no B head / applied outcome
+    assert str(b_q.id) not in blob  # no B question / source record
+    assert f"engineer_run:{b.id}" not in blob
+    # Owner touches are scoped to the sprint too: only A's question counts.
+    assert snap.owner_touches["per_pr"] == {"7": 1}
+    assert snap.owner_touches["total"] == 1
+
+
+def test_a_run_whose_applied_action_disagrees_with_the_ruling_is_not_applied() -> None:
+    # A stale same-repo run: its receipt stamps this question as applied
+    # with action "merge", while the question decided "close".
+    d = decision(2)
+    q = _pr_ruling(d)
+    run = _run(d, 7, ruling_applied_question_id=str(q.id), ruling_applied_action="merge")
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q], runs=[run]
+    )
+    ruling = next(x for x in snap.decisions if x.kind == "ruling")
+    assert ruling.object["outcome"] != "applied"
+    assert ruling.object["outcome"] == "unverified"
+    assert "applied_action" not in ruling.object
+
+
+def test_an_orphan_emitted_ruling_is_not_promoted() -> None:
+    from minions.sprint_audit.lead import lead_decision_for_ruling
+
+    d = decision(2)
+    orphan = _pr_ruling(d)  # a ruling whose question is not in scope at all
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[],
+        extra_decisions=[lead_decision_for_ruling(question=orphan)],
+    )  # fmt: skip
+    assert not any(x.kind == "ruling" for x in snap.decisions)
+
+
+def test_missing_evidence_reads_unverified_never_applied() -> None:
+    d = decision(2)
+    q = _pr_ruling(d)
+    # No run at all: nothing evidences the ruling was carried out.
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q]
+    )
+    ruling = next(x for x in snap.decisions if x.kind == "ruling")
+    assert ruling.object["outcome"] == "unverified"
+    # A receipt for this question with no recorded head (revision) is
+    # likewise missing evidence, even when the action agrees.
+    headless = _run(
+        d, 7, escalated_at_head=None,
+        ruling_applied_question_id=str(q.id), ruling_applied_action="close",
+    )  # fmt: skip
+    snap2 = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q],
+        runs=[headless],
+    )  # fmt: skip
+    ruling2 = next(x for x in snap2.decisions if x.kind == "ruling")
+    assert ruling2.object["outcome"] == "unverified"

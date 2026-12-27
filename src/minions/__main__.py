@@ -3431,32 +3431,14 @@ def worker(
 
         def _ask_owner(rec: Any, pr: Any, verdict: Any) -> None:
             # Beta design rule 4: a merge-ready PR left for the owner is a
-            # question the sweep emails, reminds and shows in HQ.
-            from minions.questions.merge_ask import (
-                READY_GATES,
-                changes_requested,
-                ensure_merge_ask,
-                ready_for_owner,
-                withdraw_merge_asks,
-            )
+            # question the sweep emails, reminds and shows in HQ. PR-A3:
+            # the readiness/changes-requested prerequisites live in
+            # ``surface_merge_ask`` — when one fails, no ready ask is
+            # filed and the precise failed prerequisite is recorded on
+            # the run record instead of a generic or silently absent ask.
+            from minions.questions.merge_ask import surface_merge_ask
             from minions.questions.store_factory import make_question_store
 
-            if changes_requested(rec, getattr(pr, "head_sha", None)):
-                withdraw_merge_asks(
-                    rec,
-                    store=make_question_store(QUESTIONS_PATH),
-                    reason="changes were requested on GitHub; the repair answers them first",
-                )
-                return
-            if not ready_for_owner(verdict):
-                gates = {g.name: g for g in verdict.gates}
-                missing = [n for n in sorted(READY_GATES) if n not in gates or not gates[n].passed]
-                withdraw_merge_asks(
-                    rec,
-                    store=make_question_store(QUESTIONS_PATH),
-                    reason=f"the PR is no longer ready to merge ({', '.join(missing)})",
-                )
-                return
             failed = [g for g in verdict.failed if g.name not in ("ci", "reviewers_on_sha")]
             why = failed[0].detail if failed else None
 
@@ -3467,9 +3449,10 @@ def worker(
                 with gh:
                     gh.comment_on_pull_request(number=number, body=body)
 
-            ensure_merge_ask(
+            surface_merge_ask(
                 rec,
                 pr,
+                verdict,
                 store=make_question_store(QUESTIONS_PATH),
                 comment=_comment,
                 why_not_crew=_merge_ask_reason(why),
