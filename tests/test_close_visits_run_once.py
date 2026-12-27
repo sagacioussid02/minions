@@ -47,3 +47,25 @@ def test_a_terminally_closed_sprint_has_no_visits() -> None:
         cadence_by_project={},
     )
     assert dues == {}
+
+
+def test_the_job_key_matches_the_key_finished_visits_are_checked_against() -> None:
+    # AaaG's manifest name differs from its row name (aaag): the job's
+    # dedupe key must use the decision's project, as close_dues does.
+    from minions.jobs.fake import FakeJobStore
+    from minions.jobs.models import JobKind
+    from minions.scheduled.scheduler import ProjectInput, SchedulerInputs, materialize_jobs
+
+    row = (T, "AaaG", D, START, START, START.isoformat(), (START + timedelta(hours=1)).isoformat())
+    dues = close_dues([row], closed_sprints=set(), finished_keys=set(), cadence_by_project={})
+    store = FakeJobStore()
+    inputs = SchedulerInputs(
+        projects=[
+            ProjectInput(
+                tenant_id=T, project="aaag", created_at=START, close_due=tuple(dues[(T, "AaaG")])
+            )
+        ]
+    )
+    materialize_jobs(store, inputs, START)
+    keys = {j.dedupe_key for j in store.all() if j.kind == JobKind.SPRINT_CLOSE}
+    assert keys == {sprint_close_key(T, "AaaG", D, v) for v in ("midpoint", "end", "grace")}
