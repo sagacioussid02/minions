@@ -588,8 +588,12 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                     project=p.project,
                     kind=JobKind.SPRINT_CLOSE,
                     run_at=due.run_at,
+                    # Keyed by the decision's project name, the same name
+                    # close_dues checks finished visits against: a project
+                    # whose manifest name differs from its row (AaaG vs
+                    # aaag) otherwise re-ran every visit on every pass.
                     dedupe_key=sprint_close_key(
-                        due.tenant_id, p.project, due.decision_id, due.visit
+                        due.tenant_id, due.project, due.decision_id, due.visit
                     ),
                     payload={
                         "source": SCHEDULER_SOURCE,
