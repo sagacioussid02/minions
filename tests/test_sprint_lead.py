@@ -372,3 +372,89 @@ def test_judgment_path_emits_its_ruling() -> None:
     assert recorded[0].kind == "ruling"
     assert recorded[0].object["question_id"] == str(q.id)
     assert recorded[0].source_records == (f"question:{q.id}",)
+
+
+# ---- PR-E (b): ruling entries carry action, PR, head and apply outcome -----------
+
+
+def _run(d: Decision, pr: int, **kw: Any) -> Any:
+    from minions.crews.engineer_runs_store import EngineerRunRecord
+
+    fields: dict[str, Any] = {
+        "decision_id": str(d.id), "project": "demo", "tenant_id": T, "completed_at": NOW,
+        "pr_number": pr, "pr_url": f"https://github.com/o/r/pull/{pr}", "pr_state": "open",
+        "escalated_at_head": "abc123",
+    }  # fmt: skip
+    fields.update(kw)
+    return EngineerRunRecord(**fields)
+
+
+def _pr_ruling(d: Decision, **kw: Any) -> QuestionRecord:
+    return question(
+        d, status=QuestionStatus.DECIDED, decided_by="product_owner",
+        decision="Close it.", pr_action="close", related_pr_number=7,
+        related_pr_repo="o/r", related_pr_url="https://github.com/o/r/pull/7", **kw,
+    )  # fmt: skip
+
+
+def test_a_pr_ruling_entry_carries_action_pr_head_and_applied_outcome() -> None:
+    d = decision(2)
+    q = _pr_ruling(d)
+    run = _run(d, 7, ruling_applied_question_id=str(q.id), ruling_applied_action="close")
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q], runs=[run]
+    )
+    ruling = next(x for x in snap.decisions if x.kind == "ruling")
+    assert ruling.object["action"] == "close"
+    assert (ruling.object["pr_repo"], ruling.object["pr_number"]) == ("o/r", 7)
+    assert ruling.object["head"] == "abc123"
+    assert ruling.object["outcome"] == "applied"
+
+
+def test_a_ruling_not_yet_applied_reads_waiting() -> None:
+    d = decision(2)
+    q = _pr_ruling(d)
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q],
+        runs=[_run(d, 7)],
+    )  # fmt: skip
+    ruling = next(x for x in snap.decisions if x.kind == "ruling")
+    assert ruling.object["outcome"] == "waiting"
+
+
+def test_the_derived_ruling_replaces_the_one_emitted_at_ruling_time() -> None:
+    from minions.sprint_audit.lead import lead_decision_for_ruling
+
+    d = decision(2)
+    q = _pr_ruling(d)
+    emitted = lead_decision_for_ruling(question=q)  # no run yet
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q],
+        extra_decisions=[emitted], runs=[_run(d, 7)],
+    )  # fmt: skip
+    rulings = [x for x in snap.decisions if x.kind == "ruling"]
+    assert len(rulings) == 1 and rulings[0].object["outcome"] == "waiting"
+
+
+def test_a_ruling_bound_through_the_sprints_pr_lands_on_the_lead() -> None:
+    d = decision(2)
+    q = _pr_ruling(d, related_decision_id=None)  # bound only by the task's PR
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7)], questions=[q]
+    )
+    assert any(x.kind == "ruling" for x in snap.decisions)
+
+
+def test_a_ruling_on_a_direction_question_is_not_a_sprint_decision() -> None:
+    from minions.sprint_audit.lead import lead_decision_for_ruling
+
+    d = decision(2)
+    q = question(
+        d, kind=None, status=QuestionStatus.DECIDED, decided_by="product_owner",
+        decision="Go with the narrower direction.", blocks="direction:abc",
+    )  # fmt: skip
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[], questions=[q],
+        extra_decisions=[lead_decision_for_ruling(question=q)],
+    )  # fmt: skip
+    assert not any(x.kind == "ruling" for x in snap.decisions)

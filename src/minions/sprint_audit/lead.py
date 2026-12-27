@@ -71,6 +71,7 @@ from minions.sprint_audit.close import approved_by_owner
 from minions.sprint_audit.floor import FloorResult
 
 if TYPE_CHECKING:
+    from minions.crews.engineer_runs_store import EngineerRunRecord
     from minions.models.decision import Decision
     from minions.models.task import Task
 
@@ -192,24 +193,81 @@ def lead_decision_for_trend_exception(
     )
 
 
-def lead_decision_for_ruling(*, question: QuestionRecord) -> LeadDecision:
+def _ruling_action(question: QuestionRecord) -> str:
+    """The ruling's action: the typed ``pr_action`` where present, else
+    the ruling outcome read from the decision text, else ``decided``."""
+    from minions.questions.rulings import normalize_pr_action, ruling_of
+
+    typed = normalize_pr_action(question.pr_action)
+    if typed:
+        return str(typed)
+    action, _who = ruling_of(question)
+    return str(action) if action else "decided"
+
+
+def lead_decision_for_ruling(
+    *, question: QuestionRecord, run: EngineerRunRecord | None = None
+) -> LeadDecision:
     """The decision the PO judgment path (questions/judgment.py) emits
-    when its ruling lands on a question."""
+    when its ruling lands on a question.
+
+    A PR-bound ruling carries its action, the exact PR (repo + number)
+    and the head it was escalated at; with the PR's run record it is
+    completed with how ``apply_pr_rulings`` left it (PR-E (b)):
+    ``applied`` once the run records this question's ruling as applied,
+    else ``waiting``."""
     actor = question.decided_by or question.answered_by or PO_ACTOR
+    obj: dict[str, Any] = {
+        "question_id": str(question.id),
+        "question_kind": question.kind,
+    }
+    if question.related_pr_number is not None:
+        obj["pr_number"] = question.related_pr_number
+        obj["action"] = _ruling_action(question)
+        if question.related_pr_repo:
+            obj["pr_repo"] = question.related_pr_repo
+        if run is not None:
+            if run.escalated_at_head:
+                obj["head"] = run.escalated_at_head
+            applied = run.ruling_applied_question_id == str(question.id)
+            obj["outcome"] = "applied" if applied else "waiting"
+            if applied and run.ruling_applied_action:
+                obj["applied_action"] = run.ruling_applied_action
     return LeadDecision(
         kind="ruling",
-        object={
-            "question_id": str(question.id),
-            "question_kind": question.kind,
-            **(
-                {"pr_number": question.related_pr_number}
-                if question.related_pr_number is not None
-                else {}
-            ),
-        },
-        source_records=(f"question:{question.id}",),
+        object=obj,
+        source_records=(f"question:{question.id}",)
+        + ((f"engineer_run:{run.decision_id}",) if run is not None else ()),
         actor=str(actor),
     )
+
+
+def ruling_bound_to_sprint(
+    question: QuestionRecord, *, decision: Decision, tasks: Sequence[Task]
+) -> bool:
+    """A ruling belongs on this sprint's lead record only when its
+    question is bound to the sprint: by ``related_decision_id``, or by a
+    PR one of the sprint's tasks opened. A ruling on a direction
+    question is never a sprint decision."""
+    if (question.blocks or "").startswith("direction:"):
+        return False
+    if str(question.related_decision_id) == str(decision.id):
+        return True
+    prs = {t.pr_number for t in tasks if t.pr_number is not None}
+    return question.related_pr_number is not None and question.related_pr_number in prs
+
+
+def _run_for(
+    question: QuestionRecord, runs: Sequence[EngineerRunRecord]
+) -> EngineerRunRecord | None:
+    if question.related_pr_number is None:
+        return None
+    for r in runs:
+        if r.pr_number == question.related_pr_number and (
+            not question.related_pr_url or r.pr_url == question.related_pr_url
+        ):
+            return r
+    return None
 
 
 # ---- commitment ----------------------------------------------------------------
@@ -251,6 +309,7 @@ def decisions_from_records(
     tasks: Sequence[Task],
     questions: Sequence[QuestionRecord],
     approver: str | None,
+    runs: Sequence[EngineerRunRecord] = (),
 ) -> list[LeadDecision]:
     """The sprint's decisions, derived from the records that hold them:
     replans from the tasks' ``replan_of`` stamps, rulings from the
@@ -285,14 +344,14 @@ def decisions_from_records(
                 )
             )
     for q in questions:
-        if str(q.related_decision_id) != str(decision.id):
+        if not ruling_bound_to_sprint(q, decision=decision, tasks=tasks):
             continue
         if q.status is not QuestionStatus.DECIDED:
             continue
         actor = q.decided_by or q.answered_by or ""
         if actor in OWNER_ACTORS:
             continue  # the owner's own call is not a PO decision
-        out.append(lead_decision_for_ruling(question=q))
+        out.append(lead_decision_for_ruling(question=q, run=_run_for(q, runs)))
     return out
 
 
@@ -426,6 +485,7 @@ def build_lead_snapshot(
     kpi_deltas: Sequence[dict[str, Any]] = (),
     learning_facts: Sequence[str] = (),
     extra_decisions: Sequence[LeadDecision] = (),
+    runs: Sequence[EngineerRunRecord] = (),
 ) -> LeadSnapshot:
     """Assemble one sprint's lead record from records only. Pure.
 
@@ -443,12 +503,26 @@ def build_lead_snapshot(
     )
     decisions: list[LeadDecision] = []
     seen: set[tuple[str, str, str]] = set()
+    # One entry per ruling question: the entry derived from the records
+    # (the fuller one, with its apply outcome) wins over the one the
+    # judgment path emitted at ruling time, and an emitted ruling whose
+    # question is not bound to this sprint is not promoted (PR-E (b)).
+    by_id = {str(q.id): q for q in questions}
+    ruled: set[str] = set()
     for d in (
         *decisions_from_records(
-            decision=decision, tasks=tasks, questions=questions, approver=approver
+            decision=decision, tasks=tasks, questions=questions, approver=approver, runs=runs
         ),
         *extra_decisions,
     ):
+        if d.kind == "ruling":
+            qid = str(d.object.get("question_id") or "")
+            if qid in ruled:
+                continue
+            q = by_id.get(qid)
+            if q is not None and not ruling_bound_to_sprint(q, decision=decision, tasks=tasks):
+                continue
+            ruled.add(qid)
         if d.identity not in seen:
             seen.add(d.identity)
             decisions.append(d)
@@ -686,6 +760,7 @@ def evaluate_leads(
     learning_facts_for: Callable[[Decision, Sequence[Task]], Sequence[str]] | None = None,
     record: Callable[[ActivityEntry], Any],
     now: datetime | None = None,
+    runs: Sequence[EngineerRunRecord] = (),
 ) -> list[LeadSnapshot]:
     """Write the lead record for every sprint the floor sweep visited
     (the sprint audit's candidate set, with a floor record to copy).
@@ -725,6 +800,7 @@ def evaluate_leads(
                 kpi_deltas=kpi_deltas_for(d) if closed and kpi_deltas_for is not None else (),
                 learning_facts=learning_facts_for(d, tasks) if learning_facts_for else (),
                 extra_decisions=emitted_decisions(prior_for(d.id)),
+                runs=runs,
             )
             out.append(snapshot)
             prior = snapshots_of(prior_for(d.id))

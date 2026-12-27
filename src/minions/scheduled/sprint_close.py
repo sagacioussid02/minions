@@ -208,6 +208,7 @@ def build_close_deps(
             task_store=task_store,
             tasks_for=tasks_for,
             audit_store=audit_store,
+            engineer_runs_store=engineer_runs_store,
         )
         return StageResult(outcome="evaluated")
 
