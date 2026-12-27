@@ -782,7 +782,7 @@ class PostgresTerminalStore:
             cur.execute(
                 "INSERT INTO sprint_close_fulfillments (tenant_id, project, "
                 "decision_id, pr_number, head_at_merge, payload) VALUES "
-                "(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING pr_number",
+                "(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING pr_number",
                 (
                     record.tenant_id,
                     record.project,
