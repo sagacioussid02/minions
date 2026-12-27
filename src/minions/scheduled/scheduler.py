@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -833,6 +834,54 @@ def _saved_cadence_override(
     return getattr(settings, "planning_cadence_hours", None)
 
 
+def close_dues(
+    close_rows: Iterable[tuple[Any, ...]],
+    *,
+    closed_sprints: set[tuple[Any, str, str]],
+    finished_keys: set[str],
+    cadence_by_project: dict[tuple[Any, str], int],
+) -> dict[tuple[Any, str], list[SprintCloseDue]]:
+    """The close visits still to run, per project.
+
+    A sprint with a terminal close receipt is done. A visit whose job
+    already finished (succeeded or dead) is done too: ``enqueue`` dedupes
+    only against ACTIVE jobs, so without this every scheduler pass
+    re-enqueued every finished visit of every sprint still lacking a
+    terminal receipt (about 200 sprint_close jobs an hour on Dec 26,
+    which starved execute_approved and pr_review for the tenant)."""
+    from minions.sprint_audit.close_pass import due_times as _close_due_times
+    from minions.sprints.window import SprintWindow as _SprintWindow
+
+    out: dict[tuple[Any, str], list[SprintCloseDue]] = {}
+    for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
+        if (tid, proj, str(did)) in closed_sprints:
+            continue
+        try:
+            if fstart and fend:
+                window = _SprintWindow(
+                    start=datetime.fromisoformat(fstart), end=datetime.fromisoformat(fend)
+                )
+            else:
+                start = resolved_at or created_at
+                hours = cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
+                window = _SprintWindow(start=start, end=start + timedelta(hours=hours))
+            for visit, run_at in _close_due_times(window).items():
+                if sprint_close_key(tid, proj, did, visit) in finished_keys:
+                    continue
+                out.setdefault((tid, proj), []).append(
+                    SprintCloseDue(
+                        tenant_id=tid,
+                        project=proj,
+                        decision_id=str(did),
+                        visit=visit,
+                        run_at=run_at,
+                    )
+                )
+        except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
+            continue
+    return out
+
+
 def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants). The founder is excluded unless the
@@ -978,7 +1027,6 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     # sprint's frozen window when one is on the decision's payload, else
     # the window derived from its approval time + the resolved cadence.
     # Sprints that already carry a terminal close receipt are done.
-    close_due_by_project: dict[tuple[Any, str], list[SprintCloseDue]] = {}
     try:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
@@ -991,6 +1039,12 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 """
             )
             close_rows = cur.fetchall()
+            # A visit whose job finished runs once (see close_dues).
+            cur.execute(
+                "SELECT dedupe_key FROM jobs WHERE kind = %s AND status IN ('succeeded', 'dead')",
+                (JobKind.SPRINT_CLOSE.value,),
+            )
+            finished_close_keys = {r[0] for r in cur.fetchall()}
             try:
                 cur.execute("SELECT tenant_id, project, decision_id FROM sprint_close_terminal")
                 closed_sprints = {(r[0], r[1], str(r[2])) for r in cur.fetchall()}
@@ -999,6 +1053,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
         close_rows = []
         closed_sprints = set()
+        finished_close_keys = set()
     cadence_by_project: dict[tuple[Any, str], int] = {}
     for tenant_id, project, _created_at, manifest_json in project_rows:
         raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
@@ -1006,34 +1061,12 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             raw0,
             settings_override=None,
         )
-    if close_rows:
-        from minions.sprint_audit.close_pass import due_times as _close_due_times
-        from minions.sprints.window import SprintWindow as _SprintWindow
-
-        for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
-            if (tid, proj, str(did)) in closed_sprints:
-                continue
-            try:
-                if fstart and fend:
-                    window = _SprintWindow(
-                        start=datetime.fromisoformat(fstart), end=datetime.fromisoformat(fend)
-                    )
-                else:
-                    start = resolved_at or created_at
-                    hours = cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
-                    window = _SprintWindow(start=start, end=start + timedelta(hours=hours))
-                for visit, run_at in _close_due_times(window).items():
-                    close_due_by_project.setdefault((tid, proj), []).append(
-                        SprintCloseDue(
-                            tenant_id=tid,
-                            project=proj,
-                            decision_id=str(did),
-                            visit=visit,
-                            run_at=run_at,
-                        )
-                    )
-            except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
-                continue
+    close_due_by_project = close_dues(
+        close_rows,
+        closed_sprints=closed_sprints,
+        finished_keys=finished_close_keys,
+        cadence_by_project=cadence_by_project,
+    )
 
     # Planning gate release (PR-C): for each in-flight predecessor,
     # resolve — from stored records ONLY (no GitHub calls) — whether a
