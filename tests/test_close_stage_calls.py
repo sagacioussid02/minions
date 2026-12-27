@@ -68,5 +68,9 @@ def test_each_sweep_stage_binds_to_its_real_signature(
         claim=None,  # type: ignore[arg-type]
     )
     result = deps.stages[stage](ctx)
-    assert result.outcome == "evaluated"
+    # PR-D3 (a): a sweep that wrote NO records (this spy writes nothing
+    # and no floor record exists for the sprint) is missing records —
+    # it no longer reads as an evaluated/completed stage.
+    assert result.outcome == "unverified"
+    assert "missing" in result.reason
     assert len(calls) == 1

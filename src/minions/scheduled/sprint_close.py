@@ -139,8 +139,50 @@ def build_close_deps(
             ),
         )
 
+    def _activity_run_ids(event: str, decision_id: object) -> list[str]:
+        """Run ids of ``event`` activity records for one decision, in
+        record order — the ids a stage receipt links (PR-D3 (a))."""
+        try:
+            return [
+                e.run_id for e in activity.read_events([event]) if e.decision_id == str(decision_id)
+            ]
+        except Exception:  # noqa: BLE001 - an unreadable log links nothing
+            return []
+
+    def _learning_ids_for(d: Decision) -> list[str]:
+        """Ids of the sprint_close learning rows for this sprint's
+        tasks — the learning ids the lead receipt links (PR-D3 (a))."""
+        from pathlib import Path as _Path
+
+        from minions.learning.sprint_close import SOURCE_TYPE as _SRC
+        from minions.learning.store_factory import make_agent_learning_store
+
+        try:
+            rows = make_agent_learning_store(
+                _Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+            ).list_all()
+        except Exception:  # noqa: BLE001 - learning rows are a read, never a blocker
+            return []
+        task_ids = {str(t.id) for t in tasks_for(d)}
+        return [str(r.id) for r in rows if r.source_type == _SRC and r.source_id in task_ids]
+
     def stage_audit(ctx: CloseContext) -> StageResult:
         d = ctx.decision
+        if ctx.phase == "midpoint":
+            # PR-D3 (c): the audit is CLOSED-ONLY — it can only audit a
+            # sprint that has closed, so a healthy in-window midpoint
+            # visit must not run it (it read "GitHub could not be read"
+            # and halted the chain). Midpoint runs floor/steer/lead on
+            # the exact open window [window.start, window.end); the
+            # audit runs at the terminal visit for the same window.
+            return StageResult(
+                outcome="evaluated",
+                reason=(
+                    "no-op: audit is terminal-only; midpoint visit "
+                    f"[{ctx.window.start.isoformat()}, {ctx.window.end.isoformat()}) "
+                    "runs floor/steer/lead in-window"
+                ),
+            )
         written = audit_closed_sprints(
             decisions=[d],
             tasks_for=tasks_for,
@@ -187,9 +229,23 @@ def build_close_deps(
         return StageResult(outcome="evaluated")
 
     def stage_floor(ctx: CloseContext) -> StageResult:
-        return _sweep(ea._evaluate_sprint_floors, ctx)
+        # PR-D3 (a): the receipt links the floor record the sweep wrote
+        # (or the latest one already on record). No floor record at all
+        # is missing records, not an evaluated floor.
+        before = _activity_run_ids("sprint_floor", ctx.decision.id)
+        _sweep(ea._evaluate_sprint_floors, ctx)
+        after = _activity_run_ids("sprint_floor", ctx.decision.id)
+        new = [r for r in after if r not in before]
+        ids = new or after[-1:]
+        if not ids:
+            return StageResult(
+                outcome="unverified",
+                reason="missing floor record: the floor sweep wrote no sprint_floor record",
+            )
+        return StageResult(outcome="evaluated", written_ids=tuple(ids))
 
     def stage_replan(ctx: CloseContext) -> StageResult:
+        before = _activity_run_ids("sprint_lead", ctx.decision.id)
         ea._replan_blocked_orders(
             store=OneDecisionStore(store, ctx.decision),
             task_store=task_store,
@@ -198,10 +254,38 @@ def build_close_deps(
             tasks_for=tasks_for,
             window_for=window_for,
         )
-        return StageResult(outcome="evaluated")
+        after = _activity_run_ids("sprint_lead", ctx.decision.id)
+        new = [r for r in after if r not in before]
+        if new:
+            return StageResult(outcome="evaluated", written_ids=tuple(new))
+        return StageResult(
+            outcome="evaluated", reason="no-op: no blocked order was replanned this visit"
+        )
 
     def stage_steer(ctx: CloseContext) -> StageResult:
-        return _sweep(ea._steer_in_window_sprints, ctx)
+        # PR-D3 (a): steer derives from the floor record. With NO floor
+        # record the sweep writes nothing — that is missing records,
+        # not a completed steer. With a floor record, a steer that
+        # appended no order and emitted no decision entry is a named
+        # legitimate no-op.
+        if not _activity_run_ids("sprint_floor", ctx.decision.id):
+            _sweep(ea._steer_in_window_sprints, ctx)
+            return StageResult(
+                outcome="unverified",
+                reason="missing floor record: steering wrote no records",
+            )
+        before_lead = _activity_run_ids("sprint_lead", ctx.decision.id)
+        before_tasks = {str(t.id) for t in tasks_for(ctx.decision)}
+        _sweep(ea._steer_in_window_sprints, ctx)
+        after_lead = _activity_run_ids("sprint_lead", ctx.decision.id)
+        new = [r for r in after_lead if r not in before_lead]
+        new += [str(t.id) for t in tasks_for(ctx.decision) if str(t.id) not in before_tasks]
+        if new:
+            return StageResult(outcome="evaluated", written_ids=tuple(new))
+        return StageResult(
+            outcome="evaluated",
+            reason="no-op: steering made no change (not triggered, or no candidate passed)",
+        )
 
     def stage_learning(ctx: CloseContext) -> StageResult:
         ea._learn_from_closed_sprints(
@@ -209,9 +293,37 @@ def build_close_deps(
             task_store=task_store,
             audit_store=audit_store,
         )
-        return StageResult(outcome="evaluated")
+        ids = _learning_ids_for(ctx.decision)
+        if ids:
+            return StageResult(outcome="evaluated", written_ids=tuple(ids))
+        if not tasks_for(ctx.decision):
+            return StageResult(
+                outcome="evaluated", reason="no-op: the sprint has no tasks to learn from"
+            )
+        return StageResult(
+            outcome="unverified",
+            reason="missing learning records: the learning sweep wrote no rows for this sprint",
+        )
 
     def stage_lead(ctx: CloseContext) -> StageResult:
+        # PR-D3 (a): the lead receipt must record the lead activity id
+        # + the learning ids. With NO floor record the lead sweep
+        # follows the floor and writes nothing — missing records, not
+        # a completed lead. A snapshot already on record still links:
+        # written_ids names the existing snapshot, not only new writes.
+        if not _activity_run_ids("sprint_floor", ctx.decision.id):
+            ea._evaluate_sprint_leads(
+                store=OneDecisionStore(store, ctx.decision),
+                task_store=task_store,
+                tasks_for=tasks_for,
+                audit_store=audit_store,
+                engineer_runs_store=engineer_runs_store,
+            )
+            return StageResult(
+                outcome="unverified",
+                reason="missing floor record: the lead wrote no sprint_lead record",
+            )
+        before = _activity_run_ids("sprint_lead", ctx.decision.id)
         ea._evaluate_sprint_leads(
             store=OneDecisionStore(store, ctx.decision),
             task_store=task_store,
@@ -219,7 +331,19 @@ def build_close_deps(
             audit_store=audit_store,
             engineer_runs_store=engineer_runs_store,
         )
-        return StageResult(outcome="evaluated")
+        after = _activity_run_ids("sprint_lead", ctx.decision.id)
+        snapshots = [r for r in after if "-decision-" not in r]
+        lead_id = snapshots[-1] if snapshots else (after[-1] if after else None)
+        if lead_id is None:
+            return StageResult(
+                outcome="unverified",
+                reason="missing lead record: the lead sweep wrote no sprint_lead record",
+            )
+        _ = before
+        return StageResult(
+            outcome="evaluated",
+            written_ids=(lead_id, *_learning_ids_for(ctx.decision)),
+        )
 
     def audit_state_for(d: Decision) -> tuple[bool, int]:
         tenant = resolve_tenant(d.tenant_id)
@@ -349,6 +473,55 @@ def build_close_deps(
             )
         return out
 
+    def close_attempts_for(d: Decision) -> int:
+        current = store.get(d.id) or d
+        extra = current.__pydantic_extra__ or {}
+        try:
+            return int(extra.get("sprint_close_attempts", 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def learning_correction_for(d: Decision, record: Any) -> Sequence[str]:
+        """PR-D3 (b): a late merge falsified the at-close learning fact
+        for its order (e.g. FormatMoney "ended as review" though its PR
+        later merged). Supersede that order's sprint_close learning
+        row with a merged fact — an append, never a rewrite of the
+        terminal receipt. Returns the new row ids ([] when the order
+        has no learning row to correct)."""
+        from pathlib import Path as _Path
+
+        from minions.learning.sprint_close import (
+            SOURCE_TYPE as _SRC,
+        )
+        from minions.learning.sprint_close import (
+            sprint_close_record,
+        )
+        from minions.learning.store_factory import make_agent_learning_store
+
+        task = next(
+            (t for t in tasks_for(d) if t.pr_number == record.pr_number),
+            None,
+        )
+        if task is None:
+            return []
+        learning_store = make_agent_learning_store(
+            _Path(__file__).resolve().parents[3] / "data" / "local" / "agent_learning.json"
+        )
+        active = [
+            r
+            for r in learning_store.list_all(include_inactive=True)
+            if r.source_type == _SRC and r.source_id == str(task.id) and r.superseded_by is None
+        ]
+        if not active:
+            return []
+        corrected_task = task.model_copy(update={"status": "done"})
+        new = sprint_close_record(d.project, corrected_task)
+        if any(r.fact == new.fact for r in active):
+            return []
+        learning_store.save(new)
+        learning_store.supersede(active[0].id, new.id)
+        return [str(new.id)]
+
     return CloseDeps(
         receipts=receipts,
         claims=claims,
@@ -367,6 +540,8 @@ def build_close_deps(
         audit_state_for=audit_state_for,
         terminal_receipt_for=terminal_receipt_for,
         late_merges_for=late_merges_for,
+        close_attempts_for=close_attempts_for,
+        learning_correction_for=learning_correction_for,
         holder=holder,
     )
 
@@ -392,6 +567,17 @@ def run_sprint_close_visit(
     decision = store.get(decision_id)
     if decision is None:
         return f"sprint_close: decision {decision_id} not found"
+    if visit == "grace":
+        # PR-D3 (d): count this grace attempt on the decision record —
+        # the bounded retry's counter. At MAX_CLOSE_ATTEMPTS the close
+        # pass lands the explicit unverified exit instead of re-running.
+        extra = dict(decision.__pydantic_extra__ or {})
+        try:
+            extra["sprint_close_attempts"] = int(extra.get("sprint_close_attempts", 0)) + 1
+            decision.__pydantic_extra__ = extra
+            store.save(decision)
+        except Exception:  # noqa: BLE001 - an uncounted attempt retries, never blocks
+            logger.warning("could not count close attempt for %s", decision.id, exc_info=True)
     deps = build_close_deps(
         store=store,
         task_store=task_store,

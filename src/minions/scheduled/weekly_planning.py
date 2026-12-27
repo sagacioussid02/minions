@@ -681,6 +681,22 @@ def run_weekly_planning(
                         return list(audit.kpi_changes) if audit is not None else []
                     return []
 
+                def _fulfillments_for(d: Any, _project: str = manifest.name) -> list[Any]:
+                    # PR-D3 (b): the predecessor value check READs the
+                    # original decision's late-merge fulfillments, so a
+                    # late merge credits the original sprint.
+                    with suppress(Exception):
+                        from minions.scheduled.sprint_close import make_close_stores
+
+                        return list(
+                            make_close_stores()[2].fulfillments_for(
+                                tenant_id=d.tenant_id or "",
+                                project=_project,
+                                decision_id=str(d.id),
+                            )
+                        )
+                    return []
+
                 close_evidence = close_evidence_for(
                     decisions=store.list_all(),
                     floor_entries=_activity.read_events(["sprint_floor"], project=manifest.name),
@@ -690,6 +706,7 @@ def run_weekly_planning(
                     current_sprint_number=sprint_number,
                     project=manifest.name,
                     tenant_id=manifest.tenant_id,
+                    fulfillments_for=_fulfillments_for,
                 )
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
@@ -793,6 +810,10 @@ def run_weekly_planning(
                                 close_evidence.terminal_receipt_id
                                 if close_evidence is not None
                                 and close_evidence.decision_id == str(_pred.id)
+                                # PR-D3 (a): the release requires the
+                                # matched lead snapshot id on the
+                                # evidence — a lead record must exist.
+                                and close_evidence.lead_snapshot_id is not None
                                 else None
                             )
                             _qs = _mqs(

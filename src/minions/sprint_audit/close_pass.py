@@ -62,6 +62,19 @@ SATISFYING_OUTCOMES: frozenset[str] = frozenset(
 
 #: Grace after window end before the retry/completion visit (D-D1).
 GRACE = timedelta(minutes=30)
+#: Bounded grace retries (PR-D3 (d)): after this many close attempts a
+#: still-open sprint lands on the explicit ``unverified`` exit instead
+#: of being re-offered forever with its original, long-past cutoff.
+MAX_CLOSE_ATTEMPTS = 5
+#: A stage result that wrote nothing is a legitimate no-op only when
+#: its reason names it with this prefix (PR-D3 (a)): ``"no-op: …"``.
+#: An empty ``written_ids`` with any other reason is missing records,
+#: not a completed stage.
+NOOP_REASON_PREFIX = "no-op:"
+#: Stages whose completion requires actual records (or a named
+#: no-op): floor/steer/lead all derive from the floor record, and a
+#: callback that found no floor record wrote nothing.
+RECORD_LINKED_STAGES: frozenset[str] = frozenset({"steer", "lead"})
 #: Default claim TTL. TTL applies ONLY to untouched claims (A8): once a
 #: holder has marked the claim touched (its chain is producing side
 #: effects), expiry no longer frees it — the holder must release, or a
@@ -217,6 +230,53 @@ def receipt_satisfies(receipt: StageReceipt | None) -> bool:
     A ``failed`` latest receipt does NOT satisfy the key (A4): the stage
     re-runs at the grace visit."""
     return receipt is not None and receipt.outcome in SATISFYING_OUTCOMES
+
+
+def is_legitimate_noop(reason: str) -> bool:
+    """Whether a reason names a legitimate no-op (PR-D3 (a)): the
+    ``no-op:`` prefix plus an actual explanation. Anything else with an
+    empty ``written_ids`` is missing records, not a completed stage."""
+    text = (reason or "").strip()
+    return text.lower().startswith(NOOP_REASON_PREFIX) and len(text) > len(NOOP_REASON_PREFIX)
+
+
+def stage_receipt_satisfies(receipt: StageReceipt | None) -> bool:
+    """Whether a receipt counts its stage COMPLETE (PR-D3 (a)).
+
+    For the record-linked stages (steer, lead) a satisfying outcome is
+    not enough: the receipt must name the records the stage wrote
+    (``written_ids`` — for lead, the lead activity id plus the learning
+    ids) or name a legitimate no-op in its reason. A callback that
+    returned ``evaluated`` while writing zero records — e.g. steer or
+    lead finding NO floor record — does not count complete and the
+    stage re-runs on the next visit. Other stages keep the plain
+    outcome rule (:func:`receipt_satisfies`)."""
+    if not receipt_satisfies(receipt):
+        return False
+    assert receipt is not None
+    if receipt.stage not in RECORD_LINKED_STAGES:
+        return True
+    return bool(receipt.written_ids) or is_legitimate_noop(receipt.reason)
+
+
+def lead_receipt_satisfies(receipt: StageReceipt | None) -> bool:
+    """The lead stage's completion rule (PR-D3 (a)): see
+    :func:`stage_receipt_satisfies`."""
+    return stage_receipt_satisfies(receipt)
+
+
+def lead_snapshot_id(decision_id: object, sequence: int) -> str:
+    """The activity run id of a sprint's ``sequence``-th lead snapshot
+    (``sprint_audit/lead.py:run_id_for``'s shape)."""
+    return f"sprint-lead-{decision_id}-{sequence}"
+
+
+def written_ids_link_lead(written_ids: Sequence[str], decision_id: object) -> bool:
+    """Whether ``written_ids`` names a lead snapshot OF THIS sprint —
+    the matched lead snapshot id the planning-release readers require
+    (PR-D3 (a)), not merely a non-empty list or a callback success."""
+    prefix = f"sprint-lead-{decision_id}-"
+    return any(isinstance(w, str) and w.startswith(prefix) for w in written_ids)
 
 
 class ReceiptStore(Protocol):
@@ -1046,6 +1106,14 @@ class CloseDeps:
     terminal_receipt_for: Callable[[CloseContext], TerminalReceipt | None] | None = None
     # PRs merged after the terminal receipt's cutoff, for fulfillments.
     late_merges_for: Callable[[Decision, TerminalReceipt], Sequence[Fulfillment]] = lambda _d, _r: ()
+    # How many close attempts this sprint has already had (PR-D3 (d)):
+    # at MAX_CLOSE_ATTEMPTS a grace visit lands the unverified exit.
+    close_attempts_for: Callable[[Decision], int] = lambda _d: 0
+    # Correct the learning facts a late merge falsified (PR-D3 (b)):
+    # given the decision + the fulfillment just appended, supersede the
+    # affected learning rows and return the new row ids. The terminal
+    # receipt itself is NEVER rewritten — corrections append.
+    learning_correction_for: Callable[[Decision, Fulfillment], Sequence[str]] | None = None
     per_visit: int = DEFAULT_PER_VISIT
     holder: str = "sprint_close"
 
@@ -1057,6 +1125,7 @@ class VisitReport:
     receipts_written: list[StageReceipt] = field(default_factory=list)
     terminal_written: list[str] = field(default_factory=list)
     fulfillments_written: list[str] = field(default_factory=list)
+    learning_corrections: list[str] = field(default_factory=list)
     questions_filed: list[str] = field(default_factory=list)
 
 
@@ -1167,7 +1236,7 @@ def _run_chain(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> None:
             phase=ctx.phase,
             stage=stage,
         )
-        if receipt_satisfies(latest):
+        if stage_receipt_satisfies(latest):
             continue
         fn = deps.stages.get(stage)
         try:
@@ -1194,23 +1263,17 @@ def _run_chain(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> None:
         report.receipts_written.append(_receipt(deps, ctx, stage, result))
 
 
-def _audit_give_up_exit(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> bool:
-    """A3: after audit give-up (MAX_ATTEMPTS exhausted, no audit row),
-    write the terminal UNVERIFIED close receipt — which never releases
-    anything — and file exactly one owner release question. Returns
-    True when this exit handled the sprint. While retries remain the
-    per-stage FAILURE receipt is the record; the two kinds never
-    coexist for the same sprint state."""
-    from minions.sprint_audit.close import MAX_ATTEMPTS
-
+def _write_unverified_exit(
+    deps: CloseDeps, ctx: CloseContext, report: VisitReport, *, why: str
+) -> bool:
+    """Write the terminal UNVERIFIED close receipt (never a planning
+    release) + exactly one owner release question. Returns False when a
+    terminal receipt already exists (the exit never rewrites one)."""
     d = ctx.decision
-    has_row, attempts = deps.audit_state_for(d)
-    if has_row or attempts < MAX_ATTEMPTS:
-        return False
     if deps.terminal.terminal_for(
         tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
     ):
-        return True
+        return False
     receipt = TerminalReceipt(
         id=terminal_receipt_id(d.tenant_id or "", d.project, str(d.id)),
         kind="unverified",
@@ -1232,12 +1295,67 @@ def _audit_give_up_exit(deps: CloseDeps, ctx: CloseContext, report: VisitReport)
         decision=d,
         marker=RELEASE_QUESTION_MARKER,
         text=RELEASE_QUESTION_TEXT,
+        why=why,
+        now=ctx.now,
+    )
+    return True
+
+
+def _audit_give_up_exit(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> bool:
+    """A3: after audit give-up (MAX_ATTEMPTS exhausted, no audit row),
+    write the terminal UNVERIFIED close receipt — which never releases
+    anything — and file exactly one owner release question. Returns
+    True when this exit handled the sprint. While retries remain the
+    per-stage FAILURE receipt is the record; the two kinds never
+    coexist for the same sprint state."""
+    from minions.sprint_audit.close import MAX_ATTEMPTS
+
+    d = ctx.decision
+    has_row, attempts = deps.audit_state_for(d)
+    if has_row or attempts < MAX_ATTEMPTS:
+        return False
+    if deps.terminal.terminal_for(
+        tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+    ):
+        return True
+    _write_unverified_exit(
+        deps,
+        ctx,
+        report,
         why=(
             "The close pass could not read GitHub for this sprint after "
             "repeated attempts, so its close is unverified and planning "
             "stays blocked until you release it."
         ),
-        now=ctx.now,
+    )
+    return True
+
+
+def _grace_attempts_exhausted_exit(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> bool:
+    """PR-D3 (d): the grace retry is BOUNDED. Once a sprint's close
+    attempts reach ``MAX_CLOSE_ATTEMPTS`` and it still has no terminal
+    receipt, this visit lands the explicit unverified exit (scoped to
+    THIS sprint: its machinery recovery is the owner's answer to the
+    release question) instead of re-running the chain against the
+    original, long-past cutoff forever. Fresh work elsewhere in the
+    pass is untouched. Returns True when the exit handled the sprint."""
+    d = ctx.decision
+    if deps.close_attempts_for(d) < MAX_CLOSE_ATTEMPTS:
+        return False
+    if deps.terminal.terminal_for(
+        tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+    ):
+        return True
+    _write_unverified_exit(
+        deps,
+        ctx,
+        report,
+        why=(
+            "The close pass retried this sprint's grace close "
+            f"{MAX_CLOSE_ATTEMPTS} times without landing a verified "
+            "close, so its close is recorded unverified and planning "
+            "stays blocked until you release it."
+        ),
     )
     return True
 
@@ -1255,6 +1373,21 @@ def _late_merge_fulfillments(deps: CloseDeps, ctx: CloseContext, report: VisitRe
     for record in deps.late_merges_for(d, receipt):
         if deps.terminal.put_fulfillment(record) is not None:
             report.fulfillments_written.append(f"{record.pr_number}:{record.head_at_merge}")
+            # PR-D3 (b): the fulfillment credits the ORIGINAL decision;
+            # the learning facts it falsified (e.g. an order recorded
+            # as "ended as review" whose PR later merged) are corrected
+            # by appending/superseding learning rows — the terminal
+            # receipt above stays byte-identical.
+            if deps.learning_correction_for is not None:
+                try:
+                    report.learning_corrections.extend(deps.learning_correction_for(d, record))
+                except Exception:  # noqa: BLE001 - a correction failure never undoes the credit
+                    logger.warning(
+                        "learning correction failed for PR %s on sprint %s",
+                        record.pr_number,
+                        d.id,
+                        exc_info=True,
+                    )
 
 
 def run_close_visit(
@@ -1291,7 +1424,7 @@ def run_close_visit(
         window = window_for(d)
         if window is None:
             return True
-        return receipt_satisfies(
+        return lead_receipt_satisfies(
             deps.receipts.latest(
                 tenant_id=d.tenant_id or "",
                 project=d.project,
@@ -1301,6 +1434,52 @@ def run_close_visit(
                 stage="lead",
             )
         )
+
+    decisions = list(decisions)
+    # PR-D3 (b): fulfillment sync for sprints ALREADY terminally closed.
+    # eligible_candidates excludes them, so without this pass a merge
+    # landing after the close visit that wrote the terminal receipt
+    # would never be synced: the sync runs on every visit for closed
+    # floor sprints (bounded per visit, under the sprint's claim),
+    # appends fulfillments only, and never rewrites the receipt.
+    sync_candidates = [d for d in decisions if has_terminal(d)]
+    for d in sync_candidates[: deps.per_visit]:
+        receipt = deps.terminal.terminal_for(
+            tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+        )
+        if receipt is None or receipt.kind != "floor":
+            continue
+        window = window_for(d)
+        if window is None:
+            continue
+        try:
+            claim = deps.claims.acquire(
+                tenant_id=d.tenant_id or "",
+                project=d.project,
+                decision_id=str(d.id),
+                window_start=window.start,
+                holder=deps.holder,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 - sync failure is narrow: this sprint only
+            logger.warning("fulfillment sync claim failed for sprint %s", d.id, exc_info=True)
+            report.skipped_claim.append(str(d.id))
+            continue
+        if claim is None:
+            report.skipped_claim.append(str(d.id))
+            continue
+        ctx = CloseContext(
+            decision=d, window=window, phase="terminal", visit=visit, now=now, claim=claim
+        )
+        try:
+            _late_merge_fulfillments(deps, ctx, report)
+        except Exception:  # noqa: BLE001 - one sprint never takes down the pass
+            logger.warning("fulfillment sync failed for sprint %s", d.id, exc_info=True)
+        finally:
+            try:
+                deps.claims.release(claim)
+            except Exception:  # noqa: BLE001
+                logger.warning("close claim release failed for sprint %s", d.id, exc_info=True)
 
     candidates = eligible_candidates(decisions, has_terminal=has_terminal, per_visit=deps.per_visit)
     # Midpoint visits also consider sprints that already have a terminal
@@ -1386,6 +1565,12 @@ def run_close_visit(
             deps.claims.mark_touched(claim)
             report.visited.append(str(d.id))
             if phase == "terminal" and _audit_give_up_exit(deps, ctx, report):
+                continue
+            if (
+                phase == "terminal"
+                and visit == "grace"
+                and _grace_attempts_exhausted_exit(deps, ctx, report)
+            ):
                 continue
             _run_chain(deps, ctx, report)
             if phase == "terminal":
@@ -1491,6 +1676,9 @@ def close_report_lines(receipt: TerminalReceipt) -> list[str]:
 __all__ = [
     "CLAIM_TTL",
     "GRACE",
+    "MAX_CLOSE_ATTEMPTS",
+    "NOOP_REASON_PREFIX",
+    "RECORD_LINKED_STAGES",
     "MACHINERY_BLOCK_CODES",
     "STAGES",
     "Claim",
@@ -1517,7 +1705,10 @@ __all__ = [
     "eligible_candidates",
     "freeze_window",
     "frozen_window",
+    "is_legitimate_noop",
     "is_machinery_block",
+    "lead_receipt_satisfies",
+    "lead_snapshot_id",
     "learnable_tasks",
     "machinery_blocked_orders",
     "owner_touches_for_sprint",
@@ -1525,5 +1716,7 @@ __all__ = [
     "phase_for",
     "receipt_satisfies",
     "run_close_visit",
+    "stage_receipt_satisfies",
     "terminal_receipt_id",
+    "written_ids_link_lead",
 ]
