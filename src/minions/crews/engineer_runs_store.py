@@ -200,6 +200,17 @@ class EngineerRunRecord(BaseModel):
     conflict_blocked_key: str | None = None
     # Set once the model has resolved a conflict here: a person merges it.
     owner_must_merge: bool = False
+    # PR-A3: hold provenance for ``owner_must_merge``. Stamped with the
+    # escalation's question id when an escalation is created: a hold
+    # standing while this marker names the live escalation is treated as
+    # escalation-owned, and a routed merge ruling for THAT escalation may
+    # clear it. Every independent setter of ``owner_must_merge`` (the
+    # autonomy merge protocol's handed-to-owner path, conflict
+    # resolution, a permit refusal in the review loop) clears this
+    # marker, so an independent hold — uncertain merge outcome, conflict,
+    # settings refusal — is never cleared by a ruling it did not come
+    # from. None (older rows, independent holds) never clears.
+    owner_must_merge_escalation_id: str | None = None
     # First-user test B3: an in-place repair (a fix or conflict decision run
     # against an existing PR's branch) saves its own run row with the same
     # pr_number. That row is a commit on the original PR, not a second PR:

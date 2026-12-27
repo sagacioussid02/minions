@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -212,10 +213,12 @@ def lead_decision_for_ruling(
     when its ruling lands on a question.
 
     A PR-bound ruling carries its action, the exact PR (repo + number)
-    and the head it was escalated at; with the PR's run record it is
-    completed with how ``apply_pr_rulings`` left it (PR-E (b)):
-    ``applied`` once the run records this question's ruling as applied,
-    else ``waiting``."""
+    and the head it was escalated at; with the PR's exactly-bound run
+    record it is completed with how ``apply_pr_rulings`` left it
+    (PR-E (b)): ``applied`` only on the run's exact application receipt
+    for this question at this head (see :func:`_applied_outcome`),
+    ``waiting`` while no receipt names it, and ``unverified`` when
+    there is no bound run or the receipt contradicts the ruling."""
     actor = question.decided_by or question.answered_by or PO_ACTOR
     obj: dict[str, Any] = {
         "question_id": str(question.id),
@@ -226,12 +229,16 @@ def lead_decision_for_ruling(
         obj["action"] = _ruling_action(question)
         if question.related_pr_repo:
             obj["pr_repo"] = question.related_pr_repo
-        if run is not None:
+        if run is None:
+            # No exactly-bound run: there is no evidence this ruling was
+            # ever carried out. Missing evidence reads ``unverified`` —
+            # never ``applied``, and no consent is inferred from it.
+            obj["outcome"] = "unverified"
+        else:
             if run.escalated_at_head:
                 obj["head"] = run.escalated_at_head
-            applied = run.ruling_applied_question_id == str(question.id)
-            obj["outcome"] = "applied" if applied else "waiting"
-            if applied and run.ruling_applied_action:
+            obj["outcome"] = _applied_outcome(question, run)
+            if obj["outcome"] == "applied" and run.ruling_applied_action:
                 obj["applied_action"] = run.ruling_applied_action
     return LeadDecision(
         kind="ruling",
@@ -242,31 +249,141 @@ def lead_decision_for_ruling(
     )
 
 
+def _applied_outcome(question: QuestionRecord, run: EngineerRunRecord) -> str:
+    """How a bound run leaves this ruling: ``applied``, ``waiting`` or
+    ``unverified`` (#712 attribution binding).
+
+    ``applied`` requires the exact application receipt for THIS
+    question at THIS revision: the run stamps this question's id as the
+    ruling it carried out, the stamped action agrees with the action
+    the question actually decided, and the head the ruling was
+    escalated at (the revision) is recorded. A receipt stamped for this
+    question that disagrees on action, or that carries no head, is
+    contradictory evidence — ``unverified``, never ``applied``. A run
+    whose receipt names another question (or none) has simply not
+    applied this ruling: ``waiting``."""
+    applied_qid = run.ruling_applied_question_id
+    if applied_qid is None or str(applied_qid) != str(question.id):
+        return "waiting"
+    if not run.escalated_at_head:
+        return "unverified"
+    if not run.ruling_applied_action or str(run.ruling_applied_action) != _ruling_action(question):
+        return "unverified"
+    return "applied"
+
+
+_PR_URL_RE = re.compile(r"github\.com/([^/]+/[^/]+)/pull/(\d+)")
+
+
+def _pr_ref_of(url: str | None) -> tuple[str, int] | None:
+    """(repo, number) parsed from a GitHub PR URL, else None."""
+    if not url:
+        return None
+    m = _PR_URL_RE.search(url)
+    return (m.group(1), int(m.group(2))) if m is not None else None
+
+
+def _sprint_task_for_question(
+    question: QuestionRecord, *, decision: Decision, tasks: Sequence[Task]
+) -> Task | None:
+    """The sprint task that opened this question's PR, on an EXACT PR
+    identity: the task belongs to this decision and project, and its
+    repo + number + URL all agree with the question's stamped repo +
+    number + URL. Every field must be present on the question — an
+    absent repo, number or URL is never guessed into a match."""
+    if (
+        question.related_pr_number is None
+        or not question.related_pr_repo
+        or not question.related_pr_url
+    ):
+        return None
+    for t in tasks:
+        if str(t.decision_id) != str(decision.id) or t.project != decision.project:
+            continue
+        if t.pr_number != question.related_pr_number or t.pr_url != question.related_pr_url:
+            continue
+        if _pr_ref_of(t.pr_url) == (question.related_pr_repo, question.related_pr_number):
+            return t
+    return None
+
+
+def _question_scoped_to_sprint(
+    question: QuestionRecord, *, decision: Decision, tasks: Sequence[Task]
+) -> bool:
+    """Exact sprint binding for a question record (#712): the full
+    identity chain — project, and either the original decision (a
+    stamped ``related_decision_id`` must be THIS sprint's decision; a
+    question stamped with another sprint's decision never rebinds by
+    PR number) or, with no decision stamp, an exact PR identity match
+    against one of the sprint's own tasks (see
+    :func:`_sprint_task_for_question`). A bare PR number never binds."""
+    if not question.project or question.project != decision.project:
+        return False
+    if question.related_decision_id is not None:
+        return str(question.related_decision_id) == str(decision.id)
+    return _sprint_task_for_question(question, decision=decision, tasks=tasks) is not None
+
+
 def ruling_bound_to_sprint(
     question: QuestionRecord, *, decision: Decision, tasks: Sequence[Task]
 ) -> bool:
     """A ruling belongs on this sprint's lead record only when its
-    question is bound to the sprint: by ``related_decision_id``, or by a
-    PR one of the sprint's tasks opened. A ruling on a direction
+    question is bound to the sprint by the exact identity chain
+    (:func:`_question_scoped_to_sprint`). A ruling on a direction
     question is never a sprint decision."""
     if (question.blocks or "").startswith("direction:"):
         return False
-    if str(question.related_decision_id) == str(decision.id):
-        return True
-    prs = {t.pr_number for t in tasks if t.pr_number is not None}
-    return question.related_pr_number is not None and question.related_pr_number in prs
+    return _question_scoped_to_sprint(question, decision=decision, tasks=tasks)
 
 
 def _run_for(
-    question: QuestionRecord, runs: Sequence[EngineerRunRecord]
+    question: QuestionRecord,
+    runs: Sequence[EngineerRunRecord],
+    *,
+    decision: Decision | None = None,
+    tasks: Sequence[Task] = (),
 ) -> EngineerRunRecord | None:
+    """The engineer run that owns this question's PR, on an EXACT
+    identity chain (#712): tenant, project, the original decision, the
+    sprint task that opened the PR, and repo + number + URL must all
+    agree with the sprint and the question. A run stamped with another
+    decision's / project's / task's identity never binds, however its
+    PR number matches; a field the binding needs and the run does not
+    carry (its decision, its tenant when the sprint has one, its PR
+    URL) means the run does not bind — it is never guessed."""
     if question.related_pr_number is None:
         return None
     for r in runs:
-        if r.pr_number == question.related_pr_number and (
-            not question.related_pr_url or r.pr_url == question.related_pr_url
-        ):
-            return r
+        if r.pr_number != question.related_pr_number:
+            continue
+        if decision is not None:
+            if str(r.decision_id) != str(decision.id):
+                continue
+            if r.tenant_id != decision.tenant_id:
+                continue
+            if tasks:
+                task = _sprint_task_for_question(question, decision=decision, tasks=tasks)
+                if task is not None:
+                    if r.task_id is not None and str(r.task_id) != str(task.id):
+                        continue
+                    if task.pr_url != r.pr_url:
+                        continue
+                elif question.related_decision_id is None:
+                    # The question itself has no exact task binding, so
+                    # no run can complete the chain for it either.
+                    continue
+        if r.project != question.project:
+            continue
+        if decision is not None and r.project != decision.project:
+            continue
+        ref = _pr_ref_of(r.pr_url)
+        if ref is None or ref[1] != question.related_pr_number:
+            continue
+        if question.related_pr_repo and ref[0] != question.related_pr_repo:
+            continue
+        if question.related_pr_url and r.pr_url != question.related_pr_url:
+            continue
+        return r
     return None
 
 
@@ -351,7 +468,11 @@ def decisions_from_records(
         actor = q.decided_by or q.answered_by or ""
         if actor in OWNER_ACTORS:
             continue  # the owner's own call is not a PO decision
-        out.append(lead_decision_for_ruling(question=q, run=_run_for(q, runs)))
+        out.append(
+            lead_decision_for_ruling(
+                question=q, run=_run_for(q, runs, decision=decision, tasks=tasks)
+            )
+        )
     return out
 
 
@@ -520,13 +641,21 @@ def build_lead_snapshot(
             if qid in ruled:
                 continue
             q = by_id.get(qid)
-            if q is not None and not ruling_bound_to_sprint(q, decision=decision, tasks=tasks):
+            if q is None:
+                continue  # an emitted ruling with no corresponding question is not promoted
+            if not ruling_bound_to_sprint(q, decision=decision, tasks=tasks):
                 continue
             ruled.add(qid)
         if d.identity not in seen:
             seen.add(d.identity)
             decisions.append(d)
     decisions.sort(key=lambda d: (d.kind, d.identity[1], d.actor))
+    # The question list the caller passes is unscoped (every project's
+    # questions): only this sprint's exactly-bound questions may feed
+    # the owner-touch counts or the review state (#712).
+    scoped_questions = [
+        q for q in questions if _question_scoped_to_sprint(q, decision=decision, tasks=tasks)
+    ]
     deltas = tuple(dict(d) for d in kpi_deltas) if closed else ()
     return LeadSnapshot(
         commitment=commitment,
@@ -540,7 +669,7 @@ def build_lead_snapshot(
             "closed": closed,
         },
         decisions=tuple(decisions),
-        owner_touches=owner_touches(floor=floor, questions=questions),
+        owner_touches=owner_touches(floor=floor, questions=scoped_questions),
         close_assessment=(
             render_close_assessment(
                 sprint_number=decision.sprint_number, floor=floor, kpi_deltas=deltas
@@ -549,7 +678,7 @@ def build_lead_snapshot(
             else None
         ),
         kpi_deltas=deltas,
-        sprint_review=sprint_review_state(decision=decision, questions=questions),
+        sprint_review=sprint_review_state(decision=decision, questions=scoped_questions),
         learning_facts=tuple(learning_facts),
     )
 
