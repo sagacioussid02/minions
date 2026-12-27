@@ -1693,6 +1693,7 @@ def _audit_sprints(
                 task_store=task_store,
                 tasks_for=tasks_for,
                 audit_store=audit_store,
+                engineer_runs_store=engineer_runs_store,
             )
         return count
     finally:
@@ -1803,6 +1804,7 @@ def _evaluate_sprint_leads(
     task_store: TaskStoreLike,
     tasks_for: Callable[[Decision], list[Task]],
     audit_store: Any,
+    engineer_runs_store: Any = None,
 ) -> int:
     """Write the crew-lead record for the sprints the floor sweep just
     visited (crew-lead-loop task 1, D1). Runs after the floor, replan
@@ -1868,8 +1870,22 @@ def _evaluate_sprint_leads(
         kpi_deltas_for=kpi_deltas_for,
         learning_facts_for=learning_facts_for,
         record=activity.append,
+        runs=_list_runs(engineer_runs_store),
     )
     return len(results)
+
+
+def _list_runs(engineer_runs_store: Any) -> list[Any]:
+    """The run records a lead's ruling entries complete from; none when
+    the store is absent or unreadable (the entries then say nothing of
+    the apply outcome, as before)."""
+    if engineer_runs_store is None:
+        return []
+    try:
+        return list(engineer_runs_store.list_all())
+    except Exception:  # noqa: BLE001 - a read, never a blocker
+        logger.warning("could not read engineer runs for the lead record", exc_info=True)
+        return []
 
 
 def _replan_blocked_orders(
