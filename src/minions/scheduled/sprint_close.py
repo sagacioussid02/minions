@@ -15,6 +15,7 @@ without one they are process-level in-memory stores (dev/tests).
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Sequence
@@ -165,16 +166,24 @@ def build_close_deps(
         raise RuntimeError("GitHub could not be read for the audit")
 
     def _sweep(fn: Any, ctx: CloseContext) -> StageResult:
-        fn(
-            store=OneDecisionStore(store, ctx.decision),
-            task_store=task_store,
-            engineer_runs_store=engineer_runs_store,
-            manifests_by_key=manifests_by_key,
-            github_for=github_for,
-            tasks_for=tasks_for,
-            window_for=window_for,
-            audit_store=audit_store,
-        )
+        offered: dict[str, Any] = {
+            "store": OneDecisionStore(store, ctx.decision),
+            "task_store": task_store,
+            "engineer_runs_store": engineer_runs_store,
+            "manifests_by_key": manifests_by_key,
+            "github_for": github_for,
+            "tasks_for": tasks_for,
+            "window_for": window_for,
+            "audit_store": audit_store,
+        }
+        # Pass each sweep only the arguments it takes: the steer sweep
+        # has no engineer_runs_store, and offering it raised TypeError on
+        # every terminal visit, so the chain stopped at steer and the
+        # learning and lead stages never ran (Dec 27).
+        params = inspect.signature(fn).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            offered = {k: v for k, v in offered.items() if k in params}
+        fn(**offered)
         return StageResult(outcome="evaluated")
 
     def stage_floor(ctx: CloseContext) -> StageResult:
