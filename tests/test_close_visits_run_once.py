@@ -69,3 +69,24 @@ def test_the_job_key_matches_the_key_finished_visits_are_checked_against() -> No
     materialize_jobs(store, inputs, START)
     keys = {j.dedupe_key for j in store.all() if j.kind == JobKind.SPRINT_CLOSE}
     assert keys == {sprint_close_key(T, "AaaG", D, v) for v in ("midpoint", "end", "grace")}
+
+
+def test_a_grace_visit_is_retried_hourly_while_the_sprint_stays_open() -> None:
+    from minions.scheduled.scheduler import finished_close_keys
+
+    now = START + timedelta(hours=5)
+    grace = sprint_close_key(T, "go-tally", D, "grace")
+    end = sprint_close_key(T, "go-tally", D, "end")
+    old = now - timedelta(hours=2)
+    recent = now - timedelta(minutes=20)
+    assert finished_close_keys([(grace, old), (end, old)], now) == {end}
+    assert finished_close_keys([(grace, recent), (end, old)], now) == {grace, end}
+    # So close_dues offers only the grace visit again, for an open sprint.
+    dues = close_dues(
+        [_row()],
+        closed_sprints=set(),
+        finished_keys=finished_close_keys([(grace, old), (end, old)], now)
+        | {sprint_close_key(T, "go-tally", D, "midpoint")},
+        cadence_by_project={},
+    )
+    assert [d.visit for d in dues[(T, "go-tally")]] == ["grace"]

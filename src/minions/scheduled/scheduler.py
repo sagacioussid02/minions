@@ -44,7 +44,7 @@ import json
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -92,6 +92,10 @@ PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
 # A new project's owner is still choosing its settings; their own finish
 # queues the analysis. The backstop waits this long (onboarding-v2 task 5).
 DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
+#: A sprint still without a terminal close receipt gets its grace visit
+#: again this long after the last one finished (a failed stage, e.g. an
+#: audit the database refused, is retried instead of left open forever).
+CLOSE_RETRY_AFTER = timedelta(hours=1)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 # Planning is work, not a ritual: its recurrence follows the manifest
@@ -838,6 +842,26 @@ def _saved_cadence_override(
     return getattr(settings, "planning_cadence_hours", None)
 
 
+def finished_close_keys(rows: Iterable[tuple[str, datetime]], now: datetime) -> set[str]:
+    """The close visits that count as done, from (dedupe_key, last
+    finished_at) rows of finished sprint_close jobs.
+
+    Every finished visit counts, except a grace visit that last finished
+    more than ``CLOSE_RETRY_AFTER`` ago: only sprints with no terminal
+    receipt reach ``close_dues``, so such a sprint's grace visit runs
+    again, at most once per interval, until a terminal receipt lands."""
+    out: set[str] = set()
+    for key, finished_at in rows:
+        if (
+            key.endswith(":grace")
+            and finished_at is not None
+            and finished_at < now - CLOSE_RETRY_AFTER
+        ):
+            continue
+        out.add(key)
+    return out
+
+
 def close_dues(
     close_rows: Iterable[tuple[Any, ...]],
     *,
@@ -1043,12 +1067,15 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 """
             )
             close_rows = cur.fetchall()
-            # A visit whose job finished runs once (see close_dues).
+            # A visit whose job finished runs once (see close_dues), save
+            # the hourly grace retry for a sprint still open (see
+            # finished_close_keys).
             cur.execute(
-                "SELECT dedupe_key FROM jobs WHERE kind = %s AND status IN ('succeeded', 'dead')",
+                "SELECT dedupe_key, MAX(finished_at) FROM jobs "
+                "WHERE kind = %s AND status IN ('succeeded', 'dead') GROUP BY dedupe_key",
                 (JobKind.SPRINT_CLOSE.value,),
             )
-            finished_close_keys = {r[0] for r in cur.fetchall()}
+            finished_keys = finished_close_keys(cur.fetchall(), datetime.now(tz=UTC))
             try:
                 cur.execute("SELECT tenant_id, project, decision_id FROM sprint_close_terminal")
                 closed_sprints = {(r[0], r[1], str(r[2])) for r in cur.fetchall()}
@@ -1057,7 +1084,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
         close_rows = []
         closed_sprints = set()
-        finished_close_keys = set()
+        finished_keys = set()
     cadence_by_project: dict[tuple[Any, str], int] = {}
     for tenant_id, project, _created_at, manifest_json in project_rows:
         raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
@@ -1068,7 +1095,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     close_due_by_project = close_dues(
         close_rows,
         closed_sprints=closed_sprints,
-        finished_keys=finished_close_keys,
+        finished_keys=finished_keys,
         cadence_by_project=cadence_by_project,
     )
 
