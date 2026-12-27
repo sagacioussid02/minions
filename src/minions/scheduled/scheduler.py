@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -96,6 +96,15 @@ DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
 #: again this long after the last one finished (a failed stage, e.g. an
 #: audit the database refused, is retried instead of left open forever).
 CLOSE_RETRY_AFTER = timedelta(hours=1)
+#: PR-D3 (d): the grace retry is BOUNDED — after this many finished
+#: grace visits a still-open sprint is no longer re-offered; the close
+#: pass lands its explicit unverified exit (MAX_CLOSE_ATTEMPTS) and the
+#: owner's release answer is its scoped machinery recovery.
+CLOSE_GRACE_MAX_FINISHES = 6
+#: PR-D3 (b): a terminally closed sprint gets a fulfillment-sync grace
+#: visit at most this often — late merges are credited to the original
+#: decision without re-running its close chain.
+FULFILLMENT_SYNC_AFTER = timedelta(hours=24)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 # Planning is work, not a ritual: its recurrence follows the manifest
@@ -860,20 +869,53 @@ def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[st
     return (str(tenant_id), project, str(decision_id))
 
 
+def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
+    """Whether a terminal lead stage counts COMPLETE (PR-D3 (a)).
+
+    ``info`` is the lead stage's latest receipt facts as the loader
+    read them: a plain outcome string (the legacy shape — outcome rule
+    only), or an ``(outcome, written_ids, reason)`` tuple / mapping.
+    The rich shape requires the receipt to name the records the lead
+    stage wrote — its written_ids must link the matched lead snapshot
+    id for THIS decision (``sprint-lead-<decision>-…``) — or name a
+    legitimate no-op. A bare ``evaluated`` with empty written_ids is a
+    callback success that wrote nothing: not complete."""
+    from minions.sprint_audit.close_pass import (
+        SATISFYING_OUTCOMES,
+        is_legitimate_noop,
+        written_ids_link_lead,
+    )
+
+    if info is None:
+        return False
+    if isinstance(info, str):
+        return info in SATISFYING_OUTCOMES
+    if isinstance(info, Mapping):
+        outcome = info.get("outcome")
+        written = info.get("written_ids") or []
+        reason = info.get("reason") or ""
+    else:
+        outcome, written, reason = info[0], info[1] or [], info[2] or ""
+    if outcome not in SATISFYING_OUTCOMES:
+        return False
+    return written_ids_link_lead(list(written), decision_id) or is_legitimate_noop(str(reason))
+
+
 def closed_close_sprints(
     terminal_rows: Iterable[tuple[Any, ...]],
-    lead_outcomes: dict[tuple[Any, str, str], str],
+    lead_outcomes: dict[tuple[Any, str, str], Any],
 ) -> set[tuple[str, str, str]]:
     """Sprints whose close is finished: a terminal receipt, and for a
-    floor receipt a satisfied terminal lead stage too. An unverified
-    terminal close ends the chain on its own (it releases nothing)."""
-    from minions.sprint_audit.close_pass import SATISFYING_OUTCOMES
-
+    floor receipt a satisfied terminal lead stage too (PR-D3 (a): the
+    lead receipt must link its lead snapshot id, not just report a
+    satisfying outcome). An unverified terminal close ends the chain
+    on its own (it releases nothing). Keys are text-normalized through
+    :func:`sprint_key` (#719)."""
     leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
     out: set[tuple[str, str, str]] = set()
-    for tid, proj, did, kind in terminal_rows:
+    for tid, proj, did, kind, *_rest in terminal_rows:
         key = sprint_key(tid, proj, did)
-        if kind != "floor" or leads.get(key) in SATISFYING_OUTCOMES:
+        if kind != "floor" or _lead_info_satisfies(leads.get(key), str(did)):
             out.add(key)
     return out
 
@@ -895,23 +937,49 @@ def close_releases_planning(payload: object, *, audited: bool, lead_satisfied: b
     )
 
 
-def finished_close_keys(rows: Iterable[tuple[str, datetime]], now: datetime) -> set[str]:
+def finished_close_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set[str]:
     """The close visits that count as done, from (dedupe_key, last
-    finished_at) rows of finished sprint_close jobs.
+    finished_at[, finish count]) rows of finished sprint_close jobs.
 
     Every finished visit counts, except a grace visit that last finished
     more than ``CLOSE_RETRY_AFTER`` ago: only sprints with no terminal
     receipt reach ``close_dues``, so such a sprint's grace visit runs
-    again, at most once per interval, until a terminal receipt lands."""
+    again, at most once per interval, until a terminal receipt lands.
+
+    PR-D3 (d): the retry is BOUNDED. A grace visit that has already
+    finished ``CLOSE_GRACE_MAX_FINISHES`` times counts as done for
+    good — it is not re-offered on day 1, day 10 or day 100 with the
+    original past cutoff. The close pass lands the sprint's explicit
+    unverified exit at the attempt bound; the stop is per-key, so
+    fresh work for every other sprint proceeds."""
     out: set[str] = set()
-    for key, finished_at in rows:
+    for row in rows:
+        key, finished_at = row[0], row[1]
+        finishes = int(row[2]) if len(row) > 2 and row[2] is not None else 1
         if (
             key.endswith(":grace")
             and finished_at is not None
             and finished_at < now - CLOSE_RETRY_AFTER
+            and finishes < CLOSE_GRACE_MAX_FINISHES
         ):
             continue
         out.add(key)
+    return out
+
+
+def fulfillment_sync_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set[str]:
+    """Grace keys due a fulfillment-sync visit (PR-D3 (b)): the grace
+    visit last finished more than ``FULFILLMENT_SYNC_AFTER`` ago.
+    ``close_dues`` spends these only on terminally closed sprints."""
+    out: set[str] = set()
+    for row in rows:
+        key, finished_at = row[0], row[1]
+        if (
+            key.endswith(":grace")
+            and finished_at is not None
+            and finished_at < now - FULFILLMENT_SYNC_AFTER
+        ):
+            out.add(key)
     return out
 
 
@@ -921,6 +989,7 @@ def close_dues(
     closed_sprints: set[tuple[Any, str, str]],
     finished_keys: set[str],
     cadence_by_project: dict[tuple[Any, str], int],
+    sync_keys: set[str] | frozenset[str] = frozenset(),
 ) -> dict[tuple[Any, str], list[SprintCloseDue]]:
     """The close visits still to run, per project.
 
@@ -929,7 +998,13 @@ def close_dues(
     only against ACTIVE jobs, so without this every scheduler pass
     re-enqueued every finished visit of every sprint still lacking a
     terminal receipt (about 200 sprint_close jobs an hour on Dec 26,
-    which starved execute_approved and pr_review for the tenant)."""
+    which starved execute_approved and pr_review for the tenant).
+
+    PR-D3 (b): a CLOSED sprint whose grace key is in ``sync_keys``
+    (its last grace visit finished more than FULFILLMENT_SYNC_AFTER
+    ago) gets exactly one grace due — the fulfillment-sync visit. The
+    close pass's chain does not re-run for it (its terminal receipt
+    satisfies every key); only late merges append fulfillments."""
     from minions.sprint_audit.close_pass import due_times as _close_due_times
     from minions.sprints.window import SprintWindow as _SprintWindow
 
@@ -937,6 +1012,27 @@ def close_dues(
     out: dict[tuple[Any, str], list[SprintCloseDue]] = {}
     for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
         if sprint_key(tid, proj, did) in closed:
+            if sprint_close_key(tid, proj, did, "grace") in sync_keys:
+                try:
+                    end = (
+                        datetime.fromisoformat(fend)
+                        if fend
+                        else (resolved_at or created_at)
+                        + timedelta(
+                            hours=cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
+                        )
+                    )
+                    out.setdefault((tid, proj), []).append(
+                        SprintCloseDue(
+                            tenant_id=tid,
+                            project=proj,
+                            decision_id=str(did),
+                            visit="grace",
+                            run_at=end,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
+                    continue
             continue
         try:
             if fstart and fend:
@@ -1125,11 +1221,14 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             # the hourly grace retry for a sprint still open (see
             # finished_close_keys).
             cur.execute(
-                "SELECT dedupe_key, MAX(finished_at) FROM jobs "
+                "SELECT dedupe_key, MAX(finished_at), COUNT(*) FROM jobs "
                 "WHERE kind = %s AND status IN ('succeeded', 'dead') GROUP BY dedupe_key",
                 (JobKind.SPRINT_CLOSE.value,),
             )
-            finished_keys = finished_close_keys(cur.fetchall(), datetime.now(tz=UTC))
+            job_rows = cur.fetchall()
+            _now = datetime.now(tz=UTC)
+            finished_keys = finished_close_keys(job_rows, _now)
+            sync_keys = fulfillment_sync_keys(job_rows, _now)
             try:
                 # A sprint is done once its terminal receipt is written AND
                 # its close chain finished: the floor stage writes the
@@ -1141,11 +1240,15 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 terminal_rows = cur.fetchall()
                 cur.execute(
                     "SELECT DISTINCT ON (tenant_id, project, decision_id) "
-                    "tenant_id, project, decision_id, outcome FROM sprint_close_receipts "
+                    "tenant_id, project, decision_id, outcome, written_ids, reason "
+                    "FROM sprint_close_receipts "
                     "WHERE phase = 'terminal' AND stage = 'lead' "
                     "ORDER BY tenant_id, project, decision_id, seq DESC"
                 )
-                lead_outcomes = {(r[0], r[1], str(r[2])): r[3] for r in cur.fetchall()}
+                lead_outcomes = {}
+                for r in cur.fetchall():
+                    written = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
+                    lead_outcomes[(r[0], r[1], str(r[2]))] = (r[3], list(written), r[5] or "")
                 closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
             except Exception:  # noqa: BLE001 - table lands with migration 0058
                 closed_sprints = set()
@@ -1153,6 +1256,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         close_rows = []
         closed_sprints = set()
         finished_keys = set()
+        sync_keys = set()
     cadence_by_project: dict[tuple[Any, str], int] = {}
     for tenant_id, project, _created_at, manifest_json in project_rows:
         raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
@@ -1165,6 +1269,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         closed_sprints=closed_sprints,
         finished_keys=finished_keys,
         cadence_by_project=cadence_by_project,
+        sync_keys=sync_keys,
     )
 
     # Planning gate release (PR-C): for each in-flight predecessor,
@@ -1193,18 +1298,23 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 cur.execute("SELECT DISTINCT tenant_id, decision_id FROM sprint_audits")
                 audit_ids = {(str(r[0]), str(r[1])) for r in cur.fetchall()}
                 cur.execute(
-                    "SELECT tenant_id, project, decision_id, stage, outcome "
+                    "SELECT tenant_id, project, decision_id, stage, outcome, "
+                    "written_ids, reason "
                     "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
                 )
                 lead_ok: dict[tuple[str, str, str], bool] = {}
-                for tid, proj, did, stage, outcome in cur.fetchall():
+                for tid, proj, did, stage, outcome, written_raw, reason in cur.fetchall():
                     if stage == "lead":
-                        lead_ok[sprint_key(tid, proj, did)] = outcome in (
-                            "evaluated",
-                            "declined",
-                            "added",
-                            "missed",
-                            "unverified",
+                        # PR-D3 (a): release requires the lead receipt to
+                        # LINK its matched lead snapshot id — a callback
+                        # success (outcome alone) is not a release.
+                        written = (
+                            written_raw
+                            if isinstance(written_raw, list)
+                            else json.loads(written_raw or "[]")
+                        )
+                        lead_ok[sprint_key(tid, proj, did)] = _lead_info_satisfies(
+                            (outcome, list(written), reason or ""), str(did)
                         )
                 cur.execute("SELECT payload FROM questions")
                 qrows = cur.fetchall()

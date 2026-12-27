@@ -831,18 +831,25 @@ def _close_release_flags(tenant_id: UUID, name: str, sprint: int) -> tuple[bool,
             )
             audit = cur.fetchone() is not None
             cur.execute(
-                "SELECT outcome FROM sprint_close_receipts WHERE tenant_id = %s "
+                "SELECT outcome, written_ids, reason FROM sprint_close_receipts "
+                "WHERE tenant_id = %s "
                 "AND project = %s AND decision_id = %s AND phase = 'terminal' "
                 "AND stage = 'lead' ORDER BY seq DESC LIMIT 1",
                 (str(tenant_id), name, did),
             )
             lrow = cur.fetchone()
-            lead_ok = lrow is not None and lrow[0] in (
-                "evaluated",
-                "declined",
-                "added",
-                "missed",
-                "unverified",
+            # PR-D3 (a): the lead receipt must LINK its matched lead
+            # snapshot id for this decision — outcome alone (a callback
+            # success that wrote nothing) never releases planning.
+            from minions.scheduled.scheduler import _lead_info_satisfies
+
+            lead_ok = lrow is not None and _lead_info_satisfies(
+                (
+                    lrow[0],
+                    list(lrow[1]) if isinstance(lrow[1], list) else _json.loads(lrow[1] or "[]"),
+                    lrow[2] or "",
+                ),
+                did,
             )
             verified = bool(
                 payload.get("kind") == "floor"
