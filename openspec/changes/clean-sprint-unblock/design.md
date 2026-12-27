@@ -221,6 +221,15 @@ it is an explicit, owner-visible mode, not a second resolver.
 `window.py`'s window does not take the launch override today and
 does not gain it.
 
+**Amended Dec 27 (owner decision).** The launch gap applies only when
+it is the shorter of the two: `effective_cadence` returns
+`min(launch planning_gap_hours, resolved cadence)`. An owner who saved
+a shorter cadence (the 1-hour test projects) plans on it; with no
+cadence set the resolver gives 168 and the launch gap stands as
+before. Reason: with the gap winning, a 1-hour sprint window closed
+and the next plan waited 48 hours, so the owner's setting did nothing
+for planning.
+
 ### D-B3. Already-materialized jobs follow a changed resolution
 
 `materialize_jobs` already reconciles through `_ensure`, which

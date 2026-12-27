@@ -260,11 +260,17 @@ def _initiative_interval(p: ProjectInput) -> timedelta:
 
 
 def effective_cadence(p: ProjectInput) -> tuple[int, int]:
-    """(planning, scrum) cadence in hours. Computed, never written back."""
+    """(planning, scrum) cadence in hours. Computed, never written back.
+
+    In launch, the launch planning gap applies unless the resolved
+    cadence (the owner's saved HQ cadence, else the manifest's) is
+    shorter: an owner who set a shorter cadence gets it (D-B2 as amended
+    Dec 27). With no cadence set the resolver gives 168, so the launch
+    gap stands exactly as before."""
     s = launch_settings(p)
     if s is None:
         return p.planning_cadence_hours, p.scrum_cadence_hours
-    return s.planning_gap_hours, s.scrum_hours
+    return min(s.planning_gap_hours, p.planning_cadence_hours), s.scrum_hours
 
 
 def planning_blocker(p: ProjectInput) -> str | None:

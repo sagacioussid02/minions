@@ -359,7 +359,7 @@ def test_a_running_job_is_not_moved_by_a_cadence_change() -> None:
 # ---- the launch override still applies after resolution ------------------------
 
 
-def test_the_launch_gap_applies_over_the_resolved_cadence() -> None:
+def test_a_shorter_owner_cadence_beats_the_launch_gap() -> None:
     resolved = ProjectInput(tenant_id=A, project="p", created_at=CREATED, planning_cadence_hours=1)
     assert effective_cadence(resolved) == (1, 168)
 
@@ -370,13 +370,17 @@ def test_the_launch_gap_applies_over_the_resolved_cadence() -> None:
         planning_cadence_hours=1,
         launch_counted=1,
     )
-    # Resolve first, then the explicit launch override (D-B2): the
-    # launch planning gap wins over the resolved 1h, exactly as today.
-    assert effective_cadence(in_launch) == (24, 24)
+    # D-B2 as amended Dec 27: the launch gap applies unless the owner's
+    # resolved cadence is shorter. A saved 1h wins over launch's 24h.
+    assert effective_cadence(in_launch) == (1, 24)
 
     store = FakeJobStore()
     store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
     _finish_planning(store, NOW)
     assert _next_planning_run_at(
         store, SchedulerInputs(projects=[in_launch]), NOW
-    ) == NOW + timedelta(hours=24)
+    ) == NOW + timedelta(hours=1)
+
+    # With no cadence set the resolver gives 168 and the launch gap stands.
+    unset = ProjectInput(tenant_id=A, project="p", created_at=CREATED, launch_counted=2)
+    assert effective_cadence(unset) == (48, 24)
