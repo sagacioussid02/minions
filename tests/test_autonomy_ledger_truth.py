@@ -381,3 +381,36 @@ def test_a_clean_pr_the_owner_fixed_is_never_credited_to_the_crew() -> None:
     gh.state = "clean"
     world.sweep("d2")
     assert "resolve" not in _conflict_outcomes(world)
+
+
+def test_two_failed_resolutions_in_a_row_leave_the_conflict_to_the_owner() -> None:
+    # Each resolution pushes, so the head moves, yet the PR stays dirty
+    # (ts-tally #3, Dec 26). The crew tries twice, then stops queueing.
+    gh = _ConflictGH()
+    world = _ConflictWorld(gh)
+    world.sweep("d1")
+    for n, head in enumerate(("h2", "h3", "h4"), start=2):
+        world.filed[-1].status = DecisionStatus.EXECUTED
+        gh.head_sha = head
+        world.sweep(f"d{n}")
+    assert world.queued == 2
+    outcomes = _conflict_outcomes(world)
+    assert outcomes.count("resolve_failed") == 2
+    assert outcomes[-1] == "left_for_owner"
+    left = [e for e in world.entries if (e.extra or {}).get("outcome") == "left_for_owner"]
+    assert "leaves this one to the owner" in str(left[-1].extra)
+
+
+def test_a_verified_resolution_resets_the_count() -> None:
+    gh = _ConflictGH()
+    world = _ConflictWorld(gh)
+    world.sweep("d1")
+    world.filed[-1].status = DecisionStatus.EXECUTED
+    gh.head_sha = "h2"
+    world.sweep("d2")  # h1 failed, h2 queued
+    world.filed[-1].status = DecisionStatus.EXECUTED
+    gh.state = "blocked"
+    world.sweep("d3")  # h2 verified resolved
+    gh.state, gh.head_sha = "dirty", "h3"  # the base moved again later
+    world.sweep("d4")
+    assert world.queued == 3
