@@ -128,6 +128,13 @@ def decide(
     return "resolve", "low-risk conflict"
 
 
+# After this many resolutions in a row leave a PR still conflicting, the
+# crew stops and leaves the conflict to the owner. Each push moves the
+# head, so without a cap every pass queued a fresh attempt and emailed
+# the owner again (ts-tally #3, Dec 26: one failed attempt an hour).
+MAX_FAILED_ATTEMPTS = 2
+
+
 def handle_conflicts(
     *,
     tenant_id: str,
@@ -202,6 +209,25 @@ def handle_conflicts(
             a for a in _attempts(pr_number) if not _attempt_settled(_extra(a).get("attempt_key"))
         ]
         return open_attempts[-1] if open_attempts else None
+
+    def _failed_in_a_row(pr_number: int | None) -> int:
+        """Failed resolutions on this PR since its last verified one."""
+        rows = sorted(
+            (
+                e
+                for e in entries
+                if _extra(e).get("action") == ACTION
+                and _extra(e).get("pr_number") == pr_number
+                and _extra(e).get("outcome") in ("resolve", "resolve_failed")
+            ),
+            key=lambda e: e.timestamp,
+        )
+        n = 0
+        for e in reversed(rows):
+            if _extra(e).get("outcome") == "resolve":
+                break
+            n += 1
+        return n
 
     def _failed_entry(
         rec: EngineerRunRecord, pr: Any, attempt_key: Any, risk: str, reason: str
@@ -372,7 +398,15 @@ def handle_conflicts(
                         )
                     )
                     counts["resolve_failed"] += 1
-                queue_resolution(rec, risk)
+                failed = _failed_in_a_row(rec.pr_number)
+                if failed >= MAX_FAILED_ATTEMPTS:
+                    outcome = "left_for_owner"
+                    reason = (
+                        f"{failed} conflict resolutions in a row left PR #{rec.pr_number} "
+                        "still conflicting, so the crew leaves this one to the owner"
+                    )
+                else:
+                    queue_resolution(rec, risk)
             rec.conflict_blocked_key = key
             save(rec)
             if outcome == "resolve" and already_queued:
