@@ -295,6 +295,52 @@ def _record_pr_identity(
     return repo, record.pr_number
 
 
+def _record_pr_parts(
+    record: EngineerRunRecord, manifest: Manifest | None
+) -> tuple[str | None, str | None, int | None, str | None]:
+    """(manifest_repo, url_repo, number, contradiction) for a run
+    record (PR-A3b): the manifest's repo and the record's own PR-URL
+    repo are reported SEPARATELY — when both name a repo and they
+    disagree, that is a contradiction, never silently resolved by
+    letting the manifest win over the record's URL (Dot's retest)."""
+    manifest_repo = _norm_repo(getattr(getattr(manifest, "source", None), "repo", None))
+    url_repo, url_number = _ref_parts(record.pr_url)
+    if url_number is not None and record.pr_number is not None and url_number != record.pr_number:
+        return (
+            manifest_repo,
+            url_repo,
+            record.pr_number,
+            f"the run record names PR #{record.pr_number} but its PR URL names #{url_number}",
+        )
+    if manifest_repo is not None and url_repo is not None and manifest_repo != url_repo:
+        return (
+            manifest_repo,
+            url_repo,
+            record.pr_number,
+            f"the project's manifest names {manifest_repo} but the run record's "
+            f"PR URL names {url_repo}#{record.pr_number}",
+        )
+    return manifest_repo, url_repo, record.pr_number, None
+
+
+def _client_repo(
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+) -> str | None:
+    """The repo the CURRENT GitHub client is scoped to, when it names
+    one (the real client carries ``repo``; a client that names none
+    contributes no identity fact)."""
+    if manifest is None:
+        return None
+    try:
+        github = open_github(manifest)
+    except Exception:  # noqa: BLE001 - an unreadable client never loosens a gate
+        return None
+    if github is None:
+        return None
+    return _norm_repo(getattr(github, "repo", None))
+
+
 def _scoped_pr_number(q: QuestionRecord) -> int | None:
     """The PR number a question is scoped to, when its stored identity
     names one consistently. None when it names none — or contradicts
@@ -410,9 +456,36 @@ def apply_pr_rulings(
             outcomes.append(o)
             return o
 
+        # PR-A3b: the head this ruling was escalated at, captured
+        # before ANY branch below can clear it — the immutable
+        # application receipt is written from this, never from the
+        # mutable escalation fields after the fact.
+        escalation_head = record.escalated_at_head
+
+        def write_receipt(
+            receipt_action: PrAction,
+            result: str,
+            *,
+            _r: EngineerRunRecord = record,
+            _q: str = qid,
+            _head: str | None = escalation_head,
+        ) -> None:
+            """Persist the immutable application receipt (PR-A3b)
+            BEFORE the escalation fields are cleared: scoped question
+            id, action, head, and result ("routed" / "applied" /
+            "waiting" / "denied"). ``lead_decision_for_ruling`` reads
+            this receipt; a waiting/denied receipt is never promoted
+            by a later escalation re-setting ``escalated_at_head``."""
+            _r.ruling_receipt_question_id = str(_q)
+            _r.ruling_receipt_action = receipt_action
+            _r.ruling_receipt_head = _head
+            _r.ruling_receipt_result = result
+            _r.ruling_receipt_at = now
+
         def clear_without_routing(
             applied_action: PrAction,
             *,
+            receipt_result: str = "denied",
             _r: EngineerRunRecord = record,
             _q: str = qid,
         ) -> None:
@@ -420,6 +493,7 @@ def apply_pr_rulings(
             ruling is stamped, but the PR is NOT routed — no counter
             reset, no crew round spent, no review/hold change. The
             ordinary owner path owns the PR from here."""
+            write_receipt(applied_action, receipt_result)
             _r.escalated_question_id = None
             _r.escalated_at_head = None
             _r.repair_lease_holder = None
@@ -512,47 +586,86 @@ def apply_pr_rulings(
                     out("reasked", f"contradictory PR identity: {contradiction}",
                         action=action, by=by)  # fmt: skip
                     continue
-                if identity is None:
-                    # Absent scope: the question names no PR, so there is
-                    # no exact PR this ruling can bind to — it does not
-                    # apply. No re-ask: re-asking cannot manufacture the
-                    # scope a ruling was decided without, and a re-ask
-                    # would loop on every sweep. Like the consent denial
-                    # below (D-A6), the escalation clears without routing
-                    # and the PR falls back to the owner's ordinary path.
+                if identity is None or identity[0] is None or identity[1] is None:
+                    # Absent OR PARTIAL scope (PR-A3b): the question
+                    # must name a FULL PR identity — repo AND number.
+                    # A number-only question (related_pr_number set, no
+                    # repo/URL/blocks) names no exact PR this ruling can
+                    # bind to, so it does not apply — partial identities
+                    # are denied, never routed on the fields that happen
+                    # to be present. No re-ask: re-asking cannot
+                    # manufacture the scope a ruling was decided
+                    # without, and a re-ask would loop on every sweep.
+                    # Like the consent denial below (D-A6), the
+                    # escalation clears without routing (receipt result
+                    # "waiting") and the PR falls back to the owner's
+                    # ordinary path.
                     logger.info(
-                        "merge ruling for %s not applied: the question names no PR scope",
+                        "merge ruling for %s not applied: the question names "
+                        "no full PR scope (identity=%s)",
                         record.pr_url,
+                        identity,
                     )
                     if not dry_run:
-                        clear_without_routing(action)
+                        clear_without_routing(action, receipt_result="waiting")
                     out("waiting",
-                        "the merge ruling names no PR on the question; it does not apply",
+                        "the merge ruling names no PR with a full identity (repo and "
+                        "number) on the question; it does not apply",
                         action=action, by=by)  # fmt: skip
                     continue
                 scoped_repo, scoped_number = identity
-                record_repo, _ = _record_pr_identity(record, manifest)
-                if scoped_number is not None and scoped_number != record.pr_number:
+                manifest_repo, url_repo, record_number, record_contradiction = _record_pr_parts(
+                    record, manifest
+                )
+                if record_contradiction is not None:
+                    # PR-A3b: the run's own facts disagree (manifest
+                    # repo vs the record's PR URL) — denied, naming
+                    # both sides; the manifest never silently wins.
+                    reason = (
+                        f"The merge ruling cannot be applied: {record_contradiction}. "
+                        "Which pull request should the crew merge, or should it "
+                        "be left for you?"
+                    )
+                    if not dry_run:
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                    out("reasked", f"contradictory run PR identity: {record_contradiction}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                record_repo = manifest_repo or url_repo
+                if record_repo is None or record_number is None:
+                    # The run itself names no full identity to bind
+                    # against: denied without routing, visibly.
+                    logger.info(
+                        "merge ruling for %s not applied: the run record names "
+                        "no full PR identity (repo=%s, number=%s)",
+                        record.pr_url,
+                        record_repo,
+                        record_number,
+                    )
+                    if not dry_run:
+                        clear_without_routing(action, receipt_result="waiting")
+                    out("waiting",
+                        "the run record does not name a full PR (repo and number); "
+                        "the merge ruling does not apply",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                if scoped_number != record_number:
                     reason = (
                         f"The merge ruling was made about PR #{scoped_number}, but this "
-                        f"escalation is for PR #{record.pr_number}. Should the crew "
+                        f"escalation is for PR #{record_number}. Should the crew "
                         "merge this one, or leave it for you?"
                     )
                     if not dry_run:
                         _reask(q, reason=reason, now=now)
                         questions_store.save(q)
-                    out("reasked", f"the ruling scoped PR #{scoped_number}, not #{record.pr_number}",
+                    out("reasked", f"the ruling scoped PR #{scoped_number}, not #{record_number}",
                         action=action, by=by)  # fmt: skip
                     continue
-                if (
-                    scoped_repo is not None
-                    and record_repo is not None
-                    and scoped_repo != record_repo
-                ):
+                if scoped_repo != record_repo:
                     reason = (
-                        f"The merge ruling was made about {scoped_repo}"
-                        f"#{scoped_number if scoped_number is not None else record.pr_number}, "
-                        f"but this escalation is for {record_repo}#{record.pr_number}. "
+                        f"The merge ruling was made about {scoped_repo}#{scoped_number}, "
+                        f"but this escalation is for {record_repo}#{record_number}. "
                         "Should the crew merge this one, or leave it for you?"
                     )
                     if not dry_run:
@@ -560,6 +673,20 @@ def apply_pr_rulings(
                         questions_store.save(q)
                     out("reasked",
                         f"the ruling scoped {scoped_repo}, not {record_repo}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                client_repo = _client_repo(manifest, open_github)
+                if client_repo is not None and client_repo != scoped_repo:
+                    reason = (
+                        f"The merge ruling was made about {scoped_repo}#{scoped_number}, "
+                        f"but the current GitHub client is scoped to {client_repo}. "
+                        "Should the crew merge this one, or leave it for you?"
+                    )
+                    if not dry_run:
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                    out("reasked",
+                        f"the ruling scoped {scoped_repo}, not the client's {client_repo}",
                         action=action, by=by)  # fmt: skip
                     continue
                 pinned = record.escalated_at_head
@@ -664,7 +791,10 @@ def apply_pr_rulings(
                 record.escalated_question_id = None
                 record.escalated_at_head = None
                 close_episode(record)
-                if record.owner_must_merge_escalation_id == str(qid):
+                if (
+                    record.owner_must_merge_escalation_id == str(qid)
+                    and not record.owner_must_merge_independent
+                ):
                     record.owner_must_merge = False
                     record.merge_blocked_reason = None
                     record.owner_must_merge_escalation_id = None
@@ -681,6 +811,11 @@ def apply_pr_rulings(
                                 "merge gates decide whether it merges."
                             ),
                         )
+            # PR-A3b: the immutable receipt is written BEFORE the
+            # record is persisted with its escalation fields cleared —
+            # a merge ruling's result is "routed" (it made no merge
+            # itself); any other carried-out action is "applied".
+            write_receipt(action, "routed" if action == "merge" else "applied")
             record.ruling_applied_question_id = str(qid)
             record.ruling_applied_action = action
             record.ruling_applied_at = now
