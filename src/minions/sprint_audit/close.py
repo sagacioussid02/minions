@@ -31,7 +31,14 @@ from minions.launch.close import is_closable
 from minions.models.decision import Decision, DecisionStatus
 from minions.runs.api import load_run, resolve_tenant, start_run
 from minions.runs.model import Failure
-from minions.sprint_audit.rules import PlannedTask, PrFile, SprintPR, audit_sprint
+from minions.sprint_audit.rules import (
+    PlannedTask,
+    PrFile,
+    Reason,
+    SprintAudit,
+    SprintPR,
+    audit_sprint,
+)
 from minions.sprint_audit.store import ClosedBy, SprintAuditStoreLike, StoredAudit
 
 if TYPE_CHECKING:
@@ -184,9 +191,39 @@ def closed_by(
         return "all_tasks_ended"
     if later_plan_approved and (window_open is False or later_plan_approved_by_owner):
         return "next_plan_approved"
-    if window_open is False and tasks:
+    if window_open is False:
+        # An empty sprint past its window closes too (PR-E (a)): a sprint
+        # whose orders never reached the queue is missed, not running.
         return "window_ended"
     return None
+
+
+def plan_titles(d: Decision) -> list[str]:
+    """The approved plan's items: the orders this sprint expected."""
+    plan = d.structured_plan
+    if plan is None:
+        return []
+    sections = (plan.features, plan.bugs, plan.tech_debt, plan.ops, plan.docs)
+    return [i.title for section in sections for i in section if i.title]
+
+
+def none_dispatched(d: Decision) -> Reason:
+    """Why a sprint with no tasks closed missed (PR-E (a)): the plan's
+    expected orders and the recorded dispatch skip, if any."""
+    titles = plan_titles(d)
+    skip = (d.__pydantic_extra__ or {}).get("last_dispatch_skip")
+    code = skip.get("code") if isinstance(skip, dict) else None
+    expected = (
+        f"{len(titles)} planned order{'s' if len(titles) != 1 else ''} "
+        f"({'; '.join(titles[:5])}{' …' if len(titles) > 5 else ''})"
+        if titles
+        else "no planned orders"
+    )
+    why = f" Dispatch recorded: {code}." if code else ""
+    return Reason(
+        "none_dispatched",
+        f"No order was dispatched: the window ended with {expected} and zero tasks.{why}",
+    )
 
 
 def gather(
@@ -385,6 +422,8 @@ def audit_closed_sprints(
                     run.retried(failure)
             continue
         result = audit_sprint(prs, planned)
+        if not tasks and not prs:
+            result = SprintAudit(result.verdict, (none_dispatched(d), *result.reasons), result.prs)
         stored = audit_store.insert(
             StoredAudit.of(
                 result,
