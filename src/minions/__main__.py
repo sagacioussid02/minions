@@ -3096,6 +3096,7 @@ def worker(
         from minions.crews.engineer import branch_has_operator_commits
         from minions.learning.store_factory import make_agent_learning_store
         from minions.scheduled import run_pr_review_loop
+        from minions.tasks.store_factory import make_task_store
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
@@ -3168,6 +3169,9 @@ def worker(
             tenant_id=tenant,
             learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
             in_place_dispatch="fix_decision",
+            # Dot #747 point 5: bounded post-merge work-order checks run
+            # inside this tenant review sweep, not a week later.
+            task_store=make_task_store(TASKS_PATH),
         )
 
         # First-user test B3: the hosted repair loop. A PR whose owner or
@@ -4626,7 +4630,10 @@ def cron_post_deploy_verify(
         deployment_store=make_deployment_store(DEPLOYMENTS_PATH),
         decision_store=_store(),
         notifier=_notifier(),
-        open_github_client=_open_github_client,
+        # required=False (Dot #747 point 3): a revoked installation for
+        # one project must degrade to read-unverified for that project,
+        # never abort the whole sweep with typer.Exit.
+        open_github_client=lambda m: _open_github_client(m, required=False),
         dry_run=dry_run,
         projects=[project] if project else None,
         # work-orders-plan-gate task 7: re-run merged work orders' checks

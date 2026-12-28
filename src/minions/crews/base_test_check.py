@@ -90,6 +90,12 @@ class BaseRun:
     failed_assertion: Iterable[str] = ()
     errored: Mapping[str, str] | Iterable[str] = field(default_factory=dict)
     passed: Iterable[str] = ()
+    # Execution receipts (test-evidence fix, Dot #747 review): tests the
+    # reporter recorded as SKIPPED (they did not execute — never a pass),
+    # and the full execution id per bare name (``module::name`` /
+    # ``file::title``) so a verdict can be traced to one collected record.
+    skipped: Iterable[str] = ()
+    execution_ids: Mapping[str, str] = field(default_factory=dict)
 
     def error_texts(self) -> dict[str, str]:
         if isinstance(self.errored, Mapping):
