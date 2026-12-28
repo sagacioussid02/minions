@@ -158,7 +158,7 @@ def test_lead_legitimate_noop_counts_complete() -> None:
     def lead(_ctx: cp.CloseContext) -> cp.StageResult:
         return cp.StageResult(
             outcome="evaluated",
-            reason="no-op: sprint has no tasks, so no lead snapshot is written",
+            reason="no-op: no-tasks — sprint has no tasks, so no lead snapshot is written",
         )
 
     deps = deps_for(stages=stages_with(lead), terminal_receipt_for=floor_receipt_for)
@@ -178,7 +178,9 @@ def test_closed_close_sprints_requires_the_matched_lead_snapshot_id() -> None:
     mine = cp.lead_snapshot_id(d.id, 0)
     assert closed_close_sprints(rows, {key: ("evaluated", [mine, "learning-1"], "")}) == {key}
     # A named legitimate no-op also closes.
-    assert closed_close_sprints(rows, {key: ("evaluated", [], "no-op: nothing to lead")}) == {key}
+    assert closed_close_sprints(
+        rows, {key: ("evaluated", [], "no-op: no-tasks — nothing to lead")}
+    ) == {key}
 
 
 # ---- (b) fulfillment sync ---------------------------------------------------------
@@ -267,8 +269,10 @@ def test_late_merge_syncs_to_original_decision_and_value_check_credits_it() -> N
         len(deps.terminal.fulfillments_for(tenant_id=T, project=d.project, decision_id=str(d.id)))
         == 1
     )
-    # The predecessor value check READs the fulfillment and credits the
-    # ORIGINAL decision: merged 0 -> 1, verdict below_floor -> met.
+    # The predecessor value check READs the fulfillment and records it
+    # on the ORIGINAL decision as DELIVERED LATE (PR-D3b (iii)): the
+    # at-close counts and verdict stand — a late merge does not erase
+    # the original miss, so merged stays 0 and below_floor stays.
     floor_entry = ActivityEntry(
         timestamp=WINDOW.end, event="sprint_floor", run_id=f"sprint-floor-{d.id}-0",
         crew="sprint_audit", project=d.project, decision_id=str(d.id), agents=(),
@@ -281,9 +285,10 @@ def test_late_merge_syncs_to_original_decision_and_value_check_credits_it() -> N
     )  # fmt: skip
     evidence = evidence_from_records(decision=d, floor_entry=floor_entry, fulfillments=got)
     assert evidence is not None and evidence.floor is not None
-    assert evidence.floor.merged == 1 and evidence.floor.merged_prs == (7,)
-    assert evidence.floor.verdict == "met"
+    assert evidence.floor.merged == 0 and evidence.floor.merged_prs == ()
+    assert evidence.floor.verdict == "below_floor"
     assert evidence.fulfilled_prs == (7,)
+    assert evidence.delivered_late == (7,)
     assert evidence.close_assessment is not None and "PR #7" in evidence.close_assessment
 
 
@@ -389,7 +394,7 @@ def test_production_midpoint_audit_stage_is_a_named_noop(monkeypatch: Any) -> No
     )
     result = deps.stages["audit"](ctx)
     assert result.outcome == "evaluated"
-    assert result.reason.startswith("no-op: audit is terminal-only")
+    assert result.reason.startswith("no-op: audit-terminal-only")
     assert WINDOW.start.isoformat() in result.reason and WINDOW.end.isoformat() in result.reason
 
 

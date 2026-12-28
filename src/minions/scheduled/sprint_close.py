@@ -90,6 +90,17 @@ class FilteredStore:
     def list_by_status(self, status: Any) -> list[Decision]:
         return [d for d in self._decisions if d.status == status]
 
+    def all_decisions(self) -> list[Decision]:
+        """Every decision in the underlying store (PR-D3b rider).
+
+        The claimed/write set above is the filtered list; counts that
+        need the project's complete scoped history — which sprint was
+        its first, so the floor target matches the full sweep's — must
+        read THIS, never the filtered list. Without it the dedicated
+        close computed target 1 where the sweep computed 2 (Dot,
+        comment 114)."""
+        return list(self._store.list_all())
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
@@ -183,7 +194,7 @@ def build_close_deps(
             return StageResult(
                 outcome="evaluated",
                 reason=(
-                    "no-op: audit is terminal-only; midpoint visit "
+                    "no-op: audit-terminal-only — audit is terminal-only; midpoint visit "
                     f"[{ctx.window.start.isoformat()}, {ctx.window.end.isoformat()}) "
                     "runs floor/steer/lead in-window"
                 ),
@@ -264,7 +275,8 @@ def build_close_deps(
         if new:
             return StageResult(outcome="evaluated", written_ids=tuple(new))
         return StageResult(
-            outcome="evaluated", reason="no-op: no blocked order was replanned this visit"
+            outcome="evaluated",
+            reason="no-op: no-blocked-orders — no blocked order was replanned this visit",
         )
 
     def stage_steer(ctx: CloseContext) -> StageResult:
@@ -289,7 +301,8 @@ def build_close_deps(
             return StageResult(outcome="evaluated", written_ids=tuple(new))
         return StageResult(
             outcome="evaluated",
-            reason="no-op: steering made no change (not triggered, or no candidate passed)",
+            reason="no-op: steering-no-change — steering made no change "
+            "(not triggered, or no candidate passed)",
         )
 
     def stage_learning(ctx: CloseContext) -> StageResult:
@@ -303,7 +316,8 @@ def build_close_deps(
             return StageResult(outcome="evaluated", written_ids=tuple(ids))
         if not tasks_for(ctx.decision):
             return StageResult(
-                outcome="evaluated", reason="no-op: the sprint has no tasks to learn from"
+                outcome="evaluated",
+                reason="no-op: no-tasks-to-learn — the sprint has no tasks to learn from",
             )
         return StageResult(
             outcome="unverified",
@@ -464,14 +478,20 @@ def build_close_deps(
                 parsed = merged_at
             if parsed is None or parsed <= receipt.cutoff:
                 continue
+            head_at_merge = getattr(raw, "head_sha", None) or ""
+            merge_sha = getattr(raw, "merge_commit_sha", None) or ""
+            if not head_at_merge or not merge_sha:
+                # PR-D3b (iii): no SHA/head read back from GitHub —
+                # an unverified candidate, never a fulfillment.
+                continue
             out.append(
                 close_pass.Fulfillment(
                     tenant_id=d.tenant_id or "",
                     project=d.project,
                     decision_id=str(d.id),
                     pr_number=t.pr_number,
-                    head_at_merge=getattr(raw, "head_sha", None) or "",
-                    merge_sha=getattr(raw, "merge_commit_sha", None) or "",
+                    head_at_merge=head_at_merge,
+                    merge_sha=merge_sha,
                     merged_at=parsed,
                     terminal_receipt_id=receipt.id,
                 )

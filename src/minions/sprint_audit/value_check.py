@@ -96,10 +96,15 @@ class CloseEvidence:
     lead_snapshot_id: str | None = None
     # PRs credited to THIS sprint by late-merge fulfillments (PR-D3
     # (b)): merges that landed after the terminal close, appended as
-    # fulfillment records on the original decision. The floor counts
-    # in this evidence already include them; the terminal receipt
-    # itself is immutable and does not.
+    # fulfillment records on the original decision. PR-D3b (iii):
+    # these are the SHA-verified ones only, and they are recorded as
+    # delivered late (see below) — the at-close floor counts and the
+    # terminal receipt do NOT include them.
     fulfilled_prs: tuple[int, ...] = ()
+    # PR-D3b (iii): the same late merges as their own evidence field —
+    # delivered, but LATE. The sprint's floor verdict and counts are
+    # the at-close ones; a late merge never flips below_floor to met.
+    delivered_late: tuple[int, ...] = ()
 
     @property
     def verdict(self) -> str | None:
@@ -304,7 +309,8 @@ def close_evidence_block(evidence: CloseEvidence | None) -> str:
         lines.append(
             "- Late merges credited to this sprint by fulfillment: "
             + ", ".join(f"PR #{n}" for n in evidence.fulfilled_prs)
-            + " (merged after the terminal close; counts here, not in the next sprint)."
+            + " (merged after the terminal close; recorded as delivered late "
+            "on this sprint, not the next — the at-close verdict stands)."
         )
     if evidence.close_assessment:
         lines.append(f"- Lead close assessment: {evidence.close_assessment}")
@@ -359,51 +365,27 @@ def _snapshot_extra(entry: ActivityEntry | None) -> dict[str, Any]:
 def _credit_fulfillments(
     floor: FloorResult, fulfillments: Sequence[Any]
 ) -> tuple[FloorResult, tuple[int, ...]]:
-    """Credit late-merge fulfillments to the ORIGINAL sprint's floor
-    evidence (PR-D3 (b)): each fulfilled PR not already counted merged
-    raises ``merged`` (and ``merged_prs``); a below-floor verdict whose
-    basis count now reaches target reads ``met``. The terminal receipt
-    is immutable — this correction lives only in the evidence the
-    predecessor value check reads, exactly as the brief requires."""
-    from dataclasses import replace
+    """Record late-merge fulfillments on the ORIGINAL sprint's
+    evidence (PR-D3 (b), PR-D3b (iii)).
 
+    A fulfillment is credited as DELIVERED LATE only when it carries
+    the merge SHA and the head at merge read back from GitHub; one
+    lacking either stays an unverified candidate and is skipped. The
+    floor itself is returned UNCHANGED: a late merge does not erase
+    the original miss (Sidd's rule) — the at-close counts and verdict
+    stand, and the late delivery is reported in its own field
+    (``CloseEvidence.delivered_late``), never by flipping a
+    below-floor verdict to ``met``. The terminal receipt is immutable
+    either way."""
     credited: list[int] = []
-    merged = floor.merged
-    merged_prs = list(floor.merged_prs)
-    ready = list(floor.ready_prs)
-    crew_ready = floor.crew_ready
-    waiting = floor.waiting_on_owner
     for f in fulfillments:
         pr = getattr(f, "pr_number", None)
-        if not isinstance(pr, int) or pr in merged_prs:
+        if not isinstance(pr, int) or pr in credited or pr in floor.merged_prs:
             continue
+        if not getattr(f, "merge_sha", None) or not getattr(f, "head_at_merge", None):
+            continue  # unverified candidate: no SHA/head read back
         credited.append(pr)
-        merged_prs.append(pr)
-        merged += 1
-        if pr in ready:
-            ready.remove(pr)
-        elif waiting > 0:
-            waiting -= 1
-        if crew_ready < merged:
-            crew_ready = merged
-    if not credited:
-        return floor, ()
-    verdict = floor.verdict
-    basis_count = merged if floor.basis == "merged" else crew_ready
-    if verdict == "below_floor" and basis_count >= floor.target:
-        verdict = "met"
-    return (
-        replace(
-            floor,
-            merged=merged,
-            merged_prs=tuple(merged_prs),
-            ready_prs=tuple(ready),
-            crew_ready=crew_ready,
-            waiting_on_owner=waiting,
-            verdict=verdict,
-        ),
-        tuple(credited),
-    )
+    return floor, tuple(credited)
 
 
 def evidence_from_records(
@@ -421,8 +403,10 @@ def evidence_from_records(
 
     ``fulfillments`` are the sprint's late-merge fulfillment records
     (PR-D3 (b)): the predecessor value check READs them here, so a
-    late merge credits this original decision — never the sprint that
-    happened to be running when the merge landed."""
+    late merge is recorded on this original decision — never the
+    sprint that happened to be running when the merge landed. PR-D3b
+    (iii): only SHA-verified fulfillments count, and they land in
+    ``delivered_late`` — the at-close floor verdict stands."""
     floor = floor_result_from_entry(floor_entry) if floor_entry is not None else None
     if floor is None:
         return None
@@ -451,8 +435,9 @@ def evidence_from_records(
         note = (
             "Late-merge fulfillment: PR "
             + ", PR ".join(f"#{n}" for n in fulfilled_prs)
-            + " merged after this sprint's close and is credited to "
-            "this sprint (its at-close learning fact is superseded)."
+            + " merged after this sprint's close and is recorded on "
+            "this sprint as delivered late (its at-close learning fact "
+            "is superseded); the at-close floor verdict stands."
         )
         assessment = f"{assessment} {note}" if assessment else note
     return CloseEvidence(
@@ -466,6 +451,7 @@ def evidence_from_records(
         terminal_receipt_id=receipt_id if isinstance(receipt_id, str) else None,
         lead_snapshot_id=(snapshots[-1].run_id if snapshots else None),
         fulfilled_prs=fulfilled_prs,
+        delivered_late=fulfilled_prs,
     )
 
 

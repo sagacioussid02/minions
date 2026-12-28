@@ -913,7 +913,7 @@ def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[st
     return (str(tenant_id), project, str(decision_id))
 
 
-def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
+def _lead_info_satisfies(info: Any, decision_id: str, *, known_lead_ids: Any = None) -> bool:
     """Whether a terminal lead stage counts COMPLETE (PR-D3 (a)).
 
     ``info`` is the lead stage's latest receipt facts as the loader
@@ -923,7 +923,13 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
     stage wrote — its written_ids must link the matched lead snapshot
     id for THIS decision (``sprint-lead-<decision>-…``) — or name a
     legitimate no-op. A bare ``evaluated`` with empty written_ids is a
-    callback success that wrote nothing: not complete."""
+    callback success that wrote nothing: not complete.
+
+    PR-D3b (i): when ``known_lead_ids`` is supplied (the lead store's
+    snapshot ids for this sprint's exact scope), the claimed id must
+    RESOLVE against it — a prefix-shaped but fabricated id satisfies
+    nothing. Production readers always supply it; an unreadable lead
+    store yields an empty set and fails closed."""
     from minions.sprint_audit.close_pass import (
         SATISFYING_OUTCOMES,
         is_legitimate_noop,
@@ -942,24 +948,62 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
         outcome, written, reason = info[0], info[1] or [], info[2] or ""
     if outcome not in SATISFYING_OUTCOMES:
         return False
-    return written_ids_link_lead(list(written), decision_id) or is_legitimate_noop(str(reason))
+    return written_ids_link_lead(
+        list(written), decision_id, known_lead_ids=known_lead_ids
+    ) or is_legitimate_noop(str(reason))
+
+
+def lead_snapshot_ids_by_sprint() -> dict[tuple[str, str, str], set[str]]:
+    """The lead store's snapshot ids keyed by sprint (PR-D3b (i)):
+    real ``sprint_lead`` snapshot run ids per (tenant, project,
+    decision), read from the activity store. An unreadable store
+    yields {} — callers then verify against an empty set and fail
+    closed (unverified leads release nothing)."""
+    from minions import activity
+    from minions.sprint_audit.close_pass import lead_snapshot_ids_from_entries
+
+    try:
+        entries = activity.read_events(["sprint_lead"])
+    except Exception:  # noqa: BLE001 - unreadable lead store verifies nothing
+        return {}
+    out: dict[tuple[str, str, str], set[str]] = {}
+    scopes = {
+        (str(e.tenant_id), e.project, str(e.decision_id))
+        for e in entries
+        if e.decision_id is not None
+    }
+    for tenant_id, project, decision_id in scopes:
+        out[sprint_key(tenant_id, project, decision_id)] = lead_snapshot_ids_from_entries(
+            entries, tenant_id=tenant_id, project=project, decision_id=decision_id
+        )
+    return out
 
 
 def closed_close_sprints(
     terminal_rows: Iterable[tuple[Any, ...]],
     lead_outcomes: dict[tuple[Any, str, str], Any],
+    *,
+    lead_ids_for: Any = None,
 ) -> set[tuple[str, str, str]]:
     """Sprints whose close is finished: a terminal receipt, and for a
     floor receipt a satisfied terminal lead stage too (PR-D3 (a): the
     lead receipt must link its lead snapshot id, not just report a
     satisfying outcome). An unverified terminal close ends the chain
     on its own (it releases nothing). Keys are text-normalized through
-    :func:`sprint_key` (#719)."""
+    :func:`sprint_key` (#719).
+
+    PR-D3b (i): ``lead_ids_for`` (sprint key → the lead store's
+    snapshot ids for that sprint) makes the link check VERIFY the
+    claimed id against the store; production passes it."""
     leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
     out: set[tuple[str, str, str]] = set()
     for tid, proj, did, kind, *_rest in terminal_rows:
         key = sprint_key(tid, proj, did)
-        if kind != "floor" or _lead_info_satisfies(leads.get(key), str(did)):
+        if kind != "floor" or _lead_info_satisfies(
+            leads.get(key),
+            str(did),
+            known_lead_ids=lead_ids_for(key) if lead_ids_for is not None else None,
+        ):
             out.add(key)
     return out
 
@@ -1293,7 +1337,14 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 for r in cur.fetchall():
                     written = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
                     lead_outcomes[(r[0], r[1], str(r[2]))] = (r[3], list(written), r[5] or "")
-                closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
+                # PR-D3b (i): verify claimed lead ids against the lead
+                # store, not the prefix alone.
+                _lead_ids = lead_snapshot_ids_by_sprint()
+                closed_sprints = closed_close_sprints(
+                    terminal_rows,
+                    lead_outcomes,
+                    lead_ids_for=lambda key: _lead_ids.get(key, set()),
+                )
             except Exception:  # noqa: BLE001 - table lands with migration 0058
                 closed_sprints = set()
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
@@ -1347,18 +1398,23 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                     "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
                 )
                 lead_ok: dict[tuple[str, str, str], bool] = {}
+                _gate_lead_ids = lead_snapshot_ids_by_sprint()
                 for tid, proj, did, stage, outcome, written_raw, reason in cur.fetchall():
                     if stage == "lead":
                         # PR-D3 (a): release requires the lead receipt to
                         # LINK its matched lead snapshot id — a callback
                         # success (outcome alone) is not a release.
+                        # PR-D3b (i): the id must RESOLVE in the lead store.
                         written = (
                             written_raw
                             if isinstance(written_raw, list)
                             else json.loads(written_raw or "[]")
                         )
-                        lead_ok[sprint_key(tid, proj, did)] = _lead_info_satisfies(
-                            (outcome, list(written), reason or ""), str(did)
+                        _key = sprint_key(tid, proj, did)
+                        lead_ok[_key] = _lead_info_satisfies(
+                            (outcome, list(written), reason or ""),
+                            str(did),
+                            known_lead_ids=_gate_lead_ids.get(_key, set()),
                         )
                 cur.execute("SELECT payload FROM questions")
                 qrows = cur.fetchall()
