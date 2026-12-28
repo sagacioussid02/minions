@@ -952,6 +952,14 @@ def _tenant_advisory_lock(tenant_id: UUID, kind: str) -> Iterator[bool]:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
+        # The pass keeps this transaction open, idle, while the crew works for
+        # many minutes. Neon ends a transaction idle for 5 minutes
+        # (idle_in_transaction_session_timeout), which released the lock
+        # mid-pass and failed the job on exit after the work was done, so
+        # every long execute pass ran twice (Dec 25-28). Raise the limit to
+        # 2 hours for this one transaction only, so a pass finishes but a hung
+        # worker still lets the lock go. It ends with the transaction.
+        cur.execute("SELECT set_config('idle_in_transaction_session_timeout', '2h', true)")
         cur.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
             (f"{tenant_id}:{kind}",),
