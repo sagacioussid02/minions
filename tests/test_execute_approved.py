@@ -1155,3 +1155,93 @@ def test_execute_assigns_the_backlog_before_it_dispatches(tmp_path: Path) -> Non
 
     assert ran == ["Add the changelog"]
     assert tasks.get(waiting.id).status != "unassigned"  # type: ignore[union-attr]
+
+
+# ---- #751: a deterministic block on a task-less decision is not re-paid -----------
+
+
+def test_a_taskless_block_is_kept_so_the_next_sweep_does_not_pay_again(
+    tmp_path: Path,
+) -> None:
+    """twin a9cfe4c5 (Dec 28): an approved order that is not a code change
+    produced no allowed file changes, had no task to mark blocked, and was
+    picked, paid for and blocked again every hourly sweep."""
+    from minions.crews.skip_reasons import NO_ALLOWED_CHANGES, RUN_ALREADY_EXISTS
+    from minions.models.question import QuestionStatus
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    questions = QuestionStore(tmp_path / "questions.json")
+    d = _decision("Demo")
+    store.save(d)
+    calls: list[str] = []
+
+    def runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="engineer produced no allowed file changes",
+            dry_run=False,
+        )
+
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR, "store": store, "engineer_runs_store": runs,
+        "open_github_client": _fake_github_client, "dry_run": False, "runner": runner,
+        "questions_store": questions,
+    }  # fmt: skip
+    first = run_execute_approved(**kwargs)
+    (o,) = first.outcomes
+    assert o.blocked and o.reason_code == NO_ALLOWED_CHANGES
+    second = run_execute_approved(**kwargs)
+    (again,) = second.outcomes
+    assert again.reason_code == RUN_ALREADY_EXISTS and not again.blocked
+    assert "no allowed file changes" in (again.reason_detail or "")
+    assert calls == [str(d.id)]  # paid once, not every sweep
+    assert len(questions.list_by_status(QuestionStatus.ESCALATED)) == 1
+
+
+def test_a_taskless_preflight_failure_is_still_retried(tmp_path: Path) -> None:
+    """A preflight failure can be a flaky step, so the next sweep may try again."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    calls: list[str] = []
+
+    def runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="preflight failed on step 'test' after 1 correction attempts",
+            preflight_attempted=True,
+            preflight_ok=False,
+            dry_run=False,
+        )
+
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR, "store": store, "engineer_runs_store": runs,
+        "open_github_client": _fake_github_client, "dry_run": False, "runner": runner,
+    }  # fmt: skip
+    run_execute_approved(**kwargs)
+    run_execute_approved(**kwargs)
+    assert calls == [str(d.id), str(d.id)]
+    assert runs.get(str(d.id)) is None
+
+
+def test_a_dry_run_block_keeps_nothing(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR, store=store, engineer_runs_store=runs,
+        open_github_client=_fake_github_client, dry_run=True,
+        runner=lambda decision, manifest, **_k: EngineerResult(
+            decision_id=str(decision.id), skipped=True,
+            skip_reason="engineer produced no allowed file changes", dry_run=True,
+        ),
+    )  # fmt: skip
+    assert runs.get(str(d.id)) is None

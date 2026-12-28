@@ -30,6 +30,10 @@ from minions.crews.flow_control import distinct_open_pr_count
 from minions.crews.skip_reasons import (
     DOSSIER_MERGE_ELSEWHERE,
     DRY_RUN_DECISION,
+    GUARDRAIL_ALLOWLIST,
+    GUARDRAIL_CLAIMS,
+    GUARDRAIL_PUBLIC_API,
+    NO_ALLOWED_CHANGES,
     OPEN_PR_CAP,
     PLATFORM_INCIDENT_ELSEWHERE,
     PR_ALREADY_CLOSED,
@@ -360,6 +364,24 @@ def _bump_machinery_attempts(
     except Exception:  # noqa: BLE001
         logger.warning("could not count machinery attempts for %s", decision.id, exc_info=True)
     return 1
+
+
+#: Blocks that a re-run of the same decision cannot change (#751). A
+#: preflight failure is not here: a flaky step can pass on the next sweep.
+DETERMINISTIC_BLOCKS: frozenset[str] = frozenset(
+    {NO_ALLOWED_CHANGES, GUARDRAIL_ALLOWLIST, GUARDRAIL_CLAIMS, GUARDRAIL_PUBLIC_API}
+)
+
+
+def _keep_blocked_run(result: EngineerResult, task: Task | None) -> bool:
+    """Whether a blocked run is kept so the next sweep skips its decision.
+
+    Guardrail blocks always are (#290/#427). A decision with no task has
+    nothing else to carry its block, so a deterministic block is kept too;
+    a decision with tasks is carried by its task, marked blocked."""
+    if result.claim_violations or result.api_violations:
+        return True
+    return task is None and classify_engineer_skip(result) in DETERMINISTIC_BLOCKS
 
 
 def _escalate_blocked_run(
@@ -1214,10 +1236,14 @@ def run_execute_approved(
                         # #519: the blocker-aging sweep reads this stamp.
                         blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
                         task_store.save(blocked)  # type: ignore[union-attr]
-                if (result.claim_violations or result.api_violations) and not dry_run:
+                if _keep_blocked_run(result, task) and not dry_run:
                     # #290/#427: guardrail blocks. Keep the run, with its reason, so
                     # the next sweep doesn't pay for the same block again;
-                    # the owner re-plans or answers instead.
+                    # the owner re-plans or answers instead. #751: the same for
+                    # a decision with no task to mark blocked, whose block is
+                    # deterministic (e.g. "no allowed file changes" for work
+                    # that is not a code change): without a kept run it was
+                    # picked, paid for and blocked again every sweep.
                     with suppress(Exception):
                         engineer_runs_store.save(
                             result,
