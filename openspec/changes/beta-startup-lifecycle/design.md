@@ -23,9 +23,10 @@ Rules for every table and job this change adds:
   are not rewritten; the adapter resolves them.
 - Keys are built by one function per language (`startup_key(tenant, project_id,
   generation)`), with a cross-language test that the TS and Python keys are equal.
-- Where a value is a column it is read from the column. The approve path (`web/lib/
-  mutations.ts`) and the Python decision store agree on `resolved_at`; the payload copy is
-  written in the same statement or not read.
+- In the new startup tables, a value that has a column is read from the column and has no
+  payload copy. Existing decision rows keep #725's narrower rule (column fills a missing
+  payload time; a present payload time stands); reconciling historical conflicts is a
+  separate change.
 - Installation ID is a grant to revalidate at each phase boundary, never part of identity.
 
 ## S-1. The startup record
@@ -60,63 +61,90 @@ Rules for every table and job this change adds:
   Reinstalling the same repository revalidates the grant without a new paid generation.
 - A failed lookup of the record is an error, never read as "legacy project".
 
-## S-2. One gate
+## S-2. One action-aware authorization
 
-`startup_gate(tenant, project_id) -> Allow | Wait(reason) | Legacy`:
+A Boolean gate cannot express Alpha, which must run phase-owned planning, orders, review and
+merge while ordinary cadence work stays off. Every path asks one function:
 
+`authorize(tenant, project_id, action, context) -> Allow | Hold(reason) | Legacy`
+
+- `context` carries the current immutable project ID, generation, phase, the startup
+  operation and (for Alpha work) the Alpha order receipt it acts under. It is checked against
+  the stored record and live permissions; a payload label or a job kind is never trusted on
+  its own, and no job kind is exempt as a whole.
 - **Legacy** only when `startup_mode = 'legacy'` is recorded. A missing marker, a missing
-  current generation or a failed read is **Wait** with a visible reason, never Legacy.
-- **Wait** while the current generation's phase is not `done`.
-- **Allow** once Alpha's completion receipt is recorded for the current generation.
+  current generation or a failed read is **Hold** with a visible reason, never Legacy.
+- Checked where work is **scheduled** and again where it **executes or has a side effect**
+  (job handlers, decision filing, the engineer, GitHub writes).
 
 ### Phase/action matrix
-
-The gate is enforced where work is **scheduled** and again where it **executes or has a side
-effect** (job handlers, decision filing, the engineer, GitHub writes):
 
 | Action | Beta | Alpha | done / Legacy |
 |---|---|---|---|
 | Dossier analysis (discovery) | yes | targeted re-read only | as today |
 | Dossier publication | only under its own authorized intent (S-3) | same | as today |
-| Safety observation (site sentry, incidents, merge watch, PR review **observation**) | yes | yes | yes |
-| Remediation those observers would start | held, visible | held unless an Alpha order | as today |
-| Weekly planning, scrum, goal meeting, direction | no | no | yes |
-| Initiative (scheduling and filing) | no | no | yes |
-| Judgment-driven dispatch, war-room replan | no | no | yes |
-| `execute_approved` for this project | no | only phase-bound Alpha orders through normal controls | yes |
+| Safety **observation** (site sentry, incidents, merge watch, PR review reading state) | yes | yes | yes |
+| Remediation an observer would start | held, visible | held unless it is an Alpha order | as today |
+| **Ordinary cadence** work: weekly planning, scrum, goal meeting, direction, initiative, judgment dispatch, war-room replan | no | no | yes |
+| **Alpha-owned** direction discussion and goal meeting (#721 A3) | no | yes, bound to the Alpha operation | n/a |
+| **Alpha-owned** planning, order dispatch, QA/review, merge, verification, close (#721 A4) | no | yes, each bound to an Alpha order receipt, through the normal controls | n/a |
+| `execute_approved` of a decision from another phase or an ordinary approval | no | no | yes |
+| Merge **observation** (reading PR state, checks) | yes | yes | yes |
+| Merge **mutation** (merging) | no | only an Alpha order's PR, through the existing merge gate | as today |
 
-The execute sweep, which walks every tenant project, skips a gated project by name and logs
+The execute sweep, which walks every tenant project, skips a held project by name and logs
 it; siblings are untouched. A decision approved before Beta began is held, not executed.
+A deferred ritual does not advance its recurrence and consumes no sprint number, launch slot
+or floor.
 
-Callers: `scheduler.materialize_jobs` for `WEEKLY_PLANNING` **and** `SCRUM`; the planning and
-scrum job handlers (a job queued before the gate closed re-checks); `run_weekly_planning`
-direct calls; `bootstrap_tenant`. A deferred ritual does not advance its recurrence and
-consumes no sprint number, launch slot or floor. Safety monitoring (site sentry, incidents,
-merge watch) is never gated.
+### Alpha close
 
-## S-3. Outcomes and the hand-off to Alpha
+Acknowledging `alpha.v1` is receipt, not completion. Alpha closes with one disposition:
 
-The analysis `finish` branches on `startup_gate(...) is not Legacy`.
-
-| Beta outcome | Next |
+| Alpha close | Ordinary work |
 |---|---|
-| `verified` | Alpha intent with the pinned baseline |
-| `partial`, identity and SHA trustworthy | Alpha intent limited to read-only verification of the named gaps |
-| empty repository | `blocked` with "empty repository"; no invented SHA, no automatic first commit |
-| grant invalid, identity ambiguous, budget exhausted, terminal grounding failure | `blocked` or `failed` with reason and resume condition; **no planning fallback** |
-| machinery error, not final attempt | job retries within its limits; status stays `running` |
-| dry run, stale token, superseded generation | nothing promoted, published or handed off |
+| `proved` (delivery shown end to end) | phase becomes `done`; Sprint 0 may be planned and dispatched |
+| `owner_held` or `partial` | Sprint 0 may be **drafted** for the owner; nothing is dispatched until the owner releases it |
+| `blocked` | nothing; reason and resume condition shown |
+
+Only a close receipt for the **current** generation counts. A fake consumer's receipt is
+accepted only in test enrollment, never in real enrollment.
+
+## S-3. Outcomes, resumption and the hand-off to Alpha
+
+The analysis `finish` branches on enrollment. One exhaustive table:
+
+| Beta result | Status | Next |
+|---|---|---|
+| verified | `verified` | baseline + one Alpha intent (full) |
+| partial, identity and SHA trustworthy | `partial` | baseline + one Alpha intent limited to read-only verification of the named gaps |
+| empty repository (no commits) | `verified` (empty) | no-commit baseline + one Alpha intent for a read-only direction discussion; no bootstrap write without its own permission |
+| machinery error, attempts left | `running` | the job retries within its limits |
+| machinery error, final attempt | `blocked` (machinery) | hold; resumes on an operator or reconcile trigger |
+| budget exhausted | `blocked` (budget) | hold; resumes when headroom is raised |
+| token unavailable (provider error, timeout) | `running`, then `blocked` (auth, transient) after bounded retries | resumes automatically on the next successful token |
+| grant revoked, repo not in installation, identity mismatch | `blocked` (grant) | hold; resumes when the grant is restored and revalidated |
+| terminal grounding failure | `failed` | hold; resumes only on an explicit owner or operator retry |
+| dry run, stale attempt token, superseded generation | unchanged | nothing promoted, published or handed off |
+
+No row falls through to planning. `partial`, `failed`, `blocked` and a superseded
+generation's success never become `done`.
+
+**Resumption** keeps the same durable startup operation: a valid trigger (grant restored,
+headroom raised, operator retry) opens a new attempt token on that operation, retaining its
+receipts and budget state. Exhausted job attempts are reopened only through such a trigger.
+Lifetime uniqueness is not reset, and an operation that already committed an outcome is
+never re-run.
 
 The outcome row, `baseline_ref` and the Alpha intent commit in one transaction. If the
 store's connection cannot also insert the Alpha job, the scheduler reconciles the durable
 intent into a job on its next pass. A replay finds the receipt and does nothing.
 
 The claim is **one committed outcome per operation and deduplicated effects**, not
-exactly-once external calls: a provider call is retried only when its result is known not to
-have landed, or reconciled by its receipt.
+exactly-once external calls.
 
-Empty repository: record a truthful no-commit baseline (`repo_sha = empty`) and hand Alpha a
-read-only direction discussion (#720 D7, #721); bootstrap writes stay separately authorized.
+**Hand-off payload** carries the captured owner goals and settings revision as evidence, not
+permission; permissions, consent and cost limits are re-read live at each action.
 
 ### Fencing publication and external effects
 
@@ -138,8 +166,8 @@ so rejecting a stale result afterwards cannot undo an opened PR. For enrolled pr
 Before enrollment is enabled:
 
 - `startup_handoff` row: version, type (`alpha.v1`), tenant, project ID, generation, baseline
-  reference, SHA or `empty`, verified domains, gaps, correlation ID; consumer acknowledges by
-  writing its receipt.
+  reference, SHA or `empty`, verified domains, gaps, owner/settings revision, correlation
+  ID; consumer acknowledges by writing its receipt, and later writes the Alpha close receipt.
 - A new `JobKind.ALPHA` and handler. Until #721 lands, a **fake Alpha consumer** behind the
   disabled flag acknowledges and records `done` in tests only.
 - A blocked hand-off is visible on HQ with its reason; it is never read as readiness. No real

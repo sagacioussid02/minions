@@ -19,12 +19,28 @@ healthy deployment.
 
 Migration 0045 already has `project_baselines` (PK `tenant_id, project`), the write-once
 snapshot of what the repo looked like when the crew started; the baseline store, HQ, MCP and
-direction read it. It stays as is, as the anchor improvement is measured against. The new
-tables are additive:
+direction read it. Existing rows stay unchanged. The new tables are additive.
+
+**The 0045 snapshot is written in Beta for enrolled projects.** Today its only writer is
+`weekly_planning` (`capture_from_profile`, write-once), and the lifecycle holds weekly planning
+until Alpha closes, so an enrolled project would have no snapshot. In the same transaction
+that commits the first intelligence baseline, Beta writes the 0045 row through the existing
+`capture_from_profile` path from the pinned Beta evidence (empty and unknown values included;
+no second scan). If that write fails, the transaction rolls back and the operation is
+reconciled. Weekly planning's capture stays a no-op later because the row exists. A repository
+replacement starts a new generation; its first baseline links only to a snapshot captured for
+that generation, and the old repository's snapshot is shown as history of the old generation,
+never as the new one's starting point.
+
+The 0045 facts are counts and booleans, not rubric scores, so improvement is measured between
+the generation's **first intelligence baseline** and later versions with a comparable rubric
+version, reporting each dimension as improved, regressed, unchanged or unknown. The 0045 snapshot
+is linked as historical context.
 
 ```
 project_intelligence_baselines(id uuid, tenant_id uuid, project_id uuid, generation int,
-    version int, repo_sha text|null, starting_snapshot (tenant_id, project) -> project_baselines,
+    version int, repo_sha text|null, operation_id, input_fingerprint,
+    starting_snapshot (tenant_id, project) -> project_baselines,  -- written by Beta, same txn
     sources jsonb  -- per source: kind, revision or id, observed_at
     disposition    -- verified | partial | failed, with reasons
     rubric_version, coverage jsonb, created_at)
@@ -37,16 +53,40 @@ project_intelligence_scores(baseline_id, rubric_version, dimension, score|unknow
     supporting_fact_ids, rationale, coverage)
 ```
 
-- Every row is immutable and carries `(tenant_id, project_id)` with composite foreign keys.
-  Facts are copied into a new baseline rather than shared across baselines.
-- A new version is cut whenever any source changes (a Git SHA, an owner goal, a check, a
-  deployment, the roster), each with its own observed time. Same-SHA refreshes are versions too.
-- `current` moves only by a conditional write from the version it replaces. A late, older
-  worker cannot move it back.
-- A `partial` version may become current only per domain: verified domains from the last
-  verified version are kept with freshness and gap marks, and nothing that gates delivery is
-  read from incomplete evidence.
-- An owner dispute is an adjudication row linking both facts; nothing is mutated.
+- Every row is immutable **except** `project_intelligence_current`, the one mutable pointer,
+  scoped to (tenant, project ID, generation).
+- Composite foreign keys carry `(tenant_id, project_id, generation)` on baselines, the current
+  pointer, facts, scores (including each supporting fact ID) and adjudications, so a row can
+  only reference rows of the same tenant, project and generation.
+- Each version is a **complete snapshot**: facts not re-collected are copied forward with
+  their original source revision or ID, original observed time and a `stale` flag when their
+  source has changed since. Only facts derived from the pinned checkout carry its SHA; GitHub
+  metadata, owner and settings revisions and roster each keep their own revision and time.
+  Revision-specific evidence (a check run on an older SHA) is never presented as current.
+- Disposition is per version (`verified`, `partial`, `failed`) with per-domain coverage. The
+  current pointer moves by a conditional write that names the version and input fingerprint it
+  replaces; a late or older worker's write fails.
+- A `partial` refresh may be promoted: its version copies forward the last verified facts for
+  the domains it could not read, marked stale with the gap. Nothing that gates delivery is read
+  from a stale or partial domain. A `failed` refresh is never promoted.
+- An owner dispute is an append-only adjudication row linking both facts; it is applied in the
+  **next** version (the disputed fact becomes `contested` there). Historical versions read
+  exactly as they were.
+- Empty repository: code dimensions are `unknown` (no evidence), not `0`; for a CLI an HTTP
+  endpoint is `n/a`. The same wording is used in the spec and rubric fixtures.
+
+### Refresh scheduling
+
+Refresh runs on the existing scheduler, not on every event:
+
+- A source change (commit, check, deployment, owner goal or settings, roster) marks the project
+  **dirty** with the source and its revision. The scheduler coalesces dirty marks and runs at
+  most one refresh per project per debounce window (default 1 hour, a project setting), with
+  bounded retries.
+- Each refresh is its own durable operation (`refresh:<project_id>:<generation>:<n>`).
+- Before any paid call, collectors compute an **input fingerprint**. If it equals the current
+  version's, no model is called and no version is cut.
+- A refresh never consumes a sprint number and never restarts Alpha.
 - Secrets are redacted before write. Facts are tenant- and project-scoped; two tenants with
   the same slug, or two projects with the same name, never share rows (identity per S-0).
 - An owner dispute marks a fact `contested` and keeps both sources until resolved.
@@ -97,10 +137,17 @@ shows the run's revision and the latest revision when they differ. A drift test 
 
 ## I-4b. Cost, isolation and untrusted evidence
 
-- One budget **reservation** per startup operation, recorded against the existing ledger with
-  per-role and per-collector limits; retries draw from it; an ambiguous provider call is
-  reconciled before another is made; exhaustion is a named hold, never automatic spend.
-  (`budget.evaluate` checks observed spend; it is not a reservation.)
+- One **shared headroom** per tenant and project (and the operator cap), used by Beta,
+  Alpha, refreshes and every other concurrent spender. Before each paid call the caller
+  reserves its maximum planned cost atomically against that remaining headroom (a single
+  conditional write on the existing ledger); after the call it settles from actual usage and
+  releases the rest. Per-role and per-collector limits sit inside that. (`budget.evaluate`
+  checks observed spend; it is not a reservation.)
+- When a call times out and its usage cannot be established, the reservation stays held as
+  spent and the operation holds; it does not retry until usage is known or an operator
+  releases it. Provider receipts are used where they exist; where they do not, nothing claims
+  reconciliation.
+- Exhaustion is a named hold, never automatic spend.
 - Explicit tenant predicates in every web query (the web's DB owner bypasses RLS), strict deny
   when tenant context is missing, RLS and grants on each new table, the tenant-scoping guard
   extended, and caches and cursors scoped by tenant, project and baseline.
@@ -109,9 +156,10 @@ shows the run's revision and the latest revision when they differ. A drift test 
 
 ## I-5. Selection
 
-`current_baseline(tenant, project)` is the newest baseline whose startup outcome was
-`verified` (or `partial`, flagged). `accepted.pick_accepted` keeps choosing the published
-narrative, and stops being the source of crew facts.
+`current_baseline(tenant, project_id)` reads the generation-scoped current pointer for the
+project's current generation. It does not look at startup outcomes; later refreshes have none.
+`accepted.pick_accepted` keeps choosing the published narrative, and stops being the source of
+crew facts.
 
 ## Measures
 

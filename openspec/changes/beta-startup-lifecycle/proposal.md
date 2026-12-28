@@ -23,32 +23,38 @@ Checked against `main` at `8104812` (Dec 27–28, 2026):
 | Citations can pass on the working tree | `crews/discoverer._check_citation` accepts `(root / path).exists()` and falls back to the live file for line counts | A claim about the pinned commit can verify against files that are not in it |
 | Grant vs public read | the dossier worker clones publicly when the installation token fails | A public repo reads as authorized after the grant is revoked |
 
-The onboarding/backstop key split (`dossier_analysis_key(..., onboarding=True)`) is
-deliberate and does not by itself duplicate work: `_ensure` coalesces on any active job of
-the kind for the project. The real duplication risk is the slug/name mismatch above.
+The onboarding/backstop key split (`dossier_analysis_key(..., onboarding=True)`) can
+duplicate work: `_ensure` coalesces on an already visible active job, but its lookup and the
+insert are separate, and the two keys never conflict, so two triggers on the same slug can
+both insert. A slug/name mismatch is an additional risk.
 
 ## What changes
 
 0. **One identity, one source of truth (first, before any new table).**
    - Every new table stores `tenant_id` as `uuid` and `project_id` as `uuid`. Python and TS
      compare through one helper (`sprint_key` style, as in #719), never raw driver values.
-   - A field that has a column is read from the column. The payload copy is a cache the
-     writer keeps in step, or is dropped. The console's approve path and the Python store
-     agree on `resolved_at` (the pending window fix).
-   - The approval-time fix shipped separately (#725) so sprint semantics are not tied to
-     this feature.
+   - For the **new startup tables**, a field that has a column is read from the column; no
+     payload copy is kept.
+   - Existing decisions are out of this rule's scope. #725 shipped separately as a
+     regression fix: it fills a missing payload `resolved_at` from the column and leaves a
+     payload value in place. Reconciling historical rows where column and payload disagree
+     is tracked as its own regression-safe change, not delivered here.
 1. **A startup record per project generation** (`project_startup`): tenant, project ID,
    provider repository ID, generation, phase (`beta` / `alpha` / `done`), status
    (`awaiting_completion`, `queued`, `running`, `verified`, `partial`, `blocked`, `failed`,
    `superseded`), attempt token, lease expiry, baseline reference, reason, retry time and
    successor receipt. Jobs stay in `jobs`.
-2. **One readiness gate and a phase/action matrix**, enforced where work is scheduled and
-   again where it executes: planning, scrum, initiative, judgment dispatch, war-room replan,
-   the execute sweep and decision filing. Safety observation always runs. Only projects
-   explicitly marked legacy keep today's path; a missing marker waits.
-3. **Explicit outcomes.** The analysis finish branches on enrollment: an enrolled project
-   records `verified`, `partial`, `blocked` or `failed` and hands off to Alpha only as the
-   table in the design allows. Legacy projects keep `queue_next`.
+2. **One action-aware authorization and a phase/action matrix**, enforced where work is
+   scheduled and again where it executes. Ordinary cadence work (planning, scrum, initiative,
+   judgment dispatch, war-room replan, the execute sweep) is held until Alpha closes, while
+   Alpha-owned direction, goal meeting, orders, review, merge and close are allowed under
+   their Alpha receipts. Safety observation always runs. Only projects explicitly marked
+   legacy keep today's path; a missing marker holds.
+3. **One transition table.** The analysis finish branches on enrollment: an enrolled project
+   records one outcome from one exhaustive table (verified, partial, empty, machinery,
+   budget, transient auth, revoked grant, grounding failure), hands off to Alpha only as the
+   table allows, and resumes a held operation with a new attempt on a valid trigger. Legacy
+   projects keep `queue_next`.
 4. **One committed hand-off.** The outcome, the baseline reference and the one Alpha intent
    commit together; reconciliation replays a missing enqueue and never creates a second Alpha.
    Dossier publication is fenced behind the committed outcome and a repo-grant check.

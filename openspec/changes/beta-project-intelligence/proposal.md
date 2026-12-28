@@ -1,7 +1,7 @@
 # Beta project intelligence
 
 Owner request (Dec 28, 2026), from issue #720. The second of two changes. It depends on
-`beta-startup-lifecycle` (identity, the startup record and the one gate) and adds what Beta
+`beta-startup-lifecycle` (identity, the startup record and the action-aware authorization) and adds what Beta
 **produces**: versioned evidence, an evidence-backed maturity score per dimension, and one
 scoped read every role uses.
 
