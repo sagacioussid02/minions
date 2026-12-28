@@ -708,6 +708,16 @@ def run_weekly_planning(
                     tenant_id=manifest.tenant_id,
                     fulfillments_for=_fulfillments_for,
                 )
+            # company-knowledge K-3: refresh (live runs only), then pin the
+            # project's knowledge baseline for this run. Never blocks planning;
+            # None when the project has no identity here (local JSON mode).
+            from minions.intelligence.planning import planning_knowledge
+
+            knowledge = planning_knowledge(manifest, dry_run=dry_run, github_client=gh)
+            # Passed only when there is one, so injected planners written
+            # before K-3 keep working unchanged.
+            knowledge_kw: dict[str, Any] = {} if knowledge is None else {"knowledge": knowledge}
+            grounded_kw: dict[str, Any] = {"grounded_first_draft": True} if repo_grounded else {}
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -721,7 +731,7 @@ def run_weekly_planning(
                         ),
                         ref_lookup=_ref_lookup(gh),
                         max_items=launch.max_plan_items if launch is not None else None,
-                        **({"grounded_first_draft": True} if repo_grounded else {}),
+                        **grounded_kw,
                         exempt_small=launch is not None
                         and manifest.stage == "fresh"
                         and not repo_grounded,
@@ -746,6 +756,7 @@ def run_weekly_planning(
                         feedback=feedback_items,
                         close_evidence=close_evidence,
                         goal=goal,
+                        **knowledge_kw,
                         architecture_note=_architecture_note(manifest)
                         + _owner_intent_note(
                             manifest, settings_store, dossier_store, sprint_number
