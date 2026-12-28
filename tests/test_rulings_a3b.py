@@ -80,8 +80,20 @@ def _merge_settings(consent: bool = True) -> Any:
     )
 
 
+def _settled(q: QuestionRecord, kw: dict[str, Any]) -> QuestionRecord:
+    """Repair B round 2: a settled question carries the approval revision
+    captured at settle time, as the real answer and decide paths do."""
+    from minions.questions.view import snapshot_facts
+
+    if q.status in (QuestionStatus.ANSWERED, QuestionStatus.DECIDED) and (
+        "approval_revision" not in kw
+    ):
+        q.approval_revision = snapshot_facts(q)
+    return q
+
+
 def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
-    return QuestionRecord(
+    q = QuestionRecord(
         project="wordtally",
         asker_role="fix_decision",
         asker_agent_id="fix_decision@wordtally",
@@ -90,6 +102,7 @@ def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
         status=status,
         **kw,
     )
+    return _settled(q, kw)
 
 
 def _merge_question(**kw: Any) -> QuestionRecord:
@@ -173,6 +186,10 @@ def _escalate_via_fix_decision(
     q.decision = "Merge the PR as it is"
     q.pr_action = "merge"
     q.risk = "low"
+    # As the real decide path does, freeze the approval revision at settle.
+    from minions.questions.view import capture_approval_revision
+
+    capture_approval_revision(q)
     questions.save(q)
     record.escalated_at_head = "aaa1111"
     runs.update(record)
@@ -334,14 +351,14 @@ def test_manifest_repo_contradicting_run_url_is_denied(tmp_path: Path) -> None:
 
     out = _apply(runs, questions, gh)
 
-    assert out[0].status == "reasked" and gh.merged == []
+    assert out[0].status == "waiting" and gh.merged == []
     after = runs.get(rec.decision_id)
     assert after is not None and after.escalated_question_id == str(q.id)  # not applied
-    assert after.ruling_receipt_question_id is None  # no receipt for an unapplied ruling
+    # Repair B round 2: a denied receipt, never an applied or routed one.
+    assert after.ruling_receipt_result == "denied"
     back = questions.get(q.id)
-    assert back is not None and back.status is QuestionStatus.ASKED
-    reason = back.recommendation or ""
-    assert "duetclaude/wordtally" in reason and "other/repo" in reason
+    assert back is not None and back.status is QuestionStatus.DECIDED  # untouched
+    assert "duetclaude/wordtally" in out[0].reason and "other/repo" in out[0].reason
 
 
 def test_client_repo_contradicting_the_ruling_is_denied(tmp_path: Path) -> None:

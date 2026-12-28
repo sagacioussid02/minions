@@ -297,17 +297,74 @@ def _decision_identity_mismatch(q: QuestionRecord, record: EngineerRunRecord) ->
     return None
 
 
+# The lease the repair loop holds while it escalates (fix_decision's own).
+_ESCALATION_LEASE = "fix_decision"
+
+
+def _still_at_pin(github: Any, record: EngineerRunRecord) -> bool:
+    """Whether the PR is still open at the escalation's pinned head, read
+    on the given (already validated) client. Unreadable is False."""
+    pinned = record.escalated_at_head
+    if not pinned or record.pr_number is None:
+        return False
+    try:
+        pr = github.get_pull_request(record.pr_number)
+    except Exception:  # noqa: BLE001 - unreadable never loosens a gate
+        return False
+    state = getattr(pr, "state", None)
+    if state is not None and state != "open":
+        return False
+    return getattr(pr, "head_sha", None) == pinned
+
+
+def _approval_problem(
+    q: QuestionRecord, record: EngineerRunRecord, manifest: Manifest | None
+) -> str | None:
+    """Why the question's settled approval does not authorize an effect
+    on this run now (repair B round 2), or None.
+
+    The approval revision is the frozen settle-time fact set. It must
+    exist, must not be marked stale, and must name the same PR (repo and
+    number), decision and risk as the question does now and as this run
+    does. A legacy question with no revision is read-unverified."""
+    if q.approval_stale_reason:
+        return f"the approval is stale ({q.approval_stale_reason})"
+    rev = q.approval_revision
+    if not isinstance(rev, dict):
+        return "no approval revision was captured when this was settled; read-unverified"
+    rev_repo = _norm_repo(rev.get("related_pr_repo"))
+    rev_num = rev.get("related_pr_number")
+    if rev_repo is None or rev_num is None:
+        ref = _ref_parts(rev.get("related_pr_url"))
+        rev_repo = rev_repo or ref[0]
+        rev_num = rev_num if rev_num is not None else ref[1]
+    identity, _ = _question_pr_identity(q)
+    m_repo, u_repo, r_num, _ = _record_pr_parts(record, manifest)
+    run_repo = m_repo or u_repo
+    if identity is None or rev_repo != identity[0] or rev_num != identity[1]:
+        return "the PR this was approved for is not the PR the question names now"
+    if rev_repo != run_repo or rev_num != r_num:
+        return "the PR this was approved for is not this run's PR"
+    rev_dec = rev.get("related_decision_id")
+    now_dec = str(q.related_decision_id) if q.related_decision_id else None
+    if rev_dec != now_dec or (rev_dec is not None and rev_dec != str(record.decision_id)):
+        return "the decision this was approved for has changed"
+    if rev.get("risk") != q.risk:
+        return "the risk this was approved at has changed"
+    return None
+
+
 def _scope_problem(
     q: QuestionRecord, record: EngineerRunRecord, manifest: Manifest | None
 ) -> tuple[str | None, str | None]:
     """Repair B: whether ``q`` is in this run's canonical scope.
 
-    ``("foreign", why)`` when the question belongs to another project
-    (it may be someone else's and must not be mutated); ``("pr", why)``
-    when it is this project's but names a contradictory PR, or one
-    other than the run's; ``(None, None)`` when nothing it names
-    disagrees. A question that names no PR is not a mismatch here: the
-    effectful branches deny it later for lacking a full identity."""
+    ``("foreign", why)`` when the question belongs to another project;
+    ``("pr", why)`` when it is this project's but names a contradictory
+    PR, or one other than the run's (round 2: it may be that PR's valid
+    ruling, so it is never mutated from here); ``("unbound", why)`` when
+    the question or run names no full PR identity; ``(None, None)``
+    when the question is bound to exactly this run's PR."""
     if q.project != record.project:
         return "foreign", (
             f"the question is for project {q.project}, this run is for {record.project}"
@@ -324,10 +381,12 @@ def _scope_problem(
             f"The ruling cannot be applied: {r_contra}. Which pull request "
             "should it apply to, or should it be left for you?"
         )
-    if identity is None:
-        return None, None
+    if identity is None or identity[0] is None or identity[1] is None:
+        return "unbound", "the question names no full PR identity"
     s_repo, s_num = identity
     rec_repo = m_repo or u_repo
+    if rec_repo is None or r_num is None:
+        return "unbound", "the run names no full PR identity"
     if (s_repo is not None and rec_repo is not None and s_repo != rec_repo) or (
         s_num is not None and r_num is not None and s_num != r_num
     ):
@@ -657,6 +716,27 @@ def apply_pr_rulings(
             _r.ruling_applied_at = now
             engineer_runs_store.update(_r)
 
+        def deny_keep(
+            denied_action: PrAction | None,
+            reason: str,
+            *,
+            by_role: str | None = None,
+            _r: EngineerRunRecord = record,
+            _q: str = qid,
+        ) -> None:
+            """Repair B round 2: deny with no side effect. One denied
+            receipt per question (append-only, so repeat sweeps add
+            nothing), and the escalation, holds, repair lease, episode
+            and counters all stay as they are."""
+            if (
+                denied_action is not None
+                and not dry_run
+                and not any(r.question_id == str(_q) for r in _r.ruling_receipts)
+            ):
+                write_receipt(denied_action, "denied")
+                engineer_runs_store.update(_r)
+            out("waiting", reason, action=denied_action, by=by_role)
+
         try:
             q = questions_store.get(qid)
             if q is None:
@@ -668,56 +748,47 @@ def apply_pr_rulings(
             # own scoped receipt and no side effects — independent
             # holds are preserved exactly (clear_without_routing never
             # touches owner_must_merge).
-            decision_mismatch = _decision_identity_mismatch(q, record)
-            if decision_mismatch is not None:
-                d_action, d_by = ruling_of(q)
-                logger.info("ruling for %s denied: %s", record.pr_url, decision_mismatch)
-                if d_action is not None and not dry_run:
-                    clear_without_routing(d_action, receipt_result="denied")
-                out(
-                    "waiting",
-                    f"the ruling's decision identity does not match this run: "
-                    f"{decision_mismatch}; it was denied and not routed",
-                    action=d_action,
-                    by=d_by,
-                )
-                continue
-            # Repair B (Dot #749, Dec 28): the question's canonical scope
-            # is validated BEFORE any question mutation: default
-            # delegation, re-asks for a missing action, and the
-            # effectful branches below. A question for another project
-            # is never touched: it may be someone else's, so it is
-            # neither re-asked nor handed to the Product Owner here.
+            # Repair B (Dot #749, rounds 1 and 2): the question's
+            # canonical scope (project, PR identity, decision) is checked
+            # BEFORE any question mutation or clearing. A question that is
+            # out of scope may be another PR's valid ruling: it is never
+            # re-asked, delegated, routed or cleared from here. This run
+            # gets one denied receipt (append-only per question) and
+            # keeps its escalation, holds, lease and counters.
             early_manifest = manifests_by_name.get(record.project)
             scope_kind, scope_reason = _scope_problem(q, record, early_manifest)
-            if scope_kind == "foreign":
+            if scope_kind is None:
+                decision_mismatch = _decision_identity_mismatch(q, record)
+                if decision_mismatch is not None:
+                    scope_kind, scope_reason = "decision", decision_mismatch
+            if scope_kind in ("foreign", "pr", "decision"):
                 f_action, f_by = ruling_of(q)
                 logger.info("ruling for %s denied: %s", record.pr_url, scope_reason)
-                if f_action is not None and not dry_run:
-                    # A denied receipt on THIS run only; the escalation,
-                    # its hold and the foreign question all stay as they
-                    # are (nothing is routed, cleared or re-asked).
-                    write_receipt(f_action, "denied")
-                    engineer_runs_store.update(record)
-                out(
-                    "waiting",
+                deny_keep(
+                    f_action,
                     f"the ruling's question is out of this run's scope: {scope_reason}; "
                     "it was denied, nothing was routed or cleared, and the question "
                     "was left untouched",
-                    action=f_action,
-                    by=f_by,
+                    by_role=f_by,
                 )
                 continue
-            if scope_kind == "pr":
-                # Same project, but the question names another or a
-                # contradictory PR: put it back to the owner (the
-                # existing PR-A3b shape), never delegate or route it.
-                p_action, p_by = ruling_of(q)
-                if not dry_run:
-                    _reask(q, reason=scope_reason or _UNCLEAR, now=now)
-                    questions_store.save(q)
-                out("reasked", f"the ruling's PR scope does not match: {scope_reason}",
-                    action=p_action, by=p_by)  # fmt: skip
+            # Legacy or incomplete identity: no authority handoff and no
+            # re-ask on a guess (round 2). Effectful actions on an unbound
+            # question keep their existing PR-A3b/A3c denial below.
+            unbound = scope_kind == "unbound"
+
+            def unverified(_q: QuestionRecord = q) -> None:
+                u_action, u_by = ruling_of(_q)
+                out(
+                    "waiting",
+                    "the question names no full PR identity (repo and number); "
+                    "it is read-unverified and the question was not changed",
+                    action=u_action,
+                    by=u_by,
+                )
+
+            if _defers_to_po(q) and unbound:
+                unverified()
                 continue
             if _defers_to_po(q):
                 # The owner picked the default, which says the Product Owner
@@ -737,6 +808,9 @@ def apply_pr_rulings(
             if not by:
                 out("waiting", f"escalation is {q.status.value}")
                 continue
+            if action is None and unbound:
+                unverified()
+                continue
             if action is None:
                 if by == "owner":
                     if not dry_run:
@@ -752,6 +826,14 @@ def apply_pr_rulings(
                                "Another round, close it, or leave it for you?", now=now)  # fmt: skip
                         questions_store.save(q)
                     out("reasked", "the crew's decision named no action", by=by)
+                continue
+            if (
+                action == "another_round"
+                and by == "crew"
+                and record.rounds_granted_by_crew >= CREW_ROUNDS_PER_PR
+                and unbound
+            ):
+                unverified()
                 continue
             if (
                 action == "another_round"
@@ -1134,6 +1216,41 @@ def apply_pr_rulings(
                         f"consent does not cover merge at {effective_risk}",
                         action=action, by=by)  # fmt: skip
                     continue
+            if action in ("merge", "close", "another_round") and not dry_run:
+                # Repair B round 2 (Dot): the action binds to the revision
+                # the question was settled on, not only to its live fields.
+                prior_denial = any(
+                    r.question_id == str(qid) and r.result == "denied"
+                    for r in record.ruling_receipts
+                )
+                if prior_denial:
+                    # A question denied once never authorizes later: a new
+                    # answer needs a fresh question with its own revision.
+                    deny_keep(
+                        action,
+                        "this question was denied earlier and cannot authorize an "
+                        "action now; a fresh scoped question is needed",
+                        by_role=by,
+                    )
+                    continue
+                approval_problem = _approval_problem(q, record, manifest)
+                if approval_problem is not None:
+                    deny_keep(
+                        action,
+                        f"{approval_problem}; the ruling was denied and nothing changed",
+                        by_role=by,
+                    )
+                    continue
+                holder = record.repair_lease_holder
+                if action == "another_round" and holder not in (None, _ESCALATION_LEASE):
+                    # Another holder's live repair lease is never cleared or
+                    # overridden by a ruling.
+                    deny_keep(
+                        action,
+                        f"a repair lease is held by {holder}; the ruling waits and nothing changed",
+                        by_role=by,
+                    )
+                    continue
             if dry_run:
                 out("applied", "dry run", action=action, by=by)
                 continue
@@ -1148,6 +1265,18 @@ def apply_pr_rulings(
                     out("error", "no GitHub access to close the PR", action=action, by=by)
                     continue
                 with github:
+                    # Repair B round 2 (Dot): close is not a conditional
+                    # call, so the head is re-read on the SAME client just
+                    # before each effect. If it moved, the close is left to
+                    # the owner instead of claiming it was safe.
+                    if not _still_at_pin(github, record):
+                        deny_keep(
+                            action,
+                            "the pull request moved or changed state just before the "
+                            "close; it was not closed and is left for you",
+                            by_role=by,
+                        )
+                        continue
                     github.comment_on_pull_request(
                         number=record.pr_number,
                         body=(
@@ -1157,9 +1286,28 @@ def apply_pr_rulings(
                             "to planning."
                         ),
                     )
+                    if not _still_at_pin(github, record):
+                        deny_keep(
+                            action,
+                            "the pull request moved while the closing note was posted; "
+                            "it was not closed and is left for you",
+                            by_role=by,
+                        )
+                        continue
                     github.close_pull_request(number=record.pr_number)
                 record.pr_state = "closed"
             elif action == "another_round":
+                if effectful_live and scoped_gh is not None:
+                    with scoped_gh:
+                        pinned_now = _still_at_pin(scoped_gh, record)
+                    if not pinned_now:
+                        deny_keep(
+                            action,
+                            "the pull request moved just before the repair round was "
+                            "granted; nothing was reset and it is left for you",
+                            by_role=by,
+                        )
+                        continue
                 record.followup_attempts = 0
                 record.review_round = 0
                 record.escalated_question_id = None

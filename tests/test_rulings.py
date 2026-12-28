@@ -88,8 +88,20 @@ def _setup(
     return runs, questions, record
 
 
+def _settled(q: QuestionRecord, kw: dict[str, Any]) -> QuestionRecord:
+    """Repair B round 2: a settled question carries the approval revision
+    captured at settle time, as the real answer and decide paths do."""
+    from minions.questions.view import snapshot_facts
+
+    if q.status in (QuestionStatus.ANSWERED, QuestionStatus.DECIDED) and (
+        "approval_revision" not in kw
+    ):
+        q.approval_revision = snapshot_facts(q)
+    return q
+
+
 def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
-    return QuestionRecord(
+    q = QuestionRecord(
         project="wordtally",
         asker_role="fix_decision",
         asker_agent_id="fix_decision@wordtally",
@@ -98,6 +110,7 @@ def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
         status=status,
         **kw,
     )
+    return _settled(q, kw)
 
 
 def _apply(
@@ -204,7 +217,9 @@ def test_leave_is_stamped_and_not_repeated(tmp_path: Path) -> None:
 
 
 def test_unclear_owner_answer_is_put_back_to_the_owner(tmp_path: Path) -> None:
-    q = _question(QuestionStatus.ANSWERED, answer="what happened here?")
+    # Repair B round 2: re-asks need a question bound to this PR, as every
+    # production escalation is (it carries the PR URL).
+    q = _question(QuestionStatus.ANSWERED, answer="what happened here?", **_PR_IDENTITY)
     runs, questions, _rec = _setup(tmp_path, q)
 
     out = _apply(runs, questions, _GH())
@@ -219,7 +234,10 @@ def test_unclear_owner_answer_is_put_back_to_the_owner(tmp_path: Path) -> None:
 
 def test_crew_grants_one_extra_round_then_asks_the_owner(tmp_path: Path) -> None:
     q = _question(
-        QuestionStatus.DECIDED, decision="Give it one more round.", pr_action="another_round"
+        QuestionStatus.DECIDED,
+        decision="Give it one more round.",
+        pr_action="another_round",
+        **_PR_IDENTITY,
     )
     runs, questions, rec = _setup(tmp_path, q, rounds_granted_by_crew=1)
 
@@ -233,11 +251,13 @@ def test_crew_grants_one_extra_round_then_asks_the_owner(tmp_path: Path) -> None
 
 
 def test_old_prose_decision_is_read_or_reasked(tmp_path: Path) -> None:
-    prose = _question(QuestionStatus.DECIDED, decision="Close it; replan next sprint.")
+    prose = _question(
+        QuestionStatus.DECIDED, decision="Close it; replan next sprint.", **_PR_IDENTITY
+    )
     runs, questions, _rec = _setup(tmp_path, prose)
     assert _apply(runs, questions, _GH())[0].action == "close"
 
-    vague = _question(QuestionStatus.DECIDED, decision="Narrow the scope.")
+    vague = _question(QuestionStatus.DECIDED, decision="Narrow the scope.", **_PR_IDENTITY)
     runs2, questions2, _ = _setup(tmp_path / "b", vague)
     assert _apply(runs2, questions2, _GH())[0].status == "reasked"
 
@@ -347,7 +367,7 @@ def test_make_the_changes_means_another_round() -> None:
 
 def test_the_default_answer_goes_to_the_po_judgment(tmp_path: Path) -> None:
     default = "Nothing merges. The PO decides at the deadline."
-    q = _question(QuestionStatus.ANSWERED, answer=default, default_answer=default)
+    q = _question(QuestionStatus.ANSWERED, answer=default, default_answer=default, **_PR_IDENTITY)
     runs, questions, _rec = _setup(tmp_path, q)
     gh = _GH()
 
@@ -631,10 +651,12 @@ def test_merge_ruling_scoped_to_another_pr_is_reasked(tmp_path: Path) -> None:
 
     out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
 
-    assert out[0].status == "reasked" and gh.merged == []
+    # Repair B round 2 (Dot): a question naming another PR may be that
+    # PR's own valid ruling, so it is denied here and left untouched.
+    assert out[0].status == "waiting" and gh.merged == []
+    assert "#9" in out[0].reason
     back = questions.get(q.id)
-    assert back is not None and back.status is QuestionStatus.ASKED
-    assert "#9" in (back.recommendation or "")
+    assert back is not None and back.status is QuestionStatus.DECIDED
 
 
 # ---- clean-sprint-unblock PR-A3: canonical scope + hold provenance ------------
@@ -652,13 +674,12 @@ def test_merge_ruling_for_another_repo_same_number_is_denied(tmp_path: Path) -> 
 
     out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
 
-    assert out[0].status == "reasked" and out[0].action == "merge" and gh.merged == []
+    assert out[0].status == "waiting" and out[0].action == "merge" and gh.merged == []
     after = runs.get(rec.decision_id)
     assert after is not None and after.escalated_question_id == str(q.id)  # not applied
     back = questions.get(q.id)
-    assert back is not None and back.status is QuestionStatus.ASKED
-    assert "other/repo" in (back.recommendation or "")
-    assert "duetclaude/wordtally" in (back.recommendation or "")
+    assert back is not None and back.status is QuestionStatus.DECIDED  # untouched
+    assert "other/repo" in out[0].reason and "duetclaude/wordtally" in out[0].reason
 
 
 def test_merge_ruling_with_contradictory_pr_identity_is_denied(tmp_path: Path) -> None:
@@ -674,13 +695,12 @@ def test_merge_ruling_with_contradictory_pr_identity_is_denied(tmp_path: Path) -
 
     out = _apply(runs, questions, gh, settings_for=lambda _r, _q: _merge_settings())
 
-    assert out[0].status == "reasked" and gh.merged == []
+    assert out[0].status == "waiting" and gh.merged == []
     after = runs.get(rec.decision_id)
     assert after is not None and after.escalated_question_id == str(q.id)
     back = questions.get(q.id)
-    assert back is not None and back.status is QuestionStatus.ASKED
-    reason = back.recommendation or ""
-    assert "#5" in reason and "#9" in reason
+    assert back is not None and back.status is QuestionStatus.DECIDED  # untouched
+    assert "#5" in out[0].reason and "#9" in out[0].reason
 
 
 def test_merge_ruling_with_no_pr_scope_does_not_apply_or_loop(tmp_path: Path) -> None:
