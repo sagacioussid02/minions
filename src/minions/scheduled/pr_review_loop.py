@@ -85,6 +85,10 @@ class PRReviewLoopReport(BaseModel):
     started_at: str
     finished_at: str
     outcomes: list[PRReviewLoopOutcome] = Field(default_factory=list)
+    # Bounded post-merge work-order outcomes from the tenant pass
+    # (Dot #747 point 5): WorkOrderCheckOutcome objects, typed as Any
+    # to keep this module free of a post_deploy_verify import cycle.
+    work_order_outcomes: list[Any] = Field(default_factory=list)
 
     @property
     def assigned(self) -> int:
@@ -892,6 +896,8 @@ def run_pr_review_loop(
     design_answerer: DesignAnswerer | None = None,
     learning_store: Any = None,
     in_place_dispatch: Literal["owner_sweep", "fix_decision"] = "owner_sweep",
+    task_store: Any = None,
+    post_merge_limit: int = 5,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -1373,10 +1379,45 @@ def run_pr_review_loop(
                 )
             )
 
+    # Bounded post-merge verification (Dot #747 point 5): the tenant
+    # review sweep is where merge evidence arrives, so a tenant's
+    # merged work orders are re-checked HERE — bounded per project,
+    # isolated per project — instead of waiting for the weekly founder
+    # post-deploy workflow. No deploy probes, no new owner Decision
+    # from this path (tenant failures are recorded, never filed), and
+    # delivery scheduling / owner gates are untouched.
+    work_order_outcomes: list[Any] = []
+    if tenant_id is not None and task_store is not None and not dry_run:
+        from minions.scheduled.post_deploy_verify import (
+            run_tenant_post_merge_work_order_checks,
+        )
+
+        class _NullNotifier:
+            def notify_approval_request(self, decision: Any) -> None:
+                pass
+
+            def notify_decision_resolved(self, decision: Any) -> None:
+                pass
+
+            def notify_text(self, *, subject: str, body: str) -> None:
+                pass
+
+        tenant_manifests = [m for (tid, _n), m in manifests.items() if tid == tenant_id]
+        work_order_outcomes = run_tenant_post_merge_work_order_checks(
+            manifests=tenant_manifests,
+            runs_store=engineer_runs_store,
+            task_store=task_store,
+            decision_store=store,
+            notifier=_NullNotifier(),
+            open_github_client=open_github_client,
+            limit=post_merge_limit,
+        )
+
     return PRReviewLoopReport(
         started_at=started,
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
+        work_order_outcomes=work_order_outcomes,
     )
 
 

@@ -118,6 +118,8 @@ def _reevaluate(evidence, *, github=None, patches=None):
 
 def test_scoped_run_verdicts_are_direct() -> None:
     ev = HeadTestEvidence(
+        tested_sha="abc123",
+        tree_digest="tree1",
         suite_passed=None,
         passed=frozenset({"TestA"}),
         failed=frozenset({"TestB"}),
@@ -132,9 +134,26 @@ def test_scoped_run_verdicts_are_direct() -> None:
 
 
 def test_green_suite_plus_real_definition_passes() -> None:
-    ev = HeadTestEvidence(suite_passed=True, defined=frozenset({"TestFormatMoney"}))
-    assert ev.test_passed("TestFormatMoney") is True
+    # Dot #747 point 1: a definition + a green suite is NOT a pass for
+    # the named test — only an execution receipt is. The base verdict
+    # needs the full step's own receipts coverage, not a definition.
+    ev = HeadTestEvidence(
+        tested_sha="abc123",
+        tree_digest="tree1",
+        suite_passed=True,
+        defined=frozenset({"TestFormatMoney"}),
+        base_coverage_complete=True,
+    )
+    assert ev.test_passed("TestFormatMoney") is None
     assert ev.base_tests_passed() is True
+    ev2 = HeadTestEvidence(
+        tested_sha="abc123",
+        tree_digest="tree1",
+        suite_passed=True,
+        passed=frozenset({"TestFormatMoney"}),
+        base_coverage_complete=True,
+    )
+    assert ev2.test_passed("TestFormatMoney") is True
 
 
 def test_green_suite_alone_never_passes_a_named_test() -> None:
@@ -152,7 +171,12 @@ def test_no_suite_record_means_no_fallback() -> None:
 
 
 def test_failed_suite_is_a_failed_base_and_no_fallback() -> None:
-    ev = HeadTestEvidence(suite_passed=False, defined=frozenset({"TestFormatMoney"}))
+    ev = HeadTestEvidence(
+        tested_sha="abc123",
+        tree_digest="tree1",
+        suite_passed=False,
+        defined=frozenset({"TestFormatMoney"}),
+    )
     assert ev.base_tests_passed() is False
     assert ev.test_passed("TestFormatMoney") is None
 
@@ -172,16 +196,40 @@ def test_without_evidence_the_claim_gate_evaluation_stays_unknown() -> None:
 def test_reevaluation_with_scoped_evidence_counts_the_order() -> None:
     ev = _capture(run_head_tests=lambda: BaseRun(passed=["TestFormatMoney"]))
     results = _reevaluate(ev)
-    assert _statuses(results) == ["pass", "pass", "pass"]
+    # exports + the named test pass from their receipts; the base
+    # verdict stays unknown — a scoped run never proves the full suite.
+    assert _statuses(results) == ["pass", "pass", "unknown"]
     assert ev.tested_sha == "basesha"
 
 
-def test_reevaluation_falls_back_to_suite_and_definitions() -> None:
-    # Scoped run could not be made (None): the green preflight suite
-    # plus real definitions in the final tree still decide both test
-    # checks — including TestSplitEqually, defined in an unchanged
-    # file the scoped run would not have covered.
-    ev = _capture(run_head_tests=lambda: None)
+def test_reevaluation_uses_preflight_step_receipts() -> None:
+    # The ACTUAL final-preflight test step's receipts (attached by the
+    # preflight runner) decide both test checks — including
+    # TestSplitEqually, defined in an unchanged file the scoped run
+    # would not have covered. No scoped run is needed or made.
+    ev = _capture(
+        preflight_state={
+            "tested_sha": "basesha",
+            "steps": [
+                {
+                    "step": "test",
+                    "command": "go test ./...",
+                    "ok": True,
+                    "test_receipts": {
+                        "passed": ["TestFormatMoney", "TestSplitEqually"],
+                        "failed": [],
+                        "skipped": [],
+                        "errored": [],
+                        "passed_ids": ["TestFormatMoney", "TestSplitEqually"],
+                        "failed_ids": [],
+                        "skipped_ids": [],
+                        "errored_ids": [],
+                    },
+                }
+            ],
+        },
+        run_head_tests=lambda: None,
+    )
     checks = [
         WorkCheck(kind="test_passes", arg="TestFormatMoney"),
         WorkCheck(kind="test_passes", arg="TestSplitEqually"),
@@ -197,10 +245,17 @@ def test_reevaluation_falls_back_to_suite_and_definitions() -> None:
     assert _statuses(results) == ["pass", "pass", "pass"]
 
 
+def test_reevaluation_without_receipts_stays_unknown() -> None:
+    # Green suite flag alone, no receipts: nothing is decided.
+    ev = _capture(run_head_tests=lambda: None)
+    results = _reevaluate(ev)
+    assert _statuses(results) == ["pass", "unknown", "unknown"]
+
+
 def test_scoped_failure_is_recorded_as_a_fail() -> None:
     ev = _capture(run_head_tests=lambda: BaseRun(failed_assertion=["TestFormatMoney"]))
     results = _reevaluate(ev)
-    assert _statuses(results) == ["pass", "fail", "pass"]
+    assert _statuses(results) == ["pass", "fail", "unknown"]
 
 
 def test_no_test_step_ran_keeps_test_checks_unknown() -> None:

@@ -1,64 +1,78 @@
 """Test evidence for the engineer run's FINAL preflighted head.
 
-The claim gate evaluates a work order's DONE WHEN checks before
-preflight — before the PR exists and before anything has run the
-tests — so ``test_passes`` / ``base_tests_pass`` checks could only ever
-read unknown there, and an unknown never counts at sprint close: every
-test-carrying order was uncountable (go-tally Sprint 5 closed 0/2 with
-both PRs merged in-window, Dec 28). This module is the evidence the
-post-preflight re-evaluation injects into
-``evaluate_work_order_checks``: it is captured from the run's final
-preflight, after any correction attempts settle, and binds to that
-gate's ``tested_sha`` and the exact final file set.
+Dot's pre-merge review of PR #747 (Dec 28) found the first version of
+this module could still fabricate a pass: a green full-suite flag plus
+a test *definition* in the tree returned True for a test that was in
+fact SKIPPED, and for a test a filtered ``pytest -k Other`` run never
+executed. This version removes every inference:
 
-What counts as evidence — actual execution only:
+- ``test_passed(name)`` is True ONLY from an explicit per-test
+  execution receipt (a machine-readable reporter record — pytest
+  JUnit XML, vitest JSON, ``go test -json`` — naming that test, on
+  this exact tree) that says it passed. It is False only from a
+  receipt that says it failed. Skipped / errored / never-observed /
+  merely defined are all None (unknown).
+- Receipts are bound to the exact tree: ``tested_sha`` (the base the
+  preflight gate checked out) AND ``tree_digest`` (a hash of the
+  final file set the receipts were captured from) must both be
+  present. A filtered run (``-k`` / ``--deselect`` / a scoped ``-run``)
+  or a run with no ``tested_sha`` proves nothing at all.
+- ``base_tests_passed()`` is True only when the FULL, unfiltered
+  preflight test step executed green on this tree and its own
+  machine-readable receipts cover the suite the step reported
+  (``base_coverage_complete`` — set by the capture site from the
+  preflight step's receipts and suite counts, never assumed). A
+  scoped reporter run never proves the base suite. False only when
+  that full step ran and failed; otherwise None.
 
-- ``suite_passed`` is the final preflight test step's own outcome:
-  the project's full suite really executed, locally, on the final
-  tree. True / False when the step ran and passed / failed; None when
-  no test step ran (no test command, or the step was dropped as
-  inapplicable) — unrecorded, never invented.
-- ``passed`` / ``failed`` / ``errored`` are per-test outcomes from a
-  scoped run of the changed test files on the final tree, parsed from
-  the machine-readable reporters (pytest JUnit XML, vitest JSON,
-  ``go test -json``) by the same parsers the base-test runner uses —
-  a named test's verdict comes from its own execution record.
-- ``defined`` is the set of test-case names *defined* in the final
-  tree's test files, extracted with the stack-aware definition
-  patterns in ``base_test_check.extract_test_case_names``
-  (``def test_*`` / ``func Test*`` / ``it('…')``). A name that is only
-  mentioned — in a comment, a docstring, prose — is not a definition
-  and never lands in this set.
-
-``test_passed(name)`` is True only from a direct scoped-run pass, or
-from the combination of a green full-suite execution at this head and
-the name being a real definition in the tree. It is False only when
-the scoped run recorded the test failing. Anything else — the test
-errored in the scoped run, was never observed, is not defined — is
-None: no record for this head, so the check stays unknown.
-
-This is deliberately NOT the post-merge sweep's old
-``MainTestEvidence`` shape: that class inferred a named test's pass
-from a remote check-run aggregate plus the name appearing as a
-substring anywhere in a test file's text — a skipped lint run and a
-comment mentioning the test returned pass (Dot's replay, Dec 28).
-Here every True traces to tests that actually executed at this head.
+The receipts come from instrumenting the ACTUAL final-preflight test
+step (``preflight/runner.py`` attaches a machine-readable reporter to
+that step and records the parsed per-test receipts on its result).
+Only when a named ``test_passes`` check needs a test the preflight
+receipts do not decide, and the exact tree is verified (tested_sha +
+digest), may the capture fall back to ONE bounded scoped reporter run
+for that named check.
 """
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+
+
+def tree_digest_for(files: Iterable[tuple[str, str]], *, tested_sha: str | None) -> str:
+    """Digest of the exact final tree an evidence object describes.
+
+    Hashes the base the tree sits on (``tested_sha``) plus every final
+    file's path and content, in sorted order. Two different final file
+    sets — a repair, a correction attempt, a moved head — digest
+    differently, so receipts captured for one tree cannot be replayed
+    against another.
+    """
+    h = hashlib.sha256()
+    h.update(f"base:{tested_sha or ''}\n".encode())
+    for path, content in sorted(files):
+        h.update(path.encode())
+        h.update(b"\0")
+        h.update(content.encode())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 @dataclass(frozen=True)
 class HeadTestEvidence:
-    """The ``TestEvidence`` protocol, bound to one preflighted head.
+    """The ``TestEvidence`` protocol, bound to one preflighted tree.
 
-    ``tested_sha`` is the preflight gate's recorded head (the base
-    checkout the final file set was verified on top of); the evidence
-    is only ever built from the same run's final files, so it cannot
-    describe a different tree. ``suite_passed`` is the final preflight
-    test step's outcome (None when no test step ran).
+    ``passed`` / ``failed`` / ``errored`` / ``skipped`` are bare test
+    names from execution receipts; ``passed_ids`` / ``failed_ids`` /
+    ``skipped_ids`` / ``errored_ids`` are the receipts' full ids
+    (``module::name``, ``file::title``, Go test name) — a check may
+    name either form. ``defined`` is retained for the record only: a
+    definition is NOT execution and never decides a verdict.
+    ``suite_passed`` is the final preflight test step's own outcome;
+    ``base_coverage_complete`` says that step was the full unfiltered
+    suite and its receipts cover what it reported.
     """
 
     tested_sha: str | None = None
@@ -66,27 +80,43 @@ class HeadTestEvidence:
     passed: frozenset[str] = field(default_factory=frozenset)
     failed: frozenset[str] = field(default_factory=frozenset)
     errored: frozenset[str] = field(default_factory=frozenset)
+    skipped: frozenset[str] = field(default_factory=frozenset)
     defined: frozenset[str] = field(default_factory=frozenset)
+    passed_ids: frozenset[str] = field(default_factory=frozenset)
+    failed_ids: frozenset[str] = field(default_factory=frozenset)
+    errored_ids: frozenset[str] = field(default_factory=frozenset)
+    skipped_ids: frozenset[str] = field(default_factory=frozenset)
+    tree_digest: str | None = None
+    base_coverage_complete: bool = False
+
+    @property
+    def _bound(self) -> bool:
+        """Receipts count only when bound to an exact, verified tree."""
+        return bool(self.tested_sha) and bool(self.tree_digest)
 
     def test_passed(self, name: str) -> bool | None:
-        if name in self.failed:
-            return False
-        if name in self.passed:
-            return True
-        if name in self.errored:
-            # The test's file could not execute in the scoped run, so
-            # there is no verdict for the test itself — unknown, never
-            # a pass and never a fabricated fail.
+        if not self._bound:
             return None
-        if self.suite_passed and name in self.defined:
-            # The full suite executed green at this head and the name
-            # is a real test-case definition in the final tree: the
-            # test ran as part of that suite and did not fail it.
+        if name in self.failed or name in self.failed_ids:
+            return False
+        if name in self.passed or name in self.passed_ids:
             return True
+        # Skipped, errored, defined-but-unrecorded, suite-green-only:
+        # none of these is an execution pass.
         return None
 
     def base_tests_passed(self) -> bool | None:
-        return self.suite_passed
+        if not self._bound or self.suite_passed is None:
+            return None
+        if self.suite_passed is False:
+            # The full preflight step ran on this tree and failed —
+            # a real execution record of failure.
+            return False
+        if not self.base_coverage_complete:
+            # Green, but not proven to be the full suite's receipts
+            # (filtered, scoped, or incomplete coverage): unknown.
+            return None
+        return True
 
 
-__all__ = ["HeadTestEvidence"]
+__all__ = ["HeadTestEvidence", "tree_digest_for"]

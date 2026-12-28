@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -91,6 +91,13 @@ class PreflightStepResult(BaseModel):
     duration_seconds: float = 0.0
     timed_out: bool = False
     ok: bool
+    # Test-evidence fix (Dot #747 review): for the ``test`` step only,
+    # the parsed per-test execution receipts from the machine-readable
+    # reporter the runner attached to THIS step's actual execution
+    # (``{passed, failed, skipped, errored, passed_ids, failed_ids,
+    # skipped_ids, errored_ids}``). None when the step's shape could
+    # not carry a reporter — no receipts, never invented ones.
+    test_receipts: dict[str, Any] | None = None
 
 
 class PreflightReport(BaseModel):

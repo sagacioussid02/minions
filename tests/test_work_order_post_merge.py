@@ -339,8 +339,10 @@ def test_run_without_work_order_is_untouched(
     assert runs_store.runs[run.decision_id].work_order_check_results == []
 
 
-# (e) unknown WITH a completed main record: filed as unverifiable.
-def test_post_merge_unknown_with_record_is_filed_as_unverifiable(
+# (e) unknown WITH a completed main record: stays PENDING (Dot #747
+# point 2 — evidence statuses are preserved end to end; an unknown is
+# never terminalized into a failure merely because a record exists).
+def test_post_merge_unknown_with_record_stays_pending(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     activity_entries: list[activity.ActivityEntry],
@@ -354,14 +356,10 @@ def test_post_merge_unknown_with_record_is_filed_as_unverifiable(
     report, store, runs_store = _sweep(
         tmp_path=tmp_path, monkeypatch=monkeypatch, runs=[run], tasks=[task], github=github
     )
-    failures = _failures(store)
-    assert len(failures) == 1
-    assert "could not be verified on main" in failures[0].summary
-    assert len(activity_entries) == 1
-    assert activity_entries[0].extra is not None
-    assert activity_entries[0].extra["check_status"] == "unknown"
-    assert report.work_order_outcomes[0].status == "failed"
-    assert runs_store.runs[run.decision_id].work_order_checked_key == f"{MERGE_SHA}:failed"
+    assert _failures(store) == []
+    assert activity_entries == []
+    assert report.work_order_outcomes[0].status == "pending"
+    assert runs_store.runs[run.decision_id].work_order_checked_key is None
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +391,15 @@ def _tenant_task(checks: list[dict[str, Any]] | None) -> Task:
 
 
 def _tenant_run(task: Task) -> EngineerRunRecord:
-    return _run(task).model_copy(update={"project": TPROJECT, "tenant_id": TENANT})
+    # The fixture must model a MATCHING identity (Dot #747 point 3):
+    # the run's PR lives on the tenant manifest's own repo.
+    return _run(task).model_copy(
+        update={
+            "project": TPROJECT,
+            "tenant_id": TENANT,
+            "pr_url": "https://github.com/o/tenantproj/pull/7",
+        }
+    )
 
 
 def _sweep_manifests(
@@ -553,13 +559,24 @@ def test_comment_mention_is_not_a_passed_test() -> None:
 
 
 def test_defined_test_with_green_record_passes() -> None:
+    # Dot #747 point 2: a definition + a green aggregate is NOT named
+    # execution. Only an explicit named record counts.
     files = {"tests/test_money.py": "def test_format_money():\n    pass\n"}
     evidence = post_deploy_verify.MainTestEvidence(
         [{"name": "tests", "status": "completed", "conclusion": "success"}],
         read_file=files.get,
         files=list(files),
     )
-    assert evidence.test_passed("test_format_money") is True
+    assert evidence.test_passed("test_format_money") is None
+    named = post_deploy_verify.MainTestEvidence(
+        [
+            {"name": "tests", "status": "completed", "conclusion": "success"},
+            {"name": "test_format_money", "status": "completed", "conclusion": "success"},
+        ],
+        read_file=files.get,
+        files=list(files),
+    )
+    assert named.test_passed("test_format_money") is True
 
 
 def test_skipped_only_record_leaves_the_run_pending(

@@ -338,6 +338,11 @@ class EngineerRunRecord(BaseModel):
     work_order_post_merge_results: list[str] = Field(default_factory=list)
     work_order_checked_key: str | None = None
     work_order_failure_decision_id: str | None = None
+    # Fair-rotation cursor for the post-merge sweep (Dot #747 point 5):
+    # how many times this row has been evaluated while unresolved.
+    # The sweep orders unresolved rows by fewest attempts, then oldest
+    # merge, so no permanently pending row can starve the others.
+    work_order_check_attempts: int = 0
 
 
 def stamp_escalation_hold(record: EngineerRunRecord, question_id: str) -> bool:
