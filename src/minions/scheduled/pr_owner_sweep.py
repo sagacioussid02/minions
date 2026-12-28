@@ -352,9 +352,16 @@ def _process_one(
             # never be answered into an action. Clear only the escalation's
             # own fields, once, so this sweep can file a fresh, pinned
             # question; holds, leases and counters stay as they are.
-            if record.escalated_question_id is not None and _escalation_denied(record):
-                record.escalated_question_id = None
-                record.escalated_at_head = None
+            # Round 4: the one shared, bounded recovery helper (the hosted
+            # repair queue uses the same one).
+            from minions.crews.engineer_runs_store import (
+                owner_handoff_state,
+                recover_denied_escalation,
+            )
+
+            if record.escalated_question_id is not None and (
+                recover_denied_escalation(record) != "none"
+            ):
                 with suppress(Exception):
                     engineer_runs_store.update(record)
             # Already escalated to the operator — stay quiet until they answer.
@@ -368,6 +375,23 @@ def _process_one(
                     reason="awaiting operator answer on escalation",
                     reason_code=AWAITING_OPERATOR,
                 )
+
+            # Round 4 (Dot): an owner-only handoff (a close left to the
+            # owner, or a PR the crew could not get a usable answer on)
+            # stands until the PR moves: nothing is asked again meanwhile.
+            if record.owner_action_handoff:
+                handoff = owner_handoff_state(record, _observed_head(github, record))
+                with suppress(Exception):
+                    engineer_runs_store.update(record)
+                if handoff == "active":
+                    return OwnerSweepOutcome(
+                        decision_id=record.decision_id,
+                        project=record.project,
+                        pr_url=record.pr_url,
+                        status="skipped",
+                        reason=str(record.owner_action_handoff.get("reason") or "left to you"),
+                        reason_code=AWAITING_OPERATOR,
+                    )
 
             if failure is None:
                 # Resolution: the PR healed, so the repair episode closes

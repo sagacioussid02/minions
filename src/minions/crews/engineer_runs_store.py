@@ -309,6 +309,20 @@ class EngineerRunRecord(BaseModel):
     # appended, never written over an earlier question's.
     ruling_receipts: list[RulingReceipt] = Field(default_factory=list)
     rounds_granted_by_crew: int = 0
+    # Repair B round 4 (Dot #760): escalation recovery. When the ruling
+    # pass denied an escalation's question, the shared recovery helper
+    # clears the escalation once so a fresh, pinned, scoped question can
+    # be filed, and remembers the denied predecessor so that question may
+    # take over the hold the predecessor's escalation created (and only
+    # that one). Recoveries are bounded per PR head; past the bound the
+    # PR is handed to the owner instead of being asked again.
+    escalation_recovered_from: str | None = None
+    escalation_recoveries: int = 0
+    # Repair B round 4: one persisted owner-only handoff (action, PR URL,
+    # head, reason, question, time). While it stands at the same head the
+    # repair loops ask nothing more about this PR; a new head (the owner
+    # acted) clears it.
+    owner_action_handoff: dict[str, Any] | None = None
     # crew-ships-end-to-end D3: the dispatcher that most recently held
     # (or was recorded holding) this PR's repair lease, so a stand-down
     # names the holder on the record, not only in a sweep outcome.
@@ -361,9 +375,97 @@ def stamp_escalation_hold(record: EngineerRunRecord, question_id: str) -> bool:
     if record.owner_must_merge_independent:
         return record.owner_must_merge_escalation_id == question_id
     if record.owner_must_merge and record.owner_must_merge_escalation_id != question_id:
+        # Repair B round 4 (Dot): a fresh question filed after a denied
+        # one takes over the hold its denied predecessor's escalation
+        # created, and nothing else: the marker must name exactly the
+        # recovered predecessor, that question must carry a denied
+        # receipt on this run, and no independent hold may stand.
+        pred = record.escalation_recovered_from
+        if pred and record.owner_must_merge_escalation_id == pred and _denied_on(record, pred):
+            record.owner_must_merge_escalation_id = question_id
+            record.escalation_recovered_from = None
+            return True
         return False
     record.owner_must_merge_escalation_id = question_id
+    record.escalation_recovered_from = None
     return True
+
+
+MAX_ESCALATION_RECOVERIES = 2
+
+
+def _denied_on(record: EngineerRunRecord, question_id: str) -> bool:
+    """Whether this run holds a denied ruling receipt for ``question_id``
+    that names this run's own project and PR."""
+    for r in record.ruling_receipts:
+        if r.question_id != str(question_id) or r.result != "denied":
+            continue
+        if r.project is not None and r.project != record.project:
+            continue
+        if r.pr_number is not None and r.pr_number != record.pr_number:
+            continue
+        return True
+    return False
+
+
+def recover_denied_escalation(record: EngineerRunRecord, *, now: datetime | None = None) -> str:
+    """The one bounded recovery both repair entry paths use (repair B
+    round 4, Dot #760): the founder owner sweep and the hosted repair
+    queue.
+
+    An escalation whose question the ruling pass denied can never be
+    answered into an action, so waiting on it would strand the PR.
+    Returns ``"none"`` when the escalation is not denied (nothing
+    changes). Otherwise only the escalation's own fields clear, the
+    denied question is remembered as the predecessor, and the caller
+    persists the record: ``"recovered"`` lets the producer file one
+    fresh, pinned, scoped question; past ``MAX_ESCALATION_RECOVERIES``
+    it returns ``"handoff"`` and records an owner-only handoff instead,
+    so the PR is not asked about again at this head. Holds, leases,
+    episodes and counters are never touched."""
+    qid = record.escalated_question_id
+    if not qid or not _denied_on(record, str(qid)):
+        return "none"
+    head = record.escalated_at_head
+    record.escalation_recovered_from = str(qid)
+    record.escalated_question_id = None
+    record.escalated_at_head = None
+    if record.escalation_recoveries >= MAX_ESCALATION_RECOVERIES:
+        record.owner_action_handoff = {
+            "action": "answer",
+            "pr_url": record.pr_url,
+            "head": head,
+            "question_id": str(qid),
+            "reason": (
+                f"the crew could not get a usable answer after {record.escalation_recoveries} "
+                f"fresh questions; {record.pr_url} is left for you"
+            ),
+            "at": (now or datetime.now(tz=UTC)).isoformat(),
+        }
+        return "handoff"
+    record.escalation_recoveries += 1
+    return "recovered"
+
+
+def owner_handoff_state(record: EngineerRunRecord, current_head: str | None) -> str:
+    """``"active"`` while an owner-only handoff stands at ``current_head``
+    (or the head is unreadable), ``"cleared"`` when the PR moved since
+    (the handoff and the recovery count clear; the caller persists),
+    ``"none"`` when there is no handoff."""
+    handoff = record.owner_action_handoff
+    if not handoff:
+        return "none"
+    head = handoff.get("head")
+    if not head and current_head:
+        # A handoff made without a known head is pinned to the first
+        # head read after it (the caller persists the record).
+        handoff["head"] = current_head
+        return "active"
+    if current_head and head and current_head != head:
+        record.owner_action_handoff = None
+        record.escalation_recoveries = 0
+        return "cleared"
+    return "active"
 
 
 def mark_independent_hold(record: EngineerRunRecord, reason: str | None) -> None:

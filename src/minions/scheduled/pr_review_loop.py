@@ -1239,7 +1239,16 @@ def run_pr_review_loop(
                     and record.escalated_question_id is None
                     and _engineer_advanced_since_response(record)
                 ):
-                    if record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
+                    from minions.crews.engineer_runs_store import owner_handoff_state
+                    from minions.scheduled.pr_owner_sweep import _observed_head
+
+                    if record.owner_action_handoff and (
+                        owner_handoff_state(record, _observed_head(github, record)) == "active"
+                    ):
+                        # Repair B round 4 (Dot): left to the owner at this
+                        # head; nothing is asked again until the PR moves.
+                        outcome_status = "handoff"
+                    elif record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
                         record.review_round += 1
                         record.creator_response_posted_at = datetime.now(tz=UTC)
                         if not dry_run:

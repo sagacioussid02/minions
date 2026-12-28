@@ -375,9 +375,13 @@ def test_make_the_changes_means_another_round() -> None:
 def test_the_default_answer_goes_to_the_po_judgment(tmp_path: Path) -> None:
     default = "Nothing merges. The PO decides at the deadline."
     q = _question(QuestionStatus.ANSWERED, answer=default, default_answer=default, **_PR_IDENTITY)
-    # Repair B round 3: handing to the PO needs the escalation's pinned head.
+    # Repair B round 3: handing to the PO needs the escalation's pinned head;
+    # round 4: and the PR read now, on a client scoped to its repository,
+    # must still be at that head.
+    from tests.test_rulings_a3c import _GH as _SCOPED_GH
+
     runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
-    gh = _GH()
+    gh = _SCOPED_GH("aaa1111")
 
     out = _apply(runs, questions, gh)
     assert out[0].status == "waiting"

@@ -320,6 +320,32 @@ def _still_at_pin(github: Any, record: EngineerRunRecord) -> bool:
     return getattr(pr, "head_sha", None) == pinned
 
 
+def _current_pin_problem(
+    q: QuestionRecord,
+    record: EngineerRunRecord,
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+) -> str | None:
+    """Repair B round 4 (Dot): why the PR is not, as read now, open at the
+    escalation's pinned head on one client scoped to the question's
+    repository; None when it is. Unreadable never passes."""
+    if not record.escalated_at_head:
+        return "the escalation was not pinned to a version of the PR"
+    identity, _ = _question_pr_identity(q)
+    gh: Any = None
+    if manifest is not None:
+        with suppress(Exception):
+            gh = open_github(manifest)
+    state, client_repo = _client_repo_state(gh)
+    if gh is None or state != "known" or identity is None or client_repo != identity[0]:
+        return "the pull request could not be read on a client scoped to its repository"
+    with gh:
+        at_pin = _still_at_pin(gh, record)
+    if not at_pin:
+        return "the pull request is no longer open at the head this was asked about"
+    return None
+
+
 def _approval_problem(
     q: QuestionRecord, record: EngineerRunRecord, manifest: Manifest | None
 ) -> str | None:
@@ -623,6 +649,7 @@ def apply_pr_rulings(
     now: datetime | None = None,
     dry_run: bool = False,
     settings_for: Callable[[EngineerRunRecord, QuestionRecord], Any] | None = None,
+    notifier: Any | None = None,
 ) -> list[RulingOutcome]:
     """Carry out the answer to each escalated open PR's question."""
     from minions.crews.skip_reasons import close_episode
@@ -665,7 +692,7 @@ def apply_pr_rulings(
         escalation_head = record.escalated_at_head
 
         def write_receipt(
-            receipt_action: PrAction,
+            receipt_action: PrAction | None,
             result: str,
             *,
             _r: EngineerRunRecord = record,
@@ -739,11 +766,10 @@ def apply_pr_rulings(
             receipt per question (append-only, so repeat sweeps add
             nothing), and the escalation, holds, repair lease, episode
             and counters all stay as they are."""
-            if (
-                denied_action is not None
-                and not dry_run
-                and not any(r.question_id == str(_q) for r in _r.ruling_receipts)
-            ):
+            # Round 4 (Dot): a settled answer that names no action (the
+            # producer's default string, an unreadable reply) is denied
+            # with its own receipt too, so recovery can recognise it.
+            if not dry_run and not any(r.question_id == str(_q) for r in _r.ruling_receipts):
                 write_receipt(denied_action, "denied")
                 engineer_runs_store.update(_r)
             out("waiting", reason, action=denied_action, by=by_role)
@@ -790,13 +816,16 @@ def apply_pr_rulings(
             unbound = scope_kind == "unbound"
 
             def unverified(_q: QuestionRecord = q) -> None:
+                # Round 4 (Dot): a settled answer on an unbound question
+                # is denied with a receipt (the question itself is not
+                # changed), so recovery can ask a fresh scoped question
+                # instead of waiting on this one for ever.
                 u_action, u_by = ruling_of(_q)
-                out(
-                    "waiting",
+                deny_keep(
+                    u_action,
                     "the question names no full PR identity (repo and number); "
                     "it is read-unverified and the question was not changed",
-                    action=u_action,
-                    by=u_by,
+                    by_role=u_by,
                 )
 
             if _defers_to_po(q) and unbound:
@@ -809,13 +838,22 @@ def apply_pr_rulings(
             # handed to the PO is an authority transfer, so it also needs
             # the head the escalation was pinned to.
             pre_action, pre_by = ruling_of(q)
-            mutates = _defers_to_po(q) or (pre_by and pre_action is None)
+            capped_reask = (
+                pre_action == "another_round"
+                and pre_by == "crew"
+                and record.rounds_granted_by_crew >= CREW_ROUNDS_PER_PR
+            )
+            mutates = _defers_to_po(q) or (pre_by and pre_action is None) or capped_reask
             if mutates and not dry_run:
                 pre_problem = _prior_denial(record, qid) or _approval_problem(
                     q, record, manifest_for_scope
                 )
-                if pre_problem is None and _defers_to_po(q) and not record.escalated_at_head:
-                    pre_problem = "the escalation was not pinned to a version of the PR"
+                if pre_problem is None and _defers_to_po(q):
+                    # Round 4 (Dot): pinned is not current. The PO handoff
+                    # is an authority transfer, so the PR must still be
+                    # open at the pinned head, read now on one client
+                    # scoped to the question's repository.
+                    pre_problem = _current_pin_problem(q, record, manifest_for_scope, open_github)
                 if pre_problem is not None:
                     deny_keep(
                         pre_action,
@@ -1293,15 +1331,33 @@ def apply_pr_rulings(
                 # close goes to the owner: the escalation clears without
                 # routing, nothing is posted or closed, and the outcome
                 # names the exact PR and head.
-                clear_without_routing(action, receipt_result="waiting")
-                out(
-                    "waiting",
+                handoff_reason = (
                     f"closing is left to you: close {record.pr_url} if you still want it "
                     f"closed (decided at head {(escalation_head or 'unknown')[:12]}); "
-                    "nothing was posted or closed",
-                    action=action,
-                    by=by,
+                    "nothing was posted or closed"
                 )
+                # Round 4 (Dot): the handoff is persisted with the clearing
+                # in one write, and the repair loops ask nothing more about
+                # this PR while it stands at this head.
+                record.owner_action_handoff = {
+                    "action": "close",
+                    "pr_url": record.pr_url,
+                    "head": escalation_head,
+                    "question_id": str(qid),
+                    "reason": handoff_reason,
+                    "at": now.isoformat(),
+                }
+                clear_without_routing(action, receipt_result="waiting")
+                if notifier is not None:
+                    with suppress(Exception):
+                        notifier.notify_text(
+                            subject=(
+                                f"[minions] Close left to you: {record.project} "
+                                f"PR #{record.pr_number}"
+                            ),
+                            body=handoff_reason,
+                        )
+                out("waiting", handoff_reason, action=action, by=by)
                 continue
             if action == "another_round":
                 if effectful_live and scoped_gh is not None:
