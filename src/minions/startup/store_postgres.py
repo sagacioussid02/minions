@@ -118,7 +118,10 @@ class PostgresStartupStore:
             cur.execute(
                 "INSERT INTO startup_operations (id, tenant_id, project_id, generation, phase) "
                 "VALUES (%s, %s, %s, %s, %s) "
-                "ON CONFLICT ON CONSTRAINT startup_operations_one_per_phase DO NOTHING",
+                # No conflict target: the deterministic id and the
+                # one-per-phase key are both unique, and two triggers racing
+                # can hit either one first (found by the 8-trigger test).
+                "ON CONFLICT DO NOTHING",
                 (op_id, tenant_id, project_id, generation, phase),
             )
             created = cur.rowcount == 1
