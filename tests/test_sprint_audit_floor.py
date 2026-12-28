@@ -836,3 +836,41 @@ def test_sweep_never_raises_on_a_broken_sprint() -> None:
         now=NOW,
     )
     assert out == []
+
+
+def test_a_one_sprint_visit_counts_the_first_sprint_across_the_project() -> None:
+    # The close pass visits one sprint through a one-decision store. Its
+    # floor must still know an earlier sprint exists: target 2, not 1.
+    first, later = decision(1), decision(4)
+    t = task(later, 7)
+    window = SprintWindow(NOW - timedelta(hours=1), NOW + timedelta(hours=1))
+
+    def sweep(**kw: Any) -> list[Any]:
+        return evaluate_floors(
+            decisions=[later],
+            tasks_for=lambda _d: [t],
+            github_for=lambda _d: GH({7: (True, "abc123")}),
+            questions=[],
+            save_question=lambda _q: None,
+            run_for=lambda _t: None,
+            verdict_for=lambda _d, _n, _h: verdict(),
+            crew_merging_for=lambda _d: True,
+            is_closed=lambda _d, _t: False,
+            window_for=lambda _d: window,
+            record=lambda _e: None,
+            now=NOW,
+            **kw,
+        )
+
+    assert sweep()[0].target == 1  # one sprint in view: it reads as the first
+    assert sweep(first_sprint_from=[first, later])[0].target == 2
+    assert sweep(first_sprint_from=[later])[0].target == 1
+
+
+def test_the_one_decision_store_exposes_the_whole_history() -> None:
+    from minions.scheduled.sprint_close import OneDecisionStore
+
+    first, later = decision(1), decision(4)
+    store = OneDecisionStore(SimpleNamespace(list_all=lambda: [first, later]), later)
+    assert store.list_all() == [later]
+    assert store.all_decisions() == [first, later]

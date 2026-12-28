@@ -1783,6 +1783,9 @@ def _evaluate_sprint_floors(
             is not None
         ),
         decisions=store.list_all(),
+        # The close pass hands a one-sprint store proxy; the first sprint
+        # is still counted across the project's whole history.
+        first_sprint_from=getattr(store, "all_decisions", store.list_all)(),
         tasks_for=tasks_for,
         github_for=github_for,
         questions=questions,
