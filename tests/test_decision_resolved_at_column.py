@@ -1,4 +1,4 @@
-"""A console approval's resolved_at column fills a payload that lacks it.
+"""The resolved_at column is the approval time of record.
 
 The web console approves by writing the ``resolved_at`` column (and the
 payload's status), not the payload's ``resolved_at``. Read from the
@@ -43,11 +43,28 @@ def test_a_console_approval_takes_its_time_from_the_column() -> None:
     assert window.end == APPROVED + timedelta(hours=24)
 
 
-def test_the_payload_wins_when_it_has_a_time() -> None:
+def test_the_column_wins_when_both_hold_a_time() -> None:
+    # A console approval writes only the column; an older payload time
+    # (from an earlier resolution) must not shadow it.
     d0 = _decision(DecisionStatus.APPROVED)
     d0.resolved_at = APPROVED
     later = APPROVED + timedelta(hours=1)
     d = _decision_from_row(d0.model_dump(mode="json"), None, later)
+    assert d.resolved_at == later
+
+
+def test_equal_times_read_the_same() -> None:
+    # What Python's own save produces: payload and column hold one value.
+    d0 = _decision(DecisionStatus.APPROVED)
+    d0.resolved_at = APPROVED
+    d = _decision_from_row(d0.model_dump(mode="json"), None, APPROVED)
+    assert d.resolved_at == APPROVED
+
+
+def test_payload_time_stands_when_the_column_is_empty() -> None:
+    d0 = _decision(DecisionStatus.APPROVED)
+    d0.resolved_at = APPROVED
+    d = _decision_from_row(d0.model_dump(mode="json"), None, None)
     assert d.resolved_at == APPROVED
 
 
