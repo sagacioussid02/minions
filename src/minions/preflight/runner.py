@@ -139,6 +139,13 @@ def run_preflight(
             command = getattr(config, step_name)
             if not command:
                 continue
+            if step_name == "test" and scratch_verified:
+                # Repair A round 5 (Dot): re-check right before the test
+                # runs. Install/typecheck/build may rewrite tracked files;
+                # a tracked change the patches don't account for leaves
+                # the test evidence unbound (delivery is unaffected).
+                # Untracked build output (ignored or not) is not counted.
+                scratch_verified = _scratch_is_commit_plus(scratch, patches, untracked=False)
             missing = _missing_tool(command, scratch)
             if missing is not None:
                 adjustments.append(
@@ -690,7 +697,9 @@ def _populate_scratch(repo_clone: Path, scratch: Path, *, target_branch: str | N
             )
 
 
-def _scratch_is_commit_plus(scratch: Path, patches: list[object]) -> bool:
+def _scratch_is_commit_plus(
+    scratch: Path, patches: list[object], *, untracked: bool = True
+) -> bool:
     """Whether the scratch copy is its HEAD commit plus exactly ``patches``
     (repair A round 4): Git re-hashes every tracked file, and the only
     modified or untracked paths may be the patched ones, each holding its
@@ -703,7 +712,14 @@ def _scratch_is_commit_plus(scratch: Path, patches: list[object]) -> bool:
             timeout=120,
         )
         status = subprocess.run(
-            ["git", "-C", str(scratch), "status", "--porcelain", "--untracked-files=all"],
+            [
+                "git",
+                "-C",
+                str(scratch),
+                "status",
+                "--porcelain",
+                "--untracked-files=all" if untracked else "--untracked-files=no",
+            ],
             check=True,
             capture_output=True,
             text=True,

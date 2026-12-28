@@ -156,6 +156,9 @@ class CorrectionPr:
     in_original_window: bool | None
     in_corrected_window: bool | None
     files: tuple[PrFile, ...] = ()
+    # Repair A round 5: the head and merge commit from the same PR read.
+    head_sha: str | None = None
+    merge_commit_sha: str | None = None
 
 
 @dataclass
@@ -220,7 +223,8 @@ def gather_correction_prs(
             numbers.setdefault(t.pr_number, t)
     out: list[CorrectionPr] = []
     for n, task in sorted(numbers.items()):
-        merged = bool(gh.get_pull_request(n).merged)
+        pr_read = gh.get_pull_request(n)
+        merged = bool(pr_read.merged)
         at = merged_at_for(task) if merged else None
         files: tuple[PrFile, ...] = ()
         if merged:
@@ -242,6 +246,8 @@ def gather_correction_prs(
                 in_original_window=_inside(plan.original, at) if merged else False,
                 in_corrected_window=_inside(plan.corrected, at) if merged else False,
                 files=files,
+                head_sha=getattr(pr_read, "head_sha", None),
+                merge_commit_sha=getattr(pr_read, "merge_commit_sha", None) if merged else None,
             )
         )
     return out
@@ -277,14 +283,16 @@ def rejudge(
             unknown_time.append(pr.number)
         task = by_id.get(pr.task_id or "")
         run = runs_by_task.get(pr.task_id or "")
-        checks = work_order_checks_pass(task, run)
+        checks = work_order_checks_pass(task, run, live_head=pr.head_sha)
         sprint_pr = SprintPR(pr.number, delivered, pr.files if delivered else (), pr.task_id)
         sprint_prs.append(sprint_pr)
         signals[pr.number] = PrSignals(
             verdict=None,
             checks_pass=checks,
             ask_delivered=False,
-            post_merge_failed=work_order_post_merge_failed(run, task),
+            post_merge_failed=work_order_post_merge_failed(
+                run, task, live_merge=pr.merge_commit_sha
+            ),
         )
         fact = judge_pr(sprint_pr, task.category if task is not None else None)
         if delivered and fact.meaningful and checks is None:

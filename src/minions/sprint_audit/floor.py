@@ -138,7 +138,12 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CHECK_LINE = re.compile(r": (pass|fail|unknown)(?:\s|—|$)")
 
 
-def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
+_NOT_READ: Any = object()
+
+
+def work_order_checks_pass(
+    task: Task | None, run: Any | None, *, live_head: Any = _NOT_READ
+) -> bool | None:
     """The PR-time work-order outcome for ``task`` from its run record.
 
     The task's checks live in ``payload["work_order"]["checks"]``; their
@@ -162,7 +167,7 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
     if len(lines) < len(checks):
         return None
-    by_check = _receipts_by_check(task, checks, run)
+    by_check = _receipts_by_check(task, checks, run, live_head=live_head)
     statuses = []
     for i, line in enumerate(lines):
         m = _CHECK_LINE.search(line)
@@ -210,7 +215,7 @@ def _receipt_status(receipt: Mapping[str, Any]) -> str:
 
 
 def _receipts_by_check(
-    task: Any, checks: list[Any], run: Any
+    task: Any, checks: list[Any], run: Any, *, live_head: Any = _NOT_READ
 ) -> dict[tuple[str, str, str], Mapping[str, Any]] | None:
     """The run's typed check receipts for THIS order, one per expected
     check, or None when the run carries none (legacy text-only rows).
@@ -256,6 +261,11 @@ def _receipts_by_check(
     current = getattr(run, "gh_head_sha", None)
     if not pushed or pushed != reviewed or (current and current != pushed):
         return {}
+    if live_head is not _NOT_READ and live_head != pushed:
+        # Repair A round 5 (Dot): the PR's head as GitHub reports it in
+        # this same pass decides; a cached head cannot outvote it, and a
+        # missing live head is unknown.
+        return {}
     task_decision = getattr(task, "decision_id", None)
     if task_decision is not None and str(task_decision) != decision_id:
         return {}
@@ -290,7 +300,9 @@ def _receipts_by_check(
     return out
 
 
-def work_order_post_merge_failed(run: Any | None, task: Any | None = None) -> bool:
+def work_order_post_merge_failed(
+    run: Any | None, task: Any | None = None, *, live_merge: Any = _NOT_READ
+) -> bool:
     """Whether the post-merge re-check failed this run's work order.
 
     The post-merge sweep (``scheduled/post_deploy_verify.py``,
@@ -315,6 +327,10 @@ def work_order_post_merge_failed(run: Any | None, task: Any | None = None) -> bo
         raw = order.get("checks") if isinstance(order, dict) else None
         parts = key.split(":")
         if len(parts) == 3 and isinstance(raw, list):
+            if live_merge is not _NOT_READ and (not live_merge or parts[0] != live_merge):
+                # Repair A round 5 (Dot): a key for another merge, or no
+                # merge read now, does not decide this PR's current floor.
+                return False
             return parts[2] == "failed" and parts[1] == order_revision(raw, None)
         if len(parts) == 2:
             # A legacy two-part key carries no revision to compare: it
@@ -598,7 +614,10 @@ class _PullRequests(Protocol):
 
 
 def _gather_prs(
-    tasks: Sequence[Task], gh: _PullRequests
+    tasks: Sequence[Task],
+    gh: _PullRequests,
+    *,
+    merges_out: dict[int, str | None] | None = None,
 ) -> tuple[list[SprintPR], dict[int, str | None]]:
     """Each task's PR with its files — merged or not.
 
@@ -624,6 +643,8 @@ def _gather_prs(
         )
         prs.append(SprintPR(n, bool(pr.merged), files, task_id))
         heads[n] = getattr(pr, "head_sha", None)
+        if merges_out is not None:
+            merges_out[n] = getattr(pr, "merge_commit_sha", None) if pr.merged else None
     return prs, heads
 
 
@@ -696,7 +717,8 @@ def evaluate_floors(
             gh = github_for(d)
             if gh is None:
                 continue
-            prs, heads = _gather_prs(tasks, gh)
+            merges: dict[int, str | None] = {}
+            prs, heads = _gather_prs(tasks, gh, merges_out=merges)
             by_id = {str(t.id): t for t in tasks}
             signals: dict[int, PrSignals] = {}
             for pr in prs:
@@ -704,11 +726,15 @@ def evaluate_floors(
                 run = run_for(task) if task is not None else None
                 signals[pr.number] = PrSignals(
                     verdict=None if pr.merged else verdict_for(d, pr.number, heads.get(pr.number)),
-                    checks_pass=work_order_checks_pass(task, run),
+                    # Repair A round 5 (Dot): the live head and merge read in
+                    # this pass, from the same PR read, decide.
+                    checks_pass=work_order_checks_pass(task, run, live_head=heads.get(pr.number)),
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
-                    post_merge_failed=work_order_post_merge_failed(run, task),
+                    post_merge_failed=work_order_post_merge_failed(
+                        run, task, live_merge=merges.get(pr.number)
+                    ),
                 )
             result = compute_floor(
                 tasks=tasks,

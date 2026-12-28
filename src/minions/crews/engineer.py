@@ -840,26 +840,59 @@ def _evidence_revision(checks: list[WorkCheck], evidence: object) -> str:
     return order_revision(checks, getattr(evidence, "tree_digest", None))
 
 
+def _write_fresh_files(
+    github: Any,
+    *,
+    branch: str,
+    files: list[FilePatch],
+    message: str,
+    base_sha: str | None,
+) -> tuple[str | None, bool]:
+    """Write ``files`` onto a fresh branch, one Contents commit each, and
+    return (the last write's commit, whether the writes provably chain).
+
+    Repair A round 5 (Dot): each write's own response names its commit and
+    parents. The chain is proven only when every commit's sole parent is
+    the previous write (the first one's is ``base_sha``), so no other
+    commit landed in between. A client with no write receipt, or any
+    break in the chain, is (None, False): delivery goes on, evidence is
+    unbound."""
+    prev: str | None = base_sha
+    chain_ok = bool(files)
+    receipt_write = getattr(github, "update_file_commit", None)
+    for f in files:
+        existing_sha = github.get_file_sha(path=f.path, branch=branch)
+        if callable(receipt_write):
+            receipt = receipt_write(
+                branch=branch, path=f.path, content=f.content, message=message, sha=existing_sha
+            )
+            sha_now = receipt.get("sha") if isinstance(receipt, dict) else None
+            parents = receipt.get("parents") if isinstance(receipt, dict) else None
+            if not isinstance(sha_now, str) or parents != [prev]:
+                chain_ok = False
+            prev = sha_now if isinstance(sha_now, str) else None
+        else:
+            github.update_file(
+                branch=branch, path=f.path, content=f.content, message=message, sha=existing_sha
+            )
+            chain_ok = False
+    return (prev, True) if chain_ok and prev else (None, False)
+
+
 def _bind_stamp_to_push(
     *,
     stamp: dict[str, Any] | None,
-    github: Any,
-    branch_name: str,
+    write_sha: str | None,
     in_place: bool,
     base_sha: str | None,
 ) -> dict[str, Any] | None:
-    """The receipts stamp with the actually pushed head, or None."""
-    if not isinstance(stamp, dict) or not stamp.get("tested_sha"):
+    """The receipts stamp with the commit this run's own write produced
+    (its verified write response), or None."""
+    if not isinstance(stamp, dict) or not stamp.get("tested_sha") or not write_sha:
         return None
     if not in_place and base_sha != stamp.get("tested_sha"):
         return None
-    try:
-        pushed = github.get_branch_ref(branch_name).sha
-    except Exception:  # noqa: BLE001 — an unread push binds nothing
-        return None
-    if not pushed:
-        return None
-    return {**stamp, "pushed_head_sha": pushed}
+    return {**stamp, "pushed_head_sha": write_sha}
 
 
 def _final_or_unknown(
@@ -3258,16 +3291,24 @@ def _run_engineer_live_path(
     if not in_place:
         github.create_branch(name=branch_name, base_sha=base_sha)
 
+    # Repair A round 5 (Dot): the pushed head is the write's own result,
+    # never a later branch read. In place: the one commit ``_commit_in_place``
+    # made on the verified head. Fresh: each Contents write's receipt must
+    # chain onto the previous one from ``base_sha``; a receipt that can't
+    # be read or doesn't chain leaves the evidence unbound.
+    write_sha: str | None = None
+    write_chain_ok = False
     try:
         if in_place:
             try:
-                _commit_in_place(
+                write_sha = _commit_in_place(
                     github,
                     branch=branch_name,
                     files=allowed_files,
                     message=commit_message,
                     expected_head=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
                 )
+                write_chain_ok = bool(write_sha)
             except RepairHeadMovedError as moved:
                 return EngineerResult(
                     decision_id=str(decision.id),
@@ -3284,15 +3325,13 @@ def _run_engineer_live_path(
                     suite_counts_base=(preflight_state or {}).get("suite_counts_base"),  # type: ignore[arg-type]
                 )
         else:
-            for f in allowed_files:
-                existing_sha = github.get_file_sha(path=f.path, branch=branch_name)
-                github.update_file(
-                    branch=branch_name,
-                    path=f.path,
-                    content=f.content,
-                    message=commit_message,
-                    sha=existing_sha,
-                )
+            write_sha, write_chain_ok = _write_fresh_files(
+                github,
+                branch=branch_name,
+                files=allowed_files,
+                message=commit_message,
+                base_sha=base_sha,
+            )
 
         if in_place:
             # Skip open_pull_request — CI re-runs on the existing PR
@@ -3361,14 +3400,13 @@ def _run_engineer_live_path(
                 github.delete_branch(name=branch_name)
         raise
 
-    # Repair A round 4 (Dot): bind the receipts to what was actually
-    # pushed. The pushed head is read once from the branch; a fresh
-    # branch must also sit on the tested base. Anything else leaves the
-    # receipts without a stamp (their checks read unknown).
+    # Repair A round 4/5 (Dot): bind the receipts to the commit this run
+    # itself wrote (its write response, not a later read); a fresh branch
+    # must also sit on the tested base. Anything else leaves the receipts
+    # without a stamp (their checks read unknown).
     receipts_stamp = _bind_stamp_to_push(
         stamp=getattr(output, "work_order_receipts_stamp", None),
-        github=github,
-        branch_name=branch_name,
+        write_sha=write_sha if write_chain_ok else None,
         in_place=in_place,
         base_sha=base_sha,
     )

@@ -568,6 +568,7 @@ def _floor(
     task_project: str = "demo",
     reviewed: str | None = "head1",
     current: str | None = "head1",
+    **live: Any,
 ) -> bool | None:
     task = SimpleNamespace(
         id=TASK_ID,
@@ -585,7 +586,7 @@ def _floor(
         reviewed_head_sha=reviewed,
         gh_head_sha=current,
     )
-    return work_order_checks_pass(task, run)  # type: ignore[arg-type]
+    return work_order_checks_pass(task, run, **live)  # type: ignore[arg-type]
 
 
 LINES = ["exports f: pass — defined", "test_passes test_f: pass — receipt"]
@@ -801,33 +802,20 @@ def test_the_floor_needs_the_pushed_head_to_be_the_reviewed_head() -> None:
     assert _floor(LINES, GOOD, stamp={**STAMP, "pushed_head_sha": None}) is False
 
 
-def test_the_stamp_is_bound_to_the_pushed_branch_head() -> None:
-    class _Refs:
-        def __init__(self, sha: str | None, fail: bool = False) -> None:
-            self.sha, self.fail = sha, fail
-
-        def get_branch_ref(self, branch: str) -> Any:
-            if self.fail:
-                raise RuntimeError("down")
-            return SimpleNamespace(sha=self.sha)
-
+def test_the_stamp_is_bound_to_the_runs_own_write() -> None:
     stamp = {"tested_sha": "base1", "tree_digest": TREE1}
     bound = engineer._bind_stamp_to_push(
-        stamp=stamp, github=_Refs("pushed1"), branch_name="b", in_place=False, base_sha="base1"
+        stamp=stamp, write_sha="pushed1", in_place=False, base_sha="base1"
     )
     assert bound is not None and bound["pushed_head_sha"] == "pushed1"
     # A fresh branch created on another base than the tested one.
     assert (
-        engineer._bind_stamp_to_push(
-            stamp=stamp, github=_Refs("p"), branch_name="b", in_place=False, base_sha="other"
-        )
+        engineer._bind_stamp_to_push(stamp=stamp, write_sha="p", in_place=False, base_sha="x")
         is None
     )
-    # The pushed head could not be read.
+    # No proven write: nothing binds.
     assert (
-        engineer._bind_stamp_to_push(
-            stamp=stamp, github=_Refs(None, True), branch_name="b", in_place=True, base_sha=None
-        )
+        engineer._bind_stamp_to_push(stamp=stamp, write_sha=None, in_place=True, base_sha=None)
         is None
     )
 
@@ -854,3 +842,218 @@ def test_a_failure_id_without_a_binding_key_is_history() -> None:
     task = SimpleNamespace(payload={"work_order": {"checks": [{"kind": "exports", "arg": "f"}]}})
     run = SimpleNamespace(work_order_checked_key=None, work_order_failure_decision_id="d")
     assert work_order_post_merge_failed(run, task) is False
+
+
+# ---- round 5 -------------------------------------------------------------------
+
+
+class _Writes:
+    """Contents writes whose responses name each commit and its parents.
+    ``foreign`` makes another commit land before the given write."""
+
+    def __init__(self, foreign_before: int | None = None) -> None:
+        self.head = "base1"
+        self.n = 0
+        self.foreign_before = foreign_before
+
+    def get_file_sha(self, *, path: str, branch: str) -> None:
+        return None
+
+    def update_file_commit(self, **_kw: Any) -> dict[str, Any]:
+        if self.foreign_before == self.n:
+            self.head = "someone-elses-commit"
+        self.n += 1
+        sha = f"w{self.n}"
+        out = {"sha": sha, "parents": [self.head], "tree": f"t{self.n}"}
+        self.head = sha
+        return out
+
+
+def _files(k: int) -> list[Any]:
+    from minions.crews.engineer import FilePatch
+
+    return [FilePatch(path=f"f{i}.py", operation="create", content="x\n") for i in range(k)]
+
+
+def test_a_fresh_write_chain_binds_its_last_commit() -> None:
+    sha, ok = engineer._write_fresh_files(
+        _Writes(), branch="b", files=_files(3), message="m", base_sha="base1"
+    )
+    assert (sha, ok) == ("w3", True)
+
+
+def test_a_commit_landing_between_writes_leaves_the_proof_unbound() -> None:
+    sha, ok = engineer._write_fresh_files(
+        _Writes(foreign_before=1), branch="b", files=_files(3), message="m", base_sha="base1"
+    )
+    assert (sha, ok) == (None, False)
+
+
+def test_a_client_without_write_receipts_binds_nothing() -> None:
+    class _Plain:
+        def get_file_sha(self, *, path: str, branch: str) -> None:
+            return None
+
+        def update_file(self, **_kw: Any) -> str:
+            return "w1"
+
+    assert engineer._write_fresh_files(
+        _Plain(), branch="b", files=_files(1), message="m", base_sha="base1"
+    ) == (None, False)
+
+
+def test_a_later_branch_read_is_never_the_source_of_identity() -> None:
+    import inspect
+
+    src = inspect.getsource(engineer._bind_stamp_to_push)
+    assert "get_branch_ref" not in src
+
+
+def _pf_repo(tmp_path: Any) -> Any:
+    import json
+
+    repo = tmp_path / "pfrepo"
+    repo.mkdir()
+    (repo / "package.json").write_text(json.dumps({"name": "x"}))
+    (repo / ".gitignore").write_text("out/\n")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "init")
+    return repo
+
+
+def _pf_manifest(build: str) -> Any:
+    from minions.preflight.models import NetworkPosture, PreflightConfig
+
+    cfg = PreflightConfig(
+        install="true", build=build, test="grep -q x package.json", network=NetworkPosture.ALLOW
+    )
+    return type("_M", (), {"name": "p", "preflight": cfg})()
+
+
+def test_a_build_that_rewrites_a_tracked_file_unbinds_the_test(tmp_path: Any) -> None:
+    from minions.preflight.runner import run_preflight
+
+    repo = _pf_repo(tmp_path)
+    report = run_preflight(
+        patches=[],
+        manifest=_pf_manifest("""printf '{"name":"x","v":2}' > package.json"""),
+        repo_clone=repo,
+    )
+    assert report.ok
+    assert report.scratch_verified is False
+
+
+def test_build_output_that_git_ignores_keeps_the_test_bound(tmp_path: Any) -> None:
+    from minions.preflight.runner import run_preflight
+
+    repo = _pf_repo(tmp_path)
+    report = run_preflight(
+        patches=[], manifest=_pf_manifest("mkdir -p out && echo b > out/b.js"), repo_clone=repo
+    )
+    assert report.ok
+    assert report.scratch_verified is True
+
+
+def test_the_live_head_read_in_this_pass_decides_the_checks() -> None:
+    # Dot's probe: stamp, cache and review all at the old head while
+    # GitHub reports the PR at a new head in this same pass.
+    assert _floor(LINES, GOOD) is True  # no read in this pass: unchanged
+    assert _floor(LINES, GOOD, live_head="head1") is True
+    assert _floor(LINES, GOOD, live_head="new-head") is False
+    assert _floor(LINES, GOOD, live_head=None) is False
+
+
+def test_a_failure_for_another_merge_does_not_decide_the_current_floor() -> None:
+    from minions.crews.test_evidence import order_revision
+    from minions.sprint_audit.floor import work_order_post_merge_failed
+
+    checks = [{"kind": "exports", "arg": "f"}]
+    task = SimpleNamespace(payload={"work_order": {"checks": checks}})
+    rev = order_revision(checks, None)
+    run = SimpleNamespace(work_order_checked_key=f"merge1:{rev}:failed")
+    assert work_order_post_merge_failed(run, task) is True
+    assert work_order_post_merge_failed(run, task, live_merge="merge1") is True
+    assert work_order_post_merge_failed(run, task, live_merge="merge2") is False
+    assert work_order_post_merge_failed(run, task, live_merge=None) is False
+
+
+def test_the_correction_pass_carries_the_live_head_and_merge() -> None:
+    from minions.sprint_audit.window_correction import gather_correction_prs
+
+    class _G:
+        def get_pull_request(self, n: int) -> Any:
+            return SimpleNamespace(merged=True, head_sha="h9", merge_commit_sha="m9")
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[Any]:
+            return []
+
+    plan = SimpleNamespace(original=None, corrected=None)
+    t = SimpleNamespace(pr_number=4, id="t4")
+    out = gather_correction_prs(plan, [t], lambda _t: None, _G())  # type: ignore[arg-type]
+    assert out[0].head_sha == "h9" and out[0].merge_commit_sha == "m9"
+
+
+def _floor_merged_count(live_head: str) -> int:
+    """Dot's round-4 probe through ``evaluate_floors``: a valid stamp,
+    cache and review all at ``head1``; GitHub reports the merged PR at
+    ``live_head`` in the same pass."""
+    from datetime import timedelta
+    from uuid import UUID
+
+    from minions.models.task import Task
+    from minions.sprint_audit.floor import evaluate_floors
+    from minions.sprints.window import SprintWindow
+    from tests.test_d3b_receipt_integrity import START, _verdict, decision
+
+    d = decision(1, project="demo")
+    dec = str(d.id)
+    task = Task(
+        id=UUID(TASK_ID), decision_id=d.id, project="demo", category="feature", title="t",
+        description="d", owner_role="engineer", status="review", pr_number=7,
+        pr_url="https://github.com/o/r/pull/7",
+        payload={"work_order": {"checks": FLOOR_CHECKS}},
+    )  # fmt: skip
+    run = SimpleNamespace(
+        decision_id=dec,
+        project="demo",
+        work_order_check_results=LINES,
+        work_order_check_receipts=[{**r, "decision_id": dec} for r in GOOD],
+        work_order_receipts_stamp={**STAMP, "decision_id": dec},
+        tested_sha="sha1",
+        reviewed_head_sha="head1",
+        gh_head_sha="head1",
+        work_order_checked_key=None,
+        work_order_failure_decision_id=None,
+    )
+
+    class _G:
+        def get_pull_request(self, n: int) -> Any:
+            return SimpleNamespace(merged=True, head_sha=live_head, merge_commit_sha="m1")
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[Any]:
+            return [{"filename": "src/a.py", "additions": 40, "deletions": 2, "patch": "@@\n+x"}]
+
+    window = SprintWindow(START - timedelta(hours=1), START + timedelta(hours=1))
+    out = evaluate_floors(
+        decisions=[d],
+        tasks_for=lambda _d: [task],
+        github_for=lambda _d: _G(),
+        questions=[],
+        save_question=lambda _q: None,
+        run_for=lambda _t: run,
+        verdict_for=lambda _d, _n, _h: _verdict(),
+        crew_merging_for=lambda _d: True,
+        is_closed=lambda _d, _t: False,
+        window_for=lambda _d: window,
+        record=lambda _e: None,
+        now=START,
+    )
+    return out[0].merged
+
+
+def test_the_floor_uses_the_live_head_it_already_read() -> None:
+    assert _floor_merged_count("head1") == 1
+    assert _floor_merged_count("new-head") == 0
