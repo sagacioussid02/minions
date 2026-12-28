@@ -490,6 +490,14 @@ def _run_preflight_gate(
                 if test_step is not None
                 else None
             )
+            # Repair A round 4 (Dot): the copy preflight actually tested
+            # must be the tested SHA plus these patches. A report whose
+            # scratch commit differs, or whose scratch was not verified,
+            # leaves the evidence unbound (credit only; delivery goes on).
+            if getattr(report, "commit_sha", None) != state["tested_sha"] or (
+                getattr(report, "scratch_verified", None) is not True
+            ):
+                state["tested_tree_clean"] = False
             if report.ok:
                 state["ok"] = True
                 state["retries"] = attempts
@@ -616,6 +624,8 @@ def _run_base_suite_counts(
     scratch = Path(tempfile.mkdtemp(prefix="minions-base-counts-"))
     try:
         _populate_scratch(repo_clone, scratch)
+        pinned = _head_sha(repo_clone)
+        verified = bool(pinned) and _scratch_is_pin_plus(scratch, str(pinned), [])
         result = _run_step(
             step="test",
             command=config.test,
@@ -623,7 +633,7 @@ def _run_base_suite_counts(
             timeout=config.timeout_seconds,
             network=config.network,
         )
-        if receipts_out is not None and isinstance(result.test_receipts, dict):
+        if receipts_out is not None and verified and isinstance(result.test_receipts, dict):
             # The same run's per-test receipts: the base inventory that
             # full-suite proof compares the head against (repair A).
             receipts_out["receipts"] = result.test_receipts
@@ -828,6 +838,28 @@ def _evidence_revision(checks: list[WorkCheck], evidence: object) -> str:
     from minions.crews.test_evidence import order_revision
 
     return order_revision(checks, getattr(evidence, "tree_digest", None))
+
+
+def _bind_stamp_to_push(
+    *,
+    stamp: dict[str, Any] | None,
+    github: Any,
+    branch_name: str,
+    in_place: bool,
+    base_sha: str | None,
+) -> dict[str, Any] | None:
+    """The receipts stamp with the actually pushed head, or None."""
+    if not isinstance(stamp, dict) or not stamp.get("tested_sha"):
+        return None
+    if not in_place and base_sha != stamp.get("tested_sha"):
+        return None
+    try:
+        pushed = github.get_branch_ref(branch_name).sha
+    except Exception:  # noqa: BLE001 — an unread push binds nothing
+        return None
+    if not pushed:
+        return None
+    return {**stamp, "pushed_head_sha": pushed}
 
 
 def _final_or_unknown(
@@ -1185,6 +1217,35 @@ _RUNNER_SUBCOMMANDS = frozenset({"run", "test"})
 _WHOLE_TREE = frozenset({".", "./", "./..."})
 
 
+# Repair A round 4 (Dot): no selector found is not proof of the whole
+# suite (``--ignore``, ``npm test -- src/unit``, an opaque script or a
+# runner config can all select). Full-suite coverage is claimed only for
+# a runner invoked on the whole tree with flags known not to select.
+_NEUTRAL_FLAGS = frozenset({"-q", "-v", "-vv", "-race", "-count=1"})
+
+
+def _known_full_suite(command: str | None) -> bool:
+    if not command:
+        return False
+    parts = command.split()
+    at = _runner_index(parts)
+    if at is None:
+        return False
+    if parts[0] == "go":
+        rest = parts[2:]
+        return at == 1 and rest[-1:] == ["./..."] and all(t in _NEUTRAL_FLAGS for t in rest[:-1])
+    if at != _runner_start(parts) or parts[at] not in ("pytest", "py.test"):
+        return False
+    return all(t in _NEUTRAL_FLAGS for t in parts[at + 1 :])
+
+
+def _runner_start(parts: list[str]) -> int:
+    """Where a pytest runner must sit: first, or after ``python -m``."""
+    if len(parts) >= 3 and parts[0].rsplit("/", 1)[-1] in _INTERPRETERS and parts[1] == "-m":
+        return 2
+    return 0
+
+
 def _runner_index(parts: list[str]) -> int | None:
     """Where the test runner itself sits in a command, or None."""
     for i, tok in enumerate(parts):
@@ -1352,7 +1413,11 @@ def _capture_head_test_evidence(
         base=preflight_state.get("test_receipts_base"), head=receipts
     )
     base_coverage_complete = bool(
-        receipts and suite_passed is not None and not _test_command_filtered(command) and base_cov
+        receipts
+        and suite_passed is not None
+        and not _test_command_filtered(command)
+        and _known_full_suite(command)
+        and base_cov
     )
 
     # Which named tests still need a verdict?
@@ -3296,6 +3361,17 @@ def _run_engineer_live_path(
                 github.delete_branch(name=branch_name)
         raise
 
+    # Repair A round 4 (Dot): bind the receipts to what was actually
+    # pushed. The pushed head is read once from the branch; a fresh
+    # branch must also sit on the tested base. Anything else leaves the
+    # receipts without a stamp (their checks read unknown).
+    receipts_stamp = _bind_stamp_to_push(
+        stamp=getattr(output, "work_order_receipts_stamp", None),
+        github=github,
+        branch_name=branch_name,
+        in_place=in_place,
+        base_sha=base_sha,
+    )
     held = list(held_assertions or [])
     hold_target = existing_pr_number if in_place else pr_number
     if held and hold_target is not None:
@@ -3404,7 +3480,7 @@ def _run_engineer_live_path(
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
         work_order_check_receipts=list(getattr(output, "work_order_check_receipts", None) or []),
-        work_order_receipts_stamp=getattr(output, "work_order_receipts_stamp", None),
+        work_order_receipts_stamp=receipts_stamp,
         base_test_checks=_base_test_lines(base_test_result),
         tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
         suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]

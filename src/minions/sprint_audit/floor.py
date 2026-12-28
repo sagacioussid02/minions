@@ -247,6 +247,15 @@ def _receipts_by_check(
         or str(stamp.get("project") or "") != str(getattr(run, "project", "") or "")
     ):
         return {}
+    # Repair A round 4 (Dot): the proof must be for the head that was
+    # actually pushed, and that head must be the one reviewed and still
+    # current. A later in-place or manual move, or a missing mapping,
+    # makes the current checks unknown (the old receipts stay as history).
+    pushed = stamp.get("pushed_head_sha")
+    reviewed = getattr(run, "reviewed_head_sha", None)
+    current = getattr(run, "gh_head_sha", None)
+    if not pushed or pushed != reviewed or (current and current != pushed):
+        return {}
     task_decision = getattr(task, "decision_id", None)
     if task_decision is not None and str(task_decision) != decision_id:
         return {}
@@ -307,8 +316,15 @@ def work_order_post_merge_failed(run: Any | None, task: Any | None = None) -> bo
         parts = key.split(":")
         if len(parts) == 3 and isinstance(raw, list):
             return parts[2] == "failed" and parts[1] == order_revision(raw, None)
-        # A legacy two-part key carries no revision to compare: it stays
-        # as it was (a recorded failure is never turned into a pass).
+        if len(parts) == 2:
+            # A legacy two-part key carries no revision to compare: it
+            # stays as it was (a recorded failure is never a pass).
+            return parts[1] == "failed"
+        return False
+    if task is not None:
+        # Round 4: a failure id with no key that binds it to this order
+        # is history, not this order's current verdict.
+        return False
     if getattr(run, "work_order_failure_decision_id", None):
         return True
     return isinstance(key, str) and key.endswith(":failed")

@@ -550,6 +550,7 @@ def _receipt(kind: str, arg: str, status: str = "pass", **kw: Any) -> dict[str, 
 
 
 STAMP = {
+    "pushed_head_sha": "head1",
     "tested_sha": "sha1",
     "tree_digest": TREE1,
     "decision_id": DEC_ID,
@@ -565,6 +566,8 @@ def _floor(
     stamp: dict[str, Any] | None = STAMP,
     task_decision: str = DEC_ID,
     task_project: str = "demo",
+    reviewed: str | None = "head1",
+    current: str | None = "head1",
 ) -> bool | None:
     task = SimpleNamespace(
         id=TASK_ID,
@@ -579,6 +582,8 @@ def _floor(
         work_order_check_receipts=receipts or [],
         work_order_receipts_stamp=stamp,
         tested_sha=tested_sha,
+        reviewed_head_sha=reviewed,
+        gh_head_sha=current,
     )
     return work_order_checks_pass(task, run)  # type: ignore[arg-type]
 
@@ -761,3 +766,91 @@ def test_a_malformed_port_names_no_pr() -> None:
 
     assert _github_pr_parts("https://github.com:99999999/o/r/pull/7") is None
     assert _github_pr_parts("https://github.com:abc/o/r/pull/7") is None
+
+
+# ---- round 4 -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "full"),
+    [
+        ("go test ./...", True),
+        ("go test -race ./...", True),
+        ("pytest -q", True),
+        ("python -m pytest -q", True),
+        ("pytest --ignore=tests/integration -q", False),
+        ("npm test -- src/unit", False),
+        ("npm test", False),
+        ("make test", False),
+        ("pytest -c custom.ini", False),
+    ],
+)
+def test_full_suite_is_claimed_only_for_known_whole_tree_commands(command: str, full: bool) -> None:
+    assert engineer._known_full_suite(command) is full
+
+
+def test_an_opaque_script_is_not_full_suite_coverage() -> None:
+    ev = _capture("npm test", _receipts(["a"]), total=1, base=_receipts(["a"]))
+    assert ev.base_coverage_complete is False
+
+
+def test_the_floor_needs_the_pushed_head_to_be_the_reviewed_head() -> None:
+    assert _floor(LINES, GOOD, reviewed="head2") is False
+    assert _floor(LINES, GOOD, reviewed=None) is False
+    assert _floor(LINES, GOOD, current="head3") is False
+    assert _floor(LINES, GOOD, stamp={**STAMP, "pushed_head_sha": None}) is False
+
+
+def test_the_stamp_is_bound_to_the_pushed_branch_head() -> None:
+    class _Refs:
+        def __init__(self, sha: str | None, fail: bool = False) -> None:
+            self.sha, self.fail = sha, fail
+
+        def get_branch_ref(self, branch: str) -> Any:
+            if self.fail:
+                raise RuntimeError("down")
+            return SimpleNamespace(sha=self.sha)
+
+    stamp = {"tested_sha": "base1", "tree_digest": TREE1}
+    bound = engineer._bind_stamp_to_push(
+        stamp=stamp, github=_Refs("pushed1"), branch_name="b", in_place=False, base_sha="base1"
+    )
+    assert bound is not None and bound["pushed_head_sha"] == "pushed1"
+    # A fresh branch created on another base than the tested one.
+    assert (
+        engineer._bind_stamp_to_push(
+            stamp=stamp, github=_Refs("p"), branch_name="b", in_place=False, base_sha="other"
+        )
+        is None
+    )
+    # The pushed head could not be read.
+    assert (
+        engineer._bind_stamp_to_push(
+            stamp=stamp, github=_Refs(None, True), branch_name="b", in_place=True, base_sha=None
+        )
+        is None
+    )
+
+
+def test_preflight_scratch_is_verified_against_git(_repo: tuple[Any, str], tmp_path: Any) -> None:
+    import shutil
+
+    from minions.crews.engineer import FilePatch
+    from minions.preflight.runner import _scratch_is_commit_plus
+
+    root, _sha = _repo
+    patch = FilePatch(path="new.py", operation="create", content="z = 1\n")
+    scratch = tmp_path / "pf"
+    shutil.copytree(root, scratch, symlinks=True)
+    (scratch / "new.py").write_text(patch.content)
+    assert _scratch_is_commit_plus(scratch, [patch]) is True
+    (scratch / "a.py").write_text("x = 7\n")
+    assert _scratch_is_commit_plus(scratch, [patch]) is False
+
+
+def test_a_failure_id_without_a_binding_key_is_history() -> None:
+    from minions.sprint_audit.floor import work_order_post_merge_failed
+
+    task = SimpleNamespace(payload={"work_order": {"checks": [{"kind": "exports", "arg": "f"}]}})
+    run = SimpleNamespace(work_order_checked_key=None, work_order_failure_decision_id="d")
+    assert work_order_post_merge_failed(run, task) is False
