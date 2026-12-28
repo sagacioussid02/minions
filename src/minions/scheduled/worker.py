@@ -841,8 +841,15 @@ def _close_release_flags(tenant_id: UUID, name: str, sprint: int) -> tuple[bool,
             # PR-D3 (a): the lead receipt must LINK its matched lead
             # snapshot id for this decision — outcome alone (a callback
             # success that wrote nothing) never releases planning.
-            from minions.scheduled.scheduler import _lead_info_satisfies
+            from minions.scheduled.scheduler import (
+                _lead_info_satisfies,
+                lead_snapshot_ids_by_sprint,
+            )
 
+            # PR-D3b (i): the claimed lead id must RESOLVE in the lead
+            # store for this exact scope — prefix shape alone releases
+            # nothing (an unreadable store fails closed).
+            _lead_ids = lead_snapshot_ids_by_sprint().get((str(tenant_id), name, did), set())
             lead_ok = lrow is not None and _lead_info_satisfies(
                 (
                     lrow[0],
@@ -850,6 +857,7 @@ def _close_release_flags(tenant_id: UUID, name: str, sprint: int) -> tuple[bool,
                     lrow[2] or "",
                 ),
                 did,
+                known_lead_ids=_lead_ids,
             )
             verified = bool(
                 payload.get("kind") == "floor"
