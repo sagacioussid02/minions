@@ -66,6 +66,11 @@ class OneDecisionStore:
     def list_by_status(self, status: Any) -> list[Decision]:
         return [self._decision] if self._decision.status == status else []
 
+    def all_decisions(self) -> list[Decision]:
+        """Every decision in the underlying store, for counts that need the
+        project's history (which sprint was its first), not just this one."""
+        return list(self._store.list_all())
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 

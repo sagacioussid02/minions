@@ -404,6 +404,10 @@ class EngineerRunStore:
             suite_counts_base=getattr(result, "suite_counts_base", None),
             suite_counts_head=getattr(result, "suite_counts_head", None),
             tested_sha=getattr(result, "tested_sha", None),
+            # The claim gate's PR-time work-order results (work-orders-plan-gate
+            # D5). The floor reads them to count a merged PR; without them
+            # every merged PR with a work order counted as unchecked.
+            work_order_check_results=list(getattr(result, "work_order_checks", None) or []),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")
