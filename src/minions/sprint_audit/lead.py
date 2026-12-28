@@ -235,26 +235,49 @@ def lead_decision_for_ruling(
             # never ``applied``, and no consent is inferred from it.
             obj["outcome"] = "unverified"
         else:
+            # PR-A3b residuals: the APPEND-ONLY per-question receipt is
+            # the authority — a receipt keyed to THIS question resolves
+            # this question, even when a later question's application
+            # has since overwritten the legacy single-slot fields.
+            own_receipt = next(
+                (r for r in run.ruling_receipts if str(r.question_id) == str(question.id)),
+                None,
+            )
             # PR-A3b: the immutable application receipt is the head
             # evidence — a successful route clears
             # ``escalated_at_head``, so the mutable field alone would
             # read unverified for a ruling that WAS carried out.
             receipt_head = (
-                run.ruling_receipt_head
-                if str(run.ruling_receipt_question_id or "") == str(question.id)
-                else None
+                own_receipt.head
+                if own_receipt is not None
+                else (
+                    run.ruling_receipt_head
+                    if str(run.ruling_receipt_question_id or "") == str(question.id)
+                    else None
+                )
             )
             if receipt_head:
                 obj["head"] = receipt_head
             elif run.escalated_at_head:
                 obj["head"] = run.escalated_at_head
             obj["outcome"] = _applied_outcome(question, run)
+            if own_receipt is not None:
+                # A routed merge ruling is shown as routed — accepted
+                # into the crew-merge path — never as a verified
+                # merge; actual merge evidence stays separate.
+                obj["receipt_result"] = own_receipt.result
+                if own_receipt.result == "routed":
+                    obj["merge_verified"] = False
             if obj["outcome"] == "applied":
                 applied_action = (
-                    run.ruling_receipt_action
-                    if str(run.ruling_receipt_question_id or "") == str(question.id)
-                    and run.ruling_receipt_action
-                    else run.ruling_applied_action
+                    own_receipt.action
+                    if own_receipt is not None and own_receipt.action
+                    else (
+                        run.ruling_receipt_action
+                        if str(run.ruling_receipt_question_id or "") == str(question.id)
+                        and run.ruling_receipt_action
+                        else run.ruling_applied_action
+                    )
                 )
                 if applied_action:
                     obj["applied_action"] = applied_action
@@ -280,6 +303,23 @@ def _applied_outcome(question: QuestionRecord, run: EngineerRunRecord) -> str:
     contradictory evidence — ``unverified``, never ``applied``. A run
     whose receipt names another question (or none) has simply not
     applied this ruling: ``waiting``."""
+    # PR-A3b residuals: an append-only receipt keyed to THIS question
+    # decides for this question — a later question's receipt (which
+    # overwrites the legacy single slot below) never changes an older
+    # question's outcome, and a denied/waiting receipt never promotes.
+    own_receipt = next(
+        (r for r in run.ruling_receipts if str(r.question_id) == str(question.id)), None
+    )
+    if own_receipt is not None:
+        if own_receipt.result in ("waiting", "denied"):
+            return own_receipt.result
+        if own_receipt.result not in ("routed", "applied", "merged"):
+            return "unverified"
+        if not own_receipt.head:
+            return "unverified"
+        if not own_receipt.action or str(own_receipt.action) != _ruling_action(question):
+            return "unverified"
+        return "applied"
     # PR-A3b: the immutable application receipt, when one names this
     # question, decides — it was written before the escalation fields
     # were cleared, so a routed ruling still proves its head, and a

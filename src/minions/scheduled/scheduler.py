@@ -77,6 +77,8 @@ from minions.models.manifest import Manifest
 from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 from minions.sprints.window import effective_cadence_hours
+from minions.startup.authorize import StartupFacts
+from minions.startup.gate import scheduling_hold
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +183,11 @@ class ProjectInput:
     # False, which is exactly the pre-PR-C behavior.
     prior_close_verified: bool = False
     prior_owner_released: bool = False
+    # beta-startup-lifecycle S-2: the project's startup facts. None means the
+    # caller did not read them (callers that predate the gate), which keeps
+    # today's behaviour; the production loader always fills them, and a
+    # legacy project's facts answer Legacy, which also keeps today's behaviour.
+    startup: StartupFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +251,7 @@ EVER_PROPOSED_SQL = """
 """
 
 ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
+STARTUP_HOLD_PREFIX = "startup: "
 _FIRST_PLAN_EVIDENCE_RECHECK = "first_plan_evidence_recheck"
 _FIRST_PLAN_BRIEF_RECHECK = "first_plan_brief_recheck"
 _OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
@@ -474,6 +482,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             and finished_initial_analysis(store, p.tenant_id, p.project) is None
         ):
             blocker = ANALYSIS_WAITING_REASON
+        if blocker is None:
+            held = scheduling_hold("weekly_planning", p.startup)
+            if held is not None:
+                blocker = STARTUP_HOLD_PREFIX + held
         if blocker is not None:
             report.outcomes.append(
                 MaterializeOutcome(
@@ -499,6 +511,20 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 payload_updates=stamp,
             )
 
+        held = scheduling_hold("scrum", p.startup)
+        if held is not None:
+            # A deferred ritual does not advance its recurrence: nothing is
+            # enqueued and nothing finishes.
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SCRUM,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
+            continue
         cadence = timedelta(hours=effective_cadence(p)[1])
         due, _ = _ritual_due(store, p, JobKind.SCRUM, cadence)
         _ensure(
@@ -514,6 +540,8 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if p.sentry_repo is None:
+            continue
+        if scheduling_hold("safety_observation", p.startup) is not None:
             continue
         # One job per project. With a URL it probes every 10 min; without one
         # it looks for a deployment every 6 h (review of #263: a project that
@@ -539,6 +567,18 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if not p.initiative_opt_in or kill_switch_on():
+            continue
+        held = scheduling_hold("initiative", p.startup)
+        if held is not None:
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.INITIATIVE,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
             continue
         last = store.last_finished(p.tenant_id, JobKind.INITIATIVE, p.project)
         _ensure(
@@ -579,6 +619,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
         # analysis ever finished gets one, at once. A finished one (succeeded
         # or dead) is not repeated: its outcome is on its run.
         if p.has_dossier or p.created_at > now - DOSSIER_BACKSTOP_GRACE:
+            continue
+        # S-1: for an enrolled project the generic backstop is off; its
+        # analysis starts from the startup operation, not from a timer.
+        if p.startup is not None and p.startup.startup_mode == "beta":
             continue
         if store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
             continue
@@ -869,7 +913,7 @@ def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[st
     return (str(tenant_id), project, str(decision_id))
 
 
-def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
+def _lead_info_satisfies(info: Any, decision_id: str, *, known_lead_ids: Any = None) -> bool:
     """Whether a terminal lead stage counts COMPLETE (PR-D3 (a)).
 
     ``info`` is the lead stage's latest receipt facts as the loader
@@ -879,7 +923,13 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
     stage wrote — its written_ids must link the matched lead snapshot
     id for THIS decision (``sprint-lead-<decision>-…``) — or name a
     legitimate no-op. A bare ``evaluated`` with empty written_ids is a
-    callback success that wrote nothing: not complete."""
+    callback success that wrote nothing: not complete.
+
+    PR-D3b (i): when ``known_lead_ids`` is supplied (the lead store's
+    snapshot ids for this sprint's exact scope), the claimed id must
+    RESOLVE against it — a prefix-shaped but fabricated id satisfies
+    nothing. Production readers always supply it; an unreadable lead
+    store yields an empty set and fails closed."""
     from minions.sprint_audit.close_pass import (
         SATISFYING_OUTCOMES,
         is_legitimate_noop,
@@ -898,24 +948,62 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
         outcome, written, reason = info[0], info[1] or [], info[2] or ""
     if outcome not in SATISFYING_OUTCOMES:
         return False
-    return written_ids_link_lead(list(written), decision_id) or is_legitimate_noop(str(reason))
+    return written_ids_link_lead(
+        list(written), decision_id, known_lead_ids=known_lead_ids
+    ) or is_legitimate_noop(str(reason))
+
+
+def lead_snapshot_ids_by_sprint() -> dict[tuple[str, str, str], set[str]]:
+    """The lead store's snapshot ids keyed by sprint (PR-D3b (i)):
+    real ``sprint_lead`` snapshot run ids per (tenant, project,
+    decision), read from the activity store. An unreadable store
+    yields {} — callers then verify against an empty set and fail
+    closed (unverified leads release nothing)."""
+    from minions import activity
+    from minions.sprint_audit.close_pass import lead_snapshot_ids_from_entries
+
+    try:
+        entries = activity.read_events(["sprint_lead"])
+    except Exception:  # noqa: BLE001 - unreadable lead store verifies nothing
+        return {}
+    out: dict[tuple[str, str, str], set[str]] = {}
+    scopes = {
+        (str(e.tenant_id), e.project, str(e.decision_id))
+        for e in entries
+        if e.decision_id is not None
+    }
+    for tenant_id, project, decision_id in scopes:
+        out[sprint_key(tenant_id, project, decision_id)] = lead_snapshot_ids_from_entries(
+            entries, tenant_id=tenant_id, project=project, decision_id=decision_id
+        )
+    return out
 
 
 def closed_close_sprints(
     terminal_rows: Iterable[tuple[Any, ...]],
     lead_outcomes: dict[tuple[Any, str, str], Any],
+    *,
+    lead_ids_for: Any = None,
 ) -> set[tuple[str, str, str]]:
     """Sprints whose close is finished: a terminal receipt, and for a
     floor receipt a satisfied terminal lead stage too (PR-D3 (a): the
     lead receipt must link its lead snapshot id, not just report a
     satisfying outcome). An unverified terminal close ends the chain
     on its own (it releases nothing). Keys are text-normalized through
-    :func:`sprint_key` (#719)."""
+    :func:`sprint_key` (#719).
+
+    PR-D3b (i): ``lead_ids_for`` (sprint key → the lead store's
+    snapshot ids for that sprint) makes the link check VERIFY the
+    claimed id against the store; production passes it."""
     leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
     out: set[tuple[str, str, str]] = set()
     for tid, proj, did, kind, *_rest in terminal_rows:
         key = sprint_key(tid, proj, did)
-        if kind != "floor" or _lead_info_satisfies(leads.get(key), str(did)):
+        if kind != "floor" or _lead_info_satisfies(
+            leads.get(key),
+            str(did),
+            known_lead_ids=lead_ids_for(key) if lead_ids_for is not None else None,
+        ):
             out.add(key)
     return out
 
@@ -1249,7 +1337,14 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 for r in cur.fetchall():
                     written = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
                     lead_outcomes[(r[0], r[1], str(r[2]))] = (r[3], list(written), r[5] or "")
-                closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
+                # PR-D3b (i): verify claimed lead ids against the lead
+                # store, not the prefix alone.
+                _lead_ids = lead_snapshot_ids_by_sprint()
+                closed_sprints = closed_close_sprints(
+                    terminal_rows,
+                    lead_outcomes,
+                    lead_ids_for=lambda key: _lead_ids.get(key, set()),
+                )
             except Exception:  # noqa: BLE001 - table lands with migration 0058
                 closed_sprints = set()
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
@@ -1303,18 +1398,23 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                     "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
                 )
                 lead_ok: dict[tuple[str, str, str], bool] = {}
+                _gate_lead_ids = lead_snapshot_ids_by_sprint()
                 for tid, proj, did, stage, outcome, written_raw, reason in cur.fetchall():
                     if stage == "lead":
                         # PR-D3 (a): release requires the lead receipt to
                         # LINK its matched lead snapshot id — a callback
                         # success (outcome alone) is not a release.
+                        # PR-D3b (i): the id must RESOLVE in the lead store.
                         written = (
                             written_raw
                             if isinstance(written_raw, list)
                             else json.loads(written_raw or "[]")
                         )
-                        lead_ok[sprint_key(tid, proj, did)] = _lead_info_satisfies(
-                            (outcome, list(written), reason or ""), str(did)
+                        _key = sprint_key(tid, proj, did)
+                        lead_ok[_key] = _lead_info_satisfies(
+                            (outcome, list(written), reason or ""),
+                            str(did),
+                            known_lead_ids=_gate_lead_ids.get(_key, set()),
                         )
                 cur.execute("SELECT payload FROM questions")
                 qrows = cur.fetchall()
@@ -1338,6 +1438,34 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
             prior_close_verified = {}
             prior_owner_released = {}
+
+    # beta-startup-lifecycle S-2: every project's startup facts. A legacy
+    # project answers from its row; a failed read holds every project's
+    # gated work with a visible reason rather than reading as legacy.
+    startup_facts: dict[tuple[Any, str], StartupFacts] = {}
+    startup_read_failed = False
+    try:
+        from minions.startup.gate import facts_by_project
+
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id, project, project_id, startup_mode, current_generation "
+                "FROM tenant_projects"
+            )
+            startup_facts = facts_by_project(cur, cur.fetchall())
+    except Exception:  # noqa: BLE001 - recorded on each project as a held read
+        logger.warning("startup facts unreadable; gated work is held", exc_info=True)
+        startup_read_failed = True
+
+    def _facts(tenant_id: Any, project: str) -> StartupFacts:
+        if startup_read_failed:
+            return StartupFacts(
+                startup_mode=None, current_generation=None, record=None, read_failed=True
+            )
+        return startup_facts.get(
+            (tenant_id, project),
+            StartupFacts(startup_mode=None, current_generation=None, record=None),
+        )
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -1383,6 +1511,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 prior_owner_released=prior_owner_released.get((tenant_id, name), False),
                 launch_brief_ready=has_saved_brief(raw),
                 close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
+                startup=_facts(tenant_id, project),
             )
         )
         if tenant_id not in tenant_ids:

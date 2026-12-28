@@ -209,8 +209,9 @@ def test_sweep_and_fix_decision_race_produces_exactly_one_repair(tmp_path: Path)
         reviewed_head_sha="head-1",
         current_head_sha="head-1",
         now=T0,
-        # The sweep reads the lease on the real clock; keep it live.
-        ttl_seconds=7 * 24 * 3600,
+        # The sweep reads the lease on the real clock; keep it live a week
+        # past today, not a week past T0, or the test expires on its own.
+        ttl_seconds=int((datetime.now(tz=UTC) - T0).total_seconds()) + 7 * 24 * 3600,
     )
     assert outcome.status == "dispatched"
 
