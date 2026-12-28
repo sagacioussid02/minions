@@ -57,6 +57,28 @@ class PRReviewerAssignment(BaseModel):
     advisory: bool = False
 
 
+class RulingReceipt(BaseModel):
+    """One append-only ruling-application receipt (PR-A3b residuals).
+
+    Keyed by the ORIGINAL question id (+ the run it was applied on):
+    a later question's application appends a new receipt and NEVER
+    overwrites an earlier one, so ``lead_decision_for_ruling`` for an
+    older question always resolves to that question's own terminal
+    result (routed / applied / waiting / denied), binding the exact
+    scope (project, repo, PR number) and head it was decided on. A
+    "routed" merge receipt is evidence the ruling was accepted into
+    the crew-merge path only — it is NOT verified merge evidence."""
+
+    question_id: str
+    action: str | None = None
+    head: str | None = None
+    result: str
+    at: datetime | None = None
+    project: str | None = None
+    repo: str | None = None
+    pr_number: int | None = None
+
+
 class EngineerRunRecord(BaseModel):
     """One persisted engineer run, keyed by decision_id (last write wins)."""
 
@@ -280,6 +302,12 @@ class EngineerRunRecord(BaseModel):
     ruling_receipt_head: str | None = None
     ruling_receipt_result: str | None = None
     ruling_receipt_at: datetime | None = None
+    # PR-A3b residuals: the APPEND-ONLY receipt log, keyed per original
+    # question. The single-slot fields above remain as a legacy mirror
+    # of the most recent receipt (pre-receipt rows and #723 tests read
+    # them); the log is the authority — a later question's receipt is
+    # appended, never written over an earlier question's.
+    ruling_receipts: list[RulingReceipt] = Field(default_factory=list)
     rounds_granted_by_crew: int = 0
     # crew-ships-end-to-end D3: the dispatcher that most recently held
     # (or was recorded holding) this PR's repair lease, so a stand-down
