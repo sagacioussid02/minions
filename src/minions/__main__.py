@@ -142,6 +142,10 @@ settings_app = typer.Typer(
     help="Project settings: what the crew may do without the owner.",
 )
 app.add_typer(settings_app, name="settings")
+throughput_app = typer.Typer(
+    no_args_is_help=True, help="Where approved work's time goes (read-only)."
+)
+app.add_typer(throughput_app, name="throughput")
 direction_app = typer.Typer(
     no_args_is_help=True,
     help="Project direction: baselines, what changed, and the crew's direction.",
@@ -6613,6 +6617,40 @@ def war_room_end(
         rprint("No war room was active.")
         return
     rprint(f"War room on {ended.project} ended: {reason}")
+
+
+@throughput_app.command("stages")
+def throughput_stages(
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Tenant id; omit for every tenant with projects."
+    ),
+    project: str | None = typer.Option(None, "--project", "-p"),
+    days: int = typer.Option(7, "--days", min=1, max=90),
+) -> None:
+    """Stage times of orders approved in the last N days, from existing
+    receipts: owner approval, queue, build, review and CI, deploy, and time in
+    failed engineer runs. Read-only; a stage with no receipt is "unknown"."""
+    from datetime import UTC, datetime, timedelta
+
+    from minions.db.connection import has_database_url
+    from minions.throughput.read import read_receipts
+    from minions.throughput.stages import render, rows_from_mapping
+
+    if not has_database_url():
+        typer.echo("Stage times are read from the database; none is configured here.")
+        raise typer.Exit(1)
+    since = datetime.now(tz=UTC) - timedelta(days=days)
+    if tenant:
+        tenants = [tenant]
+    else:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        tenants = sorted({str(m.tenant_id) for m in load_tenant_manifests().values()})
+    for t in tenants:
+        rows = rows_from_mapping(read_receipts(t, since=since, project=project))
+        scope = f"{t[:8]}" + (f" / {project}" if project else "")
+        typer.echo(render(rows, title=f"{scope}, last {days} days"))
+        typer.echo("")
 
 
 @initiative_app.command("capacity")
