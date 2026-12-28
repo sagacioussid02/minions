@@ -139,10 +139,21 @@ shows the run's revision and the latest revision when they differ. A drift test 
 
 - One **shared headroom** per tenant and project (and the operator cap), used by Beta,
   Alpha, refreshes and every other concurrent spender. Before each paid call the caller
-  reserves its maximum planned cost atomically against that remaining headroom (a single
-  conditional write on the existing ledger); after the call it settles from actual usage and
-  releases the rest. Per-role and per-collector limits sit inside that. (`budget.evaluate`
-  checks observed spend; it is not a reservation.)
+  reserves its maximum planned cost atomically against that remaining headroom; after the
+  call it settles from actual usage and releases the rest. Per-role and per-collector limits
+  sit inside that. (`budget.evaluate` checks observed spend; it is not a reservation.)
+- **Where holds live (decided Dec 28, Sidd, Option 1):** reservations are kept in their own
+  `budget_holds` table, not in the cost log. The cost log stays the only record of money
+  spent; a hold is never spend. A reservation checks the headroom and writes its hold in one
+  transaction. A cost row written under a hold raises the hold's consumed amount in the same
+  write as the cost row, so a call is never counted twice or missed; settling releases the
+  rest. Holds never expire on their own. A hold with no tenant or project is refused loudly.
+- **One budget-check rule:** every check that decides whether money may be spent, the
+  operator's daily cap and each project's budget included, counts committed money the same
+  way: effective cost-log spend (a superseded estimate never counts) plus what is left of
+  every live hold. One implementation, in Python and SQL, with a parity test.
+- **Holds are visible:** live holds are shown with their age in HQ and the CLI, so a hold
+  that outlives its call can't keep budget out of reach unnoticed.
 - When a call times out and its usage cannot be established, the reservation stays held as
   spent and the operation holds; it does not retry until usage is known or an operator
   releases it. Provider receipts are used where they exist; where they do not, nothing claims

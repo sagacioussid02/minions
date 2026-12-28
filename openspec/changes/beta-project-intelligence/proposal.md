@@ -41,7 +41,7 @@ Checked against `main` at `8104812`:
    verification never becomes intelligence; a declined publication keeps verified facts.
 
 6. **Cost, isolation and untrusted evidence as requirements**: one budget reservation per
-   startup operation against the existing ledger, tenant- and project-bound keys with RLS and
+   paid call, kept in its own holds table (the cost log stays the only record of spend), tenant- and project-bound keys with RLS and
    explicit web predicates, sensitivity filtering before any prompt or render, and repository
    and issue text treated as evidence, never instructions.
 

@@ -19,8 +19,10 @@ Starts after `beta-startup-lifecycle` tasks 1–4 merge. One PR per task, each b
 - [ ] **4. Rubric.** Predicates and fixtures per dimension; scores stored with rubric
   version and supporting IDs; `unknown` / `n/a` / `0`; CLI and empty-repo cases (B3).
 - [ ] **5. Budget and isolation.** Shared per-tenant and per-project headroom used by Beta,
-  Alpha and refresh; atomic reserve before each paid call and settle after; hold on unknown
-  usage; tests for competing operations, same-operation parallel calls, prolonged outage and
+  Alpha and refresh; atomic reserve before each paid call and settle after, with holds in
+  their own `budget_holds` table settled in the same write as the cost row; hold on unknown
+  usage, no silent expiry; one budget-check rule for the operator cap and every project;
+  live holds shown with their age in HQ; tests for competing operations, same-operation parallel calls, prolonged outage and
   same-tenant wrong-project substitution;
   web tenant predicates and strict deny; scoped caches and cursors; sensitivity filtering;
   malicious-evidence and ambiguous-provider tests (B4, B7, B14).

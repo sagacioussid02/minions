@@ -164,6 +164,18 @@ against the tenant's and project's shared remaining headroom before it runs and 
 actual usage after; every read SHALL be scoped to tenant, project, generation and baseline;
 and repository and issue text SHALL be treated as evidence only.
 
+#### Scenario: A hold is not spend
+- **WHEN** a paid call holds its maximum planned cost and then spends less
+- **THEN** the cost log records only what was spent, the hold releases the rest when it settles, and no total ever counts the call twice
+
+#### Scenario: One rule for every budget check
+- **WHEN** the operator's daily cap and a project's budget are checked against the same rows
+- **THEN** both count effective cost-log spend plus live holds the same way
+
+#### Scenario: A hold outlives its call
+- **WHEN** a hold stays live after its call ended
+- **THEN** HQ shows it with its age, and it keeps counting until it settles or the operator releases it
+
 #### Scenario: Budget exhausted
 - **WHEN** a Beta run reaches its reservation
 - **THEN** it stops with a named hold and makes no further paid calls
