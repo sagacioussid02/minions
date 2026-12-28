@@ -341,6 +341,26 @@ def _client_repo(
     return _norm_repo(getattr(github, "repo", None))
 
 
+_CLIENT_REPO_MISSING = object()
+
+
+def _client_repo_state(github: Any) -> tuple[str, str | None]:
+    """The scoped-client state of ONE opened client (PR-A3b residuals):
+    ``("known", repo)`` when the client names its repo, ``("unknown",
+    None)`` when the client carries a repo attribute but it is empty /
+    None — an explicitly unverified client, never routed on — and
+    ``("absent", None)`` when the client carries no repo attribute at
+    all (a legacy test double; the real ``GitHubClient`` always names
+    its repo)."""
+    if github is None:
+        return "absent", None
+    repo = getattr(github, "repo", _CLIENT_REPO_MISSING)
+    if repo is _CLIENT_REPO_MISSING:
+        return "absent", None
+    normed = _norm_repo(repo if isinstance(repo, str) else None)
+    return ("known", normed) if normed else ("unknown", None)
+
+
 def _scoped_pr_number(q: QuestionRecord) -> int | None:
     """The PR number a question is scoped to, when its stored identity
     names one consistently. None when it names none — or contradicts
@@ -481,6 +501,26 @@ def apply_pr_rulings(
             _r.ruling_receipt_head = _head
             _r.ruling_receipt_result = result
             _r.ruling_receipt_at = now
+            # PR-A3b residuals: APPEND-ONLY per-question receipt log.
+            # An existing receipt for THIS question is its terminal
+            # record and is never rewritten; a receipt for a LATER
+            # question is appended alongside it, never over it.
+            from minions.crews.engineer_runs_store import RulingReceipt
+
+            if not any(r.question_id == str(_q) for r in _r.ruling_receipts):
+                _repo, _num = _ref_parts(_r.pr_url)
+                _r.ruling_receipts.append(
+                    RulingReceipt(
+                        question_id=str(_q),
+                        action=receipt_action,
+                        head=_head,
+                        result=result,
+                        at=now,
+                        project=_r.project,
+                        repo=_repo,
+                        pr_number=_num if _num is not None else _r.pr_number,
+                    )
+                )
 
         def clear_without_routing(
             applied_action: PrAction,
@@ -554,6 +594,117 @@ def apply_pr_rulings(
                 continue
 
             manifest = manifests_by_name.get(record.project)
+            # PR-A3b residuals (i)+(ii): scope validation for EVERY
+            # effectful action (merge, close, another_round/repair),
+            # BEFORE any read/write side effect — not only inside the
+            # merge branch. Exact question/run/project binding and ONE
+            # scoped client (opened here, reused for the action below):
+            # an explicitly unknown-repo client holds the ruling as
+            # unverified; ambiguous/unreadable identities are denied,
+            # never routed.
+            scoped_gh: GitHubClient | None = None
+            client_state, scoped_client_repo = "absent", None
+            if action in ("merge", "close", "another_round") and not dry_run:
+                if manifest is not None:
+                    with suppress(Exception):
+                        scoped_gh = open_github(manifest)
+                client_state, scoped_client_repo = _client_repo_state(scoped_gh)
+                if q.project != record.project:
+                    reason = (
+                        f"The ruling was decided on a question for project "
+                        f"{q.project}, but this escalation is for project "
+                        f"{record.project}. Should it be applied here, or left for you?"
+                    )
+                    _reask(q, reason=reason, now=now)
+                    questions_store.save(q)
+                    out("reasked",
+                        f"the ruling's project {q.project} is not this run's {record.project}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                v_identity, v_contradiction = _question_pr_identity(q)
+                if v_contradiction is not None:
+                    reason = (
+                        f"The ruling cannot be applied: {v_contradiction}. "
+                        "Which pull request should it apply to, or should it "
+                        "be left for you?"
+                    )
+                    _reask(q, reason=reason, now=now)
+                    questions_store.save(q)
+                    out("reasked", f"contradictory PR identity: {v_contradiction}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                v_mrepo, v_urepo, v_rnum, v_rcontra = _record_pr_parts(record, manifest)
+                if v_rcontra is not None:
+                    reason = (
+                        f"The ruling cannot be applied: {v_rcontra}. "
+                        "Which pull request should it apply to, or should it "
+                        "be left for you?"
+                    )
+                    _reask(q, reason=reason, now=now)
+                    questions_store.save(q)
+                    out("reasked", f"contradictory run PR identity: {v_rcontra}",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                v_rec_repo = v_mrepo or v_urepo
+                if v_identity is not None:
+                    v_srepo, v_snum = v_identity
+                    if v_srepo is None or v_snum is None:
+                        if action != "merge":
+                            # A partial scope names no exact PR this
+                            # effectful ruling can bind to (the merge
+                            # branch below keeps its own waiting shape).
+                            clear_without_routing(action, receipt_result="waiting")
+                            out("waiting",
+                                "the ruling names no PR with a full identity (repo and "
+                                "number) on the question; it does not apply",
+                                action=action, by=by)  # fmt: skip
+                            continue
+                    elif (
+                        v_rec_repo is None
+                        or v_rnum is None
+                        or v_srepo != v_rec_repo
+                        or v_snum != v_rnum
+                    ):
+                        reason = (
+                            f"The ruling was made about {v_srepo}#{v_snum}, but this "
+                            f"escalation is for {v_rec_repo}#{v_rnum}. Should it be "
+                            "applied here, or left for you?"
+                        )
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                        out("reasked",
+                            f"the ruling scoped {v_srepo}#{v_snum}, not {v_rec_repo}#{v_rnum}",
+                            action=action, by=by)  # fmt: skip
+                        continue
+                if client_state == "unknown":
+                    logger.info(
+                        "ruling for %s held unverified: the GitHub client's repository is unknown",
+                        record.pr_url,
+                    )
+                    clear_without_routing(action, receipt_result="denied")
+                    out("waiting",
+                        "the GitHub client's repository could not be verified; "
+                        "the ruling is held unverified and was not routed",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                if client_state == "known":
+                    expected_repo = (
+                        v_identity[0]
+                        if v_identity is not None and v_identity[0] is not None
+                        else v_rec_repo
+                    )
+                    if expected_repo is not None and scoped_client_repo != expected_repo:
+                        reason = (
+                            f"The ruling was made about {expected_repo}, but the "
+                            f"current GitHub client is scoped to {scoped_client_repo}. "
+                            "Should it be applied here, or left for you?"
+                        )
+                        _reask(q, reason=reason, now=now)
+                        questions_store.save(q)
+                        out("reasked",
+                            f"the ruling scoped {expected_repo}, not the client's {scoped_client_repo}",
+                            action=action, by=by)  # fmt: skip
+                        continue
             moved = _head_moved(record, manifest, open_github)
             if moved is not None and action != "leave":
                 # The ruling was made about another version of the PR, for
@@ -675,7 +826,14 @@ def apply_pr_rulings(
                         f"the ruling scoped {scoped_repo}, not {record_repo}",
                         action=action, by=by)  # fmt: skip
                     continue
-                client_repo = _client_repo(manifest, open_github)
+                # The ONE scoped client opened during validation above
+                # is the client of record; only a dry run (no scoped
+                # client opened) falls back to opening one here.
+                client_repo = (
+                    scoped_client_repo
+                    if scoped_gh is not None
+                    else _client_repo(manifest, open_github)
+                )
                 if client_repo is not None and client_repo != scoped_repo:
                     reason = (
                         f"The merge ruling was made about {scoped_repo}#{scoped_number}, "
@@ -690,7 +848,12 @@ def apply_pr_rulings(
                         action=action, by=by)  # fmt: skip
                     continue
                 pinned = record.escalated_at_head
-                current = _current_head(record, manifest, open_github) if pinned else None
+                current = None
+                if pinned and scoped_gh is not None:
+                    with suppress(Exception):
+                        current = scoped_gh.get_pull_request(record.pr_number).head_sha or None
+                elif pinned:
+                    current = _current_head(record, manifest, open_github)
                 if not pinned or current is None or current != pinned:
                     reason = (
                         "The pull request's current head could not be checked against "
@@ -730,7 +893,11 @@ def apply_pr_rulings(
                 continue
 
             if action == "close":
-                github = open_github(manifest) if manifest is not None else None
+                github = (
+                    scoped_gh
+                    if scoped_gh is not None
+                    else (open_github(manifest) if manifest is not None else None)
+                )
                 if github is None:
                     out("error", "no GitHub access to close the PR", action=action, by=by)
                     continue
@@ -758,7 +925,11 @@ def apply_pr_rulings(
                 elif q.answer and normalize_pr_action(q.answer) is None:
                     # The owner's own words go into the repair's plan.
                     record.owner_feedback = q.answer
-                github = open_github(manifest) if manifest is not None else None
+                github = (
+                    scoped_gh
+                    if scoped_gh is not None
+                    else (open_github(manifest) if manifest is not None else None)
+                )
                 if github is not None:
                     with suppress(Exception), github:
                         github.comment_on_pull_request(
@@ -799,7 +970,11 @@ def apply_pr_rulings(
                     record.merge_blocked_reason = None
                     record.owner_must_merge_escalation_id = None
                 record.review_status = "not_started"
-                github = open_github(manifest) if manifest is not None else None
+                github = (
+                    scoped_gh
+                    if scoped_gh is not None
+                    else (open_github(manifest) if manifest is not None else None)
+                )
                 if github is not None:
                     with suppress(Exception), github:
                         github.comment_on_pull_request(
