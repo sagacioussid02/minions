@@ -235,11 +235,29 @@ def lead_decision_for_ruling(
             # never ``applied``, and no consent is inferred from it.
             obj["outcome"] = "unverified"
         else:
-            if run.escalated_at_head:
+            # PR-A3b: the immutable application receipt is the head
+            # evidence — a successful route clears
+            # ``escalated_at_head``, so the mutable field alone would
+            # read unverified for a ruling that WAS carried out.
+            receipt_head = (
+                run.ruling_receipt_head
+                if str(run.ruling_receipt_question_id or "") == str(question.id)
+                else None
+            )
+            if receipt_head:
+                obj["head"] = receipt_head
+            elif run.escalated_at_head:
                 obj["head"] = run.escalated_at_head
             obj["outcome"] = _applied_outcome(question, run)
-            if obj["outcome"] == "applied" and run.ruling_applied_action:
-                obj["applied_action"] = run.ruling_applied_action
+            if obj["outcome"] == "applied":
+                applied_action = (
+                    run.ruling_receipt_action
+                    if str(run.ruling_receipt_question_id or "") == str(question.id)
+                    and run.ruling_receipt_action
+                    else run.ruling_applied_action
+                )
+                if applied_action:
+                    obj["applied_action"] = applied_action
     return LeadDecision(
         kind="ruling",
         object=obj,
@@ -262,6 +280,26 @@ def _applied_outcome(question: QuestionRecord, run: EngineerRunRecord) -> str:
     contradictory evidence — ``unverified``, never ``applied``. A run
     whose receipt names another question (or none) has simply not
     applied this ruling: ``waiting``."""
+    # PR-A3b: the immutable application receipt, when one names this
+    # question, decides — it was written before the escalation fields
+    # were cleared, so a routed ruling still proves its head, and a
+    # waiting/denied receipt can NEVER promote to applied when a
+    # later escalation re-sets the mutable ``escalated_at_head``.
+    if run.ruling_receipt_question_id is not None and str(run.ruling_receipt_question_id) == str(
+        question.id
+    ):
+        result = run.ruling_receipt_result
+        if result in ("waiting", "denied"):
+            return result
+        if result not in ("routed", "applied", "merged"):
+            return "unverified"
+        if not run.ruling_receipt_head:
+            return "unverified"
+        if not run.ruling_receipt_action or str(run.ruling_receipt_action) != _ruling_action(
+            question
+        ):
+            return "unverified"
+        return "applied"
     applied_qid = run.ruling_applied_question_id
     if applied_qid is None or str(applied_qid) != str(question.id):
         return "waiting"

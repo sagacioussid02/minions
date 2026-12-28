@@ -140,11 +140,10 @@ def merge_and_tell(
     def _handed(reason: str, *, release: bool = True) -> str:
         if reservation is not None and release:
             reservation_store.release(reservation.reservation_id, reason=reason, now=now())
-        rec.owner_must_merge = True
-        rec.owner_must_merge_escalation_id = (
-            None  # PR-A3: an independent hold, not the escalation's
-        )
-        rec.merge_blocked_reason = reason
+        # PR-A3b: an independent hold, with its own durable provenance.
+        from minions.crews.engineer_runs_store import mark_independent_hold
+
+        mark_independent_hold(rec, reason)
         rec.review_status = "merge_blocked"
         record_activity(
             ledger_entry(
@@ -408,11 +407,10 @@ def merge_and_tell(
             # releases it; an unproven attempt keeps it charged.
             return _handed(reason, release=not keep_slot_charged)
         # (pre-protocol path keeps its original bookkeeping below)
-        rec.owner_must_merge = True
-        rec.owner_must_merge_escalation_id = (
-            None  # PR-A3: an independent hold, not the escalation's
-        )
-        rec.merge_blocked_reason = reason
+        # PR-A3b: an independent hold, with its own durable provenance.
+        from minions.crews.engineer_runs_store import mark_independent_hold
+
+        mark_independent_hold(rec, reason)
         rec.review_status = "merge_blocked"
         record_activity(
             ledger_entry(
