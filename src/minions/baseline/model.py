@@ -26,6 +26,11 @@ class BaselineFacts(BaseModel):
 class ProjectBaseline(BaseModel):
     tenant_id: str
     project: str
+    # The project's repo generation (beta-startup-lifecycle S-0). A repo
+    # replacement starts a new generation, which gets its own starting
+    # snapshot; the old one is never presented as the new one's start.
+    generation: int = Field(default=1, ge=1)
+    project_id: str | None = None
     captured_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
     source: BaselineSource
     head_sha: str | None = None
