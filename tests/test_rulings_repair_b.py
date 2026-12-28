@@ -70,14 +70,17 @@ def test_merge_without_a_pinned_head_does_not_merge(tmp_path: Path) -> None:
     assert after is not None and after.owner_must_merge is True
 
 
-def test_scoped_close_at_the_equal_pinned_head_closes(tmp_path: Path) -> None:
+def test_scoped_close_at_the_equal_pinned_head_is_left_to_the_owner(tmp_path: Path) -> None:
+    # Round 3 (Dot): GitHub's close has no expected-head condition, so even
+    # an exact-pin close is handed to the owner with the PR named.
     q = _scoped_question("close")
     runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _GH("aaa1111")
 
     out = _apply(runs, questions, lambda _m: gh)
 
-    assert out[0].status == "applied" and gh.closed == [5]
+    assert out[0].status == "waiting" and gh.closed == [] and gh.comments == []
+    assert "closing is left to you" in out[0].reason and "aaa1111" in out[0].reason
 
 
 # ---- 2. a question for another project ---------------------------------------
@@ -323,25 +326,26 @@ def test_a_denied_question_never_authorizes_later(tmp_path: Path) -> None:
 # ---- round 2, point 4: the head is re-read just before each effect -------------
 
 
-class _MovingGH(_GH):
-    """The head moves while the closing note is being posted."""
+class _CloseMovesGH(_GH):
+    """The head moves only inside the close call itself (Dot's probe)."""
 
-    def comment_on_pull_request(self, *, number: int, body: str) -> None:
-        super().comment_on_pull_request(number=number, body=body)
+    def close_pull_request(self, *, number: int) -> None:
         self.head = "bbb2222"
+        super().close_pull_request(number=number)
 
 
-def test_a_head_that_moves_during_the_close_note_is_not_closed(tmp_path: Path) -> None:
+def test_a_close_is_never_attempted_so_a_late_move_cannot_land(tmp_path: Path) -> None:
     q = _scoped_question("close")
     runs, questions, rec = _setup(tmp_path, q)
-    gh = _MovingGH("aaa1111")
+    gh = _CloseMovesGH("aaa1111")
 
     out = _apply(runs, questions, lambda _m: gh)
 
-    assert gh.closed == []
-    assert out[0].status == "waiting" and "not closed" in out[0].reason
+    assert gh.closed == [] and out[0].status == "waiting"
     after = runs.get(rec.decision_id)
     assert after is not None and after.pr_state == "open"
+    own = [r for r in after.ruling_receipts if r.question_id == str(q.id)]
+    assert [r.result for r in own] == ["waiting"]
 
 
 def test_another_round_does_not_override_another_holders_lease(tmp_path: Path) -> None:
@@ -358,9 +362,24 @@ def test_another_round_does_not_override_another_holders_lease(tmp_path: Path) -
     assert after.followup_attempts == 2 and after.review_round == 3
 
 
-def test_another_round_under_the_escalation_lease_proceeds(tmp_path: Path) -> None:
+def test_another_round_does_not_infer_lease_ownership_from_a_name(tmp_path: Path) -> None:
+    # Round 3 (Dot): any live lease, even one named like the repair loop's,
+    # is never cleared or overridden by a ruling.
     q = _scoped_question("another_round")
     runs, questions, rec = _setup(tmp_path, q, repair_lease_holder="fix_decision")
+    gh = _GH("aaa1111")
+
+    out = _apply(runs, questions, lambda _m: gh)
+
+    assert out[0].status == "waiting"
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.repair_lease_holder == "fix_decision" and after.followup_attempts == 2
+
+
+def test_another_round_with_no_lease_proceeds(tmp_path: Path) -> None:
+    q = _scoped_question("another_round")
+    runs, questions, rec = _setup(tmp_path, q)
     gh = _GH("aaa1111")
 
     out = _apply(runs, questions, lambda _m: gh)
@@ -368,3 +387,112 @@ def test_another_round_under_the_escalation_lease_proceeds(tmp_path: Path) -> No
     assert out[0].status == "applied"
     after = runs.get(rec.decision_id)
     assert after is not None and after.followup_attempts == 0
+
+
+# ---- round 3 -------------------------------------------------------------------
+
+
+def test_a_no_pin_denial_keeps_another_holders_lease(tmp_path: Path) -> None:
+    q = _scoped_question("close")
+    runs, questions, rec = _setup(
+        tmp_path, q, escalated_at_head=None, repair_lease_holder="pr_owner_sweep"
+    )
+
+    _apply(runs, questions, lambda _m: _GH("aaa1111"))
+
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.repair_lease_holder == "pr_owner_sweep"
+
+
+def test_a_stale_default_is_not_handed_to_the_po(tmp_path: Path) -> None:
+    q = _question(
+        QuestionStatus.ANSWERED,
+        answer=DEFAULT,
+        default_answer=DEFAULT,
+        approval_stale_reason="PR scope changed",
+        **SCOPE,
+    )
+    runs, questions, _rec = _setup(tmp_path, q)
+
+    out = _apply(runs, questions, lambda _m: _GH("aaa1111"))
+
+    assert out[0].status == "waiting"
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ANSWERED
+
+
+def test_an_unpinned_default_is_not_handed_to_the_po(tmp_path: Path) -> None:
+    q = _question(QuestionStatus.ANSWERED, answer=DEFAULT, default_answer=DEFAULT, **SCOPE)
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head=None)
+
+    _apply(runs, questions, lambda _m: _GH("aaa1111"))
+
+    back = questions.get(q.id)
+    assert back is not None and back.status is QuestionStatus.ANSWERED
+
+
+def test_a_denied_question_switched_to_the_default_is_not_handed_to_the_po(
+    tmp_path: Path,
+) -> None:
+    q = _scoped_question("merge", approval_stale_reason="risk changed")
+    runs, questions, _rec = _setup(tmp_path, q)
+    _apply(runs, questions, lambda _m: _GH("aaa1111"))
+    back = questions.get(q.id)
+    assert back is not None
+    back.status = QuestionStatus.ANSWERED
+    back.answer = DEFAULT
+    back.default_answer = DEFAULT
+    back.approval_stale_reason = None
+    questions.save(back)
+
+    _apply(runs, questions, lambda _m: _GH("aaa1111"))
+
+    again = questions.get(q.id)
+    assert again is not None and again.status is QuestionStatus.ANSWERED
+
+
+def test_an_approval_for_a_closed_pr_does_not_route(tmp_path: Path) -> None:
+    q = _scoped_question("another_round")
+    assert q.approval_revision is not None
+    q.approval_revision = {**q.approval_revision, "pr_state": "closed"}
+    runs, questions, rec = _setup(tmp_path, q)
+    gh = _GH("aaa1111")
+
+    out = _apply(runs, questions, lambda _m: gh)
+
+    assert out[0].status == "waiting" and "closed" in out[0].reason
+    after = runs.get(rec.decision_id)
+    assert after is not None and after.followup_attempts == 2
+
+
+def test_a_revision_naming_two_prs_does_not_route(tmp_path: Path) -> None:
+    q = _scoped_question("another_round")
+    assert q.approval_revision is not None
+    q.approval_revision = {**q.approval_revision, "related_pr_url": URL9}
+    runs, questions, _rec = _setup(tmp_path, q)
+
+    out = _apply(runs, questions, lambda _m: _GH("aaa1111"))
+
+    assert out[0].status == "waiting" and "two different PRs" in out[0].reason
+
+
+def test_the_escalation_producer_pins_the_observed_head() -> None:
+    from types import SimpleNamespace
+
+    from minions.scheduled.pr_owner_sweep import _observed_head
+
+    gh = _GH("ccc3333")
+    assert _observed_head(gh, SimpleNamespace(pr_number=5)) == "ccc3333"
+    gh.raise_on_head = True
+    assert _observed_head(gh, SimpleNamespace(pr_number=5)) is None
+
+
+def test_a_denied_escalation_is_recognised_for_a_fresh_question(tmp_path: Path) -> None:
+    from minions.scheduled.pr_owner_sweep import _escalation_denied
+
+    q = _foreign_answered("Close it.")
+    runs, questions, rec = _setup(tmp_path, q)
+    _apply(runs, questions, lambda _m: _GH("aaa1111"))
+    after = runs.get(rec.decision_id)
+    assert after is not None and _escalation_denied(after) is True
+    assert _escalation_denied(rec) is False  # before the ruling pass

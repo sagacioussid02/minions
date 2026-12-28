@@ -195,10 +195,14 @@ def test_crew_close_closes_the_pr(tmp_path: Path) -> None:
 
     out = _apply(runs, questions, gh)
 
-    assert out[0].status == "applied" and out[0].action == "close"
-    assert gh.closed == [5]
+    # Repair B round 3 (Dot): GitHub's close has no head condition, so the
+    # close is left to the owner with the exact PR named; nothing posted.
+    assert out[0].status == "waiting" and out[0].action == "close"
+    assert "closing is left to you" in out[0].reason
+    assert gh.closed == [] and gh.comments == []
     after = runs.get(rec.decision_id)
-    assert after is not None and after.pr_state == "closed"
+    assert after is not None and after.pr_state == "open"
+    assert after.escalated_question_id is None
     assert _apply(runs, questions, gh) == []
 
 
@@ -326,8 +330,11 @@ def test_a_ruling_at_the_same_head_is_carried_out(tmp_path: Path) -> None:
     )
     runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _HeadGH("aaa1111")
-    assert _apply(runs, questions, gh)[0].status == "applied"
-    assert gh.closed == [5]
+    # Same head: the ruling is carried out as far as a crew may go. A
+    # close is handed to the owner (repair B round 3), never re-asked.
+    out = _apply(runs, questions, gh)
+    assert out[0].status == "waiting" and "closing is left to you" in out[0].reason
+    assert gh.closed == []
 
 
 def test_the_owner_picking_the_default_hands_the_pr_to_the_po(tmp_path: Path) -> None:
@@ -368,7 +375,8 @@ def test_make_the_changes_means_another_round() -> None:
 def test_the_default_answer_goes_to_the_po_judgment(tmp_path: Path) -> None:
     default = "Nothing merges. The PO decides at the deadline."
     q = _question(QuestionStatus.ANSWERED, answer=default, default_answer=default, **_PR_IDENTITY)
-    runs, questions, _rec = _setup(tmp_path, q)
+    # Repair B round 3: handing to the PO needs the escalation's pinned head.
+    runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _GH()
 
     out = _apply(runs, questions, gh)
@@ -559,7 +567,9 @@ def test_merge_ruling_the_consent_does_not_cover_is_left_to_the_owner(
     after = runs.get(rec.decision_id)
     assert after is not None
     assert after.escalated_question_id is None  # cleared, not stranded
-    assert after.escalated_at_head is None and after.repair_lease_holder is None
+    assert after.escalated_at_head is None
+    # Repair B round 3: a lease this ruling cannot prove it owns stays.
+    assert after.repair_lease_holder == "fix_decision"
     assert after.ruling_applied_question_id == str(q.id)  # the ruling stamp
     assert after.ruling_applied_action == "merge"
     assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
@@ -617,7 +627,7 @@ def test_consent_revoked_after_a_merge_ruling_files_one_merge_ask(
     after = runs.get(rec.decision_id)
     assert after is not None
     assert after.escalated_question_id is None and after.escalated_at_head is None
-    assert after.repair_lease_holder is None
+    assert after.repair_lease_holder == "fix_decision"  # repair B round 3: kept
     assert after.followup_attempts == 2 and after.review_round == 3  # NOT reset
     assert after.rounds_granted_by_crew == 1  # NOT spent
     assert gh.merged == [] and gh.comments == []

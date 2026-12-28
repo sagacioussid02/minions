@@ -419,7 +419,35 @@ def test_real_apply_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
 
 
 def test_real_close_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
-    """Same receipt discipline on a carried-out (non-merge) action."""
+    """Same receipt discipline on a carried-out (non-merge) action.
+
+    Repair B round 3: a close is left to the owner (GitHub's close has no
+    head condition), so the carried-out action here is another round; the
+    close's own receipt reads "waiting"."""
+    q = _question(
+        QuestionStatus.DECIDED,
+        decision="Another round.",
+        pr_action="another_round",
+        related_pr_number=5,
+        related_pr_repo="duetclaude/wordtally",
+        related_pr_url=URL,
+    )
+    runs, questions, rec = _setup(tmp_path, q)
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh)
+    assert [o.status for o in out] == ["applied"]
+
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.ruling_receipt_result == "applied"
+    assert after.ruling_receipt_head == "aaa1111"
+    decision = lead_decision_for_ruling(question=q, run=after)
+    assert decision.object["outcome"] == "applied"
+    assert decision.object["head"] == "aaa1111"
+
+
+def test_a_close_ruling_is_left_to_the_owner_with_a_waiting_receipt(tmp_path: Path) -> None:
     q = _question(
         QuestionStatus.DECIDED,
         decision="Close the PR.",
@@ -432,15 +460,9 @@ def test_real_close_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
     gh = _MergeGH("aaa1111")
 
     out = _apply(runs, questions, gh)
-    assert [o.status for o in out] == ["applied"] and gh.closed == [5]
-
+    assert out[0].status == "waiting" and gh.closed == [] and gh.comments == []
     after = runs.get(rec.decision_id)
-    assert after is not None
-    assert after.ruling_receipt_result == "applied"
-    assert after.ruling_receipt_head == "aaa1111"
-    decision = lead_decision_for_ruling(question=q, run=after)
-    assert decision.object["outcome"] == "applied"
-    assert decision.object["head"] == "aaa1111"
+    assert after is not None and after.ruling_receipt_result == "waiting"
 
 
 def test_denied_receipt_never_promotes_after_a_later_escalation(tmp_path: Path) -> None:

@@ -1257,6 +1257,10 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            # Repair B round 3 (Dot): pin the observed head.
+                            from minions.scheduled.pr_owner_sweep import _observed_head
+
+                            record.escalated_at_head = _observed_head(github, record)
                             # PR-A3b: stamp ONLY if this escalation creates the hold.
                             from minions.crews.engineer_runs_store import (
                                 stamp_escalation_hold,

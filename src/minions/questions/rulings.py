@@ -297,8 +297,11 @@ def _decision_identity_mismatch(q: QuestionRecord, record: EngineerRunRecord) ->
     return None
 
 
-# The lease the repair loop holds while it escalates (fix_decision's own).
-_ESCALATION_LEASE = "fix_decision"
+def _prior_denial(record: EngineerRunRecord, qid: str) -> str | None:
+    """Why an earlier sweep's denial still binds this question, or None."""
+    if any(r.question_id == str(qid) and r.result == "denied" for r in record.ruling_receipts):
+        return "this question was denied earlier and cannot authorize anything now"
+    return None
 
 
 def _still_at_pin(github: Any, record: EngineerRunRecord) -> bool:
@@ -332,12 +335,18 @@ def _approval_problem(
     rev = q.approval_revision
     if not isinstance(rev, dict):
         return "no approval revision was captured when this was settled; read-unverified"
+    rev_state = rev.get("pr_state")
+    if rev_state not in (None, "open"):
+        return f"the PR was {rev_state} when this was approved"
     rev_repo = _norm_repo(rev.get("related_pr_repo"))
     rev_num = rev.get("related_pr_number")
-    if rev_repo is None or rev_num is None:
-        ref = _ref_parts(rev.get("related_pr_url"))
-        rev_repo = rev_repo or ref[0]
-        rev_num = rev_num if rev_num is not None else ref[1]
+    url_repo, url_num = _ref_parts(rev.get("related_pr_url"))
+    if (rev_repo and url_repo and rev_repo != url_repo) or (
+        rev_num is not None and url_num is not None and rev_num != url_num
+    ):
+        return "the approved revision names two different PRs"
+    rev_repo = rev_repo or url_repo
+    rev_num = rev_num if rev_num is not None else url_num
     identity, _ = _question_pr_identity(q)
     m_repo, u_repo, r_num, _ = _record_pr_parts(record, manifest)
     run_repo = m_repo or u_repo
@@ -705,12 +714,14 @@ def apply_pr_rulings(
             """The D-A6 clearing shape: the escalation clears and the
             ruling is stamped, but the PR is NOT routed — no counter
             reset, no crew round spent, no review/hold change. The
-            ordinary owner path owns the PR from here."""
+            ordinary owner path owns the PR from here.
+
+            Repair B round 3 (Dot): only the escalation's own fields are
+            cleared. A repair lease and the repair episode may belong to
+            live work this ruling cannot prove it owns, so both stay."""
             write_receipt(applied_action, receipt_result)
             _r.escalated_question_id = None
             _r.escalated_at_head = None
-            _r.repair_lease_holder = None
-            close_episode(_r)
             _r.ruling_applied_question_id = str(_q)
             _r.ruling_applied_action = applied_action
             _r.ruling_applied_at = now
@@ -756,6 +767,7 @@ def apply_pr_rulings(
             # gets one denied receipt (append-only per question) and
             # keeps its escalation, holds, lease and counters.
             early_manifest = manifests_by_name.get(record.project)
+            manifest_for_scope = early_manifest
             scope_kind, scope_reason = _scope_problem(q, record, early_manifest)
             if scope_kind is None:
                 decision_mismatch = _decision_identity_mismatch(q, record)
@@ -790,6 +802,28 @@ def apply_pr_rulings(
             if _defers_to_po(q) and unbound:
                 unverified()
                 continue
+            # Repair B round 3 (Dot): before ANY authority transfer or
+            # re-ask on a bound question, the same settled-approval checks
+            # the effects use: a question denied once, a stale or missing
+            # approval revision, or one that no longer matches. A default
+            # handed to the PO is an authority transfer, so it also needs
+            # the head the escalation was pinned to.
+            pre_action, pre_by = ruling_of(q)
+            mutates = _defers_to_po(q) or (pre_by and pre_action is None)
+            if mutates and not dry_run:
+                pre_problem = _prior_denial(record, qid) or _approval_problem(
+                    q, record, manifest_for_scope
+                )
+                if pre_problem is None and _defers_to_po(q) and not record.escalated_at_head:
+                    pre_problem = "the escalation was not pinned to a version of the PR"
+                if pre_problem is not None:
+                    deny_keep(
+                        pre_action,
+                        f"{pre_problem}; the question was left as it is and a fresh "
+                        "scoped question is needed",
+                        by_role=pre_by,
+                    )
+                    continue
             if _defers_to_po(q):
                 # The owner picked the default, which says the Product Owner
                 # decides. Hand it to the PO's judgment now instead of asking
@@ -1219,10 +1253,7 @@ def apply_pr_rulings(
             if action in ("merge", "close", "another_round") and not dry_run:
                 # Repair B round 2 (Dot): the action binds to the revision
                 # the question was settled on, not only to its live fields.
-                prior_denial = any(
-                    r.question_id == str(qid) and r.result == "denied"
-                    for r in record.ruling_receipts
-                )
+                prior_denial = _prior_denial(record, qid) is not None
                 if prior_denial:
                     # A question denied once never authorizes later: a new
                     # answer needs a fresh question with its own revision.
@@ -1242,9 +1273,9 @@ def apply_pr_rulings(
                     )
                     continue
                 holder = record.repair_lease_holder
-                if action == "another_round" and holder not in (None, _ESCALATION_LEASE):
-                    # Another holder's live repair lease is never cleared or
-                    # overridden by a ruling.
+                if action == "another_round" and holder is not None:
+                    # A live repair lease is never cleared or overridden by
+                    # a ruling: ownership cannot be inferred from a name.
                     deny_keep(
                         action,
                         f"a repair lease is held by {holder}; the ruling waits and nothing changed",
@@ -1256,47 +1287,23 @@ def apply_pr_rulings(
                 continue
 
             if action == "close":
-                github = (
-                    scoped_gh
-                    if scoped_gh is not None or effectful_live
-                    else (open_github(manifest) if manifest is not None else None)
+                # Repair B round 3 (Dot): GitHub's close is an unconditional
+                # state change with no expected-head condition, so a crew
+                # close cannot be proven to land on the pinned head. The
+                # close goes to the owner: the escalation clears without
+                # routing, nothing is posted or closed, and the outcome
+                # names the exact PR and head.
+                clear_without_routing(action, receipt_result="waiting")
+                out(
+                    "waiting",
+                    f"closing is left to you: close {record.pr_url} if you still want it "
+                    f"closed (decided at head {(escalation_head or 'unknown')[:12]}); "
+                    "nothing was posted or closed",
+                    action=action,
+                    by=by,
                 )
-                if github is None:
-                    out("error", "no GitHub access to close the PR", action=action, by=by)
-                    continue
-                with github:
-                    # Repair B round 2 (Dot): close is not a conditional
-                    # call, so the head is re-read on the SAME client just
-                    # before each effect. If it moved, the close is left to
-                    # the owner instead of claiming it was safe.
-                    if not _still_at_pin(github, record):
-                        deny_keep(
-                            action,
-                            "the pull request moved or changed state just before the "
-                            "close; it was not closed and is left for you",
-                            by_role=by,
-                        )
-                        continue
-                    github.comment_on_pull_request(
-                        number=record.pr_number,
-                        body=(
-                            "🧹 **Closing this pull request**\n\n"
-                            f"Decided on the escalation ({'owner' if by == 'owner' else 'crew'}): "
-                            "the repair attempts didn't converge, so the work goes back "
-                            "to planning."
-                        ),
-                    )
-                    if not _still_at_pin(github, record):
-                        deny_keep(
-                            action,
-                            "the pull request moved while the closing note was posted; "
-                            "it was not closed and is left for you",
-                            by_role=by,
-                        )
-                        continue
-                    github.close_pull_request(number=record.pr_number)
-                record.pr_state = "closed"
-            elif action == "another_round":
+                continue
+            if action == "another_round":
                 if effectful_live and scoped_gh is not None:
                     with scoped_gh:
                         pinned_now = _still_at_pin(scoped_gh, record)
@@ -1312,7 +1319,6 @@ def apply_pr_rulings(
                 record.review_round = 0
                 record.escalated_question_id = None
                 record.escalated_at_head = None
-                record.repair_lease_holder = None
                 close_episode(record)
                 if by == "crew":
                     record.rounds_granted_by_crew += 1
