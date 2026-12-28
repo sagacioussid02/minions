@@ -9,6 +9,7 @@ recorded on the run's record; runs without work orders are untouched.
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,12 @@ class _RecordingNotifier:
         pass
 
 
+def _key_is(key: str | None, verdict: str) -> bool:
+    """Repair A keys: ``<merge_sha>:<order_rev>:<verdict>``."""
+    parts = (key or "").split(":")
+    return len(parts) == 3 and parts[0] == MERGE_SHA and parts[2] == verdict
+
+
 class _FakeGitHub:
     """The slice of GitHubClient the work-order sweep reads."""
 
@@ -53,10 +60,19 @@ class _FakeGitHub:
         files: dict[str, str],
         check_runs: list[dict[str, Any]] | None = None,
         merge_sha: str = MERGE_SHA,
+        repo: str = "o/demo",
     ) -> None:
+        # Repair A: a client must say which repo it reads.
+        self.repo = repo
         self._files = files
         self._check_runs = check_runs or []
         self._merge_sha = merge_sha
+
+    def bound(self, repo: str) -> _FakeGitHub:
+        """The same fake, reading ``repo`` (one client per manifest)."""
+        twin = copy.copy(self)
+        twin.repo = repo
+        return twin
 
     def __enter__(self) -> _FakeGitHub:
         return self
@@ -142,7 +158,7 @@ def _task(checks: list[dict[str, Any]] | None) -> Task:
 def _run(task: Task) -> EngineerRunRecord:
     now = datetime.now(tz=UTC)
     return EngineerRunRecord(
-        decision_id=str(uuid4()),
+        decision_id=str(task.decision_id),
         task_id=str(task.id),
         project=PROJECT,
         completed_at=now,
@@ -179,7 +195,7 @@ def _sweep(
         deployment_store=None,  # type: ignore[arg-type]  # deploy.target=none: never touched
         decision_store=decision_store,
         notifier=_RecordingNotifier(),  # type: ignore[arg-type]
-        open_github_client=lambda _m: github,
+        open_github_client=lambda m: github.bound(m.source.repo),
         dry_run=False,
         runs_store=runs_store,  # type: ignore[arg-type]
         task_store=_FakeTaskStore(tasks),  # type: ignore[arg-type]
@@ -226,7 +242,7 @@ def test_post_merge_break_is_filed(
     outcome = report.work_order_outcomes[0]
     assert outcome.status == "failed"
     stored = runs_store.runs[run.decision_id]
-    assert stored.work_order_checked_key == f"{MERGE_SHA}:failed"
+    assert _key_is(stored.work_order_checked_key, "failed")
     assert stored.work_order_failure_decision_id == str(failures[0].id)
 
     # Idempotent: a second sweep files nothing new for the same merge.
@@ -269,7 +285,7 @@ def test_post_merge_pass_is_recorded_not_filed(
     assert activity_entries == []
     assert report.work_order_outcomes[0].status == "passed"
     stored = runs_store.runs[run.decision_id]
-    assert stored.work_order_checked_key == f"{MERGE_SHA}:pass"
+    assert _key_is(stored.work_order_checked_key, "pass")
     assert any("pass" in line for line in stored.work_order_post_merge_results)
     assert stored.work_order_check_results == ["exports format_money: pass — PR-time receipt"]
 
@@ -281,7 +297,30 @@ def test_post_merge_test_check_with_failing_main_record(
     monkeypatch: pytest.MonkeyPatch,
     activity_entries: list[activity.ActivityEntry],
 ) -> None:
+    # Repair A (Dot, Dec 28): a failed suite is not a receipt that THIS
+    # test failed (it may never have run). The named check stays
+    # unknown, nothing is filed, and the run is not finalized.
     task = _task([{"kind": "test_passes", "arg": "test_format_money"}])
+    run = _run(task)
+    github = _FakeGitHub(
+        files={"tests/test_money.py": "def test_format_money():\n    pass\n"},
+        check_runs=[{"name": "tests", "status": "completed", "conclusion": "failure"}],
+    )
+    report, store, runs_store = _sweep(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, runs=[run], tasks=[task], github=github
+    )
+    assert _failures(store) == []
+    assert report.work_order_outcomes[0].status == "pending"
+    assert runs_store.runs[run.decision_id].work_order_checked_key is None
+
+
+def test_post_merge_base_check_with_failing_main_record_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    activity_entries: list[activity.ActivityEntry],
+) -> None:
+    # The suite-level check is still decided by a failed suite.
+    task = _task([{"kind": "base_tests_pass"}])
     run = _run(task)
     github = _FakeGitHub(
         files={"tests/test_money.py": "def test_format_money():\n    pass\n"},
@@ -292,7 +331,7 @@ def test_post_merge_test_check_with_failing_main_record(
     )
     assert len(_failures(store)) == 1
     assert report.work_order_outcomes[0].status == "failed"
-    assert runs_store.runs[run.decision_id].work_order_checked_key == f"{MERGE_SHA}:failed"
+    assert _key_is(runs_store.runs[run.decision_id].work_order_checked_key, "failed")
 
 
 def test_post_merge_test_check_without_record_stays_pending(
@@ -426,7 +465,7 @@ def _sweep_manifests(
         deployment_store=None,  # type: ignore[arg-type]
         decision_store=decision_store,
         notifier=notifier,  # type: ignore[arg-type]
-        open_github_client=lambda _m: github,
+        open_github_client=lambda m: github.bound(m.source.repo),
         dry_run=False,
         runs_store=runs_store,  # type: ignore[arg-type]
         task_store=_FakeTaskStore(tasks),  # type: ignore[arg-type]
@@ -459,7 +498,7 @@ def test_tenant_work_order_is_evaluated_post_merge(
     assert len(tenant_outcomes) == 1
     assert tenant_outcomes[0].status == "passed"
     stored = runs_store.runs[run.decision_id]
-    assert stored.work_order_checked_key == f"{MERGE_SHA}:pass"
+    assert _key_is(stored.work_order_checked_key, "pass")
     assert any("pass" in line for line in stored.work_order_post_merge_results)
     # Deploy probes remain founder-only: no deployment outcome for the
     # tenant project.
@@ -488,7 +527,7 @@ def test_tenant_failure_is_recorded_not_filed(
     )
     assert report.work_order_outcomes[0].status == "failed"
     stored = runs_store.runs[run.decision_id]
-    assert stored.work_order_checked_key == f"{MERGE_SHA}:failed"
+    assert _key_is(stored.work_order_checked_key, "failed")
     assert stored.work_order_failure_decision_id is None
     assert _failures(store) == []
     assert notifier.requests == []
@@ -529,7 +568,7 @@ def test_finalized_runs_do_not_consume_the_window(
     assert by_pr[str(older_task.id)].status == "passed"
     assert by_pr[str(older_task.id)].reason != "already evaluated for this merge"
     assert by_pr[str(settled_task.id)].reason == "already evaluated for this merge"
-    assert runs_store.runs[older.decision_id].work_order_checked_key == f"{MERGE_SHA}:pass"
+    assert _key_is(runs_store.runs[older.decision_id].work_order_checked_key, "pass")
 
 
 # (i) the evidence traps Dot replayed against the old MainTestEvidence:
@@ -559,8 +598,9 @@ def test_comment_mention_is_not_a_passed_test() -> None:
 
 
 def test_defined_test_with_green_record_passes() -> None:
-    # Dot #747 point 2: a definition + a green aggregate is NOT named
-    # execution. Only an explicit named record counts.
+    # Dot #747 point 2, tightened by repair A (Dot, Dec 28): neither a
+    # definition with a green aggregate nor a check run TITLED like the
+    # test is execution. Only a per-test receipt decides.
     files = {"tests/test_money.py": "def test_format_money():\n    pass\n"}
     evidence = post_deploy_verify.MainTestEvidence(
         [{"name": "tests", "status": "completed", "conclusion": "success"}],
@@ -568,7 +608,7 @@ def test_defined_test_with_green_record_passes() -> None:
         files=list(files),
     )
     assert evidence.test_passed("test_format_money") is None
-    named = post_deploy_verify.MainTestEvidence(
+    titled = post_deploy_verify.MainTestEvidence(
         [
             {"name": "tests", "status": "completed", "conclusion": "success"},
             {"name": "test_format_money", "status": "completed", "conclusion": "success"},
@@ -576,7 +616,14 @@ def test_defined_test_with_green_record_passes() -> None:
         read_file=files.get,
         files=list(files),
     )
-    assert named.test_passed("test_format_money") is True
+    assert titled.test_passed("test_format_money") is None
+    received = post_deploy_verify.MainTestEvidence(
+        [{"name": "tests", "status": "completed", "conclusion": "success"}],
+        read_file=files.get,
+        files=list(files),
+        test_receipts={"test_format_money": "passed"},
+    )
+    assert received.test_passed("test_format_money") is True
 
 
 def test_skipped_only_record_leaves_the_run_pending(

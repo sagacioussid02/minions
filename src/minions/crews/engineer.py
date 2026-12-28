@@ -766,17 +766,11 @@ def _after_merge_reader(
 
 
 def _evidence_revision(checks: list[WorkCheck], evidence: object) -> str:
-    """The order revision an evaluation was judged under: the checks
-    themselves, hashed — a changed check set is a different revision
-    and old lines never describe it."""
-    import hashlib
+    """The order revision an evaluation was judged under (see
+    ``test_evidence.order_revision``, shared with the sprint floor)."""
+    from minions.crews.test_evidence import order_revision
 
-    h = hashlib.sha256()
-    for c in checks:
-        h.update(f"{c.kind}:{c.arg}:{c.text}\n".encode())
-    digest = getattr(evidence, "tree_digest", None)
-    h.update(f"tree:{digest or ''}".encode())
-    return h.hexdigest()[:12]
+    return order_revision(checks, getattr(evidence, "tree_digest", None))
 
 
 def _reevaluate_work_order_checks(
@@ -789,9 +783,10 @@ def _reevaluate_work_order_checks(
 ) -> list[CheckResult] | None:
     """Re-evaluate ``checks`` against the final tree, with test evidence.
 
-    None when the tree cannot be read or the evaluation itself breaks
-    — the caller then keeps the claim gate's recorded lines. A broken
-    re-evaluation is never a pass and never a crash.
+    None when the tree cannot be read or the evaluation itself breaks;
+    the caller then records every check as unknown (repair A: the claim
+    gate's earlier lines are never reused). A broken re-evaluation is
+    never a pass and never a crash.
 
     Evidence is bound to the exact tree it was captured from (Dot #747
     point 4): when the evidence carries a tree digest and the file set
@@ -804,10 +799,13 @@ def _reevaluate_work_order_checks(
     from minions.crews.work_order_checks import CheckResult, evaluate_work_order_checks
 
     try:
-        read_file, file_list = _after_merge_reader(github, files, branch)
-        ev = evidence
         expected_digest = getattr(evidence, "tree_digest", None)
         tested_sha = getattr(evidence, "tested_sha", None)
+        # Repair A (Dot, Dec 28): the tree is read at the exact SHA the
+        # evidence was captured on, never at the moving branch: a branch
+        # that moved since preflight would describe a different tree.
+        read_file, file_list = _after_merge_reader(github, files, tested_sha or branch)
+        ev = evidence
         if expected_digest:
             actual = tree_digest_for([(f.path, f.content) for f in files], tested_sha=tested_sha)
             if actual != expected_digest:
@@ -855,6 +853,7 @@ def _make_head_test_runner(
     decision: Decision,
     allowed_files: list[FilePatch],
     target_branch: str | None,
+    pin_sha: str | None = None,
 ) -> Callable[[], Any] | None:
     """The scoped reporter run on the FINAL tree, or None.
 
@@ -888,11 +887,20 @@ def _make_head_test_runner(
         from minions.preflight.runner import _apply_patches, _populate_scratch, _run_step
         from minions.working_tree import resolve_working_tree
 
+        if not pin_sha:
+            # Repair A: receipts are bound to the exact tested SHA; with
+            # none there is nothing to pin the run to, so no run.
+            return None
         try:
             cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
-            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
+            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=pin_sha)
         except Exception:  # noqa: BLE001 — no tree, no run
             logger.warning("head-test runner: could not resolve tree", exc_info=True)
+            return None
+        if not _checkout_is(repo_clone, pin_sha):
+            # The checkout is not the SHA the evidence will be bound to
+            # (a moved branch, a failed fetch): its receipts prove nothing.
+            logger.warning("head-test runner: checkout is not %s", pin_sha)
             return None
         try:
             profile = derive_profile(
@@ -955,6 +963,27 @@ def _make_head_test_runner(
     return run
 
 
+def _checkout_is(root: Any, sha: str) -> bool:
+    """Whether the working tree at ``root`` is checked out at ``sha``."""
+    import subprocess
+
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001 — unreadable is not the pinned SHA
+        return False
+    return bool(head) and head == sha
+
+
+_SELECTOR_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
+_INTERPRETERS = frozenset({"python", "python3", "node", "bun", "deno"})
+
+
 def _test_command_filtered(command: str | None) -> bool:
     """True when a test command selects a subset (``-k``, ``--deselect``,
     a scoped ``go test -run``): its green result is not the full suite."""
@@ -962,6 +991,22 @@ def _test_command_filtered(command: str | None) -> bool:
         return True
     if " -k " in f" {command} " or "--deselect" in command or " -k=" in command:
         return True
+    # Repair A: a positional selection of a test file or a
+    # ``file::test`` node id runs a subset too. A directory (``tests``,
+    # ``./...``) may be the whole suite and is left to the inventory
+    # check below.
+    parts = command.split()
+    args = parts[1:]
+    if parts and parts[0].rsplit("/", 1)[-1] in _INTERPRETERS:
+        # ``python manage.py test``: the first positional is the script.
+        positional = [i for i, t in enumerate(args) if not t.startswith("-")]
+        if positional and args[positional[0] - 1 : positional[0]] != ["-m"]:
+            args = args[: positional[0]] + args[positional[0] + 1 :]
+    for tok in args:
+        if tok.startswith("-"):
+            continue
+        if "::" in tok or tok.endswith(_SELECTOR_SUFFIXES):
+            return True
     if "-run" in command and "-run ./" not in command and "-run=./" not in command:
         # A named -run pattern scopes go tests; ``go test ./...`` has none.
         import re as _re
@@ -1037,13 +1082,21 @@ def _capture_head_test_evidence(
     # receipts exist, and they cover the suite counts that step
     # reported (when counts were recorded).
     collected = len(passed | failed | errored | skipped)
+    executed = len(passed | failed | errored)
     counts = preflight_state.get("suite_counts_head")
     counts_total = getattr(counts, "total", None)
+    # Repair A (Dot, Dec 28): complete only when the step was the whole
+    # unfiltered suite, its receipts EXECUTED at least one test (an
+    # all-skipped run proves nothing), and the step's own recorded
+    # inventory is known and covered. No inventory is unknown, not
+    # complete.
     base_coverage_complete = bool(
         receipts
         and suite_passed is not None
         and not _test_command_filtered(command)
-        and (counts_total is None or collected >= int(counts_total))
+        and executed > 0
+        and counts_total is not None
+        and collected >= int(counts_total)
     )
 
     # Which named tests still need a verdict?
@@ -1070,6 +1123,7 @@ def _capture_head_test_evidence(
                 decision=decision,
                 allowed_files=allowed_files,
                 target_branch=target_branch,
+                pin_sha=tested_sha,
             )
         if runner is not None:
             with suppress(Exception):
@@ -2493,9 +2547,17 @@ def run_engineer_crew(
                 checks=order_checks,
                 evidence=evidence,
             )
-            if final_results is not None:
-                wo_check_results = [r.render() for r in final_results]
-                output.work_order_check_results = wo_check_results
+            if final_results is None:
+                # Repair A: never fall back to the claim gate's lines,
+                # which describe the pre-correction file set.
+                from minions.crews.work_order_checks import CheckResult
+
+                final_results = [
+                    CheckResult(c, "unknown", "re-evaluation could not run; not reusing gate lines")
+                    for c in order_checks
+                ]
+            wo_check_results = [r.render() for r in final_results]
+            output.work_order_check_results = wo_check_results
 
     # Public-API guard (#427): the final change set's exported surface
     # is compared against the base before anything is pushed. A removal

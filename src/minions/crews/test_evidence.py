@@ -37,8 +37,11 @@ for that named check.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
 
 
 def tree_digest_for(files: Iterable[tuple[str, str]], *, tested_sha: str | None) -> str:
@@ -119,4 +122,64 @@ class HeadTestEvidence:
         return True
 
 
-__all__ = ["HeadTestEvidence", "tree_digest_for"]
+def order_revision(checks: Sequence[Any], tree_digest: str | None) -> str:
+    """The order revision an evaluation was judged under: the checks
+    themselves plus the tree digest the evidence describes, hashed. A
+    changed check set, or receipts for another tree, is a different
+    revision, and lines recorded under the old one never describe it.
+
+    The one definition, shared by the producer (the engineer run) and
+    the consumer (the sprint floor), so both bind the same way."""
+    from minions.models.sprint_plan import WorkCheck
+
+    h = hashlib.sha256()
+    for c in checks:
+        if isinstance(c, dict):
+            # The floor reads raw payload dicts; normalize them exactly as
+            # the producer's WorkCheck does (aliases, "" defaults), so a
+            # dict and its WorkCheck hash the same.
+            try:
+                c = WorkCheck.model_validate(c)
+            except Exception:  # noqa: BLE001 — an unreadable check hashes as written
+                c = SimpleNamespace(kind=c.get("kind"), arg=c.get("arg"), text=c.get("text"))
+        kind = getattr(c, "kind", None) or ""
+        arg = getattr(c, "arg", None) or ""
+        text = getattr(c, "text", None) or ""
+        h.update(f"{kind}:{arg}:{text}\n".encode())
+    h.update(f"tree:{tree_digest or ''}".encode())
+    return h.hexdigest()[:12]
+
+
+_ANNOTATION = re.compile(r"\[evidence tested_sha=(\S+) tree=(\S+) rev=(\S+)\]")
+
+
+@dataclass(frozen=True)
+class EvidenceBinding:
+    """The binding a recorded test-check line was judged under."""
+
+    tested_sha: str | None
+    tree_digest: str | None
+    revision: str
+
+
+def parse_evidence_annotation(line: str) -> EvidenceBinding | None:
+    """The ``[evidence tested_sha=… tree=… rev=…]`` stamp on a recorded
+    test-check line, or None when the line carries none."""
+    m = _ANNOTATION.search(line)
+    if m is None:
+        return None
+    sha, tree, rev = m.groups()
+    return EvidenceBinding(
+        tested_sha=None if sha == "none" else sha,
+        tree_digest=None if tree == "none" else tree,
+        revision=rev,
+    )
+
+
+__all__ = [
+    "EvidenceBinding",
+    "HeadTestEvidence",
+    "order_revision",
+    "parse_evidence_annotation",
+    "tree_digest_for",
+]

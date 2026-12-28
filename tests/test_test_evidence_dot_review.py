@@ -189,6 +189,8 @@ def test_dot2_lint_success_with_tests_in_progress_is_no_record() -> None:
 
 
 def test_dot2_explicit_named_successful_run_counts() -> None:
+    # Repair A (Dot, Dec 28): a check run's TITLE is not a receipt that
+    # the test was collected and passed. Only a per-test receipt counts.
     ev = MainTestEvidence(
         [
             {"name": "tests + lint + types", "status": "completed", "conclusion": "success"},
@@ -198,7 +200,14 @@ def test_dot2_explicit_named_successful_run_counts() -> None:
         files=[],
     )
     assert ev.base_tests_passed() is True
-    assert ev.test_passed("test_format_money") is True
+    assert ev.test_passed("test_format_money") is None
+    received = MainTestEvidence(
+        [{"name": "tests", "status": "completed", "conclusion": "success"}],
+        read_file=lambda _p: None,
+        files=[],
+        test_receipts={"test_format_money": "passed"},
+    )
+    assert received.test_passed("test_format_money") is True
 
 
 def test_dot2_definition_plus_green_suite_is_not_named_execution() -> None:
@@ -334,7 +343,7 @@ def _run(
 ) -> EngineerRunRecord:
     now = merged_at or datetime.now(tz=UTC)
     return EngineerRunRecord(
-        decision_id=str(uuid4()),
+        decision_id=str(task.decision_id),
         task_id=str(task.id),
         project=project,
         tenant_id=tenant_id,
@@ -572,7 +581,8 @@ def test_dot5_tenant_review_sweep_invokes_post_merge_check(tmp_path, monkeypatch
         tenant_id=TENANT,
         task_store=_TaskStore([task]),  # type: ignore[arg-type]
     )
-    assert runs_store.runs[run.decision_id].work_order_checked_key == f"{MERGE_SHA}:pass"
+    key = runs_store.runs[run.decision_id].work_order_checked_key or ""
+    assert key.startswith(f"{MERGE_SHA}:") and key.endswith(":pass")
     assert any(o.status == "passed" for o in getattr(report, "work_order_outcomes", []))
 
 

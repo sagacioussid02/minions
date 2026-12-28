@@ -162,12 +162,36 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
     if len(lines) < len(checks):
         return None
     statuses = []
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _CHECK_LINE.search(line)
         if m is None:
             return None
-        statuses.append(m.group(1))
+        status = m.group(1)
+        check = checks[i] if i < len(checks) else None
+        if status == "pass" and _is_test_check(check) and not _bound_to_order(line, checks, run):
+            # Repair A (Dot, Dec 28): a test-check pass counts only when
+            # its line is bound to the run's tested SHA, a tree digest
+            # and THIS order's revision. Anything else reads unknown.
+            status = "unknown"
+        statuses.append(status)
     return all(s == "pass" for s in statuses)
+
+
+def _is_test_check(check: object) -> bool:
+    kind = check.get("kind") if isinstance(check, dict) else getattr(check, "kind", None)
+    return bool(kind in ("test_passes", "base_tests_pass"))
+
+
+def _bound_to_order(line: str, checks: list[Any], run: Any) -> bool:
+    from minions.crews.test_evidence import order_revision, parse_evidence_annotation
+
+    binding = parse_evidence_annotation(line)
+    if binding is None or not binding.tested_sha or not binding.tree_digest:
+        return False
+    run_sha = getattr(run, "tested_sha", None)
+    if run_sha and run_sha != binding.tested_sha:
+        return False
+    return binding.revision == order_revision(checks, binding.tree_digest)
 
 
 def work_order_post_merge_failed(run: Any | None) -> bool:

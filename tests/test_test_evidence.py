@@ -16,6 +16,7 @@ test-carrying order recorded unknown and could not count at close
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from minions.crews.base_test_check import BaseRun
@@ -210,6 +211,9 @@ def test_reevaluation_uses_preflight_step_receipts() -> None:
     ev = _capture(
         preflight_state={
             "tested_sha": "basesha",
+            # Repair A: the step's own inventory must be known for the
+            # base check to be complete.
+            "suite_counts_head": SimpleNamespace(total=2),
             "steps": [
                 {
                     "step": "test",
