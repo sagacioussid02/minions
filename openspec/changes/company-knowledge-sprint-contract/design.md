@@ -2,187 +2,368 @@
 
 Read with `beta-project-intelligence` (#724 draft), whose records, collectors,
 versioning, rubric and query merged in #733–#741. This change turns them on for
-every project and adds the retro, the sprint contract and outcome contracts.
+an opted-in cohort of projects and adds the retro, the sprint contract and
+outcome contracts. Revision 2 folds in Dot's holds on #753 (two reviews) and
+the spec-level findings from the probes on #754, #756 and #757.
 
-## K-1. Identity: every project, not only enrolled ones
+## K-0. Cohort, switches and rollback
+
+Two settings, both read at every entry point and again inside the commit
+transaction:
+
+- `MINIONS_INTELLIGENCE_COHORT`: a comma list of `<tenant uuid>:<project uuid>`
+  keys. Unset, empty, or any malformed entry means no project is in the cohort.
+  A malformed list is reported and never partly applied. No wildcard in this
+  change.
+- `MINIONS_INTELLIGENCE_REFRESH`: `off` stops every refresh and every planning
+  read, cohort or not. It is the kill switch.
+
+A project is *enabled* only when it is in the cohort and the switch is not
+`off`. A disabled project gets no refresh and no read, and plans exactly as
+before this change. Only the plan's `knowledge` field is cleared (K-3).
+
+Changing either setting is a settings change. The owner makes it, or Muse on
+his recorded word. Sidd's Dec 28 yes covers turning on a named cohort after
+this spec is green.
+
+## K-1. Identity, scope and Beta
 
 Intelligence records key on `(tenant_id, project_id, generation)`.
-`tenant_projects` already carries `project_id` (uuid) and `current_generation`
-for every tenant project, legacy included, so a legacy project gets a baseline
-through `startup.identity.ProjectRef` with no new column.
+`tenant_projects` carries `project_id` and `current_generation` for every
+project, so a legacy project resolves through `ProjectRef` with no new column.
 
-- `startup_mode` and enrollment are untouched. A legacy project's baseline is a
-  read model; it does not start Beta, Alpha or a Sprint 0.
-- A legacy project's first baseline is written with `insert_version` and
-  `promote(expected_baseline_id=None)`, **without** `commit_first_baseline`.
-  That function also writes the 0045 starting snapshot, which weekly planning
-  already writes for legacy projects; writing it twice would make two
-  snapshots disagree.
-- Local JSON mode with no tenant uuid records `refresh skipped: no project
-  identity` and plans exactly as today.
+- **Legacy projects** (`startup_mode = legacy`) may be refreshed when enabled.
+  The first legacy baseline is written by the refresh path (K-2), never by
+  `commit_first_baseline`. That function also writes the 0045 starting
+  snapshot, which weekly planning already writes for legacy projects.
+- **Enrolled projects** (`startup_mode = beta`): the first baseline is Beta's,
+  written atomically with its starting snapshot by `commit_first_baseline`
+  (#724). Refresh skips an enrolled project, with the reason recorded, until
+  that first baseline exists for the current generation. It never writes v1
+  for an enrolled project and never starts Alpha.
+- **Generation.** Every read and write names the generation. A current read
+  (planning, every consumer) uses the project's `current_generation` and
+  refuses a baseline of another generation. A historical read is an explicit,
+  separate call. If the generation changes while a refresh runs, that refresh
+  fails closed (K-2 fence).
+- **No identity** (local JSON mode without tenant uuids): disabled, with the
+  reason recorded.
 
-## K-2. Refresh: deterministic, idempotent, on the existing queue
+## K-2. Refresh: transactional, fenced, receipted
 
-One function, `intelligence.refresh.refresh(ref, *, reason)`, used by every
-trigger:
+### One write path
 
-1. Resolve the default-branch head SHA of the project's checkout (the clone
-   `working_tree` already keeps).
-2. Read GitHub inputs (check runs on that SHA, deployments, open issues and
-   PRs) with the existing GitHub client; a read that fails is `None`, which
-   the collectors record as a gap, never as "absent".
-3. Read owner inputs (approved direction and roster) from their stores.
-4. `collect_all` → `source_revisions` → `next_version` (fingerprint skip:
-   unchanged inputs write nothing) → `score_version` → `insert_version` →
-   `promote(expected_baseline_id=<current at step 1>)`.
-5. A lost promotion race is a recorded no-op, not an error. The newer version
-   stays current.
+`refresh(ref, reason)` for an enabled project:
 
-Triggers, all on jobs that already exist, so the `jobs.kind` CHECK
-constraint (which lists every kind) is not altered:
+1. **Eligibility first**, before any clone or API call. The project must be
+   enabled, its identity must resolve, the enrolled rule (K-1) must hold, and
+   no refresh of the same scope may be in flight. An advisory lock per
+   `(tenant, project, generation)` is held only for the commit. An in-flight
+   receipt with a lease covers the collection.
+2. **Authorized inputs.**
+   - The checkout comes from a working tree keyed by tenant, project id and
+     generation, cloned with the tenant's installation grant. The remote URL
+     must equal the manifest's repo. A private repo with no grant is a gap
+     ("no access"). There is no public or operator-token fallback for a
+     tenant project.
+   - The GitHub client must be for the manifest's repo; any other client is
+     refused before a read.
+   - The default branch head is resolved from the remote (`observed_sha`), and
+     the snapshot is read from Git objects at that SHA.
+3. **Collect** with the existing deterministic collectors, under a total
+   wall-clock deadline as well as the per-file timeouts. A collector that does
+   not finish in time is a gap.
+4. **Fingerprint** the evidence content (below). Unchanged content writes no
+   version and records an `unchanged` receipt.
+5. **Commit**, in one transaction:
+   - take the scope's advisory lock;
+   - re-check that the project is enabled and that its generation and repo are
+     unchanged; any change fails closed;
+   - if the current baseline was promoted after this collection started,
+     discard this one as `superseded`, so a delayed worker never regresses the
+     current SHA;
+   - set version = max stored version for the scope + 1, not current + 1, so
+     an interrupted or unpromoted version never blocks the next one;
+   - insert the version and promote it with compare-and-set on the current
+     pointer;
+   - write the receipt.
+   A baseline whose disposition is `failed` is never inserted; its receipt
+   says why.
 
-- **after new merges**: the `progress_summary` job, which the scheduler
-  already queues for a project when a merge is newer than its summary (at most
-  every 6 hours), refreshes the baseline from the merged head after writing its
-  summary. A refresh failure is one line in that job's summary, never the job's
-  failure;
-- **before planning**, inline, when the current baseline's `repo_sha` is not
-  the head planning is about to read (K-3). Bounded by a timeout; on failure
-  planning continues with the previous pin, or with none, and says so. Planning
-  runs on every project's cadence, so this is also the daily backstop for
-  changes that arrive without a merge (issues, checks, direction).
+The JSON backend (dev only) does the same steps under one file lock, insert and
+promote together, so no orphan is left. Any other backend without that
+guarantee refuses to write.
 
-A dedicated `intelligence_refresh` job kind would need an `ALTER` of the
-existing `jobs_kind_check` constraint. That is a change to an existing table,
-so it is not in this change; it can be proposed later with the owner if the
-two triggers above prove too coarse.
+### Outcomes, distinguished
 
-Cost: no model calls. Bounds are the collectors' own (`MAX_FILES`,
-`MAX_READ_BYTES`, Git timeouts). Writes go only to the additive
-`project_intelligence_*` tables from #733.
+- `written`.
+- `unchanged`.
+- `superseded`: a newer version won.
+- `skipped`, with a reason code: disabled, no identity, enrolled before Beta,
+  no access, or in flight.
+- `failed`, with a reason code: deadline, collector or storage.
 
-Kill switch: `MINIONS_INTELLIGENCE_REFRESH=off` stops every trigger and leaves
-planning as it was. Unset means on, because refresh spends nothing, writes only
-its own tables and changes no decision. **This default needs the owner's
-confirmation before the first production run**, since it is new production
-data.
+An integrity or foreign-key error is `failed`, never reported as a lost race.
+Every message that leaves the refresh (receipt, job outcome, log, plan stamp)
+passes through the existing `jobs.redact.redact` and is bounded in length, so a
+token or database URL in an exception is never stored.
 
-## K-3. Planning reads one pinned baseline
+### Fingerprint
 
-Weekly planning, at run start and after the inline refresh:
+A digest of the canonical evidence content:
 
-- `pin()` the current baseline; the decision payload records
-  `knowledge: {baseline_id, version, repo_sha}`. At close the payload also
-  records `drift()`, so HQ can show "planned from v3, v5 is now current".
-- The PO and manager prompts get a "What we know about <project>" section built
-  from `query(role=…)`: up to 20 role-ranked items with risks first, each with
-  its fact id and citation, plus gaps and withheld counts. Restricted facts are
-  never rendered (query already withholds them).
-- A plan item gains an optional, additive `evidence_facts: list[str]`.
-- Citations are validated with `query(fact_ids=…)` against the **pinned**
-  baseline. A foreign or stale id (another project, tenant or version) is
-  recorded on the decision as `rejected citation <id>` and dropped from the
-  item. It never borrows a fact from another baseline.
-- **Shadow first.** In this change an uncited item is still planned. The
-  decision records citation coverage (cited items, rejected ids). Making
-  citations a planning gate changes how sprints are planned and approved, so it
-  waits for the owner's yes and its own PR.
+- every fact's domain, subject, value, classification, kind, evidence type,
+  source, locator (including issue and PR numbers), digest and sensitivity;
+- each collector's read flag, gap and bounds;
+- stable source revisions: the analyzed SHA, the approved direction's id and
+  version, and a content hash of the configured roster.
 
-The existing inputs (repo profile, project summary, dossier, learning note)
-stay. Removing any of them is out of scope.
+Wall-clock values are left out: observation times and the time GitHub was read.
+Ordering is canonical, so the same evidence always fingerprints the same.
+"Same counts" is not "same input": issue #3 closing and #4 opening changes the
+fingerprint.
 
-## K-4. Retro: lessons from receipts
+### Refresh receipts
 
-At terminal sprint close (the existing `learning/sprint_close.py` path):
+One new additive table, `project_intelligence_refresh_receipts`, with RLS and
+grants like the other intelligence tables. Its columns: tenant, project,
+generation, reason, requested_sha, observed_sha, outcome, reason code, redacted
+message, started_at, finished_at, baseline_id and lease. It is the freshness
+record: when the project was last refreshed, from what, and with what result.
+It is independent of any other job's watermark.
 
-- Gather the sprint's receipts: engineer runs and their end states and reasons,
-  merge receipts (PR number and merge SHA from GitHub), reverts, preflight
-  failures by step, the floor verdict, and the owner's thumbs and look-into on
-  the sprint review question.
-- Group them by role and cause with **deterministic rules** (for example
-  "two orders ended blocked at preflight step `npm test`", "the owner marked
-  'look into' on the README order"). Each group becomes a lesson candidate with
-  its source ids. A model may later word a lesson, but it never adds a source
-  or a claim; model prose is never stored as a fact.
-- Keep at most five lessons per role per sprint, ranked by impact (owner
-  feedback, then reverts and blocks, then repeats).
-- Write them to `agent_learning` with the sources, and mark the event rows they
-  summarize as superseded by the lesson. Raw rows stay; history is kept.
-- Write a retro ritual record that lists what merged (by merge receipt), what
-  was blocked and why, the owner's feedback, and the lessons. Every line points
-  at a receipt.
+### Triggers (no new job kind)
 
-Open design check before building: whether `agile_rituals` or `agent_learning`
-has a database CHECK constraint on ritual kind or source type. If adding `retro`
-needs an `ALTER` on an existing table, that PR goes to the owner first.
+The `jobs.kind` CHECK constraint lists every kind, so this change adds none.
 
-## K-5. Lessons are used, or they decay
+- **Catch-up on an existing per-tenant tick.** The `proposal_check` job already
+  runs for every tenant every 6 hours. After its own work, and without affecting
+  its outcome, it refreshes that tenant's enabled projects that are due, at
+  most a fixed number per visit and within a total time budget. A project is
+  due when any of these holds:
+  - it has no current baseline;
+  - its last `written` or `unchanged` receipt is older than 24 hours;
+  - the remote default head differs from the current baseline's SHA;
+  - its last attempt failed and the backoff has passed.
+  This is the daily backstop, including for projects with no merges, and it is
+  the retry path for any failed refresh.
+- **Before planning**, inline and bounded (K-3).
+- `progress_summary` is not used. Its watermark would hide a failed refresh,
+  and its job can make a paid model call.
 
-- `learning_note_for` stamps `last_used_at` on every lesson it returns
-  (the store's `mark_used` exists and is never called today).
-- A plan item may cite a lesson in an additive `evidence_lessons` field. A
-  lesson cited by a later item counts as applied.
-- A lesson not read by any plan for three closed sprints is superseded with the
-  reason `decayed`. One cited and applied stays.
-- HQ and the retro show lessons written, read and applied per sprint.
+No trigger ever causes a model call. The freshness promise for an enabled
+project, while its tenant's worker is running: within about 6 hours of a merge
+or a same-SHA source change, and at least daily.
+
+### Check evidence (collector fix)
+
+- `checks_on_revision` counts only runs whose `head_sha` equals the analyzed
+  SHA. The client keeps each run's `head_sha`. A run without one is `unknown`
+  and never matches.
+- Skipped and neutral runs are not passes.
+- States: `passed` (at least one completed run, all success), `failed`,
+  `pending`, `skipped_only`, `none` and `unknown`.
+- The fact's name says what it is: checks observed on this revision, not a
+  verification of the project.
+
+## K-3. Planning reads one pinned baseline (first consumer, shadow)
+
+For an enabled project, weekly planning:
+
+1. Runs the inline refresh only if eligible (K-2 step 1), within a total
+   deadline short enough not to delay an hourly sprint. On timeout or failure
+   it goes on with the previous pin, or with none.
+2. Re-resolves identity and pins the current baseline of the current
+   generation. The `KnowledgeContext` carries tenant id, project id,
+   generation, baseline id, version and repo SHA. `run_planning_crew` refuses a
+   context whose tenant or project does not match the manifest being planned,
+   and records the mismatch.
+3. Shows the crew a bounded "What we know" section: at most 20 facts from
+   `query(role)`, risks first. Each line gives:
+   - the fact id, domain and subject;
+   - its classification and kind (observed or source statement);
+   - its citation and freshness;
+   - a label for a stale, contested, inferred or unknown fact.
+   Fact values are quoted as data from the project, never as instructions.
+4. Records `presented_fact_ids`: exactly the ids shown.
+
+After planning, `stamp_knowledge` runs on every plan, enabled or not:
+
+- **Disabled or no context:** the plan's `knowledge` is cleared to
+  `{"enabled": false}` or to `{"missing": "<reason code>"}`, and every order's
+  `evidence_facts` is emptied. Whatever the model wrote there is dropped.
+- **Enabled:** every order, including nested `subtasks`, keeps only cited ids
+  that were presented. Any other id is dropped and recorded as rejected. A
+  parent and its subtask each count once.
+- The stamp is the server's. It records:
+  - the baseline id, version, generation and repo SHA;
+  - the refresh outcome and the last successful refresh time;
+  - the default head planning saw;
+  - the number of orders, of orders with a usable citation, and of orders
+    citing only stale, contested or unknown facts;
+  - rejected ids.
+  Model-supplied `knowledge` is never kept.
+
+Citations are recorded, not required. An uncited order is planned and approval
+is unchanged.
+
+**Drift** (a newer version promoted after the pin) is recorded at the terminal
+close receipt (K-4), not at an earlier visit.
+
+### Other consumers (named, not claimed)
+
+This change wires the planner only. Each of these is its own task, with the same
+pin and scope rules and its own tests:
+
+- refinement and work orders, which carry the pin and `evidence_facts` on each
+  order;
+- engineer and review context;
+- initiative proposals;
+- HQ, showing the pinned and the latest version;
+- the crew room (#752);
+- Alpha and the goal meeting (#724).
+
+## K-4. Retro at the terminal close receipt
+
+The retro is written by the existing terminal close path
+(`scheduled/sprint_close.py`, at the terminal receipt), idempotently per
+`(tenant, project, generation, decision, window)`. It does not use
+`write_sprint_close_learnings`' current call site in `execute_approved`.
+
+- Inputs are the receipts the terminal receipt already binds:
+  - engineer runs and their end states and reasons;
+  - merge receipts (PR number and merge SHA);
+  - reverts;
+  - preflight failures by step;
+  - the floor and lead records;
+  - the owner's sprint review answer, if it exists at close.
+- Deterministic rules group the receipts by seat and cause into at most five
+  lesson candidates per seat. Each candidate carries its receipt ids. A
+  candidate without a receipt is not written. A model may word a lesson later
+  but never adds a source or a claim.
+- The retro record is frozen. An owner answer that arrives after close, a late
+  fulfillment, or a correction is appended as an addendum linked to the retro,
+  and may write or supersede a lesson. The frozen record is never rewritten.
+
+## K-5. Lesson state
+
+Lessons are scoped by tenant, project id, generation, seat and lesson version,
+and updated atomically. A lesson from one project never reaches another
+project's prompt, even with the same name.
+
+- **presented:** shown in a prompt, stamped with the run and decision.
+- **cited:** named by an order's `evidence_lessons`.
+- **applied:** an approved order that cites the lesson changed what was done,
+  shown by its acceptance criterion or check. Recorded when that order's
+  outcome is known.
+- **verified:** the change met its check: the repeat defect did not recur, or
+  the owner's feedback was answered.
+
+Being presented is not use, and a citation is not application. A lesson that
+has not been presented for three closed sprints decays (superseded with reason
+`decayed`). Owner-stated constraints and safety lessons never decay. Event rows
+that a lesson summarizes are marked superseded by it. They are never deleted.
 
 ## K-6. Sprint contract (shadow)
 
-The plan answers each category: feature, fix, devops, infra/cost, docs,
-security. For each one there is at least one item, or an N/A with a reason that
-cites a fact id or the owner's direction.
+### Floor convergence (Muse, Dec 28, recorded)
 
-- An N/A with no cited reason, a rename-only or duplicate item, or a category
-  answered by filler is reported on the decision as a contract gap.
-- **Feature flags:** a user-facing feature declares a rollout contract (K-7)
-  where the baseline shows an existing flag mechanism. The devops collector
-  gains a deterministic `flag_mechanism` fact (known libraries and config
-  files). With none, the plan records "no flag mechanism" for the owner (open
-  question 2).
-- **Cost:** an infra/cost item cites measured evidence only: CI run durations
-  from check runs, workflows without dependency caching, build artifact size
-  where a build receipt exists, declared dependencies never imported (marked
-  inferred). It states no savings figure unless K-7 measures one (open
-  question 1).
-- **Merged is not released.** A merged item behind a flag shows as "merged,
-  off" until a deploy or flag receipt shows it on.
-- **Shadow only.** The contract gaps are shown on the decision and in the
-  sprint review. They do not block approval or change the floor. The decision
-  also records the capacity-based target the floor would have used, so a later,
-  owner-approved change can be argued from data. The small-repo cap and floor
-  stay as they are.
+- The PO sets the sprint's **minimum meaningful units** from capacity and the
+  goal's mix.
+- A unit is one outcome with its own acceptance criterion. Two PRs for one
+  outcome count once.
+- Renames and duplicates count zero. A legitimate test-only change counts when
+  it carries an assurance contract (K-7).
+- The floor is never zero, is frozen at approval, and is never lowered during
+  the sprint.
+- Misses carry forward, named. They don't block the next sprint.
+- "Half the plan" is rejected, because splitting games it.
 
-## K-7. Typed outcome contracts
+In this change the target and its basis are recorded on the decision at approval
+and reported at close beside the live floor. The live floor is unchanged until
+task 8, with the owner's yes.
 
-Additive `WorkCheckKind` values, used only when an item declares them; the
-existing four kinds are unchanged.
+### Category mix
 
-- `behavior`: a named test that the #747 head-test evidence shows failing on
-  the base and passing on the head. Only for behavioral changes; a docs or infra
-  item never needs one, and a test written to fail on purpose earns nothing.
-- `rollout`: a flag key exists, defaults off, and tests pass in both states.
-  Result: "merged, off" until a release receipt.
-- `finops`: a metric from an allow-list (`ci_duration_s`, `artifact_bytes`)
-  with a base receipt and a head receipt from deterministic sources. Without
-  both receipts the result is `unknown`, never pass.
+The plan answers each of:
 
-No model-generated command is ever run as a check.
+- feature (1–2);
+- fix (2–3);
+- devops;
+- applicable infra or cost;
+- docs;
+- security: high or critical findings either resolved or explicitly
+  outstanding.
+
+Each answer is an item, or an N/A backed by evidence: a cited fact or the
+owner's direction.
+
+- "N/A" is distinct from "could not read" and from "outstanding". A stale,
+  contested, inferred or unknown fact cannot back an N/A.
+- A feature uses an existing flag mechanism where the baseline shows one
+  (open question 2).
+- Cost items rest on measured repo or CI evidence and claim no savings without
+  K-7 receipts (open question 1).
+- Merged, released, held and late are shown as separate states.
+- Gaps are reported on the decision and the sprint review. They don't block
+  approval.
+
+## K-7. Outcome contracts (after the #747 repair)
+
+Additive `WorkCheckKind` values, used only when an order declares them:
+
+- **behavior:**
+  - two runs, on the base SHA and on the candidate tree, each recorded with the
+    full test id, the command, the runner revision, and the exact SHA and tree
+    digest;
+  - the base run must fail on an assertion. Import errors, errors and
+    environment failures don't count;
+  - the candidate run must pass;
+  - a deliberately weakened test fails the check.
+- **assurance**, for legitimate test-only work: new or strengthened tests of a
+  named behavior that pass on base and candidate, with the coverage named. The
+  base doesn't have to fail here.
+- **rollout:**
+  - a flag exists and defaults off;
+  - tests cover the on and off behavior;
+  - a rollback or expiry is named;
+  - the result is "merged, off". "Released" needs the merged build and an
+    authorized receipt of the flag's state for the target environment. A
+    deploy alone, or the key alone, is not enough.
+- **finops:** two comparable receipts, with the same workload, runner,
+  measurement window and unit, and a stated direction and target. Without both
+  the result is `unmeasured`. A missing cache or unused dependency found by
+  inference is a proposal, never a saving. Estimated and realized savings are
+  separate.
+
+No model-generated command ever runs as a check.
 
 ## Failure behavior
 
-Every new gate fails visibly and narrowly. An unreadable source is a gap. A
-refresh failure plans with the previous pin. A rejected citation drops that
-citation only. A contract gap is a report, not a block. Hard stops stay where
-they are today: spend, tenant isolation and destructive actions.
+Every new gate fails visibly and narrowly:
 
-## Measures
+- an unreadable source is a gap;
+- a refresh failure plans with the previous pin and says so;
+- a rejected citation drops that citation only;
+- a contract gap is a report, not a block.
 
-On go-tally and ts-tally for two sprints after K-3 ships:
+Hard stops stay where they are: spend, tenant isolation and destructive actions.
 
-- items with at least one valid citation, and rejected citations;
-- planned-from version and drift at close;
-- lessons written, read and applied;
-- contract gaps per category;
-- owner thumbs on the sprint review.
+## Acceptance (separate from spec green)
 
-These are observations in shadow, not targets.
+Spec green unlocks implementation only. Live acceptance needs all of these:
+
+- a fresh onboarding through a real Alpha to S0 (#724);
+- two consecutive new meaningful sprints on a disposable realistic repo, and on
+  go-tally and ts-tally in the cohort, with:
+  - exact head and merge tests;
+  - reviewed, released, held and late shown separately;
+  - caps and consent intact;
+  - no manual recovery and no duplicate or no-op orders;
+  - a retro whose feedback is applied in the next sprint;
+- a comparison with a standalone strong model given the same repo snapshot,
+  model, time, budget and permissions, judged by blinded behavioral tests, with
+  owner minutes counted;
+- compatibility: projects outside the cohort behave exactly as before;
+- rollback (switch off) stops refresh and the read path without deleting
+  evidence or reopening earlier sprints.

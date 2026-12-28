@@ -1,49 +1,56 @@
 # Tasks: Company Knowledge + Sprint Contract
 
-One PR per task, each based on `main`, titles start with `knowledge <n>:`.
-Each PR is held for Dot's probes on its current head and Muse's verification
-before merge. Enrollment, consent, caps, cadence, crons and settings stay as
-they are throughout.
+No implementation starts until this spec has the recorded 3-way green flag
+(Claude ready, Dot no open probes, Muse verified). One PR per task, based on
+`main`, titles start with `knowledge <n>:`. Each PR is held for Dot's probes on
+its current head and Muse's verification. Enrollment, consent, caps, cadence,
+crons and settings stay as they are; the cohort is changed only by the owner or
+Muse on his word.
 
-- [ ] **0. Spec.** This change. Low risk.
-- [ ] **1. Refresh function.** `intelligence/refresh.py`, legacy identity
-  (K-1), GitHub and owner inputs, conditional promotion, fingerprint skip, kill
-  switch; `minions intelligence refresh <project> [--no-dry-run]` and
-  `minions intelligence show <project>`. Tests: no-op, unreadable source, race,
-  switched off, legacy identity unchanged, JSON mode skip, cross-tenant
-  isolation. Medium risk: no production writes until task 2.
-- [ ] **2. Triggers in production.** Refresh after new merges on the existing
-  `progress_summary` job (no new job kind, no constraint change); the inline
-  refresh before planning lands with task 3. Needs the owner's confirmation of
-  the K-2 default before the first production run. Check: every onboarded
-  project with a merge has a current baseline and the tables are no longer
-  empty. Medium risk.
-- [ ] **3. Planner reads the pinned baseline (shadow).** Inline refresh before
-  planning, pin, the role-ranked prompt section, `evidence_facts`, citation
-  validation, `knowledge` on the decision, drift at close. Check: the next
-  go-tally plan cites baseline fact ids. Medium risk.
-- [ ] **4. Retro and lessons.** K-4; first check the ritual-kind and
-  source-type constraints; an `ALTER` on an existing table goes to the owner.
+Draft PRs #754, #756 and #757 were opened before this gate. They are frozen and
+will be rebuilt against this revision.
+
+- [ ] **0. Spec.** This change.
+- [ ] **1. Cohort, switch and refresh core.** K-0, K-1, K-2 write path:
+  eligibility first, scoped and authorized checkout and client, total deadline,
+  content fingerprint, one-transaction commit with fence and max-version
+  allocation, distinguished and redacted outcomes, JSON single-lock path,
+  receipts table (new additive migration), check-evidence collector fix.
+  CLI `minions intelligence refresh|show` (dry run by default, honest when
+  identity or access is unknown). Medium risk: no trigger yet.
+- [ ] **2. Catch-up on the proposal_check tick.** Due rule, per-visit budget,
+  backoff, no effect on proposal_check's outcome, no model call. Production runs
+  only for the cohort the owner sets after green. Medium risk.
+- [ ] **3. Planner, first consumer (shadow).** Bounded inline refresh, scoped
+  pin, labelled section with quoted values, presented ids, recursive citation
+  check, server stamp on every plan, refresh status in the stamp. Medium risk.
+- [ ] **4. Drift and retro at the terminal close receipt.** K-4. First check
+  the ritual-kind and source-type constraints; an `ALTER` on an existing table
+  goes to the owner. Medium risk.
+- [ ] **5. Lesson state.** K-5 scoped, atomic presented/cited/applied/verified,
+  decay rules. Medium risk.
+- [ ] **6. Sprint contract (shadow).** K-6 recorded target and basis, category
+  answers, evidence-backed N/A, merged/released/held/late. No gate. Medium risk.
+- [ ] **7. Outcome contracts.** K-7, after the #747 evidence repair (A) merges.
   Medium risk.
-- [ ] **5. Lesson use and decay.** K-5 stamps, `evidence_lessons`, decay, HQ
-  counts. Low risk.
-- [ ] **6. Sprint contract (shadow).** K-6 category answers, cited N/A,
-  `flag_mechanism` fact, measured-only cost items, merged vs released, recorded
-  capacity target. No gate. Medium risk.
-- [ ] **7. Outcome contracts.** K-7 check kinds on #747 evidence. Medium risk.
-- [ ] **8. Gates (owner's yes first).** Citations and the contract as planning
-  gates; any floor or cap change. High risk: these change how sprints are
-  planned and approved.
-- [ ] **9. Live acceptance.** Two consecutive new sprints planned from a pinned
-  baseline with cited orders and a retro whose lessons are read and applied, on
-  go-tally and ts-tally, and on a disposable realistic repo compared with a
-  strong model given the same repo, goal, budget and time (Dot's
-  differentiation test).
+- [ ] **8. Other consumers.** One task each: work orders, engineer and review
+  context, initiative, HQ, crew room (#752), Alpha and goal meeting (#724).
+- [ ] **9. Gates (owner's yes first).** Citations or the contract as planning
+  gates; any live floor or cap change. High risk.
+- [ ] **10. Live acceptance.** As in design.md "Acceptance". Separate from
+  spec green.
 
-## Negative fixtures every PR keeps green
+## Negative fixtures every implementation PR keeps green
 
-Duplicate or no-op refresh; stale pin across a mid-run refresh; foreign fact id;
-cross-tenant read; unreadable source recorded as a gap; lost worker mid-refresh
-re-runs idempotently; concurrent promotion; refresh switched off; owner-held
-sprint unchanged; unknown cost never shown as savings; rename-only item flagged;
-N/A without a reason flagged.
+Unset, empty, malformed cohort; kill switch on a cohort project; two refreshes
+racing; delayed worker after a newer SHA; interrupted unpromoted version;
+generation bump mid-refresh; integrity error reported as failed; token in an
+exception not stored; enrolled project before Beta; client for another repo;
+missing grant with no fallback; skipped-only and SHA-less check runs; same SHA
+with changed issues, PRs, direction or roster; unchanged content writes
+nothing; citation not presented; nested foreign citation; context for another
+project; forged model stamp; stale or contested citation; older generation
+refused; terminal visit twice; late owner answer; same project name in two
+tenants; two PRs one outcome; N/A on a stale fact; flagged merge not released;
+import-error base; single finops receipt. Every fixture is shown failing on the
+parent before it passes on the PR where that is possible.
