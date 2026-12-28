@@ -77,6 +77,8 @@ from minions.models.manifest import Manifest
 from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 from minions.sprints.window import effective_cadence_hours
+from minions.startup.authorize import StartupFacts
+from minions.startup.gate import scheduling_hold
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +183,11 @@ class ProjectInput:
     # False, which is exactly the pre-PR-C behavior.
     prior_close_verified: bool = False
     prior_owner_released: bool = False
+    # beta-startup-lifecycle S-2: the project's startup facts. None means the
+    # caller did not read them (callers that predate the gate), which keeps
+    # today's behaviour; the production loader always fills them, and a
+    # legacy project's facts answer Legacy, which also keeps today's behaviour.
+    startup: StartupFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +251,7 @@ EVER_PROPOSED_SQL = """
 """
 
 ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
+STARTUP_HOLD_PREFIX = "startup: "
 _FIRST_PLAN_EVIDENCE_RECHECK = "first_plan_evidence_recheck"
 _FIRST_PLAN_BRIEF_RECHECK = "first_plan_brief_recheck"
 _OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
@@ -474,6 +482,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             and finished_initial_analysis(store, p.tenant_id, p.project) is None
         ):
             blocker = ANALYSIS_WAITING_REASON
+        if blocker is None:
+            held = scheduling_hold("weekly_planning", p.startup)
+            if held is not None:
+                blocker = STARTUP_HOLD_PREFIX + held
         if blocker is not None:
             report.outcomes.append(
                 MaterializeOutcome(
@@ -499,6 +511,20 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 payload_updates=stamp,
             )
 
+        held = scheduling_hold("scrum", p.startup)
+        if held is not None:
+            # A deferred ritual does not advance its recurrence: nothing is
+            # enqueued and nothing finishes.
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SCRUM,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
+            continue
         cadence = timedelta(hours=effective_cadence(p)[1])
         due, _ = _ritual_due(store, p, JobKind.SCRUM, cadence)
         _ensure(
@@ -514,6 +540,8 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if p.sentry_repo is None:
+            continue
+        if scheduling_hold("safety_observation", p.startup) is not None:
             continue
         # One job per project. With a URL it probes every 10 min; without one
         # it looks for a deployment every 6 h (review of #263: a project that
@@ -539,6 +567,18 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if not p.initiative_opt_in or kill_switch_on():
+            continue
+        held = scheduling_hold("initiative", p.startup)
+        if held is not None:
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.INITIATIVE,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
             continue
         last = store.last_finished(p.tenant_id, JobKind.INITIATIVE, p.project)
         _ensure(
@@ -579,6 +619,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
         # analysis ever finished gets one, at once. A finished one (succeeded
         # or dead) is not repeated: its outcome is on its run.
         if p.has_dossier or p.created_at > now - DOSSIER_BACKSTOP_GRACE:
+            continue
+        # S-1: for an enrolled project the generic backstop is off; its
+        # analysis starts from the startup operation, not from a timer.
+        if p.startup is not None and p.startup.startup_mode == "beta":
             continue
         if store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
             continue
@@ -1339,6 +1383,34 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             prior_close_verified = {}
             prior_owner_released = {}
 
+    # beta-startup-lifecycle S-2: every project's startup facts. A legacy
+    # project answers from its row; a failed read holds every project's
+    # gated work with a visible reason rather than reading as legacy.
+    startup_facts: dict[tuple[Any, str], StartupFacts] = {}
+    startup_read_failed = False
+    try:
+        from minions.startup.gate import facts_by_project
+
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id, project, project_id, startup_mode, current_generation "
+                "FROM tenant_projects"
+            )
+            startup_facts = facts_by_project(cur, cur.fetchall())
+    except Exception:  # noqa: BLE001 - recorded on each project as a held read
+        logger.warning("startup facts unreadable; gated work is held", exc_info=True)
+        startup_read_failed = True
+
+    def _facts(tenant_id: Any, project: str) -> StartupFacts:
+        if startup_read_failed:
+            return StartupFacts(
+                startup_mode=None, current_generation=None, record=None, read_failed=True
+            )
+        return startup_facts.get(
+            (tenant_id, project),
+            StartupFacts(startup_mode=None, current_generation=None, record=None),
+        )
+
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
     store = settings_store
@@ -1383,6 +1455,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 prior_owner_released=prior_owner_released.get((tenant_id, name), False),
                 launch_brief_ready=has_saved_brief(raw),
                 close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
+                startup=_facts(tenant_id, project),
             )
         )
         if tenant_id not in tenant_ids:
