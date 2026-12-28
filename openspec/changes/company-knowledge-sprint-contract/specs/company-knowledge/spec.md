@@ -7,8 +7,8 @@ The system SHALL keep a versioned intelligence baseline for every tenant project
 
 #### Scenario: A merge lands on the default branch
 - **WHEN** a PR merges to a project's default branch
-- **THEN** one refresh job is queued for that project, generation and merge SHA
-- **AND** a second trigger for the same SHA queues nothing new
+- **THEN** the next progress summary for that project refreshes its baseline from the merged head
+- **AND** a refresh of the same unchanged head writes nothing
 
 #### Scenario: Nothing changed since the last version
 - **WHEN** a refresh reads the same inputs as the current baseline

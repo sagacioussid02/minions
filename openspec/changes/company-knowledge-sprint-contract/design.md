@@ -38,17 +38,24 @@ trigger:
 5. A lost promotion race is a recorded no-op, not an error. The newer version
    stays current.
 
-Triggers, all through the existing durable job queue (`jobs/`), job kind
-`intelligence_refresh`, dedupe key
-`intel:<tenant>:<project>:g<generation>:<sha>`:
+Triggers, all on jobs that already exist, so the `jobs.kind` CHECK
+constraint (which lists every kind) is not altered:
 
-- **after a verified merge** to the default branch, from the code paths that
-  already observe merges (PR review loop merges and the daily PR state sync);
-- **daily**, enqueued by the existing daily monitor module (no new workflow or
-  cron entry; the module already runs daily);
+- **after new merges**: the `progress_summary` job, which the scheduler
+  already queues for a project when a merge is newer than its summary (at most
+  every 6 hours), refreshes the baseline from the merged head after writing its
+  summary. A refresh failure is one line in that job's summary, never the job's
+  failure;
 - **before planning**, inline, when the current baseline's `repo_sha` is not
   the head planning is about to read (K-3). Bounded by a timeout; on failure
-  planning continues with the previous pin, or with none, and says so.
+  planning continues with the previous pin, or with none, and says so. Planning
+  runs on every project's cadence, so this is also the daily backstop for
+  changes that arrive without a merge (issues, checks, direction).
+
+A dedicated `intelligence_refresh` job kind would need an `ALTER` of the
+existing `jobs_kind_check` constraint. That is a change to an existing table,
+so it is not in this change; it can be proposed later with the owner if the
+two triggers above prove too coarse.
 
 Cost: no model calls. Bounds are the collectors' own (`MAX_FILES`,
 `MAX_READ_BYTES`, Git timeouts). Writes go only to the additive

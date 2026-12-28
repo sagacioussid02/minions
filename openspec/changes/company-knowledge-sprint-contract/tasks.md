@@ -12,11 +12,12 @@ they are throughout.
   `minions intelligence show <project>`. Tests: no-op, unreadable source, race,
   switched off, legacy identity unchanged, JSON mode skip, cross-tenant
   isolation. Medium risk: no production writes until task 2.
-- [ ] **2. Triggers in production.** `intelligence_refresh` job kind and
-  handler; enqueue after verified merges and from the daily monitor module;
-  dedupe on SHA. Needs the owner's confirmation of the K-2 default before the
-  first production run. Check: every onboarded project has a current baseline
-  and the tables are no longer empty. Medium risk.
+- [ ] **2. Triggers in production.** Refresh after new merges on the existing
+  `progress_summary` job (no new job kind, no constraint change); the inline
+  refresh before planning lands with task 3. Needs the owner's confirmation of
+  the K-2 default before the first production run. Check: every onboarded
+  project with a merge has a current baseline and the tables are no longer
+  empty. Medium risk.
 - [ ] **3. Planner reads the pinned baseline (shadow).** Inline refresh before
   planning, pin, the role-ranked prompt section, `evidence_facts`, citation
   validation, `knowledge` on the decision, drift at close. Check: the next
