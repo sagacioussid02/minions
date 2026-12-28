@@ -514,3 +514,35 @@ def test_postgres_reads_string_facts_back_unchanged(
     assert by[("product", "readme_summary")] == "Split a bill between friends."
     again = run(store, root, sha, ref=ref, transaction=connect, now=AT + timedelta(days=1))
     assert again.outcome == "unchanged"
+
+
+# ---- task 2: the after-merge trigger never fails its host job -----------------------
+
+
+def test_refresh_quietly_reports_a_written_version(tmp_path: Path) -> None:
+    from minions.intelligence.live import refresh_quietly
+    from minions.intelligence.refresh import RefreshResult
+
+    def ok(*_a: Any, **_k: Any) -> RefreshResult:
+        return RefreshResult("written", "merge", version=3, disposition="verified", facts=40)
+
+    line = refresh_quietly(_manifest(tmp_path), reason="merge", run=ok)
+    assert line == "knowledge wrote v3, verified, 40 facts (merge)"
+
+
+def test_refresh_quietly_turns_any_error_into_one_line(tmp_path: Path) -> None:
+    from minions.intelligence.live import refresh_quietly
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("clone timed out")
+
+    line = refresh_quietly(_manifest(tmp_path), reason="merge", run=boom)
+    assert line.startswith("knowledge refresh failed: RuntimeError: clone timed out")
+
+
+@pytest.mark.usefixtures("_no_db")
+def test_refresh_quietly_switched_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from minions.intelligence.live import refresh_quietly
+
+    monkeypatch.setenv(SWITCH, "off")
+    assert "skipped" in refresh_quietly(_manifest(tmp_path), reason="merge")
