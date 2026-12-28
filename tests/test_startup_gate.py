@@ -12,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+import pytest
+
 from minions.jobs import Job, JobKind
 from minions.jobs.fake import FakeJobStore
 from minions.scheduled.scheduler import (
@@ -20,8 +22,15 @@ from minions.scheduled.scheduler import (
     SchedulerInputs,
     materialize_jobs,
 )
+from minions.scheduled.worker import JobDeferredError, WorkerDeps, run_worker_once
 from minions.startup.authorize import StartupFacts
-from minions.startup.gate import HELD_PREFIX, filter_projects, gate_handler
+from minions.startup.gate import (
+    HELD_PREFIX,
+    JOB_ACTIONS,
+    UNREADABLE_RETRY,
+    filter_projects,
+    gate_handler,
+)
 from minions.startup.model import StartupRecord
 
 A = UUID("aaaaaaaa-0000-0000-0000-000000000001")
@@ -209,3 +218,134 @@ def test_facts_for_the_scheduler_answer_legacy_from_the_row() -> None:
     rows = [(A, "old", PID, "legacy", 1)]
     got = facts_by_project(Cur(), rows)
     assert got[(A, "old")] == LEGACY
+
+
+# ---- retest for the merge (Dec 28): nothing existing changes, nothing strands --
+
+
+def _variants() -> list[ProjectInput]:
+    """A spread of the shapes today's projects take in the scheduler."""
+    week = NOW - timedelta(days=7)
+    return [
+        project("fresh", created_at=NOW - timedelta(hours=1)),
+        project("old_no_dossier", created_at=NOW - timedelta(days=3)),
+        project("dossier", has_dossier=True, ever_proposed=True),
+        project("pending", has_dossier=True, ever_proposed=True, pending_proposal_sprint=4),
+        project("in_flight", has_dossier=True, ever_proposed=True, in_flight_sprint=5),
+        project("resolved", has_dossier=True, ever_proposed=True, last_proposal_resolved_at=week),
+        project("hourly", has_dossier=True, ever_proposed=True, planning_cadence_hours=1),
+        project("quiet", sentry_repo=None, initiative_opt_in=False, has_dossier=True),
+    ]
+
+
+def _snapshot(store: FakeJobStore) -> list[tuple[str | None, JobKind, datetime, str]]:
+    return sorted(
+        ((j.project, j.kind, j.run_at, j.dedupe_key) for j in store.all() if j.is_active),
+        key=lambda t: (t[0] or "", t[1].value, t[2], t[3]),
+    )
+
+
+def test_every_shape_of_legacy_project_schedules_exactly_as_before() -> None:
+    """Every job, due time and outcome matches the pre-gate scheduler, tick by tick."""
+    before, after = FakeJobStore(), FakeJobStore()
+    old = _variants()
+    new = [ProjectInput(**{**p.__dict__, "startup": LEGACY}) for p in old]
+    for hour in range(0, 48, 6):
+        now = NOW + timedelta(hours=hour)
+        a = materialize_jobs(before, SchedulerInputs(projects=old), now)
+        b = materialize_jobs(after, SchedulerInputs(projects=new), now)
+        assert [(o.project, o.kind, o.action, o.reason, o.run_at) for o in a.outcomes] == [
+            (o.project, o.kind, o.action, o.reason, o.run_at) for o in b.outcomes
+        ]
+        assert _snapshot(before) == _snapshot(after)
+
+
+def test_a_legacy_job_runs_its_handler_untouched() -> None:
+    seen: list[Job] = []
+
+    def handler(job: Job) -> str:
+        seen.append(job)
+        return "ran"
+
+    for kind in JOB_ACTIONS:
+        gated = gate_handler(kind, handler, facts_for=lambda _t, _p: LEGACY)
+        assert gated(_job(kind)) == "ran"
+    assert len(seen) == len(JOB_ACTIONS)
+
+
+def test_an_unreadable_state_where_the_job_runs_defers_and_never_finishes() -> None:
+    """A passing read failure must not count as the occurrence having run."""
+    calls: list[Job] = []
+
+    def handler(job: Job) -> str:
+        calls.append(job)
+        return "ran"
+
+    for kind in JOB_ACTIONS:
+        gated = gate_handler(kind, handler, facts_for=lambda _t, _p: UNREADABLE)
+        with pytest.raises(JobDeferredError) as e:
+            gated(_job(kind))
+        assert e.value.delay == UNREADABLE_RETRY
+    assert calls == []
+
+
+def test_a_read_failure_in_the_worker_leaves_planning_on_its_cadence() -> None:
+    """End to end through the worker: the planning job is deferred, not
+    finished, so the next occurrence is not pushed a cadence out, and it
+    runs once the state reads again."""
+    store = FakeJobStore()
+    materialize_jobs(store, SchedulerInputs(projects=[project(has_dossier=True)]), NOW)
+    readable = {"ok": False}
+    ran: list[Job] = []
+
+    def plan(job: Job) -> str:
+        ran.append(job)
+        return "planned"
+
+    def facts(_t: UUID, _p: str) -> StartupFacts:
+        return LEGACY if readable["ok"] else UNREADABLE
+
+    clock = {"now": NOW + timedelta(days=8)}
+    deps = WorkerDeps(
+        store=store,
+        handlers={JobKind.WEEKLY_PLANNING: gate_handler(JobKind.WEEKLY_PLANNING, plan, facts)},
+        clock=lambda: clock["now"],
+        heartbeat_interval=3600,
+    )
+    first = run_worker_once(deps, worker_id="w")
+    planning = [r for r in first.results if r.kind == JobKind.WEEKLY_PLANNING]
+    assert planning and all(r.status == "deferred" for r in planning)
+    assert ran == []
+    assert store.last_finished(A, JobKind.WEEKLY_PLANNING, "p") is None
+
+    readable["ok"] = True
+    clock["now"] += UNREADABLE_RETRY + timedelta(seconds=1)
+    second = run_worker_once(deps, worker_id="w")
+    assert [r.status for r in second.results if r.kind == JobKind.WEEKLY_PLANNING] == ["succeeded"]
+    assert len(ran) == 1
+
+
+def test_a_hold_lifts_and_planning_resumes_without_a_lost_cycle() -> None:
+    """A project held at scheduling time is planned on the very next tick
+    once the hold lifts; holding never advanced its recurrence."""
+    store = FakeJobStore()
+    p = project(has_dossier=True)
+    for hour in range(3):
+        materialize_jobs(
+            store,
+            SchedulerInputs(projects=[ProjectInput(**{**p.__dict__, "startup": UNREADABLE})]),
+            NOW + timedelta(hours=hour),
+        )
+    assert JobKind.WEEKLY_PLANNING not in kinds(store)
+    materialize_jobs(
+        store,
+        SchedulerInputs(projects=[ProjectInput(**{**p.__dict__, "startup": LEGACY})]),
+        NOW + timedelta(hours=3),
+    )
+    control = FakeJobStore()
+    materialize_jobs(
+        control,
+        SchedulerInputs(projects=[ProjectInput(**{**p.__dict__, "startup": None})]),
+        NOW + timedelta(hours=3),
+    )
+    assert _snapshot(store) == _snapshot(control)

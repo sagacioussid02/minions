@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -48,6 +49,10 @@ JOB_ACTIONS: dict[JobKind, Action] = {
 }
 
 HELD_PREFIX = "held by startup: "
+
+#: How long a job waits before it asks again when the project's startup state
+#: could not be read where it executes.
+UNREADABLE_RETRY = timedelta(minutes=5)
 
 
 def ordinary_context(facts: StartupFacts) -> AuthContext:
@@ -96,7 +101,13 @@ def gate_handler(
     handler: Handler,
     facts_for: Callable[[UUID, str], StartupFacts] = read_facts,
 ) -> Handler:
-    """Wrap ``handler`` so a held job finishes without running."""
+    """Wrap ``handler`` so a held job finishes without running.
+
+    A failed read is not a hold the job can finish on: finishing would count
+    as the occurrence having run and push the next one a whole cadence out,
+    so a passing database blip would strand a legacy project's planning or
+    scrum. The job is deferred instead and asks again shortly; nothing runs
+    until the state reads."""
     action = JOB_ACTIONS.get(kind)
     if action is None:
         return handler
@@ -104,7 +115,14 @@ def gate_handler(
     def gated(job: Job) -> str | None:
         if job.project is None:
             return handler(job)
-        reason = hold_reason(action, facts_for(job.tenant_id, job.project))
+        facts = facts_for(job.tenant_id, job.project)
+        if facts.read_failed:
+            from minions.scheduled.worker import JobDeferredError
+
+            raise JobDeferredError(
+                "the project's startup state could not be read", delay=UNREADABLE_RETRY
+            )
+        reason = hold_reason(action, facts)
         if reason is not None:
             return HELD_PREFIX + reason
         return handler(job)
@@ -155,6 +173,7 @@ def facts_by_project(
 __all__ = [
     "HELD_PREFIX",
     "JOB_ACTIONS",
+    "UNREADABLE_RETRY",
     "facts_by_project",
     "filter_projects",
     "gate_handler",
