@@ -36,6 +36,7 @@ from minions.scheduled import post_deploy_verify
 from minions.scheduled.post_deploy_verify import MainTestEvidence, run_post_deploy_verify
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+HEAD_SHA = "c" * 40
 MERGE_SHA = "b" * 40
 PROJECT = "demo"
 TENANT = "tenant-abc"
@@ -86,7 +87,8 @@ def _capture(*, preflight_state, run_head_tests, checks=None, github=None, patch
         allowed_files=PATCHES if patches is None else patches,
         read_branch="main",
         target_branch=None,
-        preflight_state=preflight_state,
+        # Repair A round 2: these fixtures model a clean pinned checkout.
+        preflight_state={"tested_tree_clean": True, **preflight_state},
         run_head_tests=run_head_tests,
         **kwargs,
     )
@@ -199,8 +201,15 @@ def test_dot2_explicit_named_successful_run_counts() -> None:
         read_file=lambda _p: None,
         files=[],
     )
-    assert ev.base_tests_passed() is True
+    # Repair A round 2: green CI without the required suite inventory
+    # is not proof of suite execution.
+    assert ev.base_tests_passed() is None
     assert ev.test_passed("test_format_money") is None
+    required = MainTestEvidence(
+        [{"name": "tests + lint + types", "status": "completed", "conclusion": "success"}],
+        required_suites=["tests + lint + types"],
+    )
+    assert required.base_tests_passed() is True
     received = MainTestEvidence(
         [{"name": "tests", "status": "completed", "conclusion": "success"}],
         read_file=lambda _p: None,
@@ -216,7 +225,7 @@ def test_dot2_definition_plus_green_suite_is_not_named_execution() -> None:
         read_file=lambda _p: "def test_format_money():\n    pass\n",
         files=["tests/test_money.py"],
     )
-    assert ev.base_tests_passed() is True
+    assert ev.base_tests_passed() is None  # no required suite inventory
     assert ev.test_passed("test_format_money") is None
 
 
@@ -262,7 +271,9 @@ class _SweepGH:
         return self._trees.get(branch, {}).get(path)
 
     def get_pull_request(self, number: int):
-        return SimpleNamespace(number=number, merged=True, merge_commit_sha=self._merge_sha)
+        return SimpleNamespace(
+            number=number, merged=True, merge_commit_sha=self._merge_sha, head_sha=HEAD_SHA
+        )
 
     def list_commit_check_runs(self, sha: str):
         assert sha == self._merge_sha
@@ -352,6 +363,8 @@ def _run(
         pr_number=7,
         pr_state="merged",
         merged_at=now,
+        # Repair A round 2: verified delivery needs the reviewed head.
+        reviewed_head_sha=HEAD_SHA,
     )
 
 

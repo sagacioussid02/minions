@@ -125,6 +125,9 @@ class EngineerOutput(BaseModel):
     # the run after the gate, never by the model; None when the task
     # carries no work order (or the gate never ran).
     work_order_check_results: list[str] | None = Field(default=None, exclude=True)
+    # Repair A round 2: typed receipts for the post-preflight evaluation
+    # (``_check_receipts``). Set by the run, never by the model.
+    work_order_check_receipts: list[dict[str, Any]] | None = Field(default=None, exclude=True)
     # pr-claims-verification task 4: rendered lines of the base-test
     # verdict (crews/base_test_check.py), evaluated by the run against
     # the base tree. Set by the run, never by the model; None when the
@@ -179,6 +182,10 @@ class EngineerResult(BaseModel):
     # An "unknown" entry is recorded here and never counts as a pass;
     # empty when the task carries no work order.
     work_order_checks: list[str] = Field(default_factory=list)
+    # Repair A round 2: typed receipts for those checks, one per check,
+    # bound to the order revision and the tested SHA and tree. Empty when
+    # the post-preflight re-evaluation did not run.
+    work_order_check_receipts: list[dict[str, Any]] = Field(default_factory=list)
     # #427: public-API removals / dangling re-exports the API guard found
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
@@ -349,6 +356,12 @@ def _run_preflight_gate(
         # the head counts parsed. None = unrecorded.
         "suite_counts_head": None,
         "suite_counts_base": None,
+        # Repair A round 2 (Dot, Dec 28): the base run's own per-test
+        # receipts (no extra run: the base-counts pass already runs the
+        # test step), and whether the checked-out tree was clean at
+        # tested_sha. A dirty tree's receipts are never bound to it.
+        "test_receipts_base": None,
+        "tested_tree_clean": False,
     }
     try:
         cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
@@ -371,6 +384,11 @@ def _run_preflight_gate(
         state["attempted"] = False
         return allowed_files, state, None
     state["tested_sha"] = _head_sha(repo_clone)
+    state["tested_tree_clean"] = bool(
+        isinstance(state["tested_sha"], str)
+        and state["tested_sha"]
+        and _checkout_is(repo_clone, str(state["tested_sha"]))
+    )
 
     store: ProfileAdjustmentStore = (
         adjustment_store if adjustment_store is not None else default_store()  # type: ignore[assignment]
@@ -396,9 +414,11 @@ def _run_preflight_gate(
         if base_counts_attempted or state["suite_counts_head"] is None:
             return
         base_counts_attempted = True
+        base_receipts: dict[str, Any] = {}
         state["suite_counts_base"] = _run_base_suite_counts(
-            manifest=manifest, repo_clone=repo_clone, config=config
+            manifest=manifest, repo_clone=repo_clone, config=config, receipts_out=base_receipts
         )
+        state["test_receipts_base"] = base_receipts.get("receipts")
 
     def _persist(report_adjustments: list) -> None:
         for adjustment in report_adjustments:
@@ -539,6 +559,7 @@ def _run_base_suite_counts(
     manifest: Manifest,
     repo_clone: Any,
     config: Any,
+    receipts_out: dict[str, Any] | None = None,
 ) -> SuiteCounts | None:
     """One counts-only test step run on the unpatched base tree.
 
@@ -570,6 +591,10 @@ def _run_base_suite_counts(
             timeout=config.timeout_seconds,
             network=config.network,
         )
+        if receipts_out is not None and isinstance(result.test_receipts, dict):
+            # The same run's per-test receipts: the base inventory that
+            # full-suite proof compares the head against (repair A).
+            receipts_out["receipts"] = result.test_receipts
         return parse_suite_counts(f"{result.stdout_tail}\n{result.stderr_tail}")
     except Exception:  # noqa: BLE001 — an unmade run is unrecorded, not a crash
         logger.warning("suite-counts base pass failed", exc_info=True)
@@ -773,6 +798,56 @@ def _evidence_revision(checks: list[WorkCheck], evidence: object) -> str:
     return order_revision(checks, getattr(evidence, "tree_digest", None))
 
 
+def _final_or_unknown(
+    results: list[CheckResult] | None, checks: list[WorkCheck]
+) -> list[CheckResult]:
+    """Repair A: when re-evaluation could not run, every check is
+    unknown. The claim gate's earlier lines describe the pre-correction
+    file set and are never reused."""
+    if results is not None:
+        return results
+    from minions.crews.work_order_checks import CheckResult
+
+    return [
+        CheckResult(c, "unknown", "re-evaluation could not run; not reusing gate lines")
+        for c in checks
+    ]
+
+
+def _check_receipts(
+    results: list[CheckResult],
+    *,
+    checks: list[WorkCheck],
+    evidence: object,
+    decision: Decision,
+    task: Any,
+) -> list[dict[str, Any]]:
+    """Typed check receipts (repair A round 2, Dot): one per evaluated
+    check, keyed by its exact (kind, arg, text), the order revision, the
+    task and decision, and the tested SHA and tree the evidence was
+    bound to. The sprint floor reads these, never the rendered text."""
+    from minions.crews.test_evidence import order_revision
+
+    tested_sha = getattr(evidence, "tested_sha", None)
+    tree = getattr(evidence, "tree_digest", None)
+    rev = order_revision(checks, tree)
+    return [
+        {
+            "decision_id": str(decision.id),
+            "task_id": str(getattr(task, "id", "") or "") or None,
+            "project": decision.project,
+            "order_revision": rev,
+            "kind": r.check.kind,
+            "arg": r.check.arg,
+            "text": r.check.text,
+            "status": r.status,
+            "tested_sha": tested_sha,
+            "tree_digest": tree,
+        }
+        for r in results
+    ]
+
+
 def _reevaluate_work_order_checks(
     *,
     github: GitHubClient,
@@ -801,10 +876,14 @@ def _reevaluate_work_order_checks(
     try:
         expected_digest = getattr(evidence, "tree_digest", None)
         tested_sha = getattr(evidence, "tested_sha", None)
+        if not tested_sha:
+            # Repair A round 2: no pinned SHA, no verified read; the
+            # caller records every check unknown (never a branch read).
+            return None
         # Repair A (Dot, Dec 28): the tree is read at the exact SHA the
         # evidence was captured on, never at the moving branch: a branch
         # that moved since preflight would describe a different tree.
-        read_file, file_list = _after_merge_reader(github, files, tested_sha or branch)
+        read_file, file_list = _after_merge_reader(github, files, tested_sha)
         ev = evidence
         if expected_digest:
             actual = tree_digest_for([(f.path, f.content) for f in files], tested_sha=tested_sha)
@@ -920,8 +999,21 @@ def _make_head_test_runner(
             return None
         scratch = Path(tempfile.mkdtemp(prefix="minions-head-test-"))
         try:
+            if not _checkout_is(repo_clone, pin_sha):
+                return None
             _populate_scratch(repo_clone, scratch)
+            if not _checkout_is(repo_clone, pin_sha):
+                # The checkout moved or changed while it was being copied.
+                return None
             _apply_patches(list(allowed_files), scratch)
+            from minions.crews.test_evidence import tree_digest_for
+
+            expected = tree_digest_for(
+                [(f.path, f.content) for f in allowed_files], tested_sha=pin_sha
+            )
+            if _scratch_digest(scratch, list(allowed_files), pin_sha) != expected:
+                logger.warning("head-test runner: scratch tree is not the final tree")
+                return None
             result = _run_step(
                 step="test",
                 command=scoped.command,
@@ -964,7 +1056,13 @@ def _make_head_test_runner(
 
 
 def _checkout_is(root: Any, sha: str) -> bool:
-    """Whether the working tree at ``root`` is checked out at ``sha``."""
+    """Whether the working tree at ``root`` is a CLEAN checkout of ``sha``.
+
+    Repair A round 2 (Dot): HEAD alone is not the tree. A tracked file
+    modified in place, or an untracked file that is not ignored, would
+    be copied into the tested scratch tree, so either means the tree is
+    not ``sha``. Ignored files (installed dependencies) are not part of
+    the source tree and do not count."""
     import subprocess
 
     try:
@@ -975,9 +1073,34 @@ def _checkout_is(root: Any, sha: str) -> bool:
             text=True,
             timeout=30,
         ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
     except Exception:  # noqa: BLE001 — unreadable is not the pinned SHA
         return False
-    return bool(head) and head == sha
+    return bool(head) and head == sha and not dirty
+
+
+def _scratch_digest(scratch: Any, files: list[FilePatch], tested_sha: str) -> str | None:
+    """The digest of what the scratch tree ACTUALLY holds at the patched
+    paths, read back from disk (repair A round 2): never recomputed from
+    the intended patches alone. Anything unreadable is None."""
+    from pathlib import Path
+
+    from minions.crews.test_evidence import tree_digest_for
+
+    pairs: list[tuple[str, str]] = []
+    for f in files:
+        path = Path(scratch) / f.path
+        try:
+            pairs.append((f.path, path.read_text()))
+        except OSError:
+            return None
+    return tree_digest_for(pairs, tested_sha=tested_sha)
 
 
 _SELECTOR_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
@@ -1015,6 +1138,33 @@ def _test_command_filtered(command: str | None) -> bool:
         if m and m.group(1) not in (".", ".*", "./..."):
             return True
     return False
+
+
+def _receipt_ids(receipts: Any, bucket: str) -> set[str]:
+    """One bucket of a receipts dict, preferring full ids."""
+    if not isinstance(receipts, dict):
+        return set()
+    full = receipts.get(f"{bucket}_ids")
+    raw = full if isinstance(full, list) and full else receipts.get(bucket)
+    return {str(n) for n in raw} if isinstance(raw, list) else set()
+
+
+def _base_inventory_covered(*, base: Any, head: Any) -> bool:
+    """Whether the head receipts cover the base run's executed tests."""
+    base_exec = (
+        _receipt_ids(base, "passed") | _receipt_ids(base, "failed") | _receipt_ids(base, "errored")
+    )
+    base_skip = _receipt_ids(base, "skipped")
+    head_exec = (
+        _receipt_ids(head, "passed") | _receipt_ids(head, "failed") | _receipt_ids(head, "errored")
+    )
+    head_skip = _receipt_ids(head, "skipped")
+    if not base_exec or not head_exec:
+        return False
+    if not base_exec <= head_exec:
+        return False
+    # Skips on the head are allowed only where the base skipped too.
+    return head_skip <= base_skip
 
 
 def _capture_head_test_evidence(
@@ -1063,6 +1213,10 @@ def _capture_head_test_evidence(
 
     _raw_sha = preflight_state.get("tested_sha")
     tested_sha: str | None = _raw_sha if isinstance(_raw_sha, str) else None
+    if preflight_state.get("tested_tree_clean") is not True:
+        # Repair A round 2: receipts from a dirty or unverified tree are
+        # not bound to tested_sha; the evidence is unbound (unknown).
+        tested_sha = None
     digest = tree_digest_for([(f.path, f.content) for f in allowed_files], tested_sha=tested_sha)
 
     def _names(key: str) -> set[str]:
@@ -1078,25 +1232,18 @@ def _capture_head_test_evidence(
     errored_ids = _names("errored_ids")
     skipped_ids = _names("skipped_ids")
 
-    # Base coverage: the full unfiltered preflight step ran, its own
-    # receipts exist, and they cover the suite counts that step
-    # reported (when counts were recorded).
-    collected = len(passed | failed | errored | skipped)
-    executed = len(passed | failed | errored)
-    counts = preflight_state.get("suite_counts_head")
-    counts_total = getattr(counts, "total", None)
-    # Repair A (Dot, Dec 28): complete only when the step was the whole
-    # unfiltered suite, its receipts EXECUTED at least one test (an
-    # all-skipped run proves nothing), and the step's own recorded
-    # inventory is known and covered. No inventory is unknown, not
-    # complete.
+    # Base coverage (repair A round 2, Dot): the full unfiltered step
+    # ran, and every test the BASE run executed (its own receipts, the
+    # independently collected inventory) has an executed outcome on the
+    # head. A base test missing on the head, or skipped on the head but
+    # executed on base, is not proven to have run: unknown. A head skip
+    # is allowed only where the base skipped the same test too (the
+    # pre-existing skip policy). Counts alone never prove coverage.
+    base_cov = _base_inventory_covered(
+        base=preflight_state.get("test_receipts_base"), head=receipts
+    )
     base_coverage_complete = bool(
-        receipts
-        and suite_passed is not None
-        and not _test_command_filtered(command)
-        and executed > 0
-        and counts_total is not None
-        and collected >= int(counts_total)
+        receipts and suite_passed is not None and not _test_command_filtered(command) and base_cov
     )
 
     # Which named tests still need a verdict?
@@ -2446,6 +2593,7 @@ def run_engineer_crew(
                     ),
                     skip_reason_code=UNREAD_FILE,
                     work_order_checks=wo_check_results,
+                    work_order_check_receipts=list(output.work_order_check_receipts or []),
                     dry_run=False,
                 )
 
@@ -2505,6 +2653,7 @@ def run_engineer_crew(
                 skip_reason_code="preflight_failed",
                 tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 work_order_checks=wo_check_results,
+                work_order_check_receipts=list(output.work_order_check_receipts or []),
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
@@ -2547,16 +2696,15 @@ def run_engineer_crew(
                 checks=order_checks,
                 evidence=evidence,
             )
-            if final_results is None:
-                # Repair A: never fall back to the claim gate's lines,
-                # which describe the pre-correction file set.
-                from minions.crews.work_order_checks import CheckResult
-
-                final_results = [
-                    CheckResult(c, "unknown", "re-evaluation could not run; not reusing gate lines")
-                    for c in order_checks
-                ]
+            final_results = _final_or_unknown(final_results, order_checks)
             wo_check_results = [r.render() for r in final_results]
+            output.work_order_check_receipts = _check_receipts(
+                final_results,
+                checks=order_checks,
+                evidence=evidence,
+                decision=decision,
+                task=task,
+            )
             output.work_order_check_results = wo_check_results
 
     # Public-API guard (#427): the final change set's exported surface
@@ -2595,6 +2743,7 @@ def run_engineer_crew(
                 tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 api_violations=api_violations,
                 work_order_checks=wo_check_results,
+                work_order_check_receipts=list(output.work_order_check_receipts or []),
                 dry_run=False,
                 preflight_attempted=bool(preflight_state["attempted"]),
                 preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
@@ -3130,6 +3279,7 @@ def _run_engineer_live_path(
         owner_agent_id=owner_agent_id,
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
+        work_order_check_receipts=list(getattr(output, "work_order_check_receipts", None) or []),
         base_test_checks=_base_test_lines(base_test_result),
         tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
         suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]

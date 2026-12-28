@@ -27,6 +27,7 @@ from minions.models.task import Task
 from minions.scheduled import post_deploy_verify
 from minions.scheduled.post_deploy_verify import run_post_deploy_verify
 
+HEAD_SHA = "c" * 40
 MERGE_SHA = "a" * 40
 PROJECT = "demo"
 
@@ -87,7 +88,9 @@ class _FakeGitHub:
         return self._files.get(path)
 
     def get_pull_request(self, number: int) -> SimpleNamespace:
-        return SimpleNamespace(number=number, merged=True, merge_commit_sha=self._merge_sha)
+        return SimpleNamespace(
+            number=number, merged=True, merge_commit_sha=self._merge_sha, head_sha=HEAD_SHA
+        )
 
     def list_commit_check_runs(self, sha: str) -> list[dict[str, Any]]:
         assert sha == self._merge_sha
@@ -166,6 +169,8 @@ def _run(task: Task) -> EngineerRunRecord:
         pr_number=7,
         pr_state="merged",
         merged_at=now,
+        # Repair A round 2: verified delivery needs the reviewed head.
+        reviewed_head_sha=HEAD_SHA,
     )
 
 
@@ -253,8 +258,10 @@ def test_post_merge_break_is_filed(
         tasks=[task],
         github=github,
     )
-    assert report2.work_order_outcomes[0].status == "failed"
-    assert report2.work_order_outcomes[0].reason == "already evaluated for this merge"
+    # Repair A round 2: a later pass reports the earlier verdict as
+    # history, not as a failure verified again without a read.
+    assert report2.work_order_outcomes[0].status == "recorded"
+    assert "recorded earlier as failed" in (report2.work_order_outcomes[0].reason or "")
     assert len(_failures(store2)) == 1  # same store file: still exactly one
     assert len(activity_entries) == 1
 
@@ -567,7 +574,8 @@ def test_finalized_runs_do_not_consume_the_window(
     by_pr = {o.task_id: o for o in report.work_order_outcomes}
     assert by_pr[str(older_task.id)].status == "passed"
     assert by_pr[str(older_task.id)].reason != "already evaluated for this merge"
-    assert by_pr[str(settled_task.id)].reason == "already evaluated for this merge"
+    assert by_pr[str(settled_task.id)].status == "recorded"
+    assert "not re-verified" in (by_pr[str(settled_task.id)].reason or "")
     assert _key_is(runs_store.runs[older.decision_id].work_order_checked_key, "pass")
 
 
@@ -591,6 +599,7 @@ def test_comment_mention_is_not_a_passed_test() -> None:
         [{"name": "tests", "status": "completed", "conclusion": "success"}],
         read_file=files.get,
         files=list(files),
+        required_suites=["tests"],
     )
     assert evidence.has_record is True
     assert evidence.base_tests_passed() is True

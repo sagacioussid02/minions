@@ -87,7 +87,9 @@ class WorkOrderCheckOutcome(BaseModel):
     # passed: every check passed. failed: a check failed, or stayed
     # unknown once a main-branch test record existed. pending: checks
     # are unknown and no test record exists yet — re-checked next sweep.
-    status: Literal["passed", "failed", "pending"]
+    # recorded (repair A round 2): a verdict written by an earlier pass,
+    # reported as history; it is NOT re-verified in this pass.
+    status: Literal["passed", "failed", "pending", "recorded"]
     merge_sha: str | None = None
     failure_decision_id: str | None = None
     checks_total: int = 0
@@ -645,14 +647,19 @@ def _is_test_path(path: str) -> bool:
 
 # Check-run names that count as the required test suite for a merge.
 # A lint/typecheck-only record is NOT a test record (Dot #747 point 2).
+# Repair A round 2 (Dot): exact names only. A name that merely contains
+# "test" ("lint test config") and a generic "ci" run are not test-suite
+# executions; a failure is read only from these exact suite names.
 _SUITE_CHECK_NAMES = frozenset(
-    {"tests", "test", "ci", "pytest", "tests + lint + types", "test + lint + types"}
+    {"tests", "test", "pytest", "tests + lint + types", "test + lint + types"}
 )
 
 
-def _is_suite_check(name: str) -> bool:
+def _is_suite_check(name: str, required: frozenset[str] | None = None) -> bool:
     n = name.strip().lower()
-    return n in _SUITE_CHECK_NAMES or "test" in n
+    if required is not None:
+        return n in required
+    return n in _SUITE_CHECK_NAMES
 
 
 class MainTestEvidence:
@@ -668,9 +675,11 @@ class MainTestEvidence:
       made only of lint / skipped runs, is no record at all:
       ``base_tests_passed()`` is None (pending/unverified — never a
       pass, never a failure).
-    - ``base_tests_passed()`` is True only when every applicable suite
-      run completed successfully; False when one completed with a
-      failure conclusion; None otherwise (skipped suite included).
+    - ``base_tests_passed()`` is True only when the required suite
+      inventory is known and every required suite run completed
+      successfully; False when an exact-named suite completed with a
+      failure conclusion; None otherwise (no inventory, a missing or
+      skipped suite included).
     - ``test_passed(name)`` is True only from a per-test execution
       receipt in ``test_receipts`` saying it passed, and False only from
       one saying it failed (repair A). A check run's title, a failed or
@@ -684,9 +693,17 @@ class MainTestEvidence:
         read_file: Callable[[str], str | None] | None = None,
         files: list[str] | None = None,
         test_receipts: dict[str, str] | None = None,
+        required_suites: Iterable[str] | None = None,
     ) -> None:
         self._runs = check_runs
         self._receipts = test_receipts or {}
+        # Repair A round 2: the repo's required test-suite inventory (exact
+        # check names). Only with it can a full-suite PASS be proven.
+        self._required = (
+            frozenset(n.strip().lower() for n in required_suites)
+            if required_suites is not None
+            else None
+        )
         # Retained for call-site compatibility; definitions are not
         # evidence and are never consulted for a verdict.
         self._read_file = read_file
@@ -694,7 +711,7 @@ class MainTestEvidence:
 
     @property
     def _suite_runs(self) -> list[dict[str, Any]]:
-        return [r for r in self._runs if _is_suite_check(str(r.get("name") or ""))]
+        return [r for r in self._runs if _is_suite_check(str(r.get("name") or ""), self._required)]
 
     @property
     def has_record(self) -> bool:
@@ -718,8 +735,15 @@ class MainTestEvidence:
             return False
         # Repair A (Dot, Dec 28): every applicable suite must have run
         # and passed. A skipped, neutral or otherwise inconclusive suite
-        # beside a green one (``tests python`` success, ``tests go``
-        # skipped) is not a full-suite pass: unknown.
+        # beside a green one is not a full-suite pass: unknown.
+        # Round 2: green CI is not proof of suite execution without the
+        # required inventory: a pass needs every required suite present,
+        # completed and successful. Without an inventory: unknown.
+        if self._required is None or not self._required:
+            return None
+        seen = {str(r.get("name") or "").strip().lower() for r in self._suite_runs}
+        if not self._required <= seen:
+            return None
         if all(c == "success" for c in conclusions):
             return True
         return None
@@ -919,27 +943,31 @@ def _finalized_work_order_outcome(
     key = run.work_order_checked_key or ""
     parts = key.split(":")
     merge_sha, verdict = (parts[0], parts[-1]) if len(parts) >= 2 else ("", "")
+    # Repair A round 2 (Dot): this shortcut makes no GitHub read, so it
+    # cannot verify the merge the key names. It reports the earlier
+    # verdict as history ("recorded"), never as a pass or failure
+    # verified now; it only keeps the run out of this pass's window.
+    legacy = len(parts) == 2
     return WorkOrderCheckOutcome(
         project=run.project,
         pr_number=run.pr_number,
         task_id=run.task_id,
-        status="failed" if verdict == "failed" else "passed",
+        status="recorded",
         merge_sha=merge_sha or None,
         failure_decision_id=run.work_order_failure_decision_id,
         checks_total=checks_total,
-        reason="already evaluated for this merge",
+        reason=(
+            f"recorded earlier as {verdict} for merge {merge_sha[:12]}"
+            + (" (before order binding)" if legacy else "")
+            + "; not re-verified in this pass"
+        ),
     )
 
 
 def _pr_number_from_pr_url(pr_url: str | None) -> int | None:
-    """The PR number a ``…/pull/<n>`` URL names, or None."""
-    if not pr_url:
-        return None
-    parts = [seg for seg in pr_url.split("/") if seg]
-    for i, seg in enumerate(parts[:-1]):
-        if seg == "pull" and parts[i + 1].isdigit():
-            return int(parts[i + 1])
-    return None
+    """The PR number a canonical GitHub PR URL names, or None."""
+    found = _github_pr_parts(pr_url)
+    return found[1] if found else None
 
 
 def _order_key_revision(checks: list[WorkCheck]) -> str:
@@ -959,23 +987,47 @@ def _key_finalized_for(key: str | None, checks: list[WorkCheck]) -> bool:
     if not key:
         return False
     parts = key.split(":")
+    # Repair A round 2: only the two terminal verdicts finalize. A key
+    # whose verdict is anything else ("unknown", empty) was never final.
+    if parts[-1] not in _FINAL_VERDICTS or not parts[0]:
+        return False
     if len(parts) == 2:
         return True
     return len(parts) == 3 and parts[1] == _order_key_revision(checks)
 
 
-def _repo_slug_from_pr_url(pr_url: str | None) -> str | None:
-    """``owner/repo`` from a PR URL, or None when it carries none."""
+_FINAL_VERDICTS = frozenset({"pass", "failed"})
+
+
+def _github_pr_parts(pr_url: str | None) -> tuple[str, int] | None:
+    """``(owner/repo, number)`` from a canonical GitHub PR URL, or None.
+
+    Repair A round 2 (Dot): the URL must be ``https://github.com/<owner>/
+    <repo>/pull/<number>`` exactly (optionally with a trailing slash or a
+    sub-page like ``/files``). Any other host, scheme or shape, including
+    ``github.com`` embedded in another URL's path, names no PR."""
     if not pr_url:
         return None
-    marker = "github.com/"
-    idx = pr_url.find(marker)
-    if idx < 0:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(pr_url)
+    except ValueError:
         return None
-    parts = [seg for seg in pr_url[idx + len(marker) :].split("/") if seg]
-    if len(parts) < 2:
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
         return None
-    return f"{parts[0]}/{parts[1]}"
+    if parsed.port is not None or parsed.username or parsed.password:
+        return None
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    if len(parts) < 4 or parts[2] != "pull" or not parts[3].isdigit():
+        return None
+    return f"{parts[0]}/{parts[1]}", int(parts[3])
+
+
+def _repo_slug_from_pr_url(pr_url: str | None) -> str | None:
+    """``owner/repo`` from a canonical GitHub PR URL, or None."""
+    found = _github_pr_parts(pr_url)
+    return found[0] if found else None
 
 
 def _identity_mismatch(
@@ -1248,8 +1300,19 @@ def _check_one_work_order_inner(
         return base.model_copy(update={"reason": "GitHub returned another PR; read unverified"})
     reviewed = getattr(run, "reviewed_head_sha", None)
     merged_head = getattr(pr, "head_sha", None)
-    if reviewed and reviewed != merged_head:
-        # An unreadable merged head is not the reviewed head either.
+    if not reviewed or not merged_head:
+        # Repair A round 2 (Dot): verified delivery needs BOTH heads known
+        # and equal. An unreviewed or historical run is read-unverified,
+        # never stamped; nothing else is blocked by it.
+        return base.model_copy(
+            update={
+                "reason": (
+                    "reviewed head not recorded" if not reviewed else "merged head not readable"
+                )
+                + "; unreviewed or historical delivery, read unverified"
+            }
+        )
+    if reviewed != merged_head:
         # Repair A: what merged is not the head that was reviewed and
         # tested, so this run's order cannot be judged from this merge.
         return base.model_copy(
@@ -1360,6 +1423,11 @@ def _check_one_work_order_inner(
         )
 
     if not unknown:
+        if run.work_order_failure_decision_id:
+            # Repair A round 2: a failure filed for an earlier order
+            # revision is history, not this revision's active failure.
+            run.work_order_failure_history.append(run.work_order_failure_decision_id)
+            run.work_order_failure_decision_id = None
         run.work_order_checked_key = f"{merge_sha}:{order_rev}:pass"
         with suppress(Exception):
             runs_store.update(run)

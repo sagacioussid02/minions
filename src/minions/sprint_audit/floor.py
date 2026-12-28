@@ -161,6 +161,7 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
     if len(lines) < len(checks):
         return None
+    by_check = _receipts_by_check(task, checks, run)
     statuses = []
     for i, line in enumerate(lines):
         m = _CHECK_LINE.search(line)
@@ -168,10 +169,15 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
             return None
         status = m.group(1)
         check = checks[i] if i < len(checks) else None
-        if status == "pass" and _is_test_check(check) and not _bound_to_order(line, checks, run):
-            # Repair A (Dot, Dec 28): a test-check pass counts only when
-            # its line is bound to the run's tested SHA, a tree digest
-            # and THIS order's revision. Anything else reads unknown.
+        if by_check is not None:
+            # Repair A round 2 (Dot): with typed receipts present, each
+            # expected check is decided by its own receipt, matched by
+            # exact (kind, arg, text), never by line position or text.
+            receipt = by_check.get(_check_key(check))
+            status = _receipt_status(receipt) if receipt is not None else "unknown"
+        elif status == "pass" and _is_test_check(check):
+            # Repair A round 2: a rendered line is not proof. A test-check
+            # pass needs a typed receipt; text alone reads unknown.
             status = "unknown"
         statuses.append(status)
     return all(s == "pass" for s in statuses)
@@ -182,16 +188,73 @@ def _is_test_check(check: object) -> bool:
     return bool(kind in ("test_passes", "base_tests_pass"))
 
 
-def _bound_to_order(line: str, checks: list[Any], run: Any) -> bool:
-    from minions.crews.test_evidence import order_revision, parse_evidence_annotation
+def _check_key(check: object) -> tuple[str, str, str]:
+    from minions.models.sprint_plan import WorkCheck
 
-    binding = parse_evidence_annotation(line)
-    if binding is None or not binding.tested_sha or not binding.tree_digest:
-        return False
+    if isinstance(check, dict):
+        try:
+            check = WorkCheck.model_validate(check)
+        except Exception:  # noqa: BLE001 — an unreadable check matches nothing
+            return ("", "", "")
+    return (
+        str(getattr(check, "kind", "") or ""),
+        str(getattr(check, "arg", "") or ""),
+        str(getattr(check, "text", "") or ""),
+    )
+
+
+def _receipt_status(receipt: Mapping[str, Any]) -> str:
+    raw = str(receipt.get("status") or "")
+    return raw if raw in ("pass", "fail") else "unknown"
+
+
+def _receipts_by_check(
+    task: Any, checks: list[Any], run: Any
+) -> dict[tuple[str, str, str], Mapping[str, Any]] | None:
+    """The run's typed check receipts for THIS order, one per expected
+    check, or None when the run carries none (legacy text-only rows).
+
+    Every receipt must name the run's decision and this task, the run's
+    recorded tested SHA, a tree digest, and this order's revision under
+    that tree; the receipt set must be exactly the expected checks (no
+    duplicate, extra or missing entry). Anything else binds nothing and
+    every check reads unknown ({} is returned)."""
+    from minions.crews.test_evidence import order_revision
+
+    raw = getattr(run, "work_order_check_receipts", None)
+    if not isinstance(raw, list) or not raw:
+        return None
     run_sha = getattr(run, "tested_sha", None)
-    if run_sha and run_sha != binding.tested_sha:
-        return False
-    return binding.revision == order_revision(checks, binding.tree_digest)
+    if not run_sha:
+        return {}
+    task_id = str(getattr(task, "id", "") or "")
+    decision_id = str(getattr(run, "decision_id", "") or "")
+    expected = [_check_key(c) for c in checks]
+    if len(set(expected)) != len(expected):
+        return {}
+    out: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    for r in raw:
+        if not isinstance(r, Mapping):
+            return {}
+        tree = r.get("tree_digest")
+        if (
+            r.get("tested_sha") != run_sha
+            or not tree
+            or str(r.get("decision_id") or "") != decision_id
+            or (task_id and str(r.get("task_id") or "") != task_id)
+            or r.get("order_revision") != order_revision(checks, str(tree))
+        ):
+            return {}
+        key = (str(r.get("kind") or ""), str(r.get("arg") or ""), str(r.get("text") or ""))
+        if key in out or key not in expected:
+            return {}
+        out[key] = r
+    if set(out) != set(expected):
+        return {}
+    trees = {str(r.get("tree_digest")) for r in out.values()}
+    if len(trees) != 1:
+        return {}
+    return out
 
 
 def work_order_post_merge_failed(run: Any | None) -> bool:

@@ -335,9 +335,17 @@ class EngineerRunRecord(BaseModel):
     # failure Decision filed for this run, when one was (founder runs
     # only; tenant failures are recorded, not filed).
     work_order_check_results: list[str] = Field(default_factory=list)
+    # Repair A round 2 (Dot, Dec 28): typed per-check receipts written by
+    # the run (never parsed from text): exact check (kind, arg, text),
+    # order revision, task and decision, status, tested SHA and tree.
+    # The sprint floor credits a test-check pass only from one of these.
+    work_order_check_receipts: list[dict[str, Any]] = Field(default_factory=list)
     work_order_post_merge_results: list[str] = Field(default_factory=list)
     work_order_checked_key: str | None = None
     work_order_failure_decision_id: str | None = None
+    # Repair A round 2: earlier failure Decision ids, kept as append-only
+    # history when a later order revision is evaluated on its own merge.
+    work_order_failure_history: list[str] = Field(default_factory=list)
     # Fair-rotation cursor for the post-merge sweep (Dot #747 point 5):
     # how many times this row has been evaluated while unresolved.
     # The sweep orders unresolved rows by fewest attempts, then oldest
@@ -450,6 +458,9 @@ class EngineerRunStore:
             # D5). The floor reads them to count a merged PR; without them
             # every merged PR with a work order counted as unchecked.
             work_order_check_results=list(getattr(result, "work_order_checks", None) or []),
+            work_order_check_receipts=list(
+                getattr(result, "work_order_check_receipts", None) or []
+            ),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

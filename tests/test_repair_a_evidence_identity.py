@@ -48,14 +48,35 @@ def test_green_python_suite_beside_skipped_go_suite_is_not_a_full_pass() -> None
     assert ev.base_tests_passed() is None
 
 
-def test_every_suite_green_is_a_full_pass() -> None:
-    ev = _main(
-        [
-            {"name": "tests python", "status": "completed", "conclusion": "success"},
-            {"name": "tests go", "status": "completed", "conclusion": "success"},
-        ]
-    )
+def test_every_required_suite_green_is_a_full_pass() -> None:
+    runs = [
+        {"name": "tests python", "status": "completed", "conclusion": "success"},
+        {"name": "tests go", "status": "completed", "conclusion": "success"},
+    ]
+    ev = MainTestEvidence(runs, required_suites=["tests python", "tests go"])
     assert ev.base_tests_passed() is True
+
+
+def test_green_ci_without_a_suite_inventory_is_unknown() -> None:
+    # Round 2 (Dot): generic green CI is not proof of suite execution.
+    ev = _main([{"name": "tests", "status": "completed", "conclusion": "success"}])
+    assert ev.base_tests_passed() is None
+
+
+def test_a_missing_required_suite_is_unknown() -> None:
+    ev = MainTestEvidence(
+        [{"name": "tests python", "status": "completed", "conclusion": "success"}],
+        required_suites=["tests python", "tests go"],
+    )
+    assert ev.base_tests_passed() is None
+
+
+def test_a_name_that_merely_contains_test_is_not_a_suite() -> None:
+    ev = MainTestEvidence(
+        [{"name": "lint test config", "status": "completed", "conclusion": "success"}],
+    )
+    assert ev.has_record is False
+    assert ev.base_tests_passed() is None
 
 
 def test_failed_generic_suite_does_not_fail_an_unobserved_named_test() -> None:
@@ -120,9 +141,18 @@ def _receipts(passed: list[str], skipped: list[str] | None = None) -> dict[str, 
     }
 
 
-def _capture(command: str, receipts: dict[str, Any], total: int | None) -> Any:
+def _capture(
+    command: str,
+    receipts: dict[str, Any],
+    total: int | None,
+    *,
+    base: dict[str, Any] | None = None,
+    clean: bool = True,
+) -> Any:
     state: dict[str, Any] = {
         "tested_sha": "basesha",
+        "tested_tree_clean": clean,
+        "test_receipts_base": base,
         "steps": [{"step": "test", "command": command, "ok": True, "test_receipts": receipts}],
     }
     if total is not None:
@@ -158,10 +188,61 @@ def test_unknown_inventory_is_not_base_coverage() -> None:
     assert ev.base_coverage_complete is False
 
 
-def test_complete_unfiltered_suite_is_base_coverage() -> None:
-    ev = _capture("go test ./...", _receipts(["TestA", "TestB"]), total=2)
+def test_counts_alone_never_prove_coverage() -> None:
+    # Round 2 (Dot): the step's own total is circular.
+    ev = _capture("pytest tests/unit", _receipts(["test_a"]), total=1)
+    assert ev.base_coverage_complete is False
+
+
+def test_head_missing_a_base_test_is_not_coverage() -> None:
+    ev = _capture(
+        "go test ./...", _receipts(["TestA"]), total=1, base=_receipts(["TestA", "TestB"])
+    )
+    assert ev.base_coverage_complete is False
+
+
+def test_head_skipping_a_test_the_base_executed_is_not_coverage() -> None:
+    ev = _capture(
+        "go test ./...",
+        _receipts(["TestA"], skipped=["TestB"]),
+        total=2,
+        base=_receipts(["TestA", "TestB"]),
+    )
+    assert ev.base_coverage_complete is False
+
+
+def test_a_skip_the_base_also_had_is_allowed() -> None:
+    ev = _capture(
+        "go test ./...",
+        _receipts(["TestA"], skipped=["TestB"]),
+        total=2,
+        base=_receipts(["TestA"], skipped=["TestB"]),
+    )
     assert ev.base_coverage_complete is True
     assert ev.base_tests_passed() is True
+
+
+def test_complete_unfiltered_suite_is_base_coverage() -> None:
+    ev = _capture(
+        "go test ./...",
+        _receipts(["TestA", "TestB", "TestNew"]),
+        total=3,
+        base=_receipts(["TestA", "TestB"]),
+    )
+    assert ev.base_coverage_complete is True
+    assert ev.base_tests_passed() is True
+
+
+def test_a_dirty_tree_is_not_bound() -> None:
+    ev = _capture(
+        "go test ./...",
+        _receipts(["TestA"]),
+        total=1,
+        base=_receipts(["TestA"]),
+        clean=False,
+    )
+    assert ev.tested_sha is None
+    assert ev.base_tests_passed() is None
 
 
 # ---- 3. pinned head-test runner and re-evaluation ---------------------------
@@ -210,6 +291,78 @@ class _RecordingGitHub:
     def get_text_file(self, *, path: str, branch: str) -> str | None:
         self.refs.append(branch)
         return "package tally\n"
+
+
+def test_reevaluation_without_a_pin_reads_nothing() -> None:
+    gh = _RecordingGitHub()
+    ev = SimpleNamespace(tested_sha=None, tree_digest=None)
+    out = _reevaluate_work_order_checks(
+        github=gh,  # type: ignore[arg-type]
+        files=PATCHES,
+        branch="main",
+        checks=[WorkCheck(kind="exports", arg="FormatMoney")],
+        evidence=ev,
+    )
+    assert out is None and gh.refs == []
+
+
+def test_a_failed_reevaluation_records_every_check_unknown() -> None:
+    checks = [WorkCheck(kind="exports", arg="F"), WorkCheck(kind="base_tests_pass")]
+    out = engineer._final_or_unknown(None, checks)
+    assert [r.status for r in out] == ["unknown", "unknown"]
+    assert all("not reusing gate lines" in r.detail for r in out)
+
+
+def _git(root: Any, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def _repo(tmp_path: Any) -> tuple[Any, str]:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "a.py").write_text("x = 1\n")
+    (root / ".gitignore").write_text("node_modules/\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "init")
+    return root, _git(root, "rev-parse", "HEAD")
+
+
+def test_clean_checkout_at_the_pin_is_the_pin(_repo: tuple[Any, str]) -> None:
+    root, sha = _repo
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "dep.js").write_text("ignored\n")
+    assert engineer._checkout_is(root, sha) is True
+
+
+def test_a_modified_tracked_file_is_not_the_pin(_repo: tuple[Any, str]) -> None:
+    root, sha = _repo
+    (root / "a.py").write_text("x = 2\n")
+    assert engineer._checkout_is(root, sha) is False
+
+
+def test_an_untracked_file_is_not_the_pin(_repo: tuple[Any, str]) -> None:
+    root, sha = _repo
+    (root / "extra.py").write_text("y = 1\n")
+    assert engineer._checkout_is(root, sha) is False
+
+
+def test_scratch_digest_reads_what_is_on_disk(tmp_path: Any) -> None:
+    from minions.crews.test_evidence import tree_digest_for
+
+    for f in PATCHES:
+        (tmp_path / f.path).write_text(f.content)
+    expected = tree_digest_for([(f.path, f.content) for f in PATCHES], tested_sha="s")
+    assert engineer._scratch_digest(tmp_path, list(PATCHES), "s") == expected
+    (tmp_path / PATCHES[0].path).write_text("tampered\n")
+    assert engineer._scratch_digest(tmp_path, list(PATCHES), "s") != expected
 
 
 def test_reevaluation_reads_the_tested_sha_not_the_moving_branch() -> None:
@@ -313,58 +466,151 @@ def test_a_key_for_another_order_revision_is_not_final(tmp_path, monkeypatch, _q
     )
 
 
-def test_a_legacy_two_part_key_stays_final(tmp_path, monkeypatch, _quiet) -> None:
+def test_a_legacy_two_part_key_is_history_not_a_new_pass(tmp_path, monkeypatch, _quiet) -> None:
     task = _task(EXPORTS)
     run = _run(task).model_copy(update={"work_order_checked_key": f"{MERGE_SHA}:pass"})
     report, store = _sweep(tmp_path, monkeypatch, run, task, _gh())
     assert store.runs[run.decision_id].work_order_checked_key == f"{MERGE_SHA}:pass"
-    assert report.work_order_outcomes[0].reason == "already evaluated for this merge"
+    assert report.work_order_outcomes[0].status == "recorded"
 
 
-# ---- 5. sprint floor binding ------------------------------------------------
+def test_a_legacy_unknown_verdict_is_not_final(tmp_path, monkeypatch, _quiet) -> None:
+    task = _task(EXPORTS)
+    run = _run(task).model_copy(update={"work_order_checked_key": "oldsha:unknown"})
+    report, store = _sweep(tmp_path, monkeypatch, run, task, _gh())
+    assert report.work_order_outcomes[0].status == "passed"  # evaluated live now
+    key = store.runs[run.decision_id].work_order_checked_key or ""
+    assert key.startswith(f"{MERGE_SHA}:") and key.endswith(":pass")
+
+
+def test_a_wrong_merge_key_is_never_reported_as_passed(tmp_path, monkeypatch, _quiet) -> None:
+    task = _task(EXPORTS)
+    forged = f"{'d' * 40}:{order_revision(EXPORTS, None)}:pass"
+    run = _run(task).model_copy(update={"work_order_checked_key": forged})
+    report, _store = _sweep(tmp_path, monkeypatch, run, task, _gh())
+    assert report.work_order_outcomes[0].status == "recorded"
+
+
+def test_unreviewed_delivery_is_not_stamped(tmp_path, monkeypatch, _quiet) -> None:
+    task = _task(EXPORTS)
+    run = _run(task).model_copy(update={"reviewed_head_sha": None})
+    report, store = _sweep(tmp_path, monkeypatch, run, task, _gh())
+    assert store.runs[run.decision_id].work_order_checked_key is None
+    assert "read unverified" in (report.work_order_outcomes[0].reason or "")
+
+
+def test_a_url_with_github_in_its_path_names_no_pr(tmp_path, monkeypatch, _quiet) -> None:
+    task = _task(EXPORTS)
+    run = _run(task, pr_url="https://example.invalid/github.com/o/demo/pull/7")
+    _report, store = _sweep(tmp_path, monkeypatch, run, task, _gh())
+    assert store.runs[run.decision_id].work_order_checked_key is None
+
+
+def test_a_new_revision_pass_moves_the_old_failure_to_history(
+    tmp_path, monkeypatch, _quiet
+) -> None:
+    task = _task(EXPORTS)
+    old_key = f"{MERGE_SHA}:{order_revision([{'kind': 'exports', 'arg': 'x'}], None)}:failed"
+    run = _run(task).model_copy(
+        update={"work_order_checked_key": old_key, "work_order_failure_decision_id": "dec-1"}
+    )
+    _report, store = _sweep(tmp_path, monkeypatch, run, task, _gh())
+    after = store.runs[run.decision_id]
+    assert after.work_order_failure_decision_id is None
+    assert after.work_order_failure_history == ["dec-1"]
+    assert (after.work_order_checked_key or "").endswith(":pass")
+
+
+# ---- 5. sprint floor binding: typed receipts only -------------------------
 
 FLOOR_CHECKS = [{"kind": "exports", "arg": "f"}, {"kind": "test_passes", "arg": "test_f"}]
+TASK_ID = "11111111-1111-4111-8111-111111111111"
+DEC_ID = "dec-1"
 
 
-def _floor(lines: list[str], tested_sha: str | None = "sha1") -> bool | None:
-    task = SimpleNamespace(payload={"work_order": {"checks": FLOOR_CHECKS}})
-    run = SimpleNamespace(work_order_check_results=lines, tested_sha=tested_sha)
+def _receipt(kind: str, arg: str, status: str = "pass", **kw: Any) -> dict[str, Any]:
+    tree = kw.pop("tree", "tree1")
+    r = {
+        "decision_id": DEC_ID,
+        "task_id": TASK_ID,
+        "order_revision": order_revision(FLOOR_CHECKS, tree),
+        "kind": kind,
+        "arg": arg,
+        "text": "",
+        "status": status,
+        "tested_sha": "sha1",
+        "tree_digest": tree,
+    }
+    r.update(kw)
+    return r
+
+
+def _floor(
+    lines: list[str],
+    receipts: list[dict[str, Any]] | None = None,
+    tested_sha: str | None = "sha1",
+) -> bool | None:
+    task = SimpleNamespace(id=TASK_ID, payload={"work_order": {"checks": FLOOR_CHECKS}})
+    run = SimpleNamespace(
+        decision_id=DEC_ID,
+        work_order_check_results=lines,
+        work_order_check_receipts=receipts or [],
+        tested_sha=tested_sha,
+    )
     return work_order_checks_pass(task, run)  # type: ignore[arg-type]
 
 
-def _line(status: str, stamp: str = "") -> str:
-    return f"test_passes test_f: {status} — receipt {stamp}".rstrip()
+LINES = ["exports f: pass — defined", "test_passes test_f: pass — receipt"]
+GOOD = [_receipt("exports", "f"), _receipt("test_passes", "test_f")]
 
 
-EXPORT_PASS = "exports f: pass — defined"
+def test_floor_does_not_credit_a_text_only_test_pass() -> None:
+    stamped = LINES[1] + " [evidence tested_sha=sha1 tree=tree1 rev=abc]"
+    assert _floor([LINES[0], stamped]) is False
 
 
-def test_floor_does_not_credit_an_unbound_test_pass() -> None:
-    assert _floor([EXPORT_PASS, _line("pass")]) is False
+def test_floor_credits_typed_receipts_for_this_order() -> None:
+    assert _floor(LINES, GOOD) is True
 
 
-def test_floor_credits_a_test_pass_bound_to_this_order() -> None:
-    rev = order_revision(FLOOR_CHECKS, "tree1")
-    stamp = f"[evidence tested_sha=sha1 tree=tree1 rev={rev}]"
-    assert _floor([EXPORT_PASS, _line("pass", stamp)]) is True
+def test_floor_refuses_receipts_without_a_run_tested_sha() -> None:
+    assert _floor(LINES, GOOD, tested_sha=None) is False
 
 
-def test_floor_does_not_credit_a_pass_for_another_order_revision() -> None:
-    rev = order_revision([{"kind": "test_passes", "arg": "other"}], "tree1")
-    stamp = f"[evidence tested_sha=sha1 tree=tree1 rev={rev}]"
-    assert _floor([EXPORT_PASS, _line("pass", stamp)]) is False
+def test_floor_refuses_a_receipt_for_another_tested_sha() -> None:
+    bad = [GOOD[0], _receipt("test_passes", "test_f", tested_sha="sha2")]
+    assert _floor(LINES, bad) is False
 
 
-def test_floor_does_not_credit_a_pass_for_another_tested_sha() -> None:
-    rev = order_revision(FLOOR_CHECKS, "tree1")
-    stamp = f"[evidence tested_sha=sha2 tree=tree1 rev={rev}]"
-    assert _floor([EXPORT_PASS, _line("pass", stamp)]) is False
+def test_floor_refuses_a_receipt_for_a_substituted_test() -> None:
+    bad = [GOOD[0], _receipt("test_passes", "test_wrong")]
+    assert _floor(LINES, bad) is False
 
 
-def test_floor_does_not_credit_a_pass_without_a_tree() -> None:
-    rev = order_revision(FLOOR_CHECKS, None)
-    stamp = f"[evidence tested_sha=sha1 tree=none rev={rev}]"
-    assert _floor([EXPORT_PASS, _line("pass", stamp)]) is False
+def test_floor_refuses_duplicate_or_extra_receipts() -> None:
+    assert _floor(LINES, [*GOOD, GOOD[1]]) is False
+    assert _floor(LINES, [*GOOD, _receipt("exports", "g")]) is False
+
+
+def test_floor_refuses_a_receipt_for_another_order_revision() -> None:
+    other = order_revision([{"kind": "test_passes", "arg": "other"}], "tree1")
+    bad = [GOOD[0], _receipt("test_passes", "test_f", order_revision=other)]
+    assert _floor(LINES, bad) is False
+
+
+def test_floor_refuses_receipts_of_two_different_trees() -> None:
+    bad = [GOOD[0], _receipt("test_passes", "test_f", tree="tree2")]
+    assert _floor(LINES, bad) is False
+
+
+def test_floor_refuses_a_receipt_for_another_decision() -> None:
+    bad = [GOOD[0], _receipt("test_passes", "test_f", decision_id="dec-2")]
+    assert _floor(LINES, bad) is False
+
+
+def test_floor_reads_a_failed_receipt_as_a_failure() -> None:
+    bad = [GOOD[0], _receipt("test_passes", "test_f", status="fail")]
+    assert _floor(LINES, bad) is False
 
 
 def test_dict_and_workcheck_revisions_agree() -> None:

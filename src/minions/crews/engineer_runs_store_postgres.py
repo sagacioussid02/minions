@@ -147,6 +147,9 @@ class PostgresEngineerRunStore:
             # D5). The floor reads them to count a merged PR; without them
             # every merged PR with a work order counted as unchecked.
             work_order_check_results=list(getattr(result, "work_order_checks", None) or []),
+            work_order_check_receipts=list(
+                getattr(result, "work_order_check_receipts", None) or []
+            ),
             # The JSON store's default: without it no run had an owner, so no
             # crew member's profile showed the work (#335).
             owner_agent_id=result.owner_agent_id or f"engineer@{project}",
