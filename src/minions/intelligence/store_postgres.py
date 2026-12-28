@@ -28,6 +28,10 @@ _S_COLS = (
 
 
 def _j(v: Any) -> Any:
+    """A jsonb column that holds an object or array. psycopg already decodes
+    jsonb; text is decoded here for drivers that don't. Never use this on a
+    column whose value may itself be a JSON string (a fact's ``value``): a
+    decoded string would be parsed a second time."""
     return json.loads(v) if isinstance(v, str) else v
 
 
@@ -44,7 +48,7 @@ def _baseline(r: Any) -> Baseline:
 def _fact(r: Any) -> Fact:
     return Fact(
         id=str(r[0]), baseline_id=str(r[1]), tenant_id=str(r[2]), project_id=str(r[3]),
-        generation=r[4], domain=r[5], subject=r[6], value=_j(r[7]), classification=r[8],
+        generation=r[4], domain=r[5], subject=r[6], value=r[7], classification=r[8],
         kind=r[9], evidence_type=r[10], locator=_j(r[11]) or {}, digest=r[12],
         source_revision=r[13], observed_at=r[14], stale=r[15], sensitivity=r[16],
     )  # fmt: skip

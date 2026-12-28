@@ -142,6 +142,10 @@ settings_app = typer.Typer(
     help="Project settings: what the crew may do without the owner.",
 )
 app.add_typer(settings_app, name="settings")
+intelligence_app = typer.Typer(
+    no_args_is_help=True, help="A project's knowledge baseline (company-knowledge)."
+)
+app.add_typer(intelligence_app, name="intelligence")
 direction_app = typer.Typer(
     no_args_is_help=True,
     help="Project direction: baselines, what changed, and the crew's direction.",
@@ -6613,6 +6617,85 @@ def war_room_end(
         rprint("No war room was active.")
         return
     rprint(f"War room on {ended.project} ended: {reason}")
+
+
+def _intelligence_manifest(project: str, tenant: str | None) -> Manifest:
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    return m
+
+
+@intelligence_app.command("refresh")
+def intelligence_refresh(
+    project: str = typer.Option(..., "--project", "-p"),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Tenant id; omit for the founder workspace."
+    ),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Collect what the crew knows about one project and write the next
+    baseline version when anything changed. No model calls. Dry run: reads
+    everything, writes nothing."""
+    from minions.intelligence.live import refresh_for_manifest
+
+    m = _intelligence_manifest(project, tenant)
+    gh = _open_github_client(m, required=False)
+    result = refresh_for_manifest(m, reason="manual", dry_run=dry_run, github_client=gh)
+    typer.echo(f"{m.name}: {result.summary()}")
+
+
+@intelligence_app.command("show")
+def intelligence_show(
+    project: str = typer.Option(..., "--project", "-p"),
+    tenant: str | None = typer.Option(
+        None, "--tenant", help="Tenant id; omit for the founder workspace."
+    ),
+    role: str = typer.Option("po", "--role", help="Whose view: po, manager, engineer, ..."),
+    limit: int = typer.Option(10, "--limit"),
+) -> None:
+    """The project's current baseline, as one role reads it."""
+    from minions.db.connection import tenant_scope
+    from minions.intelligence.live import resolve_ref
+    from minions.intelligence.query import pin, query
+    from minions.intelligence.store_factory import make_intelligence_store
+
+    m = _intelligence_manifest(project, tenant)
+    ref, why = resolve_ref(m)
+    if ref is None:
+        typer.echo(f"{m.name}: {why}")
+        raise typer.Exit(1)
+    with tenant_scope(ref.tenant_id):
+        store = make_intelligence_store()
+        p = pin(
+            store, tenant_id=ref.tenant_id, project_id=ref.project_id, generation=ref.generation
+        )
+        if p is None:
+            typer.echo(f"{m.name}: no baseline yet")
+            return
+        res = query(
+            store,
+            tenant_id=ref.tenant_id,
+            project_id=ref.project_id,
+            baseline_id=p.baseline_id,
+            role=role,
+            limit=limit,
+        )
+    if res is None:
+        typer.echo(f"{m.name}: baseline v{p.version} could not be read")
+        raise typer.Exit(1)
+    typer.echo(f"{m.name}: baseline v{res.version} ({res.baseline_id})")
+    for gap in res.gaps:
+        typer.echo(f"  gap: {gap}")
+    for it in res.items:
+        flags = "".join(x for x, on in (("!", it.risk), ("~", it.stale)) if on)
+        typer.echo(f"  {flags:2}{it.domain}/{it.subject} = {it.value!r}  [{it.fact_id[:8]}]")
 
 
 @initiative_app.command("capacity")
