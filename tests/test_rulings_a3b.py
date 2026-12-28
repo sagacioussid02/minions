@@ -38,7 +38,7 @@ INDEPENDENT_REASON = "merge response lost; outcome unproven"
 
 
 class _MergeGH:
-    def __init__(self, head: str, repo: str | None = None) -> None:
+    def __init__(self, head: str, repo: str | None = "duetclaude/wordtally") -> None:
         self.head = head
         self.repo = repo
         self.comments: list[str] = []
