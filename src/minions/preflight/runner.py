@@ -369,7 +369,15 @@ def _run_step(
     network: NetworkPosture,
 ) -> PreflightStepResult:
     safe_env = _safe_env()
-    wrapped = _apply_network_sandbox(command, posture=network, step=step)
+    # The test step reports named results where its runner can
+    # (preflight.test_results); the recorded command stays the project's.
+    parse = None
+    run_command = command
+    if step == "test":
+        from minions.preflight.test_results import structured
+
+        run_command, parse = structured(command)
+    wrapped = _apply_network_sandbox(run_command, posture=network, step=step)
     start = time.monotonic()
     timed_out = False
     try:
@@ -401,6 +409,13 @@ def _run_step(
         ) + f"\n[preflight] step '{step}' timed out after {timeout}s"
     duration = time.monotonic() - start
     ok = (exit_code == 0) and not timed_out
+    tests = None
+    if parse is not None:
+        try:
+            tests, stdout = parse(stdout, scratch)
+        except Exception:  # noqa: BLE001 - a report we can't read is no record, never a failure
+            logger.warning("could not read the test step's structured results", exc_info=True)
+            tests = None
     return PreflightStepResult(
         step=step,  # type: ignore[arg-type]
         command=command,
@@ -410,6 +425,7 @@ def _run_step(
         duration_seconds=round(duration, 3),
         timed_out=timed_out,
         ok=ok,
+        tests=tests,
     )
 
 

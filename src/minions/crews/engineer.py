@@ -439,6 +439,9 @@ def _run_preflight_gate(
                 if test_step is not None
                 else None
             )
+            # The test step this attempt ran: the record the work order's
+            # test checks are judged on once the gate passes.
+            state["test_step"] = test_step
             if report.ok:
                 state["ok"] = True
                 state["retries"] = attempts
@@ -1365,6 +1368,67 @@ def _format_claims(violations: list[str]) -> str:
     return "; ".join(f"[claim-{i}] {v}" for i, v in enumerate(violations, start=1))
 
 
+def _recheck_work_orders_after_preflight(
+    *,
+    task: SprintTask | None,
+    files: list[FilePatch],
+    checked_files: list[FilePatch],
+    github: GitHubClient,
+    branch: str,
+    preflight_state: dict[str, object],
+    prior: list[str],
+) -> list[str]:
+    """The work order's check results for the change that will be pushed.
+
+    The claim gate evaluates the checks before preflight, when no test has
+    run, so its ``test_passes`` and ``base_tests_pass`` results are always
+    unknown; and a preflight correction can change the files after it.
+    Preflight's final test step ran on exactly the tree this run pushes
+    (the base plus ``files``), so every check is evaluated again here
+    against that tree, with that step as the test evidence.
+
+    Recording only: what blocks a PR is unchanged. Returns ``prior`` when
+    there is nothing new to say or the tree can't be read.
+    """
+    from minions.crews.work_order_checks import StepTestEvidence, evaluate_work_order_checks
+
+    checks = _work_order_checks_for(task)
+    if not checks:
+        return prior
+    evidence = StepTestEvidence.from_step(preflight_state.get("test_step"))
+    changed = [(f.path, f.content) for f in files] != [(f.path, f.content) for f in checked_files]
+    if evidence is None and not changed:
+        return prior
+    try:
+        repo_files = github.list_files(branch=branch)
+    except Exception:  # noqa: BLE001 - no tree, keep what the claim gate recorded
+        return prior
+    by_path = {f.path: f.content for f in files}
+    present = set(repo_files)
+
+    def read(path: str) -> str | None:
+        if path in by_path:
+            return by_path[path]
+        if path not in present:
+            return None
+        try:
+            return github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a fail
+            return None
+
+    try:
+        results = evaluate_work_order_checks(
+            checks,
+            read_file=read,
+            files=[*repo_files, *(f.path for f in files if f.path not in present)],
+            test_evidence=evidence,
+        )
+    except Exception:  # noqa: BLE001 - a broken check never crashes the run
+        logger.warning("work-order recheck after preflight failed", exc_info=True)
+        return prior
+    return [r.render() for r in results]
+
+
 def _work_order_checks_for(task: SprintTask | None) -> list[WorkCheck]:
     """The task's work-order DONE WHEN checks (work-orders-plan-gate D1/D5).
 
@@ -1983,6 +2047,7 @@ def run_engineer_crew(
         "suite_counts_head": None,
         "suite_counts_base": None,
     }
+    claim_checked_files = list(allowed_files)
     if (
         not dry_run
         and getattr(manifest, "preflight", None) is not None
@@ -2027,6 +2092,20 @@ def run_engineer_crew(
                 preflight_adjustments=list(preflight_state.get("adjustments") or []),  # type: ignore[arg-type]
                 suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
                 suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
+            )
+
+        # The work order's checks, judged again on the tree preflight just
+        # tested, with its test step as the evidence (sprint close counted
+        # test checks as unknown without it: go-tally Sprint 5, Dec 28).
+        if preflight_state.get("ok"):
+            wo_check_results = _recheck_work_orders_after_preflight(
+                task=task,
+                files=allowed_files,
+                checked_files=claim_checked_files,
+                github=github,
+                branch=read_branch,
+                preflight_state=preflight_state,
+                prior=wo_check_results,
             )
 
     # Public-API guard (#427): the final change set's exported surface

@@ -28,6 +28,7 @@ from minions.crews.api_surface import (
     ts_exports,
 )
 from minions.models.sprint_plan import WorkCheck, render_work_check
+from minions.preflight.test_results import TestRecord
 
 CheckStatus = Literal["pass", "fail", "unknown"]
 
@@ -188,6 +189,53 @@ def evaluate_work_order_checks(
             else:
                 out.append(CheckResult(check, "fail", "the base suite did not pass at this head"))
     return out
+
+
+@dataclass(frozen=True)
+class StepTestEvidence:
+    """Test evidence from preflight's final test step, for the tree it tested.
+
+    Preflight runs the project's tests on the base with this run's exact
+    change applied, which is the tree the PR pushes, so its test step is a
+    record for that head. Nothing here reads text from the output:
+
+    - ``test_passed(name)`` reads only the step's structured record
+      (``PreflightStepResult.tests``); without one it is unknown;
+    - ``base_tests_passed()`` reads the step's exit code. A step that timed
+      out is unknown, and so is a structured record in which no test ran.
+    """
+
+    completed: bool
+    exit_ok: bool
+    record: TestRecord | None
+
+    @classmethod
+    def from_step(cls, step: object | None) -> StepTestEvidence | None:
+        """Evidence from a ``PreflightStepResult`` for the ``test`` step."""
+        if step is None or getattr(step, "step", None) != "test":
+            return None
+        return cls(
+            completed=not bool(getattr(step, "timed_out", False)),
+            exit_ok=bool(getattr(step, "ok", False)),
+            record=getattr(step, "tests", None),
+        )
+
+    def test_passed(self, name: str) -> bool | None:
+        if self.record is None:
+            return None
+        return self.record.outcome(name)
+
+    def base_tests_passed(self) -> bool | None:
+        if not self.completed:
+            return None
+        if not self.exit_ok:
+            return False
+        if self.record is not None and self.record.ran == 0:
+            return None
+        return True
+
+
+TEST_CHECK_KINDS = frozenset({"test_passes", "base_tests_pass"})
 
 
 def check_failures(results: Iterable[CheckResult]) -> list[str]:

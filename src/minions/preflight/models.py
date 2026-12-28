@@ -17,6 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from minions.preflight.test_results import TestRecord
+
 # Steps run in this order; the first failure of a required step aborts.
 REQUIRED_STEPS: tuple[str, ...] = ("install", "typecheck", "build")
 OPTIONAL_STEPS: tuple[str, ...] = ("test", "lint")
@@ -91,6 +93,10 @@ class PreflightStepResult(BaseModel):
     duration_seconds: float = 0.0
     timed_out: bool = False
     ok: bool
+    # The test step's named results, when its runner reported them in a
+    # structured form (preflight.test_results). None means no such record,
+    # never "no tests": a work order's test checks then stay unknown.
+    tests: TestRecord | None = None
 
 
 class PreflightReport(BaseModel):
