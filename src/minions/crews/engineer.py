@@ -426,7 +426,13 @@ def _run_preflight_gate(
             )
             _persist(report.adjustments)
             state["steps"] = [
-                {"step": s.step, "command": s.command, "ok": s.ok} for s in report.steps
+                {
+                    "step": s.step,
+                    "command": s.command,
+                    "ok": s.ok,
+                    "test_receipts": s.test_receipts,
+                }
+                for s in report.steps
             ]
             # Head suite counts from this attempt's test step (task 5):
             # the most recent gate run is the head that would be pushed,
@@ -703,6 +709,411 @@ def _run_base_test_check(
         )
 
 
+# ---------------------------------------------------------------------------
+# Head-test evidence (test-evidence fix, Dec 28)
+#
+# The claim gate evaluates a work order's checks BEFORE preflight, with
+# no test evidence, so test_passes / base_tests_pass could only read
+# unknown — and unknown never counts at sprint close, which made every
+# test-carrying order uncountable (go-tally Sprint 5 closed 0/2 with
+# both PRs merged in-window). After the preflight gate passes, the
+# run re-evaluates the order's checks against the FINAL file set with
+# the evidence captured here (crews/test_evidence.py): the final
+# preflight test step's own outcome, plus a scoped reporter run of the
+# changed test files on the final tree, parsed by the same parsers the
+# base-test runner above uses. The re-evaluation replaces the recorded
+# results — it is the evaluation the sprint floor reads at close. It
+# never blocks the run: preflight already gated the push, and a check
+# the evidence cannot decide stays unknown, exactly as before.
+# ---------------------------------------------------------------------------
+
+# Bound on test files read while collecting the final tree's defined
+# test-case names — the same bound as the post-merge sweep's scan.
+_MAX_EVIDENCE_TEST_FILES = 100
+
+
+def _after_merge_reader(
+    github: GitHubClient,
+    files: list[FilePatch],
+    branch: str,
+    repo_files: list[str] | None = None,
+) -> tuple[Callable[[str], str | None], list[str]]:
+    """(read_file, file_list) for the tree as it would be after merging.
+
+    The repo's files on ``branch`` with the patch's contents overlaid —
+    the claim gate's snapshot construction, shared with the
+    post-preflight re-evaluation so both evaluations read the same
+    tree. ``github.list_files`` may raise; callers treat that as an
+    unreadable tree.
+    """
+    if repo_files is None:
+        repo_files = github.list_files(branch=branch)
+    by_path = {f.path: f.content for f in files}
+    present = set(repo_files)
+
+    def read_file(path: str) -> str | None:
+        if path in by_path:
+            return by_path[path]
+        if path not in present:
+            return None
+        try:
+            return github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
+            return None
+
+    after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
+    return read_file, after_merge
+
+
+def _evidence_revision(checks: list[WorkCheck], evidence: object) -> str:
+    """The order revision an evaluation was judged under: the checks
+    themselves, hashed — a changed check set is a different revision
+    and old lines never describe it."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for c in checks:
+        h.update(f"{c.kind}:{c.arg}:{c.text}\n".encode())
+    digest = getattr(evidence, "tree_digest", None)
+    h.update(f"tree:{digest or ''}".encode())
+    return h.hexdigest()[:12]
+
+
+def _reevaluate_work_order_checks(
+    *,
+    github: GitHubClient,
+    files: list[FilePatch],
+    branch: str,
+    checks: list[WorkCheck],
+    evidence: object,
+) -> list[CheckResult] | None:
+    """Re-evaluate ``checks`` against the final tree, with test evidence.
+
+    None when the tree cannot be read or the evaluation itself breaks
+    — the caller then keeps the claim gate's recorded lines. A broken
+    re-evaluation is never a pass and never a crash.
+
+    Evidence is bound to the exact tree it was captured from (Dot #747
+    point 4): when the evidence carries a tree digest and the file set
+    here digests differently — a repair, a correction, a moved head —
+    its test verdicts are downgraded to unknown rather than retained
+    as final truth, and every test-check line records the evidence
+    SHA / tree digest / order revision it was judged under.
+    """
+    from minions.crews.test_evidence import tree_digest_for
+    from minions.crews.work_order_checks import CheckResult, evaluate_work_order_checks
+
+    try:
+        read_file, file_list = _after_merge_reader(github, files, branch)
+        ev = evidence
+        expected_digest = getattr(evidence, "tree_digest", None)
+        tested_sha = getattr(evidence, "tested_sha", None)
+        if expected_digest:
+            actual = tree_digest_for([(f.path, f.content) for f in files], tested_sha=tested_sha)
+            if actual != expected_digest:
+                # Receipts for a different tree decide nothing here.
+                ev = _NullEvidence()
+        results = evaluate_work_order_checks(
+            checks,
+            read_file=read_file,
+            files=file_list,
+            test_evidence=ev,  # type: ignore[arg-type]
+        )
+        revision = _evidence_revision(checks, evidence)
+        annotated: list[CheckResult] = []
+        for r in results:
+            if r.check.kind in ("test_passes", "base_tests_pass"):
+                annotated.append(
+                    CheckResult(
+                        r.check,
+                        r.status,
+                        f"{r.detail} [evidence tested_sha={tested_sha or 'none'} "
+                        f"tree={expected_digest or 'none'} rev={revision}]",
+                    )
+                )
+            else:
+                annotated.append(r)
+        return annotated
+    except Exception:  # noqa: BLE001 — a broken check is unknown, never a pass
+        logger.warning("work-order check re-evaluation failed", exc_info=True)
+        return None
+
+
+class _NullEvidence:
+    """Evidence that decides nothing (used when receipts cannot bind)."""
+
+    def test_passed(self, name: str) -> bool | None:
+        return None
+
+    def base_tests_passed(self) -> bool | None:
+        return None
+
+
+def _make_head_test_runner(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    target_branch: str | None,
+) -> Callable[[], Any] | None:
+    """The scoped reporter run on the FINAL tree, or None.
+
+    Mirrors ``_make_base_test_runner``, but the scratch tree is the
+    base checkout with the run's FULL final patch set applied — the
+    tests execute against the code as it will be pushed — and the
+    scoped command covers the changed test files. None when there are
+    no changed test files or no test step to scope; the returned
+    callable returns None whenever its run cannot be made or parsed.
+    """
+    from minions.crews.api_surface import is_test_path
+    from minions.crews.base_test_check import extract_test_case_names
+
+    test_files = [f.path for f in allowed_files if is_test_path(f.path)]
+    if not test_files:
+        return None
+    names_by_file: dict[str, list[str]] = {}
+    for f in allowed_files:
+        if f.path in test_files:
+            names = extract_test_case_names(f.path, f.content)
+            if names:
+                names_by_file[f.path] = names
+
+    def run() -> Any:
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from minions.preflight.adjustments_store import default_store
+        from minions.preflight.profile import derive_profile
+        from minions.preflight.runner import _apply_patches, _populate_scratch, _run_step
+        from minions.working_tree import resolve_working_tree
+
+        try:
+            cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
+            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
+        except Exception:  # noqa: BLE001 — no tree, no run
+            logger.warning("head-test runner: could not resolve tree", exc_info=True)
+            return None
+        try:
+            profile = derive_profile(
+                manifest=manifest,
+                repo_root=repo_clone,
+                decision=decision,
+                store=default_store(),
+            )
+            config = profile.to_config(manifest.preflight)
+        except Exception:  # noqa: BLE001 — no profile, no test step to run
+            logger.warning("head-test runner: could not derive profile", exc_info=True)
+            return None
+        if not config.enabled or not config.test:
+            return None
+        scoped = _scoped_base_test_command(config.test, test_files)
+        if scoped is None:
+            return None
+        scratch = Path(tempfile.mkdtemp(prefix="minions-head-test-"))
+        try:
+            _populate_scratch(repo_clone, scratch)
+            _apply_patches(list(allowed_files), scratch)
+            result = _run_step(
+                step="test",
+                command=scoped.command,
+                scratch=scratch,
+                timeout=config.timeout_seconds,
+                network=config.network,
+            )
+            output = f"{result.stdout_tail}\n{result.stderr_tail}"
+            if scoped.reporter == "pytest-junit":
+                report = scratch / _BASE_TEST_REPORT_PYTEST
+                if not report.exists():
+                    return None
+                return _parse_pytest_junitxml(report.read_text(errors="replace"))
+            if scoped.reporter == "vitest-json":
+                report = scratch / _BASE_TEST_REPORT_VITEST
+                if not report.exists():
+                    return None
+                return _parse_vitest_json(
+                    report.read_text(errors="replace"),
+                    candidates_by_file=names_by_file,
+                )
+            if scoped.reporter == "go-json":
+                report = scratch / _BASE_TEST_REPORT_GO
+                if not report.exists():
+                    return None
+                all_names = [n for names in names_by_file.values() for n in names]
+                return _parse_go_test_json(
+                    report.read_text(errors="replace"),
+                    candidates=all_names,
+                    fallback_output=output,
+                )
+            return _parse_scoped_output_fallback(output, scoped.stack)
+        except Exception:  # noqa: BLE001 — an unmade run is no evidence, not a crash
+            logger.warning("head-test runner failed", exc_info=True)
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    return run
+
+
+def _test_command_filtered(command: str | None) -> bool:
+    """True when a test command selects a subset (``-k``, ``--deselect``,
+    a scoped ``go test -run``): its green result is not the full suite."""
+    if not command:
+        return True
+    if " -k " in f" {command} " or "--deselect" in command or " -k=" in command:
+        return True
+    if "-run" in command and "-run ./" not in command and "-run=./" not in command:
+        # A named -run pattern scopes go tests; ``go test ./...`` has none.
+        import re as _re
+
+        m = _re.search(r"-run[= ]+(\S+)", command)
+        if m and m.group(1) not in (".", ".*", "./..."):
+            return True
+    return False
+
+
+def _capture_head_test_evidence(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    github: GitHubClient,
+    allowed_files: list[FilePatch],
+    read_branch: str,
+    target_branch: str | None,
+    preflight_state: dict[str, object],
+    run_head_tests: Callable[[], Any] | None = None,
+    checks: list[WorkCheck] | None = None,
+) -> Any:
+    """Build the final head's ``HeadTestEvidence``. Never raises.
+
+    Receipts come FIRST from the actual final-preflight test step:
+    ``preflight_state["steps"]`` carries that step's parsed per-test
+    execution receipts (the runner attached a machine-readable reporter
+    to the step itself). The bounded scoped reporter run is used ONLY
+    when a named ``test_passes`` check needs a test those receipts do
+    not decide AND the exact tree is verified (a ``tested_sha`` plus
+    the final file set's digest). When the order carries no test check
+    at all, neither the scoped run nor any test-file scan happens
+    (Dot #747 point 1 waste fix). A definition is never evidence, so
+    no definition scan is performed at all.
+    """
+    from minions.crews.test_evidence import HeadTestEvidence, tree_digest_for
+
+    steps = preflight_state.get("steps")
+    test_step = (
+        next((s for s in steps if isinstance(s, dict) and s.get("step") == "test"), None)
+        if isinstance(steps, list)
+        else None
+    )
+    suite_passed: bool | None = None
+    command: str | None = None
+    receipts: dict[str, Any] = {}
+    if test_step is not None:
+        if test_step.get("ok") is not None:
+            suite_passed = bool(test_step.get("ok"))
+        command = test_step.get("command")  # type: ignore[assignment]
+        raw_receipts = test_step.get("test_receipts")
+        if isinstance(raw_receipts, dict):
+            receipts = raw_receipts
+
+    _raw_sha = preflight_state.get("tested_sha")
+    tested_sha: str | None = _raw_sha if isinstance(_raw_sha, str) else None
+    digest = tree_digest_for([(f.path, f.content) for f in allowed_files], tested_sha=tested_sha)
+
+    def _names(key: str) -> set[str]:
+        raw = receipts.get(key) or []
+        return {str(n) for n in raw} if isinstance(raw, list) else set()
+
+    passed = _names("passed")
+    failed = _names("failed")
+    errored = _names("errored")
+    skipped = _names("skipped")
+    passed_ids = _names("passed_ids")
+    failed_ids = _names("failed_ids")
+    errored_ids = _names("errored_ids")
+    skipped_ids = _names("skipped_ids")
+
+    # Base coverage: the full unfiltered preflight step ran, its own
+    # receipts exist, and they cover the suite counts that step
+    # reported (when counts were recorded).
+    collected = len(passed | failed | errored | skipped)
+    counts = preflight_state.get("suite_counts_head")
+    counts_total = getattr(counts, "total", None)
+    base_coverage_complete = bool(
+        receipts
+        and suite_passed is not None
+        and not _test_command_filtered(command)
+        and (counts_total is None or collected >= int(counts_total))
+    )
+
+    # Which named tests still need a verdict?
+    named_needed: list[str] = []
+    if checks is None:
+        named_needed = ["*"]  # legacy callers: preserve the injected-runner path
+    else:
+        for c in checks:
+            if c.kind == "test_passes" and c.arg:
+                decided = (
+                    c.arg in passed or c.arg in failed or c.arg in passed_ids or c.arg in failed_ids
+                )
+                if not decided:
+                    named_needed.append(c.arg)
+    needs_test_evidence = checks is None or any(
+        c.kind in ("test_passes", "base_tests_pass") for c in checks
+    )
+
+    if named_needed and needs_test_evidence and tested_sha:
+        runner = run_head_tests
+        if runner is None:
+            runner = _make_head_test_runner(
+                manifest=manifest,
+                decision=decision,
+                allowed_files=allowed_files,
+                target_branch=target_branch,
+            )
+        if runner is not None:
+            with suppress(Exception):
+                run = runner()
+                if run is not None:
+                    passed.update(str(n) for n in run.passed)
+                    failed.update(str(n) for n in run.failed_assertion)
+                    errored.update(str(n) for n in run.error_texts())
+                    skipped.update(str(n) for n in getattr(run, "skipped", ()) or ())
+                    ids = getattr(run, "execution_ids", {}) or {}
+                    status_by_name = {}
+                    for n in run.passed:
+                        status_by_name[str(n)] = "passed_ids"
+                    for n in run.failed_assertion:
+                        status_by_name[str(n)] = "failed_ids"
+                    for n in getattr(run, "skipped", ()) or ():
+                        status_by_name[str(n)] = "skipped_ids"
+                    for n in run.error_texts():
+                        status_by_name[str(n)] = "errored_ids"
+                    for name, bucket in status_by_name.items():
+                        full = ids.get(name) if isinstance(ids, dict) else None
+                        if full:
+                            {
+                                "passed_ids": passed_ids,
+                                "failed_ids": failed_ids,
+                                "skipped_ids": skipped_ids,
+                                "errored_ids": errored_ids,
+                            }[bucket].add(str(full))
+    return HeadTestEvidence(
+        tested_sha=tested_sha,
+        suite_passed=suite_passed,
+        passed=frozenset(passed),
+        failed=frozenset(failed),
+        errored=frozenset(errored),
+        skipped=frozenset(skipped),
+        passed_ids=frozenset(passed_ids),
+        failed_ids=frozenset(failed_ids),
+        errored_ids=frozenset(errored_ids),
+        skipped_ids=frozenset(skipped_ids),
+        tree_digest=digest,
+        base_coverage_complete=base_coverage_complete,
+    )
+
+
 def _make_base_test_runner(
     *,
     manifest: Manifest,
@@ -927,24 +1338,35 @@ def _parse_pytest_junitxml(text: str) -> Any:
         return None
     failed: list[str] = []
     passed: list[str] = []
+    skipped: list[str] = []
     errored: dict[str, str] = {}
+    execution_ids: dict[str, str] = {}
     seen = False
     for case in root.iter("testcase"):
         name = case.get("name")
         if not name:
             continue
         seen = True
+        classname = case.get("classname")
+        execution_ids[name] = f"{classname}::{name}" if classname else name
         failure = case.find("failure")
         error = case.find("error")
         if failure is not None:
             failed.append(name)
         elif error is not None:
             errored[name] = ((error.get("message") or "") + "\n" + (error.text or ""))[:500]
-        elif case.find("skipped") is None:
+        elif case.find("skipped") is not None:
+            # A skipped testcase did NOT execute: it is a skipped
+            # receipt, never a pass (Dot #747 probe 1).
+            skipped.append(name)
+        else:
             passed.append(name)
     if not seen:
         return None
-    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+    return BaseRun(
+        failed_assertion=failed, errored=errored, passed=passed,
+        skipped=skipped, execution_ids=execution_ids,
+    )  # fmt: skip
 
 
 def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -> Any:
@@ -968,7 +1390,9 @@ def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -
         return None
     failed: list[str] = []
     passed: list[str] = []
+    skipped: list[str] = []
     errored: dict[str, str] = {}
+    execution_ids: dict[str, str] = {}
     seen = False
     for suite in suites:
         if not isinstance(suite, dict):
@@ -982,11 +1406,15 @@ def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -
                 if not isinstance(title, str) or not title:
                     continue
                 seen = True
+                suite_name = str(suite.get("name") or "")
+                execution_ids[title] = f"{suite_name}::{title}" if suite_name else title
                 status = entry.get("status")
                 if status == "passed":
                     passed.append(title)
                 elif status == "failed":
                     failed.append(title)
+                elif status in ("skipped", "pending", "todo"):
+                    skipped.append(title)
             continue
         if suite.get("status") == "failed":
             suite_path = str(suite.get("name") or "")
@@ -998,7 +1426,13 @@ def _parse_vitest_json(text: str, *, candidates_by_file: dict[str, list[str]]) -
                         errored[name] = message
     if not seen:
         return None
-    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+    return BaseRun(
+        failed_assertion=failed,
+        errored=errored,
+        passed=passed,
+        skipped=skipped,
+        execution_ids=execution_ids,
+    )
 
 
 def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: str = "") -> Any:
@@ -1014,6 +1448,7 @@ def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: st
 
     failed: list[str] = []
     passed: list[str] = []
+    skipped: list[str] = []
     outputs: dict[str, list[str]] = {}
     package_output: list[str] = []
     package_failed = False
@@ -1043,6 +1478,9 @@ def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: st
         elif action == "pass" and isinstance(test, str) and test:
             if test not in passed:
                 passed.append(test)
+        elif action == "skip" and isinstance(test, str) and test:
+            if test not in skipped:
+                skipped.append(test)
         elif action == "fail" and not test:
             package_failed = True
     if not seen_event:
@@ -1053,7 +1491,13 @@ def _parse_go_test_json(text: str, *, candidates: list[str], fallback_output: st
     if candidates and (build_failed or (package_failed and not failed and not passed)):
         evidence = ("".join(package_output) or fallback_output)[:500]
         errored = dict.fromkeys(candidates, evidence)
-    return BaseRun(failed_assertion=failed, errored=errored, passed=passed)
+    return BaseRun(
+        failed_assertion=failed,
+        errored=errored,
+        passed=passed,
+        skipped=skipped,
+        execution_ids={n: n for n in [*passed, *failed, *skipped]},
+    )
 
 
 _GO_FALLBACK_RE = re.compile(r"^---\s+(FAIL|PASS):\s+(\w+)", re.MULTILINE)
@@ -1272,18 +1716,9 @@ def claim_violations(
     # exports, as it will be after the merge.
     from minions.crews.doc_examples import doc_example_violations
 
-    by_path = {f.path: f.content for f in files}
-    present = set(repo_files)
-
-    def _read_after_merge(path: str) -> str | None:
-        if path in by_path:
-            return by_path[path]
-        if path not in present:
-            return None
-        try:
-            return github.get_text_file(path=path, branch=branch)
-        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
-            return None
+    _read_after_merge, after_merge = _after_merge_reader(
+        github, files, branch, repo_files=repo_files
+    )
 
     with suppress(Exception):
         found = [*found, *doc_example_violations(files, _read_after_merge)]
@@ -1296,7 +1731,6 @@ def claim_violations(
             # creates. Without the new ones an `exports` check on a symbol
             # the patch adds in a new file always failed (go-tally
             # FormatMoney in format_money.go, Sprint 0 and Sprint 1, Dec 26).
-            after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
             results = evaluate_work_order_checks(
                 work_order_checks, read_file=_read_after_merge, files=after_merge
             )
@@ -2028,6 +2462,40 @@ def run_engineer_crew(
                 suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
                 suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
+
+    # Post-preflight work-order re-evaluation (test-evidence fix,
+    # Dec 28): the claim gate ran BEFORE preflight, so its test checks
+    # could only read unknown (no test-run record for the head existed
+    # yet) and its other results describe the pre-correction file set —
+    # preflight corrections replace files inside the gate. When the
+    # gate passed and the task's order carries checks, re-evaluate the
+    # whole set against the FINAL files with the final head's test
+    # evidence, and record THAT evaluation: it is the one the sprint
+    # floor reads at close. Record-only — preflight already gated the
+    # push, and a check the evidence cannot decide stays unknown.
+    if not dry_run and preflight_state.get("ok") is True:
+        order_checks = _work_order_checks_for(task)
+        if order_checks:
+            evidence = _capture_head_test_evidence(
+                manifest=manifest,
+                decision=decision,
+                github=github,
+                allowed_files=allowed_files,
+                read_branch=read_branch,
+                target_branch=target_branch,
+                preflight_state=preflight_state,
+                checks=order_checks,
+            )
+            final_results = _reevaluate_work_order_checks(
+                github=github,
+                files=allowed_files,
+                branch=read_branch,
+                checks=order_checks,
+                evidence=evidence,
+            )
+            if final_results is not None:
+                wo_check_results = [r.render() for r in final_results]
+                output.work_order_check_results = wo_check_results
 
     # Public-API guard (#427): the final change set's exported surface
     # is compared against the base before anything is pushed. A removal

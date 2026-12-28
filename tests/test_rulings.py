@@ -29,6 +29,18 @@ from minions.questions.store import QuestionStore
 T0 = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 TENANT = "9d24dd7e-0000-4000-8000-000000000001"
 
+# PR-A3c: an effectful ruling now requires a complete PR identity on the
+# question — a ruling with NO identity is denied, never routed (Dot's
+# post-#746 probe 1). The tests below that pin an effectful action being
+# carried out therefore carry the run's full identity explicitly; they
+# previously encoded the no-identity defect as expected behavior.
+_PR_IDENTITY: dict[str, Any] = {
+    "related_pr_url": "https://github.com/duetclaude/wordtally/pull/5",
+    "related_pr_repo": "duetclaude/wordtally",
+    "related_pr_number": 5,
+    "blocks": "pr:https://github.com/duetclaude/wordtally/pull/5",
+}
+
 
 class _GH:
     def __init__(self) -> None:
@@ -140,7 +152,7 @@ def test_model_values_are_normalized() -> None:
 
 
 def test_owner_another_round_resets_the_loop_once(tmp_path: Path) -> None:
-    q = _question(QuestionStatus.ANSWERED, answer="Reset it and try another round")
+    q = _question(QuestionStatus.ANSWERED, answer="Reset it and try another round", **_PR_IDENTITY)
     runs, questions, rec = _setup(tmp_path, q)
     gh = _GH()
 
@@ -161,7 +173,9 @@ def test_owner_another_round_resets_the_loop_once(tmp_path: Path) -> None:
 
 
 def test_crew_close_closes_the_pr(tmp_path: Path) -> None:
-    q = _question(QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close")
+    q = _question(
+        QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close", **_PR_IDENTITY
+    )
     runs, questions, rec = _setup(tmp_path, q)
     gh = _GH()
 
@@ -270,7 +284,9 @@ class _HeadGH(_GH):
 def test_a_ruling_about_an_older_head_is_asked_again(tmp_path: Path) -> None:
     """Beta design rule 5: a ruling is pinned to the head it was asked about.
     The owner pushed a fix after the escalation; "close" must not close it."""
-    q = _question(QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close")
+    q = _question(
+        QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close", **_PR_IDENTITY
+    )
     runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _HeadGH("bbb2222")
 
@@ -284,7 +300,9 @@ def test_a_ruling_about_an_older_head_is_asked_again(tmp_path: Path) -> None:
 
 
 def test_a_ruling_at_the_same_head_is_carried_out(tmp_path: Path) -> None:
-    q = _question(QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close")
+    q = _question(
+        QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close", **_PR_IDENTITY
+    )
     runs, questions, _rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
     gh = _HeadGH("aaa1111")
     assert _apply(runs, questions, gh)[0].status == "applied"
@@ -367,7 +385,7 @@ def test_an_owner_instruction_is_another_round_with_their_words(tmp_path: Path) 
     assert parse_owner_answer("leave it, I'll fix it") == "leave"
     assert parse_owner_answer("looks fine to me") is None
 
-    q = _question(QuestionStatus.ANSWERED, answer=words)
+    q = _question(QuestionStatus.ANSWERED, answer=words, **_PR_IDENTITY)
     runs, questions, rec = _setup(tmp_path, q)
     out = _apply(runs, questions, _GH())
     assert out[0].status == "applied" and out[0].action == "another_round"

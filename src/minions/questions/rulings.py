@@ -198,30 +198,103 @@ def _current_head(
     record: EngineerRunRecord,
     manifest: Manifest | None,
     open_github: Callable[[Manifest], GitHubClient | None],
+    *,
+    client: GitHubClient | None = None,
 ) -> str | None:
-    """The PR's current head, or None when it cannot be read."""
-    if manifest is None or record.pr_number is None:
-        return None
-    github = open_github(manifest)
+    """The PR's current head, or None when it cannot be read.
+
+    When ``client`` is given it is the ONLY client used (PR-A3c): the
+    head is never read through a second ``open_github`` call."""
+    head, _ok = _read_head(record, manifest, open_github, client=client)
+    return head
+
+
+def _read_head(
+    record: EngineerRunRecord,
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+    *,
+    client: GitHubClient | None = None,
+    client_only: bool = False,
+) -> tuple[str | None, bool]:
+    """(head, read_ok) for the PR's current head. ``read_ok`` is False
+    when the head could not be read at all — unknown is never equal.
+    With ``client_only`` a missing client is unreadable, never a reason
+    to open a second one."""
+    if record.pr_number is None:
+        return None, False
+    github = client
+    if github is None and client_only:
+        return None, False
     if github is None:
-        return None
-    head: str | None = None
-    with suppress(Exception), github:
-        head = github.get_pull_request(record.pr_number).head_sha
-    return head or None
+        if manifest is None:
+            return None, False
+        try:
+            github = open_github(manifest)
+        except Exception:  # noqa: BLE001 - unreadable never loosens a gate
+            return None, False
+    if github is None:
+        return None, False
+    try:
+        with github:
+            head = github.get_pull_request(record.pr_number).head_sha
+    except Exception:  # noqa: BLE001 - unreadable never loosens a gate
+        return None, False
+    return (head or None), bool(head)
+
+
+def _head_check(
+    record: EngineerRunRecord,
+    manifest: Manifest | None,
+    open_github: Callable[[Manifest], GitHubClient | None],
+    *,
+    client: GitHubClient | None = None,
+    client_only: bool = False,
+) -> tuple[str, str | None]:
+    """Tri-state head comparison (PR-A3c): ("no_pin", None) when the
+    escalation pinned no head, ("equal", head), ("moved", head), or
+    ("unreadable", None) when the head could not be read successfully.
+    Error/unknown NEVER reads as equal."""
+    pinned = record.escalated_at_head
+    if not pinned:
+        return "no_pin", None
+    head, ok = _read_head(record, manifest, open_github, client=client, client_only=client_only)
+    if not ok or head is None:
+        return "unreadable", None
+    return ("equal", head) if head == pinned else ("moved", head)
 
 
 def _head_moved(
     record: EngineerRunRecord,
     manifest: Manifest | None,
     open_github: Callable[[Manifest], GitHubClient | None],
+    *,
+    client: GitHubClient | None = None,
 ) -> str | None:
     """The PR's current head when it differs from the escalated one."""
-    pinned = record.escalated_at_head
-    if not pinned:
-        return None
-    head = _current_head(record, manifest, open_github)
-    return head if head and head != pinned else None
+    state, head = _head_check(record, manifest, open_github, client=client)
+    return head if state == "moved" else None
+
+
+def _decision_identity_mismatch(q: QuestionRecord, record: EngineerRunRecord) -> str | None:
+    """Why the question's recorded decision/task identity does not bind
+    to this run, or None when it does (PR-A3c): an explicit
+    ``related_decision_id``, or a ``decision:`` blocks scope, that names
+    a different decision than the run's. An absent identity binds
+    nothing and is not a mismatch."""
+    if q.related_decision_id is not None and str(q.related_decision_id) != str(record.decision_id):
+        return (
+            f"the question is recorded against decision {q.related_decision_id}, "
+            f"but this run is decision {record.decision_id}"
+        )
+    if q.blocks and q.blocks.startswith("decision:"):
+        bound = q.blocks[len("decision:") :].strip()
+        if bound and bound != str(record.decision_id):
+            return (
+                f"the question blocks decision {bound}, "
+                f"but this run is decision {record.decision_id}"
+            )
+    return None
 
 
 def _norm_repo(repo: str | None) -> str | None:
@@ -548,6 +621,26 @@ def apply_pr_rulings(
             if q is None:
                 out("waiting", "escalation question not found")
                 continue
+            # PR-A3c (4): the recorded decision/task identity is
+            # validated BEFORE any re-ask, default delegation,
+            # routing or hold-clearing. A mismatch is denied with its
+            # own scoped receipt and no side effects — independent
+            # holds are preserved exactly (clear_without_routing never
+            # touches owner_must_merge).
+            decision_mismatch = _decision_identity_mismatch(q, record)
+            if decision_mismatch is not None:
+                d_action, d_by = ruling_of(q)
+                logger.info("ruling for %s denied: %s", record.pr_url, decision_mismatch)
+                if d_action is not None and not dry_run:
+                    clear_without_routing(d_action, receipt_result="denied")
+                out(
+                    "waiting",
+                    f"the ruling's decision identity does not match this run: "
+                    f"{decision_mismatch}; it was denied and not routed",
+                    action=d_action,
+                    by=d_by,
+                )
+                continue
             if _defers_to_po(q):
                 # The owner picked the default, which says the Product Owner
                 # decides. Hand it to the PO's judgment now instead of asking
@@ -603,6 +696,11 @@ def apply_pr_rulings(
             # unverified; ambiguous/unreadable identities are denied,
             # never routed.
             scoped_gh: GitHubClient | None = None
+            # PR-A3c: for a live effectful ruling the scoped client
+            # opened in validation is the ONLY client the action may
+            # use — a missing scoped client is never replaced by a
+            # second open further down.
+            effectful_live = action in ("merge", "close", "another_round") and not dry_run
             client_state, scoped_client_repo = "absent", None
             if action in ("merge", "close", "another_round") and not dry_run:
                 if manifest is not None:
@@ -646,6 +744,26 @@ def apply_pr_rulings(
                         action=action, by=by)  # fmt: skip
                     continue
                 v_rec_repo = v_mrepo or v_urepo
+                if v_identity is None:
+                    # PR-A3c (1): NO PR identity at all on the question.
+                    # Complete binding is required for EVERY effectful
+                    # action, not only merge — a close / another_round
+                    # with no verifiable PR identity is denied (waiting
+                    # receipt, cleared without routing), never routed
+                    # on the run's PR by default.
+                    clear_without_routing(action, receipt_result="waiting")
+                    out("waiting",
+                        "the ruling names no PR with a full identity (repo and "
+                        "number) on the question; it does not apply",
+                        action=action, by=by)  # fmt: skip
+                    continue
+                if v_rec_repo is None or v_rnum is None:
+                    clear_without_routing(action, receipt_result="waiting")
+                    out("waiting",
+                        "the run record does not name a full PR (repo and number); "
+                        "the ruling does not apply",
+                        action=action, by=by)  # fmt: skip
+                    continue
                 if v_identity is not None:
                     v_srepo, v_snum = v_identity
                     if v_srepo is None or v_snum is None:
@@ -705,7 +823,39 @@ def apply_pr_rulings(
                             f"the ruling scoped {expected_repo}, not the client's {scoped_client_repo}",
                             action=action, by=by)  # fmt: skip
                         continue
-            moved = _head_moved(record, manifest, open_github)
+            # PR-A3c (2)+(3): the head comparison uses the ONE
+            # validated scoped client for effectful actions — never a
+            # second open, never a fallback — and an unreadable head
+            # is unverified, never "not moved": the ruling is held
+            # with a denied receipt and no side effect.
+            if action in ("merge", "close", "another_round") and not dry_run:
+                head_state, head_now = _head_check(
+                    record, manifest, open_github, client=scoped_gh, client_only=True
+                )
+            else:
+                head_state, head_now = _head_check(record, manifest, open_github)
+            if (
+                head_state == "unreadable"
+                and action
+                in (
+                    "merge",
+                    "close",
+                    "another_round",
+                )
+                and not dry_run
+            ):
+                logger.info(
+                    "ruling for %s held unverified: the PR head could not be read",
+                    record.pr_url,
+                )
+                clear_without_routing(action, receipt_result="denied")
+                out("waiting",
+                    "the pull request's current head could not be verified against "
+                    "the head this ruling was decided on; the ruling is held "
+                    "unverified and was not routed",
+                    action=action, by=by)  # fmt: skip
+                continue
+            moved = head_now if head_state == "moved" else None
             if moved is not None and action != "leave":
                 # The ruling was made about another version of the PR, for
                 # example the owner pushed a fix since. Ask again about this one.
@@ -852,7 +1002,11 @@ def apply_pr_rulings(
                 if pinned and scoped_gh is not None:
                     with suppress(Exception):
                         current = scoped_gh.get_pull_request(record.pr_number).head_sha or None
-                elif pinned:
+                elif pinned and dry_run:
+                    # Only a dry run (no scoped client was opened, and
+                    # it makes no side effect) may read through
+                    # open_github here; a live ruling never opens a
+                    # second client (PR-A3c).
                     current = _current_head(record, manifest, open_github)
                 if not pinned or current is None or current != pinned:
                     reason = (
@@ -895,7 +1049,7 @@ def apply_pr_rulings(
             if action == "close":
                 github = (
                     scoped_gh
-                    if scoped_gh is not None
+                    if scoped_gh is not None or effectful_live
                     else (open_github(manifest) if manifest is not None else None)
                 )
                 if github is None:
@@ -927,7 +1081,7 @@ def apply_pr_rulings(
                     record.owner_feedback = q.answer
                 github = (
                     scoped_gh
-                    if scoped_gh is not None
+                    if scoped_gh is not None or effectful_live
                     else (open_github(manifest) if manifest is not None else None)
                 )
                 if github is not None:
@@ -972,7 +1126,7 @@ def apply_pr_rulings(
                 record.review_status = "not_started"
                 github = (
                     scoped_gh
-                    if scoped_gh is not None
+                    if scoped_gh is not None or effectful_live
                     else (open_github(manifest) if manifest is not None else None)
                 )
                 if github is not None:
