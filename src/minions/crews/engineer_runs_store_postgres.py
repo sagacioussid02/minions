@@ -150,6 +150,7 @@ class PostgresEngineerRunStore:
             work_order_check_receipts=list(
                 getattr(result, "work_order_check_receipts", None) or []
             ),
+            work_order_receipts_stamp=getattr(result, "work_order_receipts_stamp", None),
             # The JSON store's default: without it no run had an owner, so no
             # crew member's profile showed the work (#335).
             owner_agent_id=result.owner_agent_id or f"engineer@{project}",

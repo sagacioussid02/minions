@@ -340,6 +340,10 @@ class EngineerRunRecord(BaseModel):
     # order revision, task and decision, status, tested SHA and tree.
     # The sprint floor credits a test-check pass only from one of these.
     work_order_check_receipts: list[dict[str, Any]] = Field(default_factory=list)
+    # Repair A round 3: the run-level stamp written by the same
+    # re-evaluation (tested SHA, tree, decision, task, project). The floor
+    # binds every receipt to it, never to values inside the receipts.
+    work_order_receipts_stamp: dict[str, Any] | None = None
     work_order_post_merge_results: list[str] = Field(default_factory=list)
     work_order_checked_key: str | None = None
     work_order_failure_decision_id: str | None = None
@@ -461,6 +465,7 @@ class EngineerRunStore:
             work_order_check_receipts=list(
                 getattr(result, "work_order_check_receipts", None) or []
             ),
+            work_order_receipts_stamp=getattr(result, "work_order_receipts_stamp", None),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

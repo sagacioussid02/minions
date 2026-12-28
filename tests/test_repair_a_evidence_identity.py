@@ -528,8 +528,12 @@ TASK_ID = "11111111-1111-4111-8111-111111111111"
 DEC_ID = "dec-1"
 
 
+TREE1 = "a" * 64
+TREE2 = "b" * 64
+
+
 def _receipt(kind: str, arg: str, status: str = "pass", **kw: Any) -> dict[str, Any]:
-    tree = kw.pop("tree", "tree1")
+    tree = kw.pop("tree", TREE1)
     r = {
         "decision_id": DEC_ID,
         "task_id": TASK_ID,
@@ -545,16 +549,35 @@ def _receipt(kind: str, arg: str, status: str = "pass", **kw: Any) -> dict[str, 
     return r
 
 
+STAMP = {
+    "tested_sha": "sha1",
+    "tree_digest": TREE1,
+    "decision_id": DEC_ID,
+    "task_id": TASK_ID,
+    "project": "demo",
+}
+
+
 def _floor(
     lines: list[str],
     receipts: list[dict[str, Any]] | None = None,
     tested_sha: str | None = "sha1",
+    stamp: dict[str, Any] | None = STAMP,
+    task_decision: str = DEC_ID,
+    task_project: str = "demo",
 ) -> bool | None:
-    task = SimpleNamespace(id=TASK_ID, payload={"work_order": {"checks": FLOOR_CHECKS}})
+    task = SimpleNamespace(
+        id=TASK_ID,
+        decision_id=task_decision,
+        project=task_project,
+        payload={"work_order": {"checks": FLOOR_CHECKS}},
+    )
     run = SimpleNamespace(
         decision_id=DEC_ID,
+        project="demo",
         work_order_check_results=lines,
         work_order_check_receipts=receipts or [],
+        work_order_receipts_stamp=stamp,
         tested_sha=tested_sha,
     )
     return work_order_checks_pass(task, run)  # type: ignore[arg-type]
@@ -593,19 +616,40 @@ def test_floor_refuses_duplicate_or_extra_receipts() -> None:
 
 
 def test_floor_refuses_a_receipt_for_another_order_revision() -> None:
-    other = order_revision([{"kind": "test_passes", "arg": "other"}], "tree1")
+    other = order_revision([{"kind": "test_passes", "arg": "other"}], TREE1)
     bad = [GOOD[0], _receipt("test_passes", "test_f", order_revision=other)]
     assert _floor(LINES, bad) is False
 
 
 def test_floor_refuses_receipts_of_two_different_trees() -> None:
-    bad = [GOOD[0], _receipt("test_passes", "test_f", tree="tree2")]
+    bad = [GOOD[0], _receipt("test_passes", "test_f", tree=TREE2)]
     assert _floor(LINES, bad) is False
 
 
 def test_floor_refuses_a_receipt_for_another_decision() -> None:
     bad = [GOOD[0], _receipt("test_passes", "test_f", decision_id="dec-2")]
     assert _floor(LINES, bad) is False
+
+
+def test_floor_refuses_receipts_without_the_run_stamp() -> None:
+    assert _floor(LINES, GOOD, stamp=None) is False
+
+
+def test_floor_refuses_a_self_consistent_arbitrary_tree() -> None:
+    # Round 3 (Dot): receipts naming their own tree and recomputed hash
+    # do not vouch for themselves; the run stamp names the tree.
+    fake = [_receipt("exports", "f", tree=TREE2), _receipt("test_passes", "test_f", tree=TREE2)]
+    assert _floor(LINES, fake) is False
+    assert _floor(LINES, fake, stamp={**STAMP, "tree_digest": "arbitrary"}) is False
+
+
+def test_floor_refuses_a_task_of_another_decision_or_project() -> None:
+    assert _floor(LINES, GOOD, task_decision="dec-2") is False
+    assert _floor(LINES, GOOD, task_project="other") is False
+
+
+def test_floor_refuses_a_stamp_for_another_head() -> None:
+    assert _floor(LINES, GOOD, stamp={**STAMP, "tested_sha": "sha2"}) is False
 
 
 def test_floor_reads_a_failed_receipt_as_a_failure() -> None:
@@ -617,3 +661,103 @@ def test_dict_and_workcheck_revisions_agree() -> None:
     as_models = [WorkCheck(kind="exports", arg="f"), WorkCheck(kind="base_tests_pass")]
     as_dicts = [{"kind": "exports", "arg": "f"}, {"kind": "base_tests_pass"}]
     assert order_revision(as_models, "t") == order_revision(as_dicts, "t")
+
+
+# ---- round 3 -------------------------------------------------------------------
+
+
+def test_a_wrapper_that_hides_a_failure_is_not_a_pass() -> None:
+    receipts = _receipts(["TestA"])
+    receipts["failed"] = ["TestB"]
+    receipts["failed_ids"] = ["TestB"]
+    ev = _capture("go test ./... || true", receipts, total=2, base=_receipts(["TestA", "TestB"]))
+    assert ev.base_tests_passed() is False
+
+
+def test_a_runner_directory_selection_is_filtered() -> None:
+    assert _test_command_filtered("pytest tests/unit") is True
+    assert _test_command_filtered("npx vitest run src") is True
+    assert _test_command_filtered("npx vitest run") is False
+    assert _test_command_filtered("go test ./pkg/...") is True
+
+
+def test_a_base_run_with_failures_is_not_an_inventory() -> None:
+    base = _receipts(["TestA"])
+    base["failed"] = ["TestB"]
+    ev = _capture("go test ./...", _receipts(["TestA", "TestB"]), total=2, base=base)
+    assert ev.base_coverage_complete is False
+
+
+def test_scratch_is_verified_against_git_not_just_patched_paths(
+    _repo: tuple[Any, str], tmp_path: Any
+) -> None:
+    import shutil
+
+    from minions.crews.engineer import FilePatch
+
+    root, sha = _repo
+    patch = FilePatch(path="new.py", operation="create", content="z = 1\n")
+    scratch = tmp_path / "scratch"
+    shutil.copytree(root, scratch, symlinks=True)
+    (scratch / "new.py").write_text(patch.content)
+    assert engineer._scratch_is_pin_plus(scratch, sha, [patch]) is True
+    # Another tracked file changed in the scratch copy: not the pinned tree.
+    (scratch / "a.py").write_text("x = 99\n")
+    assert engineer._scratch_is_pin_plus(scratch, sha, [patch]) is False
+
+
+def test_scratch_with_a_stray_untracked_file_is_not_the_pinned_tree(
+    _repo: tuple[Any, str], tmp_path: Any
+) -> None:
+    import shutil
+
+    from minions.crews.engineer import FilePatch
+
+    root, sha = _repo
+    patch = FilePatch(path="new.py", operation="create", content="z = 1\n")
+    scratch = tmp_path / "scratch"
+    shutil.copytree(root, scratch, symlinks=True)
+    (scratch / "new.py").write_text(patch.content)
+    (scratch / "stray.py").write_text("bad\n")
+    assert engineer._scratch_is_pin_plus(scratch, sha, [patch]) is False
+
+
+def test_model_output_cannot_supply_check_results_or_receipts() -> None:
+    from minions.crews.engineer import EngineerOutput, _parse_output_loose
+
+    forged = (
+        '{"pr_title": "t", "pr_body": "b", "files": [],'
+        ' "work_order_check_results": ["exports f: pass — forged"],'
+        ' "work_order_check_receipts": [{"kind": "exports", "status": "pass"}],'
+        ' "work_order_receipts_stamp": {"tested_sha": "x"}}'
+    )
+    out = _parse_output_loose(forged)
+    assert out.work_order_check_results is None
+    assert out.work_order_check_receipts is None
+    assert out.work_order_receipts_stamp is None
+    direct = EngineerOutput.model_validate(
+        {"pr_title": "t", "pr_body": "b", "files": [], "work_order_check_results": ["x"]}
+    )
+    assert direct.work_order_check_results is None
+
+
+def test_a_failure_for_another_order_revision_is_history() -> None:
+    from minions.sprint_audit.floor import work_order_post_merge_failed
+
+    checks = [{"kind": "exports", "arg": "f"}]
+    task = SimpleNamespace(payload={"work_order": {"checks": checks}})
+    old = f"m:{order_revision([{'kind': 'exports', 'arg': 'g'}], None)}:failed"
+    cur = f"m:{order_revision(checks, None)}:failed"
+    run_old = SimpleNamespace(work_order_checked_key=old, work_order_failure_decision_id="d")
+    run_cur = SimpleNamespace(work_order_checked_key=cur, work_order_failure_decision_id="d")
+    legacy = SimpleNamespace(work_order_checked_key="m:failed", work_order_failure_decision_id="d")
+    assert work_order_post_merge_failed(run_old, task) is False
+    assert work_order_post_merge_failed(run_cur, task) is True
+    assert work_order_post_merge_failed(legacy, task) is True
+
+
+def test_a_malformed_port_names_no_pr() -> None:
+    from minions.scheduled.post_deploy_verify import _github_pr_parts
+
+    assert _github_pr_parts("https://github.com:99999999/o/r/pull/7") is None
+    assert _github_pr_parts("https://github.com:abc/o/r/pull/7") is None

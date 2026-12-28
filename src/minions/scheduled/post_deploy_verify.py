@@ -1016,7 +1016,11 @@ def _github_pr_parts(pr_url: str | None) -> tuple[str, int] | None:
         return None
     if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
         return None
-    if parsed.port is not None or parsed.username or parsed.password:
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None or parsed.username or parsed.password:
         return None
     parts = [seg for seg in parsed.path.split("/") if seg]
     if len(parts) < 4 or parts[2] != "pull" or not parts[3].isdigit():

@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from minions.activity import crew_run
 from minions.agents.base import MinionAgent
@@ -128,6 +128,28 @@ class EngineerOutput(BaseModel):
     # Repair A round 2: typed receipts for the post-preflight evaluation
     # (``_check_receipts``). Set by the run, never by the model.
     work_order_check_receipts: list[dict[str, Any]] | None = Field(default=None, exclude=True)
+    work_order_receipts_stamp: dict[str, Any] | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_trusted_fields(cls, data: Any) -> Any:
+        """Repair A round 3 (Dot): check results and receipts are set by
+        the run after its own checks, never parsed from model output.
+        ``exclude=True`` only hides them on output, so they are dropped
+        from every input here (model JSON, structured output, overrides)."""
+        if isinstance(data, dict):
+            data = {
+                k: v
+                for k, v in data.items()
+                if k
+                not in (
+                    "work_order_check_results",
+                    "work_order_check_receipts",
+                    "work_order_receipts_stamp",
+                )
+            }
+        return data
+
     # pr-claims-verification task 4: rendered lines of the base-test
     # verdict (crews/base_test_check.py), evaluated by the run against
     # the base tree. Set by the run, never by the model; None when the
@@ -186,6 +208,9 @@ class EngineerResult(BaseModel):
     # bound to the order revision and the tested SHA and tree. Empty when
     # the post-preflight re-evaluation did not run.
     work_order_check_receipts: list[dict[str, Any]] = Field(default_factory=list)
+    # The run-level stamp written beside them by the same re-evaluation:
+    # the tested SHA and tree the receipts must name (repair A round 3).
+    work_order_receipts_stamp: dict[str, Any] | None = None
     # #427: public-API removals / dangling re-exports the API guard found
     # in the change set (after any plan excuse). Non-empty with
     # skipped=True means the guard blocked the PR.
@@ -469,6 +494,13 @@ def _run_preflight_gate(
                 state["ok"] = True
                 state["retries"] = attempts
                 _ensure_base_counts()
+                # Repair A round 3: the cache must still be the clean
+                # tested SHA after every copy this gate made (attempts and
+                # the base pass), or the receipts are not bound to it.
+                if state["tested_tree_clean"] and not _checkout_is(
+                    repo_clone, str(state["tested_sha"])
+                ):
+                    state["tested_tree_clean"] = False
                 return files, state, None
 
             failed = report.failed_step
@@ -1006,12 +1038,7 @@ def _make_head_test_runner(
                 # The checkout moved or changed while it was being copied.
                 return None
             _apply_patches(list(allowed_files), scratch)
-            from minions.crews.test_evidence import tree_digest_for
-
-            expected = tree_digest_for(
-                [(f.path, f.content) for f in allowed_files], tested_sha=pin_sha
-            )
-            if _scratch_digest(scratch, list(allowed_files), pin_sha) != expected:
+            if not _scratch_is_pin_plus(scratch, pin_sha, list(allowed_files)):
                 logger.warning("head-test runner: scratch tree is not the final tree")
                 return None
             result = _run_step(
@@ -1085,6 +1112,54 @@ def _checkout_is(root: Any, sha: str) -> bool:
     return bool(head) and head == sha and not dirty
 
 
+def _scratch_is_pin_plus(scratch: Any, sha: str, files: list[FilePatch]) -> bool:
+    """Whether the WHOLE scratch tree is ``sha`` plus exactly ``files``
+    (repair A round 3, Dot): the scratch copy keeps ``.git``, so Git
+    itself compares every tracked file against the commit's objects. The
+    only differences allowed are the patched paths, each holding exactly
+    its patch content; any other modified or untracked file fails."""
+    import subprocess
+    from pathlib import Path
+
+    root = str(scratch)
+    try:
+        head = subprocess.run(
+            ["git", "-C", root, "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        # Re-hash every file rather than trusting copied stat data.
+        subprocess.run(
+            ["git", "-C", root, "update-index", "-q", "--really-refresh"],
+            check=False,
+            capture_output=True,
+            timeout=120,
+        )
+        status = subprocess.run(
+            ["git", "-C", root, "status", "--porcelain", "--untracked-files=all"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
+    except Exception:  # noqa: BLE001 — unverifiable is not the pinned tree
+        return False
+    if head != sha:
+        return False
+    changed = {line[3:].strip().strip('"') for line in status.splitlines() if line.strip()}
+    if not changed <= {f.path for f in files}:
+        return False
+    for f in files:
+        try:
+            if (Path(root) / f.path).read_text() != f.content:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _scratch_digest(scratch: Any, files: list[FilePatch], tested_sha: str) -> str | None:
     """The digest of what the scratch tree ACTUALLY holds at the patched
     paths, read back from disk (repair A round 2): never recomputed from
@@ -1105,6 +1180,20 @@ def _scratch_digest(scratch: Any, files: list[FilePatch], tested_sha: str) -> st
 
 _SELECTOR_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
 _INTERPRETERS = frozenset({"python", "python3", "node", "bun", "deno"})
+_TEST_RUNNERS = frozenset({"pytest", "py.test", "vitest", "jest", "mocha"})
+_RUNNER_SUBCOMMANDS = frozenset({"run", "test"})
+_WHOLE_TREE = frozenset({".", "./", "./..."})
+
+
+def _runner_index(parts: list[str]) -> int | None:
+    """Where the test runner itself sits in a command, or None."""
+    for i, tok in enumerate(parts):
+        name = tok.rsplit("/", 1)[-1]
+        if name in _TEST_RUNNERS:
+            return i
+        if name == "go" and parts[i + 1 : i + 2] == ["test"]:
+            return i + 1
+    return None
 
 
 def _test_command_filtered(command: str | None) -> bool:
@@ -1119,6 +1208,16 @@ def _test_command_filtered(command: str | None) -> bool:
     # ``./...``) may be the whole suite and is left to the inventory
     # check below.
     parts = command.split()
+    # Repair A round 3 (Dot): for a test runner itself, ANY positional
+    # argument selects a subset (``pytest tests/unit``), since there is
+    # no independent proof that the selection is the whole suite. Script
+    # runners (npm test, make test, manage.py test) carry no selection.
+    runner_at = _runner_index(parts)
+    if runner_at is not None:
+        for tok in parts[runner_at + 1 :]:
+            if tok.startswith("-") or tok in _WHOLE_TREE or tok in _RUNNER_SUBCOMMANDS:
+                continue
+            return True
     args = parts[1:]
     if parts and parts[0].rsplit("/", 1)[-1] in _INTERPRETERS:
         # ``python manage.py test``: the first positional is the script.
@@ -1160,6 +1259,12 @@ def _base_inventory_covered(*, base: Any, head: Any) -> bool:
     )
     head_skip = _receipt_ids(head, "skipped")
     if not base_exec or not head_exec:
+        return False
+    # A base run with failures or errors is not a usable inventory, and a
+    # head run with any is not a full-suite pass.
+    if _receipt_ids(base, "failed") or _receipt_ids(base, "errored"):
+        return False
+    if _receipt_ids(head, "failed") or _receipt_ids(head, "errored"):
         return False
     if not base_exec <= head_exec:
         return False
@@ -1211,6 +1316,10 @@ def _capture_head_test_evidence(
         if isinstance(raw_receipts, dict):
             receipts = raw_receipts
 
+    if receipts and (receipts.get("failed") or receipts.get("errored")):
+        # Repair A round 3: a failed or errored head receipt is a real
+        # failure, whatever the wrapper's exit code said (``|| true``).
+        suite_passed = False
     _raw_sha = preflight_state.get("tested_sha")
     tested_sha: str | None = _raw_sha if isinstance(_raw_sha, str) else None
     if preflight_state.get("tested_tree_clean") is not True:
@@ -2447,6 +2556,11 @@ def run_engineer_crew(
 
     if output_override is not None:
         output = output_override
+        # Repair A round 3: whatever an override carries, the run's own
+        # checks are the only source of check results and receipts.
+        output.work_order_check_results = None
+        output.work_order_check_receipts = None
+        output.work_order_receipts_stamp = None
     elif dry_run:
         output = _dry_run_output(decision, task=task)
     else:
@@ -2594,6 +2708,7 @@ def run_engineer_crew(
                     skip_reason_code=UNREAD_FILE,
                     work_order_checks=wo_check_results,
                     work_order_check_receipts=list(output.work_order_check_receipts or []),
+                    work_order_receipts_stamp=output.work_order_receipts_stamp,
                     dry_run=False,
                 )
 
@@ -2654,6 +2769,7 @@ def run_engineer_crew(
                 tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
                 work_order_checks=wo_check_results,
                 work_order_check_receipts=list(output.work_order_check_receipts or []),
+                work_order_receipts_stamp=output.work_order_receipts_stamp,
                 dry_run=False,
                 preflight_attempted=True,
                 preflight_ok=False,
@@ -2698,6 +2814,13 @@ def run_engineer_crew(
             )
             final_results = _final_or_unknown(final_results, order_checks)
             wo_check_results = [r.render() for r in final_results]
+            output.work_order_receipts_stamp = {
+                "tested_sha": getattr(evidence, "tested_sha", None),
+                "tree_digest": getattr(evidence, "tree_digest", None),
+                "decision_id": str(decision.id),
+                "task_id": str(getattr(task, "id", "") or "") or None,
+                "project": decision.project,
+            }
             output.work_order_check_receipts = _check_receipts(
                 final_results,
                 checks=order_checks,
@@ -2744,6 +2867,7 @@ def run_engineer_crew(
                 api_violations=api_violations,
                 work_order_checks=wo_check_results,
                 work_order_check_receipts=list(output.work_order_check_receipts or []),
+                work_order_receipts_stamp=output.work_order_receipts_stamp,
                 dry_run=False,
                 preflight_attempted=bool(preflight_state["attempted"]),
                 preflight_ok=preflight_state["ok"],  # type: ignore[arg-type]
@@ -3280,6 +3404,7 @@ def _run_engineer_live_path(
         held_assertions=held,
         work_order_checks=list(work_order_checks or []),
         work_order_check_receipts=list(getattr(output, "work_order_check_receipts", None) or []),
+        work_order_receipts_stamp=getattr(output, "work_order_receipts_stamp", None),
         base_test_checks=_base_test_lines(base_test_result),
         tested_sha=(preflight_state or {}).get("tested_sha"),  # type: ignore[arg-type]
         suite_counts_head=(preflight_state or {}).get("suite_counts_head"),  # type: ignore[arg-type]

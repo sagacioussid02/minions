@@ -284,7 +284,7 @@ def rejudge(
             verdict=None,
             checks_pass=checks,
             ask_delivered=False,
-            post_merge_failed=work_order_post_merge_failed(run),
+            post_merge_failed=work_order_post_merge_failed(run, task),
         )
         fact = judge_pr(sprint_pr, task.category if task is not None else None)
         if delivered and fact.meaningful and checks is None:

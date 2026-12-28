@@ -134,6 +134,7 @@ class FloorResult:
         return self.merged if self.basis == "merged" else self.crew_ready
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 _CHECK_LINE = re.compile(r": (pass|fail|unknown)(?:\s|—|$)")
 
 
@@ -229,6 +230,29 @@ def _receipts_by_check(
         return {}
     task_id = str(getattr(task, "id", "") or "")
     decision_id = str(getattr(run, "decision_id", "") or "")
+    # Repair A round 3 (Dot): receipts are bound to the run-level stamp
+    # written by the same re-evaluation, and the task itself must belong
+    # to this run's decision and project. Values inside a receipt never
+    # vouch for themselves.
+    stamp = getattr(run, "work_order_receipts_stamp", None)
+    if not isinstance(stamp, Mapping):
+        return {}
+    stamp_tree = stamp.get("tree_digest")
+    if (
+        stamp.get("tested_sha") != run_sha
+        or not isinstance(stamp_tree, str)
+        or not _HEX64.fullmatch(stamp_tree)
+        or str(stamp.get("decision_id") or "") != decision_id
+        or (task_id and str(stamp.get("task_id") or "") != task_id)
+        or str(stamp.get("project") or "") != str(getattr(run, "project", "") or "")
+    ):
+        return {}
+    task_decision = getattr(task, "decision_id", None)
+    if task_decision is not None and str(task_decision) != decision_id:
+        return {}
+    task_project = getattr(task, "project", None)
+    if task_project is not None and str(task_project) != str(getattr(run, "project", "") or ""):
+        return {}
     expected = [_check_key(c) for c in checks]
     if len(set(expected)) != len(expected):
         return {}
@@ -239,7 +263,7 @@ def _receipts_by_check(
         tree = r.get("tree_digest")
         if (
             r.get("tested_sha") != run_sha
-            or not tree
+            or tree != stamp_tree
             or str(r.get("decision_id") or "") != decision_id
             or (task_id and str(r.get("task_id") or "") != task_id)
             or r.get("order_revision") != order_revision(checks, str(tree))
@@ -257,7 +281,7 @@ def _receipts_by_check(
     return out
 
 
-def work_order_post_merge_failed(run: Any | None) -> bool:
+def work_order_post_merge_failed(run: Any | None, task: Any | None = None) -> bool:
     """Whether the post-merge re-check failed this run's work order.
 
     The post-merge sweep (``scheduled/post_deploy_verify.py``,
@@ -270,9 +294,23 @@ def work_order_post_merge_failed(run: Any | None) -> bool:
     the run is that record, read here. No run / no stamp → False."""
     if run is None:
         return False
+    key = getattr(run, "work_order_checked_key", None)
+    if task is not None and isinstance(key, str):
+        # Repair A round 3 (Dot): a failure counts only for the CURRENT
+        # order revision. A key for another revision, or a failure id with
+        # no current key, is history: the current verdict is unknown, not
+        # failed (and never passed).
+        from minions.crews.test_evidence import order_revision
+
+        order = (getattr(task, "payload", None) or {}).get("work_order")
+        raw = order.get("checks") if isinstance(order, dict) else None
+        parts = key.split(":")
+        if len(parts) == 3 and isinstance(raw, list):
+            return parts[2] == "failed" and parts[1] == order_revision(raw, None)
+        # A legacy two-part key carries no revision to compare: it stays
+        # as it was (a recorded failure is never turned into a pass).
     if getattr(run, "work_order_failure_decision_id", None):
         return True
-    key = getattr(run, "work_order_checked_key", None)
     return isinstance(key, str) and key.endswith(":failed")
 
 
@@ -654,7 +692,7 @@ def evaluate_floors(
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
-                    post_merge_failed=work_order_post_merge_failed(run),
+                    post_merge_failed=work_order_post_merge_failed(run, task),
                 )
             result = compute_floor(
                 tasks=tasks,
