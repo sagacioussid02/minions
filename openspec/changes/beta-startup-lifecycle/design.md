@@ -44,7 +44,7 @@ Rules for every table and job this change adds:
 | `successor_receipt` | the Alpha intent written with the outcome |
 
 - Created as `awaiting_completion` in the **same transaction** as the project row and an
-  enrollment marker (`tenant_projects.startup_mode = 'enrolled' | 'legacy'`), so a long
+  enrollment marker (`tenant_projects.startup_mode = 'beta' | 'legacy'`), so a long
   onboarding wizard cannot trip the one-hour dossier backstop and a missing startup row can
   never read as legacy. `createProject` (an upsert on slug today) writes all three or none.
 - `tenant_projects.current_generation` points at the one live generation. Only it gates;

@@ -3,7 +3,7 @@
 Starts after `beta-startup-lifecycle` tasks 1–4 merge. One PR per task, each based on
 `main`. Commit titles start with `beta-intel <n>:`. Enrollment stays off throughout.
 
-- [ ] **1. Records and the starting snapshot.** Additive `project_intelligence_*` migrations;
+- [ ] **1. Records and the starting snapshot.** Tables, store and the one-transaction snapshot commit in #733. Additive `project_intelligence_*` migrations;
   composite `(tenant, project, generation)` keys on every table including the current pointer,
   scores and adjudications; RLS, grants, tenant-scoping guard; populated-data migration test
   against old 0045 readers. Beta writes the 0045 row via `capture_from_profile` in the same
