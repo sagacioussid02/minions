@@ -6167,6 +6167,142 @@ def audit_show(finding_id: str = typer.Argument(...)) -> None:
     rprint(f.recommendation)
 
 
+def _window_correction_inputs() -> tuple[Any, Any, list[Any]]:
+    """(decision store, terminal store, every decision) for window corrections."""
+    from minions.scheduled.sprint_close import make_close_stores
+
+    store = _store()
+    _receipts, _claims, terminal = make_close_stores()
+    return store, terminal, list(store.list_all())
+
+
+@audit_app.command("window-corrections")
+def audit_window_corrections(
+    project: str = typer.Option(None, "--project", "-p"),
+) -> None:
+    """List closed sprints whose window was frozen from creation, not approval.
+
+    Read-only: lists what ``minions audit correct-window`` would re-judge,
+    and any correction already stored beside the original records."""
+    from minions.sprint_audit.window_correction import plan_corrections
+    from minions.window_corrections.store_factory import make_window_correction_store
+
+    _store_, terminal, decisions = _window_correction_inputs()
+    if project is not None:
+        decisions = [d for d in decisions if d.project == project]
+
+    def closed(d: Any) -> bool:
+        return (
+            terminal.terminal_for(
+                tenant_id=str(d.tenant_id or ""), project=d.project, decision_id=str(d.id)
+            )
+            is not None
+        )
+
+    plans = plan_corrections(decisions, closed=closed)
+    if not plans:
+        rprint("[dim]no closed sprint needs a window correction[/dim]")
+        return
+    corrections = make_window_correction_store()
+    table = Table(title=f"Sprints closed on a creation-time window ({len(plans)})")
+    table.add_column("Decision")
+    table.add_column("Project")
+    table.add_column("Sprint")
+    table.add_column("Moved")
+    table.add_column("Ended before approval")
+    table.add_column("Correction")
+    for p in plans:
+        stored = corrections.for_decision(p.tenant_id, p.decision_id)
+        table.add_row(
+            p.decision_id[:8],
+            p.project,
+            str(p.sprint_number),
+            f"{p.shift.total_seconds() / 3600:.1f}h",
+            "yes" if p.original_ended_before_approval else "no",
+            stored[-1].corrected.get("floor", {}).get("verdict", "stored") if stored else "—",
+        )
+    rprint(table)
+
+
+@audit_app.command("correct-window")
+def audit_correct_window(
+    decision_id: str = typer.Argument(..., help="The sprint's decision id."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Re-judge one sprint on its approval-time window.
+
+    Dry run by default: reads the sprint's tasks, runs and pull requests
+    (read-only) and prints the corrected verdicts. ``--no-dry-run`` also
+    stores ONE correction record beside the original close records. The
+    original audit, floor, lead and terminal records are never changed;
+    no question is filed and planning is not re-gated."""
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.store_factory import make_sprint_audit_store
+    from minions.sprint_audit.window_correction import plan_correction
+    from minions.tasks.store_factory import make_task_store
+    from minions.window_corrections.apply import build_correction, store_correction
+    from minions.window_corrections.store_factory import make_window_correction_store
+
+    store, terminal, decisions = _window_correction_inputs()
+    matches = [d for d in decisions if str(d.id).startswith(decision_id)]
+    if len(matches) != 1:
+        rprint(f"[red]{len(matches)} decisions match '{decision_id}'[/red]")
+        raise typer.Exit(1)
+    d = matches[0]
+    plan = plan_correction(d)
+    if plan is None:
+        rprint("[dim]this sprint's window already starts at its approval: nothing to correct[/dim]")
+        return
+    original_terminal = terminal.terminal_for(
+        tenant_id=plan.tenant_id, project=plan.project, decision_id=plan.decision_id
+    )
+    if original_terminal is None:
+        rprint("[yellow]this sprint has not closed yet; it closes on the right window now[/yellow]")
+        return
+    manifests = load_active_manifests(PROJECTS_DIR)
+    manifest = next(
+        (m for m in manifests.values() if (m.tenant_id, m.name) == (d.tenant_id, d.project)),
+        None,
+    )
+    gh = _open_github_client(manifest, required=False) if manifest is not None else None
+    if gh is None:
+        rprint("[red]no GitHub client for this project; nothing was judged[/red]")
+        raise typer.Exit(1)
+    tasks = list(make_task_store(TASKS_PATH).list_by_decision(d.id))
+    runs = {
+        str(r.task_id): r
+        for r in make_engineer_runs_store(ENGINEER_RUNS_PATH).list_all()
+        if getattr(r, "task_id", None)
+    }
+    tenant = resolve_tenant(d.tenant_id)
+    original_audit = (
+        make_sprint_audit_store().for_decision(tenant, str(d.id)) if tenant is not None else None
+    )
+    result, record = build_correction(
+        plan,
+        decision=d,
+        decisions=decisions,
+        tasks=tasks,
+        runs_by_task=runs,
+        gh=gh,
+        questions=make_question_store(QUESTIONS_PATH).list_all(),
+        original_audit=original_audit,
+        original_terminal=original_terminal,
+        applied_by="operator:cli",
+    )
+    rprint(result.summary())
+    if dry_run:
+        rprint("[dim]dry run: no correction stored (pass --no-dry-run to store it)[/dim]")
+        return
+    if store_correction(make_window_correction_store(), record):
+        rprint(f"[green]correction stored beside the original records: {record.id}[/green]")
+    else:
+        rprint("[dim]a correction under this rules version was already stored; kept as is[/dim]")
+
+
 @cost_app.command("tail")
 def cost_tail(n: int = typer.Option(20, help="Show the last N entries.")) -> None:
     """Show the last N entries from the cost log."""
