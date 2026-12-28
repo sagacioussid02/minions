@@ -193,8 +193,14 @@ def verify_dossier(
     commit_sha: str,
     agreements: tuple[WorkingAgreement, ...] = (),
     owner_answers: str = "",
+    pinned: bool = False,
 ) -> VerifierResult:
     """Validate every citation in the produced dossier.
+
+    ``pinned`` (beta-startup-lifecycle S-5) checks citations against the Git
+    object at ``commit_sha`` only: a file present only on disk, a missing
+    object, an unknown sha or a dirty checkout fails. The default keeps the
+    legacy behaviour, which falls back to the live tree.
 
     Rules (failures abort the crew run before any persistence):
 
@@ -234,11 +240,21 @@ def verify_dossier(
         log_lines.append("no path:line citations found in dossier body")
         return VerifierResult(False, "\n".join(log_lines), 0, 0)
 
+    if pinned:
+        dirty = _pinned_checkout_problem(root, commit_sha)
+        if dirty:
+            log_lines.append(f"pinned: {dirty}")
+            return VerifierResult(False, "\n".join(log_lines), len(citations), len(citations))
+
     failed = 0
     for m in citations:
         path, start, end = m.group(1), int(m.group(2)), m.group(3)
         end_line = int(end) if end else start
-        problem = _check_citation(root, commit_sha, path, start, end_line)
+        problem = (
+            _check_pinned_citation(root, commit_sha, path, start, end_line)
+            if pinned
+            else _check_citation(root, commit_sha, path, start, end_line)
+        )
         if problem:
             failed += 1
             log_lines.append(f"`{path}:{start}` -> {problem}")
@@ -333,6 +349,60 @@ def _check_citation(root: Path, commit_sha: str, path: str, start: int, end: int
             line_count = live.count("\n") + 1
         except (OSError, ValueError):
             return "path does not exist at commit_sha"
+    if end > line_count:
+        return f"end line {end} > file length {line_count}"
+    return None
+
+
+_SHA = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+
+
+def _pinned_checkout_problem(root: Path, commit_sha: str) -> str | None:
+    """Why a pinned check can't trust ``root``, or None."""
+    if not _SHA.fullmatch(commit_sha or ""):
+        return f"commit_sha is not a full commit id: {commit_sha!r}"
+    try:
+        kind = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-t", commit_sha],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return "the commit object is missing"
+    if kind != "commit":
+        return f"commit_sha names a {kind}, not a commit"
+    if status.strip():
+        return "the checkout has uncommitted changes"
+    return None
+
+
+def _check_pinned_citation(
+    root: Path, commit_sha: str, path: str, start: int, end: int
+) -> str | None:
+    """Like :func:`_check_citation`, from the Git object only, never the disk."""
+    if start < 1:
+        return f"start line {start} < 1"
+    if end < start:
+        return f"end line {end} < start line {start}"
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", f"{commit_sha}:{path}"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return "path does not exist at commit_sha"
+    line_count = len(out.splitlines())
     if end > line_count:
         return f"end line {end} > file length {line_count}"
     return None
