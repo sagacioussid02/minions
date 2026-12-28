@@ -330,6 +330,26 @@ def _process_one(
             record.ci_conclusion = ci_conclusion
             record.ci_last_checked_at = datetime.now(tz=UTC)
 
+            # Round 4/5 (Dot): an owner-only handoff (a close left to the
+            # owner, or a PR the crew could not get a usable answer on)
+            # stands until the PR moves: nothing is asked again meanwhile,
+            # and no conflict work mutates the branch (round 5).
+            from minions.crews.engineer_runs_store import owner_handoff_state
+
+            if record.owner_action_handoff:
+                handoff = owner_handoff_state(record, _observed_head(github, record))
+                with suppress(Exception):
+                    engineer_runs_store.update(record)
+                if handoff == "active":
+                    return OwnerSweepOutcome(
+                        decision_id=record.decision_id,
+                        project=record.project,
+                        pr_url=record.pr_url,
+                        status="skipped",
+                        reason=str(record.owner_action_handoff.get("reason") or "left to you"),
+                        reason_code=AWAITING_OPERATOR,
+                    )
+
             # A conflict is handled even after an escalation: keeping the
             # branch mergeable is useful whatever the owner decides.
             if failure == "merge_conflict":
@@ -375,23 +395,6 @@ def _process_one(
                     reason="awaiting operator answer on escalation",
                     reason_code=AWAITING_OPERATOR,
                 )
-
-            # Round 4 (Dot): an owner-only handoff (a close left to the
-            # owner, or a PR the crew could not get a usable answer on)
-            # stands until the PR moves: nothing is asked again meanwhile.
-            if record.owner_action_handoff:
-                handoff = owner_handoff_state(record, _observed_head(github, record))
-                with suppress(Exception):
-                    engineer_runs_store.update(record)
-                if handoff == "active":
-                    return OwnerSweepOutcome(
-                        decision_id=record.decision_id,
-                        project=record.project,
-                        pr_url=record.pr_url,
-                        status="skipped",
-                        reason=str(record.owner_action_handoff.get("reason") or "left to you"),
-                        reason_code=AWAITING_OPERATOR,
-                    )
 
             if failure is None:
                 # Resolution: the PR healed, so the repair episode closes

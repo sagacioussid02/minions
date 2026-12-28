@@ -394,18 +394,65 @@ def stamp_escalation_hold(record: EngineerRunRecord, question_id: str) -> bool:
 MAX_ESCALATION_RECOVERIES = 2
 
 
-def _denied_on(record: EngineerRunRecord, question_id: str) -> bool:
-    """Whether this run holds a denied ruling receipt for ``question_id``
-    that names this run's own project and PR."""
+def _canonical_pr(url: str | None) -> tuple[str, int] | None:
+    """(owner/repo lower-cased, number) of a canonical GitHub PR URL."""
+    import re
+
+    m = re.fullmatch(
+        r"https://github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/pull/(\d+)/?", (url or "").strip()
+    )
+    if m is None:
+        return None
+    return f"{m.group(1)}/{m.group(2)}".lower(), int(m.group(3))
+
+
+def _denial_proof(record: EngineerRunRecord, question_id: str) -> str:
+    """Repair B round 5 (Dot): how a denial of ``question_id`` binds to
+    this run. ``"exact"`` when a denied receipt names exactly this run's
+    canonical project, repository and PR number (every field present and
+    equal); ``"legacy"`` when a denied receipt for it exists but lacks
+    that proof; ``"none"`` when there is no denied receipt, or the only
+    ones name another project, repository or PR."""
+    own = _canonical_pr(record.pr_url)
+    found = "none"
     for r in record.ruling_receipts:
         if r.question_id != str(question_id) or r.result != "denied":
             continue
-        if r.project is not None and r.project != record.project:
+        if r.project is None or r.repo is None or r.pr_number is None or own is None:
+            if (
+                found == "none"
+                and (r.project in (None, record.project))
+                and (r.pr_number in (None, record.pr_number))
+            ):
+                found = "legacy"
             continue
-        if r.pr_number is not None and r.pr_number != record.pr_number:
-            continue
+        if (
+            r.project == record.project
+            and r.repo.strip().lower().removesuffix(".git") == own[0]
+            and r.pr_number == own[1] == record.pr_number
+        ):
+            return "exact"
+    return found
+
+
+def _denied_on(record: EngineerRunRecord, question_id: str) -> bool:
+    """Whether a denial of ``question_id`` provably binds to this run."""
+    return _denial_proof(record, question_id) == "exact"
+
+
+def owner_only_held(record: EngineerRunRecord, current_head: str | None = None) -> bool:
+    """The one held predicate the crew merge paths read (repair B round 5,
+    Dot): True while the owner must act, either through ``owner_must_merge``
+    or an owner-only handoff (such as a close left to the owner). A handoff
+    stops holding only when ``current_head`` is known and differs from the
+    head it was made at; an unreadable head still holds. Read-only."""
+    if record.owner_must_merge:
         return True
-    return False
+    handoff = record.owner_action_handoff
+    if not handoff:
+        return False
+    head = handoff.get("head")
+    return not (current_head and head and current_head != head)
 
 
 def recover_denied_escalation(record: EngineerRunRecord, *, now: datetime | None = None) -> str:
@@ -424,9 +471,28 @@ def recover_denied_escalation(record: EngineerRunRecord, *, now: datetime | None
     so the PR is not asked about again at this head. Holds, leases,
     episodes and counters are never touched."""
     qid = record.escalated_question_id
-    if not qid or not _denied_on(record, str(qid)):
+    proof = _denial_proof(record, str(qid)) if qid else "none"
+    if proof == "none":
         return "none"
     head = record.escalated_at_head
+    if proof == "legacy":
+        # Round 5 (Dot): a denial without proof of this run's exact PR
+        # neither recovers into a fresh question nor lets one take over the
+        # hold; the PR is left for the owner to resolve.
+        record.escalated_question_id = None
+        record.escalated_at_head = None
+        record.owner_action_handoff = {
+            "action": "answer",
+            "pr_url": record.pr_url,
+            "head": head,
+            "question_id": str(qid),
+            "reason": (
+                f"the earlier question on {record.pr_url} was denied but its record "
+                "does not prove which PR it was for; this PR is left for you"
+            ),
+            "at": (now or datetime.now(tz=UTC)).isoformat(),
+        }
+        return "handoff"
     record.escalation_recovered_from = str(qid)
     record.escalated_question_id = None
     record.escalated_at_head = None

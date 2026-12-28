@@ -30,6 +30,7 @@ from minions.crews.engineer_runs_store import (
     EngineerRunStore,
     PRReviewerAssignment,
     ReviewerVerdict,
+    owner_only_held,
 )
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -1289,7 +1290,9 @@ def run_pr_review_loop(
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
-                    and not record.owner_must_merge
+                    # Repair B round 5 (Dot): one held predicate, which
+                    # also holds an owner-only handoff at this head.
+                    and not owner_only_held(record, head_sha)
                     and ci_conclusion == "success"
                     and allow_merge
                     # question-overlays D2: a live question about this PR or

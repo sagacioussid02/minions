@@ -199,7 +199,13 @@ def _held(**kw: Any) -> EngineerRunRecord:
         "escalated_question_id": "q1",
         "escalated_at_head": "aaa1111",
         "ruling_receipts": [
-            RulingReceipt(question_id="q1", result="denied", project="wordtally", pr_number=5)
+            RulingReceipt(
+                question_id="q1",
+                result="denied",
+                project="wordtally",
+                repo="duetclaude/wordtally",
+                pr_number=5,
+            )
         ],
     }
     fields.update(kw)
