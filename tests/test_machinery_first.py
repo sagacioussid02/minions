@@ -179,6 +179,7 @@ QUESTION_SITES = {
     "scheduled/scrum.py": "a blocker raised to the PO (work)",
     "suggestions/run.py": "the PE suggests an architecture change (product); it blocks nothing",
     "sprint_audit/floor.py": "a sprint closed below its delivery floor (policy); only the owner can waive it",
+    "sprint_audit/close_pass.py": "the close pass asks the owner to release planning after an unverified close or for a legacy sprint (policy); only the owner can release it",
 }
 
 

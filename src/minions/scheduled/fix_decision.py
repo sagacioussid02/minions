@@ -455,6 +455,13 @@ def _escalate(
             )
     if questions_store is not None:
         record.escalated_question_id = str(question.id)
+        # PR-A3b: stamp the hold marker ONLY when this escalation
+        # actually creates an escalation-owned hold — a pre-existing
+        # independent hold (e.g. "merge response lost; outcome
+        # unproven") keeps its own provenance and is never relabeled.
+        from minions.crews.engineer_runs_store import stamp_escalation_hold
+
+        stamp_escalation_hold(record, str(question.id))
     return str(question.id)
 
 

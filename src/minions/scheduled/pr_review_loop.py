@@ -1251,6 +1251,12 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            # PR-A3b: stamp ONLY if this escalation creates the hold.
+                            from minions.crews.engineer_runs_store import (
+                                stamp_escalation_hold,
+                            )
+
+                            stamp_escalation_hold(record, question_id)
                         record.merge_blocked_reason = (
                             f"review_round cap of {MAX_REVIEW_ROUNDS_PER_PR} exceeded; "
                             "operator must intervene"
@@ -1288,8 +1294,11 @@ def run_pr_review_loop(
                         )
                     if not permit.allowed:
                         # The settings say the owner merges this one: hand it over.
-                        record.owner_must_merge = True
-                        record.merge_blocked_reason = permit.reason
+                        # PR-A3b: a permit hold is independent, with its
+                        # own durable provenance.
+                        from minions.crews.engineer_runs_store import mark_independent_hold
+
+                        mark_independent_hold(record, permit.reason)
                         record.merge_refused_by = permit.setting
                         if not dry_run and record.human_handoff_posted_at is None:
                             github.comment_on_pull_request(

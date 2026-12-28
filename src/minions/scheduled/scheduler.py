@@ -30,14 +30,21 @@ enqueues follow-ups (A3).
 
 ``materialize_jobs`` does no I/O beyond the job store. ``load_scheduler_inputs``
 reads everything else in one unscoped pass.
+
+* **One cadence resolver** (clean-sprint-unblock D-B): the planning
+  cadence a project is scheduled with is resolved by
+  ``sprints/window.py:effective_cadence_hours`` — saved HQ settings,
+  else the manifest, else 168 — the same value the sprint window uses,
+  so recurrence and the window can never disagree.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -57,6 +64,7 @@ from minions.jobs.models import (
     proposal_check_key,
     ritual_key,
     site_sentry_key,
+    sprint_close_key,
 )
 from minions.jobs.store import JobStore
 from minions.launch.mode import LaunchSettings, settings_for
@@ -66,7 +74,9 @@ from minions.launch.onboard import (
     has_saved_brief,
 )
 from minions.models.manifest import Manifest
+from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
+from minions.sprints.window import effective_cadence_hours
 
 logger = logging.getLogger(__name__)
 
@@ -82,10 +92,40 @@ PROGRESS_SUMMARY_INTERVAL = timedelta(hours=6)
 # A new project's owner is still choosing its settings; their own finish
 # queues the analysis. The backstop waits this long (onboarding-v2 task 5).
 DOSSIER_BACKSTOP_GRACE = timedelta(hours=1)
+#: A sprint still without a terminal close receipt gets its grace visit
+#: again this long after the last one finished (a failed stage, e.g. an
+#: audit the database refused, is retried instead of left open forever).
+CLOSE_RETRY_AFTER = timedelta(hours=1)
+#: PR-D3 (d): the grace retry is BOUNDED — after this many finished
+#: grace visits a still-open sprint is no longer re-offered; the close
+#: pass lands its explicit unverified exit (MAX_CLOSE_ATTEMPTS) and the
+#: owner's release answer is its scoped machinery recovery.
+CLOSE_GRACE_MAX_FINISHES = 6
+#: PR-D3 (b): a terminally closed sprint gets a fulfillment-sync grace
+#: visit at most this often — late merges are credited to the original
+#: decision without re-running its close chain.
+FULFILLMENT_SYNC_AFTER = timedelta(hours=24)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
-# Scrum and planning run at most once a day, whatever a manifest says.
+# Planning is work, not a ritual: its recurrence follows the manifest
+# cadence down to the canonical 1h minimum from the settings model.
+MIN_PLANNING_CADENCE_HOURS = CADENCE_MIN_HOURS
+# Scrum is a ritual: it runs at most once a day, whatever a manifest says.
 MIN_RITUAL_CADENCE_HOURS = 24
+
+
+@dataclass(frozen=True)
+class SprintCloseDue:
+    """One due close-pass visit for one sprint (clean-sprint-unblock D-D1):
+    materialized from the sprint's frozen window (or the window derived
+    from its approval time + the resolved cadence, until the close job
+    persists the freeze). ``visit`` is midpoint / end / grace."""
+
+    tenant_id: UUID
+    project: str
+    decision_id: str
+    visit: str
+    run_at: datetime
 
 
 @dataclass(frozen=True)
@@ -132,6 +172,15 @@ class ProjectInput:
     # is the one the dossier decision gates.
     ever_proposed: bool = False
     launch_brief_ready: bool = False
+    # Dedicated close pass (D-D1): this project's due close visits.
+    close_due: tuple[SprintCloseDue, ...] = ()
+    # Planning gate release (PR-C, D-C1): the in-flight predecessor has
+    # a COMMITTED, LINKED terminal receipt (floor + audit + lead), or
+    # the owner released planning over its unverified close. Read by
+    # load_scheduler_inputs from stored records only; both default
+    # False, which is exactly the pre-PR-C behavior.
+    prior_close_verified: bool = False
+    prior_owner_released: bool = False
 
 
 @dataclass(frozen=True)
@@ -220,15 +269,27 @@ def _initiative_interval(p: ProjectInput) -> timedelta:
 
 
 def effective_cadence(p: ProjectInput) -> tuple[int, int]:
-    """(planning, scrum) cadence in hours. Computed, never written back."""
+    """(planning, scrum) cadence in hours. Computed, never written back.
+
+    In launch, the launch planning gap applies unless the resolved
+    cadence (the owner's saved HQ cadence, else the manifest's) is
+    shorter: an owner who set a shorter cadence gets it (D-B2 as amended
+    Dec 27). With no cadence set the resolver gives 168, so the launch
+    gap stands exactly as before."""
     s = launch_settings(p)
     if s is None:
         return p.planning_cadence_hours, p.scrum_cadence_hours
-    return s.planning_gap_hours, s.scrum_hours
+    return min(s.planning_gap_hours, p.planning_cadence_hours), s.scrum_hours
 
 
 def planning_blocker(p: ProjectInput) -> str | None:
-    """Why the project must not plan now, or None."""
+    """Why the project must not plan now, or None.
+
+    The in-flight branch delegates to the ONE shared predicate
+    (``sprint_audit/gate_release.may_plan_next``, PR-C): a committed
+    terminal receipt — or the owner's release over an unverified
+    close — releases planning even while an old PR is still open;
+    without one, the pre-existing in-flight block stands verbatim."""
     if p.pending_proposal_sprint is not None:
         return f"waiting on approval of {describe_pending(p.pending_proposal_sprint)}"
     if launch_settings(p) is not None:
@@ -238,6 +299,23 @@ def planning_blocker(p: ProjectInput) -> str | None:
             return f"waiting on Sprint {p.launch_unexecuted_sprint} to start (approved, not run)"
         return None
     if p.in_flight_sprint is not None:
+        from minions.sprint_audit.gate_release import PlanningFacts, may_plan_next
+
+        # planning_blocker is pure over ProjectInput's fields: the
+        # loader already resolved the receipt linkage from stored
+        # records into prior_close_verified / prior_owner_released.
+        verdict = may_plan_next(
+            PlanningFacts(
+                tenant_id=str(p.tenant_id),
+                project=p.project,
+                predecessor_sprint=p.in_flight_sprint,
+                in_flight=True,
+                verified_release=p.prior_close_verified,
+                owner_released=p.prior_owner_released,
+            )
+        )
+        if verdict.allowed:
+            return None
         return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
     return None
 
@@ -515,6 +593,45 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             now=now,
         )
 
+    for p in inputs.projects:
+        # Dedicated close pass (D-D1): one job per (sprint, visit), from
+        # the frozen window — NOT the pr_review ticker. ``enqueue``
+        # dedupes on the active dedupe key, so re-materializing while a
+        # visit is pending is a no-op; no catch-up burst is fired: the
+        # visits are the ordinary due times, and a backlog drains over
+        # successive visits under the close pass's per-visit bound.
+        for due in p.close_due:
+            job = store.enqueue(
+                Job(
+                    tenant_id=due.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SPRINT_CLOSE,
+                    run_at=due.run_at,
+                    # Keyed by the decision's project name, the same name
+                    # close_dues checks finished visits against: a project
+                    # whose manifest name differs from its row (AaaG vs
+                    # aaag) otherwise re-ran every visit on every pass.
+                    dedupe_key=sprint_close_key(
+                        due.tenant_id, due.project, due.decision_id, due.visit
+                    ),
+                    payload={
+                        "source": SCHEDULER_SOURCE,
+                        "decision_id": due.decision_id,
+                        "visit": due.visit,
+                    },
+                    created_at=now,
+                )
+            )
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=due.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SPRINT_CLOSE,
+                    action="enqueued" if job.run_at == due.run_at else "kept",
+                    run_at=job.run_at,
+                )
+            )
+
     for t in inputs.tenants:
         if t.approved_unexecuted > 0:
             last = store.last_finished(t.tenant_id, JobKind.EXECUTE_APPROVED)
@@ -579,11 +696,16 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 # ---- inputs from the database --------------------------------------------------
 
 
-def cadence_hours(raw: dict[str, Any], name: str) -> int:
+def cadence_hours(raw: dict[str, Any], name: str, floor: int = MIN_RITUAL_CADENCE_HOURS) -> int:
     """A project's cadence from its stored manifest, defaulting to weekly.
 
     An out-of-range value falls back to the default with a warning instead
-    of dropping the project from scheduling.
+    of dropping the project from scheduling. A valid value below ``floor``
+    is raised to it: the caller picks the floor, because rituals are
+    floored differently from planning. Planning no longer reads through
+    here — ``load_scheduler_inputs`` resolves it through
+    ``effective_cadence_hours`` (D-B); this reader remains for scrum and
+    the other ritual cadences.
     """
     value = raw.get(name)
     if value is None:
@@ -598,18 +720,20 @@ def cadence_hours(raw: dict[str, Any], name: str) -> int:
     if not lo <= hours <= hi:
         logger.warning("invalid %s=%r; using %d", name, value, DEFAULT_CADENCE_HOURS)
         return DEFAULT_CADENCE_HOURS
-    if hours < MIN_RITUAL_CADENCE_HOURS:
+    if hours < floor:
         # Beta design rule 5: minionsy's manifests said 1, so each project
         # ran 168 scrums a week and paid for judgment meetings within hours
-        # of a PR blocker. Rituals run at most daily; work isn't ritual-bound.
+        # of a PR blocker. That blowup was scrums — rituals keep the daily
+        # floor. Planning is work, not a ritual: its resolver
+        # (``effective_cadence_hours``) applies the 1h floor instead.
         logger.warning(
             "%s=%d is below the %dh floor; using %d",
             name,
             hours,
-            MIN_RITUAL_CADENCE_HOURS,
-            MIN_RITUAL_CADENCE_HOURS,
+            floor,
+            floor,
         )
-        return MIN_RITUAL_CADENCE_HOURS
+        return floor
     return hours
 
 
@@ -676,10 +800,275 @@ def launch_counted(raw: dict[str, Any], row: tuple[int, int | None] | None) -> i
     return row[0] if row else 0
 
 
-def load_scheduler_inputs() -> SchedulerInputs:
+def _default_settings_store() -> Any | None:
+    """The settings store the Python side already uses, or None.
+
+    Any failure to build it reads as no store (and therefore no saved
+    override), never as an error into scheduling."""
+    try:
+        from minions.settings.store_factory import make_settings_store
+
+        return make_settings_store()
+    except Exception:  # noqa: BLE001 - no store means no override, by design
+        return None
+
+
+def _saved_cadence_override(
+    store: Any | None, tenant_id: UUID, project_name: str, raw: dict[str, Any]
+) -> Any:
+    """The project's saved HQ planning cadence, as a raw value, or None.
+
+    Read through ``settings/derive.py`` (``load_settings`` +
+    ``settings_cadence_hours``), the fail-closed read
+    ``execute_approved._settings_cadence_hours`` is the model for: only a
+    *saved* record is an override — a derived record is the manifest in
+    disguise and the resolver reads the manifest itself — and an
+    unreadable record is *no override*, never a loosened read. The value
+    is returned unvalidated; ``effective_cadence_hours`` decides whether
+    it is usable and falls through to the manifest when it is not.
+    A stored manifest too sparse to validate falls back to a direct
+    store read under the project's name, with the same fail-closed rule.
+    """
+    if store is None:
+        return None
+    try:
+        manifest = Manifest.model_validate(raw)
+    except Exception:  # noqa: BLE001 - a sparse stored manifest is not fatal
+        manifest = None
+    if manifest is not None:
+        try:
+            from minions.settings.derive import load_settings, settings_cadence_hours
+
+            loaded = load_settings(store, str(tenant_id), manifest)
+        except Exception:  # noqa: BLE001 - unreadable means no override
+            return None
+        if loaded.source != "saved":
+            return None
+        return settings_cadence_hours(loaded.settings)
+    try:
+        stored = store.get(str(tenant_id), project_name)
+    except Exception:  # noqa: BLE001 - unreadable means no override
+        return None
+    if stored is None:
+        return None
+    settings = getattr(stored, "settings", stored)
+    if isinstance(settings, dict):
+        return settings.get("planning_cadence_hours")
+    return getattr(settings, "planning_cadence_hours", None)
+
+
+def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[str, str, str]:
+    """One sprint's key across tables, as text.
+
+    ``decisions.tenant_id`` is a uuid column, while the close tables
+    (``sprint_close_terminal``, ``sprint_close_receipts``) store it as
+    text, so the driver hands back a UUID from one and a str from the
+    other. Keyed raw, the two never compare equal: no sprint was ever
+    seen as closed (its grace visit reran hourly for good) and no
+    planning release ever matched (Dec 27)."""
+    return (str(tenant_id), project, str(decision_id))
+
+
+def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
+    """Whether a terminal lead stage counts COMPLETE (PR-D3 (a)).
+
+    ``info`` is the lead stage's latest receipt facts as the loader
+    read them: a plain outcome string (the legacy shape — outcome rule
+    only), or an ``(outcome, written_ids, reason)`` tuple / mapping.
+    The rich shape requires the receipt to name the records the lead
+    stage wrote — its written_ids must link the matched lead snapshot
+    id for THIS decision (``sprint-lead-<decision>-…``) — or name a
+    legitimate no-op. A bare ``evaluated`` with empty written_ids is a
+    callback success that wrote nothing: not complete."""
+    from minions.sprint_audit.close_pass import (
+        SATISFYING_OUTCOMES,
+        is_legitimate_noop,
+        written_ids_link_lead,
+    )
+
+    if info is None:
+        return False
+    if isinstance(info, str):
+        return info in SATISFYING_OUTCOMES
+    if isinstance(info, Mapping):
+        outcome = info.get("outcome")
+        written = info.get("written_ids") or []
+        reason = info.get("reason") or ""
+    else:
+        outcome, written, reason = info[0], info[1] or [], info[2] or ""
+    if outcome not in SATISFYING_OUTCOMES:
+        return False
+    return written_ids_link_lead(list(written), decision_id) or is_legitimate_noop(str(reason))
+
+
+def closed_close_sprints(
+    terminal_rows: Iterable[tuple[Any, ...]],
+    lead_outcomes: dict[tuple[Any, str, str], Any],
+) -> set[tuple[str, str, str]]:
+    """Sprints whose close is finished: a terminal receipt, and for a
+    floor receipt a satisfied terminal lead stage too (PR-D3 (a): the
+    lead receipt must link its lead snapshot id, not just report a
+    satisfying outcome). An unverified terminal close ends the chain
+    on its own (it releases nothing). Keys are text-normalized through
+    :func:`sprint_key` (#719)."""
+    leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
+    out: set[tuple[str, str, str]] = set()
+    for tid, proj, did, kind, *_rest in terminal_rows:
+        key = sprint_key(tid, proj, did)
+        if kind != "floor" or _lead_info_satisfies(leads.get(key), str(did)):
+            out.add(key)
+    return out
+
+
+def close_releases_planning(payload: object, *, audited: bool, lead_satisfied: bool) -> bool:
+    """Whether a predecessor's stored terminal receipt releases planning:
+    a floor receipt that says so, an audit row, and a satisfied lead."""
+    if isinstance(payload, dict):
+        data: dict[str, Any] = payload
+    elif isinstance(payload, str | bytes) and payload:
+        data = json.loads(payload)
+    else:
+        data = {}
+    return bool(
+        data.get("kind") == "floor"
+        and data.get("releases_planning") is True
+        and audited
+        and lead_satisfied
+    )
+
+
+def finished_close_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set[str]:
+    """The close visits that count as done, from (dedupe_key, last
+    finished_at[, finish count]) rows of finished sprint_close jobs.
+
+    Every finished visit counts, except a grace visit that last finished
+    more than ``CLOSE_RETRY_AFTER`` ago: only sprints with no terminal
+    receipt reach ``close_dues``, so such a sprint's grace visit runs
+    again, at most once per interval, until a terminal receipt lands.
+
+    PR-D3 (d): the retry is BOUNDED. A grace visit that has already
+    finished ``CLOSE_GRACE_MAX_FINISHES`` times counts as done for
+    good — it is not re-offered on day 1, day 10 or day 100 with the
+    original past cutoff. The close pass lands the sprint's explicit
+    unverified exit at the attempt bound; the stop is per-key, so
+    fresh work for every other sprint proceeds."""
+    out: set[str] = set()
+    for row in rows:
+        key, finished_at = row[0], row[1]
+        finishes = int(row[2]) if len(row) > 2 and row[2] is not None else 1
+        if (
+            key.endswith(":grace")
+            and finished_at is not None
+            and finished_at < now - CLOSE_RETRY_AFTER
+            and finishes < CLOSE_GRACE_MAX_FINISHES
+        ):
+            continue
+        out.add(key)
+    return out
+
+
+def fulfillment_sync_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set[str]:
+    """Grace keys due a fulfillment-sync visit (PR-D3 (b)): the grace
+    visit last finished more than ``FULFILLMENT_SYNC_AFTER`` ago.
+    ``close_dues`` spends these only on terminally closed sprints."""
+    out: set[str] = set()
+    for row in rows:
+        key, finished_at = row[0], row[1]
+        if (
+            key.endswith(":grace")
+            and finished_at is not None
+            and finished_at < now - FULFILLMENT_SYNC_AFTER
+        ):
+            out.add(key)
+    return out
+
+
+def close_dues(
+    close_rows: Iterable[tuple[Any, ...]],
+    *,
+    closed_sprints: set[tuple[Any, str, str]],
+    finished_keys: set[str],
+    cadence_by_project: dict[tuple[Any, str], int],
+    sync_keys: set[str] | frozenset[str] = frozenset(),
+) -> dict[tuple[Any, str], list[SprintCloseDue]]:
+    """The close visits still to run, per project.
+
+    A sprint with a terminal close receipt is done. A visit whose job
+    already finished (succeeded or dead) is done too: ``enqueue`` dedupes
+    only against ACTIVE jobs, so without this every scheduler pass
+    re-enqueued every finished visit of every sprint still lacking a
+    terminal receipt (about 200 sprint_close jobs an hour on Dec 26,
+    which starved execute_approved and pr_review for the tenant).
+
+    PR-D3 (b): a CLOSED sprint whose grace key is in ``sync_keys``
+    (its last grace visit finished more than FULFILLMENT_SYNC_AFTER
+    ago) gets exactly one grace due — the fulfillment-sync visit. The
+    close pass's chain does not re-run for it (its terminal receipt
+    satisfies every key); only late merges append fulfillments."""
+    from minions.sprint_audit.close_pass import due_times as _close_due_times
+    from minions.sprints.window import SprintWindow as _SprintWindow
+
+    closed = {sprint_key(*k) for k in closed_sprints}
+    out: dict[tuple[Any, str], list[SprintCloseDue]] = {}
+    for tid, proj, did, resolved_at, created_at, fstart, fend in close_rows:
+        if sprint_key(tid, proj, did) in closed:
+            if sprint_close_key(tid, proj, did, "grace") in sync_keys:
+                try:
+                    end = (
+                        datetime.fromisoformat(fend)
+                        if fend
+                        else (resolved_at or created_at)
+                        + timedelta(
+                            hours=cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
+                        )
+                    )
+                    out.setdefault((tid, proj), []).append(
+                        SprintCloseDue(
+                            tenant_id=tid,
+                            project=proj,
+                            decision_id=str(did),
+                            visit="grace",
+                            run_at=end,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
+                    continue
+            continue
+        try:
+            if fstart and fend:
+                window = _SprintWindow(
+                    start=datetime.fromisoformat(fstart), end=datetime.fromisoformat(fend)
+                )
+            else:
+                start = resolved_at or created_at
+                hours = cadence_by_project.get((tid, proj), DEFAULT_CADENCE_HOURS)
+                window = _SprintWindow(start=start, end=start + timedelta(hours=hours))
+            for visit, run_at in _close_due_times(window).items():
+                if sprint_close_key(tid, proj, did, visit) in finished_keys:
+                    continue
+                out.setdefault((tid, proj), []).append(
+                    SprintCloseDue(
+                        tenant_id=tid,
+                        project=proj,
+                        decision_id=str(did),
+                        visit=visit,
+                        run_at=run_at,
+                    )
+                )
+        except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
+            continue
+    return out
+
+
+def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants). The founder is excluded unless the
-    worker owns it (``MINIONS_FOUNDER_ON_WORKER``, beta design rule 1)."""
+    worker owns it (``MINIONS_FOUNDER_ON_WORKER``, beta design rule 1).
+
+    Each project's planning cadence is filled from the one resolver
+    (``effective_cadence_hours``: saved settings → manifest → 168),
+    reading the saved settings per tenant project through
+    ``settings_store`` (default: the factory's store)."""
     from minions.db.connection import connect
     from minions.tenants import founder_on_worker
 
@@ -812,19 +1201,170 @@ def load_scheduler_inputs() -> SchedulerInputs:
         )
         with_dossier = {(r[0], r[1]) for r in cur.fetchall()}
 
+    # Dedicated close pass (D-D1): due visits per project, from each
+    # sprint's frozen window when one is on the decision's payload, else
+    # the window derived from its approval time + the resolved cadence.
+    # Sprints that already carry a terminal close receipt are done.
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT tenant_id, project, id, resolved_at, created_at,
+                       payload->>'close_window_start', payload->>'close_window_end'
+                FROM decisions
+                WHERE status IN ('approved', 'executed') AND sprint_number IS NOT NULL
+                  AND COALESCE(payload->>'summary', '') NOT LIKE '%%[DRY RUN]%%'
+                """
+            )
+            close_rows = cur.fetchall()
+            # A visit whose job finished runs once (see close_dues), save
+            # the hourly grace retry for a sprint still open (see
+            # finished_close_keys).
+            cur.execute(
+                "SELECT dedupe_key, MAX(finished_at), COUNT(*) FROM jobs "
+                "WHERE kind = %s AND status IN ('succeeded', 'dead') GROUP BY dedupe_key",
+                (JobKind.SPRINT_CLOSE.value,),
+            )
+            job_rows = cur.fetchall()
+            _now = datetime.now(tz=UTC)
+            finished_keys = finished_close_keys(job_rows, _now)
+            sync_keys = fulfillment_sync_keys(job_rows, _now)
+            try:
+                # A sprint is done once its terminal receipt is written AND
+                # its close chain finished: the floor stage writes the
+                # terminal receipt, so a later stage that failed (the lead,
+                # which planning release waits on) must still be visited.
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, kind FROM sprint_close_terminal"
+                )
+                terminal_rows = cur.fetchall()
+                cur.execute(
+                    "SELECT DISTINCT ON (tenant_id, project, decision_id) "
+                    "tenant_id, project, decision_id, outcome, written_ids, reason "
+                    "FROM sprint_close_receipts "
+                    "WHERE phase = 'terminal' AND stage = 'lead' "
+                    "ORDER BY tenant_id, project, decision_id, seq DESC"
+                )
+                lead_outcomes = {}
+                for r in cur.fetchall():
+                    written = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
+                    lead_outcomes[(r[0], r[1], str(r[2]))] = (r[3], list(written), r[5] or "")
+                closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
+            except Exception:  # noqa: BLE001 - table lands with migration 0058
+                closed_sprints = set()
+    except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
+        close_rows = []
+        closed_sprints = set()
+        finished_keys = set()
+        sync_keys = set()
+    cadence_by_project: dict[tuple[Any, str], int] = {}
+    for tenant_id, project, _created_at, manifest_json in project_rows:
+        raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
+        cadence_by_project[(tenant_id, raw0.get("name") or project)] = effective_cadence_hours(
+            raw0,
+            settings_override=None,
+        )
+    close_due_by_project = close_dues(
+        close_rows,
+        closed_sprints=closed_sprints,
+        finished_keys=finished_keys,
+        cadence_by_project=cadence_by_project,
+        sync_keys=sync_keys,
+    )
+
+    # Planning gate release (PR-C): for each in-flight predecessor,
+    # resolve — from stored records ONLY (no GitHub calls) — whether a
+    # committed, linked terminal receipt releases planning, and
+    # whether the owner released it over an unverified close. Any
+    # read failure leaves both False: the pre-existing in-flight
+    # block, visibly, for that project only.
+    prior_close_verified: dict[tuple[Any, str], bool] = {}
+    prior_owner_released: dict[tuple[Any, str], bool] = {}
+    if in_flight:
+        try:
+            with connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT tenant_id, project, id, sprint_number FROM decisions "
+                    "WHERE status IN ('approved', 'executed') AND sprint_number IS NOT NULL"
+                )
+                pred_ids: dict[tuple[Any, str], str] = {}
+                for tid, proj, did, snum in cur.fetchall():
+                    if in_flight.get((tid, proj)) == snum:
+                        pred_ids[(tid, proj)] = str(did)
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, payload FROM sprint_close_terminal"
+                )
+                terminals = {sprint_key(r[0], r[1], r[2]): r[3] for r in cur.fetchall()}
+                cur.execute("SELECT DISTINCT tenant_id, decision_id FROM sprint_audits")
+                audit_ids = {(str(r[0]), str(r[1])) for r in cur.fetchall()}
+                cur.execute(
+                    "SELECT tenant_id, project, decision_id, stage, outcome, "
+                    "written_ids, reason "
+                    "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
+                )
+                lead_ok: dict[tuple[str, str, str], bool] = {}
+                for tid, proj, did, stage, outcome, written_raw, reason in cur.fetchall():
+                    if stage == "lead":
+                        # PR-D3 (a): release requires the lead receipt to
+                        # LINK its matched lead snapshot id — a callback
+                        # success (outcome alone) is not a release.
+                        written = (
+                            written_raw
+                            if isinstance(written_raw, list)
+                            else json.loads(written_raw or "[]")
+                        )
+                        lead_ok[sprint_key(tid, proj, did)] = _lead_info_satisfies(
+                            (outcome, list(written), reason or ""), str(did)
+                        )
+                cur.execute("SELECT payload FROM questions")
+                qrows = cur.fetchall()
+            from minions.models.question import QuestionRecord
+            from minions.sprint_audit.gate_release import owner_answer_releases
+
+            questions: list[QuestionRecord] = []
+            for (payload,) in qrows:
+                try:
+                    data = payload if isinstance(payload, dict) else json.loads(payload)
+                    questions.append(QuestionRecord.model_validate(data))
+                except Exception:  # noqa: BLE001 - one bad row releases nothing
+                    continue
+            for key, did in pred_ids.items():
+                prior_close_verified[key] = close_releases_planning(
+                    terminals.get(sprint_key(key[0], key[1], did)),
+                    audited=(str(key[0]), did) in audit_ids,
+                    lead_satisfied=lead_ok.get(sprint_key(key[0], key[1], did)) is True,
+                )
+                prior_owner_released[key] = owner_answer_releases(questions, did)
+        except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
+            prior_close_verified = {}
+            prior_owner_released = {}
+
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
+    store = settings_store
+    store_resolved = settings_store is not None
     for tenant_id, project, created_at, manifest_json in project_rows:
         raw = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
         # Jobs are keyed by the tenant_projects slug, but decisions record the
         # manifest's display name, and the two can differ.
         name = raw.get("name") or project
+        if not store_resolved:
+            # Built lazily, once, and only when a project actually needs
+            # its saved settings read; a failure leaves store as None.
+            store = _default_settings_store()
+            store_resolved = True
         projects.append(
             ProjectInput(
                 tenant_id=tenant_id,
                 project=project,
                 created_at=created_at,
-                planning_cadence_hours=cadence_hours(raw, "planning_cadence_hours"),
+                # The one resolver (D-B): saved HQ cadence, else the
+                # manifest's, else 168 — the same value the sprint
+                # window resolves for this project.
+                planning_cadence_hours=effective_cadence_hours(
+                    raw,
+                    settings_override=_saved_cadence_override(store, tenant_id, name, raw),
+                ),
                 scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
                 pending_proposal_sprint=pending.get((tenant_id, name)),
                 last_proposal_resolved_at=resolved.get((tenant_id, name)),
@@ -839,7 +1379,10 @@ def load_scheduler_inputs() -> SchedulerInputs:
                 has_dossier=(tenant_id, name) in with_dossier,
                 launch_unexecuted_sprint=(launch_rows.get((tenant_id, name)) or (0, None))[1],
                 ever_proposed=(tenant_id, name) in ever_proposed,
+                prior_close_verified=prior_close_verified.get((tenant_id, name), False),
+                prior_owner_released=prior_owner_released.get((tenant_id, name), False),
                 launch_brief_ready=has_saved_brief(raw),
+                close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
             )
         )
         if tenant_id not in tenant_ids:

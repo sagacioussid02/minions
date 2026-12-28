@@ -501,6 +501,8 @@ def evaluate_floors(
     floor_history: Callable[[object], Sequence[ActivityEntry]] | None = None,
     record: Callable[[ActivityEntry], Any],
     now: datetime | None = None,
+    has_terminal_receipt: Callable[[Decision], bool] | None = None,
+    first_sprint_from: Iterable[Decision] | None = None,
 ) -> list[FloorResult]:
     """Evaluate the floor for every closing and in-window sprint the sweep
     visits (the same candidates as the sprint audit). Never raises: a
@@ -529,8 +531,12 @@ def evaluate_floors(
     all_decisions = list(decisions)
     # The project's first sprint is its lowest sprint number with an
     # approved plan (approved or executed), as the audit counts sprints.
+    # ``first_sprint_from`` is every decision to count from: the close
+    # pass visits ONE sprint, and counting from that one alone made every
+    # sprint its project's first, so its floor record said a target of 1
+    # while the sweep's waiver question said 2 (go-tally Sprint 4, Dec 28).
     first_numbers: dict[tuple[str | None, str], int] = {}
-    for d in all_decisions:
+    for d in list(first_sprint_from) if first_sprint_from is not None else all_decisions:
         if isinstance(d.sprint_number, int) and d.status in (
             DecisionStatus.APPROVED,
             DecisionStatus.EXECUTED,
@@ -574,7 +580,13 @@ def evaluate_floors(
             )
             results.append(result)
             prior = prior_for(d.id)
-            if not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
+            # D-D4 immutability: once the terminal close receipt exists,
+            # no sweep writes a further sprint_floor record for the
+            # sprint — a late merge appends a fulfillment record on the
+            # close pass's channel, it never rewrites the receipt.
+            if has_terminal_receipt is not None and has_terminal_receipt(d):
+                pass  # the result stands; only the record write is barred
+            elif not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
                 entry = floor_entry(
                     result,
                     tenant_id=d.tenant_id,

@@ -363,3 +363,43 @@ def test_audit_autopilot_approved_next_plan_does_not_close_inside_the_window(
 def test_audit_po_approved_next_plan_does_not_close_inside_the_window(tmp_path: Path) -> None:
     later = _decision(sprint_number=2, **{"approved_by": "product_owner"})
     assert _next_plan_sweep(tmp_path, later) == []
+
+
+# --- PR-E (a): an empty sprint past its window closes missed ------------------
+
+
+def test_closed_by_an_empty_sprint_past_its_window_is_window_ended() -> None:
+    assert closed_by([], _never, False, window_open=False) == "window_ended"
+    assert closed_by([], _never, False, window_open=True) is None
+
+
+def test_a_never_queued_sprint_closes_missed_with_its_expected_orders(tmp_path: Path) -> None:
+    from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+
+    plan = StructuredSprintPlan(
+        goal="g",
+        features=[PlanItem(title="Add FormatMoney"), PlanItem(title="Document it")],
+    )
+    d = _decision(structured_plan=plan)
+    d.__pydantic_extra__ = {
+        **(d.__pydantic_extra__ or {}),
+        "last_dispatch_skip": {"code": "tasks_not_queued", "reason": "r", "at": "x"},
+    }
+    audits = SprintAuditStore(tmp_path / "a.json")
+    ended = SprintWindow(start=T0, end=T0 + timedelta(hours=1))
+    out = audit_closed_sprints(
+        decisions=[d],
+        tasks_for=lambda _d: [],
+        github_for=lambda _d: _GH(),
+        audit_store=audits,
+        window_for=lambda _d: ended,
+    )
+    assert len(out) == 1
+    row = out[0]
+    assert row.closed_by == "window_ended"
+    assert row.verdict == "invalid"  # never a green verdict
+    assert row.prs == []  # zero tasks invented
+    first = row.reasons[0]
+    assert first["code"] == "none_dispatched"
+    assert "Add FormatMoney" in first["text"] and "Document it" in first["text"]
+    assert "tasks_not_queued" in first["text"]

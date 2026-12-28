@@ -2708,6 +2708,7 @@ def worker(
         make_proposal_check_handler,
         make_scrum_handler,
         make_site_sentry_handler,
+        make_sprint_close_handler,
         pending_sprint_proposal,
         planned_by_job,
         run_worker_once,
@@ -2976,6 +2977,26 @@ def worker(
             dry_run=False,
         )
 
+    def _sprint_close(job: Any) -> str:
+        """One dedicated close-pass visit (clean-sprint-unblock D-D)."""
+        from minions.models.manifest import load_active_manifests
+        from minions.scheduled.sprint_close import run_sprint_close_visit
+
+        tenant = str(job.tenant_id)
+        manifests = load_active_manifests(PROJECTS_DIR)
+        manifests_by_key = {(m.tenant_id, m.name): m for m in manifests.values()}
+        return run_sprint_close_visit(
+            store=_store(),
+            task_store=make_task_store(TASKS_PATH),
+            engineer_runs_store=make_engineer_runs_store(ENGINEER_RUNS_PATH),
+            manifests_by_key=manifests_by_key,
+            open_github_client=lambda m: _open_github_client(m, required=False),
+            tenant_id=tenant,
+            project=job.project or "",
+            decision_id=str(job.payload.get("decision_id") or ""),
+            visit=str(job.payload.get("visit") or "end"),
+        )
+
     def _proposal_check(tenant_id: UUID) -> str:
         """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
         from datetime import UTC, datetime
@@ -3061,7 +3082,11 @@ def worker(
         from minions import activity
         from minions.activity import append as append_activity
         from minions.autonomy.act import merge_and_tell
-        from minions.autonomy.conflicts import conflict_resolution_pending, handle_conflicts
+        from minions.autonomy.conflicts import (
+            conflict_resolution_executed,
+            conflict_resolution_pending,
+            handle_conflicts,
+        )
         from minions.autonomy.consent import notifier_proven
         from minions.autonomy.gates import autonomy_mode
         from minions.autonomy.notifier_check import pending as test_pending
@@ -3169,8 +3194,16 @@ def worker(
         for o in merge_answers:
             if o.status != "skipped":
                 typer.echo(f"merge answer {o.project} #{o.pr_number}: {o.status} ({o.reason})")
+
         # Beta R6: an answered escalation is carried out before the repair
         # queue runs, so "another round" is picked up in the same pass.
+        def _ruling_settings(rec: Any, _q: Any) -> Any:
+            # D-A2: a merge ruling reads the project's *saved* settings
+            # only (never derived); a load failure propagates into
+            # apply_pr_rulings, which denies the ruling fail-closed.
+            stored = settings_store.get(tenant, rec.project)
+            return stored.settings if stored is not None else None
+
         rulings = apply_pr_rulings(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3178,6 +3211,7 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             engineer_runs_store=runs,
             open_github=lambda m: _open_github_client(m, required=False),
+            settings_for=_ruling_settings,
         )
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
@@ -3397,32 +3431,14 @@ def worker(
 
         def _ask_owner(rec: Any, pr: Any, verdict: Any) -> None:
             # Beta design rule 4: a merge-ready PR left for the owner is a
-            # question the sweep emails, reminds and shows in HQ.
-            from minions.questions.merge_ask import (
-                READY_GATES,
-                changes_requested,
-                ensure_merge_ask,
-                ready_for_owner,
-                withdraw_merge_asks,
-            )
+            # question the sweep emails, reminds and shows in HQ. PR-A3:
+            # the readiness/changes-requested prerequisites live in
+            # ``surface_merge_ask`` — when one fails, no ready ask is
+            # filed and the precise failed prerequisite is recorded on
+            # the run record instead of a generic or silently absent ask.
+            from minions.questions.merge_ask import surface_merge_ask
             from minions.questions.store_factory import make_question_store
 
-            if changes_requested(rec, getattr(pr, "head_sha", None)):
-                withdraw_merge_asks(
-                    rec,
-                    store=make_question_store(QUESTIONS_PATH),
-                    reason="changes were requested on GitHub; the repair answers them first",
-                )
-                return
-            if not ready_for_owner(verdict):
-                gates = {g.name: g for g in verdict.gates}
-                missing = [n for n in sorted(READY_GATES) if n not in gates or not gates[n].passed]
-                withdraw_merge_asks(
-                    rec,
-                    store=make_question_store(QUESTIONS_PATH),
-                    reason=f"the PR is no longer ready to merge ({', '.join(missing)})",
-                )
-                return
             failed = [g for g in verdict.failed if g.name not in ("ci", "reviewers_on_sha")]
             why = failed[0].detail if failed else None
 
@@ -3433,9 +3449,10 @@ def worker(
                 with gh:
                     gh.comment_on_pull_request(number=number, body=body)
 
-            ensure_merge_ask(
+            surface_merge_ask(
                 rec,
                 pr,
+                verdict,
                 store=make_question_store(QUESTIONS_PATH),
                 comment=_comment,
                 why_not_crew=_merge_ask_reason(why),
@@ -3547,13 +3564,19 @@ def worker(
                 resolution_pending=lambda rec: conflict_resolution_pending(
                     _store().list_all(), project=rec.project, pr_number=rec.pr_number
                 ),
+                resolution_executed=lambda rec: conflict_resolution_executed(
+                    _store().list_all(), project=rec.project, pr_number=rec.pr_number
+                ),
+                prior_entries=activity.read_events(
+                    ["autonomous_action"], project=name, tenant_id=tenant
+                ),
                 save=runs.update,
                 record_activity=append_activity,
                 notify=notify,
                 set_notify_failed=_set_failed(name),
             )
             for k, v in got_c.items():
-                conflicts[k] += v
+                conflicts[k] = conflicts.get(k, 0) + v
 
         watched = {"green": 0, "red": 0, "waiting": 0, "unknown": 0}
         for name, m in by_name.items():
@@ -3614,6 +3637,7 @@ def worker(
             ),
             JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
             JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+            JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
             JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
             JobKind.SITE_SENTRY: make_site_sentry_handler(
                 run=_site_sentry, run_deploy=_site_deploy_check
@@ -3847,6 +3871,37 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
     q = store.get(question_id)
     project = q.project if q is not None else ""
 
+    def _settings_for(question: Any) -> Any:
+        """The question project's *saved* settings, or None. Best-effort:
+        any load failure reads as no settings, so the PO meeting's gate
+        stop stands exactly as before (fail-closed, never derived)."""
+        try:
+            from minions.settings.store_factory import make_settings_store
+
+            stored = make_settings_store().get(tid, question.project)
+            return stored.settings if stored is not None else None
+        except Exception:  # noqa: BLE001 - settings are best-effort here
+            return None
+
+    def _owner_deadline() -> Any:
+        """The escalation deadline scaled to this project's sprint
+        cadence (settings -> manifest -> 168h, via the window resolver),
+        or None when the cadence cannot be resolved at all — the caller
+        then leaves JudgmentDeps' 96h default standing."""
+        try:
+            from datetime import timedelta
+
+            from minions.config.portfolio_per_tenant import load_tenant_manifests
+            from minions.questions.judgment import escalation_deadline
+            from minions.sprints.window import effective_cadence_hours
+
+            manifest = load_tenant_manifests().get(f"{tid}:{project}") if project else None
+            settings = _settings_for(q) if q is not None else None
+            hours = effective_cadence_hours(manifest, settings=settings)
+            return escalation_deadline(timedelta(hours=hours))
+        except Exception:  # noqa: BLE001 - resolution failure keeps the default
+            return None
+
     def _state(question: Any) -> str:
         try:
             runs = make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(question.project)
@@ -3860,6 +3915,7 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
             question, tenant_id=tid, questions=store.list_all(), decisions=decisions, runs=runs
         )
 
+    _deadline = _owner_deadline()
     deps = JudgmentDeps(
         get=store.get,
         save=store.save,
@@ -3877,6 +3933,8 @@ def _po_judgment(tenant_id: Any, question_id: str) -> str:
         corrections_for=_question_corrections,
         runs_for=lambda q: make_engineer_runs_store(ENGINEER_RUNS_PATH),
         record_lead_decision=_lead_decision_recorder(tid, question_id),
+        settings_for=_settings_for,
+        **({"owner_deadline": _deadline} if _deadline is not None else {}),
     )
     return run_judgment(question_id, deps=deps, now=datetime.now(tz=UTC))
 
@@ -6107,6 +6165,142 @@ def audit_show(finding_id: str = typer.Argument(...)) -> None:
     rprint(f.evidence)
     rprint("\n[bold]Recommendation[/bold]")
     rprint(f.recommendation)
+
+
+def _window_correction_inputs() -> tuple[Any, Any, list[Any]]:
+    """(decision store, terminal store, every decision) for window corrections."""
+    from minions.scheduled.sprint_close import make_close_stores
+
+    store = _store()
+    _receipts, _claims, terminal = make_close_stores()
+    return store, terminal, list(store.list_all())
+
+
+@audit_app.command("window-corrections")
+def audit_window_corrections(
+    project: str = typer.Option(None, "--project", "-p"),
+) -> None:
+    """List closed sprints whose window was frozen from creation, not approval.
+
+    Read-only: lists what ``minions audit correct-window`` would re-judge,
+    and any correction already stored beside the original records."""
+    from minions.sprint_audit.window_correction import plan_corrections
+    from minions.window_corrections.store_factory import make_window_correction_store
+
+    _store_, terminal, decisions = _window_correction_inputs()
+    if project is not None:
+        decisions = [d for d in decisions if d.project == project]
+
+    def closed(d: Any) -> bool:
+        return (
+            terminal.terminal_for(
+                tenant_id=str(d.tenant_id or ""), project=d.project, decision_id=str(d.id)
+            )
+            is not None
+        )
+
+    plans = plan_corrections(decisions, closed=closed)
+    if not plans:
+        rprint("[dim]no closed sprint needs a window correction[/dim]")
+        return
+    corrections = make_window_correction_store()
+    table = Table(title=f"Sprints closed on a creation-time window ({len(plans)})")
+    table.add_column("Decision")
+    table.add_column("Project")
+    table.add_column("Sprint")
+    table.add_column("Moved")
+    table.add_column("Ended before approval")
+    table.add_column("Correction")
+    for p in plans:
+        stored = corrections.for_decision(p.tenant_id, p.decision_id)
+        table.add_row(
+            p.decision_id[:8],
+            p.project,
+            str(p.sprint_number),
+            f"{p.shift.total_seconds() / 3600:.1f}h",
+            "yes" if p.original_ended_before_approval else "no",
+            stored[-1].corrected.get("floor", {}).get("verdict", "stored") if stored else "—",
+        )
+    rprint(table)
+
+
+@audit_app.command("correct-window")
+def audit_correct_window(
+    decision_id: str = typer.Argument(..., help="The sprint's decision id."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Re-judge one sprint on its approval-time window.
+
+    Dry run by default: reads the sprint's tasks, runs and pull requests
+    (read-only) and prints the corrected verdicts. ``--no-dry-run`` also
+    stores ONE correction record beside the original close records. The
+    original audit, floor, lead and terminal records are never changed;
+    no question is filed and planning is not re-gated."""
+    from minions.crews.engineer_runs_store_factory import make_engineer_runs_store
+    from minions.models.manifest import load_active_manifests
+    from minions.questions.store_factory import make_question_store
+    from minions.runs.api import resolve_tenant
+    from minions.sprint_audit.store_factory import make_sprint_audit_store
+    from minions.sprint_audit.window_correction import plan_correction
+    from minions.tasks.store_factory import make_task_store
+    from minions.window_corrections.apply import build_correction, store_correction
+    from minions.window_corrections.store_factory import make_window_correction_store
+
+    store, terminal, decisions = _window_correction_inputs()
+    matches = [d for d in decisions if str(d.id).startswith(decision_id)]
+    if len(matches) != 1:
+        rprint(f"[red]{len(matches)} decisions match '{decision_id}'[/red]")
+        raise typer.Exit(1)
+    d = matches[0]
+    plan = plan_correction(d)
+    if plan is None:
+        rprint("[dim]this sprint's window already starts at its approval: nothing to correct[/dim]")
+        return
+    original_terminal = terminal.terminal_for(
+        tenant_id=plan.tenant_id, project=plan.project, decision_id=plan.decision_id
+    )
+    if original_terminal is None:
+        rprint("[yellow]this sprint has not closed yet; it closes on the right window now[/yellow]")
+        return
+    manifests = load_active_manifests(PROJECTS_DIR)
+    manifest = next(
+        (m for m in manifests.values() if (m.tenant_id, m.name) == (d.tenant_id, d.project)),
+        None,
+    )
+    gh = _open_github_client(manifest, required=False) if manifest is not None else None
+    if gh is None:
+        rprint("[red]no GitHub client for this project; nothing was judged[/red]")
+        raise typer.Exit(1)
+    tasks = list(make_task_store(TASKS_PATH).list_by_decision(d.id))
+    runs = {
+        str(r.task_id): r
+        for r in make_engineer_runs_store(ENGINEER_RUNS_PATH).list_all()
+        if getattr(r, "task_id", None)
+    }
+    tenant = resolve_tenant(d.tenant_id)
+    original_audit = (
+        make_sprint_audit_store().for_decision(tenant, str(d.id)) if tenant is not None else None
+    )
+    result, record = build_correction(
+        plan,
+        decision=d,
+        decisions=decisions,
+        tasks=tasks,
+        runs_by_task=runs,
+        gh=gh,
+        questions=make_question_store(QUESTIONS_PATH).list_all(),
+        original_audit=original_audit,
+        original_terminal=original_terminal,
+        applied_by="operator:cli",
+    )
+    rprint(result.summary())
+    if dry_run:
+        rprint("[dim]dry run: no correction stored (pass --no-dry-run to store it)[/dim]")
+        return
+    if store_correction(make_window_correction_store(), record):
+        rprint(f"[green]correction stored beside the original records: {record.id}[/green]")
+    else:
+        rprint("[dim]a correction under this rules version was already stored; kept as is[/dim]")
 
 
 @cost_app.command("tail")

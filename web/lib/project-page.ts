@@ -73,6 +73,13 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
     const rows = (await db`
       SELECT source, captured_at, facts FROM project_baselines
       WHERE tenant_id = ${tenantId}::uuid AND project = ${name}
+        -- Only the current repo generation's starting point (migration 0063):
+        -- a replaced repo never shows the old repo's snapshot as its start.
+        AND generation = COALESCE(
+          (SELECT tp.current_generation FROM tenant_projects tp
+           WHERE tp.tenant_id = ${tenantId}::uuid AND tp.project = ${name}),
+          1
+        )
     `) as Array<{ source: Baseline["source"]; captured_at: unknown; facts: Baseline["facts"] }>;
     const r = rows[0];
     return r ? { source: r.source, captured_at: iso(r.captured_at) ?? "", facts: r.facts ?? {} } : null;
