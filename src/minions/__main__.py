@@ -6313,6 +6313,70 @@ def audit_correct_window(
         rprint("[dim]a correction under this rules version was already stored; kept as is[/dim]")
 
 
+@cost_app.command("holds")
+def cost_holds(
+    tenant: str | None = typer.Option(None, help="Only this tenant's holds."),
+    project: str | None = typer.Option(None, help="Only this project's holds."),
+) -> None:
+    """List live budget holds with their age (open, or usage unknown).
+
+    A hold reserves headroom before a paid call; it is not spend. A hold
+    whose usage is unknown keeps counting until it is released."""
+    from datetime import UTC, datetime
+
+    from minions.budget_holds.store_factory import make_hold_store
+
+    now = datetime.now(tz=UTC)
+    holds = make_hold_store().live(tenant_id=tenant, project=project)
+    if not holds:
+        rprint("[dim]no live budget holds[/dim]")
+        return
+    table = Table(title="Live budget holds")
+    for col in ("Hold", "Tenant", "Project", "Operation", "Status", "Held (USD)", "Age"):
+        table.add_column(col, justify="right" if col == "Held (USD)" else "left")
+    for h in holds:
+        age = h.age_seconds(now)
+        table.add_row(
+            h.id,
+            h.tenant_id,
+            h.project,
+            h.operation,
+            h.status + (f" ({h.reason})" if h.reason else ""),
+            f"${h.remaining_usd:.4f}",
+            f"{age / 3600:.1f} h" if age >= 3600 else f"{age / 60:.0f} min",
+        )
+    console.print(table)
+
+
+@cost_app.command("release-hold")
+def cost_release_hold(
+    hold_id: str = typer.Argument(..., help="The hold to release."),
+    reason: str = typer.Option(..., help="Why it is released (recorded on the hold)."),
+    yes: bool = typer.Option(False, "--yes", help="Release it; without this, only show it."),
+) -> None:
+    """Release a live budget hold so it stops counting against the budget.
+
+    The operator's release: the only way a hold whose usage is unknown stops
+    counting. Dry run unless --yes."""
+    from datetime import UTC, datetime
+
+    from minions.budget_holds.store_factory import make_hold_store
+
+    store = make_hold_store()
+    hold = store.get(hold_id)
+    if hold is None:
+        rprint(f"[red]no budget hold {hold_id}[/red]")
+        raise typer.Exit(1)
+    if not yes:
+        rprint(
+            f"would release {hold.id} ({hold.project}, {hold.operation}, {hold.status}, "
+            f"${hold.remaining_usd:.4f} held); pass --yes to release it"
+        )
+        return
+    released = store.release(hold_id, reason, now=datetime.now(tz=UTC))
+    rprint(f"released {released.id}: {released.reason}")
+
+
 @cost_app.command("tail")
 def cost_tail(n: int = typer.Option(20, help="Show the last N entries.")) -> None:
     """Show the last N entries from the cost log."""

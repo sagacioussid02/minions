@@ -1,8 +1,10 @@
 import Link from "next/link";
 import { LocalTime } from "@/components/time/LocalTime";
 import {
+  tenantLiveHolds,
   tenantRunSpend,
   tenantSpendSnapshot,
+  type LiveHolds,
   type TenantRunSpendGroup,
   type TenantRunSpendLine,
 } from "@/lib/runs";
@@ -47,9 +49,10 @@ export default async function SpendDetailPage({
 }) {
   const sp = await searchParams;
   const tid = await getTenantId();
-  const [snapshot, detail] = await Promise.all([
+  const [snapshot, detail, holds] = await Promise.all([
     tenantSpendSnapshot(tid),
     tenantRunSpend(tid),
+    tenantLiveHolds(tid),
   ]);
   const limits = new Map(
     snapshot.sandbox_limits.map((l) => [l.project, l.limit_usd]),
@@ -73,6 +76,8 @@ export default async function SpendDetailPage({
             Unattributed.
           </p>
         </section>
+
+        <HoldsSection holds={holds} />
 
         {detail.groups.length > 1 && (
           <nav className="flex flex-wrap gap-2 text-sm">
@@ -228,5 +233,64 @@ function RunLine({ line }: { line: TenantRunSpendLine }) {
         {money(line.cost_usd)}
       </span>
     </li>
+  );
+}
+
+function holdAge(iso: string): string {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "just now";
+  const min = Math.floor(ms / 60000);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return `${h} h`;
+  return `${Math.floor(h / 24)} days`;
+}
+
+/**
+ * Budget held for calls in progress (I-4b task 5). Not spend: these never
+ * enter the totals above, but every budget check counts them, so a hold that
+ * outlives its call shows here with its age instead of quietly using budget.
+ */
+function HoldsSection({ holds }: { holds: LiveHolds }) {
+  if (holds.unreadable) {
+    return (
+      <p className="text-sm text-[var(--text-muted)]">
+        Budget held for calls in progress couldn&apos;t be read just now.
+      </p>
+    );
+  }
+  if (holds.holds.length === 0) return null;
+  const total = holds.holds.reduce((a, h) => a + h.held_usd, 0);
+  return (
+    <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3">
+        <h2 className="text-base font-semibold text-[var(--text-primary)]">
+          Held for calls in progress
+        </h2>
+        <div className="text-sm tabular-nums text-[var(--text-secondary)]">
+          {money(total)} held, not yet spent
+        </div>
+      </div>
+      <ul className="divide-y divide-[var(--line)]">
+        {holds.holds.map((h) => (
+          <li key={h.id} className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
+            <span className="w-24 shrink-0 text-xs text-[var(--text-muted)]">
+              {holdAge(h.created_at)} old
+            </span>
+            <span className="min-w-0 flex-1 text-[var(--text-primary)]">
+              {h.project} · {h.operation}
+              {h.status === "unknown" && (
+                <span className="ml-2 text-xs text-[var(--text-muted)]">
+                  usage unknown, held until released
+                </span>
+              )}
+            </span>
+            <span className="ml-auto tabular-nums text-[var(--text-primary)]">
+              {money(h.held_usd)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

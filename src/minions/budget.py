@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from minions.cost import cost_by_project, month_to_date_cost, untagged_cost
 
@@ -54,6 +54,10 @@ class BudgetState:
     launch: LaunchBudget | None = None
     # Why launch work is paused by the operator's daily cap (task 7b), if it is.
     operator_hold: str | None = None
+    # What live budget holds keep from this project's headroom (I-4b task 5).
+    # Not spend: month_to_date_usd stays the cost log's figure. The fraction
+    # counts both, so one spender can't take headroom another reserved.
+    held_usd: float = 0.0
 
     @property
     def is_throttled(self) -> bool:
@@ -71,9 +75,10 @@ class BudgetState:
             return self.operator_hold
         if self.launch is not None and (self.launch.held or self.launch.warn):
             return self.launch.describe()
+        held = f" + ${self.held_usd:.4f} held for calls in progress" if self.held_usd > 0 else ""
         return (
             f"{self.fraction * 100:.0f}% of ${self.monthly_cap_usd:.2f}/mo "
-            f"(${self.month_to_date_usd:.4f})"
+            f"(${self.month_to_date_usd:.4f}{held})"
         )
 
 
@@ -83,6 +88,7 @@ def evaluate(
     cost_log_path: Path | None = None,
     now: datetime | None = None,
     decisions: object | None = None,
+    holds: object | None = None,
 ) -> BudgetState:
     """Compute the current budget state for a project.
 
@@ -95,7 +101,8 @@ def evaluate(
     mtd = month_to_date_cost(
         manifest.name, now=now, path=cost_log_path, tenant_id=manifest.tenant_id
     )
-    fraction = (mtd / cap) if cap > 0 else 0.0
+    held = _held_usd(manifest, cost_log_path=cost_log_path, holds=holds)
+    fraction = ((mtd + held) / cap) if cap > 0 else 0.0
 
     if manifest.sandbox_budget_usd is not None and manifest.sandbox_budget_usd > 0:
         lifetime = cost_by_project(path=cost_log_path, tenant_id=manifest.tenant_id).get(
@@ -106,7 +113,7 @@ def evaluate(
             # shows it against the same limit (#166). Count it rather than let
             # it slip past the sandbox cap.
             lifetime += untagged_cost(path=cost_log_path, tenant_id=manifest.tenant_id)
-        lifetime_fraction = lifetime / manifest.sandbox_budget_usd
+        lifetime_fraction = (lifetime + held) / manifest.sandbox_budget_usd
         fraction = max(fraction, lifetime_fraction)
 
     # Launch budget: while the project is in launch, the strictest of launch,
@@ -140,7 +147,28 @@ def evaluate(
         state=state,
         launch=launch,
         operator_hold=operator_hold,
+        held_usd=held,
     )
+
+
+def _held_usd(manifest: Manifest, *, cost_log_path: Path | None, holds: object | None) -> float:
+    """What live budget holds keep from ``manifest``'s headroom.
+
+    The shared rule (:mod:`minions.budget_holds.committed`). A hold always
+    names a tenant, so a project with none has no holds. A caller that pins
+    a cost-log file (tests) sees holds only when it passes a store."""
+    if manifest.tenant_id is None:
+        return 0.0
+    from minions.budget_holds.committed import held_usd
+
+    store: Any = holds
+    if store is None:
+        if cost_log_path is not None:
+            return 0.0
+        from minions.budget_holds.store_factory import make_hold_store
+
+        store = make_hold_store()
+    return held_usd(store.live(tenant_id=str(manifest.tenant_id), project=manifest.name))
 
 
 # ---------------------------------------------------------------------------

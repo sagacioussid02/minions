@@ -627,3 +627,53 @@ export async function loadRun(tid: string, runId: string): Promise<RunDetail | n
     cost_usd: cost,
   };
 }
+
+/**
+ * Live budget holds (beta-project-intelligence I-4b, task 5).
+ *
+ * A hold reserves headroom before a paid call; it is not spend, so it never
+ * enters the totals above. Shown with its age so a hold that outlives its
+ * call can't keep budget out of reach unnoticed. A hold whose usage is
+ * unknown keeps counting until the operator releases it.
+ */
+export type LiveHold = {
+  id: string;
+  project: string;
+  operation: string;
+  status: "open" | "unknown";
+  reason: string | null;
+  held_usd: number;
+  created_at: string;
+};
+
+export type LiveHolds = { holds: LiveHold[]; unreadable: boolean };
+
+export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
+  const s = sql();
+  try {
+    const rows = (await s`
+      SELECT id::text AS id, project, operation, status, reason,
+             GREATEST(amount_usd - consumed_usd, 0)::float8 AS held_usd,
+             created_at
+      FROM budget_holds
+      WHERE tenant_id = ${tid}::uuid AND status IN ('open', 'unknown')
+      ORDER BY created_at
+    `) as Array<Record<string, unknown>>;
+    return {
+      holds: rows.map((r) => ({
+        id: String(r.id),
+        project: String(r.project),
+        operation: String(r.operation),
+        status: r.status === "unknown" ? "unknown" : "open",
+        reason: r.reason == null ? null : String(r.reason),
+        held_usd: Number(r.held_usd ?? 0),
+        created_at: iso(r.created_at) ?? "",
+      })),
+      unreadable: false,
+    };
+  } catch (e) {
+    // Before migration 0067 there is no table, so there are no holds.
+    if ((e as { code?: string })?.code === "42P01") return { holds: [], unreadable: false };
+    return { holds: [], unreadable: true };
+  }
+}

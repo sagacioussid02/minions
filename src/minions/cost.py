@@ -263,6 +263,16 @@ def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
         from uuid import uuid4
 
         entry = replace(entry, entry_id=str(uuid4()))
+    # Task 5 (budget holds): a call made under a hold writes its cost row
+    # and raises the hold's consumed amount in one write. The row is
+    # written exactly as it would be otherwise.
+    from minions.budget_holds.active import active_hold_store
+
+    held = active_hold_store()
+    if held is not None and path is None:
+        hold_id, store = held
+        store.record_spend(hold_id, entry, now=datetime.now(tz=UTC))
+        return
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
         _pg_append(entry)
@@ -314,45 +324,29 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
 
 def _pg_append(entry: CostEntry) -> None:
     from minions.db.connection import connect
+
+    with connect() as conn, conn.cursor() as cur:
+        pg_insert(cur, entry)
+
+
+def pg_insert(cur: Any, entry: CostEntry) -> None:
+    """Insert one cost-log row through ``cur``, in the caller's transaction.
+
+    The one place a cost row is written to Postgres; a budget hold's
+    settlement (:mod:`minions.budget_holds`) calls it inside the same
+    transaction that raises the hold's consumed amount."""
     from minions.db.identity import writer_payload
 
     # PR 5 task 10: billing writes carry the writer stamp (migration 0055).
     stamp = writer_payload(backend="postgres")
-    with connect() as conn, conn.cursor() as cur:
-        if entry.tenant_id is not None:
-            cur.execute(
-                """
-                INSERT INTO cost_log (
-                    ts, project, role, decision_id, model,
-                    in_tokens, out_tokens, cost_usd, payload, tenant_id, run_id,
-                    writer_fleet, writer_commit, writer_db
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
-                """,
-                (
-                    entry.timestamp,
-                    entry.project or None,
-                    entry.role or None,
-                    entry.decision_id or None,
-                    entry.model,
-                    entry.input_tokens,
-                    entry.output_tokens,
-                    round(entry.cost_usd, 6),
-                    json.dumps(entry.to_dict()),
-                    entry.tenant_id,
-                    entry.run_id,
-                    stamp["fleet"],
-                    stamp["commit"],
-                    stamp["db"],
-                ),
-            )
-            return
+    if entry.tenant_id is not None:
         cur.execute(
             """
             INSERT INTO cost_log (
                 ts, project, role, decision_id, model,
-                in_tokens, out_tokens, cost_usd, payload, run_id,
+                in_tokens, out_tokens, cost_usd, payload, tenant_id, run_id,
                 writer_fleet, writer_commit, writer_db
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
             """,
             (
                 entry.timestamp,
@@ -364,12 +358,38 @@ def _pg_append(entry: CostEntry) -> None:
                 entry.output_tokens,
                 round(entry.cost_usd, 6),
                 json.dumps(entry.to_dict()),
+                entry.tenant_id,
                 entry.run_id,
                 stamp["fleet"],
                 stamp["commit"],
                 stamp["db"],
             ),
         )
+        return
+    cur.execute(
+        """
+        INSERT INTO cost_log (
+            ts, project, role, decision_id, model,
+            in_tokens, out_tokens, cost_usd, payload, run_id,
+            writer_fleet, writer_commit, writer_db
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+        """,
+        (
+            entry.timestamp,
+            entry.project or None,
+            entry.role or None,
+            entry.decision_id or None,
+            entry.model,
+            entry.input_tokens,
+            entry.output_tokens,
+            round(entry.cost_usd, 6),
+            json.dumps(entry.to_dict()),
+            entry.run_id,
+            stamp["fleet"],
+            stamp["commit"],
+            stamp["db"],
+        ),
+    )
 
 
 def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
