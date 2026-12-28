@@ -6,14 +6,17 @@ Starts after `beta-startup-lifecycle` tasks 1–4 merge. One PR per task, each b
 - [ ] **1. Records.** Additive `project_intelligence_*` migrations linked to the 0045
   starting snapshot (untouched); composite tenant/project keys, RLS, grants, tenant-scoping
   guard; populated-data migration test against old readers (B4).
-- [ ] **2. Versions and current pointer.** Per-source observed times, disposition,
-  conditional promotion, partial-per-domain rule, append-only adjudication (B5, B13).
+- [ ] **2. Versions, refresh and history.** Per-source observed times, disposition,
+  conditional promotion, partial-per-domain rule, append-only adjudication; refresh triggers
+  for code, owner goals and settings, infrastructure evidence and roster with stale marks;
+  historical reads and the onboarding-to-now comparison on HQ (B5, B13).
 - [ ] **3. Collection.** Collectors for every #720 D2 domain with recorded bounds; source
   statements vs corroborated facts; GitHub issues, PRs, checks, deployments; findings
-  artifact for Alpha (B2, B3).
+  artifact for Alpha; partial, failed and empty-repo baselines (B2, B3).
 - [ ] **4. Rubric.** Predicates and fixtures per dimension; scores stored with rubric
   version and supporting IDs; `unknown` / `n/a` / `0`; CLI and empty-repo cases (B3).
-- [ ] **5. Budget and isolation.** Reservation per startup operation against the ledger;
+- [ ] **5. Budget and isolation.** Atomic reservation per startup operation against the
+  ledger, concurrent-reservation and ambiguous-call reconciliation tests;
   web tenant predicates and strict deny; scoped caches and cursors; sensitivity filtering;
   malicious-evidence and ambiguous-provider tests (B4, B7, B14).
 - [ ] **6. Scoped read and every consumer.** `intelligence.query`; run-start pinning for
