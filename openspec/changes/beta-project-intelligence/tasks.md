@@ -1,18 +1,24 @@
 # Tasks: Beta project intelligence
 
 Starts after `beta-startup-lifecycle` tasks 1–4 merge. One PR per task, each based on
-`main`. Commit titles start with `beta-intel <n>:`.
+`main`. Commit titles start with `beta-intel <n>:`. Enrollment stays off throughout.
 
-- [ ] **1. Records.** `project_baselines` and `project_facts` migrations, 3-file store
-  pattern, redaction, tenant/project isolation tests (B4).
-- [ ] **2. Collection.** Discoverer readings mapped to facts with recorded bounds; GitHub
-  issues, PRs, checks and deployments as observed facts at the pinned SHA (B2, B5).
-- [ ] **3. Rubric v1.** Deterministic scoring for identity, repo profile, build/test
-  evidence, goals and roster; `unknown` / `n/a` / `0`; fixtures for misleading README,
-  unrelated citation and skipped scans (B3).
-- [ ] **4. Scoped read.** `intelligence.query`; `crew_context.build` reads through it; HQ
-  renders the same revision with a drift test (B6, B13).
-- [ ] **5. Selection.** `current_baseline` replaces dossier status as the crew's source;
-  contested facts; declined publication keeps verified facts (B13).
-- [ ] **6. Live acceptance.** A disposable signup through Beta to a cited scorecard read by
-  three roles, and the Alpha hand-off (B9).
+- [ ] **1. Records.** Additive `project_intelligence_*` migrations linked to the 0045
+  starting snapshot (untouched); composite tenant/project keys, RLS, grants, tenant-scoping
+  guard; populated-data migration test against old readers (B4).
+- [ ] **2. Versions and current pointer.** Per-source observed times, disposition,
+  conditional promotion, partial-per-domain rule, append-only adjudication (B5, B13).
+- [ ] **3. Collection.** Collectors for every #720 D2 domain with recorded bounds; source
+  statements vs corroborated facts; GitHub issues, PRs, checks, deployments; findings
+  artifact for Alpha (B2, B3).
+- [ ] **4. Rubric.** Predicates and fixtures per dimension; scores stored with rubric
+  version and supporting IDs; `unknown` / `n/a` / `0`; CLI and empty-repo cases (B3).
+- [ ] **5. Budget and isolation.** Reservation per startup operation against the ledger;
+  web tenant predicates and strict deny; scoped caches and cursors; sensitivity filtering;
+  malicious-evidence and ambiguous-provider tests (B4, B7, B14).
+- [ ] **6. Scoped read and every consumer.** `intelligence.query`; run-start pinning for
+  crew context, planner repo profile, initiative reader, goal meeting, direction, HQ and web
+  agent chat; run vs latest revision on HQ; all-roles and mid-refresh tests (B6, B13).
+- [ ] **7. Live acceptance.** A disposable signup through Beta to a cited scorecard read by
+  every role, and the Alpha hand-off; then #720 B1–B14 and the matching #721 scenarios
+  before new users (B9).

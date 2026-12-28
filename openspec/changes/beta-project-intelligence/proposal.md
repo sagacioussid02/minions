@@ -19,22 +19,31 @@ Checked against `main` at `8104812`:
 
 ## What changes
 
-1. **Fact records** (`project_facts`), immutable, per baseline: domain, subject, value,
+1. **Fact records** (`project_intelligence_facts`), immutable, per baseline: domain, subject, value,
    evidence type, source locator and digest, observed time, verification state
    (`observed`, `inferred`, `recommendation`, `contested`, `unknown`) and sensitivity.
-2. **A baseline** (`project_baselines`): immutable ID per (tenant, project ID, generation,
-   SHA), listing its facts and its coverage per domain, including what could not be read.
+2. **An intelligence baseline** (`project_intelligence_baselines`, not `project_baselines`:
+   that table, from migration 0045, is the write-once starting snapshot that direction, HQ
+   and MCP read, and it stays as the historical anchor). Each collection gets its own version
+   with per-source observed times, a validation disposition and a link to the starting
+   snapshot; a current pointer is promoted by a conditional write.
 3. **A versioned maturity rubric**: 0 absent (confirmed), 1 initial, 2 configured but
    unproven, 3 verified on observed evidence, 4 mature with monitoring and recent checks.
    `unknown` and `n/a` are separate from 0. A deterministic rule assigns each score from fact
    IDs; a model may explain it, never set it.
 4. **One scoped read**, `intelligence.query(baseline_id, role, topic, cursor)`, tenant from
    the authenticated context, returning ranked facts with compact citations, gaps and
-   freshness, within today's crew-context section limits. HQ "What the crew knows", planning,
-   chat, meetings, engineer, QA and DevOps read through it.
+   freshness, within today's crew-context section limits. Every current reader of dossier
+   facts moves to it for enrolled projects, pinned at run start: crew context, the planner's
+   repo profile, the initiative reader, the goal meeting, direction, HQ and the web agent chat.
 5. **Selection by baseline ID**, not by dossier status: the published dossier stays the
    owner's narrative; current intelligence is the newest verified baseline. A rejected
    verification never becomes intelligence; a declined publication keeps verified facts.
+
+6. **Cost, isolation and untrusted evidence as requirements**: one budget reservation per
+   startup operation against the existing ledger, tenant- and project-bound keys with RLS and
+   explicit web predicates, sensitivity filtering before any prompt or render, and repository
+   and issue text treated as evidence, never instructions.
 
 ## Out of scope
 

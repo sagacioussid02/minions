@@ -35,20 +35,24 @@ the kind for the project. The real duplication risk is the slug/name mismatch ab
    - A field that has a column is read from the column. The payload copy is a cache the
      writer keeps in step, or is dropped. The console's approve path and the Python store
      agree on `resolved_at` (the pending window fix).
+   - The approval-time fix shipped separately (#725) so sprint semantics are not tied to
+     this feature.
 1. **A startup record per project generation** (`project_startup`): tenant, project ID,
    provider repository ID, generation, phase (`beta` / `alpha` / `done`), status
    (`awaiting_completion`, `queued`, `running`, `verified`, `partial`, `blocked`, `failed`,
    `superseded`), attempt token, lease expiry, baseline reference, reason, retry time and
    successor receipt. Jobs stay in `jobs`.
-2. **One readiness gate**, `startup_gate(tenant, project)`, read by scheduler
-   materialization (planning **and** scrum), queued job handlers, direct planning and scrum
-   calls, and `bootstrap_tenant`. Projects with no startup record (everything onboarded
-   before this change) keep today's path.
+2. **One readiness gate and a phase/action matrix**, enforced where work is scheduled and
+   again where it executes: planning, scrum, initiative, judgment dispatch, war-room replan,
+   the execute sweep and decision filing. Safety observation always runs. Only projects
+   explicitly marked legacy keep today's path; a missing marker waits.
 3. **Explicit outcomes.** The analysis finish branches on enrollment: an enrolled project
    records `verified`, `partial`, `blocked` or `failed` and hands off to Alpha only as the
    table in the design allows. Legacy projects keep `queue_next`.
-4. **Exactly-once hand-off.** The outcome, the baseline reference and the one Alpha intent
+4. **One committed hand-off.** The outcome, the baseline reference and the one Alpha intent
    commit together; reconciliation replays a missing enqueue and never creates a second Alpha.
+   Dossier publication is fenced behind the committed outcome and a repo-grant check.
+   A versioned hand-off contract and an Alpha job kind exist before enrollment is enabled.
 5. **Three small fixes that ride along:** `bootstrap_tenant` takes the one new project;
    citations verify only against Git objects at the pinned SHA; a failed token marks the
    analysis `blocked` (grant) for an enrolled project instead of cloning publicly.

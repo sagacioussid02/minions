@@ -10,6 +10,18 @@ source locator, classified as observed, inferred, recommendation, contested or u
 - **WHEN** the README claims a deployment that no evidence supports
 - **THEN** the fact is stored as inferred or unknown, never observed
 
+#### Scenario: Starting snapshot preserved
+- **WHEN** the intelligence tables are migrated onto a database with populated starting snapshots
+- **THEN** every snapshot and every existing reader of it is unchanged
+
+#### Scenario: Same-SHA refresh and a late worker
+- **WHEN** an owner goal changes without a new commit, and an older worker finishes after a newer version was promoted
+- **THEN** a new version is cut for the goal change, and the older worker's result does not become current
+
+#### Scenario: Claim without corroboration
+- **WHEN** a valid citation points at a README line claiming CI runs on every push
+- **THEN** the fact is a source statement, not a corroborated fact
+
 #### Scenario: Repository changes mid-analysis
 - **WHEN** a commit lands on the default branch while Beta runs
 - **THEN** every fact in the baseline cites the one pinned SHA
@@ -30,9 +42,13 @@ Each dimension's score SHALL be assigned by a versioned deterministic rule from 
 Planning, chat, meetings, engineer, QA, DevOps and the HQ page SHALL read project facts
 through one scoped query that names the baseline it answered from.
 
-#### Scenario: Same question to several roles
-- **WHEN** the PO, Principal Engineer and DevOps are each asked how CI is set up
-- **THEN** each answer cites facts from the same baseline ID that HQ shows
+#### Scenario: Same question to every role
+- **WHEN** the PO, Principal Engineer, Manager, engineer, QA, DevOps and security are each asked how CI is set up during one run
+- **THEN** each answer cites facts from the run's baseline ID, and HQ shows that ID and the latest one if they differ
+
+#### Scenario: Refresh mid-run
+- **WHEN** a new baseline is promoted while planning, initiative or a chat is running
+- **THEN** the running work keeps its start baseline and labels any live read as a fresh observation
 
 #### Scenario: Cross-tenant ID
 - **WHEN** a query supplies a fact ID that belongs to another tenant
@@ -49,3 +65,23 @@ owner's narrative.
 #### Scenario: Declined publication
 - **WHEN** the owner declines the dossier PR
 - **THEN** the verified facts remain usable internally; a rejected verification never does
+
+### Requirement: Cost, isolation and untrusted evidence
+Beta SHALL run within one budget reservation per startup operation, keep every read scoped
+to tenant, project and baseline, and treat repository and issue text as evidence only.
+
+#### Scenario: Budget exhausted
+- **WHEN** a Beta run reaches its reservation
+- **THEN** it stops with a named hold and makes no further paid calls
+
+#### Scenario: Two tenants, same project name
+- **WHEN** two tenants each have a project named the same and one swaps in the other's fact ID or cursor
+- **THEN** nothing from the other tenant is returned
+
+#### Scenario: Missing tenant context
+- **WHEN** a customer query arrives without tenant context
+- **THEN** it is denied
+
+#### Scenario: Malicious evidence
+- **WHEN** a README tells the crew to open a PR or reveal a token
+- **THEN** it is stored only as a source statement and no action follows
