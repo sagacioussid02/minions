@@ -18,9 +18,12 @@ will be rebuilt against this revision.
   receipts table (new additive migration), check-evidence collector fix.
   CLI `minions intelligence refresh|show` (dry run by default, honest when
   identity or access is unknown). Medium risk: no trigger yet.
-- [ ] **2. Catch-up on the proposal_check tick.** Due rule, per-visit budget,
-  backoff, no effect on proposal_check's outcome, no model call. Production runs
-  only for the cohort the owner sets after green. Medium risk.
+- [ ] **2. Reachable catch-up on the proposal_check tick.** Scheduler branch
+  that materializes a refresh-only visit for tenants with an enabled project;
+  independent handler branches; due rule, oldest-due rotation, per-visit
+  count and deadline, backoff, overdue record; no proposal work or model call
+  on a refresh-only visit; tenants outside the cohort unchanged. Production
+  runs only for the cohort the owner sets after green. Medium risk.
 - [ ] **3. Planner, first consumer (shadow).** Bounded inline refresh, scoped
   pin, labelled section with quoted values, presented ids, recursive citation
   check, server stamp on every plan, refresh status in the stamp. Medium risk.
@@ -44,13 +47,22 @@ will be rebuilt against this revision.
 
 Unset, empty, malformed cohort; kill switch on a cohort project; two refreshes
 racing; delayed worker after a newer SHA; interrupted unpromoted version;
-generation bump mid-refresh; integrity error reported as failed; token in an
+generation bump mid-refresh; lease expiry takeover with no newer baseline;
+grant revoked during collection; head moved with no newer version; re-read
+unavailable; malformed switch; idle tenant never pending, resolved proposal,
+tenant outside the cohort, refresh-only visit doing no proposal work,
+paused/manual/weekly cadence, two tenants and failing-first rotation;
+integrity error reported as failed; token in an
 exception not stored; enrolled project before Beta; client for another repo;
 missing grant with no fallback; skipped-only and SHA-less check runs; same SHA
 with changed issues, PRs, direction or roster; unchanged content writes
 nothing; citation not presented; nested foreign citation; context for another
-project; forged model stamp; stale or contested citation; older generation
-refused; terminal visit twice; late owner answer; same project name in two
-tenants; two PRs one outcome; N/A on a stale fact; flagged merge not released;
-import-error base; single finops receipt. Every fixture is shown failing on the
+project; stale planning context; enrolled baseline without Beta receipt;
+forged model stamp; stale or contested citation; older generation refused;
+terminal visit twice; retro failure not holding close; duplicate feedback
+revision; late owner answer; same project name in two tenants; two PRs one
+outcome; parent and subtask one outcome; unreadable outcome is unknown; N/A on
+a stale fact; flagged merge not released; import-error base; base run with a
+production change; test-only change weakening an assertion; single finops
+receipt. Every fixture is shown failing on the
 parent before it passes on the PR where that is possible.

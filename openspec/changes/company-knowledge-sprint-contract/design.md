@@ -4,7 +4,10 @@ Read with `beta-project-intelligence` (#724 draft), whose records, collectors,
 versioning, rubric and query merged in #733–#741. This change turns them on for
 an opted-in cohort of projects and adds the retro, the sprint contract and
 outcome contracts. Revision 2 folds in Dot's holds on #753 (two reviews) and
-the spec-level findings from the probes on #754, #756 and #757.
+the spec-level findings from the probes on #754, #756 and #757. Revision 3
+folds in Dot's v2 re-review (comment 8166898634): a reachable catch-up entry,
+a fencing epoch and source re-verification at commit, retro independence from
+close, and exact outcome accounting.
 
 ## K-0. Cohort, switches and rollback
 
@@ -16,7 +19,9 @@ transaction:
   A malformed list is reported and never partly applied. No wildcard in this
   change.
 - `MINIONS_INTELLIGENCE_REFRESH`: `off` stops every refresh and every planning
-  read, cohort or not. It is the kill switch.
+  read, cohort or not. It is the kill switch. Unset or `on` leaves the cohort
+  in effect; any other value is malformed and fails closed (treated as `off`,
+  and reported). Only a named cohort with a valid switch enables anything.
 
 A project is *enabled* only when it is in the cohort and the switch is not
 `off`. A disabled project gets no refresh and no read, and plans exactly as
@@ -57,9 +62,17 @@ project, so a legacy project resolves through `ProjectRef` with no new column.
 
 1. **Eligibility first**, before any clone or API call. The project must be
    enabled, its identity must resolve, the enrolled rule (K-1) must hold, and
-   no refresh of the same scope may be in flight. An advisory lock per
-   `(tenant, project, generation)` is held only for the commit. An in-flight
-   receipt with a lease covers the collection.
+   no unexpired claim may exist for the same scope.
+   - **Claim with a fencing epoch.** In one short transaction under the scope's
+     advisory lock, the refresh inserts an `in_flight` receipt carrying a
+     unique attempt id, a lease expiry and an epoch equal to the scope's
+     highest epoch + 1. Epochs only grow. An expired claim may be taken over;
+     the new claimant gets a higher epoch.
+   - **Authority checks during collection.** Before each collector and before
+     any further network read, the worker checks that its claim is still the
+     scope's highest epoch and unexpired. Once it is not, it stops reading and
+     never commits, even when no newer baseline exists yet.
+   - The advisory lock is never held across a network call.
 2. **Authorized inputs.**
    - The checkout comes from a working tree keyed by tenant, project id and
      generation, cloned with the tenant's installation grant. The remote URL
@@ -75,10 +88,26 @@ project, so a legacy project resolves through `ProjectRef` with no new column.
    not finish in time is a gap.
 4. **Fingerprint** the evidence content (below). Unchanged content writes no
    version and records an `unchanged` receipt.
-5. **Commit**, in one transaction:
+5. **Re-verify the source**, outside any transaction, as one short bounded
+   read just before commit:
+   - the tenant's installation grant still covers the manifest's repo;
+   - the remote default head still equals `observed_sha`;
+   - the roster hash and approved direction revision still equal the ones
+     fingerprinted.
+   If the grant is gone, the refresh stops with `failed` (`no_access`) and
+   reads nothing more. If the head or a revision moved, the collection is
+   discarded as `superseded` (`source_moved`) and the project is due again at
+   once. If the re-read is unavailable, the collection is discarded as
+   `failed` (`unverified`). Nothing is published as current from a source
+   that could not be re-verified.
+6. **Commit**, in one transaction:
    - take the scope's advisory lock;
+   - compare-and-set on the claim: this attempt id must still hold the scope's
+     highest epoch with an unexpired lease, or the commit is discarded as
+     `superseded` (`lease_lost`);
    - re-check that the project is enabled and that its generation and repo are
-     unchanged; any change fails closed;
+     unchanged, and that step 5's re-verified head is the one collected; any
+     change fails closed;
    - if the current baseline was promoted after this collection started,
      discard this one as `superseded`, so a delayed worker never regresses the
      current SHA;
@@ -136,24 +165,48 @@ It is independent of any other job's watermark.
 
 The `jobs.kind` CHECK constraint lists every kind, so this change adds none.
 
-- **Catch-up on an existing per-tenant tick.** The `proposal_check` job already
-  runs for every tenant every 6 hours. After its own work, and without affecting
-  its outcome, it refreshes that tenant's enabled projects that are due, at
-  most a fixed number per visit and within a total time budget. A project is
-  due when any of these holds:
-  - it has no current baseline;
-  - its last `written` or `unchanged` receipt is older than 24 hours;
+- **A reachable catch-up tick.** Today the scheduler materializes
+  `proposal_check` only for a tenant with a pending sprint proposal
+  (scheduler.py, "not once it is decided"), so an idle tenant never gets one.
+  This change adds one narrow branch: for a tenant with at least one enabled
+  project, the scheduler also materializes `proposal_check` every 6 hours with
+  payload `{"knowledge_refresh": true}`, under the same dedupe key, whether or
+  not a proposal is pending. Tenants with no enabled project are unchanged.
+- **The handler's two branches are independent.**
+  - The proposal re-check runs only when the tenant has a pending proposal at
+    run time, exactly as today. A refresh-only visit does no proposal work and
+    makes no model call.
+  - The refresh branch runs only when the payload asks for it and the tenant
+    has enabled projects. It runs after the proposal branch, in its own
+    error boundary, and never changes the proposal branch's outcome. It has no
+    early return shared with proposal work.
+- **Per visit:** at most 3 due projects and a 10-minute total deadline. Due
+  projects are taken oldest-due first (never refreshed, then the oldest last
+  success). A failed project backs off 1, 2, 4, 8 and then 24 hours, so it
+  never holds the front of the queue, and two tenants never share a visit.
+- **Due rule**, checked with cheap reads at each visit (one `ls-remote` per
+  project and the stored roster and direction revisions, no clone):
+  - no current baseline;
   - the remote default head differs from the current baseline's SHA;
-  - its last attempt failed and the backoff has passed.
-  This is the daily backstop, including for projects with no merges, and it is
-  the retry path for any failed refresh.
+  - the roster hash or direction revision differs from the baseline's;
+  - the last `written` or `unchanged` receipt is older than 24 hours;
+  - the last attempt failed and its backoff has passed.
 - **Before planning**, inline and bounded (K-3).
 - `progress_summary` is not used. Its watermark would hide a failed refresh,
   and its job can make a paid model call.
 
-No trigger ever causes a model call. The freshness promise for an enabled
-project, while its tenant's worker is running: within about 6 hours of a merge
-or a same-SHA source change, and at least daily.
+No trigger ever causes a model call.
+
+**Freshness promise**, while the tenant's worker is running, for an enabled
+project:
+
+- a new default-head SHA, roster or direction revision: refreshed at the next
+  visit that has room, normally within one 6-hour tick;
+- other changes at the same SHA (issues, PRs, checks): within 24 hours plus one
+  tick, through the daily rule;
+- anything past its due time by more than one tick is recorded as `overdue` on
+  its receipt history and shown, so a large cohort or a failing project shows
+  up as a measured delay, not a silent one.
 
 ### Check evidence (collector fix)
 
@@ -174,10 +227,13 @@ For an enabled project, weekly planning:
    deadline short enough not to delay an hourly sprint. On timeout or failure
    it goes on with the previous pin, or with none.
 2. Re-resolves identity and pins the current baseline of the current
-   generation. The `KnowledgeContext` carries tenant id, project id,
-   generation, baseline id, version and repo SHA. `run_planning_crew` refuses a
-   context whose tenant or project does not match the manifest being planned,
-   and records the mismatch.
+   generation, after any inline refresh and again just before the context is
+   shown. The `KnowledgeContext` carries tenant id, project id, generation,
+   baseline id, version and repo SHA. `run_planning_crew` refuses a context
+   whose tenant, project or generation does not match the project being
+   planned at that moment, and records the mismatch. A new pin never uses an
+   older generation. For an enrolled project, the pin also needs Beta's first
+   baseline receipt for this generation (#724), not just a stored baseline.
 3. Shows the crew a bounded "What we know" section: at most 20 facts from
    `query(role)`, risks first. Each line gives:
    - the fact id, domain and subject;
@@ -194,7 +250,8 @@ After planning, `stamp_knowledge` runs on every plan, enabled or not:
   `evidence_facts` is emptied. Whatever the model wrote there is dropped.
 - **Enabled:** every order, including nested `subtasks`, keeps only cited ids
   that were presented. Any other id is dropped and recorded as rejected. A
-  parent and its subtask each count once.
+  parent and a subtask that can each be executed on their own are separate
+  citation rows; this counts citations only, never outcomes (K-6).
 - The stamp is the server's. It records:
   - the baseline id, version, generation and repo SHA;
   - the refresh outcome and the last successful refresh time;
@@ -244,6 +301,15 @@ The retro is written by the existing terminal close path
 - The retro record is frozen. An owner answer that arrives after close, a late
   fulfillment, or a correction is appended as an addendum linked to the retro,
   and may write or supersede a lesson. The frozen record is never rewritten.
+- **Independent of close.** The retro runs after the terminal receipt is
+  written. Its failure never holds, reopens or delays the terminal close, the
+  release state or the next sprint. A failed retro is recorded as
+  `retro_pending` and retried idempotently on later close-path visits, at most
+  3 times, then shown as `retro_unverified`. It is never silent.
+- **Addendum dedupe.** An addendum is keyed by retro id, source kind and the
+  source's revision (the feedback answer's revision, or the fulfillment's
+  merge receipt). The same source revision never appends twice, and a new
+  revision appends a new addendum; nothing earlier is rewritten.
 
 ## K-5. Lesson state
 
@@ -270,8 +336,13 @@ that a lesson summarizes are marked superseded by it. They are never deleted.
 
 - The PO sets the sprint's **minimum meaningful units** from capacity and the
   goal's mix.
-- A unit is one outcome with its own acceptance criterion. Two PRs for one
-  outcome count once.
+- A unit is one outcome with its own acceptance criterion and an outcome id
+  assigned at approval. Orders, subtasks and PRs map to an outcome id. A
+  shared outcome counts once, however many parents, subtasks or PRs serve it.
+- The basis is recorded with the target: the capacity figure and the goal's
+  mix it was set from.
+- Each unit closes in exactly one state: `met`, `missed` (counts 0), `held`,
+  `late` or `unknown`. Unknown is never counted as met.
 - Renames and duplicates count zero. A legitimate test-only change counts when
   it carries an assurance contract (K-7).
 - The floor is never zero, is frozen at approval, and is never lowered during
@@ -299,7 +370,8 @@ Each answer is an item, or an N/A backed by evidence: a cited fact or the
 owner's direction.
 
 - "N/A" is distinct from "could not read" and from "outstanding". A stale,
-  contested, inferred or unknown fact cannot back an N/A.
+  contested, inferred or unknown fact cannot back an N/A. An evidence-backed
+  N/A and an unresolved answer are recorded as different states.
 - A feature uses an existing flag mechanism where the baseline shows one
   (open question 2).
 - Cost items rest on measured repo or CI evidence and claim no savings without
@@ -318,11 +390,19 @@ Additive `WorkCheckKind` values, used only when an order declares them:
     digest;
   - the base run must fail on an assertion. Import errors, errors and
     environment failures don't count;
+  - the base run uses the base tree with only the candidate's test files
+    added. No production change is applied to the base, so the base failure
+    shows the named intended difference and nothing else;
   - the candidate run must pass;
   - a deliberately weakened test fails the check.
 - **assurance**, for legitimate test-only work: new or strengthened tests of a
   named behavior that pass on base and candidate, with the coverage named. The
-  base doesn't have to fail here.
+  base doesn't have to fail here. The check confirms from the collected test
+  inventory that the named tests are new or stronger in the candidate, and
+  that no existing assertion was weakened or removed.
+
+Every outcome contract adds to the existing review, preflight and security
+gates; none replaces or relaxes one.
 - **rollout:**
   - a flag exists and defaults off;
   - tests cover the on and off behavior;
