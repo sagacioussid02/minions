@@ -55,6 +55,9 @@ class DomainRead:
     read: bool
     facts: tuple[FactDraft, ...] = ()
     gap: str = ""
+    # What the collector looked at and left out (depth, file caps, skips),
+    # recorded on the version so a reader can tell "absent" from "not read".
+    bounds: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -173,7 +176,12 @@ def next_version(
         operation_id=operation_id,
         input_fingerprint=input_fingerprint,
         snapshot_project=previous.snapshot_project if previous else None,
-        sources=[{"kind": k, "revision": v} for k, v in sorted(source_revisions.items())],
+        sources=[{"kind": k, "revision": v} for k, v in sorted(source_revisions.items())]
+        + [
+            {"collector": r.domain, "bounds": dict(r.bounds)}
+            for r in sorted(reads, key=lambda r: r.domain)
+            if r.bounds
+        ],
         disposition=disposition,
         disposition_reasons=reasons,
         rubric_version=rubric_version,
