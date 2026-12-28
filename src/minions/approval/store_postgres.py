@@ -67,17 +67,16 @@ def _decision_from_row(
     decision = Decision.model_validate(payload)
     if decision.tenant_id is None and tenant_id_column is not None:
         decision.tenant_id = str(tenant_id_column)
-    # The web console approves by writing the ``resolved_at`` COLUMN and
-    # the payload's status, not the payload's ``resolved_at``. Read from
-    # the payload alone, a console-approved sprint had no approval time,
-    # so its window started at creation: quantumanic Sprint 13, approved
-    # 17 hours after it was filed, was judged "window ended, no merges"
-    # 36 minutes after approval (Dec 27). The column fills the gap.
-    if (
-        decision.resolved_at is None
-        and isinstance(resolved_at_column, datetime)
-        and decision.status is not DecisionStatus.PENDING
-    ):
+    # The ``resolved_at`` COLUMN is the approval time of record. The web
+    # console approves by writing the column and the payload's status, not
+    # the payload's ``resolved_at``; Python writes both to the same value
+    # (``save`` never wipes the column). Read from the payload alone, a
+    # console-approved sprint had no approval time, so its window started
+    # at creation: quantumanic Sprint 13 was judged "window ended" 36
+    # minutes after approval (Dec 27, #725). Where the two disagree, the
+    # column wins, so a console approval is never shadowed by an older
+    # payload time.
+    if isinstance(resolved_at_column, datetime) and decision.status is not DecisionStatus.PENDING:
         decision.resolved_at = resolved_at_column
     return decision
 
