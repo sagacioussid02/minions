@@ -200,6 +200,25 @@ class EngineerRunRecord(BaseModel):
     conflict_blocked_key: str | None = None
     # Set once the model has resolved a conflict here: a person merges it.
     owner_must_merge: bool = False
+    # PR-A3: hold provenance for ``owner_must_merge``. Stamped with the
+    # escalation's question id when an escalation is created: a hold
+    # standing while this marker names the live escalation is treated as
+    # escalation-owned, and a routed merge ruling for THAT escalation may
+    # clear it. Every independent setter of ``owner_must_merge`` (the
+    # autonomy merge protocol's handed-to-owner path, conflict
+    # resolution, a permit refusal in the review loop) clears this
+    # marker, so an independent hold — uncertain merge outcome, conflict,
+    # settings refusal — is never cleared by a ruling it did not come
+    # from. None (older rows, independent holds) never clears.
+    owner_must_merge_escalation_id: str | None = None
+    # PR-A3b: separate durable provenance for an INDEPENDENT
+    # ``owner_must_merge`` hold (uncertain merge outcome, conflict
+    # resolution, permit refusal). Independent setters set this flag;
+    # escalation marker setters never stamp over it (see
+    # :func:`stamp_escalation_hold`), and a routed ruling never clears
+    # a hold while it stands. It persists with the record, so the
+    # provenance survives a restart.
+    owner_must_merge_independent: bool = False
     # First-user test B3: an in-place repair (a fix or conflict decision run
     # against an existing PR's branch) saves its own run row with the same
     # pr_number. That row is a commit on the original PR, not a second PR:
@@ -243,6 +262,24 @@ class EngineerRunRecord(BaseModel):
     owner_feedback: str | None = None
     ruling_applied_action: str | None = None
     ruling_applied_at: datetime | None = None
+    # PR-A3b: the IMMUTABLE application receipt for the last ruling
+    # application pass over this run, written by ``apply_pr_rulings``
+    # BEFORE it clears the escalation fields (``escalated_at_head`` is
+    # mutable and cleared by a successful route, so it can never serve
+    # as the receipt — the #716 success fixture had to stamp it by
+    # hand). Scoped to one question: its id, the action, the head the
+    # ruling was escalated at, and the result — "routed" (a merge
+    # ruling routed into the crew-merge path), "applied" (another
+    # action carried out), "waiting" / "denied" (cleared without
+    # routing). ``lead_decision_for_ruling`` reads THIS receipt; a
+    # waiting/denied receipt is never rewritten by a later escalation
+    # setting ``escalated_at_head`` again, so a denied ruling can
+    # never promote to applied.
+    ruling_receipt_question_id: str | None = None
+    ruling_receipt_action: str | None = None
+    ruling_receipt_head: str | None = None
+    ruling_receipt_result: str | None = None
+    ruling_receipt_at: datetime | None = None
     rounds_granted_by_crew: int = 0
     # crew-ships-end-to-end D3: the dispatcher that most recently held
     # (or was recorded holding) this PR's repair lease, so a stand-down
@@ -264,6 +301,37 @@ class EngineerRunRecord(BaseModel):
     work_order_check_results: list[str] = Field(default_factory=list)
     work_order_checked_key: str | None = None
     work_order_failure_decision_id: str | None = None
+
+
+def stamp_escalation_hold(record: EngineerRunRecord, question_id: str) -> bool:
+    """Stamp the escalation-owned hold marker for ``question_id`` —
+    ONLY at the actual creation of an escalation-owned hold (PR-A3b).
+
+    A hold that already stands when the escalation is created is not
+    the escalation's: it may be an independent hold (an uncertain
+    merge outcome, a conflict, a permit refusal) that predates the
+    escalation, and stamping the marker would relabel it so a later
+    consent-covered ruling clears a hold it never owned (Dot's #716
+    retest P0). So: never stamp while an independent hold stands
+    (flag set, or a live ``owner_must_merge`` the marker does not
+    already name as this escalation's). Returns whether the marker
+    names ``question_id`` after the call."""
+    if record.owner_must_merge_independent:
+        return record.owner_must_merge_escalation_id == question_id
+    if record.owner_must_merge and record.owner_must_merge_escalation_id != question_id:
+        return False
+    record.owner_must_merge_escalation_id = question_id
+    return True
+
+
+def mark_independent_hold(record: EngineerRunRecord, reason: str | None) -> None:
+    """Record an INDEPENDENT ``owner_must_merge`` hold (PR-A3b): the
+    hold is set, its provenance flag stands, and any escalation marker
+    is cleared, so no ruling application can clear this hold."""
+    record.owner_must_merge = True
+    record.owner_must_merge_independent = True
+    record.owner_must_merge_escalation_id = None
+    record.merge_blocked_reason = reason
 
 
 def check_pr_url(result: EngineerResult, *, project: str, repo: str | None) -> str | None:
@@ -336,6 +404,10 @@ class EngineerRunStore:
             suite_counts_base=getattr(result, "suite_counts_base", None),
             suite_counts_head=getattr(result, "suite_counts_head", None),
             tested_sha=getattr(result, "tested_sha", None),
+            # The claim gate's PR-time work-order results (work-orders-plan-gate
+            # D5). The floor reads them to count a merged PR; without them
+            # every merged PR with a work order counted as unchecked.
+            work_order_check_results=list(getattr(result, "work_order_checks", None) or []),
         )
         all_data = self._load_all()
         all_data[result.decision_id] = record.model_dump(mode="json")

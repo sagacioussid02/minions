@@ -1,4 +1,4 @@
-"""The real merge path: scope, daily cap, ledger first, notify after (task 8b)."""
+"""The real merge path: scope, daily cap, verified ledger, notify (task 8b)."""
 
 from __future__ import annotations
 
@@ -202,15 +202,24 @@ def _pr(sha: str = "abc") -> PullRequest:
     )  # fmt: skip
 
 
+def _merged_pr() -> PullRequest:
+    return PullRequest(
+        number=7, title="t", state="closed", head="b", head_sha="abc",
+        base="main", draft=False, html_url="u", labels=[], merged=True,
+        merge_commit_sha="merge-sha-123",
+    )  # fmt: skip
+
+
 def _run(
     order: _Order,
     *,
     merge: Any = None,
     notify_error: Exception | None = None,
+    verify_pr: Any = None,
 ) -> tuple[str, EngineerRunRecord, list[bool], dict[str, Any]]:
     rec = _rec()
     failed_flags: list[bool] = []
-    seen: dict[str, Any] = {}
+    seen: dict[str, Any] = {"entries": []}
 
     class GH:
         def merge_pull_request(self, **kw: Any) -> bool:
@@ -220,7 +229,15 @@ def _run(
                 raise merge
             return True if merge is None else bool(merge)
 
+        def get_pull_request(self, n: int) -> Any:
+            # The ledger-truth verification re-read: what GitHub shows
+            # after the merge call decides the recorded outcome.
+            if isinstance(verify_pr, Exception):
+                raise verify_pr
+            return _merged_pr() if verify_pr is None else verify_pr
+
     def record(e: ActivityEntry) -> None:
+        seen["entries"].append(e)
         order.steps.append(f"ledger:{(e.extra or {}).get('outcome')}")
 
     def notify(subject: str, body: str) -> None:
@@ -243,11 +260,16 @@ def _run(
     return out, rec, failed_flags, seen
 
 
-def test_ledger_first_then_merge_then_notify_and_the_merge_is_pinned() -> None:
+def test_merge_then_verified_ledger_then_notify_and_the_merge_is_pinned() -> None:
     order = _Order()
     out, rec, flags, seen = _run(order)
     assert out == "merged"
-    assert order.steps == ["ledger:merge", "merge", "notify"]
+    # Ledger-truth: the merge row is written AFTER the merge, from the
+    # verification re-read — never before it.
+    assert order.steps == ["merge", "ledger:merge", "notify"]
+    entry = seen["entries"][0]
+    assert entry.extra["merge_commit_sha"] == "merge-sha-123"
+    assert entry.extra["verified_at"]
     assert seen["sha"] == "abc" and seen["number"] == 7
     assert rec.pr_state == "merged" and rec.merged_at is not None
     assert flags == [False]
@@ -259,9 +281,10 @@ def test_ledger_first_then_merge_then_notify_and_the_merge_is_pinned() -> None:
 
 def test_a_refused_merge_goes_to_the_owner_with_the_reason() -> None:
     order = _Order()
-    out, rec, flags, _ = _run(order, merge=GitHubError("405: required reviews"))
+    out, rec, flags, _ = _run(order, merge=GitHubError("405: required reviews"), verify_pr=_pr())
     assert out == "handed_to_owner"
-    assert order.steps == ["ledger:merge", "merge", "ledger:left_for_owner"]  # no notify
+    # Exactly one ledger row: the refusal. No "merge" row precedes it.
+    assert order.steps == ["merge", "ledger:left_for_owner"]  # no notify
     assert rec.owner_must_merge is True and "405" in (rec.merge_blocked_reason or "")
     assert rec.review_status == "merge_blocked" and rec.pr_state == "open"
     assert flags == []
@@ -344,7 +367,7 @@ def test_on_mode_hands_a_passing_pr_to_act_and_counts_it() -> None:
 
     report, events, saved = _pass("on", act=act)
     assert calls == ["merge"] and report.merged == 1 and report.left_for_owner == 0
-    assert events == []  # act writes the ledger itself, first; the pass adds nothing
+    assert events == []  # act writes the ledger itself; the pass adds nothing
     assert len(saved) == 1
     assert "1 merged" in report.line()
 

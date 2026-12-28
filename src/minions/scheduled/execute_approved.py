@@ -32,6 +32,7 @@ from minions.crews.skip_reasons import (
     DRY_RUN_DECISION,
     OPEN_PR_CAP,
     PLATFORM_INCIDENT_ELSEWHERE,
+    PR_ALREADY_CLOSED,
     RUN_ALREADY_EXISTS,
     SOURCE_NOT_GITHUB,
     TASKS_NOT_QUEUED,
@@ -567,6 +568,25 @@ def _record_dispatch_skip(
         logger.warning("could not record dispatch skip for %s", decision.id, exc_info=True)
 
 
+def _live_pr_terminal_state(github: Any, pr_number: int) -> str | None:
+    """``"merged"`` / ``"closed"`` when the PR is finished on GitHub, else None.
+
+    A failed read also returns None: an unreadable PR is not evidence it
+    finished, so the caller falls through to the existing execution path
+    (whose own machinery-failure handling covers a broken client).
+    """
+    try:
+        pr = github.get_pull_request(pr_number)
+    except Exception:  # noqa: BLE001 — a failed read proves nothing
+        logger.warning("live PR state check failed for #%s", pr_number, exc_info=True)
+        return None
+    if getattr(pr, "merged", False):
+        return "merged"
+    if getattr(pr, "state", None) == "closed":
+        return "closed"
+    return None
+
+
 def run_execute_approved(
     *,
     projects_dir: Path,
@@ -1013,25 +1033,36 @@ def run_execute_approved(
                     ],
                 )
             )
+            dead_pr_state: str | None = None
+            result: EngineerResult | None = None
             try:
                 if task is not None and not dry_run:
                     task_store.update_status(task.id, "in_progress")  # type: ignore[union-attr]
                 with github, activate(task_run) if task_run is not None else nullcontext():
-                    result = runner(
-                        decision,
-                        manifest,
-                        github=github,
-                        dry_run=dry_run,
-                        api_key=api_key,
-                        cost_log_path=cost_log_path,
-                        task=task,
-                        target_branch=target_branch,
-                        existing_pr_number=existing_pr_number,
-                        retry_attempt=retry_attempt,
-                        is_conflict_resolution=is_conflict_resolution,
-                        is_review_response=is_review_response,
-                        output_override=output_override,
-                    )
+                    if existing_pr_number is not None and not dry_run:
+                        # Zombie guard: filing checked only the stored
+                        # record's pr_state; the PR may have merged or
+                        # closed while this in-place decision queued.
+                        # Re-read its live state — a finished PR makes
+                        # the repair moot. A failed read returns None
+                        # and execution proceeds exactly as before.
+                        dead_pr_state = _live_pr_terminal_state(github, existing_pr_number)
+                    if dead_pr_state is None:
+                        result = runner(
+                            decision,
+                            manifest,
+                            github=github,
+                            dry_run=dry_run,
+                            api_key=api_key,
+                            cost_log_path=cost_log_path,
+                            task=task,
+                            target_branch=target_branch,
+                            existing_pr_number=existing_pr_number,
+                            retry_attempt=retry_attempt,
+                            is_conflict_resolution=is_conflict_resolution,
+                            is_review_response=is_review_response,
+                            output_override=output_override,
+                        )
             except BudgetBreachError as e:
                 if task_run is not None:
                     task_run.wait("external", f"Over budget: {e}"[:200])
@@ -1062,6 +1093,49 @@ def run_execute_approved(
                 )
                 continue
 
+            if dead_pr_state is not None:
+                # The PR finished while this repair queued: skip execution
+                # and close the decision/run out terminally with the reason
+                # recorded. No engineer run is saved, so this never counts
+                # as a repair attempt (followup_attempts untouched).
+                reason = (
+                    f"PR #{existing_pr_number} is {dead_pr_state} on GitHub; "
+                    "the in-place repair is moot and was not run"
+                )
+                if task_run is not None:
+                    task_run.fail("engineer", "work", reason[:300])
+                _record_dispatch_skip(
+                    decision=decision,
+                    code=PR_ALREADY_CLOSED,
+                    detail=reason,
+                    tasks=[task] if task is not None else [],
+                    task_store=task_store,
+                    decision_store=store,
+                )
+                if task is not None and task_store is not None:
+                    with suppress(Exception):
+                        blocked = task_store.update_status(task.id, "blocked")  # type: ignore[union-attr]
+                        blocked.payload["blocked_reason"] = reason
+                        blocked.payload.setdefault("blocked_since", blocked.updated_at.isoformat())
+                        task_store.save(blocked)  # type: ignore[union-attr]
+                persisted = store.get(decision.id)
+                if persisted is not None:
+                    persisted.status = DecisionStatus.EXECUTED
+                    with suppress(Exception):
+                        store.save(persisted)
+                outcomes.append(
+                    ExecuteOutcome(
+                        decision_id=str(decision.id),
+                        project=decision.project,
+                        status="skipped",
+                        reason=reason,
+                        reason_code=PR_ALREADY_CLOSED,
+                        reason_detail=reason,
+                    )
+                )
+                continue
+
+            assert result is not None  # a dead PR continued above
             if result.skipped and existing_pr_number is not None and not dry_run:
                 # An in-place repair the engineer held back (its checks were
                 # red on the PR head, the branch moved, ...): nothing was
@@ -1201,8 +1275,20 @@ def run_execute_approved(
                     # review at its new head (first-user test B3).
                     from minions.scheduled.fix_decision import mark_in_place_repair
 
+                    repaired_original = None
                     with suppress(Exception):
-                        mark_in_place_repair(engineer_runs_store, repair=saved_run)
+                        repaired_original = mark_in_place_repair(
+                            engineer_runs_store, repair=saved_run
+                        )
+                    if repaired_original is not None and task_run is not None:
+                        # The repair succeeded and its row was stripped of
+                        # the PR, so nothing downstream will ever move this
+                        # run again: close it here, like every other
+                        # outcome closes its run. (The mirror also maps a
+                        # stripped repair row to succeeded; this covers the
+                        # mark being suppressed or failing partway.)
+                        with suppress(Exception):
+                            task_run.succeed()
 
                 if task is not None:
                     with suppress(Exception):
@@ -1496,6 +1582,11 @@ def _audit_sprints(
         return list(make_kpi_store().values_since(tenant, d.project, _date(1970, 1, 1)))
 
     def window_for(d: Decision) -> SprintWindow | None:
+        from minions.sprint_audit.close_pass import frozen_window
+
+        frozen = frozen_window(d)
+        if frozen is not None:
+            return frozen
         manifest = manifests_by_key.get((d.tenant_id, d.project))
         if manifest is None:
             return None
@@ -1504,11 +1595,53 @@ def _audit_sprints(
             effective_cadence_hours(manifest, settings_override=_settings_cadence_hours(manifest)),
         )
 
+    # Single writer (clean-sprint-unblock D-D2): the close sections below
+    # run only for sprints whose ONE close claim this sweep acquires;
+    # a sprint whose claim is held (by the dedicated close pass or
+    # another sweep) is skipped VISIBLY, never written concurrently.
+    from datetime import UTC as _UTC
+    from datetime import datetime as _datetime
+
+    from minions.scheduled.sprint_close import FilteredStore, make_close_stores
+
+    _receipts, _claims, _terminal = make_close_stores()
+    _holder = f"execute_approved:{__import__('os').getpid()}"
+    _now = _datetime.now(tz=_UTC)
+    claimed: list[Decision] = []
+    held_claims: list[Any] = []
+    for _d in store.list_all():
+        if not isinstance(_d.sprint_number, int) or _d.status not in (
+            DecisionStatus.APPROVED,
+            DecisionStatus.EXECUTED,
+        ):
+            claimed.append(_d)  # not a close candidate; the stages ignore it
+            continue
+        _w = window_for(_d)
+        _claim = _claims.acquire(
+            tenant_id=_d.tenant_id or "",
+            project=_d.project,
+            decision_id=str(_d.id),
+            window_start=_w.start if _w is not None else _d.created_at,
+            holder=_holder,
+            now=_now,
+        )
+        if _claim is None:
+            logger.warning(
+                "close claim held for sprint %s (%s); execute_approved close sections skip it",
+                _d.sprint_number,
+                _d.id,
+            )
+            continue
+        _claims.mark_touched(_claim)
+        held_claims.append(_claim)
+        claimed.append(_d)
+    close_store = FilteredStore(store, claimed)
+
     try:
         audit_store = make_sprint_audit_store()
         count = len(
             audit_closed_sprints(
-                decisions=store.list_all(),
+                decisions=claimed,
                 tasks_for=tasks_for,
                 github_for=github_for,
                 audit_store=audit_store,
@@ -1520,7 +1653,7 @@ def _audit_sprints(
         )
         with suppress(Exception):
             _evaluate_sprint_floors(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 engineer_runs_store=engineer_runs_store,
                 manifests_by_key=manifests_by_key,
@@ -1531,7 +1664,7 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _replan_blocked_orders(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 manifests_by_key=manifests_by_key,
                 github_for=github_for,
@@ -1540,7 +1673,7 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _steer_in_window_sprints(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 manifests_by_key=manifests_by_key,
                 github_for=github_for,
@@ -1550,19 +1683,23 @@ def _audit_sprints(
             )
         with suppress(Exception):
             _learn_from_closed_sprints(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 audit_store=audit_store,
             )
         with suppress(Exception):
             _evaluate_sprint_leads(
-                store=store,
+                store=close_store,
                 task_store=task_store,
                 tasks_for=tasks_for,
                 audit_store=audit_store,
+                engineer_runs_store=engineer_runs_store,
             )
         return count
     finally:
+        for _claim in held_claims:
+            with suppress(Exception):
+                _claims.release(_claim)
         for c in clients.values():
             if c is not None:
                 with suppress(Exception):
@@ -1635,8 +1772,20 @@ def _evaluate_sprint_floors(
         tenant = resolve_tenant(d.tenant_id)
         return tenant is not None and audit_store.for_decision(tenant, str(d.id)) is not None
 
+    from minions.scheduled.sprint_close import make_close_stores
+
+    _t_terminal = make_close_stores()[2]
     results = evaluate_floors(
+        has_terminal_receipt=lambda d: (
+            _t_terminal.terminal_for(
+                tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+            )
+            is not None
+        ),
         decisions=store.list_all(),
+        # The close pass hands a one-sprint store proxy; the first sprint
+        # is still counted across the project's whole history.
+        first_sprint_from=getattr(store, "all_decisions", store.list_all)(),
         tasks_for=tasks_for,
         github_for=github_for,
         questions=questions,
@@ -1658,6 +1807,7 @@ def _evaluate_sprint_leads(
     task_store: TaskStoreLike,
     tasks_for: Callable[[Decision], list[Task]],
     audit_store: Any,
+    engineer_runs_store: Any = None,
 ) -> int:
     """Write the crew-lead record for the sprints the floor sweep just
     visited (crew-lead-loop task 1, D1). Runs after the floor, replan
@@ -1723,8 +1873,22 @@ def _evaluate_sprint_leads(
         kpi_deltas_for=kpi_deltas_for,
         learning_facts_for=learning_facts_for,
         record=activity.append,
+        runs=_list_runs(engineer_runs_store),
     )
     return len(results)
+
+
+def _list_runs(engineer_runs_store: Any) -> list[Any]:
+    """The run records a lead's ruling entries complete from; none when
+    the store is absent or unreadable (the entries then say nothing of
+    the apply outcome, as before)."""
+    if engineer_runs_store is None:
+        return []
+    try:
+        return list(engineer_runs_store.list_all())
+    except Exception:  # noqa: BLE001 - a read, never a blocker
+        logger.warning("could not read engineer runs for the lead record", exc_info=True)
+        return []
 
 
 def _replan_blocked_orders(
@@ -1995,8 +2159,13 @@ def _learn_from_closed_sprints(
         tasks = list(task_store.list_by_decision(d.id))
         if not tasks:
             continue
+        # A11 / D-D8: machinery-blocked orders are recorded apart (on the
+        # close report), never learned as crew failures.
+        from minions.sprint_audit.close_pass import is_machinery_block
+
+        learnable = [t for t in tasks if not (t.status == "blocked" and is_machinery_block(t))]
         with suppress(Exception):
-            write_sprint_close_learnings(project=d.project, tasks=tasks, store=learning_store)
+            write_sprint_close_learnings(project=d.project, tasks=learnable, store=learning_store)
             apply_sprint_review_thumbs(
                 project=d.project,
                 questions=[q for q in questions if q.project == d.project],

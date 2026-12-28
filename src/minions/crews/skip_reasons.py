@@ -50,6 +50,9 @@ TASKS_NOT_QUEUED = "tasks_not_queued"
 RUN_ALREADY_EXISTS = "run_already_exists"
 SOURCE_NOT_GITHUB = "source_not_github"
 OPEN_PR_CAP = "open_pr_cap"
+# An in-place repair whose target PR merged/closed while the decision
+# waited: execution is skipped at dispatch, not counted as a repair attempt.
+PR_ALREADY_CLOSED = "pr_already_closed"
 
 # Engineer-crew skips (tagged at the skip site in crews/engineer.py).
 DECISION_NOT_APPROVED = "decision_not_approved"
@@ -89,6 +92,7 @@ SkipReasonCode = Literal[
     "run_already_exists",
     "source_not_github",
     "open_pr_cap",
+    "pr_already_closed",
     "decision_not_approved",
     "guardrail_allowlist",
     "no_allowed_changes",
@@ -255,6 +259,7 @@ __all__ = [
     "NO_ALLOWED_CHANGES",
     "OPEN_PR_CAP",
     "PLATFORM_INCIDENT_ELSEWHERE",
+    "PR_ALREADY_CLOSED",
     "PREFLIGHT_FAILED",
     "PROJECT_NOT_ACTIVE",
     "RETRY_CAP_REACHED",

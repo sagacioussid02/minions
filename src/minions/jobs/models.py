@@ -61,6 +61,11 @@ class JobKind(StrEnum):
     # Dossier at onboarding (D1): read the repo, draft and verify the dossier,
     # then queue planning and scrum. Once per project, plus the backstop.
     DOSSIER_ANALYSIS = "dossier_analysis"
+    # Dedicated sprint close pass (clean-sprint-unblock D-D): one job per
+    # (tenant, project, sprint, visit) at midpoint+margin, window end and
+    # window end+grace, scheduled from the window frozen at approval. NOT
+    # the pr_review ticker and NOT a section of execute_approved.
+    SPRINT_CLOSE = "sprint_close"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -203,6 +208,18 @@ def progress_summary_key(tenant_id: UUID | str, project: str) -> str:
 def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:
     """One active meeting per question and authority (question-deadlines D2)."""
     return f"{tenant_id}:{JobKind.PO_JUDGMENT.value}:{question_id}:{authority}"
+
+
+def sprint_close_key(
+    tenant_id: UUID | str, project: str, decision_id: UUID | str, visit: str
+) -> str:
+    """One active close-pass job per (tenant, project, sprint, visit).
+
+    ``visit`` is one of ``midpoint`` / ``end`` / ``grace`` (the three due
+    times D-D1 materializes from the frozen window)."""
+    if visit not in ("midpoint", "end", "grace"):
+        raise ValueError(f"unknown close visit: {visit!r}")
+    return f"{tenant_id}:{project}:{JobKind.SPRINT_CLOSE.value}:{decision_id}:{visit}"
 
 
 def war_room_replan_key(tenant_id: UUID | str, project: str, now: datetime) -> str:

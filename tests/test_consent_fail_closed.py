@@ -255,7 +255,8 @@ def test_conflicts_resolve_only_on_saved_active() -> None:
         pr_number=7, pr_url="https://example.test/pr/7", branch_name="br", pr_state="open",
     )  # fmt: skip
     r = _conflicts(_CGH(), rec, consent=_conflict_read(ConsentRead("active", "saved")))
-    assert r["queued"] == ["d1"] and r["counts"]["resolve"] == 1
+    assert r["queued"] == ["d1"] and r["counts"]["resolve_attempted"] == 1
+    assert r["counts"]["resolve"] == 0  # queueing never records the result
     assert rec.consent_read_state == "saved:active"
 
 
@@ -304,7 +305,7 @@ def test_handle_conflicts_signature_takes_consent_reads() -> None:
         save=lambda _r: None, record_activity=lambda _e: None,
         notify=lambda _s, _b: None, set_notify_failed=lambda _f: None,
     )  # fmt: skip
-    assert counts["resolve"] == 1
+    assert counts["resolve_attempted"] == 1 and counts["resolve"] == 0
 
 
 # ---- the review-loop merge (census finding a): kill switch + SHA pin ----------

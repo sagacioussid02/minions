@@ -1292,8 +1292,13 @@ def claim_violations(
         from minions.crews.work_order_checks import check_failures, evaluate_work_order_checks
 
         try:
+            # The post-merge tree: the repo's files plus the ones this patch
+            # creates. Without the new ones an `exports` check on a symbol
+            # the patch adds in a new file always failed (go-tally
+            # FormatMoney in format_money.go, Sprint 0 and Sprint 1, Dec 26).
+            after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
             results = evaluate_work_order_checks(
-                work_order_checks, read_file=_read_after_merge, files=repo_files
+                work_order_checks, read_file=_read_after_merge, files=after_merge
             )
         except Exception:  # noqa: BLE001 - a broken check never crashes the gate
             logger.warning("work-order check evaluation failed", exc_info=True)

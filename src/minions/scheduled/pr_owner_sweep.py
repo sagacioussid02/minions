@@ -390,6 +390,10 @@ def _process_one(
                 )
                 if not dry_run:
                     record.escalated_question_id = question_id
+                    # PR-A3b: stamp ONLY if this escalation creates the hold.
+                    from minions.crews.engineer_runs_store import stamp_escalation_hold
+
+                    stamp_escalation_hold(record, question_id)
                     with suppress(Exception):
                         engineer_runs_store.update(record)
                 return OwnerSweepOutcome(
@@ -549,6 +553,10 @@ def _process_one(
                     )
                     if not dry_run:
                         record.escalated_question_id = question_id
+                        # PR-A3b: stamp ONLY if this escalation creates the hold.
+                        from minions.crews.engineer_runs_store import stamp_escalation_hold
+
+                        stamp_escalation_hold(record, question_id)
                         with suppress(Exception):
                             engineer_runs_store.update(record)
                     _release_lease()
@@ -724,7 +732,10 @@ def _resolve_conflict(
         engineer_runs_store.update(record)
         body += "\n\n" + analysis.render()
     if update.resolved_files:
-        record.owner_must_merge = True
+        # PR-A3b: a conflict hold is independent, with its own provenance.
+        from minions.crews.engineer_runs_store import mark_independent_hold
+
+        mark_independent_hold(record, record.merge_blocked_reason)
         engineer_runs_store.update(record)
         files = "\n".join(f"- `{f}`" for f in update.resolved_files)
         body += f"\n\nBoth sides had changed these, so please look them over and merge it yourself:\n{files}"

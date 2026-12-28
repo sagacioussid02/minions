@@ -542,10 +542,17 @@ def run_planning_crew(
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
     structured_plan = stamp_audit(structured_plan, last_audit)
     structured_plan = stamp_feedback(structured_plan, feedback_items)
-    structured_plan = stamp_floor(structured_plan, close_evidence)
+    # Stamp the floor outcome against the FINAL retained plan (as the
+    # dry-run path does): enforce_goal can drop the high-risk
+    # floor-addressing order under an unconfirmed goal, and a stamp
+    # taken before that would claim an "order" answer the persisted
+    # plan no longer contains. Nothing between the two calls reads
+    # floor_answer/floor_unaddressed — the retry loop above works on
+    # candidate plans via floor_violations, not this final stamp.
     structured_plan, goal_notes = enforce_goal(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
+    structured_plan = stamp_floor(structured_plan, close_evidence)
     if structured_plan.total_items() == 0:
         raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
     if milestone_notes:

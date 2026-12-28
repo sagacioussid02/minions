@@ -572,6 +572,19 @@ def make_proposal_check_handler(*, check: Callable[[UUID], str]) -> Handler:
     return handle
 
 
+def make_sprint_close_handler(*, run: Callable[[Job], str]) -> Handler:
+    """Run one dedicated close-pass visit (clean-sprint-unblock D-D).
+
+    The job's payload names the decision and the visit (midpoint / end /
+    grace). A close failure is the pass's own failure receipt, not a job
+    failure: the handler returns the pass's summary line."""
+
+    def handle(job: Job) -> str | None:
+        return run(job)
+
+    return handle
+
+
 def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
     """Sync the tenant's PR states. Any per-PR error fails the job (#233).
 
@@ -783,12 +796,98 @@ def _display_name(cur: Any, tenant_id: UUID, project: str) -> str:
     return str(row[0]) if row else project
 
 
+def _close_release_flags(tenant_id: UUID, name: str, sprint: int) -> tuple[bool, bool]:
+    """(verified terminal release, owner release) for one in-flight
+    sprint, from stored records only. Any failure reads as
+    (False, False): the pre-existing in-flight block, for this
+    project only (PR-C steering: visible + narrow)."""
+    try:
+        from minions.db.connection import connect
+
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM decisions WHERE tenant_id = %s AND project = %s "
+                "AND sprint_number = %s AND status IN ('approved', 'executed')",
+                (str(tenant_id), name, sprint),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return (False, False)
+            did = str(row[0])
+            cur.execute(
+                "SELECT payload FROM sprint_close_terminal WHERE tenant_id = %s "
+                "AND project = %s AND decision_id = %s",
+                (str(tenant_id), name, did),
+            )
+            trow = cur.fetchone()
+            if trow is None:
+                return (False, False)
+            import json as _json
+
+            payload = trow[0] if isinstance(trow[0], dict) else _json.loads(trow[0])
+            cur.execute(
+                "SELECT 1 FROM sprint_audits WHERE tenant_id = %s AND decision_id = %s LIMIT 1",
+                (str(tenant_id), did),
+            )
+            audit = cur.fetchone() is not None
+            cur.execute(
+                "SELECT outcome, written_ids, reason FROM sprint_close_receipts "
+                "WHERE tenant_id = %s "
+                "AND project = %s AND decision_id = %s AND phase = 'terminal' "
+                "AND stage = 'lead' ORDER BY seq DESC LIMIT 1",
+                (str(tenant_id), name, did),
+            )
+            lrow = cur.fetchone()
+            # PR-D3 (a): the lead receipt must LINK its matched lead
+            # snapshot id for this decision — outcome alone (a callback
+            # success that wrote nothing) never releases planning.
+            from minions.scheduled.scheduler import _lead_info_satisfies
+
+            lead_ok = lrow is not None and _lead_info_satisfies(
+                (
+                    lrow[0],
+                    list(lrow[1]) if isinstance(lrow[1], list) else _json.loads(lrow[1] or "[]"),
+                    lrow[2] or "",
+                ),
+                did,
+            )
+            verified = bool(
+                payload.get("kind") == "floor"
+                and payload.get("releases_planning") is True
+                and audit
+                and lead_ok
+            )
+            if verified:
+                return (True, False)
+            cur.execute("SELECT payload FROM questions")
+            from minions.models.question import QuestionRecord
+            from minions.sprint_audit.gate_release import owner_answer_releases
+
+            questions = []
+            for (qpayload,) in cur.fetchall():
+                try:
+                    data = qpayload if isinstance(qpayload, dict) else _json.loads(qpayload)
+                    questions.append(QuestionRecord.model_validate(data))
+                except Exception:  # noqa: BLE001 - one bad row releases nothing
+                    continue
+            return (False, owner_answer_releases(questions, did))
+    except Exception:  # noqa: BLE001 - pre-existing behavior on any read failure
+        return (False, False)
+
+
 def in_flight_sprint(tenant_id: UUID, project: str) -> int | None:
     """Highest approved sprint for the project that is still in flight (#229).
 
     Uses the scheduler's definition, so the two always agree. ``project`` is
     the tenant_projects slug; decisions record the display name.
-    """
+
+    PR-C: the raw in-flight fact is fed to the ONE shared predicate
+    (``sprint_audit/gate_release.may_plan_next`` — the same function
+    the scheduler's ``planning_blocker`` calls). A committed terminal
+    receipt, or the owner's release over an unverified close, means
+    the sprint no longer blocks planning even if a PR is still open;
+    this returns None then. Without a release it returns the sprint
+    number exactly as before."""
     from minions.db.connection import connect
     from minions.scheduled.scheduler import IN_FLIGHT_SPRINTS_SQL
 
@@ -809,7 +908,23 @@ def in_flight_sprint(tenant_id: UUID, project: str) -> int | None:
             (str(tenant_id), name),
         )
         found = cur.fetchone()
-    return int(found[0]) if found and found[0] is not None else None
+    if not found or found[0] is None:
+        return None
+    sprint = int(found[0])
+    from minions.sprint_audit.gate_release import PlanningFacts, may_plan_next
+
+    verified, owner = _close_release_flags(tenant_id, name, sprint)
+    verdict = may_plan_next(
+        PlanningFacts(
+            tenant_id=str(tenant_id),
+            project=name,
+            predecessor_sprint=sprint,
+            in_flight=True,
+            verified_release=verified,
+            owner_released=owner,
+        )
+    )
+    return None if verdict.allowed else sprint
 
 
 def planned_by_job(job_id: UUID) -> bool:

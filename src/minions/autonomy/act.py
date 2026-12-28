@@ -4,11 +4,22 @@ Called only when every gate passed on the PR's current head SHA, in
 ``MINIONS_AUTONOMY=on``, for a project whose owner consented. The order is
 fixed and is the point:
 
-1. **Write the ledger event first**, with every gate and how to undo it. A
-   merge with no record cannot happen.
-2. **Merge**, pinned to the reviewed head SHA, through the GitHub client's
+1. **Merge**, pinned to the reviewed head SHA, through the GitHub client's
    ``merge_pull_request``. That call does not bypass branch protection; if
    GitHub refuses, the PR is handed to the owner and the ledger says why.
+   (With the D2 reservation store, the attempt is persisted in the store —
+   ``mark_attempted`` — before the merge request is sent; that reservation
+   record, not the ledger, is the write-ahead record.)
+2. **Record the outcome in the ledger, from GitHub's state.** The ledger
+   is a record, never a gate (ledger-truth fix): ``merge`` is written only
+   after one inline re-read shows the PR merged, with the merge commit
+   sha as evidence. A merge GitHub accepted but the re-read cannot
+   confirm is recorded as ``merge_unverified`` with the reason — visible,
+   and the merge machinery is never stalled by it. A refused merge is
+   recorded once, as ``left_for_owner``, with the error. (This module
+   previously wrote the ``merge`` row *before* merging, so a refused merge
+   stood in the ledger as done — production row for ts-tally #3, which
+   GitHub never merged.)
 3. **Tell the owner.** If the notification fails, the failure is recorded on
    the project and further merges pause until one is delivered (gate 11).
 
@@ -129,8 +140,10 @@ def merge_and_tell(
     def _handed(reason: str, *, release: bool = True) -> str:
         if reservation is not None and release:
             reservation_store.release(reservation.reservation_id, reason=reason, now=now())
-        rec.owner_must_merge = True
-        rec.merge_blocked_reason = reason
+        # PR-A3b: an independent hold, with its own durable provenance.
+        from minions.crews.engineer_runs_store import mark_independent_hold
+
+        mark_independent_hold(rec, reason)
         rec.review_status = "merge_blocked"
         record_activity(
             ledger_entry(
@@ -149,6 +162,70 @@ def merge_and_tell(
             )
         )
         return "handed_to_owner"
+
+    def _record_merge_verified(*, settled: bool = False) -> None:
+        """Write the merge's ledger row from ONE inline re-read of the PR.
+
+        GitHub showing the PR merged → outcome ``merge`` with the merge
+        commit sha and the verification time as evidence. Anything else
+        on the main path (the re-read failed, or it does not show the PR
+        merged) → outcome ``merge_unverified`` with the reason: the merge
+        machinery already acted on GitHub's answer and is never stalled
+        by this record — the ledger states what was proven, nothing more.
+        On the recovery path (``settled``) the merge was already proven
+        by ``settled_merge_state``'s repeated reads, so the row is a
+        merge row either way and the single re-read only fetches the
+        commit sha. Never raises.
+        """
+        verified_at = now().isoformat()
+        fresh: Any = None
+        read_error: str | None = None
+        try:
+            fresh = github.get_pull_request(number)
+        except Exception as e:  # noqa: BLE001 - an unreadable PR proves nothing
+            read_error = f"{type(e).__name__}: {e}"[:200]
+        if fresh is not None and getattr(fresh, "merged", False):
+            record_activity(
+                ledger_entry(
+                    tenant_id=tenant_id, project=rec.project, decision_id=rec.decision_id,
+                    pr_number=rec.pr_number, pr_url=rec.pr_url, head_sha=sha,
+                    verdict=verdict, shadow=False, undo=undo, now=now(),
+                    evidence={
+                        "merge_commit_sha": getattr(fresh, "merge_commit_sha", None),
+                        "verified_at": verified_at,
+                    },
+                )
+            )  # fmt: skip
+            return
+        if settled:
+            record_activity(
+                ledger_entry(
+                    tenant_id=tenant_id, project=rec.project, decision_id=rec.decision_id,
+                    pr_number=rec.pr_number, pr_url=rec.pr_url, head_sha=sha,
+                    verdict=verdict, shadow=False, undo=undo, now=now(),
+                    evidence={
+                        "merge_commit_sha": None,
+                        "verified_at": verified_at,
+                        "verified_via": "settled_merge_state",
+                    },
+                )
+            )  # fmt: skip
+            return
+        detail = (
+            f"the verification re-read failed ({read_error})"
+            if read_error is not None
+            else "the verification re-read does not show the PR merged "
+            f"(state={getattr(fresh, 'state', None)!r})"
+        )
+        record_activity(
+            ledger_entry(
+                tenant_id=tenant_id, project=rec.project, decision_id=rec.decision_id,
+                pr_number=rec.pr_number, pr_url=rec.pr_url, head_sha=sha,
+                verdict=verdict, shadow=False, undo=undo, now=now(),
+                outcome="merge_unverified",
+                error=f"GitHub accepted the merge of PR #{number} but {detail}",
+            )
+        )  # fmt: skip
 
     def _stop_before(write: str) -> str | None:
         return stop_check(write) if stop_check is not None else None
@@ -236,13 +313,7 @@ def merge_and_tell(
             if settled == "consumed":
                 rec.pr_state = "merged"
                 rec.merged_at = now()
-                record_activity(
-                    ledger_entry(
-                        tenant_id=tenant_id, project=rec.project, decision_id=rec.decision_id,
-                        pr_number=rec.pr_number, pr_url=rec.pr_url, head_sha=sha,
-                        verdict=verdict, shadow=False, undo=undo, now=now(),
-                    )
-                )  # fmt: skip
+                _record_merge_verified(settled=True)
                 try:
                     notify(
                         f"[minions] The crew merged PR #{number} in {rec.project}",
@@ -259,21 +330,10 @@ def merge_and_tell(
                         logger.warning("could not record the failed notification", exc_info=True)
                 return "merged"
 
-    # 1. Ledger first.
-    record_activity(
-        ledger_entry(
-            tenant_id=tenant_id,
-            project=rec.project,
-            decision_id=rec.decision_id,
-            pr_number=rec.pr_number,
-            pr_url=rec.pr_url,
-            head_sha=sha,
-            verdict=verdict,
-            shadow=False,
-            undo=undo,
-            now=now(),
-        )
-    )
+    # No ledger row yet: the ledger records the merge's outcome after the
+    # fact, from GitHub's state (step 2 in the module docstring). The
+    # write-ahead record for the attempt is the reservation store's
+    # mark_attempted below; a refused merge is recorded once by _handed.
 
     if reservation_store is not None:
         # D2 step 2: mark ready — a separate GitHub write, gated by a
@@ -301,7 +361,7 @@ def merge_and_tell(
         # GitHub proves the outcome; TTL no longer releases it.
         reservation_store.mark_attempted(reservation.reservation_id, now=now())
 
-    # 2. Merge, pinned to the commit the crew reviewed.
+    # 1. Merge, pinned to the commit the crew reviewed.
     rec.merge_attempted_at = now()
     reason: str | None = None
     keep_slot_charged = False
@@ -347,8 +407,10 @@ def merge_and_tell(
             # releases it; an unproven attempt keeps it charged.
             return _handed(reason, release=not keep_slot_charged)
         # (pre-protocol path keeps its original bookkeeping below)
-        rec.owner_must_merge = True
-        rec.merge_blocked_reason = reason
+        # PR-A3b: an independent hold, with its own durable provenance.
+        from minions.crews.engineer_runs_store import mark_independent_hold
+
+        mark_independent_hold(rec, reason)
         rec.review_status = "merge_blocked"
         record_activity(
             ledger_entry(
@@ -372,6 +434,11 @@ def merge_and_tell(
         reservation_store.consume(reservation.reservation_id, now=now())
     rec.pr_state = "merged"
     rec.merged_at = now()
+
+    # 2. Record the outcome in the ledger, verified by one inline re-read.
+    #    An unverifiable merge still lands here as merge_unverified — the
+    #    record never stalls the machinery above or below.
+    _record_merge_verified()
 
     # 3. Tell the owner. A failure pauses further merges until one lands.
     try:
