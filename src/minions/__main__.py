@@ -3617,45 +3617,55 @@ def worker(
             f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 
+    from minions.startup.gate import filter_projects, gate_handler
+
+    def _execute_projects(tenant_id: UUID) -> list[str]:
+        # beta-startup-lifecycle S-2: the execute sweep skips a project the
+        # startup gate holds, by name; its siblings are untouched.
+        return filter_projects(tenant_id, _tenant_projects(tenant_id), "execute_approved")
+
+    raw_handlers = {
+        JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
+        JobKind.WEEKLY_PLANNING: make_planning_handler(
+            run_planning=_plan,
+            pending_proposal=pending_sprint_proposal,
+            already_planned=planned_by_job,
+            in_flight=in_flight_sprint,
+            initial_analysis_pending=lambda tenant_id, project: initial_analysis_pending(
+                store, tenant_id, project
+            ),
+            lock=tenant_planning_lock,
+        ),
+        JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
+        JobKind.EXECUTE_APPROVED: make_execute_handler(
+            tenant_projects=_execute_projects, execute=_execute, lock=tenant_execute_lock
+        ),
+        JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+        JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
+        JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
+        JobKind.SITE_SENTRY: make_site_sentry_handler(
+            run=_site_sentry, run_deploy=_site_deploy_check
+        ),
+        JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
+        JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
+        JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
+        # #178 D4: a war room re-plans while its sprint is still in flight
+        # (the planner is told what's in flight), but never over a pending
+        # proposal.
+        JobKind.WAR_ROOM_REPLAN: make_planning_handler(
+            run_planning=_plan,
+            pending_proposal=pending_sprint_proposal,
+            already_planned=planned_by_job,
+            in_flight=None,
+            lock=tenant_planning_lock,
+        ),
+    }
     deps = WorkerDeps(
         store=store,
-        handlers={
-            JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
-            JobKind.WEEKLY_PLANNING: make_planning_handler(
-                run_planning=_plan,
-                pending_proposal=pending_sprint_proposal,
-                already_planned=planned_by_job,
-                in_flight=in_flight_sprint,
-                initial_analysis_pending=lambda tenant_id, project: initial_analysis_pending(
-                    store, tenant_id, project
-                ),
-                lock=tenant_planning_lock,
-            ),
-            JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
-            JobKind.EXECUTE_APPROVED: make_execute_handler(
-                tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
-            ),
-            JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-            JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
-            JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
-            JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
-            JobKind.SITE_SENTRY: make_site_sentry_handler(
-                run=_site_sentry, run_deploy=_site_deploy_check
-            ),
-            JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
-            JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
-            JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
-            # #178 D4: a war room re-plans while its sprint is still in flight
-            # (the planner is told what's in flight), but never over a pending
-            # proposal.
-            JobKind.WAR_ROOM_REPLAN: make_planning_handler(
-                run_planning=_plan,
-                pending_proposal=pending_sprint_proposal,
-                already_planned=planned_by_job,
-                in_flight=None,
-                lock=tenant_planning_lock,
-            ),
-        },
+        # beta-startup-lifecycle S-2: a project-scoped job is checked again
+        # where it executes; a held job finishes without running.
+        handlers={kind: gate_handler(kind, h) for kind, h in raw_handlers.items()},
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
         notifier=_notifier(),
