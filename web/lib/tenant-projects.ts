@@ -78,8 +78,12 @@ export async function createProject(
   `;
 }
 
-/** Free-tier lifetime cap, shared with the onboarding Step B route. */
-export const SANDBOX_LIFETIME_BUDGET_USD = 2.0;
+/**
+ * Free-tier lifetime cap per project, shared with the onboarding Step B
+ * route. $2 lasted about one sprint in the Dec 23 first-user test; $5
+ * gives a tester roughly two.
+ */
+export const SANDBOX_LIFETIME_BUDGET_USD = 5.0;
 
 /** URL slug for a project display name (same rule as the onboarding route). */
 export function slugifyProjectName(s: string): string {
