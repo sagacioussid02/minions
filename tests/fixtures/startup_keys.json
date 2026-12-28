@@ -1,0 +1,16 @@
+{
+  "_comment": "Shared by tests/test_startup_key_parity.py and web/scripts/startup-key-test.cjs: both languages must build these exact keys.",
+  "cases": [
+    {"tenant": "fc6c42ab-119b-4dd2-96f1-ad379983cb71", "project": "0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10", "generation": 1,
+     "key": "fc6c42ab-119b-4dd2-96f1-ad379983cb71:0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10:g1"},
+    {"tenant": "FC6C42AB-119B-4DD2-96F1-AD379983CB71", "project": "0F3D9B9E5B1C4C9E9B8E6A1F4C7D2E10", "generation": 12,
+     "key": "fc6c42ab-119b-4dd2-96f1-ad379983cb71:0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10:g12"},
+    {"tenant": "{fc6c42ab-119b-4dd2-96f1-ad379983cb71}", "project": "urn:uuid:0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10", "generation": 2,
+     "key": "fc6c42ab-119b-4dd2-96f1-ad379983cb71:0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10:g2"}
+  ],
+  "invalid": [
+    {"tenant": "fc6c42ab-119b-4dd2-96f1-ad379983cb71", "project": "0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10", "generation": 0},
+    {"tenant": "not-a-uuid", "project": "0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e10", "generation": 1},
+    {"tenant": "fc6c42ab-119b-4dd2-96f1-ad379983cb71", "project": "0f3d9b9e-5b1c-4c9e-9b8e-6a1f4c7d2e1", "generation": 1}
+  ]
+}
