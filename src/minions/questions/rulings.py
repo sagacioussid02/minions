@@ -297,6 +297,47 @@ def _decision_identity_mismatch(q: QuestionRecord, record: EngineerRunRecord) ->
     return None
 
 
+def _scope_problem(
+    q: QuestionRecord, record: EngineerRunRecord, manifest: Manifest | None
+) -> tuple[str | None, str | None]:
+    """Repair B: whether ``q`` is in this run's canonical scope.
+
+    ``("foreign", why)`` when the question belongs to another project
+    (it may be someone else's and must not be mutated); ``("pr", why)``
+    when it is this project's but names a contradictory PR, or one
+    other than the run's; ``(None, None)`` when nothing it names
+    disagrees. A question that names no PR is not a mismatch here: the
+    effectful branches deny it later for lacking a full identity."""
+    if q.project != record.project:
+        return "foreign", (
+            f"the question is for project {q.project}, this run is for {record.project}"
+        )
+    identity, contradiction = _question_pr_identity(q)
+    if contradiction is not None:
+        return "pr", (
+            f"The ruling cannot be applied: {contradiction}. Which pull request "
+            "should it apply to, or should it be left for you?"
+        )
+    m_repo, u_repo, r_num, r_contra = _record_pr_parts(record, manifest)
+    if r_contra is not None:
+        return "pr", (
+            f"The ruling cannot be applied: {r_contra}. Which pull request "
+            "should it apply to, or should it be left for you?"
+        )
+    if identity is None:
+        return None, None
+    s_repo, s_num = identity
+    rec_repo = m_repo or u_repo
+    if (s_repo is not None and rec_repo is not None and s_repo != rec_repo) or (
+        s_num is not None and r_num is not None and s_num != r_num
+    ):
+        return "pr", (
+            f"The ruling was made about {s_repo}#{s_num}, but this escalation is for "
+            f"{rec_repo}#{r_num}. Should it be applied here, or left for you?"
+        )
+    return None, None
+
+
 def _norm_repo(repo: str | None) -> str | None:
     if not repo:
         return None
@@ -641,6 +682,43 @@ def apply_pr_rulings(
                     by=d_by,
                 )
                 continue
+            # Repair B (Dot #749, Dec 28): the question's canonical scope
+            # is validated BEFORE any question mutation: default
+            # delegation, re-asks for a missing action, and the
+            # effectful branches below. A question for another project
+            # is never touched: it may be someone else's, so it is
+            # neither re-asked nor handed to the Product Owner here.
+            early_manifest = manifests_by_name.get(record.project)
+            scope_kind, scope_reason = _scope_problem(q, record, early_manifest)
+            if scope_kind == "foreign":
+                f_action, f_by = ruling_of(q)
+                logger.info("ruling for %s denied: %s", record.pr_url, scope_reason)
+                if f_action is not None and not dry_run:
+                    # A denied receipt on THIS run only; the escalation,
+                    # its hold and the foreign question all stay as they
+                    # are (nothing is routed, cleared or re-asked).
+                    write_receipt(f_action, "denied")
+                    engineer_runs_store.update(record)
+                out(
+                    "waiting",
+                    f"the ruling's question is out of this run's scope: {scope_reason}; "
+                    "it was denied, nothing was routed or cleared, and the question "
+                    "was left untouched",
+                    action=f_action,
+                    by=f_by,
+                )
+                continue
+            if scope_kind == "pr":
+                # Same project, but the question names another or a
+                # contradictory PR: put it back to the owner (the
+                # existing PR-A3b shape), never delegate or route it.
+                p_action, p_by = ruling_of(q)
+                if not dry_run:
+                    _reask(q, reason=scope_reason or _UNCLEAR, now=now)
+                    questions_store.save(q)
+                out("reasked", f"the ruling's PR scope does not match: {scope_reason}",
+                    action=p_action, by=p_by)  # fmt: skip
+                continue
             if _defers_to_po(q):
                 # The owner picked the default, which says the Product Owner
                 # decides. Hand it to the PO's judgment now instead of asking
@@ -835,7 +913,7 @@ def apply_pr_rulings(
             else:
                 head_state, head_now = _head_check(record, manifest, open_github)
             if (
-                head_state == "unreadable"
+                head_state in ("unreadable", "no_pin")
                 and action
                 in (
                     "merge",
@@ -844,16 +922,30 @@ def apply_pr_rulings(
                 )
                 and not dry_run
             ):
+                # Repair B (Dot #749): only an exact equal pinned head
+                # authorizes an effectful action. No pin means the ruling
+                # was not made about any known version of the PR, so it
+                # is denied like an unreadable head; it never reads as
+                # equal. The PR falls back to the owner's ordinary path,
+                # where a fresh, scoped question can be asked.
                 logger.info(
-                    "ruling for %s held unverified: the PR head could not be read",
+                    "ruling for %s held unverified: %s",
                     record.pr_url,
+                    "no head was pinned" if head_state == "no_pin" else "the head was unreadable",
                 )
                 clear_without_routing(action, receipt_result="denied")
-                out("waiting",
-                    "the pull request's current head could not be verified against "
-                    "the head this ruling was decided on; the ruling is held "
-                    "unverified and was not routed",
-                    action=action, by=by)  # fmt: skip
+                if head_state == "no_pin":
+                    reason = (
+                        "the ruling was not pinned to a version of the pull request; "
+                        "it was denied and not routed, and a fresh scoped question is needed"
+                    )
+                else:
+                    reason = (
+                        "the pull request's current head could not be verified against "
+                        "the head this ruling was decided on; the ruling is held "
+                        "unverified and was not routed"
+                    )
+                out("waiting", reason, action=action, by=by)
                 continue
             moved = head_now if head_state == "moved" else None
             if moved is not None and action != "leave":

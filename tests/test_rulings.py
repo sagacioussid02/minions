@@ -153,8 +153,9 @@ def test_model_values_are_normalized() -> None:
 
 def test_owner_another_round_resets_the_loop_once(tmp_path: Path) -> None:
     q = _question(QuestionStatus.ANSWERED, answer="Reset it and try another round", **_PR_IDENTITY)
-    runs, questions, rec = _setup(tmp_path, q)
-    gh = _GH()
+    # Repair B: an effectful ruling needs the exact pinned head.
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _HeadGH("aaa1111")
 
     out = _apply(runs, questions, gh)
 
@@ -176,8 +177,8 @@ def test_crew_close_closes_the_pr(tmp_path: Path) -> None:
     q = _question(
         QuestionStatus.DECIDED, decision="Close the PR.", pr_action="close", **_PR_IDENTITY
     )
-    runs, questions, rec = _setup(tmp_path, q)
-    gh = _GH()
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    gh = _HeadGH("aaa1111")
 
     out = _apply(runs, questions, gh)
 
@@ -386,8 +387,8 @@ def test_an_owner_instruction_is_another_round_with_their_words(tmp_path: Path) 
     assert parse_owner_answer("looks fine to me") is None
 
     q = _question(QuestionStatus.ANSWERED, answer=words, **_PR_IDENTITY)
-    runs, questions, rec = _setup(tmp_path, q)
-    out = _apply(runs, questions, _GH())
+    runs, questions, rec = _setup(tmp_path, q, escalated_at_head="aaa1111")
+    out = _apply(runs, questions, _HeadGH("aaa1111"))
     assert out[0].status == "applied" and out[0].action == "another_round"
     after = runs.get(rec.decision_id)
     assert after is not None and after.owner_feedback == words
