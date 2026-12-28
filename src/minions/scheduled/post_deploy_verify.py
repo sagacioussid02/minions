@@ -128,18 +128,28 @@ def run_post_deploy_verify(
     When ``runs_store`` and ``task_store`` are given (and this is not a
     dry run), the sweep additionally re-runs merged work orders' checks
     on main (work-orders-plan-gate task 7) — see
-    ``_check_work_orders_for_project``. Without them the sweep behaves
-    exactly as it did before work orders.
+    ``_check_work_orders_for_project``. The deploy probes stay
+    founder-only; the work-order pass covers tenant projects as well,
+    each through its own manifest's client. Without the stores the
+    sweep behaves exactly as it did before work orders.
     """
     started = datetime.now(tz=UTC).isoformat()
-    # Founder projects only: tenant deploys are checked by the tenant Site
-    # Sentry job through the safe client (#262).
-    manifests = {
-        n: m for n, m in load_active_manifests(projects_dir).items() if m.tenant_id is None
-    }
+    # Founder projects only for the DEPLOY probes: tenant deploys are
+    # checked by the tenant Site Sentry job through the safe client
+    # (#262). The work-order re-check below is a different pass — it
+    # covers tenant projects too, through each manifest's own
+    # (installation-scoped) GitHub client (test-evidence fix, Dec 28:
+    # tenant work orders previously never got a post-merge evaluation
+    # at all, because both this filter and the run filter in
+    # _check_work_orders_for_project excluded every tenant row).
+    all_manifests = load_active_manifests(projects_dir)
+    manifests = {n: m for n, m in all_manifests.items() if m.tenant_id is None}
     if projects:
         wanted = {p.lower() for p in projects}
         manifests = {n: m for n, m in manifests.items() if n.lower() in wanted}
+        work_order_manifests = {n: m for n, m in all_manifests.items() if n.lower() in wanted}
+    else:
+        work_order_manifests = all_manifests
 
     outcomes: list[DeploymentOutcome] = []
     for name, manifest in manifests.items():
@@ -157,7 +167,7 @@ def run_post_deploy_verify(
 
     work_order_outcomes: list[WorkOrderCheckOutcome] = []
     if runs_store is not None and task_store is not None and not dry_run:
-        for manifest in manifests.values():
+        for manifest in work_order_manifests.values():
             work_order_outcomes.extend(
                 _check_work_orders_for_project(
                     manifest=manifest,
@@ -579,6 +589,13 @@ def _file_revert_if_new(
 # the same Decision surfacing the revert path uses, plus an activity
 # record naming the order, the check and the PR. A pass is recorded on
 # the run's record. Runs whose task has no work order are untouched.
+#
+# Tenant runs (test-evidence fix, Dec 28) get the same re-evaluation
+# through their own manifest's installation client, but file no owner
+# Decision — the outcome lands on the run's stamps and the tenant's
+# activity feed. Either way the post-merge results are stored in
+# ``work_order_post_merge_results``, never over the PR-time receipt in
+# ``work_order_check_results``.
 # ---------------------------------------------------------------------------
 
 WORK_ORDER_FAILURE_KIND = "work_order_check_failed"
@@ -609,12 +626,25 @@ class MainTestEvidence:
     """Test evidence for a merge commit, from its GitHub check runs.
 
     Commit-scoped: built from ``list_commit_check_runs(merge_sha)`` —
-    the post-merge CI record for that exact commit on main. The base
-    suite verdict aggregates the commit's completed check runs the way
-    the rest of the codebase reads CI (any completed failure → the
-    suite did not pass). No completed check run at all → no record:
-    every verdict is None, so test-kind checks stay unknown and the
-    run is left for a later sweep instead of being failed on a guess.
+    the post-merge CI record for that exact commit on main.
+
+    A *record* exists only when at least one completed check run
+    actually executed and reported an outcome — a success, or one of
+    the failure conclusions. Completed runs that were skipped or
+    neutral are not a test record: the earlier version of this class
+    treated any completed run as one, so a skipped lint run made the
+    base suite read as passed (Dot's replay, Dec 28). The base suite
+    verdict is then: any completed failure → the suite did not pass;
+    otherwise (at least one success, no failures) → it passed.
+
+    A named test counts as passed only when the suite passed AND the
+    name is a test-case *definition* in a test file on main, extracted
+    with the stack-aware patterns in
+    ``base_test_check.extract_test_case_names`` — never when the name
+    merely appears in the file's text (a comment mentioning the test
+    used to return pass here). Absent → None (unverifiable, never a
+    pass), so the run is left for a later sweep instead of being
+    failed on a guess.
     """
 
     def __init__(
@@ -629,15 +659,25 @@ class MainTestEvidence:
         self._files = files
 
     @property
+    def _executed(self) -> list[dict[str, Any]]:
+        """Completed runs that actually executed: success or a failure."""
+        return [
+            r
+            for r in self._completed
+            if str(r.get("conclusion") or "") == "success"
+            or str(r.get("conclusion") or "") in _FAILED_CHECK_CONCLUSIONS
+        ]
+
+    @property
     def has_record(self) -> bool:
-        """True once a completed main-branch test record exists."""
-        return bool(self._completed)
+        """True once a main-branch test record exists (see class docstring)."""
+        return bool(self._executed)
 
     def base_tests_passed(self) -> bool | None:
-        if not self._completed:
+        if not self._executed:
             return None
         return not any(
-            str(r.get("conclusion") or "") in _FAILED_CHECK_CONCLUSIONS for r in self._completed
+            str(r.get("conclusion") or "") in _FAILED_CHECK_CONCLUSIONS for r in self._executed
         )
 
     def test_passed(self, name: str) -> bool | None:
@@ -647,8 +687,10 @@ class MainTestEvidence:
         if not base:
             return False
         # The suite passed on main; the named test counts as passed only
-        # when it actually appears in a test file on main. Absent → None
-        # (unverifiable, never a pass).
+        # when it is a test-case definition in a test file on main.
+        # Absent → None (unverifiable, never a pass).
+        from minions.crews.base_test_check import extract_test_case_names
+
         scanned = 0
         for path in self._files:
             if not _is_test_path(path):
@@ -657,7 +699,7 @@ class MainTestEvidence:
                 break
             scanned += 1
             content = self._read_file(path)
-            if content is not None and name in content:
+            if content is not None and name in extract_test_case_names(path, content):
                 return True
         return None
 
@@ -788,12 +830,26 @@ def _record_work_order_failure_activity(
     run: EngineerRunRecord,
     merge_sha: str,
     result: CheckResult,
-    decision_id: str,
+    decision_id: str | None,
 ) -> None:
-    """The activity record naming the order, the check and the PR."""
+    """The activity record naming the order, the check and the PR.
+
+    ``decision_id`` is the filed failure Decision for founder runs;
+    tenant runs file none (see ``_check_one_work_order``), and their
+    record simply omits the key.
+    """
     from minions import activity
 
     rendered = render_work_check(result.check)
+    extra: dict[str, Any] = {
+        "task_id": run.task_id,
+        "pr_number": run.pr_number,
+        "merge_sha": merge_sha,
+        "check": rendered,
+        "check_status": result.status,
+    }
+    if decision_id is not None:
+        extra["failure_decision_id"] = decision_id
     with suppress(Exception):
         activity.append(
             activity.ActivityEntry(
@@ -810,16 +866,34 @@ def _record_work_order_failure_activity(
                     f"(PR #{run.pr_number}): {result.detail}"
                 )[:500],
                 tenant_id=manifest.tenant_id,
-                extra={
-                    "task_id": run.task_id,
-                    "pr_number": run.pr_number,
-                    "merge_sha": merge_sha,
-                    "check": rendered,
-                    "check_status": result.status,
-                    "failure_decision_id": decision_id,
-                },
+                extra=extra,
             )
         )
+
+
+def _finalized_work_order_outcome(
+    run: EngineerRunRecord, *, checks_total: int
+) -> WorkOrderCheckOutcome:
+    """The report outcome for a run already finalized for its merge.
+
+    Built from the run's stamps alone — the terminal
+    ``work_order_checked_key`` ("<merge_sha>:pass" / ":failed") is the
+    record of the evaluation that finalized it, so no GitHub visit is
+    needed (or wanted: finalized runs must not consume the sweep's
+    evaluation window).
+    """
+    key = run.work_order_checked_key or ""
+    merge_sha, _, verdict = key.rpartition(":")
+    return WorkOrderCheckOutcome(
+        project=run.project,
+        pr_number=run.pr_number,
+        task_id=run.task_id,
+        status="failed" if verdict == "failed" else "passed",
+        merge_sha=merge_sha or None,
+        failure_decision_id=run.work_order_failure_decision_id,
+        checks_total=checks_total,
+        reason="already evaluated for this merge",
+    )
 
 
 def _check_work_orders_for_project(
@@ -836,28 +910,44 @@ def _check_work_orders_for_project(
     if manifest.source.kind != "github" or not manifest.source.repo:
         return []
 
-    # Candidates first (task load is local): only merged crew runs whose
-    # task actually carries checks can need a GitHub visit.
+    # Candidates first (task load is local): only merged crew runs of
+    # THIS manifest's tenant whose task actually carries checks can
+    # need a GitHub visit. (The run filter used to require
+    # ``tenant_id is None``, which excluded every tenant run — tenant
+    # work orders never got a post-merge evaluation at all.)
+    #
+    # Fair cursor: runs already finalized for their merge (a terminal
+    # ``work_order_checked_key``) and runs whose task carries no
+    # checks are excluded BEFORE the limit is applied, so a window
+    # full of settled runs cannot starve older unresolved ones.
+    # Finalized runs still appear in the report — as stamp-only
+    # outcomes built from the record, with no GitHub visit.
     candidates: list[tuple[EngineerRunRecord, list[WorkCheck]]] = []
+    finalized: list[WorkOrderCheckOutcome] = []
     runs = [
         r
         for r in runs_store.list_by_project(project)
-        if r.tenant_id is None
+        if r.tenant_id == manifest.tenant_id
         and r.pr_state == "merged"
         and r.pr_number is not None
         and r.task_id is not None
     ]
     runs.sort(key=lambda r: r.merged_at or r.completed_at, reverse=True)
-    for run in runs[:limit]:
+    for run in runs:
         checks = _work_order_checks_for_task(task_store.get(run.task_id or ""))
-        if checks:
+        if not checks:
+            continue
+        if run.work_order_checked_key:
+            finalized.append(_finalized_work_order_outcome(run, checks_total=len(checks)))
+            continue
+        if len(candidates) < limit:
             candidates.append((run, checks))
     if not candidates:
-        return []
+        return finalized
 
     github = open_github_client(manifest)
     if github is None:
-        return [
+        return finalized + [
             WorkOrderCheckOutcome(
                 project=project,
                 pr_number=run.pr_number,
@@ -869,13 +959,13 @@ def _check_work_orders_for_project(
         ]
 
     branch = manifest.source.default_branch
-    outcomes: list[WorkOrderCheckOutcome] = []
+    outcomes: list[WorkOrderCheckOutcome] = list(finalized)
     with github:
         try:
             files = github.list_files(branch=branch)
         except Exception as e:  # noqa: BLE001
             logger.warning("work-order sweep: list_files failed for %s: %s", project, e)
-            return [
+            return outcomes + [
                 WorkOrderCheckOutcome(
                     project=project,
                     pr_number=run.pr_number,
@@ -951,7 +1041,12 @@ def _check_one_work_order(
     results = evaluate_work_order_checks(
         checks, read_file=read_file, files=files, test_evidence=evidence
     )
-    run.work_order_check_results = [r.render() for r in results]
+    # The post-merge receipt lives in its OWN field: it never
+    # overwrites the PR-time evaluation in ``work_order_check_results``
+    # (the sprint floor reads that field as the PR-time outcome, and
+    # this sweep used to replace it — the two receipts are separate
+    # records of two different evaluations).
+    run.work_order_post_merge_results = [r.render() for r in results]
 
     failed = [r for r in results if r.status == "fail"]
     unknown = [r for r in results if r.status == "unknown"]
@@ -960,44 +1055,54 @@ def _check_one_work_order(
     bad = failed + (unknown if evidence.has_record else [])
     if bad:
         first_decision_id = run.work_order_failure_decision_id
+        # Tenant runs record the outcome on the run and in the tenant's
+        # own activity feed only. Filing an owner Decision in the
+        # shared store (and notifying on it) would put a tenant failure
+        # in front of the founder's approval queue — an owner ask this
+        # sweep must not widen. The run still gets its terminal stamps,
+        # which is what the sprint floor reads.
+        file_decisions = manifest.tenant_id is None
         for result in bad:
             rendered = render_work_check(result.check)
-            existing = find_open_work_order_failure(
-                project=project,
-                task_id=run.task_id or "",
-                pr_number=run.pr_number or 0,
-                check_rendered=rendered,
-                decision_store=decision_store,
-            )
-            if existing is not None:
-                first_decision_id = first_decision_id or str(existing.id)
-                continue
-            try:
-                decision = file_work_order_failure_decision(
+            filed_id: str | None = None
+            if file_decisions:
+                existing = find_open_work_order_failure(
                     project=project,
-                    run=run,
-                    merge_sha=merge_sha,
-                    result=result,
-                    all_results=results,
+                    task_id=run.task_id or "",
+                    pr_number=run.pr_number or 0,
+                    check_rendered=rendered,
                     decision_store=decision_store,
-                    notifier=notifier,
                 )
-            except Exception as e:  # noqa: BLE001
-                logger.warning(
-                    "work-order sweep: failure filing failed for %s PR #%s: %s",
-                    project,
-                    run.pr_number,
-                    e,
-                    exc_info=True,
-                )
-                continue
-            first_decision_id = first_decision_id or str(decision.id)
+                if existing is not None:
+                    first_decision_id = first_decision_id or str(existing.id)
+                    continue
+                try:
+                    decision = file_work_order_failure_decision(
+                        project=project,
+                        run=run,
+                        merge_sha=merge_sha,
+                        result=result,
+                        all_results=results,
+                        decision_store=decision_store,
+                        notifier=notifier,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        "work-order sweep: failure filing failed for %s PR #%s: %s",
+                        project,
+                        run.pr_number,
+                        e,
+                        exc_info=True,
+                    )
+                    continue
+                first_decision_id = first_decision_id or str(decision.id)
+                filed_id = str(decision.id)
             _record_work_order_failure_activity(
                 manifest=manifest,
                 run=run,
                 merge_sha=merge_sha,
                 result=result,
-                decision_id=str(decision.id),
+                decision_id=filed_id,
             )
         run.work_order_failure_decision_id = first_decision_id
         run.work_order_checked_key = f"{merge_sha}:failed"

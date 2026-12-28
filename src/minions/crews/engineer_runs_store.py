@@ -317,16 +317,25 @@ class EngineerRunRecord(BaseModel):
     # sweep, used to phrase the next prompt + the operator handoff.
     last_failure_kind: str | None = None  # "ci_failure" | "merge_conflict" | None
 
-    # work-orders-plan-gate task 7: the post-merge re-evaluation of the
-    # run's work-order checks on main, written by the post-deploy sweep.
-    # ``work_order_check_results`` holds the rendered per-check lines from
-    # the latest evaluation; ``work_order_checked_key`` is
-    # "<merge_sha>:pass" / "<merge_sha>:failed" once an evaluation reached
-    # a terminal verdict for that merge (a pending evaluation — checks
-    # unknown, no main test record yet — leaves it unset so the next
-    # sweep re-checks). ``work_order_failure_decision_id`` is the first
-    # owner-visible failure Decision filed for this run, when one was.
+    # Work-order check receipts — two SEPARATE evaluations, two fields
+    # (test-evidence fix, Dec 28; the post-merge sweep used to overwrite
+    # the PR-time lines with its own, so the floor's "PR-time outcome"
+    # silently became whichever evaluation ran last):
+    # ``work_order_check_results`` is the PR-time evaluation, written
+    # once by the engineer run (the claim gate's results, replaced by
+    # the post-preflight re-evaluation with head test evidence when
+    # preflight ran). ``work_order_post_merge_results`` is the
+    # post-merge re-evaluation on main (work-orders-plan-gate task 7),
+    # written by the post-deploy sweep. ``work_order_checked_key`` is
+    # "<merge_sha>:pass" / "<merge_sha>:failed" once the post-merge
+    # evaluation reached a terminal verdict for that merge (a pending
+    # evaluation — checks unknown, no main test record yet — leaves it
+    # unset so the next sweep re-checks).
+    # ``work_order_failure_decision_id`` is the first owner-visible
+    # failure Decision filed for this run, when one was (founder runs
+    # only; tenant failures are recorded, not filed).
     work_order_check_results: list[str] = Field(default_factory=list)
+    work_order_post_merge_results: list[str] = Field(default_factory=list)
     work_order_checked_key: str | None = None
     work_order_failure_decision_id: str | None = None
 

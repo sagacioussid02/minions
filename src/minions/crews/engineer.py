@@ -703,6 +703,272 @@ def _run_base_test_check(
         )
 
 
+# ---------------------------------------------------------------------------
+# Head-test evidence (test-evidence fix, Dec 28)
+#
+# The claim gate evaluates a work order's checks BEFORE preflight, with
+# no test evidence, so test_passes / base_tests_pass could only read
+# unknown — and unknown never counts at sprint close, which made every
+# test-carrying order uncountable (go-tally Sprint 5 closed 0/2 with
+# both PRs merged in-window). After the preflight gate passes, the
+# run re-evaluates the order's checks against the FINAL file set with
+# the evidence captured here (crews/test_evidence.py): the final
+# preflight test step's own outcome, plus a scoped reporter run of the
+# changed test files on the final tree, parsed by the same parsers the
+# base-test runner above uses. The re-evaluation replaces the recorded
+# results — it is the evaluation the sprint floor reads at close. It
+# never blocks the run: preflight already gated the push, and a check
+# the evidence cannot decide stays unknown, exactly as before.
+# ---------------------------------------------------------------------------
+
+# Bound on test files read while collecting the final tree's defined
+# test-case names — the same bound as the post-merge sweep's scan.
+_MAX_EVIDENCE_TEST_FILES = 100
+
+
+def _after_merge_reader(
+    github: GitHubClient,
+    files: list[FilePatch],
+    branch: str,
+    repo_files: list[str] | None = None,
+) -> tuple[Callable[[str], str | None], list[str]]:
+    """(read_file, file_list) for the tree as it would be after merging.
+
+    The repo's files on ``branch`` with the patch's contents overlaid —
+    the claim gate's snapshot construction, shared with the
+    post-preflight re-evaluation so both evaluations read the same
+    tree. ``github.list_files`` may raise; callers treat that as an
+    unreadable tree.
+    """
+    if repo_files is None:
+        repo_files = github.list_files(branch=branch)
+    by_path = {f.path: f.content for f in files}
+    present = set(repo_files)
+
+    def read_file(path: str) -> str | None:
+        if path in by_path:
+            return by_path[path]
+        if path not in present:
+            return None
+        try:
+            return github.get_text_file(path=path, branch=branch)
+        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
+            return None
+
+    after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
+    return read_file, after_merge
+
+
+def _reevaluate_work_order_checks(
+    *,
+    github: GitHubClient,
+    files: list[FilePatch],
+    branch: str,
+    checks: list[WorkCheck],
+    evidence: object,
+) -> list[CheckResult] | None:
+    """Re-evaluate ``checks`` against the final tree, with test evidence.
+
+    None when the tree cannot be read or the evaluation itself breaks
+    — the caller then keeps the claim gate's recorded lines. A broken
+    re-evaluation is never a pass and never a crash.
+    """
+    from minions.crews.work_order_checks import evaluate_work_order_checks
+
+    try:
+        read_file, file_list = _after_merge_reader(github, files, branch)
+        return evaluate_work_order_checks(
+            checks,
+            read_file=read_file,
+            files=file_list,
+            test_evidence=evidence,  # type: ignore[arg-type]
+        )
+    except Exception:  # noqa: BLE001 — a broken check is unknown, never a pass
+        logger.warning("work-order check re-evaluation failed", exc_info=True)
+        return None
+
+
+def _make_head_test_runner(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    allowed_files: list[FilePatch],
+    target_branch: str | None,
+) -> Callable[[], Any] | None:
+    """The scoped reporter run on the FINAL tree, or None.
+
+    Mirrors ``_make_base_test_runner``, but the scratch tree is the
+    base checkout with the run's FULL final patch set applied — the
+    tests execute against the code as it will be pushed — and the
+    scoped command covers the changed test files. None when there are
+    no changed test files or no test step to scope; the returned
+    callable returns None whenever its run cannot be made or parsed.
+    """
+    from minions.crews.api_surface import is_test_path
+    from minions.crews.base_test_check import extract_test_case_names
+
+    test_files = [f.path for f in allowed_files if is_test_path(f.path)]
+    if not test_files:
+        return None
+    names_by_file: dict[str, list[str]] = {}
+    for f in allowed_files:
+        if f.path in test_files:
+            names = extract_test_case_names(f.path, f.content)
+            if names:
+                names_by_file[f.path] = names
+
+    def run() -> Any:
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from minions.preflight.adjustments_store import default_store
+        from minions.preflight.profile import derive_profile
+        from minions.preflight.runner import _apply_patches, _populate_scratch, _run_step
+        from minions.working_tree import resolve_working_tree
+
+        try:
+            cache_dir = Path(__file__).resolve().parents[3] / "data" / "local" / "clones"
+            repo_clone = resolve_working_tree(manifest, cache_dir=cache_dir, ref=target_branch)
+        except Exception:  # noqa: BLE001 — no tree, no run
+            logger.warning("head-test runner: could not resolve tree", exc_info=True)
+            return None
+        try:
+            profile = derive_profile(
+                manifest=manifest,
+                repo_root=repo_clone,
+                decision=decision,
+                store=default_store(),
+            )
+            config = profile.to_config(manifest.preflight)
+        except Exception:  # noqa: BLE001 — no profile, no test step to run
+            logger.warning("head-test runner: could not derive profile", exc_info=True)
+            return None
+        if not config.enabled or not config.test:
+            return None
+        scoped = _scoped_base_test_command(config.test, test_files)
+        if scoped is None:
+            return None
+        scratch = Path(tempfile.mkdtemp(prefix="minions-head-test-"))
+        try:
+            _populate_scratch(repo_clone, scratch)
+            _apply_patches(list(allowed_files), scratch)
+            result = _run_step(
+                step="test",
+                command=scoped.command,
+                scratch=scratch,
+                timeout=config.timeout_seconds,
+                network=config.network,
+            )
+            output = f"{result.stdout_tail}\n{result.stderr_tail}"
+            if scoped.reporter == "pytest-junit":
+                report = scratch / _BASE_TEST_REPORT_PYTEST
+                if not report.exists():
+                    return None
+                return _parse_pytest_junitxml(report.read_text(errors="replace"))
+            if scoped.reporter == "vitest-json":
+                report = scratch / _BASE_TEST_REPORT_VITEST
+                if not report.exists():
+                    return None
+                return _parse_vitest_json(
+                    report.read_text(errors="replace"),
+                    candidates_by_file=names_by_file,
+                )
+            if scoped.reporter == "go-json":
+                report = scratch / _BASE_TEST_REPORT_GO
+                if not report.exists():
+                    return None
+                all_names = [n for names in names_by_file.values() for n in names]
+                return _parse_go_test_json(
+                    report.read_text(errors="replace"),
+                    candidates=all_names,
+                    fallback_output=output,
+                )
+            return _parse_scoped_output_fallback(output, scoped.stack)
+        except Exception:  # noqa: BLE001 — an unmade run is no evidence, not a crash
+            logger.warning("head-test runner failed", exc_info=True)
+            return None
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    return run
+
+
+def _capture_head_test_evidence(
+    *,
+    manifest: Manifest,
+    decision: Decision,
+    github: GitHubClient,
+    allowed_files: list[FilePatch],
+    read_branch: str,
+    target_branch: str | None,
+    preflight_state: dict[str, object],
+    run_head_tests: Callable[[], Any] | None = None,
+) -> Any:
+    """Build the final head's ``HeadTestEvidence``. Never raises.
+
+    ``run_head_tests`` is the injected scoped runner (tests pass a
+    fake); when it is None the production runner is built. Any part
+    that fails contributes nothing — worst case the evidence is
+    all-None and test checks evaluate exactly as they did before this
+    fix (unknown).
+    """
+    from minions.crews.api_surface import is_test_path
+    from minions.crews.base_test_check import extract_test_case_names
+    from minions.crews.test_evidence import HeadTestEvidence
+
+    steps = preflight_state.get("steps")
+    test_step = (
+        next((s for s in steps if isinstance(s, dict) and s.get("step") == "test"), None)
+        if isinstance(steps, list)
+        else None
+    )
+    suite_passed: bool | None = None
+    if test_step is not None and test_step.get("ok") is not None:
+        suite_passed = bool(test_step.get("ok"))
+
+    defined: set[str] = set()
+    with suppress(Exception):
+        read_file, file_list = _after_merge_reader(github, allowed_files, read_branch)
+        scanned = 0
+        for path in file_list:
+            if not is_test_path(path):
+                continue
+            if scanned >= _MAX_EVIDENCE_TEST_FILES:
+                break
+            scanned += 1
+            content = read_file(path)
+            if content is not None:
+                defined.update(extract_test_case_names(path, content))
+
+    passed: set[str] = set()
+    failed: set[str] = set()
+    errored: set[str] = set()
+    runner = run_head_tests
+    if runner is None:
+        runner = _make_head_test_runner(
+            manifest=manifest,
+            decision=decision,
+            allowed_files=allowed_files,
+            target_branch=target_branch,
+        )
+    if runner is not None:
+        with suppress(Exception):
+            run = runner()
+            if run is not None:
+                passed = set(run.passed)
+                failed = set(run.failed_assertion)
+                errored = set(run.error_texts())
+    return HeadTestEvidence(
+        tested_sha=preflight_state.get("tested_sha"),  # type: ignore[arg-type]
+        suite_passed=suite_passed,
+        passed=frozenset(passed),
+        failed=frozenset(failed),
+        errored=frozenset(errored),
+        defined=frozenset(defined),
+    )
+
+
 def _make_base_test_runner(
     *,
     manifest: Manifest,
@@ -1272,18 +1538,9 @@ def claim_violations(
     # exports, as it will be after the merge.
     from minions.crews.doc_examples import doc_example_violations
 
-    by_path = {f.path: f.content for f in files}
-    present = set(repo_files)
-
-    def _read_after_merge(path: str) -> str | None:
-        if path in by_path:
-            return by_path[path]
-        if path not in present:
-            return None
-        try:
-            return github.get_text_file(path=path, branch=branch)
-        except Exception:  # noqa: BLE001 - unreadable is unknown, never a violation
-            return None
+    _read_after_merge, after_merge = _after_merge_reader(
+        github, files, branch, repo_files=repo_files
+    )
 
     with suppress(Exception):
         found = [*found, *doc_example_violations(files, _read_after_merge)]
@@ -1296,7 +1553,6 @@ def claim_violations(
             # creates. Without the new ones an `exports` check on a symbol
             # the patch adds in a new file always failed (go-tally
             # FormatMoney in format_money.go, Sprint 0 and Sprint 1, Dec 26).
-            after_merge = [*repo_files, *(f.path for f in files if f.path not in present)]
             results = evaluate_work_order_checks(
                 work_order_checks, read_file=_read_after_merge, files=after_merge
             )
@@ -2028,6 +2284,39 @@ def run_engineer_crew(
                 suite_counts_head=preflight_state.get("suite_counts_head"),  # type: ignore[arg-type]
                 suite_counts_base=preflight_state.get("suite_counts_base"),  # type: ignore[arg-type]
             )
+
+    # Post-preflight work-order re-evaluation (test-evidence fix,
+    # Dec 28): the claim gate ran BEFORE preflight, so its test checks
+    # could only read unknown (no test-run record for the head existed
+    # yet) and its other results describe the pre-correction file set —
+    # preflight corrections replace files inside the gate. When the
+    # gate passed and the task's order carries checks, re-evaluate the
+    # whole set against the FINAL files with the final head's test
+    # evidence, and record THAT evaluation: it is the one the sprint
+    # floor reads at close. Record-only — preflight already gated the
+    # push, and a check the evidence cannot decide stays unknown.
+    if not dry_run and preflight_state.get("ok") is True:
+        order_checks = _work_order_checks_for(task)
+        if order_checks:
+            evidence = _capture_head_test_evidence(
+                manifest=manifest,
+                decision=decision,
+                github=github,
+                allowed_files=allowed_files,
+                read_branch=read_branch,
+                target_branch=target_branch,
+                preflight_state=preflight_state,
+            )
+            final_results = _reevaluate_work_order_checks(
+                github=github,
+                files=allowed_files,
+                branch=read_branch,
+                checks=order_checks,
+                evidence=evidence,
+            )
+            if final_results is not None:
+                wo_check_results = [r.render() for r in final_results]
+                output.work_order_check_results = wo_check_results
 
     # Public-API guard (#427): the final change set's exported surface
     # is compared against the base before anything is pushed. A removal
