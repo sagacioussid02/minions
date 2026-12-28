@@ -187,15 +187,31 @@ def read_day_totals(since: datetime) -> DayTotals:
         "AND COALESCE(p.manifest_json->>'name', p.project) = {t}.project "
         "AND p.manifest_json->>'launch_eligible' = 'true'"
     )
+    from minions.budget_holds.committed import LIVE_SQL, effective_cost_sql, held_sql
+
     with unscoped(), connect() as conn, conn.cursor() as cur:
+        # The one budget-check rule (budget_holds.committed): effective spend
+        # (a superseded estimate never counts, as in budget.evaluate) plus
+        # what launch projects' live budget holds keep.
         cur.execute(
             "SELECT COALESCE(SUM(c.cost_usd), 0) FROM cost_log c "
             + launch_projects.format(t="c")
-            + " WHERE c.ts >= %s",
+            + f" WHERE c.ts >= %s AND {effective_cost_sql('c')}",
             (since,),
         )
         first = cur.fetchone()
         usd = float(first[0] or 0.0) if first else 0.0
+        # Until migration 0067 has run there is no table and so no holds.
+        cur.execute("SELECT to_regclass('budget_holds') IS NOT NULL")
+        has_holds = cur.fetchone()
+        if has_holds and has_holds[0]:
+            cur.execute(
+                f"SELECT COALESCE(SUM({held_sql('h')}), 0) FROM budget_holds h "
+                + launch_projects.format(t="h")
+                + f" WHERE h.{LIVE_SQL}"
+            )
+            held = cur.fetchone()
+            usd += float(held[0] or 0.0) if held else 0.0
         cur.execute(
             "SELECT a.payload->>'actions_run_id', "
             "COALESCE((a.payload->>'duration_seconds')::float, 0) FROM activity_log a "
