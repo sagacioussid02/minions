@@ -162,6 +162,7 @@ export const CostSummarySchema = z.object({
     effective_rows: z.number().int().nonnegative(),
     raw_rows: z.number().int().nonnegative(),
     run_count: z.number().int().nonnegative(),
+    work_evidence: z.number().int().nonnegative(),
     paid_evidence: z.number().int().nonnegative(),
     source_at: z.string().datetime(),
   }),

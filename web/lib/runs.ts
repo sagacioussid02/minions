@@ -60,7 +60,8 @@ export type TenantSpendSnapshot = SpendTotals & {
  * zero-dollar row or a net-zero correction still counts as recorded):
  *   - recorded: effective or raw ledger rows exist;
  *   - no_activity: no runs and no ledger rows yet;
- *   - unverified: runs exist but nothing proves any of them was paid;
+ *   - unverified: runs or other observed work (an engineer run with a
+ *     PR) exist, but nothing proves any of it was paid;
  *   - missing: confirmed billing (a budget hold that consumed money)
  *     but no ledger rows; a PR or a run alone is work, not billing;
  *   - unreadable: the read failed; set by the caller, never defaulted.
@@ -72,6 +73,9 @@ export type LedgerEvidence = {
   effective_rows: number;
   raw_rows: number;
   run_count: number;
+  /** Observed work outside runs (an engineer run with a PR) at the
+   * cutoff: tells unverified from no_activity, never billing. */
+  work_evidence: number;
   paid_evidence: number;
   /** The database's clock at the read (or the as-of cutoff), ISO. */
   source_at: string;
@@ -81,11 +85,12 @@ export function ledgerStatus(c: {
   effective_rows: number;
   raw_rows: number;
   run_count: number;
+  work_evidence?: number;
   paid_evidence: number;
 }): Exclude<LedgerStatus, "unreadable"> {
   if (c.effective_rows > 0 || c.raw_rows > 0) return "recorded";
   if (c.paid_evidence > 0) return "missing";
-  if (c.run_count > 0) return "unverified";
+  if (c.run_count > 0 || (c.work_evidence ?? 0) > 0) return "unverified";
   return "no_activity";
 }
 
@@ -446,6 +451,7 @@ type SnapshotRow = Omit<TenantSpendSnapshot, "unattributed_usd" | "ledger"> & {
   effective_rows: number;
   raw_rows: number;
   run_count: number;
+  work_evidence: number;
   paid_evidence: number;
   source_at: unknown;
 };
@@ -518,8 +524,10 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
     -- created by then, and confirmed billing: a budget hold that
     -- consumed money. A PR or a run alone is work, not billing (a
     -- deterministic dossier refresh opens PRs with no provider call).
-    -- For a past cutoff only holds closed by then count; an open hold's
-    -- consumption time is unknown, so it is never reconstructed.
+    -- Live, any hold that has consumed money counts. For a past cutoff
+    -- only holds closed by then count; an open hold's consumption time
+    -- is unknown, so it is never reconstructed. An engineer run with a
+    -- PR is observed work: unverified rather than no activity.
     evidence AS (
       SELECT
         (SELECT COUNT(*) FROM cost_log c
@@ -528,6 +536,9 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
         (SELECT COUNT(*) FROM runs r
           WHERE r.tenant_id = ${tid}::uuid
             AND (${asOf}::timestamptz IS NULL OR r.created_at <= ${asOf}::timestamptz))::int AS run_count,
+        (SELECT COUNT(*) FROM engineer_runs e
+          WHERE e.tenant_id = ${tid}::uuid AND NULLIF(e.pr_url, '') IS NOT NULL
+            AND (${asOf}::timestamptz IS NULL OR e.completed_at <= ${asOf}::timestamptz))::int AS work_evidence,
         (SELECT COUNT(*) FROM budget_holds h
           WHERE h.tenant_id = ${tid}::uuid AND h.consumed_usd > 0
             AND (${asOf}::timestamptz IS NULL OR h.closed_at <= ${asOf}::timestamptz))::int AS paid_evidence,
@@ -540,6 +551,7 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
       totals.effective_rows,
       ev.raw_rows,
       ev.run_count,
+      ev.work_evidence,
       ev.paid_evidence,
       ev.source_at,
       budget.budget_usd AS weekly_budget_usd,
@@ -568,6 +580,7 @@ function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
     effective_rows: num(row.effective_rows),
     raw_rows: num(row.raw_rows),
     run_count: num(row.run_count),
+    work_evidence: num(row.work_evidence),
     paid_evidence: num(row.paid_evidence),
   };
   const sourceAt = iso(row.source_at);

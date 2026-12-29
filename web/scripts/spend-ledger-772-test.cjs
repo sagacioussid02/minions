@@ -195,6 +195,7 @@ test("ledgerStatus: Dot's taxonomy", () => {
   const c = (o) => ({ effective_rows: 0, raw_rows: 0, run_count: 0, paid_evidence: 0, ...o });
   assert.equal(ledgerStatus(c({})), "no_activity");
   assert.equal(ledgerStatus(c({ run_count: 3 })), "unverified");
+  assert.equal(ledgerStatus(c({ work_evidence: 1 })), "unverified"); // PR-only work
   assert.equal(ledgerStatus(c({ run_count: 3, paid_evidence: 1 })), "missing");
   assert.equal(ledgerStatus(c({ raw_rows: 1 })), "recorded"); // only superseded rows
   assert.equal(ledgerStatus(c({ effective_rows: 2, paid_evidence: 1 })), "recorded");
@@ -253,7 +254,7 @@ test("the client discards an answer for another scope and never reads errors as 
   const body = (fp) => ({
     today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0, unattributed_usd: 0,
     week_cap_usd: null, fraction_of_week_cap: null, sandbox_limits: [],
-    ledger: { status: "no_activity", effective_rows: 0, raw_rows: 0, run_count: 0, paid_evidence: 0,
+    ledger: { status: "no_activity", effective_rows: 0, raw_rows: 0, run_count: 0, work_evidence: 0, paid_evidence: 0,
       source_at: "2026-12-29T20:00:00.000Z" },
     provenance: { deployment_id: "dpl_1", env: "production", commit: "abc1234", db_label: "h/db",
       tenant_fp: fp, request_id: "r", source_at: "2026-12-29T20:00:00.000Z", ledger_rows: 0 },
@@ -293,4 +294,24 @@ test("the reader's endpoint label comes from the client it built", () => {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
   }
+});
+
+test("PR-only work with no runs is unverified, not no activity (Dot #780 r2, real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  await h.db.query("INSERT INTO engineer_runs (tenant_id, pr_url, completed_at) VALUES ($1, 'https://x/pull/1', '2026-12-29T12:00:00Z')", [T]);
+  const live = (await runs.tenantSpendSnapshot(T, null)).ledger;
+  assert.equal(live.status, "unverified");
+  assert.equal(live.run_count, 0); // generic runs unchanged
+  assert.equal(live.work_evidence, 1);
+  assert.equal(live.paid_evidence, 0); // work, never billing
+  assert.equal((await runs.tenantSpendSnapshot(T, new Date("2026-12-29T13:00:00Z"))).ledger.status, "unverified");
+  assert.equal((await runs.tenantSpendSnapshot(T, new Date("2026-12-29T11:00:00Z"))).ledger.status, "no_activity");
+  // An open hold that has consumed money is billing now, but not for a
+  // past cutoff, since when it consumed is unknown.
+  await h.db.query("INSERT INTO budget_holds (tenant_id, consumed_usd, status, closed_at) VALUES ($1, 0.2, 'open', NULL)", [T]);
+  assert.equal((await runs.tenantSpendSnapshot(T, null)).ledger.status, "missing");
+  assert.equal((await runs.tenantSpendSnapshot(T, new Date("2026-12-29T13:00:00Z"))).ledger.status, "unverified");
+  await h.db.close();
 });

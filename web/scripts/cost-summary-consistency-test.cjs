@@ -51,6 +51,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     effective_rows: 3,
     raw_rows: 3,
     run_count: 2,
+    work_evidence: 0,
     paid_evidence: 0,
     source_at: "2026-12-29T20:00:00Z",
   };
