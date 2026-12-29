@@ -898,3 +898,87 @@ def test_a_changed_default_branch_is_not_accepted() -> None:
     same = _tenant_source(manifest=m, manifest_now=_manifest)
     same._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
     assert same.reverify("a" * 40, roster, "no-approved-direction", _fence()) == "ok"
+
+
+# ---- round 3 (Dot's hold at afbbedb) -------------------------------------------------
+
+
+def _stall_in_lock(store: IntelligenceStore, clock: _Clock, method: str) -> None:
+    """The clock passes the lease while ``method`` waits for the scope lock."""
+    import contextlib
+
+    armed = {"on": False}
+    original_lock, original = store._locked, getattr(store, method)
+
+    @contextlib.contextmanager
+    def slow_lock() -> Any:
+        if armed["on"]:
+            armed["on"] = False
+            clock.t += timedelta(hours=1)
+        with original_lock() as data:
+            yield data
+
+    def wrapped(*a: Any, **k: Any) -> Any:
+        armed["on"] = True
+        return original(*a, **k)
+
+    store._locked = slow_lock  # type: ignore[method-assign]
+    setattr(store, method, wrapped)
+
+
+def test_promotion_reads_the_clock_under_the_lock(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    clock = _Clock()
+    _stall_in_lock(store, clock, "commit_refresh")
+    out = _run(store, _Source(*repo), now=clock, lease_seconds=60, deadline_seconds=86400)
+    assert (out.outcome, out.reason_code) == ("superseded", "lease_lost")
+    assert store.current(T, P, 1) is None
+    (only,) = store.refresh_receipts(T, P, 1)
+    assert (only.outcome, only.reason_code) == ("superseded", "lease_lost")
+
+
+def test_unchanged_reads_the_clock_under_the_lock(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    assert _run(store, _Source(*repo)).outcome == "written"
+    clock = _Clock()
+    clock.t = T0 + timedelta(days=1)
+    _stall_in_lock(store, clock, "finish_refresh")
+    out = _run(store, _Source(*repo), now=clock, lease_seconds=60, deadline_seconds=86400)
+    assert (out.outcome, out.reason_code) == ("superseded", "lease_lost")
+    assert store.refresh_receipts(T, P, 1)[-1].outcome == "superseded"
+
+
+def test_a_store_clock_is_read_inside_the_scope(both: Any) -> None:
+    store = both
+    a = store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="a",
+                            lease_seconds=60, now=T0)  # fmt: skip
+    reads: list[datetime] = []
+
+    def late() -> datetime:
+        reads.append(T0 + timedelta(hours=1))
+        return reads[-1]
+
+    assert store.finish_refresh(a, outcome="unchanged", if_holds_at=late,
+                                finished_at=T0) == "superseded"  # fmt: skip
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("failure", ["raises", "no_row"])
+def test_unchanged_is_never_claimed_unless_stored(
+    tmp_path: Path, repo: tuple[Path, str], failure: str
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    assert _run(store, _Source(*repo)).outcome == "written"
+    original = store.finish_refresh
+
+    def broken(*a: Any, **k: Any) -> Any:
+        if k.get("outcome") != "unchanged":
+            return original(*a, **k)
+        if failure == "raises":
+            raise OSError("disk")
+        return None
+
+    store.finish_refresh = broken  # type: ignore[method-assign]
+    out = _run(store, _Source(*repo), now=lambda: T0 + timedelta(days=1))
+    assert (out.outcome, out.reason_code) == ("failed", "storage")
+    assert out.receipt_id is not None and "in flight" in out.message

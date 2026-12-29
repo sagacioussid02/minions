@@ -83,6 +83,13 @@ class IntelligenceStoreLike(Protocol):
 # code that stops the commit, or None. Postgres passes it the transaction's
 # cursor, so it reads the project row in the same transaction.
 Recheck = Callable[[Any], str | None]
+Clock = Callable[[], datetime]
+
+
+def at(when: datetime | Clock) -> datetime:
+    """A time, or a clock read now: stores read a clock under their lock so
+    a fence's CAS compares against the time it actually runs (K-2)."""
+    return when if isinstance(when, datetime) else when()
 
 
 class RefreshStoreLike(Protocol):
@@ -104,7 +111,7 @@ class RefreshStoreLike(Protocol):
     def claim_holds(self, receipt: RefreshReceipt, now: datetime) -> bool: ...
 
     def finish_refresh(
-        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | Clock | None = None, **fields: Any
     ) -> str | None: ...
 
     def commit_refresh(
@@ -116,7 +123,7 @@ class RefreshStoreLike(Protocol):
         *,
         expected_current_id: str | None,
         recheck: Recheck,
-        now: datetime,
+        now: datetime | Clock,
         receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]: ...
 
@@ -213,7 +220,7 @@ class IntelligenceStore:
         return holds(receipt, self._scope_receipts(self._load(), scope), now)
 
     def finish_refresh(
-        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | Clock | None = None, **fields: Any
     ) -> str | None:
         """Close this attempt's own receipt once (only while it is in flight)
         and return the outcome recorded, or None when nothing was closed.
@@ -224,7 +231,7 @@ class IntelligenceStore:
         scope = self._scope(receipt.tenant_id, receipt.project_id, receipt.generation)
         with self._locked() as data:
             if if_holds_at is not None and not holds(
-                receipt, self._scope_receipts(data, scope), if_holds_at
+                receipt, self._scope_receipts(data, scope), at(if_holds_at)
             ):
                 fields = {**fields, "outcome": "superseded", "reason_code": "lease_lost"}
             rows = data["receipts"].get(scope, [])
@@ -245,7 +252,7 @@ class IntelligenceStore:
         *,
         expected_current_id: str | None,
         recheck: Recheck,
-        now: datetime,
+        now: datetime | Clock,
         receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]:
         """Fence, re-check, allocate (max + 1), insert, promote and receipt,
@@ -254,6 +261,7 @@ class IntelligenceStore:
             raise IntegrityError("a failed baseline is never inserted")
         scope = self._scope(baseline.tenant_id, baseline.project_id, baseline.generation)
         with self._locked() as data:
+            t = at(now)  # the clock is read under the lock (K-2 CAS time)
             rows = self._scope_receipts(data, scope)
 
             def close(outcome: str, code: str | None, **extra: Any) -> None:
@@ -262,11 +270,11 @@ class IntelligenceStore:
                     if raw.get("id") == receipt.id and raw.get("outcome") == "in_flight":
                         done = RefreshReceipt.model_validate(raw).model_copy(
                             update={**_source_fields(receipt_fields), "outcome": outcome,
-                                    "reason_code": code, "finished_at": now, **extra}
+                                    "reason_code": code, "finished_at": t, **extra}
                         )  # fmt: skip
                         raws[i] = done.model_dump(mode="json")
 
-            if not holds(receipt, rows, now):
+            if not holds(receipt, rows, t):
                 close("superseded", "lease_lost")
                 self._save(data)
                 return "superseded", "lease_lost", None
@@ -294,7 +302,7 @@ class IntelligenceStore:
                 if self._scope(b["tenant_id"], b["project_id"], int(b["generation"])) == scope
             ]
             stamped = baseline.model_copy(
-                update={"version": max(versions, default=0) + 1, "created_at": now}
+                update={"version": max(versions, default=0) + 1, "created_at": t}
             )
             check_version(stamped, facts, scores)
             data["baselines"][stamped.id] = stamped.model_dump(mode="json")
@@ -303,7 +311,7 @@ class IntelligenceStore:
             data["current"][scope] = Current(
                 tenant_id=stamped.tenant_id, project_id=stamped.project_id,
                 generation=stamped.generation, baseline_id=stamped.id, version=stamped.version,
-                input_fingerprint=stamped.input_fingerprint, updated_at=now,
+                input_fingerprint=stamped.input_fingerprint, updated_at=t,
             ).model_dump(mode="json")  # fmt: skip
             close("written", None, baseline_id=stamped.id, version=stamped.version)
             self._save(data)

@@ -18,7 +18,14 @@ from minions.intelligence.model import (
     RefreshReceipt,
     Score,
 )
-from minions.intelligence.store import IntegrityError, Recheck, _source_fields, check_version
+from minions.intelligence.store import (
+    Clock,
+    IntegrityError,
+    Recheck,
+    _source_fields,
+    at,
+    check_version,
+)
 
 _B_COLS = (
     "id, tenant_id, project_id, generation, version, repo_sha, operation_id, "
@@ -356,14 +363,14 @@ class PostgresRefreshMixin:
         return bool(cur.rowcount == 1)
 
     def finish_refresh(
-        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | Clock | None = None, **fields: Any
     ) -> str | None:
         """As the JSON backend: a scoped CAS under the scope's lock."""
         if fields.get("outcome") not in FINAL_OUTCOMES:
             raise ValueError("finish a refresh with a final outcome")
         with connect() as conn, conn.cursor() as cur:
             self._lock_scope(cur, receipt.tenant_id, receipt.project_id, receipt.generation)
-            if if_holds_at is not None and not self._holds(cur, receipt, if_holds_at):
+            if if_holds_at is not None and not self._holds(cur, receipt, at(if_holds_at)):
                 fields = {**fields, "outcome": "superseded", "reason_code": "lease_lost"}
             return str(fields["outcome"]) if self._close(cur, receipt, fields) else None
 
@@ -376,7 +383,7 @@ class PostgresRefreshMixin:
         *,
         expected_current_id: str | None,
         recheck: Recheck,
-        now: datetime,
+        now: datetime | Clock,
         receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]:
         """One transaction: fence (CAS on the claim), re-check in the same
@@ -387,15 +394,16 @@ class PostgresRefreshMixin:
         b = baseline
         with connect() as conn, conn.cursor() as cur:
             self._lock_scope(cur, b.tenant_id, b.project_id, b.generation)
+            t = at(now)  # the clock is read under the lock (K-2 CAS time)
 
             def close(outcome: str, code: str | None, **extra: Any) -> None:
                 self._close(
                     cur, receipt,
                     {**_source_fields(receipt_fields), "outcome": outcome,
-                     "reason_code": code, "finished_at": now, **extra},
+                     "reason_code": code, "finished_at": t, **extra},
                 )  # fmt: skip
 
-            if not self._holds(cur, receipt, now):
+            if not self._holds(cur, receipt, t):
                 close("superseded", "lease_lost")
                 return "superseded", "lease_lost", None
             problem = recheck(cur)

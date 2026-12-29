@@ -263,7 +263,7 @@ def refresh(
             try:
                 recorded = store.finish_refresh(
                     claim, outcome=outcome, reason_code=code, message=msg or None,
-                    finished_at=now(), if_holds_at=now() if outcome == "unchanged" else None,
+                    finished_at=now(), if_holds_at=now if outcome == "unchanged" else None,
                     **fields,
                 )  # fmt: skip
             except Exception:  # noqa: BLE001 - the result is still reported
@@ -271,6 +271,13 @@ def refresh(
             if outcome == "unchanged" and recorded == "superseded":
                 return RefreshResult(
                     "superseded", "lease_lost", "another refresh took this project over",
+                    receipt_id=receipt_id,
+                )  # fmt: skip
+            if outcome == "unchanged" and recorded != "unchanged":
+                # Freshness is claimed only once it is stored.
+                return RefreshResult(
+                    "failed", "storage",
+                    "the unchanged receipt was not stored; it may still read in flight",
                     receipt_id=receipt_id,
                 )  # fmt: skip
         return RefreshResult(outcome, code, msg, receipt_id=receipt_id, **kw)
@@ -360,7 +367,7 @@ def refresh(
 
         outcome, code, written = store.commit_refresh(
             claim, baseline, facts, scores, expected_current_id=expected_current_id,
-            recheck=inside, receipt_fields=fields, now=now(),
+            recheck=inside, receipt_fields=fields, now=now,
         )  # fmt: skip
         return RefreshResult(
             outcome,  # type: ignore[arg-type]
