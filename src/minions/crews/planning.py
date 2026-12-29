@@ -17,10 +17,10 @@ from __future__ import annotations
 import json
 import logging
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -46,6 +46,14 @@ from minions.direction.planning import (
 from minions.direction.planning import (
     enforce_milestones,
     milestone_violations,
+)
+from minions.intelligence.cohort import enabled as cohort_enabled
+from minions.intelligence.planning import (
+    KnowledgeContext,
+    knowledge_section,
+    local_scope_check,
+    presentable,
+    stamp_knowledge,
 )
 from minions.kpis.steering import KpiStatus, kpi_context_block, kpi_violations
 from minions.models.decision import Decision, DecisionType
@@ -232,6 +240,10 @@ def run_planning_crew(
     learning_note: str = "",
     feedback: Sequence[FeedbackItem] | None = None,
     close_evidence: CloseEvidence | None = None,
+    knowledge: KnowledgeContext | None = None,
+    knowledge_state: str = "disabled",
+    knowledge_check: Callable[[KnowledgeContext], str | None] | None = None,
+    knowledge_refresh: dict[str, Any] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -295,6 +307,30 @@ def run_planning_crew(
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
     direction_note += architecture_note
+    # company-knowledge K-3: the pinned baseline, re-checked against the
+    # project being planned right now, in its own section (cohort only; a
+    # project outside the cohort sees no change). Citations are recorded,
+    # never required.
+    if knowledge is not None:
+        # Identity, cohort and switch, and the repo's installation grant,
+        # checked just before the section is assembled; anything missing
+        # or unverifiable shows no knowledge and planning goes on.
+        refused = local_scope_check(knowledge, manifest)  # whatever the callback says
+        if refused is None:
+            try:
+                refused = (
+                    knowledge_check(knowledge) if knowledge_check is not None else "unverified"
+                )
+            except Exception:  # noqa: BLE001 - an unverifiable context is not shown
+                refused = "unverified"
+        if refused is None and not cohort_enabled(knowledge.tenant_id, knowledge.project_id)[0]:
+            refused = "disabled"
+        if refused is not None:
+            logger.warning("knowledge context refused for %s: %s", manifest.name, refused)
+            knowledge, knowledge_state = None, f"context_refused:{refused}"
+        else:
+            knowledge = presentable(knowledge)  # the exact set shown and citable
+            direction_note += knowledge_section(knowledge)
     # delivery-floor-owner-feedback D7: KPI targets steer the plan — the
     # crew sees current vs target, and the plan rule below requires an
     # item naming each off-target KPI.
@@ -368,6 +404,9 @@ def run_planning_crew(
             )
             dry.structured_plan = stamp_feedback(dry.structured_plan, feedback_items)
             dry.structured_plan = stamp_floor(dry.structured_plan, close_evidence)
+            dry.structured_plan = stamp_knowledge(
+                dry.structured_plan, knowledge, knowledge_state, knowledge_refresh
+            )
         return dry
 
     if api_key is None:
@@ -553,6 +592,9 @@ def run_planning_crew(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
     structured_plan = stamp_floor(structured_plan, close_evidence)
+    structured_plan = stamp_knowledge(
+        structured_plan, knowledge, knowledge_state, knowledge_refresh
+    )
     if structured_plan.total_items() == 0:
         raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
     if milestone_notes:

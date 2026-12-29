@@ -86,6 +86,25 @@ class CloseEvidence:
     # predecessor with a floor_response and no addresses_floor order —
     # i.e. the response-counts-as-green token (D16) is already spent.
     prior_response_only: bool = False
+    # The terminal close receipt's id this evidence binds to (D-C1 /
+    # D-D4): floor and lead evidence must name the SAME receipt id; a
+    # lead record linked to a different revision is not evidence.
+    terminal_receipt_id: str | None = None
+    # The lead snapshot activity id (run id) this evidence's lead
+    # record actually is (PR-D3 (a)): the planning-release readers
+    # require this matched lead snapshot id, not a callback success.
+    lead_snapshot_id: str | None = None
+    # PRs credited to THIS sprint by late-merge fulfillments (PR-D3
+    # (b)): merges that landed after the terminal close, appended as
+    # fulfillment records on the original decision. PR-D3b (iii):
+    # these are the SHA-verified ones only, and they are recorded as
+    # delivered late (see below) — the at-close floor counts and the
+    # terminal receipt do NOT include them.
+    fulfilled_prs: tuple[int, ...] = ()
+    # PR-D3b (iii): the same late merges as their own evidence field —
+    # delivered, but LATE. The sprint's floor verdict and counts are
+    # the at-close ones; a late merge never flips below_floor to met.
+    delivered_late: tuple[int, ...] = ()
 
     @property
     def verdict(self) -> str | None:
@@ -286,6 +305,13 @@ def close_evidence_block(evidence: CloseEvidence | None) -> str:
         + (evidence.sprint_review if evidence.sprint_review else "no sprint_review ask on record")
         + "."
     )
+    if evidence.fulfilled_prs:
+        lines.append(
+            "- Late merges credited to this sprint by fulfillment: "
+            + ", ".join(f"PR #{n}" for n in evidence.fulfilled_prs)
+            + " (merged after the terminal close; recorded as delivered late "
+            "on this sprint, not the next — the at-close verdict stands)."
+        )
     if evidence.close_assessment:
         lines.append(f"- Lead close assessment: {evidence.close_assessment}")
     if evidence.needs_answer:
@@ -336,6 +362,32 @@ def _snapshot_extra(entry: ActivityEntry | None) -> dict[str, Any]:
     return entry.extra or {}
 
 
+def _credit_fulfillments(
+    floor: FloorResult, fulfillments: Sequence[Any]
+) -> tuple[FloorResult, tuple[int, ...]]:
+    """Record late-merge fulfillments on the ORIGINAL sprint's
+    evidence (PR-D3 (b), PR-D3b (iii)).
+
+    A fulfillment is credited as DELIVERED LATE only when it carries
+    the merge SHA and the head at merge read back from GitHub; one
+    lacking either stays an unverified candidate and is skipped. The
+    floor itself is returned UNCHANGED: a late merge does not erase
+    the original miss (Sidd's rule) — the at-close counts and verdict
+    stand, and the late delivery is reported in its own field
+    (``CloseEvidence.delivered_late``), never by flipping a
+    below-floor verdict to ``met``. The terminal receipt is immutable
+    either way."""
+    credited: list[int] = []
+    for f in fulfillments:
+        pr = getattr(f, "pr_number", None)
+        if not isinstance(pr, int) or pr in credited or pr in floor.merged_prs:
+            continue
+        if not getattr(f, "merge_sha", None) or not getattr(f, "head_at_merge", None):
+            continue  # unverified candidate: no SHA/head read back
+        credited.append(pr)
+    return floor, tuple(credited)
+
+
 def evidence_from_records(
     *,
     decision: Decision,
@@ -344,12 +396,21 @@ def evidence_from_records(
     questions: Sequence[QuestionRecord] = (),
     kpi_deltas: Sequence[dict[str, Any]] = (),
     prior_response_only: bool = False,
+    fulfillments: Sequence[Any] = (),
 ) -> CloseEvidence | None:
     """One sprint's close evidence from its records. None when the
-    sprint has no readable floor record (nothing to consume)."""
+    sprint has no readable floor record (nothing to consume).
+
+    ``fulfillments`` are the sprint's late-merge fulfillment records
+    (PR-D3 (b)): the predecessor value check READs them here, so a
+    late merge is recorded on this original decision — never the
+    sprint that happened to be running when the merge landed. PR-D3b
+    (iii): only SHA-verified fulfillments count, and they land in
+    ``delivered_late`` — the at-close floor verdict stands."""
     floor = floor_result_from_entry(floor_entry) if floor_entry is not None else None
     if floor is None:
         return None
+    floor, fulfilled_prs = _credit_fulfillments(floor, fulfillments)
     snapshots = [
         e for e in lead_entries if (e.extra or {}).get("section", "snapshot") == "snapshot"
     ]
@@ -360,10 +421,25 @@ def evidence_from_records(
         if isinstance(lead_deltas, list) and lead_deltas
         else tuple(dict(d) for d in kpi_deltas)
     )
+    receipt_id = (floor_entry.extra or {}).get("terminal_receipt_id") or extra.get(
+        "terminal_receipt_id"
+    )
     review = extra.get("sprint_review")
     if not isinstance(review, str) or not review:
         review = sprint_review_state(decision=decision, questions=list(questions))
     assessment = extra.get("close_assessment")
+    if fulfilled_prs:
+        # The lead record's learning facts may still say an order
+        # "ended as review" for a PR that later merged: the evidence
+        # names the correction explicitly instead of repeating it.
+        note = (
+            "Late-merge fulfillment: PR "
+            + ", PR ".join(f"#{n}" for n in fulfilled_prs)
+            + " merged after this sprint's close and is recorded on "
+            "this sprint as delivered late (its at-close learning fact "
+            "is superseded); the at-close floor verdict stands."
+        )
+        assessment = f"{assessment} {note}" if assessment else note
     return CloseEvidence(
         sprint_number=decision.sprint_number,
         decision_id=str(decision.id),
@@ -372,6 +448,10 @@ def evidence_from_records(
         sprint_review=review,
         close_assessment=assessment if isinstance(assessment, str) and assessment else None,
         prior_response_only=prior_response_only,
+        terminal_receipt_id=receipt_id if isinstance(receipt_id, str) else None,
+        lead_snapshot_id=(snapshots[-1].run_id if snapshots else None),
+        fulfilled_prs=fulfilled_prs,
+        delivered_late=fulfilled_prs,
     )
 
 
@@ -402,6 +482,7 @@ def latest_close_evidence(
     current_sprint_number: int | None = None,
     project: str | None = None,
     tenant_id: str | None = None,
+    fulfillments_for: Callable[[Decision], Sequence[Any]] | None = None,
 ) -> CloseEvidence | None:
     """The prior sprint's close evidence for the sprint being planned.
 
@@ -454,6 +535,7 @@ def latest_close_evidence(
         questions=questions,
         kpi_deltas=kpi_deltas_for(prior) if kpi_deltas_for is not None else (),
         prior_response_only=prior_response_only,
+        fulfillments=fulfillments_for(prior) if fulfillments_for is not None else (),
     )
 
 
@@ -467,6 +549,7 @@ def close_evidence_for(
     current_sprint_number: int | None = None,
     project: str | None = None,
     tenant_id: str | None = None,
+    fulfillments_for: Callable[[Decision], Sequence[Any]] | None = None,
 ) -> CloseEvidence | None:
     """``latest_close_evidence`` that never raises: planning goes ahead
     without the value check when the records can't be read, like the
@@ -481,6 +564,7 @@ def close_evidence_for(
             current_sprint_number=current_sprint_number,
             project=project,
             tenant_id=tenant_id,
+            fulfillments_for=fulfillments_for,
         )
     except Exception:  # noqa: BLE001
         logger.warning("could not read close evidence for %s", project, exc_info=True)

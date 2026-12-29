@@ -371,6 +371,105 @@ def test_gate_stands_for_a_prose_merge_without_a_typed_action() -> None:
     assert r.outcome == "escalated" and r.reason == GATE_REASON
 
 
+def test_unbound_question_typed_merge_proposal_escalates_despite_live_consent() -> None:
+    # D-A5 (Amendment 1 / A1): a question with NO PR facts (no
+    # related_pr_*, no pr: blocks, kind not merge_pr) cannot be bound
+    # by the proposal itself — a typed pr_action="merge" plus live
+    # saved consent still escalates with the owner-action stop, is
+    # never DECIDED, and _permit_allows_merge is False. The legacy
+    # proposal-fallback helper is gone, so no caller can reintroduce
+    # model self-binding.
+    assert not hasattr(jm, "is_pr_bound")
+    q = _q()
+    assert q.related_pr_url is None and q.related_pr_repo is None
+    assert q.related_pr_number is None and not (q.blocks or "").startswith("pr:")
+    assert q.kind != "merge_pr"
+    assert jm.is_pr_bound_facts(q) is False
+    prop = jm.Proposal(decision="Merge the PR as it is.", pr_action="merge")
+    assert prop.pr_action == "merge"
+    assert jm._permit_allows_merge(lambda _q: _consent_settings(), q, prop, "low") is False
+    seats = Seats(**{
+        PO: [proposal("Merge the PR as it is.", risk="low", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, q, settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
+def test_typed_merge_with_neutral_prose_needs_the_permit_on_an_unbound_question() -> None:
+    # PR-A3 (Dot's re-probe): the typed action is the authority surface.
+    # Neutral prose ("send this back through the review path") + typed
+    # merge on an UNBOUND question with no settings at all escalates at
+    # decision — the prose regex is not the boundary.
+    seats = Seats(**{
+        PO: [proposal("Send this back through the review path.", risk="low", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _q())
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
+def test_typed_merge_with_neutral_prose_needs_live_consent_on_a_bound_question() -> None:
+    # PR-A3: bound question, consent revoked — neutral prose does not
+    # carry the typed merge past the permit at decision time.
+    seats = Seats(**{
+        PO: [proposal("Send this back through the review path.", risk="low", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings(consent=False))
+    assert r.outcome == "escalated" and r.reason == GATE_REASON
+
+
+def test_typed_merge_with_neutral_prose_decides_under_the_permit() -> None:
+    # PR-A3 happy path: bound + covering consent, typed merge only —
+    # decides exactly as the prose-merge path did, no extra calls.
+    seats = Seats(**{
+        PO: [proposal("Send this back through the review path.", risk="low", pr_action="merge")],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "decided" and seats.calls == [PO, DA, JUDGE]
+
+
+def test_authorize_a_sprint_proposal_with_typed_merge_is_owner_only() -> None:
+    # PR-A3: "Authorize the next sprint proposal so work can start" is
+    # approval-kind intent — owner-only always, even with a typed merge
+    # action and live consent on a bound question.
+    seats = Seats(**{
+        PO: [proposal(
+            "Authorize the next sprint proposal so work can start.",
+            risk="low", pr_action="merge",
+        )],
+        DA: [challenge()], JUDGE: [ruling("low")],
+    })  # fmt: skip
+    r = meet(seats, _pr_q(), settings_for=lambda _q: _consent_settings())
+    assert r.outcome == "escalated"
+    assert r.reason == "the decision would approve something; only the owner may"
+
+
+def test_cto_typed_merge_consults_the_permit_at_the_meetings_final_judged_risk() -> None:
+    # PR-A3: the CTO consult uses the meeting's final judged risk, not
+    # merely the floor (q.risk). The meeting was judged high; the floor
+    # is low and crew_low_medium would pass at low — the typed merge
+    # still escalates, and the step is never re-judged.
+    from minions.questions.judgment import hold_cto
+
+    meeting = jm.MeetingResult("escalated", "judged high", "high", "rubric")
+    cto = json.dumps(
+        {
+            "step": "Send this back through the review path.",
+            "rationale": "it is green",
+            "pr_action": "merge",
+        }
+    )
+    seats = Seats(**{CTO: [cto]})
+    r = hold_cto(
+        _pr_q(), meeting, state="", call=seats, worst_case_usd=lambda _s: 0.05,
+        floor="low", settings_for=lambda _q: _consent_settings(),
+    )  # fmt: skip
+    assert r.outcome == "escalated" and JUDGE not in seats.calls
+
+
 def test_cto_step_approving_a_sprint_is_owner_only() -> None:
     from minions.questions.judgment import hold_cto
 

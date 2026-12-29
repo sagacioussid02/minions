@@ -154,6 +154,12 @@ def chain_events(record: EngineerRunRecord) -> list[tuple[str, str, str]]:
                 "a conflict the crew could not resolve went to the owner",
             )
         )
+    handoff = record.owner_action_handoff
+    if handoff:
+        why = str(handoff.get("reason") or "left for you")
+        out.append(
+            (f"owner_action:{handoff.get('action')}", "handoff", f"left for the owner: {why}")
+        )
     if record.owner_must_merge:
         reason = record.merge_blocked_reason or "the settings leave it to the owner"
         out.append((f"handoff:{reason}", "handoff", f"left for the owner: {reason}"))
