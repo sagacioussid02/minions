@@ -1,33 +1,39 @@
 """What a new approval does to work already done (throughput-value T-2, #751).
 
-Dot's gate on #773 (item 4): when a plan is approved again, the work of the
-earlier approval is reconciled before anything new is authorized, and its
-evidence is carried forward only by explicit lineage, never re-derived:
+Dot's gate on #773 (item 4), tightened by Dot on #786 round 1: when a plan is
+approved again, the work of earlier approvals is reconciled before anything
+new is authorized, and evidence carries forward only by explicit lineage.
+This helper is fail-closed:
 
-- an order whose slot (the same plan position, so the same order id) holds
-  the same approved content is the **same lineage**: its PR, attempts and
-  holds carry to the new approval, and it never gets a second
-  ``initial_open``;
-- an order whose slot holds **changed** content is a new identity. Any live,
-  uncertain or opened work of the old content in that slot must be
-  reconciled before the replacement may open;
-- an order that left the plan is withdrawn, after reconciling any live or
-  opened work;
-- a new approval never revives anything by itself: the earlier epoch's
-  in-flight work is reconciled first, and consent is the new epoch, never a
-  matching hash (no resurrection after revoke and re-approve).
+- **Only a brand-new slot is admissible now.** Every other order needs a
+  reconcile step or the owner's answer before any paid start;
+  ``admissible_now`` is true only for ``admit`` (and for ``replace``, a new
+  identity in a slot whose old work is provably closed with no PR).
+- **A PR is terminal proof, whatever the disposition says.** Any prior order
+  of the same lineage with an opened PR (``opened_pr``) means no new
+  ``initial_open`` ever, even after reconciling. A repair of that PR is a
+  separate, legitimate purpose and not decided here.
+- A hold (``held_owner``, ``owner_action_required``) is carried and is never
+  authorization to pay or reopen the same content.
+- Changed content in a slot whose old work is live, uncertain, or has any PR
+  evidence is reconciled first, never replaced from its state alone.
+- Unknown states, malformed epochs, PR evidence for another repo, a plan
+  with duplicate orders or a plan revision that does not match its orders,
+  and records from another scope are all refused.
 
-Pure: the caller reads the prior orders' states from their receipts under
-the same lock that records the new approval. Nothing calls this yet.
+Pure. The future claim reads every durable prior receipt under the same lock
+that admits; this helper cannot itself prove a transactional reconcile.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
+from uuid import UUID
 
-from minions.orders.identity import FrozenPlan, OrderIdentity
+from minions.orders.identity import FrozenPlan, OrderIdentity, approved_revision
 
 PriorState = Literal[
     "admitted",
@@ -41,28 +47,52 @@ PriorState = Literal[
     "owner_action_required",
     "closed",
 ]
+STATES: frozenset[str] = frozenset(get_args(PriorState))
 #: Work that may be running or may have charged without a recorded result.
-#: It is reconciled before anything else is authorized in its slot.
 LIVE: frozenset[str] = frozenset({"admitted", "attempting", "retryable", "uncertain", "machinery"})
-#: A PR exists for it: never opened twice, reconciled before replaced.
-OPENED: frozenset[str] = frozenset({"pr_opened", "fulfilled"})
-#: Waiting on the owner: an independent hold, never overwritten.
+#: Waiting on the owner: an independent hold, never overwritten or paid past.
 HELD: frozenset[str] = frozenset({"held_owner", "owner_action_required"})
 
 Action = Literal["admit", "carry", "reconcile_first", "replace", "reconcile_then_replace"]
 Withdrawal = Literal["withdraw", "reconcile_then_withdraw"]
 
+_PR = re.compile(r"^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?/[a-z0-9._-]+)#([1-9][0-9]*)$")
+_ATTEMPT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
 
 @dataclass(frozen=True)
 class PriorOrder:
-    """One order of an earlier approval and where its work stands."""
+    """One order of an earlier approval and where its work stands.
+
+    ``opened_pr`` is the receipt-backed proof that an initial open happened
+    (``owner/repo#N``), kept apart from the state, which can change."""
 
     identity: OrderIdentity
     #: The approval epoch the work ran under.
     epoch: str
     state: PriorState
-    #: Receipt references (``attempt:<id>``, ``owner/repo#12``) to carry.
-    evidence: tuple[str, ...] = ()
+    opened_pr: str | None = None
+    attempts: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.state not in STATES:
+            raise ValueError(f"unknown prior state {self.state!r}")
+        try:
+            canonical = str(UUID(self.epoch))
+        except (TypeError, ValueError, AttributeError) as e:
+            raise ValueError("a prior order needs the UUID epoch it ran under") from e
+        if canonical != self.epoch:
+            raise ValueError("epoch must be a canonical UUID")
+        if self.opened_pr is not None:
+            m = _PR.fullmatch(self.opened_pr)
+            if m is None or m.group(1) != self.identity.repo:
+                raise ValueError("PR evidence must be owner/repo#N for this order's repo")
+        if self.state in {"pr_opened", "fulfilled"} and self.opened_pr is None:
+            raise ValueError(f"a {self.state} order needs its PR evidence")
+        if len(set(self.attempts)) != len(self.attempts) or not all(
+            isinstance(a, str) and _ATTEMPT.fullmatch(a) for a in self.attempts
+        ):
+            raise ValueError("attempt ids must be distinct plain ids")
 
 
 @dataclass(frozen=True)
@@ -71,12 +101,15 @@ class OrderPlan:
 
     order: OrderIdentity
     action: Action
+    #: True only when a paid initial open may start now, with nothing to reconcile.
+    admissible_now: bool
+    #: Whether an initial open may ever start for this identity once the
+    #: blockers are reconciled: false as soon as any PR exists for it.
+    initial_open_after_reconcile: bool
     #: The prior work of the same lineage whose evidence carries forward.
     carried: tuple[PriorOrder, ...] = ()
     #: The prior work in the same slot to reconcile before this proceeds.
     blocked_by: tuple[PriorOrder, ...] = ()
-    #: False once the slot already has a PR for this content.
-    may_open: bool = True
 
 
 @dataclass(frozen=True)
@@ -90,17 +123,34 @@ def _scope(o: OrderIdentity) -> tuple[str, str, int, str, str]:
     return (o.tenant_id, o.project_id, o.generation, o.repo, o.decision_id)
 
 
-def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
-    """How a newly approved plan relates to the earlier approvals' work.
-
-    Every prior order must belong to the plan's own tenant, project,
-    generation, repo and decision: a record from anywhere else proves
-    nothing here and is refused, never matched by name (Dot, #765)."""
+def _check_plan(plan: FrozenPlan) -> tuple[str, str, int, str, str]:
+    """A complete, consistent plan: one scope, unique orders, and a plan
+    revision recomputed from exactly its orders."""
     if not plan.orders:
         raise ValueError("a plan with no orders has nothing to reconcile")
     scope = _scope(plan.orders[0])
-    if any(_scope(o) != scope for o in plan.orders):
-        raise ValueError("a plan's orders must share one scope")
+    revisions: dict[str, str] = {}
+    for o in plan.orders:
+        if _scope(o) != scope:
+            raise ValueError("a plan's orders must share one scope")
+        if o.approved_revision != plan.approved_revision:
+            raise ValueError("an order frozen under another plan revision")
+        if o.order_id in revisions:
+            raise ValueError(f"order {o.order_id} appears twice")
+        revisions[o.order_id] = o.order_revision
+    if approved_revision(scope[4], revisions) != plan.approved_revision:
+        raise ValueError("the plan revision does not match its orders")
+    return scope
+
+
+def _busy(p: PriorOrder) -> bool:
+    """Old work that must be reconciled before its slot changes hands."""
+    return p.state in LIVE or p.opened_pr is not None
+
+
+def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
+    """How a newly approved plan relates to the earlier approvals' work."""
+    scope = _check_plan(plan)
     by_slot: dict[str, list[PriorOrder]] = {}
     for p in prior:
         if _scope(p.identity) != scope:
@@ -108,8 +158,6 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
                 f"prior order {p.identity.order_id} is from another tenant, project, "
                 "generation, repo or decision"
             )
-        if not p.epoch:
-            raise ValueError("prior work needs the epoch it ran under")
         by_slot.setdefault(p.identity.order_id, []).append(p)
 
     out: list[OrderPlan] = []
@@ -117,32 +165,32 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
         slot = by_slot.get(order.order_id, [])
         same = tuple(p for p in slot if p.identity.same_order(order))
         other = tuple(p for p in slot if not p.identity.same_order(order))
-        # Old content in the same slot that may still act or already has a PR.
-        stale = tuple(p for p in other if p.state in LIVE or p.state in OPENED)
-        live_same = tuple(p for p in same if p.state in LIVE)
-        has_pr = any(p.state in OPENED for p in same)
+        stale = tuple(p for p in other if _busy(p))
+        opened = any(p.opened_pr is not None for p in same)
         if not slot:
-            out.append(OrderPlan(order=order, action="admit"))
+            out.append(OrderPlan(order, "admit", True, True))
         elif same:
-            if live_same or stale:
-                action: Action = "reconcile_first"
-            else:
-                action = "carry"
+            blockers = tuple(p for p in same if p.state in LIVE) + stale
+            held = any(p.state in HELD for p in same)
+            # Same content again: never admissible now. A clean carry still
+            # needs the claim to confirm the carried evidence; a hold stays
+            # the owner's; live work is reconciled first.
             out.append(
                 OrderPlan(
-                    order=order,
-                    action=action,
+                    order,
+                    "reconcile_first" if blockers or not (opened or held) else "carry",
+                    False,
+                    not opened,
                     carried=same,
-                    blocked_by=live_same + stale,
-                    may_open=not has_pr,
+                    blocked_by=blockers,
                 )
             )
         elif stale:
-            out.append(OrderPlan(order=order, action="reconcile_then_replace", blocked_by=stale))
+            out.append(OrderPlan(order, "reconcile_then_replace", False, True, blocked_by=stale))
         else:
-            # Old content that is closed or waiting on the owner: a new
-            # approved revision is a new identity and reopens the slot.
-            out.append(OrderPlan(order=order, action="replace"))
+            # Old content that is provably closed or held with no PR and no
+            # live attempt: a new approved revision is a new identity.
+            out.append(OrderPlan(order, "replace", True, True))
 
     kept = {o.order_id for o in plan.orders}
     withdrawn: list[tuple[PriorOrder, Withdrawal]] = []
@@ -150,6 +198,5 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
         if slot_id in kept:
             continue
         for p in items:
-            busy = p.state in LIVE or p.state in OPENED
-            withdrawn.append((p, "reconcile_then_withdraw" if busy else "withdraw"))
+            withdrawn.append((p, "reconcile_then_withdraw" if _busy(p) else "withdraw"))
     return Reconciliation(orders=tuple(out), withdrawn=tuple(withdrawn))

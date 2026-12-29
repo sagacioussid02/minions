@@ -1,11 +1,14 @@
 """Postgres approved plan store (migration ``0073_order_plan_approvals.sql``).
 
-Append-only, under the tenant's RLS. ``record`` runs in one transaction that
-first takes a transaction-scoped advisory lock on the (tenant, decision), so
-two concurrent approvals of one decision are numbered in order and never
-share a number, and the record is written whole or not at all. When no
-``tenant_scope`` is active the store enters one for the tenant it reads or
-writes; an active scope for another tenant is refused, never replaced.
+Append-only, under the tenant's RLS. ``record`` and ``revoke`` run in one
+transaction that first takes a transaction-scoped advisory lock on the
+(tenant, decision): approvals and revocations of one decision are
+serialized, numbered in order, and written whole or not at all. Every read
+loads the decision's approvals and revocations in one snapshot, checks that
+each row's columns equal its stored record, and verifies the whole chain
+(``approval_store.verify_chain``) before answering. When no ``tenant_scope``
+is active the store enters one for the tenant it reads or writes; an active
+scope for another tenant is refused, never replaced.
 """
 
 from __future__ import annotations
@@ -14,22 +17,31 @@ import contextlib
 from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
-from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect, tenant_scope
+from minions.models.sprint_plan import StructuredSprintPlan
 from minions.orders.approval_store import (
     ApprovalRecord,
+    ChainError,
     RecordResult,
     Revocation,
+    _uuid,
+    check_revocation,
     check_scope,
-    check_source,
-    idempotency_key,
-    new_record,
+    current_of,
+    next_record,
     scoped_tenant,
+    verify_chain,
 )
-from minions.orders.materialize import ApprovalScope, MaterializedPlan
+from minions.orders.materialize import ApprovalScope
+
+_APPROVAL_COLS = (
+    "tenant_id, decision_id, sequence, epoch, approval_event_id, supersedes, project_id, "
+    "generation, repo, source_revision, approved_revision, approved_at, approved_by, "
+    "idempotency_key, record"
+)
 
 
 @contextlib.contextmanager
@@ -42,105 +54,106 @@ def _as_tenant(tenant_id: str) -> Iterator[None]:
         yield
 
 
-def _history(cur: Any, tenant: str, decision: str) -> list[ApprovalRecord]:
+def _lock(cur: Any, tenant: str, decision: str) -> None:
     cur.execute(
-        "SELECT record FROM order_plan_approvals WHERE tenant_id = %s AND decision_id = %s "
-        "ORDER BY sequence",
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"order_plan_approvals:{tenant}:{decision}",),
+    )
+
+
+def _columns_of(rec: ApprovalRecord) -> tuple[Any, ...]:
+    s = rec.scope
+    return (
+        s.tenant_id, s.decision_id, rec.sequence, rec.epoch, rec.approval_event_id,
+        rec.supersedes, s.project_id, s.generation, s.repo, rec.source_revision,
+        rec.approved_revision, rec.approved_at, rec.approved_by, rec.idempotency_key,
+    )  # fmt: skip
+
+
+def _load(cur: Any, tenant: str, decision: str) -> tuple[list[ApprovalRecord], list[Revocation]]:
+    cur.execute(
+        f"SELECT {_APPROVAL_COLS} FROM order_plan_approvals "
+        "WHERE tenant_id = %s AND decision_id = %s ORDER BY sequence",
         (tenant, decision),
     )
-    return [ApprovalRecord.model_validate(r[0]) for r in cur.fetchall()]
+    records: list[ApprovalRecord] = []
+    for row in cur.fetchall():
+        rec = ApprovalRecord.model_validate(row[-1])
+        cols = tuple(str(v) if hasattr(v, "hex") else v for v in row[:-1])
+        if cols != tuple(str(v) if hasattr(v, "hex") else v for v in _columns_of(rec)):
+            raise ChainError("a stored approval's columns differ from its record")
+        records.append(rec)
+    cur.execute(
+        "SELECT tenant_id, epoch, revoked_at, revoked_by, reason FROM order_plan_revocations "
+        "WHERE tenant_id = %s AND decision_id = %s",
+        (tenant, decision),
+    )
+    revs = [
+        Revocation(tenant_id=r[0], epoch=r[1], revoked_at=r[2], revoked_by=r[3], reason=r[4])
+        for r in cur.fetchall()
+    ]
+    return verify_chain(records, revs), revs
 
 
 class PostgresApprovalStore:
     def record(
         self,
         scope: ApprovalScope,
-        plan: MaterializedPlan,
-        approved_plan: dict[str, Any],
+        plan: StructuredSprintPlan,
         *,
+        war_room_id: str | None,
+        approval_event_id: str,
         approved_at: datetime,
         approved_by: str,
     ) -> tuple[ApprovalRecord, RecordResult]:
-        check_source(plan, approved_plan)
-        key = idempotency_key(scope, plan.frozen.approved_revision, approved_at, approved_by)
         with _as_tenant(scope.tenant_id), connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"order_plan_approvals:{scope.tenant_id}:{scope.decision_id}",),
-            )
-            prior = _history(cur, scope.tenant_id, scope.decision_id)
-            for r in prior:
-                if r.idempotency_key == key:
-                    return r, "duplicate"
-            rec = new_record(
+            _lock(cur, scope.tenant_id, scope.decision_id)
+            chain, revs = _load(cur, scope.tenant_id, scope.decision_id)
+            rec, result = next_record(
+                chain,
+                revs,
                 scope,
                 plan,
-                approved_plan,
+                war_room_id=war_room_id,
+                approval_event_id=approval_event_id,
                 approved_at=approved_at,
                 approved_by=approved_by,
-                sequence=len(prior) + 1,
-                supersedes=prior[-1].epoch if prior else None,
             )
+            if result == "duplicate":
+                return rec, result
             cur.execute(
-                "INSERT INTO order_plan_approvals (tenant_id, decision_id, sequence, epoch, "
-                "supersedes, project_id, generation, repo, source_revision, approved_revision, "
-                "approved_at, approved_by, idempotency_key, record) VALUES "
-                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (
-                    scope.tenant_id, scope.decision_id, rec.sequence, rec.epoch, rec.supersedes,
-                    scope.project_id, scope.generation, scope.repo, rec.source_revision,
-                    rec.approved_revision, rec.approved_at, rec.approved_by, rec.idempotency_key,
-                    Jsonb(rec.model_dump(mode="json")),
-                ),
-            )  # fmt: skip
+                f"INSERT INTO order_plan_approvals ({_APPROVAL_COLS}) VALUES "
+                "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (*_columns_of(rec), Jsonb(rec.model_dump(mode="json"))),
+            )
             conn.commit()
             return rec, "written"
 
-    def revoke(self, revocation: Revocation) -> RecordResult:
-        import psycopg
-
+    def revoke(self, decision_id: str, revocation: Revocation) -> RecordResult:
         r = revocation
+        d = _uuid(decision_id)
         with _as_tenant(r.tenant_id), connect() as conn, conn.cursor() as cur:
-            try:
-                cur.execute(
-                    "INSERT INTO order_plan_revocations (tenant_id, epoch, revoked_at, "
-                    "revoked_by, reason) VALUES (%s, %s, %s, %s, %s) "
-                    "ON CONFLICT (tenant_id, epoch) DO NOTHING RETURNING epoch",
-                    (r.tenant_id, r.epoch, r.revoked_at, r.revoked_by, r.reason),
-                )
-            except psycopg.errors.ForeignKeyViolation as e:
-                raise ValueError("no such approval epoch for this tenant") from e
-            written = cur.fetchone() is not None
+            _lock(cur, r.tenant_id, d)
+            chain, revs = _load(cur, r.tenant_id, d)
+            dup = check_revocation(chain, revs, r)
+            if dup is not None:
+                return dup
+            cur.execute(
+                "INSERT INTO order_plan_revocations (tenant_id, decision_id, epoch, revoked_at, "
+                "revoked_by, reason) VALUES (%s, %s, %s, %s, %s, %s)",
+                (r.tenant_id, d, r.epoch, r.revoked_at, r.revoked_by, r.reason),
+            )
             conn.commit()
-            return "written" if written else "duplicate"
+            return "written"
 
     def history(self, tenant_id: str, decision_id: str) -> list[ApprovalRecord]:
-        t, d = str(UUID(str(tenant_id))), str(UUID(str(decision_id)))
-        with _as_tenant(t), connect() as conn, conn.cursor() as cur:
-            return _history(cur, t, d)
-
-    def revoked(self, tenant_id: str, epoch: str) -> bool:
-        t, e = str(UUID(str(tenant_id))), str(UUID(str(epoch)))
-        with _as_tenant(t), connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM order_plan_revocations WHERE tenant_id = %s AND epoch = %s",
-                (t, e),
-            )
-            return cur.fetchone() is not None
+        t, d = _uuid(tenant_id), _uuid(decision_id)
+        with _as_tenant(t), connect(snapshot=True) as conn, conn.cursor() as cur:
+            return _load(cur, t, d)[0]
 
     def current(self, tenant_id: str, decision_id: str) -> ApprovalRecord | None:
-        """The latest approval while it is not revoked, read in one snapshot."""
-        t, d = str(UUID(str(tenant_id))), str(UUID(str(decision_id)))
+        """The latest approval while it is not revoked, from one snapshot."""
+        t, d = _uuid(tenant_id), _uuid(decision_id)
         with _as_tenant(t), connect(snapshot=True) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT a.record, r.epoch IS NOT NULL FROM order_plan_approvals a "
-                "LEFT JOIN order_plan_revocations r "
-                "ON r.tenant_id = a.tenant_id AND r.epoch = a.epoch "
-                "WHERE a.tenant_id = %s AND a.decision_id = %s "
-                "ORDER BY a.sequence DESC LIMIT 1",
-                (t, d),
-            )
-            row = cur.fetchone()
-            if row is None or row[1]:
-                return None
-            return ApprovalRecord.model_validate(row[0])
+            chain, revs = _load(cur, t, d)
+            return current_of(chain, {v.epoch for v in revs})

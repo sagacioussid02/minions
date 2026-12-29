@@ -4,7 +4,8 @@ yet. Native Postgres coverage is in test_order_approvals_postgres.py."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+import json
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,16 +16,18 @@ from minions.db.connection import tenant_scope
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.orders.approval_store import (
+    ApprovalConflictError,
     ApprovalRecord,
     ApprovalStore,
+    ChainError,
     Revocation,
+    StaleApprovalError,
     TenantScopeError,
 )
-from minions.orders.identity import order_revision
+from minions.orders.identity import FrozenPlan, order_revision
 from minions.orders.lineage import PriorOrder, reconcile
 from minions.orders.materialize import (
     ApprovalScope,
-    approved_source,
     materialize,
     order_id_for,
 )
@@ -147,135 +150,219 @@ def test_a_plan_with_no_orders_and_bad_scopes_are_refused() -> None:
 
 # ---------- lineage ----------
 
+E1 = "aaaaaaaa-0000-4000-8000-000000000001"
 
-def prior(order, state: str, epoch: str = "e1", evidence: tuple[str, ...] = ()) -> PriorOrder:  # type: ignore[no-untyped-def]
-    return PriorOrder(identity=order, epoch=epoch, state=state, evidence=evidence)  # type: ignore[arg-type]
+
+def prior(order, state: str, *, epoch: str = E1, pr: str | None = None) -> PriorOrder:  # type: ignore[no-untyped-def]
+    return PriorOrder(identity=order, epoch=epoch, state=state, opened_pr=pr)  # type: ignore[arg-type]
+
+
+def slot(m, path: str):  # type: ignore[no-untyped-def]
+    return next(o for k, o in m.frozen.by_order().items() if m.paths[k] == path)
 
 
 def test_reapproval_with_a_sibling_added_carries_and_never_opens_twice() -> None:
     first = frozen(plan())
     again = frozen(plan(docs=[PlanItem(title="Readme")]))
     assert first.frozen.approved_revision != again.frozen.approved_revision
-    old = {first.paths[k]: o for k, o in first.frozen.by_order().items()}
     r = reconcile(
-        [prior(old["feature/0"], "pr_opened", evidence=("acme/tally#7",)),
-         prior(old["bug/0"], "held_owner")],
+        [prior(slot(first, "feature/0"), "pr_opened", pr="acme/tally#7"),
+         prior(slot(first, "bug/0"), "held_owner")],
         again.frozen,
     )  # fmt: skip
     by_path = {again.paths[p.order.order_id]: p for p in r.orders}
-    assert by_path["feature/0"].action == "carry" and by_path["feature/0"].may_open is False
-    assert by_path["feature/0"].carried[0].evidence == ("acme/tally#7",)
-    assert by_path["bug/0"].action == "carry"  # the hold carries, never cleared
-    assert by_path["docs/0"].action == "admit"
+    f = by_path["feature/0"]
+    assert (f.action, f.admissible_now, f.initial_open_after_reconcile) == ("carry", False, False)
+    assert f.carried[0].opened_pr == "acme/tally#7"
+    b = by_path["bug/0"]  # the hold carries; it is never authorization to pay
+    assert (b.action, b.admissible_now) == ("carry", False)
+    assert (by_path["docs/0"].action, by_path["docs/0"].admissible_now) == ("admit", True)
     assert r.withdrawn == ()
 
 
-def test_live_work_is_reconciled_before_anything_new_is_authorized() -> None:
+def test_a_pr_is_terminal_proof_whatever_the_state_says() -> None:
+    """Dot #786 r1: held/closed/owner-action with a PR must not reopen."""
     first, again = frozen(plan()), frozen(plan())
-    o = first.frozen.orders[0]
-    r = reconcile([prior(o, "uncertain")], again.frozen)
-    plan_for = {p.order.order_id: p for p in r.orders}[o.order_id]
-    assert plan_for.action == "reconcile_first" and plan_for.blocked_by[0].state == "uncertain"
+    o = slot(first, "feature/0")
+    for state in ("held_owner", "owner_action_required", "closed"):
+        got = reconcile([prior(o, state, pr="acme/tally#7")], again.frozen).orders
+        mine = next(p for p in got if p.order.order_id == o.order_id)
+        assert mine.admissible_now is False and mine.initial_open_after_reconcile is False, state
+
+
+def test_live_or_unexplained_work_is_never_admissible_now() -> None:
+    first, again = frozen(plan()), frozen(plan())
+    o = slot(first, "feature/0")
+    for state in ("uncertain", "attempting", "machinery", "closed"):
+        got = reconcile([prior(o, state)], again.frozen).orders
+        mine = next(p for p in got if p.order.order_id == o.order_id)
+        assert (mine.action, mine.admissible_now) == ("reconcile_first", False), state
+        assert mine.initial_open_after_reconcile is True  # no PR yet
 
 
 def test_changed_content_reconciles_the_old_slot_before_replacing() -> None:
     first = frozen(plan())
     changed = frozen(plan(bugs=[PlanItem(title="Off by two")]))
-    bug_old = next(o for k, o in first.frozen.by_order().items() if first.paths[k] == "bug/0")
-    for state, action in (("pr_opened", "reconcile_then_replace"), ("attempting", "reconcile_then_replace"),
-                          ("closed", "replace"), ("held_owner", "replace")):  # fmt: skip
-        r = reconcile([prior(bug_old, state)], changed.frozen)
-        got = {p.order.order_id: p for p in r.orders}[bug_old.order_id]
-        assert got.action == action, state
+    old = slot(first, "bug/0")
+    cases = [
+        (prior(old, "pr_opened", pr="acme/tally#9"), "reconcile_then_replace", False),
+        (prior(old, "attempting"), "reconcile_then_replace", False),
+        (prior(old, "held_owner", pr="acme/tally#9"), "reconcile_then_replace", False),
+        (prior(old, "closed", pr="acme/tally#9"), "reconcile_then_replace", False),
+        (prior(old, "closed"), "replace", True),
+        (prior(old, "held_owner"), "replace", True),
+    ]
+    for p, action, now in cases:
+        got = next(
+            x for x in reconcile([p], changed.frozen).orders if x.order.order_id == old.order_id
+        )
+        assert (got.action, got.admissible_now) == (action, now), p.state
         assert got.carried == ()  # old content's evidence never becomes the new order's
 
 
-def test_withdrawn_orders_and_foreign_records() -> None:
+def test_withdrawn_orders_foreign_records_and_bad_inputs_are_refused() -> None:
     first = frozen(plan())
     smaller = frozen(plan(bugs=[]))
-    bug_old = next(o for k, o in first.frozen.by_order().items() if first.paths[k] == "bug/0")
-    r = reconcile([prior(bug_old, "pr_opened")], smaller.frozen)
+    old = slot(first, "bug/0")
+    r = reconcile([prior(old, "pr_opened", pr="acme/tally#1")], smaller.frozen)
     assert [(p.identity.order_id, w) for p, w in r.withdrawn] == [
-        (bug_old.order_id, "reconcile_then_withdraw")
+        (old.order_id, "reconcile_then_withdraw")
     ]
-    r = reconcile([prior(bug_old, "closed")], smaller.frozen)
-    assert r.withdrawn[0][1] == "withdraw"
+    assert reconcile([prior(old, "closed")], smaller.frozen).withdrawn[0][1] == "withdraw"
     foreign = frozen(plan(), scope(generation=2)).frozen.orders[0]
     with pytest.raises(ValueError, match="another tenant"):
-        reconcile([prior(foreign, "pr_opened")], first.frozen)
-    with pytest.raises(ValueError, match="epoch"):
-        reconcile([prior(first.frozen.orders[0], "pr_opened", epoch="")], first.frozen)
+        reconcile([prior(foreign, "closed")], first.frozen)
+    o = first.frozen.orders[0]
+    for bad in (
+        lambda: prior(o, "bogus"),
+        lambda: prior(o, "closed", epoch="e1"),
+        lambda: prior(o, "closed", epoch=E1.upper()),
+        lambda: prior(o, "pr_opened"),  # an opened state needs its PR
+        lambda: prior(o, "closed", pr="other/repo#3"),
+        lambda: prior(o, "closed", pr="acme/tally#0"),
+        lambda: PriorOrder(identity=o, epoch=E1, state="closed", attempts=("a", "a")),
+    ):
+        with pytest.raises(ValueError):
+            bad()
+    dup = FrozenPlan(approved_revision=first.frozen.approved_revision,
+                     orders=(first.frozen.orders[0], first.frozen.orders[0]))  # fmt: skip
+    with pytest.raises(ValueError):
+        reconcile([], dup)
+    fake = FrozenPlan(approved_revision="f" * 64, orders=first.frozen.orders)
+    with pytest.raises(ValueError):
+        reconcile([], fake)
 
 
 # ---------- store (JSON) ----------
 
-
-def record(store: ApprovalStore, p: StructuredSprintPlan, at: datetime = NOW, by: str = "owner"):  # type: ignore[no-untyped-def]
-    m = frozen(p)
-    data, _ = approved_source(p)
-    return store.record(scope(), m, data, approved_at=at, approved_by=by)
+EV1, EV2, EV3 = (str(uuid4()) for _ in range(3))
 
 
-def test_record_is_idempotent_and_numbered(tmp_path: Path) -> None:
-    s = ApprovalStore(tmp_path / "a.json")
-    first, res = record(s, plan())
+def record(store: ApprovalStore, p: StructuredSprintPlan, *, event: str = EV1, at: datetime = NOW,
+           by: str = "owner", s: ApprovalScope | None = None, war_room_id: str | None = None):  # type: ignore[no-untyped-def]  # fmt: skip
+    return store.record(s or scope(), p, war_room_id=war_room_id, approval_event_id=event,
+                        approved_at=at, approved_by=by)  # fmt: skip
+
+
+def test_record_is_idempotent_by_event_and_numbered(tmp_path: Path) -> None:
+    st = ApprovalStore(tmp_path / "a.json")
+    first, res = record(st, plan())
     assert res == "written" and first.sequence == 1 and first.supersedes is None
-    again, res = record(s, plan())
+    # The same event at the same instant written in another offset: one event.
+    again, res = record(st, plan(), at=NOW.astimezone(timezone(timedelta(hours=-7))))
     assert res == "duplicate" and again.epoch == first.epoch
-    second, res = record(s, plan(bugs=[PlanItem(title="Off by two")]), NOW + timedelta(hours=1))
+    second, res = record(
+        st, plan(bugs=[PlanItem(title="Off by two")]), event=EV2, at=NOW + timedelta(hours=1)
+    )
     assert second.sequence == 2 and second.supersedes == first.epoch
-    assert s.current(T, scope().decision_id) == second
-    assert [r.sequence for r in s.history(T, scope().decision_id)] == [1, 2]
+    assert st.current(T, scope().decision_id) == second
+    assert [r.sequence for r in st.history(T, scope().decision_id)] == [1, 2]
 
 
-def test_revoked_latest_leaves_no_current_and_reapproval_is_a_new_epoch(tmp_path: Path) -> None:
-    s = ApprovalStore(tmp_path / "a.json")
-    first, _ = record(s, plan())
-    second, _ = record(s, plan(bugs=[]), NOW + timedelta(hours=1))
-    rev = Revocation(tenant_id=T, epoch=second.epoch, revoked_at=NOW + timedelta(hours=2),
+def test_one_event_with_other_content_or_scope_is_a_conflict(tmp_path: Path) -> None:
+    """Dot #786 r1 item 2."""
+    st = ApprovalStore(tmp_path / "a.json")
+    record(st, plan())
+    with pytest.raises(ApprovalConflictError):
+        record(st, plan(goal="another goal"))  # goal-only change, same event
+    with pytest.raises(ApprovalConflictError):
+        record(st, plan(), s=scope(project_id=OTHER))
+    with pytest.raises(ApprovalConflictError):
+        record(st, plan(), by="someone else")
+    with pytest.raises(ApprovalConflictError, match="another scope"):
+        record(st, plan(), event=EV2, at=NOW + timedelta(hours=1), s=scope(generation=2))
+    with pytest.raises(ApprovalConflictError, match="another scope"):
+        record(st, plan(), event=EV2, at=NOW + timedelta(hours=1), s=scope(repo="acme/other"))
+    assert len(st.history(T, scope().decision_id)) == 1
+
+
+def test_delayed_or_revoked_events_never_become_current(tmp_path: Path) -> None:
+    st = ApprovalStore(tmp_path / "a.json")
+    first, _ = record(st, plan(), event=EV1, at=NOW + timedelta(minutes=10))
+    rev = Revocation(tenant_id=T, epoch=first.epoch, revoked_at=NOW + timedelta(minutes=20),
                      revoked_by="owner", reason="wrong plan")  # fmt: skip
-    assert s.revoke(rev) == "written" and s.revoke(rev) == "duplicate"
-    assert s.current(T, scope().decision_id) is None  # the first is never resurrected
-    # The same content as the first, approved again: a new event, a new epoch.
-    third, res = record(s, plan(), NOW + timedelta(hours=3))
-    assert res == "written" and third.epoch not in {first.epoch, second.epoch}
+    assert st.revoke(scope().decision_id, rev) == "written"
+    assert st.revoke(scope().decision_id, rev) == "duplicate"
+    with pytest.raises(ApprovalConflictError):
+        st.revoke(scope().decision_id, rev.model_copy(update={"reason": "other"}))
+    # A delayed older event (t0) after the newer one was revoked: refused.
+    with pytest.raises(StaleApprovalError):
+        record(st, plan(), event=EV2, at=NOW)
+    # Replaying the revoked event is a duplicate, not new consent.
+    again, res = record(st, plan(), event=EV1, at=NOW + timedelta(minutes=10))
+    assert res == "duplicate" and st.current(T, scope().decision_id) is None
+    # An explicit later re-approval of the same content is a new epoch.
+    third, res = record(st, plan(), event=EV3, at=NOW + timedelta(minutes=30))
+    assert res == "written" and third.epoch != first.epoch
     assert third.approved_revision == first.approved_revision
-    assert s.current(T, scope().decision_id) == third
+    assert st.current(T, scope().decision_id) == third
     with pytest.raises(ValueError, match="no such approval"):
-        s.revoke(rev.model_copy(update={"epoch": str(uuid4())}))
+        st.revoke(scope().decision_id, rev.model_copy(update={"epoch": str(uuid4())}))
+    with pytest.raises(ValueError, match="before its approval"):
+        st.revoke(scope().decision_id, rev.model_copy(update={"epoch": third.epoch}))
 
 
-def test_store_refuses_mismatched_sources_and_other_tenants(tmp_path: Path) -> None:
-    s = ApprovalStore(tmp_path / "a.json")
-    m = frozen(plan())
-    wrong, _ = approved_source(plan(bugs=[]))
-    with pytest.raises(ValueError, match="does not match"):
-        s.record(scope(), m, wrong, approved_at=NOW, approved_by="owner")
+def test_store_refuses_naive_times_and_other_tenants(tmp_path: Path) -> None:
+    st = ApprovalStore(tmp_path / "a.json")
     with pytest.raises(ValueError, match="timezone"):
-        record(s, plan(), datetime(2026, 12, 29, 23, 0))
+        record(st, plan(), at=datetime(2026, 12, 29, 23, 0))
     with tenant_scope(OTHER), pytest.raises(TenantScopeError):
-        record(s, plan())
-    record(s, plan())
+        record(st, plan())
+    record(st, plan())
     with tenant_scope(OTHER), pytest.raises(TenantScopeError):
-        s.history(T, scope().decision_id)
+        st.history(T, scope().decision_id)
 
 
 def test_a_stored_record_is_checked_whole_on_read(tmp_path: Path) -> None:
-    s = ApprovalStore(tmp_path / "a.json")
-    rec, _ = record(s, plan())
+    """Dot #786 r1 items 1 and 3: tampered sources, orders, keys and links."""
+    st = ApprovalStore(tmp_path / "a.json")
+    rec, _ = record(st, plan())
     data = rec.model_dump(mode="json")
-    # A changed plan, a moved order and a foreign order are all refused.
-    bad_plan = {**data, "approved_plan": {**data["approved_plan"], "goal": "other"}}
-    with pytest.raises(ValueError, match="approved source"):
-        ApprovalRecord.model_validate(bad_plan)
-    paths = dict(data["paths"])
-    k1, k2 = list(paths)[:2]
-    paths[k1], paths[k2] = paths[k2], paths[k1]
-    with pytest.raises(ValueError, match="not the order"):
-        ApprovalRecord.model_validate({**data, "paths": paths})
-    orders = [dict(o) for o in data["orders"]]
-    orders[0]["generation"] = 2
-    with pytest.raises(ValueError, match="outside"):
-        ApprovalRecord.model_validate({**data, "orders": orders})
+    other = frozen(plan(bugs=[PlanItem(title="change credentials")]))
+    # Orders and positions of another plan under the approved source.
+    swapped = {**data, "orders": [o.model_dump() for o in other.frozen.orders],
+               "paths": other.paths, "approved_revision": other.frozen.approved_revision}  # fmt: skip
+    with pytest.raises(ValueError, match="approved source gives"):
+        ApprovalRecord.model_validate(swapped)
+    with pytest.raises(ValueError, match="source does not match"):
+        ApprovalRecord.model_validate({**data, "source": {**data["source"], "war_room_id": "w1"}})
+    with pytest.raises(ValueError, match="idempotency key"):
+        ApprovalRecord.model_validate({**data, "idempotency_key": "0" * 64})
     with pytest.raises(ValueError, match="supersedes"):
         ApprovalRecord.model_validate({**data, "sequence": 2})
+    # A chain whose link points nowhere does not verify on read.
+    second, _ = record(st, plan(bugs=[]), event=EV2, at=NOW + timedelta(hours=1))
+    raw = json.loads((tmp_path / "a.json").read_text())
+    raw["approvals"][1]["supersedes"] = str(uuid4())
+    (tmp_path / "a.json").write_text(json.dumps(raw))
+    with pytest.raises(ChainError):
+        st.current(T, scope().decision_id)
+
+
+def test_war_room_id_is_part_of_the_recorded_source(tmp_path: Path) -> None:
+    p = plan(features=[PlanItem(title="Fix outage", war_room_priority="P0")])
+    st = ApprovalStore(tmp_path / "a.json")
+    rec, _ = record(st, p, war_room_id="wr-1")
+    assert rec.source["war_room_id"] == "wr-1"
+    plain = frozen(p)
+    assert rec.approved_revision != plain.frozen.approved_revision  # war room id is content

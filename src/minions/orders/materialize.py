@@ -33,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from minions.crews.refinement import plan_entries, task_fields_for_item
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.models.task import Task
-from minions.orders.identity import FrozenPlan, freeze
+from minions.orders.identity import CONTENT_VERSION, FrozenPlan, freeze
 from minions.stage_receipts.model import canonical_id
 
 #: Fixed namespace for order ids, uuid5(NAMESPACE_URL, "minions/orders/v1").
@@ -95,9 +95,22 @@ class ApprovalScope(BaseModel):
         return out
 
 
-def source_revision_of(data: dict[str, Any]) -> str:
-    """The SHA-256 revision of an approved plan's canonical data."""
-    return _sha256({"v": SOURCE_VERSION, "plan": data})
+def source_envelope(plan_data: dict[str, Any], war_room_id: str | None) -> dict[str, Any]:
+    """Everything materialization reads, as recorded: the approved plan, the
+    war room id that becomes part of a war-room order's content, and the
+    versions of every derivation (Dot #786 item 1)."""
+    return {
+        "v": SOURCE_VERSION,
+        "order_id_v": ORDER_ID_VERSION,
+        "content_v": CONTENT_VERSION,
+        "war_room_id": war_room_id,
+        "plan": plan_data,
+    }
+
+
+def source_revision_of(envelope: dict[str, Any]) -> str:
+    """The SHA-256 revision of a recorded source envelope."""
+    return _sha256(envelope)
 
 
 def sha256_of(value: object) -> str:
@@ -105,10 +118,12 @@ def sha256_of(value: object) -> str:
     return _sha256(value)
 
 
-def approved_source(plan: StructuredSprintPlan) -> tuple[dict[str, Any], str]:
-    """The approved plan as canonical data, and its SHA-256 revision."""
-    data: dict[str, Any] = plan.model_dump(mode="json")
-    return data, source_revision_of(data)
+def approved_source(
+    plan: StructuredSprintPlan, war_room_id: str | None = None
+) -> tuple[dict[str, Any], str]:
+    """The approved source envelope as canonical data, and its revision."""
+    envelope = source_envelope(plan.model_dump(mode="json"), war_room_id)
+    return envelope, source_revision_of(envelope)
 
 
 def order_id_for(decision_id: str, path: str) -> str:
@@ -121,7 +136,10 @@ def order_id_for(decision_id: str, path: str) -> str:
 
 @dataclass(frozen=True)
 class MaterializedPlan:
-    """One approved plan as frozen orders, with where each came from."""
+    """One approved plan as frozen orders, with where each came from.
+
+    Only ``materialize`` makes one. A store never accepts one from a caller:
+    it re-materializes from the recorded source (Dot #786 item 1)."""
 
     source_revision: str
     frozen: FrozenPlan
@@ -141,8 +159,7 @@ def materialize(
 
     ``war_room_id`` is the decision's own at approval: it is part of a war
     room order's approved content (``identity.APPROVED_SCHEDULE_KEYS``)."""
-    source, source_revision = approved_source(plan)
-    del source
+    _envelope, source_revision = approved_source(plan, war_room_id)
     tasks: list[Task] = []
     paths: dict[str, str] = {}
     for entry in plan_entries(plan, decision_id=scope.decision_id):
@@ -182,3 +199,22 @@ def materialize(
         decision_id=scope.decision_id,
     )
     return MaterializedPlan(source_revision=source_revision, frozen=frozen, paths=paths)
+
+
+def rematerialize(envelope: dict[str, Any], scope: ApprovalScope) -> MaterializedPlan:
+    """Materialize again from a recorded source envelope. A source recorded
+    under other derivation versions is refused, never reinterpreted."""
+    if (
+        envelope.get("v") != SOURCE_VERSION
+        or envelope.get("order_id_v") != ORDER_ID_VERSION
+        or envelope.get("content_v") != CONTENT_VERSION
+    ):
+        raise ValueError("a source recorded under other derivation versions")
+    plan = StructuredSprintPlan.model_validate(envelope["plan"])
+    if plan.model_dump(mode="json") != envelope["plan"]:
+        raise ValueError("the recorded plan is not in canonical form")
+    war_room_id = envelope.get("war_room_id")
+    if war_room_id is not None and not isinstance(war_room_id, str):
+        raise ValueError("war_room_id must be text")
+    # The display name and sprint number are bookkeeping, never content.
+    return materialize(plan, scope=scope, project="-", war_room_id=war_room_id)
