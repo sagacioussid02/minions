@@ -86,6 +86,9 @@ def _statuses(results) -> list[str]:
 
 
 def _capture(*, github=None, preflight_state=None, run_head_tests=None, patches=None):
+    if preflight_state is not None:
+        # Repair A round 2: these fixtures model a clean pinned checkout.
+        preflight_state = {"tested_tree_clean": True, **preflight_state}
     return _capture_head_test_evidence(
         manifest=_manifest(),
         decision=_decision(),
@@ -97,6 +100,7 @@ def _capture(*, github=None, preflight_state=None, run_head_tests=None, patches=
         if preflight_state is not None
         else {
             "tested_sha": "basesha",
+            "tested_tree_clean": True,
             "steps": [{"step": "test", "command": "go test ./...", "ok": True}],
         },
         run_head_tests=run_head_tests,
@@ -210,6 +214,14 @@ def test_reevaluation_uses_preflight_step_receipts() -> None:
     ev = _capture(
         preflight_state={
             "tested_sha": "basesha",
+            # Repair A round 2: full-suite proof is the BASE run's own
+            # receipts (its inventory), all executed again on the head.
+            "test_receipts_base": {
+                "passed": ["TestSplitEqually"],
+                "failed": [],
+                "skipped": [],
+                "errored": [],
+            },
             "steps": [
                 {
                     "step": "test",
@@ -340,6 +352,11 @@ def test_evidence_binds_to_the_preflight_head() -> None:
 def test_any_evidence_object_with_the_protocol_works() -> None:
     # The re-evaluation only relies on the TestEvidence protocol.
     class _Stub:
+        # Repair A round 2: an evidence object must name the SHA it is
+        # pinned to; without one nothing is read.
+        tested_sha = "basesha"
+        tree_digest = None
+
         def test_passed(self, name: str) -> bool | None:
             return True
 

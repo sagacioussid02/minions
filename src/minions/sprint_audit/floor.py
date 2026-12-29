@@ -134,10 +134,16 @@ class FloorResult:
         return self.merged if self.basis == "merged" else self.crew_ready
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 _CHECK_LINE = re.compile(r": (pass|fail|unknown)(?:\s|—|$)")
 
 
-def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
+_NOT_READ: Any = object()
+
+
+def work_order_checks_pass(
+    task: Task | None, run: Any | None, *, live_head: Any = _NOT_READ
+) -> bool | None:
     """The PR-time work-order outcome for ``task`` from its run record.
 
     The task's checks live in ``payload["work_order"]["checks"]``; their
@@ -161,16 +167,142 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
     if len(lines) < len(checks):
         return None
+    by_check = _receipts_by_check(task, checks, run, live_head=live_head)
     statuses = []
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _CHECK_LINE.search(line)
         if m is None:
             return None
-        statuses.append(m.group(1))
+        status = m.group(1)
+        check = checks[i] if i < len(checks) else None
+        if by_check is not None:
+            # Repair A round 2 (Dot): with typed receipts present, each
+            # expected check is decided by its own receipt, matched by
+            # exact (kind, arg, text), never by line position or text.
+            receipt = by_check.get(_check_key(check))
+            status = _receipt_status(receipt) if receipt is not None else "unknown"
+        elif status == "pass" and _is_test_check(check):
+            # Repair A round 2: a rendered line is not proof. A test-check
+            # pass needs a typed receipt; text alone reads unknown.
+            status = "unknown"
+        statuses.append(status)
     return all(s == "pass" for s in statuses)
 
 
-def work_order_post_merge_failed(run: Any | None) -> bool:
+def _is_test_check(check: object) -> bool:
+    kind = check.get("kind") if isinstance(check, dict) else getattr(check, "kind", None)
+    return bool(kind in ("test_passes", "base_tests_pass"))
+
+
+def _check_key(check: object) -> tuple[str, str, str]:
+    from minions.models.sprint_plan import WorkCheck
+
+    if isinstance(check, dict):
+        try:
+            check = WorkCheck.model_validate(check)
+        except Exception:  # noqa: BLE001 — an unreadable check matches nothing
+            return ("", "", "")
+    return (
+        str(getattr(check, "kind", "") or ""),
+        str(getattr(check, "arg", "") or ""),
+        str(getattr(check, "text", "") or ""),
+    )
+
+
+def _receipt_status(receipt: Mapping[str, Any]) -> str:
+    raw = str(receipt.get("status") or "")
+    return raw if raw in ("pass", "fail") else "unknown"
+
+
+def _receipts_by_check(
+    task: Any, checks: list[Any], run: Any, *, live_head: Any = _NOT_READ
+) -> dict[tuple[str, str, str], Mapping[str, Any]] | None:
+    """The run's typed check receipts for THIS order, one per expected
+    check, or None when the run carries none (legacy text-only rows).
+
+    Every receipt must name the run's decision and this task, the run's
+    recorded tested SHA, a tree digest, and this order's revision under
+    that tree; the receipt set must be exactly the expected checks (no
+    duplicate, extra or missing entry). Anything else binds nothing and
+    every check reads unknown ({} is returned)."""
+    from minions.crews.test_evidence import order_revision
+
+    raw = getattr(run, "work_order_check_receipts", None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    run_sha = getattr(run, "tested_sha", None)
+    if not run_sha:
+        return {}
+    task_id = str(getattr(task, "id", "") or "")
+    decision_id = str(getattr(run, "decision_id", "") or "")
+    # Repair A round 3 (Dot): receipts are bound to the run-level stamp
+    # written by the same re-evaluation, and the task itself must belong
+    # to this run's decision and project. Values inside a receipt never
+    # vouch for themselves.
+    stamp = getattr(run, "work_order_receipts_stamp", None)
+    if not isinstance(stamp, Mapping):
+        return {}
+    stamp_tree = stamp.get("tree_digest")
+    if (
+        stamp.get("tested_sha") != run_sha
+        or not isinstance(stamp_tree, str)
+        or not _HEX64.fullmatch(stamp_tree)
+        or str(stamp.get("decision_id") or "") != decision_id
+        or (task_id and str(stamp.get("task_id") or "") != task_id)
+        or str(stamp.get("project") or "") != str(getattr(run, "project", "") or "")
+    ):
+        return {}
+    # Repair A round 4 (Dot): the proof must be for the head that was
+    # actually pushed, and that head must be the one reviewed and still
+    # current. A later in-place or manual move, or a missing mapping,
+    # makes the current checks unknown (the old receipts stay as history).
+    pushed = stamp.get("pushed_head_sha")
+    reviewed = getattr(run, "reviewed_head_sha", None)
+    current = getattr(run, "gh_head_sha", None)
+    if not pushed or pushed != reviewed or (current and current != pushed):
+        return {}
+    if live_head is not _NOT_READ and live_head != pushed:
+        # Repair A round 5 (Dot): the PR's head as GitHub reports it in
+        # this same pass decides; a cached head cannot outvote it, and a
+        # missing live head is unknown.
+        return {}
+    task_decision = getattr(task, "decision_id", None)
+    if task_decision is not None and str(task_decision) != decision_id:
+        return {}
+    task_project = getattr(task, "project", None)
+    if task_project is not None and str(task_project) != str(getattr(run, "project", "") or ""):
+        return {}
+    expected = [_check_key(c) for c in checks]
+    if len(set(expected)) != len(expected):
+        return {}
+    out: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    for r in raw:
+        if not isinstance(r, Mapping):
+            return {}
+        tree = r.get("tree_digest")
+        if (
+            r.get("tested_sha") != run_sha
+            or tree != stamp_tree
+            or str(r.get("decision_id") or "") != decision_id
+            or (task_id and str(r.get("task_id") or "") != task_id)
+            or r.get("order_revision") != order_revision(checks, str(tree))
+        ):
+            return {}
+        key = (str(r.get("kind") or ""), str(r.get("arg") or ""), str(r.get("text") or ""))
+        if key in out or key not in expected:
+            return {}
+        out[key] = r
+    if set(out) != set(expected):
+        return {}
+    trees = {str(r.get("tree_digest")) for r in out.values()}
+    if len(trees) != 1:
+        return {}
+    return out
+
+
+def work_order_post_merge_failed(
+    run: Any | None, task: Any | None = None, *, live_merge: Any = _NOT_READ
+) -> bool:
     """Whether the post-merge re-check failed this run's work order.
 
     The post-merge sweep (``scheduled/post_deploy_verify.py``,
@@ -183,9 +315,34 @@ def work_order_post_merge_failed(run: Any | None) -> bool:
     the run is that record, read here. No run / no stamp → False."""
     if run is None:
         return False
+    key = getattr(run, "work_order_checked_key", None)
+    if task is not None and isinstance(key, str):
+        # Repair A round 3 (Dot): a failure counts only for the CURRENT
+        # order revision. A key for another revision, or a failure id with
+        # no current key, is history: the current verdict is unknown, not
+        # failed (and never passed).
+        from minions.crews.test_evidence import order_revision
+
+        order = (getattr(task, "payload", None) or {}).get("work_order")
+        raw = order.get("checks") if isinstance(order, dict) else None
+        parts = key.split(":")
+        if len(parts) == 3 and isinstance(raw, list):
+            if live_merge is not _NOT_READ and (not live_merge or parts[0] != live_merge):
+                # Repair A round 5 (Dot): a key for another merge, or no
+                # merge read now, does not decide this PR's current floor.
+                return False
+            return parts[2] == "failed" and parts[1] == order_revision(raw, None)
+        if len(parts) == 2:
+            # A legacy two-part key carries no revision to compare: it
+            # stays as it was (a recorded failure is never a pass).
+            return parts[1] == "failed"
+        return False
+    if task is not None:
+        # Round 4: a failure id with no key that binds it to this order
+        # is history, not this order's current verdict.
+        return False
     if getattr(run, "work_order_failure_decision_id", None):
         return True
-    key = getattr(run, "work_order_checked_key", None)
     return isinstance(key, str) and key.endswith(":failed")
 
 
@@ -457,7 +614,10 @@ class _PullRequests(Protocol):
 
 
 def _gather_prs(
-    tasks: Sequence[Task], gh: _PullRequests
+    tasks: Sequence[Task],
+    gh: _PullRequests,
+    *,
+    merges_out: dict[int, str | None] | None = None,
 ) -> tuple[list[SprintPR], dict[int, str | None]]:
     """Each task's PR with its files — merged or not.
 
@@ -483,6 +643,8 @@ def _gather_prs(
         )
         prs.append(SprintPR(n, bool(pr.merged), files, task_id))
         heads[n] = getattr(pr, "head_sha", None)
+        if merges_out is not None:
+            merges_out[n] = getattr(pr, "merge_commit_sha", None) if pr.merged else None
     return prs, heads
 
 
@@ -555,7 +717,8 @@ def evaluate_floors(
             gh = github_for(d)
             if gh is None:
                 continue
-            prs, heads = _gather_prs(tasks, gh)
+            merges: dict[int, str | None] = {}
+            prs, heads = _gather_prs(tasks, gh, merges_out=merges)
             by_id = {str(t.id): t for t in tasks}
             signals: dict[int, PrSignals] = {}
             for pr in prs:
@@ -563,11 +726,15 @@ def evaluate_floors(
                 run = run_for(task) if task is not None else None
                 signals[pr.number] = PrSignals(
                     verdict=None if pr.merged else verdict_for(d, pr.number, heads.get(pr.number)),
-                    checks_pass=work_order_checks_pass(task, run),
+                    # Repair A round 5 (Dot): the live head and merge read in
+                    # this pass, from the same PR read, decide.
+                    checks_pass=work_order_checks_pass(task, run, live_head=heads.get(pr.number)),
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
-                    post_merge_failed=work_order_post_merge_failed(run),
+                    post_merge_failed=work_order_post_merge_failed(
+                        run, task, live_merge=merges.get(pr.number)
+                    ),
                 )
             result = compute_floor(
                 tasks=tasks,

@@ -30,6 +30,7 @@ from minions.crews.engineer_runs_store import (
     EngineerRunStore,
     PRReviewerAssignment,
     ReviewerVerdict,
+    owner_only_held,
 )
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -1239,7 +1240,16 @@ def run_pr_review_loop(
                     and record.escalated_question_id is None
                     and _engineer_advanced_since_response(record)
                 ):
-                    if record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
+                    from minions.crews.engineer_runs_store import owner_handoff_state
+                    from minions.scheduled.pr_owner_sweep import _observed_head
+
+                    if record.owner_action_handoff and (
+                        owner_handoff_state(record, _observed_head(github, record)) == "active"
+                    ):
+                        # Repair B round 4 (Dot): left to the owner at this
+                        # head; nothing is asked again until the PR moves.
+                        outcome_status = "handoff"
+                    elif record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
                         record.review_round += 1
                         record.creator_response_posted_at = datetime.now(tz=UTC)
                         if not dry_run:
@@ -1257,6 +1267,10 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            # Repair B round 3 (Dot): pin the observed head.
+                            from minions.scheduled.pr_owner_sweep import _observed_head
+
+                            record.escalated_at_head = _observed_head(github, record)
                             # PR-A3b: stamp ONLY if this escalation creates the hold.
                             from minions.crews.engineer_runs_store import (
                                 stamp_escalation_hold,
@@ -1276,7 +1290,9 @@ def run_pr_review_loop(
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
-                    and not record.owner_must_merge
+                    # Repair B round 5 (Dot): one held predicate, which
+                    # also holds an owner-only handoff at this head.
+                    and not owner_only_held(record, head_sha)
                     and ci_conclusion == "success"
                     and allow_merge
                     # question-overlays D2: a live question about this PR or

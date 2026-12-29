@@ -3292,7 +3292,13 @@ def worker(
             engineer_runs_store=runs,
             open_github=lambda m: _open_github_client(m, required=False),
             settings_for=_ruling_settings,
+            notifier=_notifier(),
         )
+        # Repair B round 4 (Dot): every ruling outcome is shown with its
+        # reason, so a handoff to the owner (for example a close left to
+        # them) is visible in the job, not only counted.
+        for ro in rulings:
+            typer.echo(f"ruling {ro.project} #{ro.pr_number}: {ro.status} ({ro.reason})")
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3304,6 +3310,9 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             notifier=_notifier(),
         )
+        for rp in repairs:
+            if rp.status == "parked":
+                typer.echo(f"repair {rp.project} #{rp.pr_number}: parked ({rp.reason})")
         repair_counts = {
             k: sum(1 for o in repairs if o.status == k)
             for k in ("dispatched", "leased", "escalated", "parked")

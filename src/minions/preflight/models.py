@@ -105,6 +105,10 @@ class PreflightReport(BaseModel):
 
     project: str
     commit_sha: str
+    # Repair A round 4: True when the scratch copy was checked to be
+    # ``commit_sha`` plus exactly the applied patches (Git compared every
+    # tracked file); None when not checked.
+    scratch_verified: bool | None = None
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     network_posture: NetworkPosture

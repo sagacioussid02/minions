@@ -19,7 +19,7 @@ from minions.autonomy.hold import hold_pr
 from minions.autonomy.ledger import ledger_entry
 from minions.autonomy.risk import not_violations, scope_mismatch
 from minions.crews.api_surface import is_test_related_path
-from minions.crews.engineer_runs_store import EngineerRunRecord
+from minions.crews.engineer_runs_store import EngineerRunRecord, owner_only_held
 from minions.questions.merge_ask import changes_requested
 from minions.settings.derive import ConsentRead
 
@@ -169,7 +169,9 @@ def shadow_pass(
                     and all(r.status == "approved" for r in rec.reviewers),
                     ci_conclusion=ci,
                     labels=list(pr.labels),
-                    owner_must_merge=rec.owner_must_merge,
+                    # Repair B round 5 (Dot): an owner-only handoff at this
+                    # head holds the merge like owner_must_merge does.
+                    owner_must_merge=owner_only_held(rec, pr.head_sha),
                     budget_ok=_safe(budget_ok, rec.project),
                     consent=consent_value,
                     notifier_verified=_safe(notifier_verified, rec.project),

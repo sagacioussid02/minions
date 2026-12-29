@@ -813,6 +813,25 @@ class GitHubClient:
         (use :meth:`get_file_sha`). Returns the resulting commit SHA.
         Refuses protected branches.
         """
+        return str(
+            self.update_file_commit(
+                branch=branch, path=path, content=content, message=message, sha=sha
+            )["sha"]
+        )
+
+    def update_file_commit(
+        self,
+        *,
+        branch: str,
+        path: str,
+        content: bytes | str,
+        message: str,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`update_file`, returning the write's own commit receipt
+        (``sha``, ``parents``: list of parent SHAs, ``tree``) from the same
+        response, so a caller can prove the chain it wrote without a later
+        read (repair A round 5). Refuses protected branches."""
         self._check_not_protected(branch, operation="update_file")
         content_bytes = content.encode("utf-8") if isinstance(content, str) else content
         body: dict[str, Any] = {
@@ -823,7 +842,12 @@ class GitHubClient:
         if sha is not None:
             body["sha"] = sha
         r = self._request("PUT", f"/repos/{self.repo}/contents/{path}", json=body)
-        return r.json()["commit"]["sha"]
+        commit = r.json()["commit"]
+        return {
+            "sha": commit["sha"],
+            "parents": [p.get("sha") for p in commit.get("parents") or []],
+            "tree": (commit.get("tree") or {}).get("sha"),
+        }
 
     # ---- Pull requests ----
 

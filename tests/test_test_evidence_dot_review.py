@@ -36,6 +36,7 @@ from minions.scheduled import post_deploy_verify
 from minions.scheduled.post_deploy_verify import MainTestEvidence, run_post_deploy_verify
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+HEAD_SHA = "c" * 40
 MERGE_SHA = "b" * 40
 PROJECT = "demo"
 TENANT = "tenant-abc"
@@ -86,7 +87,8 @@ def _capture(*, preflight_state, run_head_tests, checks=None, github=None, patch
         allowed_files=PATCHES if patches is None else patches,
         read_branch="main",
         target_branch=None,
-        preflight_state=preflight_state,
+        # Repair A round 2: these fixtures model a clean pinned checkout.
+        preflight_state={"tested_tree_clean": True, **preflight_state},
         run_head_tests=run_head_tests,
         **kwargs,
     )
@@ -189,6 +191,8 @@ def test_dot2_lint_success_with_tests_in_progress_is_no_record() -> None:
 
 
 def test_dot2_explicit_named_successful_run_counts() -> None:
+    # Repair A (Dot, Dec 28): a check run's TITLE is not a receipt that
+    # the test was collected and passed. Only a per-test receipt counts.
     ev = MainTestEvidence(
         [
             {"name": "tests + lint + types", "status": "completed", "conclusion": "success"},
@@ -197,8 +201,22 @@ def test_dot2_explicit_named_successful_run_counts() -> None:
         read_file=lambda _p: None,
         files=[],
     )
-    assert ev.base_tests_passed() is True
-    assert ev.test_passed("test_format_money") is True
+    # Repair A round 2: green CI without the required suite inventory
+    # is not proof of suite execution.
+    assert ev.base_tests_passed() is None
+    assert ev.test_passed("test_format_money") is None
+    required = MainTestEvidence(
+        [{"name": "tests + lint + types", "status": "completed", "conclusion": "success"}],
+        required_suites=["tests + lint + types"],
+    )
+    assert required.base_tests_passed() is True
+    received = MainTestEvidence(
+        [{"name": "tests", "status": "completed", "conclusion": "success"}],
+        read_file=lambda _p: None,
+        files=[],
+        test_receipts={"test_format_money": "passed"},
+    )
+    assert received.test_passed("test_format_money") is True
 
 
 def test_dot2_definition_plus_green_suite_is_not_named_execution() -> None:
@@ -207,7 +225,7 @@ def test_dot2_definition_plus_green_suite_is_not_named_execution() -> None:
         read_file=lambda _p: "def test_format_money():\n    pass\n",
         files=["tests/test_money.py"],
     )
-    assert ev.base_tests_passed() is True
+    assert ev.base_tests_passed() is None  # no required suite inventory
     assert ev.test_passed("test_format_money") is None
 
 
@@ -253,7 +271,9 @@ class _SweepGH:
         return self._trees.get(branch, {}).get(path)
 
     def get_pull_request(self, number: int):
-        return SimpleNamespace(number=number, merged=True, merge_commit_sha=self._merge_sha)
+        return SimpleNamespace(
+            number=number, merged=True, merge_commit_sha=self._merge_sha, head_sha=HEAD_SHA
+        )
 
     def list_commit_check_runs(self, sha: str):
         assert sha == self._merge_sha
@@ -334,7 +354,7 @@ def _run(
 ) -> EngineerRunRecord:
     now = merged_at or datetime.now(tz=UTC)
     return EngineerRunRecord(
-        decision_id=str(uuid4()),
+        decision_id=str(task.decision_id),
         task_id=str(task.id),
         project=project,
         tenant_id=tenant_id,
@@ -343,6 +363,8 @@ def _run(
         pr_number=7,
         pr_state="merged",
         merged_at=now,
+        # Repair A round 2: verified delivery needs the reviewed head.
+        reviewed_head_sha=HEAD_SHA,
     )
 
 
@@ -572,7 +594,8 @@ def test_dot5_tenant_review_sweep_invokes_post_merge_check(tmp_path, monkeypatch
         tenant_id=TENANT,
         task_store=_TaskStore([task]),  # type: ignore[arg-type]
     )
-    assert runs_store.runs[run.decision_id].work_order_checked_key == f"{MERGE_SHA}:pass"
+    key = runs_store.runs[run.decision_id].work_order_checked_key or ""
+    assert key.startswith(f"{MERGE_SHA}:") and key.endswith(":pass")
     assert any(o.status == "passed" for o in getattr(report, "work_order_outcomes", []))
 
 
