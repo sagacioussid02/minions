@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -77,6 +77,8 @@ from minions.models.manifest import Manifest
 from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
 from minions.sprints.window import effective_cadence_hours
+from minions.startup.authorize import StartupFacts
+from minions.startup.gate import scheduling_hold
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +107,16 @@ CLOSE_GRACE_MAX_FINISHES = 6
 #: visit at most this often — late merges are credited to the original
 #: decision without re-running its close chain.
 FULFILLMENT_SYNC_AFTER = timedelta(hours=24)
+#: company-knowledge K-4: a closed sprint whose retro is still pending gets
+#: a grace visit this long after its last one (the retro bounds its own
+#: retries and then reads unverified), and a written retro gets a daily
+#: visit for this long after it was written, so late merges and a late
+#: owner answer reach it as addenda. Only cohort projects have retros.
+RETRO_RETRY_AFTER = timedelta(hours=1)
+RETRO_ADDENDA_FOR = timedelta(days=14)
+#: A closed cohort sprint with no retro row at all (the store was down at
+#: close) gets at most this many grace visits to write one.
+RETRO_MISSING_MAX = 6
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 # Planning is work, not a ritual: its recurrence follows the manifest
@@ -181,6 +193,11 @@ class ProjectInput:
     # False, which is exactly the pre-PR-C behavior.
     prior_close_verified: bool = False
     prior_owner_released: bool = False
+    # beta-startup-lifecycle S-2: the project's startup facts. None means the
+    # caller did not read them (callers that predate the gate), which keeps
+    # today's behaviour; the production loader always fills them, and a
+    # legacy project's facts answer Legacy, which also keeps today's behaviour.
+    startup: StartupFacts | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +210,9 @@ class TenantInput:
     # dossier-at-onboarding D5: dossier asks the PR review sweep still has to
     # act on (waiting, approved, or declined with the PR not yet closed).
     dossier_waiting: int = 0
+    # company-knowledge K-2 task 2: the tenant's projects in the knowledge
+    # cohort. Non-zero adds the refresh-only catch-up visit below.
+    knowledge_projects: int = 0
 
 
 @dataclass
@@ -244,6 +264,7 @@ EVER_PROPOSED_SQL = """
 """
 
 ANALYSIS_WAITING_REASON = "waiting for the initial repo analysis to finish"
+STARTUP_HOLD_PREFIX = "startup: "
 _FIRST_PLAN_EVIDENCE_RECHECK = "first_plan_evidence_recheck"
 _FIRST_PLAN_BRIEF_RECHECK = "first_plan_brief_recheck"
 _OLD_DOSSIER_SKIP = "skipped: waiting on your decision on the project dossier"
@@ -322,6 +343,23 @@ def planning_blocker(p: ProjectInput) -> str | None:
 
 def _is_ours(job: Job) -> bool:
     return job.payload.get("source") == SCHEDULER_SOURCE
+
+
+#: The refresh-only flag on a ``proposal_check`` visit (company-knowledge K-2).
+KNOWLEDGE_REFRESH: dict[str, bool] = {"knowledge_refresh": True}
+
+
+def _flag_knowledge_refresh(store: JobStore, tenant_id: UUID, now: datetime) -> None:
+    """Add the refresh flag to our own untouched pending visit that lacks it
+    (one queued before the tenant joined the cohort). Its time is kept."""
+    active = store.next_due(tenant_id, JobKind.PROPOSAL_CHECK, None)
+    if (
+        active is not None
+        and _is_ours(active)
+        and active.status == JobStatus.PENDING
+        and not active.payload.get("knowledge_refresh")
+    ):
+        store.reschedule_untouched(active, active.run_at, payload_updates=dict(KNOWLEDGE_REFRESH))
 
 
 def finished_initial_analysis(store: JobStore, tenant_id: UUID, project: str) -> Job | None:
@@ -474,6 +512,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             and finished_initial_analysis(store, p.tenant_id, p.project) is None
         ):
             blocker = ANALYSIS_WAITING_REASON
+        if blocker is None:
+            held = scheduling_hold("weekly_planning", p.startup)
+            if held is not None:
+                blocker = STARTUP_HOLD_PREFIX + held
         if blocker is not None:
             report.outcomes.append(
                 MaterializeOutcome(
@@ -499,6 +541,20 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 payload_updates=stamp,
             )
 
+        held = scheduling_hold("scrum", p.startup)
+        if held is not None:
+            # A deferred ritual does not advance its recurrence: nothing is
+            # enqueued and nothing finishes.
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.SCRUM,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
+            continue
         cadence = timedelta(hours=effective_cadence(p)[1])
         due, _ = _ritual_due(store, p, JobKind.SCRUM, cadence)
         _ensure(
@@ -514,6 +570,8 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if p.sentry_repo is None:
+            continue
+        if scheduling_hold("safety_observation", p.startup) is not None:
             continue
         # One job per project. With a URL it probes every 10 min; without one
         # it looks for a deployment every 6 h (review of #263: a project that
@@ -539,6 +597,18 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
 
     for p in inputs.projects:
         if not p.initiative_opt_in or kill_switch_on():
+            continue
+        held = scheduling_hold("initiative", p.startup)
+        if held is not None:
+            report.outcomes.append(
+                MaterializeOutcome(
+                    tenant_id=p.tenant_id,
+                    project=p.project,
+                    kind=JobKind.INITIATIVE,
+                    action="blocked",
+                    reason=STARTUP_HOLD_PREFIX + held,
+                )
+            )
             continue
         last = store.last_finished(p.tenant_id, JobKind.INITIATIVE, p.project)
         _ensure(
@@ -579,6 +649,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
         # analysis ever finished gets one, at once. A finished one (succeeded
         # or dead) is not repeated: its outcome is on its run.
         if p.has_dossier or p.created_at > now - DOSSIER_BACKSTOP_GRACE:
+            continue
+        # S-1: for an enrolled project the generic backstop is off; its
+        # analysis starts from the startup operation, not from a timer.
+        if p.startup is not None and p.startup.startup_mode == "beta":
             continue
         if store.last_finished(p.tenant_id, JobKind.DOSSIER_ANALYSIS, p.project):
             continue
@@ -674,10 +748,15 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             )
         # #389: a pending proposal parks planning for its project, so it gets a
         # periodic re-check while it waits (and not once it is decided).
-        if any(
+        # company-knowledge K-2 task 2: a tenant with a knowledge-cohort project
+        # also gets this visit, flagged refresh-only, whether or not a proposal
+        # is pending (same key and interval). Other tenants are unchanged.
+        pending = any(
             p.tenant_id == t.tenant_id and p.pending_proposal_sprint is not None
             for p in inputs.projects
-        ):
+        )
+        knowledge = t.knowledge_projects > 0
+        if pending or knowledge:
             last_check = store.last_finished(t.tenant_id, JobKind.PROPOSAL_CHECK)
             _ensure(
                 store,
@@ -688,7 +767,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 dedupe_key=proposal_check_key(t.tenant_id),
                 due=(last_check.run_at + PROPOSAL_CHECK_INTERVAL) if last_check else now,
                 now=now,
+                payload_updates=dict(KNOWLEDGE_REFRESH) if knowledge else None,
             )
+            if knowledge:
+                _flag_knowledge_refresh(store, t.tenant_id, now)
 
     return report
 
@@ -869,7 +951,7 @@ def sprint_key(tenant_id: object, project: str, decision_id: object) -> tuple[st
     return (str(tenant_id), project, str(decision_id))
 
 
-def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
+def _lead_info_satisfies(info: Any, decision_id: str, *, known_lead_ids: Any = None) -> bool:
     """Whether a terminal lead stage counts COMPLETE (PR-D3 (a)).
 
     ``info`` is the lead stage's latest receipt facts as the loader
@@ -879,7 +961,13 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
     stage wrote — its written_ids must link the matched lead snapshot
     id for THIS decision (``sprint-lead-<decision>-…``) — or name a
     legitimate no-op. A bare ``evaluated`` with empty written_ids is a
-    callback success that wrote nothing: not complete."""
+    callback success that wrote nothing: not complete.
+
+    PR-D3b (i): when ``known_lead_ids`` is supplied (the lead store's
+    snapshot ids for this sprint's exact scope), the claimed id must
+    RESOLVE against it — a prefix-shaped but fabricated id satisfies
+    nothing. Production readers always supply it; an unreadable lead
+    store yields an empty set and fails closed."""
     from minions.sprint_audit.close_pass import (
         SATISFYING_OUTCOMES,
         is_legitimate_noop,
@@ -898,24 +986,62 @@ def _lead_info_satisfies(info: Any, decision_id: str) -> bool:
         outcome, written, reason = info[0], info[1] or [], info[2] or ""
     if outcome not in SATISFYING_OUTCOMES:
         return False
-    return written_ids_link_lead(list(written), decision_id) or is_legitimate_noop(str(reason))
+    return written_ids_link_lead(
+        list(written), decision_id, known_lead_ids=known_lead_ids
+    ) or is_legitimate_noop(str(reason))
+
+
+def lead_snapshot_ids_by_sprint() -> dict[tuple[str, str, str], set[str]]:
+    """The lead store's snapshot ids keyed by sprint (PR-D3b (i)):
+    real ``sprint_lead`` snapshot run ids per (tenant, project,
+    decision), read from the activity store. An unreadable store
+    yields {} — callers then verify against an empty set and fail
+    closed (unverified leads release nothing)."""
+    from minions import activity
+    from minions.sprint_audit.close_pass import lead_snapshot_ids_from_entries
+
+    try:
+        entries = activity.read_events(["sprint_lead"])
+    except Exception:  # noqa: BLE001 - unreadable lead store verifies nothing
+        return {}
+    out: dict[tuple[str, str, str], set[str]] = {}
+    scopes = {
+        (str(e.tenant_id), e.project, str(e.decision_id))
+        for e in entries
+        if e.decision_id is not None
+    }
+    for tenant_id, project, decision_id in scopes:
+        out[sprint_key(tenant_id, project, decision_id)] = lead_snapshot_ids_from_entries(
+            entries, tenant_id=tenant_id, project=project, decision_id=decision_id
+        )
+    return out
 
 
 def closed_close_sprints(
     terminal_rows: Iterable[tuple[Any, ...]],
     lead_outcomes: dict[tuple[Any, str, str], Any],
+    *,
+    lead_ids_for: Any = None,
 ) -> set[tuple[str, str, str]]:
     """Sprints whose close is finished: a terminal receipt, and for a
     floor receipt a satisfied terminal lead stage too (PR-D3 (a): the
     lead receipt must link its lead snapshot id, not just report a
     satisfying outcome). An unverified terminal close ends the chain
     on its own (it releases nothing). Keys are text-normalized through
-    :func:`sprint_key` (#719)."""
+    :func:`sprint_key` (#719).
+
+    PR-D3b (i): ``lead_ids_for`` (sprint key → the lead store's
+    snapshot ids for that sprint) makes the link check VERIFY the
+    claimed id against the store; production passes it."""
     leads = {sprint_key(*k): v for k, v in lead_outcomes.items()}
     out: set[tuple[str, str, str]] = set()
     for tid, proj, did, kind, *_rest in terminal_rows:
         key = sprint_key(tid, proj, did)
-        if kind != "floor" or _lead_info_satisfies(leads.get(key), str(did)):
+        if kind != "floor" or _lead_info_satisfies(
+            leads.get(key),
+            str(did),
+            known_lead_ids=lead_ids_for(key) if lead_ids_for is not None else None,
+        ):
             out.add(key)
     return out
 
@@ -981,6 +1107,184 @@ def fulfillment_sync_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set
         ):
             out.add(key)
     return out
+
+
+def retro_due_keys(
+    retro_rows: Iterable[tuple[Any, ...]],
+    answers: Mapping[str, tuple[str, datetime]],
+    job_rows: Iterable[tuple[Any, ...]],
+    now: datetime,
+    *,
+    applied: Mapping[str, set[str]] | None = None,
+    missing: Iterable[tuple[Any, ...]] = (),
+) -> set[str]:
+    """Grace keys owed a visit for the K-4 retro.
+
+    ``retro_rows`` are (tenant, project, decision, status, written_at) of
+    saved retros; ``answers`` the newest answered sprint review per decision
+    as (canonical revision, answered_at), the revision being
+    ``retro.model.answer_revision``, the same one the close hook stores;
+    ``applied`` the answer revisions each decision's retro already holds
+    (the one included at close, and every stored owner-answer addendum);
+    ``missing`` (tenant, project, decision, closed_at) for closed, pinned
+    cohort sprints with no retro row at all; ``job_rows`` the finished
+    sprint_close jobs (key, last finish, finish count).
+
+    - ``pending``: owed once the last grace visit is over
+      ``RETRO_RETRY_AFTER`` old, or never ran (an end-only close).
+    - no row: the same, at most ``RETRO_MISSING_MAX`` grace visits and only
+      within ``RETRO_ADDENDA_FOR`` of the close.
+    - ``written``: owed while the newest answer's exact revision is not
+      applied, for ``RETRO_ADDENDA_FOR`` after the answer (hourly the first
+      day, then daily); otherwise daily for ``RETRO_ADDENDA_FOR`` after it
+      was written, for late merges.
+    - ``unverified`` is final and owes nothing.
+
+    Neither a finished job nor a later-saved addendum for another revision
+    counts as applying an answer: only its own revision does."""
+    last: dict[str, datetime] = {}
+    count: dict[str, int] = {}
+    for row in job_rows:
+        if row[1] is not None:
+            last[str(row[0])] = row[1]
+        count[str(row[0])] = int(row[2]) if len(row) > 2 and row[2] is not None else 1
+    held = applied or {}
+    out: set[str] = set()
+
+    def stale(key: str, gap: timedelta) -> bool:
+        finished = last.get(key)
+        return finished is None or finished < now - gap
+
+    for tid, proj, did, status, written_at in retro_rows:
+        key = sprint_close_key(tid, proj, did, "grace")
+        if status == "pending":
+            if stale(key, RETRO_RETRY_AFTER):
+                out.add(key)
+            continue
+        if status != "written" or written_at is None:
+            continue
+        answer = answers.get(str(did))
+        if (
+            answer is not None
+            and answer[0] not in held.get(str(did), set())
+            and now - answer[1] <= RETRO_ADDENDA_FOR
+        ):
+            gap = (
+                RETRO_RETRY_AFTER
+                if now - answer[1] <= timedelta(days=1)
+                else FULFILLMENT_SYNC_AFTER
+            )
+            if stale(key, gap):
+                out.add(key)
+            continue
+        if now - written_at <= RETRO_ADDENDA_FOR and stale(key, FULFILLMENT_SYNC_AFTER):
+            out.add(key)
+    for tid, proj, did, closed_at in missing:
+        key = sprint_close_key(tid, proj, did, "grace")
+        if count.get(key, 0) >= RETRO_MISSING_MAX:
+            continue
+        if closed_at is not None and now - closed_at > RETRO_ADDENDA_FOR:
+            continue
+        if stale(key, RETRO_RETRY_AFTER):
+            out.add(key)
+    return out
+
+
+def _uuid_text(value: object) -> str:
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return ""
+
+
+def _retro_owed_keys(
+    job_rows: Sequence[tuple[Any, ...]],
+    now: datetime,
+    closed_sprints: set[tuple[str, str, str]],
+) -> set[str]:
+    """The retro keys owed, read on their own connection. Nothing is owed
+    when the knowledge switch is off or the cohort is empty, and only cohort
+    projects count. Any read failure (no 0069 yet) owes nothing."""
+    from minions.db.connection import connect
+    from minions.intelligence.cohort import read_state
+    from minions.retro.model import answer_revision
+
+    state = read_state()
+    if not state.switch_on or not state.keys:
+        return set()
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id, project_id, project, decision_id, status, written_at, "
+                "owner_answer_revision FROM knowledge_retros "
+                "WHERE status IN ('pending', 'written')"
+            )
+            saved = [
+                r for r in cur.fetchall() if (_uuid_text(r[0]), _uuid_text(r[1])) in state.keys
+            ]
+            rows = [(r[0], r[2], r[3], r[4], r[5]) for r in saved]
+            cur.execute("SELECT decision_id FROM knowledge_retros")
+            known = {str(r[0]) for r in cur.fetchall()}
+            answers: dict[str, tuple[str, datetime]] = {}
+            applied: dict[str, set[str]] = {}
+            if saved:
+                project_of = {str(r[3]): str(r[2]) for r in saved}
+                for r in saved:
+                    if r[6]:
+                        applied.setdefault(str(r[3]), set()).add(str(r[6]))
+                cur.execute(
+                    "SELECT id, project, payload->>'related_decision_id', "
+                    "payload->>'answered_at' FROM questions "
+                    "WHERE payload->>'kind' = 'sprint_review' AND status = 'answered' "
+                    "AND payload->>'answered_at' IS NOT NULL "
+                    "AND payload->>'related_decision_id' = ANY(%s)",
+                    (list(project_of),),
+                )
+                for qid, qproj, did, raw in cur.fetchall():
+                    if project_of.get(str(did)) != str(qproj):
+                        continue
+                    try:
+                        when = datetime.fromisoformat(str(raw))
+                    except ValueError:
+                        continue
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=UTC)
+                    prior = answers.get(str(did))
+                    if prior is None or when > prior[1]:
+                        answers[str(did)] = (answer_revision(qid, when), when)
+                cur.execute(
+                    "SELECT r.decision_id, a.source_revision FROM knowledge_retro_addenda a "
+                    "JOIN knowledge_retros r ON r.id = a.retro_id "
+                    "WHERE a.source_kind = 'owner_answer' AND r.decision_id = ANY(%s)",
+                    (list(project_of),),
+                )
+                for did, rev in cur.fetchall():
+                    applied.setdefault(str(did), set()).add(str(rev))
+            unknown = [str(k[2]) for k in closed_sprints if str(k[2]) not in known]
+            missing: list[tuple[Any, ...]] = []
+            if unknown:
+                cur.execute(
+                    "SELECT tenant_id, project, id::text, "
+                    "COALESCE(structured_plan, payload->'structured_plan')->'knowledge'->>'tenant_id', "
+                    "COALESCE(structured_plan, payload->'structured_plan')->'knowledge'->>'project_id', "
+                    "payload->>'close_window_end' FROM decisions WHERE id::text = ANY(%s) "
+                    "AND COALESCE(structured_plan, payload->'structured_plan')"
+                    "->'knowledge'->>'enabled' = 'true'",
+                    (unknown,),
+                )
+                for t, proj, did, pin_t, pin_p, end in cur.fetchall():
+                    if (_uuid_text(pin_t), _uuid_text(pin_p)) not in state.keys:
+                        continue
+                    if not _uuid_text(t) or _uuid_text(t) != _uuid_text(pin_t):
+                        continue
+                    try:
+                        closed_at = datetime.fromisoformat(end) if end else None
+                    except ValueError:
+                        closed_at = None
+                    missing.append((t, proj, did, closed_at))
+    except Exception:  # noqa: BLE001 - retro scheduling never breaks the scheduler
+        return set()
+    return retro_due_keys(rows, answers, job_rows, now, applied=applied, missing=missing)
 
 
 def close_dues(
@@ -1058,6 +1362,16 @@ def close_dues(
         except Exception:  # noqa: BLE001 - one bad row never breaks scheduling
             continue
     return out
+
+
+def _knowledge_projects(tenant_id: UUID) -> int:
+    """How many of the tenant's projects the knowledge cohort names (env)."""
+    from minions.intelligence.cohort import enabled_projects
+
+    try:
+        return len(enabled_projects(str(tenant_id)))
+    except Exception:  # noqa: BLE001 - an unreadable cohort is no cohort
+        return 0
 
 
 def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
@@ -1249,7 +1563,14 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 for r in cur.fetchall():
                     written = r[4] if isinstance(r[4], list) else json.loads(r[4] or "[]")
                     lead_outcomes[(r[0], r[1], str(r[2]))] = (r[3], list(written), r[5] or "")
-                closed_sprints = closed_close_sprints(terminal_rows, lead_outcomes)
+                # PR-D3b (i): verify claimed lead ids against the lead
+                # store, not the prefix alone.
+                _lead_ids = lead_snapshot_ids_by_sprint()
+                closed_sprints = closed_close_sprints(
+                    terminal_rows,
+                    lead_outcomes,
+                    lead_ids_for=lambda key: _lead_ids.get(key, set()),
+                )
             except Exception:  # noqa: BLE001 - table lands with migration 0058
                 closed_sprints = set()
     except Exception:  # noqa: BLE001 - close scheduling never breaks the scheduler
@@ -1257,6 +1578,12 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         closed_sprints = set()
         finished_keys = set()
         sync_keys = set()
+        job_rows = []
+    # K-4: closed sprints whose retro is owed a visit (cohort projects only).
+    if closed_sprints:
+        sync_keys = set(sync_keys) | _retro_owed_keys(
+            job_rows, datetime.now(tz=UTC), closed_sprints
+        )
     cadence_by_project: dict[tuple[Any, str], int] = {}
     for tenant_id, project, _created_at, manifest_json in project_rows:
         raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
@@ -1303,18 +1630,23 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                     "FROM sprint_close_receipts WHERE phase = 'terminal' ORDER BY seq"
                 )
                 lead_ok: dict[tuple[str, str, str], bool] = {}
+                _gate_lead_ids = lead_snapshot_ids_by_sprint()
                 for tid, proj, did, stage, outcome, written_raw, reason in cur.fetchall():
                     if stage == "lead":
                         # PR-D3 (a): release requires the lead receipt to
                         # LINK its matched lead snapshot id — a callback
                         # success (outcome alone) is not a release.
+                        # PR-D3b (i): the id must RESOLVE in the lead store.
                         written = (
                             written_raw
                             if isinstance(written_raw, list)
                             else json.loads(written_raw or "[]")
                         )
-                        lead_ok[sprint_key(tid, proj, did)] = _lead_info_satisfies(
-                            (outcome, list(written), reason or ""), str(did)
+                        _key = sprint_key(tid, proj, did)
+                        lead_ok[_key] = _lead_info_satisfies(
+                            (outcome, list(written), reason or ""),
+                            str(did),
+                            known_lead_ids=_gate_lead_ids.get(_key, set()),
                         )
                 cur.execute("SELECT payload FROM questions")
                 qrows = cur.fetchall()
@@ -1338,6 +1670,34 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
             prior_close_verified = {}
             prior_owner_released = {}
+
+    # beta-startup-lifecycle S-2: every project's startup facts. A legacy
+    # project answers from its row; a failed read holds every project's
+    # gated work with a visible reason rather than reading as legacy.
+    startup_facts: dict[tuple[Any, str], StartupFacts] = {}
+    startup_read_failed = False
+    try:
+        from minions.startup.gate import facts_by_project
+
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id, project, project_id, startup_mode, current_generation "
+                "FROM tenant_projects"
+            )
+            startup_facts = facts_by_project(cur, cur.fetchall())
+    except Exception:  # noqa: BLE001 - recorded on each project as a held read
+        logger.warning("startup facts unreadable; gated work is held", exc_info=True)
+        startup_read_failed = True
+
+    def _facts(tenant_id: Any, project: str) -> StartupFacts:
+        if startup_read_failed:
+            return StartupFacts(
+                startup_mode=None, current_generation=None, record=None, read_failed=True
+            )
+        return startup_facts.get(
+            (tenant_id, project),
+            StartupFacts(startup_mode=None, current_generation=None, record=None),
+        )
 
     projects: list[ProjectInput] = []
     tenant_ids: list[UUID] = []
@@ -1383,6 +1743,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 prior_owner_released=prior_owner_released.get((tenant_id, name), False),
                 launch_brief_ready=has_saved_brief(raw),
                 close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
+                startup=_facts(tenant_id, project),
             )
         )
         if tenant_id not in tenant_ids:
@@ -1395,6 +1756,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             unmerged_runs=unmerged.get(tid, 0),
             postmerge_pending=postmerge.get(tid, 0),
             dossier_waiting=dossier_waiting.get(tid, 0),
+            knowledge_projects=_knowledge_projects(tid),
         )
         for tid in tenant_ids
     ]

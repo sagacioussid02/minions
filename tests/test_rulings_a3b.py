@@ -38,7 +38,7 @@ INDEPENDENT_REASON = "merge response lost; outcome unproven"
 
 
 class _MergeGH:
-    def __init__(self, head: str, repo: str | None = None) -> None:
+    def __init__(self, head: str, repo: str | None = "duetclaude/wordtally") -> None:
         self.head = head
         self.repo = repo
         self.comments: list[str] = []
@@ -80,8 +80,20 @@ def _merge_settings(consent: bool = True) -> Any:
     )
 
 
+def _settled(q: QuestionRecord, kw: dict[str, Any]) -> QuestionRecord:
+    """Repair B round 2: a settled question carries the approval revision
+    captured at settle time, as the real answer and decide paths do."""
+    from minions.questions.view import snapshot_facts
+
+    if q.status in (QuestionStatus.ANSWERED, QuestionStatus.DECIDED) and (
+        "approval_revision" not in kw
+    ):
+        q.approval_revision = snapshot_facts(q)
+    return q
+
+
 def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
-    return QuestionRecord(
+    q = QuestionRecord(
         project="wordtally",
         asker_role="fix_decision",
         asker_agent_id="fix_decision@wordtally",
@@ -90,6 +102,7 @@ def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
         status=status,
         **kw,
     )
+    return _settled(q, kw)
 
 
 def _merge_question(**kw: Any) -> QuestionRecord:
@@ -173,6 +186,10 @@ def _escalate_via_fix_decision(
     q.decision = "Merge the PR as it is"
     q.pr_action = "merge"
     q.risk = "low"
+    # As the real decide path does, freeze the approval revision at settle.
+    from minions.questions.view import capture_approval_revision
+
+    capture_approval_revision(q)
     questions.save(q)
     record.escalated_at_head = "aaa1111"
     runs.update(record)
@@ -334,14 +351,14 @@ def test_manifest_repo_contradicting_run_url_is_denied(tmp_path: Path) -> None:
 
     out = _apply(runs, questions, gh)
 
-    assert out[0].status == "reasked" and gh.merged == []
+    assert out[0].status == "waiting" and gh.merged == []
     after = runs.get(rec.decision_id)
     assert after is not None and after.escalated_question_id == str(q.id)  # not applied
-    assert after.ruling_receipt_question_id is None  # no receipt for an unapplied ruling
+    # Repair B round 2: a denied receipt, never an applied or routed one.
+    assert after.ruling_receipt_result == "denied"
     back = questions.get(q.id)
-    assert back is not None and back.status is QuestionStatus.ASKED
-    reason = back.recommendation or ""
-    assert "duetclaude/wordtally" in reason and "other/repo" in reason
+    assert back is not None and back.status is QuestionStatus.DECIDED  # untouched
+    assert "duetclaude/wordtally" in out[0].reason and "other/repo" in out[0].reason
 
 
 def test_client_repo_contradicting_the_ruling_is_denied(tmp_path: Path) -> None:
@@ -402,7 +419,35 @@ def test_real_apply_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
 
 
 def test_real_close_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
-    """Same receipt discipline on a carried-out (non-merge) action."""
+    """Same receipt discipline on a carried-out (non-merge) action.
+
+    Repair B round 3: a close is left to the owner (GitHub's close has no
+    head condition), so the carried-out action here is another round; the
+    close's own receipt reads "waiting"."""
+    q = _question(
+        QuestionStatus.DECIDED,
+        decision="Another round.",
+        pr_action="another_round",
+        related_pr_number=5,
+        related_pr_repo="duetclaude/wordtally",
+        related_pr_url=URL,
+    )
+    runs, questions, rec = _setup(tmp_path, q)
+    gh = _MergeGH("aaa1111")
+
+    out = _apply(runs, questions, gh)
+    assert [o.status for o in out] == ["applied"]
+
+    after = runs.get(rec.decision_id)
+    assert after is not None
+    assert after.ruling_receipt_result == "applied"
+    assert after.ruling_receipt_head == "aaa1111"
+    decision = lead_decision_for_ruling(question=q, run=after)
+    assert decision.object["outcome"] == "applied"
+    assert decision.object["head"] == "aaa1111"
+
+
+def test_a_close_ruling_is_left_to_the_owner_with_a_waiting_receipt(tmp_path: Path) -> None:
     q = _question(
         QuestionStatus.DECIDED,
         decision="Close the PR.",
@@ -415,15 +460,9 @@ def test_real_close_path_receipt_feeds_the_lead_record(tmp_path: Path) -> None:
     gh = _MergeGH("aaa1111")
 
     out = _apply(runs, questions, gh)
-    assert [o.status for o in out] == ["applied"] and gh.closed == [5]
-
+    assert out[0].status == "waiting" and gh.closed == [] and gh.comments == []
     after = runs.get(rec.decision_id)
-    assert after is not None
-    assert after.ruling_receipt_result == "applied"
-    assert after.ruling_receipt_head == "aaa1111"
-    decision = lead_decision_for_ruling(question=q, run=after)
-    assert decision.object["outcome"] == "applied"
-    assert decision.object["head"] == "aaa1111"
+    assert after is not None and after.ruling_receipt_result == "waiting"
 
 
 def test_denied_receipt_never_promotes_after_a_later_escalation(tmp_path: Path) -> None:

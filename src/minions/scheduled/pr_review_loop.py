@@ -30,6 +30,7 @@ from minions.crews.engineer_runs_store import (
     EngineerRunStore,
     PRReviewerAssignment,
     ReviewerVerdict,
+    owner_only_held,
 )
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -85,6 +86,10 @@ class PRReviewLoopReport(BaseModel):
     started_at: str
     finished_at: str
     outcomes: list[PRReviewLoopOutcome] = Field(default_factory=list)
+    # Bounded post-merge work-order outcomes from the tenant pass
+    # (Dot #747 point 5): WorkOrderCheckOutcome objects, typed as Any
+    # to keep this module free of a post_deploy_verify import cycle.
+    work_order_outcomes: list[Any] = Field(default_factory=list)
 
     @property
     def assigned(self) -> int:
@@ -892,6 +897,8 @@ def run_pr_review_loop(
     design_answerer: DesignAnswerer | None = None,
     learning_store: Any = None,
     in_place_dispatch: Literal["owner_sweep", "fix_decision"] = "owner_sweep",
+    task_store: Any = None,
+    post_merge_limit: int = 5,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -1233,7 +1240,16 @@ def run_pr_review_loop(
                     and record.escalated_question_id is None
                     and _engineer_advanced_since_response(record)
                 ):
-                    if record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
+                    from minions.crews.engineer_runs_store import owner_handoff_state
+                    from minions.scheduled.pr_owner_sweep import _observed_head
+
+                    if record.owner_action_handoff and (
+                        owner_handoff_state(record, _observed_head(github, record)) == "active"
+                    ):
+                        # Repair B round 4 (Dot): left to the owner at this
+                        # head; nothing is asked again until the PR moves.
+                        outcome_status = "handoff"
+                    elif record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
                         record.review_round += 1
                         record.creator_response_posted_at = datetime.now(tz=UTC)
                         if not dry_run:
@@ -1251,6 +1267,10 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            # Repair B round 3 (Dot): pin the observed head.
+                            from minions.scheduled.pr_owner_sweep import _observed_head
+
+                            record.escalated_at_head = _observed_head(github, record)
                             # PR-A3b: stamp ONLY if this escalation creates the hold.
                             from minions.crews.engineer_runs_store import (
                                 stamp_escalation_hold,
@@ -1270,7 +1290,9 @@ def run_pr_review_loop(
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
-                    and not record.owner_must_merge
+                    # Repair B round 5 (Dot): one held predicate, which
+                    # also holds an owner-only handoff at this head.
+                    and not owner_only_held(record, head_sha)
                     and ci_conclusion == "success"
                     and allow_merge
                     # question-overlays D2: a live question about this PR or
@@ -1373,10 +1395,45 @@ def run_pr_review_loop(
                 )
             )
 
+    # Bounded post-merge verification (Dot #747 point 5): the tenant
+    # review sweep is where merge evidence arrives, so a tenant's
+    # merged work orders are re-checked HERE — bounded per project,
+    # isolated per project — instead of waiting for the weekly founder
+    # post-deploy workflow. No deploy probes, no new owner Decision
+    # from this path (tenant failures are recorded, never filed), and
+    # delivery scheduling / owner gates are untouched.
+    work_order_outcomes: list[Any] = []
+    if tenant_id is not None and task_store is not None and not dry_run:
+        from minions.scheduled.post_deploy_verify import (
+            run_tenant_post_merge_work_order_checks,
+        )
+
+        class _NullNotifier:
+            def notify_approval_request(self, decision: Any) -> None:
+                pass
+
+            def notify_decision_resolved(self, decision: Any) -> None:
+                pass
+
+            def notify_text(self, *, subject: str, body: str) -> None:
+                pass
+
+        tenant_manifests = [m for (tid, _n), m in manifests.items() if tid == tenant_id]
+        work_order_outcomes = run_tenant_post_merge_work_order_checks(
+            manifests=tenant_manifests,
+            runs_store=engineer_runs_store,
+            task_store=task_store,
+            decision_store=store,
+            notifier=_NullNotifier(),
+            open_github_client=open_github_client,
+            limit=post_merge_limit,
+        )
+
     return PRReviewLoopReport(
         started_at=started,
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
+        work_order_outcomes=work_order_outcomes,
     )
 
 

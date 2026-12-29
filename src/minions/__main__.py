@@ -147,6 +147,123 @@ direction_app = typer.Typer(
     help="Project direction: baselines, what changed, and the crew's direction.",
 )
 app.add_typer(direction_app, name="direction")
+intelligence_app = typer.Typer(
+    no_args_is_help=True,
+    help="Company knowledge: refresh a project's knowledge baseline and show its receipts.",
+)
+app.add_typer(intelligence_app, name="intelligence")
+throughput_app = typer.Typer(
+    no_args_is_help=True,
+    help="Throughput and value: read-only stage measurement (#751 T-1).",
+)
+app.add_typer(throughput_app, name="throughput")
+
+
+@throughput_app.command("stages")
+def throughput_stages(
+    tenant: Annotated[
+        str | None, typer.Option("--tenant", help="Tenant id (required unless --all-tenants).")
+    ] = None,
+    project: Annotated[str | None, typer.Option("--project", help="One project.")] = None,
+    days: Annotated[int, typer.Option("--days", help="Plans created in the last N days.")] = 14,
+    all_tenants: Annotated[
+        bool, typer.Option("--all-tenants", help="Operator-only read across tenants.")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="The whole report, with per-order chains, as JSON.")
+    ] = False,
+) -> None:
+    """How long approved orders take to merge and release, from authoritative
+    times only (one snapshot, read-only). Unknown, censored, not applicable
+    and invalid are counted, never read as zero."""
+    import json as _json
+
+    from minions.throughput.load import read as read_stages
+    from minions.throughput.stages import render, to_json
+
+    if not tenant and not all_tenants:
+        typer.echo("Pass --tenant <id>, or --all-tenants for the operator-only read.", err=True)
+        raise typer.Exit(code=2)
+    if tenant and all_tenants:
+        typer.echo("Pass either --tenant or --all-tenants, not both.", err=True)
+        raise typer.Exit(code=2)
+    report = read_stages(tenant=tenant, project=project, days=days)
+    if as_json:
+        typer.echo(_json.dumps(to_json(report), default=str, indent=2))
+        return
+    for line in render(report):
+        typer.echo(line)
+
+
+def _intelligence_manifest(project: str, tenant: str | None) -> Any:
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    return m
+
+
+@intelligence_app.command("refresh")
+def intelligence_refresh(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Refresh one project's knowledge baseline (company-knowledge K-2).
+
+    Dry run by default: it reads and reports what it would write, and writes
+    nothing (no claim, no version, no receipt). Calls no model."""
+    from minions.intelligence.live import refresh_project
+
+    m = _intelligence_manifest(project, tenant)
+    result = refresh_project(m, reason="manual", dry_run=dry_run)
+    prefix = "dry run: " if dry_run else ""
+    typer.echo(f"{prefix}{project}: {result.summary()}")
+
+
+@intelligence_app.command("show")
+def intelligence_show(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    limit: int = typer.Option(10, help="How many recent refresh receipts to show."),
+) -> None:
+    """The project's current baseline and its recent refresh receipts."""
+    from minions.db.connection import tenant_scope
+    from minions.intelligence.cohort import enabled
+    from minions.intelligence.live import resolve_ref
+    from minions.intelligence.store_factory import make_intelligence_store
+
+    m = _intelligence_manifest(project, tenant)
+    ref, why = resolve_ref(m)
+    if ref is None:
+        typer.echo(f"{project}: identity unknown ({why}); nothing to show")
+        return
+    on, off_why = enabled(ref.tenant_id, ref.project_id)
+    typer.echo(f"{project}: {'enabled' if on else 'not enabled (' + off_why + ')'}")
+    with tenant_scope(ref.tenant_id):
+        st: Any = make_intelligence_store()
+        cur = st.current(ref.tenant_id, ref.project_id, ref.generation)
+        typer.echo(
+            f"current baseline: v{cur.version} ({cur.baseline_id})"
+            if cur
+            else "no current baseline"
+        )
+        if not hasattr(st, "refresh_receipts"):
+            return
+        try:
+            rows = st.refresh_receipts(ref.tenant_id, ref.project_id, ref.generation)
+        except Exception as e:  # noqa: BLE001 - e.g. the receipts table is not applied yet
+            typer.echo(f"refresh receipts could not be read ({type(e).__name__})")
+            return
+        for r in rows[-limit:]:
+            sha = (r.observed_sha or "")[:12] or "-"
+            code = f" {r.reason_code}" if r.reason_code else ""
+            typer.echo(f"  {r.started_at:%Y-%m-%d %H:%M} {r.reason}: {r.outcome}{code} sha {sha}")
 
 
 @app.callback()
@@ -2997,6 +3114,22 @@ def worker(
             visit=str(job.payload.get("visit") or "end"),
         )
 
+    def _has_pending_proposal(tenant_id: UUID) -> bool:
+        """Whether the tenant has a pending sprint proposal now (#389)."""
+        from minions.scheduled.proposal_lifecycle import is_sprint_proposal
+
+        tenant = str(tenant_id)
+        return any(
+            d.tenant_id == tenant and is_sprint_proposal(d)
+            for d in _store().list_by_status(DecisionStatus.PENDING)
+        )
+
+    def _knowledge_catch_up(tenant_id: UUID) -> str:
+        """company-knowledge K-2 task 2: the refresh-only catch-up visit."""
+        from minions.intelligence.live import catch_up_tenant
+
+        return catch_up_tenant(str(tenant_id))
+
     def _proposal_check(tenant_id: UUID) -> str:
         """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
         from datetime import UTC, datetime
@@ -3096,6 +3229,7 @@ def worker(
         from minions.crews.engineer import branch_has_operator_commits
         from minions.learning.store_factory import make_agent_learning_store
         from minions.scheduled import run_pr_review_loop
+        from minions.tasks.store_factory import make_task_store
 
         runs = make_engineer_runs_store(ENGINEER_RUNS_PATH)
         tenant = str(tenant_id)
@@ -3168,6 +3302,9 @@ def worker(
             tenant_id=tenant,
             learning_store=make_agent_learning_store(AGENT_LEARNING_PATH),
             in_place_dispatch="fix_decision",
+            # Dot #747 point 5: bounded post-merge work-order checks run
+            # inside this tenant review sweep, not a week later.
+            task_store=make_task_store(TASKS_PATH),
         )
 
         # First-user test B3: the hosted repair loop. A PR whose owner or
@@ -3212,7 +3349,13 @@ def worker(
             engineer_runs_store=runs,
             open_github=lambda m: _open_github_client(m, required=False),
             settings_for=_ruling_settings,
+            notifier=_notifier(),
         )
+        # Repair B round 4 (Dot): every ruling outcome is shown with its
+        # reason, so a handoff to the owner (for example a close left to
+        # them) is visible in the job, not only counted.
+        for ro in rulings:
+            typer.echo(f"ruling {ro.project} #{ro.pr_number}: {ro.status} ({ro.reason})")
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3224,6 +3367,9 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             notifier=_notifier(),
         )
+        for rp in repairs:
+            if rp.status == "parked":
+                typer.echo(f"repair {rp.project} #{rp.pr_number}: parked ({rp.reason})")
         repair_counts = {
             k: sum(1 for o in repairs if o.status == k)
             for k in ("dispatched", "leased", "escalated", "parked")
@@ -3617,45 +3763,59 @@ def worker(
             f"conflicts {conflicts}; post-merge {watched}; dossiers {dossiers}"
         )
 
+    from minions.startup.gate import filter_projects, gate_handler
+
+    def _execute_projects(tenant_id: UUID) -> list[str]:
+        # beta-startup-lifecycle S-2: the execute sweep skips a project the
+        # startup gate holds, by name; its siblings are untouched.
+        return filter_projects(tenant_id, _tenant_projects(tenant_id), "execute_approved")
+
+    raw_handlers = {
+        JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
+        JobKind.WEEKLY_PLANNING: make_planning_handler(
+            run_planning=_plan,
+            pending_proposal=pending_sprint_proposal,
+            already_planned=planned_by_job,
+            in_flight=in_flight_sprint,
+            initial_analysis_pending=lambda tenant_id, project: initial_analysis_pending(
+                store, tenant_id, project
+            ),
+            lock=tenant_planning_lock,
+        ),
+        JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
+        JobKind.EXECUTE_APPROVED: make_execute_handler(
+            tenant_projects=_execute_projects, execute=_execute, lock=tenant_execute_lock
+        ),
+        JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
+        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(
+            check=_proposal_check,
+            has_pending=_has_pending_proposal,
+            catch_up=_knowledge_catch_up,
+        ),
+        JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
+        JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
+        JobKind.SITE_SENTRY: make_site_sentry_handler(
+            run=_site_sentry, run_deploy=_site_deploy_check
+        ),
+        JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
+        JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
+        JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
+        # #178 D4: a war room re-plans while its sprint is still in flight
+        # (the planner is told what's in flight), but never over a pending
+        # proposal.
+        JobKind.WAR_ROOM_REPLAN: make_planning_handler(
+            run_planning=_plan,
+            pending_proposal=pending_sprint_proposal,
+            already_planned=planned_by_job,
+            in_flight=None,
+            lock=tenant_planning_lock,
+        ),
+    }
     deps = WorkerDeps(
         store=store,
-        handlers={
-            JobKind.PR_REVIEW: make_pr_review_handler(review=_pr_review),
-            JobKind.WEEKLY_PLANNING: make_planning_handler(
-                run_planning=_plan,
-                pending_proposal=pending_sprint_proposal,
-                already_planned=planned_by_job,
-                in_flight=in_flight_sprint,
-                initial_analysis_pending=lambda tenant_id, project: initial_analysis_pending(
-                    store, tenant_id, project
-                ),
-                lock=tenant_planning_lock,
-            ),
-            JobKind.SCRUM: make_scrum_handler(run_scrum=_scrum),
-            JobKind.EXECUTE_APPROVED: make_execute_handler(
-                tenant_projects=_tenant_projects, execute=_execute, lock=tenant_execute_lock
-            ),
-            JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-            JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
-            JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
-            JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
-            JobKind.SITE_SENTRY: make_site_sentry_handler(
-                run=_site_sentry, run_deploy=_site_deploy_check
-            ),
-            JobKind.PO_JUDGMENT: make_po_judgment_handler(run=_po_judgment),
-            JobKind.INITIATIVE: make_initiative_handler(run=_initiative),
-            JobKind.DOSSIER_ANALYSIS: make_dossier_analysis_handler(run=_dossier_analysis),
-            # #178 D4: a war room re-plans while its sprint is still in flight
-            # (the planner is told what's in flight), but never over a pending
-            # proposal.
-            JobKind.WAR_ROOM_REPLAN: make_planning_handler(
-                run_planning=_plan,
-                pending_proposal=pending_sprint_proposal,
-                already_planned=planned_by_job,
-                in_flight=None,
-                lock=tenant_planning_lock,
-            ),
-        },
+        # beta-startup-lifecycle S-2: a project-scoped job is checked again
+        # where it executes; a held job finishes without running.
+        handlers={kind: gate_handler(kind, h) for kind, h in raw_handlers.items()},
         materialize=lambda now: materialize_jobs(store, load_scheduler_inputs(), now),
         record_activity=append_activity,
         notifier=_notifier(),
@@ -4616,7 +4776,10 @@ def cron_post_deploy_verify(
         deployment_store=make_deployment_store(DEPLOYMENTS_PATH),
         decision_store=_store(),
         notifier=_notifier(),
-        open_github_client=_open_github_client,
+        # required=False (Dot #747 point 3): a revoked installation for
+        # one project must degrade to read-unverified for that project,
+        # never abort the whole sweep with typer.Exit.
+        open_github_client=lambda m: _open_github_client(m, required=False),
         dry_run=dry_run,
         projects=[project] if project else None,
         # work-orders-plan-gate task 7: re-run merged work orders' checks
@@ -6301,6 +6464,70 @@ def audit_correct_window(
         rprint(f"[green]correction stored beside the original records: {record.id}[/green]")
     else:
         rprint("[dim]a correction under this rules version was already stored; kept as is[/dim]")
+
+
+@cost_app.command("holds")
+def cost_holds(
+    tenant: str | None = typer.Option(None, help="Only this tenant's holds."),
+    project: str | None = typer.Option(None, help="Only this project's holds."),
+) -> None:
+    """List live budget holds with their age (open, or usage unknown).
+
+    A hold reserves headroom before a paid call; it is not spend. A hold
+    whose usage is unknown keeps counting until it is released."""
+    from datetime import UTC, datetime
+
+    from minions.budget_holds.store_factory import make_hold_store
+
+    now = datetime.now(tz=UTC)
+    holds = make_hold_store().live(tenant_id=tenant, project=project)
+    if not holds:
+        rprint("[dim]no live budget holds[/dim]")
+        return
+    table = Table(title="Live budget holds")
+    for col in ("Hold", "Tenant", "Project", "Operation", "Status", "Held (USD)", "Age"):
+        table.add_column(col, justify="right" if col == "Held (USD)" else "left")
+    for h in holds:
+        age = h.age_seconds(now)
+        table.add_row(
+            h.id,
+            h.tenant_id,
+            h.project,
+            h.operation,
+            h.status + (f" ({h.reason})" if h.reason else ""),
+            f"${h.remaining_usd:.4f}",
+            f"{age / 3600:.1f} h" if age >= 3600 else f"{age / 60:.0f} min",
+        )
+    console.print(table)
+
+
+@cost_app.command("release-hold")
+def cost_release_hold(
+    hold_id: str = typer.Argument(..., help="The hold to release."),
+    reason: str = typer.Option(..., help="Why it is released (recorded on the hold)."),
+    yes: bool = typer.Option(False, "--yes", help="Release it; without this, only show it."),
+) -> None:
+    """Release a live budget hold so it stops counting against the budget.
+
+    The operator's release: the only way a hold whose usage is unknown stops
+    counting. Dry run unless --yes."""
+    from datetime import UTC, datetime
+
+    from minions.budget_holds.store_factory import make_hold_store
+
+    store = make_hold_store()
+    hold = store.get(hold_id)
+    if hold is None:
+        rprint(f"[red]no budget hold {hold_id}[/red]")
+        raise typer.Exit(1)
+    if not yes:
+        rprint(
+            f"would release {hold.id} ({hold.project}, {hold.operation}, {hold.status}, "
+            f"${hold.remaining_usd:.4f} held); pass --yes to release it"
+        )
+        return
+    released = store.release(hold_id, reason, now=datetime.now(tz=UTC))
+    rprint(f"released {released.id}: {released.reason}")
 
 
 @cost_app.command("tail")

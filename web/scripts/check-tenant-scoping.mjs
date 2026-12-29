@@ -75,6 +75,7 @@ const SCOPED_TABLES = [
   "site_incidents",
   "slot_ledger",
   "work_requests",
+  "budget_holds",
 ];
 
 const ALLOW = /tenant-scoping: allow-global/;

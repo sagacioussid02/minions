@@ -90,6 +90,17 @@ class FilteredStore:
     def list_by_status(self, status: Any) -> list[Decision]:
         return [d for d in self._decisions if d.status == status]
 
+    def all_decisions(self) -> list[Decision]:
+        """Every decision in the underlying store (PR-D3b rider).
+
+        The claimed/write set above is the filtered list; counts that
+        need the project's complete scoped history — which sprint was
+        its first, so the floor target matches the full sweep's — must
+        read THIS, never the filtered list. Without it the dedicated
+        close computed target 1 where the sweep computed 2 (Dot,
+        comment 114)."""
+        return list(self._store.list_all())
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
@@ -183,7 +194,7 @@ def build_close_deps(
             return StageResult(
                 outcome="evaluated",
                 reason=(
-                    "no-op: audit is terminal-only; midpoint visit "
+                    "no-op: audit-terminal-only — audit is terminal-only; midpoint visit "
                     f"[{ctx.window.start.isoformat()}, {ctx.window.end.isoformat()}) "
                     "runs floor/steer/lead in-window"
                 ),
@@ -264,7 +275,8 @@ def build_close_deps(
         if new:
             return StageResult(outcome="evaluated", written_ids=tuple(new))
         return StageResult(
-            outcome="evaluated", reason="no-op: no blocked order was replanned this visit"
+            outcome="evaluated",
+            reason="no-op: no-blocked-orders — no blocked order was replanned this visit",
         )
 
     def stage_steer(ctx: CloseContext) -> StageResult:
@@ -289,7 +301,8 @@ def build_close_deps(
             return StageResult(outcome="evaluated", written_ids=tuple(new))
         return StageResult(
             outcome="evaluated",
-            reason="no-op: steering made no change (not triggered, or no candidate passed)",
+            reason="no-op: steering-no-change — steering made no change "
+            "(not triggered, or no candidate passed)",
         )
 
     def stage_learning(ctx: CloseContext) -> StageResult:
@@ -303,7 +316,8 @@ def build_close_deps(
             return StageResult(outcome="evaluated", written_ids=tuple(ids))
         if not tasks_for(ctx.decision):
             return StageResult(
-                outcome="evaluated", reason="no-op: the sprint has no tasks to learn from"
+                outcome="evaluated",
+                reason="no-op: no-tasks-to-learn — the sprint has no tasks to learn from",
             )
         return StageResult(
             outcome="unverified",
@@ -464,14 +478,20 @@ def build_close_deps(
                 parsed = merged_at
             if parsed is None or parsed <= receipt.cutoff:
                 continue
+            head_at_merge = getattr(raw, "head_sha", None) or ""
+            merge_sha = getattr(raw, "merge_commit_sha", None) or ""
+            if not head_at_merge or not merge_sha:
+                # PR-D3b (iii): no SHA/head read back from GitHub —
+                # an unverified candidate, never a fulfillment.
+                continue
             out.append(
                 close_pass.Fulfillment(
                     tenant_id=d.tenant_id or "",
                     project=d.project,
                     decision_id=str(d.id),
                     pr_number=t.pr_number,
-                    head_at_merge=getattr(raw, "head_sha", None) or "",
-                    merge_sha=getattr(raw, "merge_commit_sha", None) or "",
+                    head_at_merge=head_at_merge,
+                    merge_sha=merge_sha,
                     merged_at=parsed,
                     terminal_receipt_id=receipt.id,
                 )
@@ -547,7 +567,98 @@ def build_close_deps(
         late_merges_for=late_merges_for,
         close_attempts_for=close_attempts_for,
         learning_correction_for=learning_correction_for,
+        retro=_close_retro(
+            manifests_by_key=manifests_by_key,
+            engineer_runs_store=engineer_runs_store,
+            questions=questions,
+            tasks_for=tasks_for,
+            decision_store=store,
+        ),
         holder=holder,
+    )
+
+
+def _close_retro(
+    *,
+    manifests_by_key: dict[tuple[str | None, str], Any],
+    engineer_runs_store: Any,
+    questions: Sequence[Any],
+    tasks_for: Any,
+    decision_store: Any,
+) -> Any:
+    """The K-4 retro hook (company-knowledge), or None when no project is in
+    the knowledge cohort. Nothing here can fail an ordinary close: the store
+    is built inside the hook's own error boundary, and a failure to set the
+    hook up leaves the close exactly as it was."""
+    try:
+        from minions.intelligence.cohort import read_state
+
+        state = read_state()
+        if not state.switch_on or not state.keys:
+            return None
+        from pathlib import Path
+
+        from minions.deployments.store_factory import make_deployment_store
+        from minions.intelligence.live import resolve_canonical
+        from minions.intelligence.store_factory import make_intelligence_store
+        from minions.retro.live import make_close_retro
+        from minions.retro.store_factory import make_retro_store
+    except Exception:  # noqa: BLE001 - no retro is the close as it was
+        logger.warning("retro hook unavailable; closes proceed without it", exc_info=True)
+        return None
+
+    data = Path(__file__).resolve().parents[3] / "data" / "local"
+
+    def deployments_for(d: Decision) -> list[Any] | None:
+        try:
+            return list(
+                make_deployment_store(data / "deployments.json").list_for_project(d.project)
+            )
+        except Exception:  # noqa: BLE001 - unreadable deploys leave reverts unverified
+            return None
+
+    def revert_state_for(d: Decision, revert_id: str, merge_sha: str, cutoff: Any) -> str:
+        """Conservative: the records here never prove that a rollback
+        actually reversed this merge (a deploy-revert decision can be
+        resolved by an unrelated hotfix, in another repository). So a
+        deploy-revert decision for this exact merge SHA in this project is
+        ``proposed`` while nothing under it has merged, and ``unverified``
+        once something has; it is never ``merged``. Anything else is
+        ``unverified``."""
+        try:
+            from minions.deployments.revert import KIND as REVERT_KIND
+
+            found = decision_store.get(revert_id)
+            if found is None or found.project != d.project:
+                return "unverified"
+            extra = found.model_extra or {}
+            if extra.get("kind") != REVERT_KIND or extra.get("merge_sha") != merge_sha:
+                return "unverified"
+            for r in engineer_runs_store.list_all():
+                if str(getattr(r, "decision_id", "")) == revert_id and (
+                    getattr(r, "pr_state", None) == "merged"
+                ):
+                    return "unverified"
+            return "proposed"
+        except Exception:  # noqa: BLE001
+            return "unverified"
+
+    def current_generation_for(d: Decision) -> int | None:
+        found, _ = resolve_canonical(manifests_by_key.get((d.tenant_id, d.project)))
+        return int(found.ref.generation) if found is not None else None
+
+    return make_close_retro(
+        store_for=make_retro_store,
+        manifest_for=lambda d: manifests_by_key.get((d.tenant_id, d.project)),
+        runs_for=lambda: list(engineer_runs_store.list_all()),
+        deployments_for=deployments_for,
+        revert_state_for=revert_state_for,
+        questions=questions,
+        task_ids_for=lambda d: {str(t.id) for t in tasks_for(d)},
+        current_for=lambda scope: make_intelligence_store().current(
+            scope.tenant_id, scope.project_id, scope.generation
+        ),
+        current_generation_for=current_generation_for,
     )
 
 
@@ -623,6 +734,10 @@ def run_sprint_close_visit(
         f"fulfillments {len(report.fulfillments_written)}",
         f"questions {len(report.questions_filed)}",
     ]
+    # K-4: the retro's own typed outcome (written, pending, unverified,
+    # waiting_for_lead, disabled, store_unavailable, error).
+    for entry in report.retros:
+        parts.append(f"retro {entry.split(':', 1)[1] if ':' in entry else entry}")
     if report.skipped_claim:
         parts.append(f"skipped (claim held): {report.skipped_claim}")
     return "sprint_close " + ", ".join(parts) + f" for sprint {decision.sprint_number}"

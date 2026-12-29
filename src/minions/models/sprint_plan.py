@@ -12,7 +12,7 @@ See openspec/changes/sprint-tasks-memory/ for the full design.
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -192,6 +192,20 @@ class PlanItem(BaseModel):
     checks: list[WorkCheck] = Field(default_factory=list)
     not_paths: list[str] = Field(default_factory=list)
     not_symbols: list[str] = Field(default_factory=list)
+    # company-knowledge K-3: the ids of the pinned facts this order rests on.
+    # Kept only when they were presented to the crew (stamp_knowledge);
+    # empty on plans predating it and on every plan outside the cohort.
+    evidence_facts: list[str] = Field(default_factory=list)
+
+    @field_validator("evidence_facts", mode="before")
+    @classmethod
+    def _evidence_facts(cls, v: object) -> object:
+        """Cited ids as text; anything malformed is dropped, never fatal."""
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list):
+            return []
+        return [str(x).strip() for x in v if isinstance(x, str | int) and str(x).strip()]
 
     @field_validator("addresses_floor", mode="before")
     @classmethod
@@ -378,6 +392,14 @@ class StructuredSprintPlan(BaseModel):
     # sprint, which carries neither field.
     prior_close_unverified: bool = False
     prior_close_stamp: str = ""
+    # company-knowledge K-3: the server's knowledge stamp, written by
+    # stamp_knowledge on every plan; a model-supplied value never stays.
+    knowledge: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("knowledge", mode="before")
+    @classmethod
+    def _knowledge(cls, v: object) -> object:
+        return v if isinstance(v, dict) else {}
 
     @field_validator("floor_response", mode="before")
     @classmethod

@@ -34,7 +34,7 @@ import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from minions.preflight.autodetect import effective_config
 from minions.preflight.models import (
@@ -126,8 +126,10 @@ def run_preflight(
     scratch = Path(tempfile.mkdtemp(prefix="minions-preflight-"))
     try:
         _populate_scratch(repo_clone, scratch, target_branch=target_branch)
+        patches = list(patches)
         _apply_patches(patches, scratch)
         commit_sha = _git_head(scratch) or "unknown"
+        scratch_verified = _scratch_is_commit_plus(scratch, patches)
 
         started = datetime.now(UTC)
         steps: list[PreflightStepResult] = []
@@ -137,6 +139,13 @@ def run_preflight(
             command = getattr(config, step_name)
             if not command:
                 continue
+            if step_name == "test" and scratch_verified:
+                # Repair A round 5 (Dot): re-check right before the test
+                # runs. Install/typecheck/build may rewrite tracked files;
+                # a tracked change the patches don't account for leaves
+                # the test evidence unbound (delivery is unaffected).
+                # Untracked build output (ignored or not) is not counted.
+                scratch_verified = _scratch_is_commit_plus(scratch, patches, untracked=False)
             missing = _missing_tool(command, scratch)
             if missing is not None:
                 adjustments.append(
@@ -179,6 +188,7 @@ def run_preflight(
         return PreflightReport(
             project=project_name,
             commit_sha=commit_sha,
+            scratch_verified=scratch_verified,
             started_at=started,
             finished_at=datetime.now(UTC),
             network_posture=config.network,
@@ -360,6 +370,154 @@ def _step_aborts(step: str, config: PreflightConfig) -> bool:
     return False
 
 
+_TEST_REPORT_NAME = ".minions-preflight-junit.xml"
+_TEST_REPORT_VITEST = ".minions-preflight-vitest.json"
+_TEST_REPORT_GO = ".minions-preflight-go.jsonl"
+
+
+def _with_test_reporter(command: str, scratch: Path) -> tuple[str, str | None, Path | None]:
+    """Attach a machine-readable reporter to a direct test command.
+
+    Test-evidence fix (Dot #747 review): the receipts must come from
+    the ACTUAL preflight test step's execution, not a second run.
+    Only a direct, unchained pytest / vitest / ``go test`` invocation
+    without an existing reporter can carry the flags; anything else
+    returns the command unchanged with no reporter (no receipts).
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return command, None, None
+    if not tokens or any(sep in command for sep in ("&&", ";", "|", "`", "$(")):
+        return command, None, None
+    if any(f in command for f in ("--junitxml", "--reporter", "--outputFile")):
+        return command, None, None
+    low = command.lower()
+    if "pytest" in tokens or any(
+        tokens[i : i + 2] == ["-m", "pytest"] for i in range(len(tokens) - 1)
+    ):
+        report = scratch / _TEST_REPORT_NAME
+        return f"{command} --junitxml={report}", "pytest-junit", report
+    if "vitest" in tokens:
+        report = scratch / _TEST_REPORT_VITEST
+        cmd = command if "run" in tokens else command.replace("vitest", "vitest run", 1)
+        return f"{cmd} --reporter=json --outputFile={report}", "vitest-json", report
+    if tokens[:2] == ["go", "test"] or re.search(r"\bgo\s+test\b", low):
+        report = scratch / _TEST_REPORT_GO
+        return f"{command} -json > {report}", "go-json", report
+    return command, None, None
+
+
+def _parse_test_receipts(kind: str, text: str) -> dict[str, Any] | None:
+    """Per-test execution receipts from a reporter file's text.
+
+    Returns ``{passed, failed, skipped, errored, passed_ids,
+    failed_ids, skipped_ids, errored_ids}`` (bare names + full ids),
+    or None when nothing parseable was recorded. A SKIPPED testcase
+    is a skipped receipt — it never lands in ``passed``.
+    """
+    import json as _json
+    import xml.etree.ElementTree as ET
+
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    errored: list[str] = []
+    ids: dict[str, list[str]] = {
+        "passed_ids": [],
+        "failed_ids": [],
+        "skipped_ids": [],
+        "errored_ids": [],
+    }
+    seen = False
+    if kind == "pytest-junit":
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return None
+        for case in root.iter("testcase"):
+            name = case.get("name")
+            if not name:
+                continue
+            seen = True
+            full = f"{case.get('classname')}::{name}" if case.get("classname") else name
+            if case.find("failure") is not None:
+                failed.append(name)
+                ids["failed_ids"].append(full)
+            elif case.find("error") is not None:
+                errored.append(name)
+                ids["errored_ids"].append(full)
+            elif case.find("skipped") is not None:
+                skipped.append(name)
+                ids["skipped_ids"].append(full)
+            else:
+                passed.append(name)
+                ids["passed_ids"].append(full)
+    elif kind == "vitest-json":
+        try:
+            data = _json.loads(text)
+        except (ValueError, TypeError):
+            return None
+        suites = data.get("testResults") if isinstance(data, dict) else None
+        if not isinstance(suites, list):
+            return None
+        for suite in suites:
+            if not isinstance(suite, dict):
+                continue
+            for entry in suite.get("assertionResults") or []:
+                if not isinstance(entry, dict) or not entry.get("title"):
+                    continue
+                seen = True
+                title = str(entry["title"])
+                full = f"{suite.get('name')}::{title}" if suite.get("name") else title
+                status = entry.get("status")
+                if status == "passed":
+                    passed.append(title)
+                    ids["passed_ids"].append(full)
+                elif status == "failed":
+                    failed.append(title)
+                    ids["failed_ids"].append(full)
+                elif status in ("skipped", "pending", "todo"):
+                    skipped.append(title)
+                    ids["skipped_ids"].append(full)
+    elif kind == "go-json":
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = _json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            test = event.get("Test")
+            if not isinstance(test, str) or not test:
+                continue
+            action = event.get("Action")
+            if action == "pass":
+                seen = True
+                passed.append(test)
+                ids["passed_ids"].append(test)
+            elif action == "fail":
+                seen = True
+                failed.append(test)
+                ids["failed_ids"].append(test)
+            elif action == "skip":
+                seen = True
+                skipped.append(test)
+                ids["skipped_ids"].append(test)
+    if not seen:
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "errored": sorted(set(errored)),
+        **{k: sorted(set(v)) for k, v in ids.items()},
+    }
+
+
 def _run_step(
     *,
     step: str,
@@ -369,7 +527,12 @@ def _run_step(
     network: NetworkPosture,
 ) -> PreflightStepResult:
     safe_env = _safe_env()
-    wrapped = _apply_network_sandbox(command, posture=network, step=step)
+    run_command = command
+    reporter_kind: str | None = None
+    report_path: Path | None = None
+    if step == "test":
+        run_command, reporter_kind, report_path = _with_test_reporter(command, scratch)
+    wrapped = _apply_network_sandbox(run_command, posture=network, step=step)
     start = time.monotonic()
     timed_out = False
     try:
@@ -401,6 +564,12 @@ def _run_step(
         ) + f"\n[preflight] step '{step}' timed out after {timeout}s"
     duration = time.monotonic() - start
     ok = (exit_code == 0) and not timed_out
+    receipts: dict[str, Any] | None = None
+    if reporter_kind is not None and report_path is not None and report_path.exists():
+        try:
+            receipts = _parse_test_receipts(reporter_kind, report_path.read_text(errors="replace"))
+        except OSError:
+            receipts = None
     return PreflightStepResult(
         step=step,  # type: ignore[arg-type]
         command=command,
@@ -410,6 +579,7 @@ def _run_step(
         duration_seconds=round(duration, 3),
         timed_out=timed_out,
         ok=ok,
+        test_receipts=receipts,
     )
 
 
@@ -525,6 +695,53 @@ def _populate_scratch(repo_clone: Path, scratch: Path, *, target_branch: str | N
                 capture_output=True,
                 timeout=5,
             )
+
+
+def _scratch_is_commit_plus(
+    scratch: Path, patches: list[object], *, untracked: bool = True
+) -> bool:
+    """Whether the scratch copy is its HEAD commit plus exactly ``patches``
+    (repair A round 4): Git re-hashes every tracked file, and the only
+    modified or untracked paths may be the patched ones, each holding its
+    patch content. Never raises; unverifiable is False."""
+    try:
+        subprocess.run(
+            ["git", "-C", str(scratch), "update-index", "-q", "--really-refresh"],
+            check=False,
+            capture_output=True,
+            timeout=120,
+        )
+        status = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(scratch),
+                "status",
+                "--porcelain",
+                "--untracked-files=all" if untracked else "--untracked-files=no",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
+    except Exception:  # noqa: BLE001 — unverifiable is not verified
+        return False
+    wanted = {
+        str(getattr(p, "path", "")): getattr(p, "content", None)
+        for p in patches
+        if isinstance(getattr(p, "path", None), str)
+    }
+    changed = {line[3:].strip().strip('"') for line in status.splitlines() if line.strip()}
+    if not changed <= set(wanted):
+        return False
+    for path, content in wanted.items():
+        try:
+            if (scratch / path).read_text() != content:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _apply_patches(patches: Iterable[object], scratch: Path) -> None:
