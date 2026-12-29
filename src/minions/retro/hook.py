@@ -60,6 +60,7 @@ class CloseRetro:
         receipt: Any,
         fulfillments: Sequence[Any] = (),
         stages: Mapping[str, Any] | None = None,
+        holds: Callable[[], bool] = lambda: True,
     ) -> str:
         """Write the retro once, or record why it could not be written, then
         append addenda for late feedback and fulfillments. Returns an outcome
@@ -82,13 +83,17 @@ class CloseRetro:
         except Exception:  # noqa: BLE001 - an unreadable answer is not part of the retro
             answer = None
         if existing is None or existing.status == "pending":
-            existing = self._write(store, ctx, receipt, scope, answer, stages or {})
-            if existing is None:
-                return "store_unavailable"
+            if not holds():
+                return "claim_lost"
+            written = self._write(store, ctx, receipt, scope, answer, stages or {}, holds)
+            if isinstance(written, str):
+                return written
+            existing = written
         if existing.status != "written":
             return existing.status
-        added = self._addenda(store, existing, fulfillments, answer)
-        return f"written+{added}" if added else "written"
+        added, failed = self._addenda(store, existing, fulfillments, answer, holds)
+        out = f"written+{added}" if added else "written"
+        return f"{out}+addendum_failed" if failed else out
 
     def _write(
         self,
@@ -98,7 +103,10 @@ class CloseRetro:
         scope: RetroScope,
         answer: OwnerAnswer | None,
         stages: Mapping[str, Any],
-    ) -> Retro | None:
+        holds: Callable[[], bool],
+    ) -> Retro | str:
+        """The stored retro, or why nothing was stored: ``claim_lost`` (the
+        close claim moved on, so nothing is written) or ``store_unavailable``."""
         try:
             inputs = self.inputs_for(ctx, receipt, scope, stages)
             at_close = _included(answer, receipt)
@@ -122,14 +130,18 @@ class CloseRetro:
                 created_at=ctx.now,
                 written_at=ctx.now,
             )
+            if not holds():
+                return "claim_lost"
             return store.write(retro)
         except Exception as exc:  # noqa: BLE001 - recorded, never raised into the close
             logger.warning("retro write failed for sprint %s", scope.decision_id, exc_info=True)
+            if not holds():
+                return "claim_lost"
             try:
                 return store.fail(scope, str(receipt.id), type(exc).__name__, ctx.now)
             except Exception:  # noqa: BLE001 - even the failure record failed: next visit
                 logger.warning("retro failure record failed for %s", scope.decision_id)
-                return None
+                return "store_unavailable"
 
     def _addenda(
         self,
@@ -137,8 +149,9 @@ class CloseRetro:
         retro: Retro,
         fulfillments: Sequence[Any],
         answer: OwnerAnswer | None,
-    ) -> int:
-        added = 0
+        holds: Callable[[], bool],
+    ) -> tuple[int, int]:
+        added = failed = 0
         candidates: list[Addendum] = []
         for f in fulfillments:
             head = getattr(f, "head_at_merge", "") or ""
@@ -183,9 +196,13 @@ class CloseRetro:
                     )
                 )
         for a in candidates:
+            if not holds():
+                failed += 1
+                continue
             try:
                 if store.put_addendum(a) is not None:
                     added += 1
             except Exception:  # noqa: BLE001 - one addendum never stops the others
+                failed += 1
                 logger.warning("retro addendum failed for %s", retro.id, exc_info=True)
-        return added
+        return added, failed

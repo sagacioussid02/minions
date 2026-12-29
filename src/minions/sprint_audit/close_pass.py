@@ -1151,6 +1151,7 @@ class RetroHook(Protocol):
         receipt: TerminalReceipt,
         fulfillments: Sequence[Fulfillment],
         stages: Mapping[str, StageReceipt],
+        holds: Callable[[], bool],
     ) -> str: ...
 
 
@@ -1572,10 +1573,23 @@ def _retro(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> None:
         if not lead_receipt_satisfies(stages.get("lead")):
             report.retros.append(f"{d.id}:waiting_for_lead")
             return
+        claim = ctx.claim
+
+        def holds() -> bool:
+            """The sprint's close claim is still this visit's. Checked at
+            admission and again right before every frozen write."""
+            try:
+                return claim is not None and bool(deps.claims.assert_holder(claim))
+            except Exception:  # noqa: BLE001 - an unreadable claim is not held
+                return False
+
+        if not holds():
+            report.retros.append(f"{d.id}:claim_lost")
+            return
         fulfillments = deps.terminal.fulfillments_for(
             tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
         )
-        outcome = deps.retro.at_close(ctx, receipt, fulfillments, stages)
+        outcome = deps.retro.at_close(ctx, receipt, fulfillments, stages, holds)
     except Exception:  # noqa: BLE001 - the retro never takes down the close
         logger.warning("retro failed for sprint %s", d.id, exc_info=True)
         outcome = "error"

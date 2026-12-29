@@ -198,11 +198,15 @@ def inputs_from(
     runs: Sequence[Any],
     stages: Mapping[str, Any],
     deployments: Sequence[Any] | None,
-    revert_state_for: Callable[[str], str] | None = None,
+    revert_state_for: Callable[[str, str, Any], str] | None = None,
+    task_ids: set[str] | None = None,
 ) -> RetroInputs:
     """Inputs from the records the terminal receipt binds, as of its cutoff.
+    A run counts only when it is a real (not dry) run of one of this
+    sprint's own orders; anything else is left out and counted.
     ``deployments`` is None when they could not be read; reverts are then
-    unverified."""
+    unverified. ``revert_state_for(revert_id, merge_sha, cutoff)`` proves a
+    rollback merged, or says it is only proposed or unverified."""
     from minions.sprint_audit.close_pass import stage_receipt_satisfies
 
     tenant = str(decision.tenant_id or "")
@@ -215,8 +219,13 @@ def inputs_from(
         and str(getattr(r, "project", "")) == str(decision.project)
     ]
     run_inputs: list[RunInput] = []
-    late = 0
+    late = unbound = 0
     for r in mine:
+        if getattr(r, "dry_run", False) or (
+            task_ids is not None and str(getattr(r, "task_id", None)) not in task_ids
+        ):
+            unbound += 1
+            continue
         state = state_at_close(r, cutoff)
         if state == "after_close":
             late += 1
@@ -253,6 +262,8 @@ def inputs_from(
     }
     if late:
         sources["runs_after_close"] = str(late)
+    if unbound:
+        sources["runs_not_this_sprint"] = str(unbound)
     stage_ids: dict[str, list[str]] = {}
     for stage in ("floor", "lead"):
         sr = stages.get(stage)
@@ -279,7 +290,11 @@ def inputs_from(
             if (m.pr_number, str(revert_id)) in seen:
                 continue
             seen.add((m.pr_number, str(revert_id)))
-            state = revert_state_for(str(revert_id)) if revert_state_for else "unverified"
+            state = (
+                revert_state_for(str(revert_id), str(m.merge_sha), cutoff)
+                if revert_state_for
+                else "unverified"
+            )
             reverts.append(
                 RevertInput(pr_number=m.pr_number, receipt_id=f"revert:{revert_id}", state=state)
             )
@@ -301,7 +316,7 @@ def make_close_retro(
     manifest_for: Callable[[Any], Any],
     runs_for: Callable[[], Sequence[Any]],
     deployments_for: Callable[[Any], Sequence[Any] | None],
-    revert_state_for: Callable[[str], str],
+    revert_state_for: Callable[[Any, str, str, Any], str],
     questions: Sequence[Any],
     task_ids_for: Callable[[Any], set[str]],
     current_for: Callable[[RetroScope], Any],
@@ -319,7 +334,10 @@ def make_close_retro(
             runs=runs_for(),
             stages=stages,
             deployments=deployments_for(ctx.decision),
-            revert_state_for=revert_state_for,
+            revert_state_for=lambda rid, sha, cutoff: revert_state_for(
+                ctx.decision, rid, sha, cutoff
+            ),
+            task_ids=task_ids_for(ctx.decision),
         )
 
     def drift_for(decision: Any, scope: RetroScope) -> Mapping[str, object]:

@@ -617,22 +617,36 @@ def _close_retro(
         except Exception:  # noqa: BLE001 - unreadable deploys leave reverts unverified
             return None
 
-    def revert_state_for(revert_decision_id: str) -> str:
-        """``merged`` only when the rollback's own run merged; a filed
-        proposal is ``proposed``; anything unreadable is ``unverified``."""
+    def revert_state_for(d: Decision, revert_id: str, merge_sha: str, cutoff: Any) -> str:
+        """``merged`` only with proof that this exact rollback merged by the
+        cutoff: a deploy-revert decision for this merge SHA in the same
+        tenant and project, and its own real run merged before the cutoff.
+        A matching decision without that is ``proposed``; anything else is
+        ``unverified``."""
         try:
-            runs = [
-                r
-                for r in engineer_runs_store.list_all()
-                if str(getattr(r, "decision_id", "")) == revert_decision_id
-            ]
-            if any(
-                getattr(r, "pr_state", None) == "merged" and getattr(r, "merged_at", None)
-                for r in runs
-            ):
-                return "merged"
-            found = decision_store.get(revert_decision_id)
-            return "proposed" if found is not None else "unverified"
+            from minions.deployments.revert import KIND as REVERT_KIND
+
+            found = decision_store.get(revert_id)
+            if found is None or found.project != d.project:
+                return "unverified"
+            extra = found.model_extra or {}
+            if extra.get("kind") != REVERT_KIND or extra.get("merge_sha") != merge_sha:
+                return "unverified"
+            if str(found.tenant_id or "") != str(d.tenant_id or ""):
+                return "proposed"
+            for r in engineer_runs_store.list_all():
+                if (
+                    str(getattr(r, "decision_id", "")) == revert_id
+                    and str(getattr(r, "tenant_id", "") or "") == str(d.tenant_id or "")
+                    and getattr(r, "project", None) == d.project
+                    and not getattr(r, "dry_run", False)
+                    and getattr(r, "pr_state", None) == "merged"
+                    and getattr(r, "merged_at", None) is not None
+                    and cutoff is not None
+                    and r.merged_at <= cutoff
+                ):
+                    return "merged"
+            return "proposed"
         except Exception:  # noqa: BLE001
             return "unverified"
 

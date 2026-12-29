@@ -562,7 +562,7 @@ def test_a_proposed_rollback_is_not_a_revert() -> None:
     deploys = [_Deploy("m7", 7, "rv1"), _Deploy("m7", 7, "rv1"), _Deploy("m8", 7, "rv2")]
     proposed = inputs_from(
         decision=d, receipt=receipt, runs=[], stages={}, deployments=deploys,
-        revert_state_for=lambda _rid: "proposed",
+        revert_state_for=lambda *_: "proposed",
     )  # fmt: skip
     assert [(r.pr_number, r.state) for r in proposed.reverts] == [(7, "proposed")]
     assert not any("reverted" in ln.text for ln in build_lines(proposed))
@@ -570,7 +570,7 @@ def test_a_proposed_rollback_is_not_a_revert() -> None:
     assert not any(c.cause == "revert" for c in build_lessons(proposed))
     merged = inputs_from(
         decision=d, receipt=receipt, runs=[], stages={}, deployments=deploys,
-        revert_state_for=lambda _rid: "merged",
+        revert_state_for=lambda *_: "merged",
     )  # fmt: skip
     assert any("reverted" in ln.text for ln in build_lines(merged))
     assert [c.cause for c in build_lessons(merged)] == ["revert"]
@@ -685,13 +685,13 @@ def test_retro_due_keys_reach_pending_end_only_and_late_answer_closes() -> None:
     from minions.jobs.models import sprint_close_key
     from minions.scheduled.scheduler import retro_due_keys
 
-    now = START + timedelta(days=3)
+    now = START + timedelta(days=40)
     d1, d2, d3, d4, d5 = (str(uuid4()) for _ in range(5))
     grace = lambda d: sprint_close_key(T, "go-tally", d, "grace")  # noqa: E731
     rows = [
         (T, "go-tally", d1, "pending", None),  # end-only close: grace never ran
         (T, "go-tally", d2, "pending", None),  # retried 10 minutes ago
-        (T, "go-tally", d3, "written", now - timedelta(days=2)),  # late answer
+        (T, "go-tally", d3, "written", now - timedelta(days=30)),  # day-30 late answer
         (T, "go-tally", d4, "written", now - timedelta(days=30)),  # too old, no answer
         (T, "go-tally", d5, "unverified", None),
     ]
@@ -700,11 +700,178 @@ def test_retro_due_keys_reach_pending_end_only_and_late_answer_closes() -> None:
         (grace(d3), now - timedelta(hours=2), 1),
         (grace(d4), now - timedelta(days=29), 1),
     ]
-    answered = {d3: now - timedelta(hours=1)}
+    answered = {d3: now - timedelta(hours=3)}
     assert retro_due_keys(rows, answered, jobs, now) == {grace(d1), grace(d3)}
-    # After the visit that took the late answer, it is not owed again.
+    # A grace visit that finished without storing the addendum does not
+    # count as applied: once the retry gap passes it is owed again.
     jobs.append((grace(d3), now, 2))
-    assert retro_due_keys(rows, answered, jobs, now) == {grace(d1)}
+    assert grace(d3) not in retro_due_keys(rows, answered, jobs, now)
+    later = now + timedelta(hours=2)
+    assert grace(d3) in retro_due_keys(rows, answered, jobs, later)
+    # Only a stored owner-answer addendum newer than the answer applies it.
+    applied = {d3: now - timedelta(hours=1)}
+    assert grace(d3) not in retro_due_keys(rows, answered, jobs, later, applied_answers=applied)
+
+
+def test_a_close_with_no_retro_row_is_retried_a_bounded_number_of_times() -> None:
+    from minions.jobs.models import sprint_close_key
+    from minions.scheduled.scheduler import RETRO_MISSING_MAX, retro_due_keys
+
+    now = START + timedelta(days=3)
+    d, old = str(uuid4()), str(uuid4())
+    key = sprint_close_key(T, "go-tally", d, "grace")
+    missing = [(T, "go-tally", d, START), (T, "go-tally", old, START - timedelta(days=30))]
+    assert retro_due_keys([], {}, [], now, missing=missing) == {key}
+    spent = [(key, now - timedelta(hours=2), RETRO_MISSING_MAX)]
+    assert retro_due_keys([], {}, spent, now, missing=missing) == set()
+
+
+def test_no_retro_is_owed_while_the_switch_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from minions.scheduled import scheduler
+
+    monkeypatch.setenv("MINIONS_INTELLIGENCE_COHORT", f"{T}:{P}")
+    monkeypatch.setenv("MINIONS_INTELLIGENCE_REFRESH", "off")
+
+    def no_db() -> Any:
+        raise AssertionError("read the retro table while the switch is off")
+
+    monkeypatch.setattr("minions.db.connection.connect", no_db)
+    assert scheduler._retro_owed_keys([], START, {(T, "go-tally", "d")}) == set()
+    monkeypatch.delenv("MINIONS_INTELLIGENCE_REFRESH")
+    monkeypatch.delenv("MINIONS_INTELLIGENCE_COHORT")
+    assert scheduler._retro_owed_keys([], START, {(T, "go-tally", "d")}) == set()
+
+
+def _losing_claim(w: World) -> dict[str, bool]:
+    lost = {"now": False}
+    held = w.deps.claims.assert_holder
+    w.deps.claims.assert_holder = (  # type: ignore[method-assign]
+        lambda c: not lost["now"] and held(c)
+    )
+    return lost
+
+
+def test_a_lost_claim_writes_nothing(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    lost = _losing_claim(w)
+    put = w.deps.receipts.put
+
+    def put_then_lose(receipt: cp.StageReceipt) -> cp.StageReceipt:
+        out = put(receipt)
+        if receipt.stage == "lead":
+            lost["now"] = True  # another visit takes the sprint after the lead
+        return out
+
+    w.deps.receipts.put = put_then_lose  # type: ignore[method-assign]
+    d = decision()
+    report = w.visit(d, AFTER)
+    assert w.terminal(d) is not None
+    assert report.retros == [f"{d.id}:claim_lost"]
+    assert w.store.get(scope(d).retro_id) is None
+
+
+def test_a_claim_lost_just_before_the_write_writes_nothing(tmp_path: Path) -> None:
+    def lose() -> RetroInputs:
+        lost["now"] = True
+        return SIMPLE
+
+    w = World(tmp_path, inputs=lose)
+    lost = _losing_claim(w)
+    d = decision()
+    report = w.visit(d, AFTER)
+    assert report.retros == [f"{d.id}:claim_lost"]
+    assert w.store.get(scope(d).retro_id) is None
+
+
+def test_a_failed_addendum_is_reported_and_stays_owed(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    d = decision()
+    w.visit(d, AFTER)
+
+    def broken(_a: Any) -> Any:
+        raise RuntimeError("addenda down")
+
+    w.store.put_addendum = broken  # type: ignore[method-assign]
+    w.answers.append(answer("r1", AFTER + timedelta(hours=2)))
+    report = w.visit(d, AFTER + timedelta(hours=3), "grace")
+    assert report.retros == [f"{d.id}:written+addendum_failed"]
+    assert w.store.addenda_for(scope(d).retro_id) == []
+
+
+def test_production_evidence_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The production hook: only this sprint's real orders count, and a
+    rollback counts as reverted only when its own run merged by the cutoff
+    in the same tenant and project."""
+    from minions.deployments.revert import KIND as REVERT_KIND
+    from minions.scheduled import sprint_close as sc
+
+    monkeypatch.setenv("MINIONS_INTELLIGENCE_COHORT", f"{T}:{P}")
+    d = pinned(decision(), pin())
+    task_id = str(uuid4())
+    revert = decision(9)
+    revert.__pydantic_extra__ = {"kind": REVERT_KIND, "merge_sha": "m7"}
+
+    class Store:
+        def __init__(self, items: list[Any]) -> None:
+            self.items = items
+
+        def list_all(self) -> list[Any]:
+            return self.items
+
+        def get(self, rid: str) -> Any:
+            return revert if rid == str(revert.id) else None
+
+    def run(dec: Decision, **kw: Any) -> Any:
+        r = _Run(dec, **kw)
+        r.dry_run = kw.get("dry_run", False)
+        return r
+
+    runs = Store(
+        [
+            run(d, task_id=task_id, skipped=True, code="preflight_failed"),
+            run(d, task_id="not-an-order", skipped=True, code="preflight_failed"),
+            run(d, task_id=task_id, skipped=True, code="preflight_failed"),
+        ]
+    )
+    runs.items[2].dry_run = True
+    # The rollback's only run is another project's, merged after the cutoff.
+    rb = run(revert, task_id="x", pr_state="merged", merged_at=CUTOFF + timedelta(hours=1))
+    rb.project = "other-project"
+    runs.items.append(rb)
+
+    class Deploys:
+        def list_for_project(self, _p: str) -> list[Any]:
+            return [_Deploy("m7", 7, str(revert.id))]
+
+    monkeypatch.setattr(
+        "minions.deployments.store_factory.make_deployment_store", lambda _p: Deploys()
+    )
+
+    class Task:
+        id = task_id
+
+    hook = sc._close_retro(
+        manifests_by_key={}, engineer_runs_store=runs, questions=[],
+        tasks_for=lambda _d: [Task()], decision_store=Store([]),
+    )  # fmt: skip
+    assert hook is not None
+
+    class Ctx:
+        decision = d
+        window = WINDOW
+
+    got = hook.inputs_for(Ctx(), _Receipt([{"pr_number": 7, "merge_sha": "m7"}]), scope(d), {})
+    assert [r.task_id for r in got.runs] == [task_id]
+    assert got.sources["runs_not_this_sprint"] == "2"
+    assert [(r.pr_number, r.state) for r in got.reverts] == [(7, "proposed")]
+    assert not any(c.cause == "revert" for c in build_lessons(got))
+    # The same rollback merged by its own run, in this tenant and project,
+    # before the cutoff, counts as reverted.
+    revert.tenant_id = d.tenant_id
+    rb.project = d.project
+    rb.merged_at = CUTOFF - timedelta(minutes=1)
+    merged = hook.inputs_for(Ctx(), _Receipt([{"pr_number": 7, "merge_sha": "m7"}]), scope(d), {})
+    assert [r.state for r in merged.reverts] == ["merged"]
 
 
 def test_a_closed_sprint_with_an_owed_retro_gets_its_grace_visit() -> None:
