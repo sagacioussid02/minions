@@ -432,3 +432,93 @@ def test_no_holds_table_yet_means_no_holds(monkeypatch: pytest.MonkeyPatch) -> N
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
         conn.execute("DROP TABLE IF EXISTS budget_holds CASCADE")
     assert PostgresHoldStore().live(tenant_id=T) == []
+
+
+# ---- #166: one snapshot, one lock ----------------------------------------------
+
+
+def test_committed_in_reads_ledger_and_holds_in_one_statement() -> None:
+    """Two SELECTs under READ COMMITTED can see the ledger before a
+    concurrent settlement and the holds after it (Dot, #166 P1)."""
+    from minions.budget_holds.store_postgres import committed_in
+
+    class Cur:
+        def __init__(self) -> None:
+            self.sql: list[str] = []
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.sql.append(sql)
+
+        def fetchone(self) -> tuple[float]:
+            return (8.0,)
+
+    cur = Cur()
+    assert committed_in(cur, tenant_id=T, project="go-tally", since=MONTH) == 8.0
+    assert len(cur.sql) == 1
+    assert "cost_log" in cur.sql[0] and "budget_holds" in cur.sql[0]
+
+
+def _wait_for_advisory_waiter(conn: Any, timeout: float = 10.0) -> None:
+    """Block until some backend is waiting on an advisory lock: a
+    deterministic barrier, not a sleep."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = conn.execute(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+        ).fetchone()
+        if row and row[0] > 0:
+            return
+        time.sleep(0.02)
+    raise AssertionError("no backend ever waited on the project's lock")
+
+
+@pytest.mark.skipif(not TEST_DB, reason="set MINIONS_TEST_DATABASE_URL")
+@pytest.mark.parametrize("call", ["record_spend", "reserve_upper_case_tenant"])
+def test_settlement_and_reservation_wait_for_the_projects_lock(
+    backend: _Backend, call: str
+) -> None:
+    """A settlement, and a reservation naming the tenant in another
+    spelling, both wait on the one per-project lock (Dot, #166 P1/P3)."""
+    import psycopg
+
+    from minions.budget_holds.store_postgres import PostgresHoldStore
+
+    if not isinstance(backend.store, PostgresHoldStore):
+        pytest.skip("Postgres only")
+    hold = reserve(backend, 8.0)
+    done = threading.Event()
+
+    def run() -> None:
+        if call == "record_spend":
+            backend.store.record_spend(hold.id, entry(4.0), now=NOW)
+        else:
+            reserve(backend, 1.0, tenant_id=T.upper())
+        done.set()
+
+    with psycopg.connect(str(TEST_DB), autocommit=True) as watcher:
+        with psycopg.connect(str(TEST_DB)) as holder:
+            holder.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"budget_hold:{T}:go-tally",),
+            )
+            t = threading.Thread(target=run)
+            t.start()
+            _wait_for_advisory_waiter(watcher)
+            assert not done.is_set()
+            holder.commit()
+        t.join(timeout=10)
+    assert done.is_set()
+
+
+def test_the_lock_key_has_one_spelling_for_a_tenant() -> None:
+    """reserve() with an upper-case tenant and record_spend() reading the
+    lower-case row must take the same lock (Dot, #166 P3)."""
+    from minions.budget_holds.store_postgres import _lock_key
+
+    assert _lock_key(T.upper(), "go-tally") == _lock_key(T, "go-tally")
+    assert _lock_key("{" + T + "}", "go-tally") == _lock_key(T, "go-tally")
+    assert _lock_key(T, "go-tally") != _lock_key(T, "ts-tally")
+    with pytest.raises(ValueError):
+        _lock_key("not-a-uuid", "go-tally")
