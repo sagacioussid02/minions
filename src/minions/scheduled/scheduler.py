@@ -1111,43 +1111,44 @@ def fulfillment_sync_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set
 
 def retro_due_keys(
     retro_rows: Iterable[tuple[Any, ...]],
-    answered_at: Mapping[str, datetime],
+    answers: Mapping[str, tuple[str, datetime]],
     job_rows: Iterable[tuple[Any, ...]],
     now: datetime,
     *,
-    applied_answers: Mapping[str, datetime] | None = None,
+    applied: Mapping[str, set[str]] | None = None,
     missing: Iterable[tuple[Any, ...]] = (),
 ) -> set[str]:
     """Grace keys owed a visit for the K-4 retro.
 
     ``retro_rows`` are (tenant, project, decision, status, written_at) of
-    saved retros; ``answered_at`` the newest answered sprint review per
-    decision; ``applied_answers`` the newest stored owner-answer addendum per
-    decision; ``missing`` (tenant, project, decision, closed_at) for closed,
-    pinned cohort sprints with no retro row at all (the store was down at
-    close); ``job_rows`` the finished sprint_close jobs (key, last finish,
-    finish count).
+    saved retros; ``answers`` the newest answered sprint review per decision
+    as (canonical revision, answered_at), the revision being
+    ``retro.model.answer_revision``, the same one the close hook stores;
+    ``applied`` the answer revisions each decision's retro already holds
+    (the one included at close, and every stored owner-answer addendum);
+    ``missing`` (tenant, project, decision, closed_at) for closed, pinned
+    cohort sprints with no retro row at all; ``job_rows`` the finished
+    sprint_close jobs (key, last finish, finish count).
 
     - ``pending``: owed once the last grace visit is over
       ``RETRO_RETRY_AFTER`` old, or never ran (an end-only close).
     - no row: the same, at most ``RETRO_MISSING_MAX`` grace visits and only
       within ``RETRO_ADDENDA_FOR`` of the close.
-    - ``written``: owed while an owner answer newer than the retro and newer
-      than every stored owner-answer addendum is unapplied, for
-      ``RETRO_ADDENDA_FOR`` after the answer (hourly the first day, then
-      daily); otherwise daily for ``RETRO_ADDENDA_FOR`` after it was written,
-      for late merges.
+    - ``written``: owed while the newest answer's exact revision is not
+      applied, for ``RETRO_ADDENDA_FOR`` after the answer (hourly the first
+      day, then daily); otherwise daily for ``RETRO_ADDENDA_FOR`` after it
+      was written, for late merges.
     - ``unverified`` is final and owes nothing.
 
-    A finished job never counts as an applied answer: only a stored
-    addendum does. ``close_dues`` spends these only on closed sprints."""
+    Neither a finished job nor a later-saved addendum for another revision
+    counts as applying an answer: only its own revision does."""
     last: dict[str, datetime] = {}
     count: dict[str, int] = {}
     for row in job_rows:
         if row[1] is not None:
             last[str(row[0])] = row[1]
         count[str(row[0])] = int(row[2]) if len(row) > 2 and row[2] is not None else 1
-    applied = applied_answers or {}
+    held = applied or {}
     out: set[str] = set()
 
     def stale(key: str, gap: timedelta) -> bool:
@@ -1162,16 +1163,16 @@ def retro_due_keys(
             continue
         if status != "written" or written_at is None:
             continue
-        answered = answered_at.get(str(did))
-        done = applied.get(str(did))
+        answer = answers.get(str(did))
         if (
-            answered is not None
-            and answered > written_at
-            and (done is None or done < answered)
-            and now - answered <= RETRO_ADDENDA_FOR
+            answer is not None
+            and answer[0] not in held.get(str(did), set())
+            and now - answer[1] <= RETRO_ADDENDA_FOR
         ):
             gap = (
-                RETRO_RETRY_AFTER if now - answered <= timedelta(days=1) else FULFILLMENT_SYNC_AFTER
+                RETRO_RETRY_AFTER
+                if now - answer[1] <= timedelta(days=1)
+                else FULFILLMENT_SYNC_AFTER
             )
             if stale(key, gap):
                 out.add(key)
@@ -1206,6 +1207,7 @@ def _retro_owed_keys(
     projects count. Any read failure (no 0069 yet) owes nothing."""
     from minions.db.connection import connect
     from minions.intelligence.cohort import read_state
+    from minions.retro.model import answer_revision
 
     state = read_state()
     if not state.switch_on or not state.keys:
@@ -1213,38 +1215,51 @@ def _retro_owed_keys(
     try:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT tenant_id, project_id, project, decision_id, status, written_at "
-                "FROM knowledge_retros WHERE status IN ('pending', 'written')"
+                "SELECT tenant_id, project_id, project, decision_id, status, written_at, "
+                "owner_answer_revision FROM knowledge_retros "
+                "WHERE status IN ('pending', 'written')"
             )
-            rows = [
-                (r[0], r[2], r[3], r[4], r[5])
-                for r in cur.fetchall()
-                if (_uuid_text(r[0]), _uuid_text(r[1])) in state.keys
+            saved = [
+                r for r in cur.fetchall() if (_uuid_text(r[0]), _uuid_text(r[1])) in state.keys
             ]
-            known = {str(r[2]) for r in rows}
+            rows = [(r[0], r[2], r[3], r[4], r[5]) for r in saved]
             cur.execute("SELECT decision_id FROM knowledge_retros")
-            known |= {str(r[0]) for r in cur.fetchall()}
-            answered: dict[str, datetime] = {}
-            applied: dict[str, datetime] = {}
-            if rows:
-                ids = [str(r[2]) for r in rows]
+            known = {str(r[0]) for r in cur.fetchall()}
+            answers: dict[str, tuple[str, datetime]] = {}
+            applied: dict[str, set[str]] = {}
+            if saved:
+                project_of = {str(r[3]): str(r[2]) for r in saved}
+                for r in saved:
+                    if r[6]:
+                        applied.setdefault(str(r[3]), set()).add(str(r[6]))
                 cur.execute(
-                    "SELECT payload->>'related_decision_id', "
-                    "MAX((payload->>'answered_at')::timestamptz) FROM questions "
+                    "SELECT id, project, payload->>'related_decision_id', "
+                    "payload->>'answered_at' FROM questions "
                     "WHERE payload->>'kind' = 'sprint_review' AND status = 'answered' "
                     "AND payload->>'answered_at' IS NOT NULL "
-                    "AND payload->>'related_decision_id' = ANY(%s) GROUP BY 1",
-                    (ids,),
+                    "AND payload->>'related_decision_id' = ANY(%s)",
+                    (list(project_of),),
                 )
-                answered = {str(r[0]): r[1] for r in cur.fetchall() if r[1] is not None}
+                for qid, qproj, did, raw in cur.fetchall():
+                    if project_of.get(str(did)) != str(qproj):
+                        continue
+                    try:
+                        when = datetime.fromisoformat(str(raw))
+                    except ValueError:
+                        continue
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=UTC)
+                    prior = answers.get(str(did))
+                    if prior is None or when > prior[1]:
+                        answers[str(did)] = (answer_revision(qid, when), when)
                 cur.execute(
-                    "SELECT r.decision_id, MAX(a.created_at) FROM knowledge_retro_addenda a "
+                    "SELECT r.decision_id, a.source_revision FROM knowledge_retro_addenda a "
                     "JOIN knowledge_retros r ON r.id = a.retro_id "
-                    "WHERE a.source_kind = 'owner_answer' AND r.decision_id = ANY(%s) "
-                    "GROUP BY 1",
-                    (ids,),
+                    "WHERE a.source_kind = 'owner_answer' AND r.decision_id = ANY(%s)",
+                    (list(project_of),),
                 )
-                applied = {str(r[0]): r[1] for r in cur.fetchall() if r[1] is not None}
+                for did, rev in cur.fetchall():
+                    applied.setdefault(str(did), set()).add(str(rev))
             unknown = [str(k[2]) for k in closed_sprints if str(k[2]) not in known]
             missing: list[tuple[Any, ...]] = []
             if unknown:
@@ -1269,7 +1284,7 @@ def _retro_owed_keys(
                     missing.append((t, proj, did, closed_at))
     except Exception:  # noqa: BLE001 - retro scheduling never breaks the scheduler
         return set()
-    return retro_due_keys(rows, answered, job_rows, now, applied_answers=applied, missing=missing)
+    return retro_due_keys(rows, answers, job_rows, now, applied=applied, missing=missing)
 
 
 def close_dues(

@@ -624,12 +624,15 @@ def test_owner_answer_is_scoped_to_this_project_and_its_orders() -> None:
     assert first is not None and first.thumbs == {"a": "up"}
     assert owner_answer_from([q], d, {"a"}) == first
     q.model_extra = {"parsed_answer": {"thumbs": {"a": "down"}}}
+    q.answered_at = START + timedelta(minutes=1)
     second = owner_answer_from([q], d, {"a"})
     assert second is not None and second.revision != first.revision
     assert owner_answer_from([q], decision(2), {"a"}) is None
     elsewhere = _Q(d, START, {"a": "down"}, project="other-project")
     assert owner_answer_from([elsewhere], d, {"a"}) is None
-    assert owner_answer_from([_Q(d, START, {"zzz": "down"})], d, {"a"}) is None
+    # An answer with no thumbs for this sprint's orders is still read once.
+    none_mine = owner_answer_from([_Q(d, START, {"zzz": "down"})], d, {"a"})
+    assert none_mine is not None and none_mine.thumbs == {}
 
 
 # ---- the frozen boundary and reachability -----------------------------------------------
@@ -700,17 +703,45 @@ def test_retro_due_keys_reach_pending_end_only_and_late_answer_closes() -> None:
         (grace(d3), now - timedelta(hours=2), 1),
         (grace(d4), now - timedelta(days=29), 1),
     ]
-    answered = {d3: now - timedelta(hours=3)}
-    assert retro_due_keys(rows, answered, jobs, now) == {grace(d1), grace(d3)}
+    answers = {d3: ("r1", now - timedelta(hours=3))}
+    assert retro_due_keys(rows, answers, jobs, now) == {grace(d1), grace(d3)}
     # A grace visit that finished without storing the addendum does not
     # count as applied: once the retry gap passes it is owed again.
     jobs.append((grace(d3), now, 2))
-    assert grace(d3) not in retro_due_keys(rows, answered, jobs, now)
+    assert grace(d3) not in retro_due_keys(rows, answers, jobs, now)
     later = now + timedelta(hours=2)
-    assert grace(d3) in retro_due_keys(rows, answered, jobs, later)
-    # Only a stored owner-answer addendum newer than the answer applies it.
-    applied = {d3: now - timedelta(hours=1)}
-    assert grace(d3) not in retro_due_keys(rows, answered, jobs, later, applied_answers=applied)
+    assert grace(d3) in retro_due_keys(rows, answers, jobs, later)
+    # Only the exact revision applies it.
+    assert grace(d3) not in retro_due_keys(rows, answers, jobs, later, applied={d3: {"r1"}})
+
+
+def test_an_addendum_for_an_older_answer_never_applies_a_newer_one() -> None:
+    from minions.jobs.models import sprint_close_key
+    from minions.scheduled.scheduler import retro_due_keys
+
+    now = START + timedelta(days=31)
+    d = str(uuid4())
+    key = sprint_close_key(T, "go-tally", d, "grace")
+    rows = [(T, "go-tally", d, "written", START)]
+    # r1 was read, r2 answered a minute later, and r1's addendum stored after r2.
+    answers = {d: ("r2", now - timedelta(hours=3))}
+    jobs = [(key, now - timedelta(hours=2), 3)]
+    assert retro_due_keys(rows, answers, jobs, now, applied={d: {"r1"}}) == {key}
+    assert retro_due_keys(rows, answers, jobs, now, applied={d: {"r1", "r2"}}) == set()
+    # The answer included in the retro at close is applied too.
+    assert retro_due_keys(rows, {d: ("r0", now)}, jobs, now, applied={d: {"r0"}}) == set()
+
+
+def test_the_hook_and_the_scheduler_compute_the_same_answer_revision() -> None:
+    from minions.retro.model import answer_revision
+
+    d = decision()
+    q = _Q(d, START, {"a": "up"})
+    got = owner_answer_from([q], d, {"a"})
+    assert got is not None and got.revision == answer_revision(str(q.id), START)
+    # The scheduler parses the stored text form of the same time.
+    parsed = datetime.fromisoformat(START.isoformat().replace("+00:00", "Z"))
+    assert answer_revision(str(q.id), parsed) == got.revision
 
 
 def test_a_close_with_no_retro_row_is_retried_a_bounded_number_of_times() -> None:
@@ -834,10 +865,7 @@ def test_production_evidence_binding(monkeypatch: pytest.MonkeyPatch) -> None:
         ]
     )
     runs.items[2].dry_run = True
-    # The rollback's only run is another project's, merged after the cutoff.
-    rb = run(revert, task_id="x", pr_state="merged", merged_at=CUTOFF + timedelta(hours=1))
-    rb.project = "other-project"
-    runs.items.append(rb)
+    # The rollback has no run yet: a filed proposal.
 
     class Deploys:
         def list_for_project(self, _p: str) -> list[Any]:
@@ -865,13 +893,17 @@ def test_production_evidence_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     assert got.sources["runs_not_this_sprint"] == "2"
     assert [(r.pr_number, r.state) for r in got.reverts] == [(7, "proposed")]
     assert not any(c.cause == "revert" for c in build_lessons(got))
-    # The same rollback merged by its own run, in this tenant and project,
-    # before the cutoff, counts as reverted.
+    # Once something under it merged (here: a PR in another repository), the
+    # reversal of m7 itself is still unproven: unverified, never "reverted",
+    # and no reviewer lesson, wherever and whenever that run merged.
     revert.tenant_id = d.tenant_id
-    rb.project = d.project
-    rb.merged_at = CUTOFF - timedelta(minutes=1)
+    rb = run(revert, task_id="x", pr_state="merged", merged_at=CUTOFF - timedelta(minutes=1))
+    rb.pr_url = "https://github.com/other/unrelated/pull/12"
+    runs.items.append(rb)
     merged = hook.inputs_for(Ctx(), _Receipt([{"pr_number": 7, "merge_sha": "m7"}]), scope(d), {})
-    assert [r.state for r in merged.reverts] == ["merged"]
+    assert [r.state for r in merged.reverts] == ["unverified"]
+    assert not any("reverted" in ln.text for ln in build_lines(merged))
+    assert not any(c.cause == "revert" for c in build_lessons(merged))
 
 
 def test_a_closed_sprint_with_an_owed_retro_gets_its_grace_visit() -> None:
@@ -942,3 +974,19 @@ def test_postgres_store_keeps_the_same_rules(monkeypatch: pytest.MonkeyPatch) ->
         store.write(written.model_copy(update={"id": s2.retro_id, "decision_id": s2.decision_id}))
         == last
     )
+
+
+def test_an_answer_with_no_thumbs_for_this_sprint_is_applied_once_with_no_line(
+    tmp_path: Path,
+) -> None:
+    w = World(tmp_path)
+    d = decision()
+    w.visit(d, AFTER)
+    empty = OwnerAnswer(
+        receipt_id="question:q9", revision="r9", thumbs={}, answered_at=AFTER + timedelta(hours=1)
+    )
+    w.answers.append(empty)
+    assert w.visit(d, AFTER + timedelta(hours=2), "grace").retros == [f"{d.id}:written+1"]
+    assert w.visit(d, AFTER + timedelta(hours=3), "grace").retros == [f"{d.id}:written"]
+    addenda = w.store.addenda_for(scope(d).retro_id)
+    assert [(a.source_revision, a.lines) for a in addenda] == [("r9", [])]

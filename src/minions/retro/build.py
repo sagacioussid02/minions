@@ -85,6 +85,8 @@ def _plural(n: int, one: str, many: str) -> str:
 
 
 def owner_lines(answer: OwnerAnswer) -> list[RetroLine]:
+    if not answer.thumbs:
+        return []
     up = sum(1 for v in answer.thumbs.values() if v == "up")
     down = sum(1 for v in answer.thumbs.values() if v == "down")
     line = _line(

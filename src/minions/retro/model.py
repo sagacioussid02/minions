@@ -126,5 +126,13 @@ def retro_id(
     return str(uuid5(NAMESPACE_URL, key))
 
 
+def answer_revision(question_id: object, answered_at: datetime) -> str:
+    """The canonical revision of one owner answer: its question and its
+    answer time. The close hook and the scheduler both use this, so a stored
+    addendum is matched to the exact answer it applied."""
+    when = answered_at.astimezone(UTC).isoformat()
+    return str(uuid5(NAMESPACE_URL, f"minions:retro-answer:{question_id}:{when}"))
+
+
 def addendum_id(retro: str, kind: str, ref: str, revision: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"minions:retro-addendum:{retro}:{kind}:{ref}:{revision}"))

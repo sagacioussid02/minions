@@ -618,10 +618,12 @@ def _close_retro(
             return None
 
     def revert_state_for(d: Decision, revert_id: str, merge_sha: str, cutoff: Any) -> str:
-        """``merged`` only with proof that this exact rollback merged by the
-        cutoff: a deploy-revert decision for this merge SHA in the same
-        tenant and project, and its own real run merged before the cutoff.
-        A matching decision without that is ``proposed``; anything else is
+        """Conservative: the records here never prove that a rollback
+        actually reversed this merge (a deploy-revert decision can be
+        resolved by an unrelated hotfix, in another repository). So a
+        deploy-revert decision for this exact merge SHA in this project is
+        ``proposed`` while nothing under it has merged, and ``unverified``
+        once something has; it is never ``merged``. Anything else is
         ``unverified``."""
         try:
             from minions.deployments.revert import KIND as REVERT_KIND
@@ -632,20 +634,11 @@ def _close_retro(
             extra = found.model_extra or {}
             if extra.get("kind") != REVERT_KIND or extra.get("merge_sha") != merge_sha:
                 return "unverified"
-            if str(found.tenant_id or "") != str(d.tenant_id or ""):
-                return "proposed"
             for r in engineer_runs_store.list_all():
-                if (
-                    str(getattr(r, "decision_id", "")) == revert_id
-                    and str(getattr(r, "tenant_id", "") or "") == str(d.tenant_id or "")
-                    and getattr(r, "project", None) == d.project
-                    and not getattr(r, "dry_run", False)
-                    and getattr(r, "pr_state", None) == "merged"
-                    and getattr(r, "merged_at", None) is not None
-                    and cutoff is not None
-                    and r.merged_at <= cutoff
+                if str(getattr(r, "decision_id", "")) == revert_id and (
+                    getattr(r, "pr_state", None) == "merged"
                 ):
-                    return "merged"
+                    return "unverified"
             return "proposed"
         except Exception:  # noqa: BLE001
             return "unverified"

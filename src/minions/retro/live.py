@@ -3,8 +3,6 @@ answer, read from the records the terminal close already binds."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from uuid import UUID
@@ -18,7 +16,7 @@ from minions.retro.build import (
     RunInput,
 )
 from minions.retro.hook import CloseRetro
-from minions.retro.model import RetroScope
+from minions.retro.model import RetroScope, answer_revision
 from minions.retro.store import RetroStoreLike
 
 PREFLIGHT_FAILED = "preflight_failed"
@@ -135,8 +133,10 @@ def owner_answer_from(
     questions: Sequence[Any], decision: Any, task_ids: set[str] | None = None
 ) -> OwnerAnswer | None:
     """The newest answered sprint review for this sprint: same decision and
-    same project, with thumbs kept only for this sprint's own orders. The
-    revision changes whenever that scoped answer does."""
+    same project. Only thumbs for this sprint's own orders are kept, and an
+    answer with none of them still counts as read (so it is applied once,
+    with no line). Its revision is :func:`answer_revision`, the one the
+    scheduler computes too."""
     from minions.learning.sprint_close import extract_thumbs
 
     best: OwnerAnswer | None = None
@@ -145,18 +145,19 @@ def owner_answer_from(
             continue
         if str(getattr(q, "project", "")) != str(decision.project):
             continue
+        if getattr(q, "kind", None) != "sprint_review" or str(getattr(q, "status", "")) != (
+            "answered"
+        ):
+            continue
+        answered_at = getattr(q, "answered_at", None)
+        if answered_at is None:
+            continue
         thumbs = {
             k: v for k, v in extract_thumbs(q).items() if task_ids is None or str(k) in task_ids
         }
-        answered_at = getattr(q, "answered_at", None)
-        if not thumbs or answered_at is None:
-            continue
-        digest = hashlib.sha256(
-            json.dumps([str(q.id), answered_at.isoformat(), thumbs], sort_keys=True).encode()
-        ).hexdigest()[:16]
         answer = OwnerAnswer(
             receipt_id=f"question:{q.id}",
-            revision=digest,
+            revision=answer_revision(q.id, answered_at),
             thumbs=dict(thumbs),
             answered_at=answered_at,
         )

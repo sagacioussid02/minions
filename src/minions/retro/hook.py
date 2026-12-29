@@ -179,22 +179,21 @@ class CloseRetro:
                 )
             )
         if answer is not None and answer.revision != retro.owner_answer_revision:
+            # Stored even with no line (no thumbs for this sprint's orders),
+            # so the exact answer revision reads as applied.
             lines = owner_lines(answer)
-            if lines:
-                candidates.append(
-                    Addendum(
-                        id=addendum_id(
-                            retro.id, "owner_answer", answer.receipt_id, answer.revision
-                        ),
-                        retro_id=retro.id,
-                        tenant_id=retro.tenant_id,
-                        project_id=retro.project_id,
-                        source_kind="owner_answer",
-                        source_ref=answer.receipt_id,
-                        source_revision=answer.revision,
-                        lines=lines,
-                    )
+            candidates.append(
+                Addendum(
+                    id=addendum_id(retro.id, "owner_answer", answer.receipt_id, answer.revision),
+                    retro_id=retro.id,
+                    tenant_id=retro.tenant_id,
+                    project_id=retro.project_id,
+                    source_kind="owner_answer",
+                    source_ref=answer.receipt_id,
+                    source_revision=answer.revision,
+                    lines=lines,
                 )
+            )
         for a in candidates:
             if not holds():
                 failed += 1
