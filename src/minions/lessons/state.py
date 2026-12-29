@@ -7,31 +7,39 @@ append-only events, each bound to one exact **scope**:
 
 so a lesson from one project never reaches another project's prompt, even
 with the same name, and a re-enrolled project (a new generation) starts clean.
-The lesson version is a digest of what the lesson says (kind, seat and fact):
+The lesson version is a SHA-256 of what the lesson says (kind, seat and fact):
 a reworded lesson is a new version and earns nothing from the old one's use.
+
+**No scope from a name.** Stored lessons carry only a display project name
+today. A scope is built only from a *persisted* binding (tenant, canonical
+project, generation and seat recorded with the lesson) that matches what the
+caller expects; a legacy, name-only lesson has no binding and gets no scope,
+so it can never be stamped into today's project or generation.
 
 The four states, each a separate event and never inferred from another:
 
-- ``presented``: shown in a prompt, stamped with the run and the decision;
-- ``cited``: named by an order's evidence lessons, in a plan whose prompt
-  presented it;
-- ``applied``: an approved order that cites it changed what was done, shown
-  by the order's acceptance criterion or check (``evidence``);
-- ``verified``: that change met its check (the repeat defect did not recur,
-  or the owner's feedback was answered), again with ``evidence``.
+- ``presented``: shown in one prompt, stamped with its run and decision;
+- ``cited``: named by an order's evidence lessons, in the plan that the same
+  run's prompt produced, at the order's exact revision;
+- ``applied``: that same order (same decision, run and order revision)
+  changed what was done, shown by a planned criterion or a named check;
+- ``verified``: that change met its check, shown by a check's receipt, a
+  terminal outcome or the owner's answered feedback.
 
 Being presented is not use, and a citation is not application. ``status``
 reads the events of one scope and reports a step whose prerequisite is
-missing as invalid (an application with no citation for that order, a
-verification with no application, a citation the plan's prompt never
-presented), never as progress.
+missing, or whose causal keys do not match its prerequisite's, as invalid,
+never as progress. A valid chain is not disturbed by an invalid one.
 
-**Decay.** A lesson not presented during three closed sprints decays
-(``decays``). Owner-stated constraints and safety lessons never decay.
-Decaying supersedes; nothing is deleted.
+**Decay.** A lesson not presented during three distinct terminal sprint
+closes of its project and generation decays (``decays``). Owner-stated
+constraints and safety lessons never decay. Unknown close history is not
+decay. Decaying supersedes; nothing is deleted. Never decaying is not
+immortality: a corrected or superseded lesson is inactive (``active``).
 
-This module only computes. Writing the events, the producers and the decay
-sweep come in later K-5 steps.
+This module only computes. Writing the events, the producers, the persisted
+binding and the decay sweep come in later K-5 steps, and nothing emits
+``applied`` or ``verified`` before T-2's frozen order identity exists.
 """
 
 from __future__ import annotations
@@ -53,20 +61,31 @@ from minions.stage_receipts.model import canonical_id
 LessonState = Literal["presented", "cited", "applied", "verified"]
 STATES: tuple[str, ...] = LessonState.__args__  # type: ignore[attr-defined]
 
-#: Closed sprints without a presentation before a lesson decays.
+#: Distinct terminal closes without a presentation before a lesson decays.
 DECAY_SPRINTS = 3
 
 #: Sources whose lessons are the owner's own words: never decay.
+#: ``question_override`` is the owner's correction of the crew; a
+#: ``question_decision`` is the PO's pattern and is not owner-stated.
 OWNER_SOURCES: frozenset[str] = frozenset(
-    {"question_decision", "owner_feedback", "owner_direction"}
+    {"question_override", "owner_feedback", "owner_direction"}
 )
 #: Themes that mark a safety lesson: never decay.
 SAFETY_THEMES: frozenset[str] = frozenset({"safety", "security"})
+
+#: The evidence each state may name. Application and verification are
+#: different proofs: a planned criterion or a named check shows what was
+#: done; only a check's receipt, a terminal outcome or the owner's answered
+#: feedback shows that it worked.
+APPLIED_EVIDENCE: frozenset[str] = frozenset({"criterion", "check"})
+VERIFIED_EVIDENCE: frozenset[str] = frozenset({"check_receipt", "outcome", "owner_feedback"})
 
 #: How far an event's own time may run ahead of when it was seen.
 CLOCK_SKEW = timedelta(minutes=5)
 
 _SEAT = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_REF_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,255}$")
 
 
 def _sha256(value: object) -> str:
@@ -76,6 +95,20 @@ def _sha256(value: object) -> str:
 
 def _seat(role: str) -> str:
     return role.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _strict_generation(v: object) -> int:
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError("generation must be an integer")
+    if v < 1:
+        raise ValueError("generation starts at 1")
+    return v
+
+
+def _digest(v: object, what: str) -> str:
+    if not isinstance(v, str) or not _SHA256.match(v):
+        raise ValueError(f"{what} must be a lower-case SHA-256 digest")
+    return v
 
 
 def lesson_version(record: AgentLearningRecord) -> str:
@@ -101,10 +134,10 @@ class LessonScope(BaseModel):
     def _uuid(cls, v: str) -> str:
         return str(UUID(str(v).strip()))
 
-    @field_validator("lesson_version")
+    @field_validator("lesson_version", mode="before")
     @classmethod
-    def _version(cls, v: str) -> str:
-        return canonical_id(v)
+    def _version(cls, v: object) -> str:
+        return _digest(v, "a lesson version")
 
     @field_validator("seat")
     @classmethod
@@ -114,57 +147,111 @@ class LessonScope(BaseModel):
             raise ValueError(f"not a seat: {v!r}")
         return out
 
-    @field_validator("generation")
+    @field_validator("generation", mode="before")
     @classmethod
-    def _generation(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("generation starts at 1")
-        return v
+    def _generation(cls, v: object) -> int:
+        return _strict_generation(v)
+
+
+class LessonBinding(BaseModel):
+    """The canonical binding persisted with a lesson when it was recorded.
+    Legacy lessons have none."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tenant_id: str
+    project_id: str
+    generation: int
+    seat: str
+
+    @field_validator("tenant_id", "project_id")
+    @classmethod
+    def _uuid(cls, v: str) -> str:
+        return str(UUID(str(v).strip()))
+
+    @field_validator("generation", mode="before")
+    @classmethod
+    def _generation(cls, v: object) -> int:
+        return _strict_generation(v)
+
+    @field_validator("seat")
+    @classmethod
+    def _seat_name(cls, v: str) -> str:
+        return _seat(v)
+
+
+class UnboundLessonError(ValueError):
+    """A lesson with no persisted canonical binding, or a binding that is
+    not the one expected."""
 
 
 def scope_for(
     record: AgentLearningRecord,
+    stored: LessonBinding | None,
     *,
     tenant_id: str,
     project_id: str,
     generation: int,
-    stored_tenant_id: str | None,
 ) -> LessonScope:
-    """The scope of one stored lesson. ``stored_tenant_id`` is the tenant the
-    lesson's row is stored under (the record model does not carry it), passed
-    explicitly so a caller cannot forget it. A lesson with no project, or one
-    stored under no tenant or another tenant, has no project scope and is
-    refused."""
-    if record.project is None:
-        raise ValueError("a lesson with no project has no project scope")
-    if stored_tenant_id is None or str(UUID(str(stored_tenant_id))) != str(UUID(str(tenant_id))):
-        raise ValueError("a lesson stored under no tenant or another tenant")
+    """The scope of one stored lesson, from its persisted binding only.
+
+    The caller says which tenant, project and generation it expects; the
+    binding stored with the lesson must be exactly that. A legacy lesson
+    (no binding) or one bound elsewhere is refused, never re-bound."""
+    if stored is None:
+        raise UnboundLessonError("a lesson with no persisted binding has no scope")
+    expected = (str(UUID(str(tenant_id))), str(UUID(str(project_id))), generation)
+    if (stored.tenant_id, stored.project_id, stored.generation) != expected:
+        raise UnboundLessonError("the lesson is bound to another tenant, project or generation")
+    if stored.seat != _seat(record.role):
+        raise UnboundLessonError("the lesson is bound to another seat")
     return LessonScope(
-        tenant_id=tenant_id,
-        project_id=project_id,
-        generation=generation,
-        seat=record.role,
+        tenant_id=stored.tenant_id,
+        project_id=stored.project_id,
+        generation=stored.generation,
+        seat=stored.seat,
         lesson_id=str(record.id),
         lesson_version=lesson_version(record),
     )
 
 
-def visible(lesson: LessonScope, *, tenant_id: str, project_id: str, generation: int) -> bool:
-    """Whether a lesson may be shown in a prompt for this project: same
-    tenant, same canonical project and same generation, never by name."""
+def active(record: AgentLearningRecord, *, now: datetime) -> bool:
+    """Not superseded (corrected or decayed) and not expired."""
+    if record.superseded_by is not None:
+        return False
+    return record.expires_at is None or record.expires_at > now
+
+
+def visible(
+    lesson: LessonScope,
+    record: AgentLearningRecord,
+    *,
+    tenant_id: str,
+    project_id: str,
+    generation: int,
+    seat: str,
+    now: datetime,
+) -> bool:
+    """Whether a lesson may be shown in this seat's prompt for this project:
+    same tenant, canonical project, generation and seat, the same version as
+    the record now says, and still active. Never by name."""
     return (
         lesson.tenant_id == str(UUID(str(tenant_id)))
         and lesson.project_id == str(UUID(str(project_id)))
         and lesson.generation == generation
+        and lesson.seat == _seat(seat)
+        and lesson.lesson_id == str(record.id)
+        and lesson.lesson_version == lesson_version(record)
+        and active(record, now=now)
     )
 
 
-#: What each state must name beyond its scope.
+#: What each state must name beyond its scope, decision and run.
 _NEEDS: dict[str, tuple[str, ...]] = {
-    "presented": ("run_id",),
-    "cited": ("order_id",),
-    "applied": ("order_id", "evidence"),
-    "verified": ("order_id", "evidence"),
+    "presented": (),
+    "cited": ("order_id", "order_revision"),
+    "applied": ("order_id", "order_revision", "evidence"),
+    "verified": ("order_id", "order_revision", "evidence"),
 }
 
 
@@ -176,10 +263,14 @@ class LessonEvent(BaseModel):
     scope: LessonScope
     state: LessonState
     decision_id: str
-    run_id: str | None = None
+    #: The run whose prompt presented the lesson. Every later state names
+    #: the same run, so a retry or replan under one decision is not the
+    #: prompt that presented it.
+    run_id: str
     order_id: str | None = None
-    #: The acceptance criterion or check that shows the application or its
-    #: verification, as a reference (``criterion:<order>``, ``check:<name>``).
+    #: The order's frozen revision (T-2). Required from citation on.
+    order_revision: str | None = None
+    #: A typed reference ``<kind>:<id>``, the kind closed per state.
     evidence: str | None = None
     source_time: datetime
     observed_at: datetime
@@ -189,15 +280,20 @@ class LessonEvent(BaseModel):
     def _ids(cls, v: str | None) -> str | None:
         return None if v is None else canonical_id(v)
 
+    @field_validator("order_revision", mode="before")
+    @classmethod
+    def _revision(cls, v: object) -> str | None:
+        return None if v is None else _digest(v, "an order revision")
+
     @field_validator("evidence")
     @classmethod
     def _evidence(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        out = v.strip()
-        if not out or ":" not in out:
-            raise ValueError("evidence must be a typed reference, such as check:<name>")
-        return out
+        kind, sep, ref = v.strip().partition(":")
+        if not sep or not _REF_ID.match(ref.strip()):
+            raise ValueError("evidence must be a typed reference <kind>:<id>")
+        return f"{kind}:{ref.strip()}"
 
     @field_validator("source_time", "observed_at")
     @classmethod
@@ -211,8 +307,15 @@ class LessonEvent(BaseModel):
         for need in _NEEDS[self.state]:
             if getattr(self, need) is None:
                 raise ValueError(f"{self.state} needs {need}")
-        if self.state == "presented" and self.order_id is not None:
+        if self.state == "presented" and (
+            self.order_id is not None or self.order_revision is not None or self.evidence
+        ):
             raise ValueError("a presentation is to a prompt, not an order")
+        if self.state == "cited" and self.evidence is not None:
+            raise ValueError("a citation carries no evidence")
+        allowed = {"applied": APPLIED_EVIDENCE, "verified": VERIFIED_EVIDENCE}.get(self.state)
+        if allowed is not None and str(self.evidence).split(":", 1)[0] not in allowed:
+            raise ValueError(f"{self.state} evidence must be one of {sorted(allowed)}")
         if self.source_time > self.observed_at + CLOCK_SKEW:
             raise ValueError("an event cannot happen after it was seen")
         return self
@@ -226,6 +329,7 @@ class LessonEvent(BaseModel):
             "decision_id": self.decision_id,
             "run_id": self.run_id,
             "order_id": self.order_id,
+            "order_revision": self.order_revision,
             "evidence": self.evidence,
             "source_time": self.source_time.astimezone(UTC).isoformat(),
         }
@@ -235,24 +339,29 @@ class LessonEvent(BaseModel):
         return _sha256(self.identity())
 
 
+#: One causal chain: the prompt that presented the lesson and the order at
+#: its exact revision.
+Chain = tuple[str, str, str, str]  # decision, run, order, order revision
+
+
 @dataclass
 class LessonStatus:
     """One lesson's state as read from its events."""
 
-    presented_in: set[str] = field(default_factory=set)  # decision ids
+    presented_in: set[tuple[str, str]] = field(default_factory=set)  # (decision, run)
     last_presented: datetime | None = None
-    cited_by: set[str] = field(default_factory=set)  # order ids
-    applied_by: set[str] = field(default_factory=set)
-    verified_by: set[str] = field(default_factory=set)
+    cited: set[Chain] = field(default_factory=set)
+    applied: set[Chain] = field(default_factory=set)
+    verified: set[Chain] = field(default_factory=set)
     invalid: list[str] = field(default_factory=list)
 
     @property
     def furthest(self) -> LessonState | None:
-        if self.verified_by:
+        if self.verified:
             return "verified"
-        if self.applied_by:
+        if self.applied:
             return "applied"
-        if self.cited_by:
+        if self.cited:
             return "cited"
         if self.presented_in:
             return "presented"
@@ -260,34 +369,35 @@ class LessonStatus:
 
 
 def status(scope: LessonScope, events: Iterable[LessonEvent]) -> LessonStatus:
-    """Read one lesson's events. Events of another scope are ignored; a step
-    whose prerequisite is missing is listed as invalid, never counted."""
+    """Read one lesson's events. Events of another scope are ignored. A step
+    counts only when its prerequisite exists with exactly the same causal
+    keys; otherwise it is listed as invalid."""
     mine = sorted(
         (e for e in events if e.scope == scope),
         key=lambda e: (e.source_time, STATES.index(e.state)),
     )
     out = LessonStatus()
-    cited_in: dict[str, str] = {}  # order -> decision
     for e in mine:
         if e.state == "presented":
-            out.presented_in.add(e.decision_id)
+            out.presented_in.add((e.decision_id, e.run_id))
             if out.last_presented is None or e.source_time > out.last_presented:
                 out.last_presented = e.source_time
-        elif e.state == "cited":
-            if e.decision_id not in out.presented_in:
-                out.invalid.append(f"cited by {e.order_id} but never presented in that plan")
-                continue
-            out.cited_by.add(str(e.order_id))
-            cited_in[str(e.order_id)] = e.decision_id
+            continue
+        chain: Chain = (e.decision_id, e.run_id, str(e.order_id), str(e.order_revision))
+        if e.state == "cited":
+            if (e.decision_id, e.run_id) not in out.presented_in:
+                out.invalid.append(f"cited by {e.order_id} but its prompt never presented it")
+            else:
+                out.cited.add(chain)
         elif e.state == "applied":
-            if e.order_id not in out.cited_by or cited_in.get(str(e.order_id)) != e.decision_id:
-                out.invalid.append(f"applied by {e.order_id} without a citation by that order")
-                continue
-            out.applied_by.add(str(e.order_id))
-        elif e.order_id not in out.applied_by:
-            out.invalid.append(f"verified by {e.order_id} without an application")
+            if chain not in out.cited:
+                out.invalid.append(f"applied by {e.order_id} without that order's citation")
+            else:
+                out.applied.add(chain)
+        elif chain not in out.applied:
+            out.invalid.append(f"verified by {e.order_id} without that order's application")
         else:
-            out.verified_by.add(str(e.order_id))
+            out.verified.add(chain)
     return out
 
 
@@ -295,21 +405,40 @@ def never_decays(record: AgentLearningRecord) -> bool:
     """Owner-stated constraints and safety lessons."""
     if record.source_type in OWNER_SOURCES:
         return True
-    return bool(SAFETY_THEMES.intersection(t.lower() for t in record.themes))
+    themes = {" ".join(t.split()).lower() for t in record.themes}
+    return bool(SAFETY_THEMES & themes)
+
+
+@dataclass(frozen=True)
+class TerminalClose:
+    """One terminal sprint close of the lesson's project (K-4 receipt)."""
+
+    close_id: str
+    generation: int
+    closed_at: datetime
 
 
 def decays(
     record: AgentLearningRecord,
+    scope: LessonScope,
     lesson: LessonStatus,
-    closed_sprints: Sequence[datetime],
+    closes: Sequence[TerminalClose] | None,
+    *,
+    now: datetime,
 ) -> bool:
-    """Whether a lesson decays: it was not presented during the last
-    ``DECAY_SPRINTS`` closed sprints of its project (counted from its last
-    presentation, or from its creation if it was never presented)."""
-    if never_decays(record):
+    """Whether a lesson decays: ``DECAY_SPRINTS`` distinct terminal closes of
+    its project's generation have passed since its last presentation (or its
+    creation, if never presented). ``closes`` is None when the close history
+    cannot be read: that is not decay. Closes of another generation, or in
+    the future, never count."""
+    if never_decays(record) or not active(record, now=now) or closes is None:
         return False
     since = lesson.last_presented or record.created_at
     if since.tzinfo is None:
         raise ValueError("a time must carry its timezone")
-    closed_after = [c for c in closed_sprints if c > since]
-    return len(closed_after) >= DECAY_SPRINTS
+    counted = {
+        c.close_id
+        for c in closes
+        if c.generation == scope.generation and since < c.closed_at <= now
+    }
+    return len(counted) >= DECAY_SPRINTS
