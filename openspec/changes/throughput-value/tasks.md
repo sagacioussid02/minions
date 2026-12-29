@@ -34,6 +34,13 @@ be rebuilt against this revision.
 - [ ] **5. T-3.** Close-visit dedupe and eager refill. Own spec revision first.
 - [ ] **6. T-4 and T-5.** Dispatch through the claim seam with budget holds,
   then the 2-in-flight canary. Sidd's yes before implementation.
+- [ ] **6b. T-6 release chain.** Spec section T-6 (this amendment) first,
+  then, one PR each: read-only shadow receipts for the three clocks and the
+  evidence contract; the verification queue with the pinned-cadence
+  3-sprint threshold and its single owner decision; the test-gate approval
+  action behind its own authorization and a canary. No deploy, rerun, revert,
+  gate or setting change from the crew. Medium risk; the approval action is
+  high risk and needs Sidd's yes.
 - [ ] **7. Acceptance.** As in design.md: a T-1 baseline, then two
   consecutive comparable sprints with higher verified completion, and the twin
   case.
@@ -135,3 +142,22 @@ From Dot on #765 revision 2 (comment 8171121853):
 - an hour of backoff then 20 minutes in the queue is 1 hour `retry_wait` and
   20 minutes `waiting`; with no eligible or enqueue time the stretch is
   `unknown`.
+
+From Dot on #751 (T-6 release chain, comment 8173570651):
+
+- qxplore's exact partial failure gives a failed test-stage receipt, the prior
+  successful plan unchanged, one follow-up, prod `skipped` (not waiting on a
+  gate), no delivered or production credit, and the next sprint starts;
+- a rerun success for the same artifact is QA-verified; the prod gate is held
+  indefinitely with one owner nudge, no self-promotion and no change to the
+  frozen sprint;
+- a wrong SHA, another project or the same PR number in another repo never
+  joins;
+- an out-of-order duplicate event writes once; a rerun or superseded artifact
+  never cross-pairs;
+- a denied grant is not an approval; a skipped required job is not a pass;
+- a direct-prod merge with a failed deploy opens one fix-forward or revert
+  proposal and earns no release credit;
+- an item unverified for three scheduled windows on a 1-hour and on a weekly
+  project produces exactly one owner decision and no automatic action, and a
+  recovery after it is appended once to the origin sprint.

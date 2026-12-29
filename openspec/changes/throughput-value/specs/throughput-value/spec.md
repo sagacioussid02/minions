@@ -258,3 +258,47 @@ The email SHALL lead with one sentence on what was attempted, why it cannot go o
 #### Scenario: A genuine failure
 - **WHEN** a merged change's verified release health check fails and a rollback decision is needed
 - **THEN** one email is sent that reads in under 15 seconds and ends with the single action
+
+### Requirement: Merged, verified and released are three separate clocks
+An order's merge, its verified delivery and its production release SHALL be recorded and reported separately. A sprint SHALL close on schedule on what is merged and verified at its cutoff, and pending verification SHALL be carried over, never counted as a pass or a crew failure.
+
+#### Scenario: Verification still pending at close
+- **WHEN** a sprint's cutoff arrives with a merged order whose verification is still queued
+- **THEN** the sprint closes on schedule, the order is carried over as pending verification, and the frozen floor counts only verified units
+
+#### Scenario: Verification lands after close
+- **WHEN** that order is verified after its origin sprint closed
+- **THEN** fulfilment is appended to the origin sprint exactly once, its frozen verdict is not rewritten and the next sprint gets no credit
+
+### Requirement: Unfinished verification escalates once after three scheduled windows
+An item still unverified after three subsequent elapsed scheduled sprint windows, counted on the cadence pinned at admission, SHALL produce exactly one owner decision (re-verify now, keep waiting with a reason, propose a rollback, or accept and promote) and SHALL take no automatic action.
+
+#### Scenario: A 1-hour project
+- **WHEN** an item on a project with a 1-hour cadence stays unverified for three scheduled windows
+- **THEN** one owner decision is created after about three hours, not after three worker sweeps
+
+#### Scenario: A failed check
+- **WHEN** a required verification stage fails
+- **THEN** one scoped follow-up is tracked at once and the item does not wait for the threshold
+
+### Requirement: Delivery is proven by a pinned evidence contract for one artifact
+Verified delivery SHALL require every required stage of the owner-confirmed, version-pinned evidence contract to succeed for the same artifact. A missing or ambiguous contract SHALL read `unknown`, and a plan-only job, an unrelated workflow or a mutable artifact SHALL prove nothing.
+
+#### Scenario: qxplore's partial deploy
+- **WHEN** the plan and test apply succeed but a required build fails and the later stages are skipped
+- **THEN** the test stage has a failed receipt, one follow-up is opened, production reads skipped rather than waiting on a gate, and no delivered or production credit is given
+
+#### Scenario: A rerun of another artifact
+- **WHEN** a rerun succeeds for a different artifact than the merge
+- **THEN** it does not verify the order
+
+### Requirement: The crew approves only an owner-confirmed test environment
+The crew SHALL approve a deployment only for an owner-confirmed test environment, for the exact run, attempt and artifact, after a fresh permission check. Production and ambiguous gates SHALL remain the owner's, with one waiting action and at most one reminder per release candidate.
+
+#### Scenario: A production gate
+- **WHEN** a verified candidate waits on the production environment's approval
+- **THEN** the crew does not approve it and the owner gets one action and at most one reminder
+
+#### Scenario: Accept and promote
+- **WHEN** the owner explicitly accepts and promotes an unverified candidate
+- **THEN** it is shown as waived, earns no QA or floor credit and no GitHub gate is bypassed
