@@ -544,3 +544,117 @@ def test_the_refresh_adapter_gets_only_the_time_the_visit_has_left(
     )  # fmt: skip
     assert (out.outcome, out.reason_code) == ("skipped", "deadline")
     assert store.refresh_receipts(T1, P1, 1) == []
+
+
+# ---- round 2 (Dot's hold at 26725e8) ------------------------------------------------
+
+
+def test_a_recorded_owed_time_keeps_a_fresh_project_due(
+    tmp_path: Path,
+    repo: tuple[Path, str],  # noqa: F811
+) -> None:
+    from minions.intelligence.catchup import _defer, local_state
+
+    w = _World(tmp_path, repo)
+    assert w.visit().results
+    w.t += timedelta(hours=1)
+    p = w.project(w.pids[0])
+    assert due_state(local_state(p, w.store, w.t), None, w.t) is None  # fresh, nothing owed
+    owed = Due(p, w.t, ("head_moved",), None, False)
+    assert _defer(w.store, owed, w.t)
+    w.t += timedelta(hours=6)
+    due = due_state(local_state(p, w.store, w.t), None, w.t)
+    assert isinstance(due, Due) and "owed" in due.reasons and due.due_at == owed.due_at
+    out = w.visit()
+    assert [r.outcome for _p, r in out.results] == ["unchanged"]
+    w.t += timedelta(hours=1)
+    assert due_state(local_state(p, w.store, w.t), None, w.t) is None  # the success cleared it
+
+
+def test_projects_another_refresh_holds_take_no_slot(
+    tmp_path: Path,
+    repo: tuple[Path, str],  # noqa: F811
+) -> None:
+    w = _World(tmp_path, repo, n=4)
+    for pid in w.pids[:3]:
+        assert w.store.claim_refresh(tenant_id=T1, project_id=pid, generation=1, reason="manual",
+                                     lease_seconds=900, now=w.t)  # fmt: skip
+    out = w.visit()
+    assert out.in_flight == 3 and [pid for pid, _r in out.results] == [w.pids[3]]
+    assert [r.outcome for _p, r in out.results] == ["written"]
+    w.t += timedelta(hours=1)  # the manual claims expire: those projects are due again
+    again = w.visit()
+    assert {pid for pid, _r in again.results} == set(w.pids[:3]) and again.in_flight == 0
+
+
+def test_a_claim_race_uses_no_slot(tmp_path: Path, repo: tuple[Path, str]) -> None:  # noqa: F811
+    w = _World(tmp_path, repo, n=5)
+    original = w.refresh
+    raced = w.pids[0]
+
+    def refresh(p: Project, due: Due, end: datetime) -> RefreshResult:
+        if p.ref.project_id == raced:
+            w.refreshes.append(raced)
+            return RefreshResult("skipped", "in_flight", "another refresh holds this project")
+        return original(p, due, end)
+
+    w.refresh = refresh  # type: ignore[method-assign]
+    out = w.visit()
+    written = [pid for pid, r in out.results if r.outcome == "written"]
+    assert len(written) == 3 and raced not in written
+
+
+def test_slow_deferral_receipts_never_take_the_refresh_slots(
+    tmp_path: Path,
+    repo: tuple[Path, str],  # noqa: F811
+) -> None:
+    w = _World(tmp_path, repo, n=25)
+    w.refresh_cost = 60.0
+    finish = w.store.finish_refresh
+
+    def slow_finish(*a: Any, **k: Any) -> Any:
+        if k.get("reason_code") == DEFERRED:
+            w.t += timedelta(seconds=30)
+        return finish(*a, **k)
+
+    w.store.finish_refresh = slow_finish  # type: ignore[method-assign]
+    for _ in range(2):
+        start = w.t
+        out = w.visit()
+        assert sum(r.outcome == "written" for _p, r in out.results) == 3
+        assert out.unrecorded > 0 and (w.t - start) <= timedelta(minutes=10)
+        w.t = start + timedelta(hours=6)
+
+
+def test_a_slow_store_still_leaves_time_to_probe_and_refresh(
+    tmp_path: Path,
+    repo: tuple[Path, str],  # noqa: F811
+) -> None:
+    w = _World(tmp_path, repo, n=25)
+    w.refresh_cost = 60.0
+    while not all(any(r.outcome == "written" for r in w.receipts(p)) for p in w.pids):
+        start = w.t
+        w.visit()
+        w.t = start + timedelta(hours=6)
+    current = w.store.current
+
+    def slow_current(*a: Any) -> Any:
+        w.t += timedelta(seconds=9)
+        return current(*a)
+
+    w.store.current = slow_current  # type: ignore[method-assign]
+    changed = w.pids[-1]
+    w.roster[changed] = "Alice"
+    observed = False
+    for _ in range(4):
+        start = w.t
+        out = w.visit()
+        # Every visit still probes and refreshes, inside its ten minutes.
+        assert out.probed > 0 and len(out.results) == 3
+        assert (w.t - start) <= timedelta(minutes=10)
+        observed = observed or changed in w.probes
+        w.t = start + timedelta(hours=6)
+    assert observed
+    # Once seen, the change is owed: refreshed or recorded with its due time.
+    rows = [r for r in w.receipts(changed) if r.reason_code == DEFERRED or r.outcome == "written"]
+    assert rows and rows[-1].started_at > T0 + timedelta(hours=60)
