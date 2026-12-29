@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { costSummary } from "@/lib/queries";
+import { costSummaryFor } from "@/lib/queries";
 import { CostSummarySchema } from "@/lib/schemas";
-import { buildInfo, servingDbEndpointLabel } from "@/lib/build-info";
+import { buildInfo, dbEndpointLabel } from "@/lib/build-info";
+import { readerConnectionString } from "@/lib/db";
 import { safeRequestId, withProvenance } from "@/lib/cost-provenance";
 import { getTenantId } from "@/lib/tenant";
 
@@ -13,7 +14,10 @@ const PRIVATE = { "Cache-Control": "private, no-store" };
 export async function GET(req: Request) {
   const requestId = safeRequestId(req.headers.get("x-vercel-id"));
   try {
-    const [summary, tid] = await Promise.all([costSummary(), getTenantId()]);
+    // One scope: the tenant is resolved once, and the read and its
+    // provenance both use it (#772).
+    const tid = await getTenantId();
+    const summary = await costSummaryFor(tid);
     return NextResponse.json(CostSummarySchema.parse(withProvenance(summary, tid, requestId)), {
       headers: PRIVATE,
     });
@@ -30,7 +34,7 @@ export async function GET(req: Request) {
           deployment_id: info.deploymentId,
           env: info.env,
           commit: info.commit,
-          db_label: servingDbEndpointLabel(),
+          db_label: dbEndpointLabel(readerConnectionString()),
           request_id: requestId,
         },
       },

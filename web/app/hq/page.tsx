@@ -37,7 +37,7 @@ import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import { describeTime } from "@/lib/cron-schedule";
 import {
-  costSummary,
+  costSummaryFor,
   getHeroEvent,
   headlineCounters,
   listActiveAgents,
@@ -65,19 +65,17 @@ export default async function Home({
   const lastVisit = visitCookie && Number.isFinite(Date.parse(visitCookie)) ? visitCookie : null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
-  const [tenant, agents, profiles, rawCost, headline, questions, hero, meetings] = await Promise.all([
+  const [tenant, agents, profiles, cost, headline, questions, hero, meetings] = await Promise.all([
     getCurrentTenant(),
     listActiveAgents(),
     listAgentProfiles().catch(() => []),
-    costSummary(),
+    // #772: one scope for the read and its provenance.
+    getCurrentTenant().then(async (t) => withProvenance(await costSummaryFor(t.tenant_id), t.tenant_id)),
     headlineCounters(),
     listOpenQuestions(),
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
   ]);
-  // #772: the server-rendered spend answer carries who served it, like
-  // every /api/cost poll that replaces it.
-  const cost = withProvenance(rawCost, tenant.tenant_id);
   // The "Meet your crew" overlay's member list: the same roster the
   // presence strip derives, with intros composed from stored profiles.
   const crewMembers = crewIntros(agents, profiles);

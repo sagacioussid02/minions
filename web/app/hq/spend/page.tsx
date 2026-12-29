@@ -34,7 +34,7 @@ const money = (n: number): string => `$${n.toFixed(2)}`;
 const LEDGER_HEADLINE = {
   no_activity: "No activity yet, so no spend has been recorded.",
   unverified: "No spend records; unverified. Runs exist, but nothing shows that any of them was paid for.",
-  missing: "Spend data missing for this tenant: work was paid for, but no spend was recorded.",
+  missing: "Spend data missing for this tenant: billing was confirmed, but no spend was recorded.",
 } as const;
 
 const UNATTRIBUTED = "__unattributed";

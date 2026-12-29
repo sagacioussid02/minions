@@ -268,9 +268,9 @@ test("as-of spend queries cut off the superseding final at asOf too (#559)", asy
     assert.match(seg, /f\.ts <= \?::timestamptz/, seg.slice(0, 200));
   }
   // asOf binds: outer row + superseding final, in both subqueries (8),
-  // plus #772's evidence at the same cutoff: raw rows, runs, holds and
-  // engineer runs (2 each) and the source time (1).
-  assert.equal(snapshotCalls[0].values.filter((v) => v === asOf).length, 17);
+  // plus #772's evidence at the same cutoff: raw rows, runs and
+  // consumed holds (2 each) and the source time (1).
+  assert.equal(snapshotCalls[0].values.filter((v) => v === asOf).length, 15);
 
   const sandboxCalls = [];
   const runs2 = loadRuns(async (strings, ...values) => {

@@ -177,6 +177,17 @@ export const CostSummarySchema = z.object({
     source_at: z.string().datetime(),
     ledger_rows: z.number().int().nonnegative(),
   }).optional(),
+}).superRefine((v, ctx) => {
+  // #772: provenance describes this answer or it is refused. Its source
+  // time and row count must be the ledger's own.
+  const p = v.provenance;
+  if (!p) return;
+  if (Date.parse(p.source_at) !== Date.parse(v.ledger.source_at)) {
+    ctx.addIssue({ code: "custom", path: ["provenance", "source_at"], message: "provenance does not match the ledger read" });
+  }
+  if (p.ledger_rows !== v.ledger.effective_rows) {
+    ctx.addIssue({ code: "custom", path: ["provenance", "ledger_rows"], message: "provenance does not match the ledger read" });
+  }
 });
 export type CostSummary = z.infer<typeof CostSummarySchema>;
 

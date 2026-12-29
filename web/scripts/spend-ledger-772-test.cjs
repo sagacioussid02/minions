@@ -127,10 +127,17 @@ test("the ledger state follows evidence at the cutoff, never today's counts (rea
   assert.equal(await status(), "unverified");
   // Before that run existed, the past view had no activity.
   assert.equal(await status(new Date("2026-12-29T08:00:00Z")), "no_activity");
-  // A paid attempt with no ledger: an engineer run opened a PR.
+  // Dot #780 r1 item 1: a PR alone is work, not billing (a dossier
+  // refresh opens PRs with no provider call), so it stays unverified.
   await h.db.query("INSERT INTO engineer_runs (tenant_id, pr_url, completed_at) VALUES ($1, 'https://x/pull/1', '2026-12-29T12:00:00Z')", [T]);
+  assert.equal(await status(), "unverified");
+  // Confirmed billing with no ledger: a hold that consumed money.
+  await h.db.query("INSERT INTO budget_holds (tenant_id, consumed_usd, status, closed_at) VALUES ($1, 0.4, 'settled', '2026-12-29T12:00:00Z')", [T]);
   assert.equal(await status(), "missing");
   assert.equal(await status(new Date("2026-12-29T10:00:00Z")), "unverified");
+  // An open hold's consumption time is unknown: not evidence for a past cutoff.
+  await h.db.query("INSERT INTO budget_holds (tenant_id, consumed_usd, status, closed_at) VALUES ($1, 0.2, 'open', NULL)", [T]);
+  assert.equal((await runs.tenantSpendSnapshot(T, new Date("2026-12-29T11:00:00Z"))).ledger.paid_evidence, 0);
   // A zero-dollar row is recorded, not missing.
   await cost(h.db, { ts: "2026-12-29T13:00:00Z", usd: 0 });
   assert.equal(await status(), "recorded");
@@ -222,13 +229,16 @@ test("the DB label uses the reader's precedence, never the writer stamp's", () =
 
 test("provenance names the scope only by an opaque fingerprint", () => {
   const bi = load("lib/build-info.ts");
-  const p = load("lib/cost-provenance.ts", { "./build-info": bi });
+  const p = load("lib/cost-provenance.ts", { "./build-info": bi, "./db": { readerConnectionString: () => null } });
   const a = p.tenantFingerprint(T);
   assert.match(a, /^[0-9a-f]{12}$/);
   assert.equal(p.tenantFingerprint(T.toUpperCase()), a);
   assert.notEqual(p.tenantFingerprint(OTHER), a);
   const summary = { ledger: { source_at: "2026-12-29T20:00:00.000Z", effective_rows: 7 } };
   const out = p.withProvenance(summary, T, "iad1::abc-123");
+  // Dot #780 r1 item 2: the label is the reader client's configured
+  // endpoint (none before the first read), not a re-read environment.
+  assert.equal(out.provenance.db_label, "db unknown");
   assert.equal(out.provenance.tenant_fp, a);
   assert.equal(out.provenance.request_id, "iad1::abc-123");
   assert.equal(out.provenance.ledger_rows, 7);
@@ -257,8 +267,30 @@ test("the client discards an answer for another scope and never reads errors as 
     await assert.rejects(client.fetchCostFor("aaaaaaaaaaaa"), /unreadable/);
     global.fetch = async () => ({ ok: true, json: async () => ({ today_usd: 0 }) });
     await assert.rejects(client.fetchCostFor("aaaaaaaaaaaa"), /unreadable/);
+    // Dot #780 r1 item 2: same scope, but provenance contradicting the
+    // ledger read (other time, other row count) is refused.
+    const lying = body("aaaaaaaaaaaa");
+    lying.ledger = { ...lying.ledger, effective_rows: 1, source_at: "2026-12-30T20:00:00.000Z" };
+    global.fetch = async () => ({ ok: true, json: async () => lying });
+    await assert.rejects(client.fetchCostFor("aaaaaaaaaaaa"), /unreadable/);
   } finally {
     global.fetch = realFetch;
   }
   assert.deepEqual([...client.costQueryKey("aaaaaaaaaaaa")], ["cost", "aaaaaaaaaaaa"]);
+});
+
+test("the reader's endpoint label comes from the client it built", () => {
+  const db = load("lib/db.ts", { "@neondatabase/serverless": { neon: () => async () => [] } });
+  const saved = { ...process.env };
+  try {
+    process.env.MINIONS_DATABASE_URL = "postgresql://u:pw@reader.example.test/neondb";
+    assert.equal(db.readerConnectionString(), null);
+    db.sql();
+    process.env.MINIONS_DATABASE_URL = "postgresql://u:pw@changed.example.test/other";
+    // The client is cached; the label stays what the client was built from.
+    assert.match(db.readerConnectionString(), /reader\.example\.test/);
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
 });

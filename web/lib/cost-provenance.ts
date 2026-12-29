@@ -9,12 +9,18 @@
  * its id, and the database only as host and name, never the URL.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { buildInfo, servingDbEndpointLabel } from "./build-info";
+import { buildInfo, dbEndpointLabel } from "./build-info";
+import { readerConnectionString } from "./db";
 
 export type CostProvenance = {
   deployment_id: string;
   env: string;
   commit: string;
+  /**
+   * Host and database name of the endpoint the reader's client is
+   * configured for. A configured endpoint, not proof of which branch or
+   * data actually answered.
+   */
   db_label: string;
   /** Opaque, stable per tenant scope; tells two scopes apart, reveals no id. */
   tenant_fp: string;
@@ -65,7 +71,7 @@ export function costProvenance(input: {
     deployment_id: info.deploymentId,
     env: info.env,
     commit: info.commit,
-    db_label: servingDbEndpointLabel(),
+    db_label: dbEndpointLabel(readerConnectionString()),
     tenant_fp: tenantFingerprint(input.tenantId),
     request_id: safeRequestId(input.requestId),
     source_at: input.sourceAt,

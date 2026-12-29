@@ -168,7 +168,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
 const LEDGER_COPY = {
   no_activity: "No activity yet, so no spend.",
   unverified: "No spend records; unverified.",
-  missing: "Spend data missing for this tenant: work was paid for but no spend was recorded.",
+  missing: "Spend data missing for this tenant: billing was confirmed but no spend was recorded.",
 } as const;
 
 /**
@@ -191,7 +191,7 @@ function SpendProvenance({ summary, stale }: { summary: CostSummary; stale: bool
       </div>
       {p && (
         <div className="break-all">
-          dpl {p.deployment_id} · db {p.db_label} · req {p.request_id}
+          dpl {p.deployment_id} · db {p.db_label} (configured) · req {p.request_id}
         </div>
       )}
     </div>

@@ -61,8 +61,8 @@ export type TenantSpendSnapshot = SpendTotals & {
  *   - recorded: effective or raw ledger rows exist;
  *   - no_activity: no runs and no ledger rows yet;
  *   - unverified: runs exist but nothing proves any of them was paid;
- *   - missing: typed evidence of cost-bearing work (a hold that consumed
- *     money, an engineer run that opened a PR) but no ledger rows;
+ *   - missing: confirmed billing (a budget hold that consumed money)
+ *     but no ledger rows; a PR or a run alone is work, not billing;
  *   - unreadable: the read failed; set by the caller, never defaulted.
  */
 export type LedgerStatus = "recorded" | "no_activity" | "unverified" | "missing" | "unreadable";
@@ -515,9 +515,11 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
       GROUP BY tp.project, tp.manifest_json
     ),
     -- What the ledger proves (#772), at the same cutoff: raw rows, runs
-    -- created by then, and typed evidence of cost-bearing work (a hold
-    -- that consumed money, an engineer run that opened a PR). Never
-    -- today's counts for a past cutoff.
+    -- created by then, and confirmed billing: a budget hold that
+    -- consumed money. A PR or a run alone is work, not billing (a
+    -- deterministic dossier refresh opens PRs with no provider call).
+    -- For a past cutoff only holds closed by then count; an open hold's
+    -- consumption time is unknown, so it is never reconstructed.
     evidence AS (
       SELECT
         (SELECT COUNT(*) FROM cost_log c
@@ -526,13 +528,9 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
         (SELECT COUNT(*) FROM runs r
           WHERE r.tenant_id = ${tid}::uuid
             AND (${asOf}::timestamptz IS NULL OR r.created_at <= ${asOf}::timestamptz))::int AS run_count,
-        ((SELECT COUNT(*) FROM budget_holds h
-           WHERE h.tenant_id = ${tid}::uuid AND h.consumed_usd > 0
-             AND (${asOf}::timestamptz IS NULL OR h.closed_at <= ${asOf}::timestamptz))
-         + (SELECT COUNT(*) FROM engineer_runs e
-           WHERE e.tenant_id = ${tid}::uuid AND NULLIF(e.pr_url, '') IS NOT NULL
-             AND (${asOf}::timestamptz IS NULL OR e.completed_at <= ${asOf}::timestamptz))
-        )::int AS paid_evidence,
+        (SELECT COUNT(*) FROM budget_holds h
+          WHERE h.tenant_id = ${tid}::uuid AND h.consumed_usd > 0
+            AND (${asOf}::timestamptz IS NULL OR h.closed_at <= ${asOf}::timestamptz))::int AS paid_evidence,
         COALESCE(${asOf}::timestamptz, now()) AS source_at
     )
     SELECT

@@ -830,7 +830,12 @@ export async function tenantSandboxLimits(
  * hardcoded fallback; null is honest absence).
  */
 export async function costSummary(): Promise<CostSummary> {
-  const tid = await getTenantId();
+  return costSummaryFor(await getTenantId());
+}
+
+/** The spend answer for a tenant the caller already resolved, so the
+ * read and its provenance are bound to one scope (#772). */
+export async function costSummaryFor(tid: string): Promise<CostSummary> {
   const row = await tenantSpendSnapshot(tid);
   // Spend totals and per-project limits share one DB snapshot, and the
   // budget comes from that same snapshot — null when no manifest budget
