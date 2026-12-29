@@ -7,14 +7,19 @@
 - [x] A2a: dark typed episode/command and acceptance-store contract, tested with
   a locked in-memory reference implementation. Scope, revision CAS, replay and
   two-total/one-crew cap; no production fallback, migration or entrypoint.
-- [ ] A2b1: dark persistent acceptance ledger and locked transaction; strict
+- [x] A2b1: dark persistent acceptance ledger and locked transaction; strict
   RLS, immutable binding and acceptance rows, authority before replay/CAS,
   bounded-chain integrity, final slot reserved for answer/reply. Test native
   PostgreSQL races and refusal; coordinate migration number at merge gate.
-- [ ] A2b2: trusted canonical filing and real grant/actor/target resolver
-  rechecked under row lock/RLS; project existing question row and append
-  acceptance atomically, fence legacy writers and readers. Task/PR scope
-  requires actual T-2 epoch/revision. Do not invent bindings for legacy rows.
+- [ ] A2b2a: neutral existing-question projection + acceptance append in one
+  transaction; exact cursor and stored projection checks, rollback if either
+  write fails. Never let a typed projection authorize a legacy release.
+  No active binding or public route.
+- [ ] A2b2b: trusted new canonical filing and real grant/actor/target resolver
+  rechecked under row lock/RLS; database legacy-writer fence, explicit
+  withdrawal/invalidation and legacy sweep/entrypoint compatibility. All
+  must be proven before any active binding. Task/PR scope requires actual
+  T-2 epoch/revision. Do not invent bindings for legacy rows.
 - [ ] A2c: wire the actual authorized shared answer/clarification command and
   linked fresh-question lineage; scoped next answer path for conditional text;
   clear stale approval only on authorized revision. No new display or effect

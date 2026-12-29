@@ -66,11 +66,19 @@ A2b1 adds strict-scope immutable binding and acceptance tables, and an unwired
 PostgreSQL ledger transaction that locks current project then question, checks
 current trusted authority before history/replay/CAS, verifies the whole bounded
 chain and appends once. It cannot create bindings or project question state.
-A2b2 must implement the trusted filing and server-side grant/target resolver,
-atomic question projection with legacy-writer fencing and consumer compatibility
-before any use, including forbidding the legacy resolver from interpreting typed
-context or an accepted but not consumed answer as a release. Do not claim that
-A2b1 alone provides the shared live command.
+A2b2a makes acceptance append and the existing question-row projection atomic
+under the same lock. The projection stores only a version/digest cursor;
+legacy answer and approval fields carry no typed consent. A typed row is not
+permission for the legacy release parser even if a stale writer put yes in it.
+Refuse stale/missing/malformed projection rather than reconstruct it on read.
+The actual choice, text, actor and time are in immutable acceptance history.
+A2b2b must still implement trusted new filing, server-side current grant/target
+resolver, DB-level legacy-writer fence and legacy sweep/withdrawal compatibility
+before any activation. The current close question stores a display project and
+decision id, not a canonical generation: never backfill that missing proof.
+Only a durable authoritative target binding (T-2 where required) and strict
+repo grant check can enable it. No new endpoint until those proofs and the
+consumer are ready. Do not claim A2b alone provides the shared live command.
 
 An episode has an immutable root question id and current answer revision, a
 counter for **two total follow-up turns** after the original answer (owner context
