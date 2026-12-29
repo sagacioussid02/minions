@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from minions.budget_holds import model
 from minions.budget_holds.committed import LIVE_SQL, effective_cost_sql, held_sql
@@ -65,37 +65,11 @@ def committed_in(cur: Any, *, tenant_id: str, project: str, since: datetime) -> 
     return float(cur.fetchone()[0] or 0.0)
 
 
-def _replaces(cur: Any, hold: Hold, entry: CostEntry) -> float:
-    """What ``entry`` replaces of this hold's consumption (see
-    :func:`model.superseded_under`), read in the same transaction."""
-    if entry.kind != "final" or not entry.supersedes:
-        return 0.0
-    cur.execute(
-        "SELECT ts, project, cost_usd, tenant_id, run_id, payload FROM cost_log "
-        "WHERE tenant_id = %s AND payload->>'entry_id' = %s "
-        "AND COALESCE(payload->>'kind', 'final') = 'estimate'",
-        (entry.tenant_id, entry.supersedes),
-    )
-    rows = cur.fetchall()
-    if len(rows) != 1:
-        return 0.0
-    ts, project, cost, tenant, run_id, payload = rows[0]
-    payload = payload or {}
-    estimate = CostEntry(
-        timestamp=ts,
-        project=project or "",
-        decision_id="",
-        role="",
-        model="",
-        input_tokens=0,
-        output_tokens=0,
-        cost_usd=float(cost or 0.0),
-        tenant_id=str(tenant) if tenant is not None else None,
-        run_id=payload.get("run_id") or (str(run_id) if run_id is not None else None),
-        entry_id=payload.get("entry_id") or None,
-        kind="estimate",
-    )
-    return model.superseded_under(hold, entry, estimate)
+def _lock_key(tenant_id: object, project: str) -> str:
+    """The per-project lock key, in one spelling (#166): a tenant UUID in
+    any case or form gives the same key, so reserve() and record_spend()
+    always take the same lock for the same project."""
+    return f"budget_hold:{UUID(str(tenant_id))}:{project}"
 
 
 class PostgresHoldStore:
@@ -115,7 +89,7 @@ class PostgresHoldStore:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                (f"budget_hold:{tenant_id}:{project}",),
+                (_lock_key(tenant_id, project),),
             )
             committed = committed_in(cur, tenant_id=str(tenant_id), project=project, since=since)
             headroom = cap_usd - committed
@@ -144,7 +118,7 @@ class PostgresHoldStore:
             if scope is not None:
                 cur.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    (f"budget_hold:{scope[0]}:{scope[1]}",),
+                    (_lock_key(scope[0], scope[1]),),
                 )
             cur.execute(f"SELECT {_COLS} FROM budget_holds WHERE id = %s FOR UPDATE", (hold_id,))
             row = cur.fetchone()
@@ -154,9 +128,7 @@ class PostgresHoldStore:
             hold = _hold(row)
             if not model.matches(hold, entry.tenant_id, entry.project):
                 return
-            new = model.consume(
-                hold, entry.cost_usd, now=now, replaces_usd=_replaces(cur, hold, entry)
-            )
+            new = model.consume(hold, entry.cost_usd, now=now)
             if new is hold:
                 return
             cur.execute(

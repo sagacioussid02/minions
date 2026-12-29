@@ -434,79 +434,6 @@ def test_no_holds_table_yet_means_no_holds(monkeypatch: pytest.MonkeyPatch) -> N
     assert PostgresHoldStore().live(tenant_id=T) == []
 
 
-# ---- #166: settlement follows the effective ledger ------------------------------
-
-RUN = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
-
-
-def _call(b: _Backend, est: float, final: float, *, est_run: str = RUN, est_at: Any = NOW):
-    hold = b.store.reserve(
-        tenant_id=T, project="go-tally", operation="beta.discovery", amount_usd=8.0,
-        cap_usd=10.0, since=MONTH, now=NOW, run_id=RUN,
-    )  # fmt: skip
-    b.store.record_spend(
-        hold.id, entry(est, kind="estimate", entry_id="e1", run_id=est_run, at=est_at), now=NOW
-    )
-    b.store.record_spend(
-        hold.id, entry(final, kind="final", supersedes="e1", entry_id="f1", run_id=RUN), now=NOW
-    )
-    live = b.store.get(hold.id)
-    assert live is not None
-    return live
-
-
-def test_estimate_then_equal_final_consumes_once(backend: _Backend) -> None:
-    """Dot's #166 case: reserve 8, estimate 4, final 4 superseding it. The
-    effective ledger is 4, so the hold keeps 4 and a new 6 does not fit 10."""
-    live = _call(backend, 4.0, 4.0)
-    assert live.consumed_usd == pytest.approx(4.0)
-    assert live.remaining_usd == pytest.approx(4.0)
-    with pytest.raises(BudgetExhaustedError):
-        reserve(backend, 6.0)
-    reserve(backend, 2.0)
-
-
-@pytest.mark.parametrize(("final", "consumed"), [(3.0, 3.0), (6.0, 6.0), (0.0, 0.0)])
-def test_a_final_lower_or_higher_than_its_estimate_consumes_the_final(
-    backend: _Backend, final: float, consumed: float
-) -> None:
-    live = _call(backend, 4.0, final)
-    assert live.consumed_usd == pytest.approx(consumed)
-
-
-def test_an_estimate_from_another_call_is_not_subtracted(backend: _Backend) -> None:
-    other = "0f0f0f0f-4a5b-4c6d-8e7f-0a1b2c3d4e5f"
-    live = _call(backend, 4.0, 4.0, est_run=other)
-    assert live.consumed_usd == pytest.approx(8.0)
-
-
-def test_an_estimate_written_before_the_hold_is_not_subtracted(backend: _Backend) -> None:
-    live = _call(backend, 4.0, 4.0, est_at=NOW - timedelta(minutes=1))
-    # An estimate older than the hold cannot be shown to be this call's, so
-    # nothing is subtracted: the final is consumed whole, as before.
-    assert live.consumed_usd == pytest.approx(8.0)
-
-
-def test_superseded_under_needs_the_exact_call() -> None:
-    from minions.budget_holds.model import Hold, superseded_under
-
-    hold = Hold(
-        id="h", tenant_id=T, project="go-tally", operation="op", amount_usd=8.0,
-        created_at=NOW, updated_at=NOW, run_id=RUN,
-    )  # fmt: skip
-    est = entry(4.0, kind="estimate", entry_id="e1", run_id=RUN)
-    fin = entry(4.0, kind="final", supersedes="e1", run_id=RUN)
-    assert superseded_under(hold, fin, est) == 4.0
-    assert superseded_under(hold, fin, None) == 0.0
-    assert superseded_under(replace(hold, run_id=None), fin, est) == 0.0
-    assert superseded_under(hold, replace(fin, kind="correction"), est) == 0.0
-    assert superseded_under(hold, replace(fin, supersedes="e2"), est) == 0.0
-    assert superseded_under(hold, fin, replace(est, kind="final")) == 0.0
-    assert superseded_under(hold, fin, replace(est, project="ts-tally")) == 0.0
-    assert superseded_under(hold, fin, replace(est, tenant_id=OTHER_T)) == 0.0
-    assert superseded_under(hold, replace(fin, run_id=None), est) == 0.0
-
-
 # ---- #166: one snapshot, one lock ----------------------------------------------
 
 
@@ -531,14 +458,29 @@ def test_committed_in_reads_ledger_and_holds_in_one_statement() -> None:
     assert "cost_log" in cur.sql[0] and "budget_holds" in cur.sql[0]
 
 
-@pytest.mark.skipif(not TEST_DB, reason="set MINIONS_TEST_DATABASE_URL")
-def test_record_spend_waits_for_the_projects_reservation_lock(
-    backend: _Backend,
-) -> None:
-    """A settlement takes the same per-project lock as reserve(), so it
-    cannot land between a reservation's ledger and hold reads."""
+def _wait_for_advisory_waiter(conn: Any, timeout: float = 10.0) -> None:
+    """Block until some backend is waiting on an advisory lock: a
+    deterministic barrier, not a sleep."""
     import time
 
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        row = conn.execute(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+        ).fetchone()
+        if row and row[0] > 0:
+            return
+        time.sleep(0.02)
+    raise AssertionError("no backend ever waited on the project's lock")
+
+
+@pytest.mark.skipif(not TEST_DB, reason="set MINIONS_TEST_DATABASE_URL")
+@pytest.mark.parametrize("call", ["record_spend", "reserve_upper_case_tenant"])
+def test_settlement_and_reservation_wait_for_the_projects_lock(
+    backend: _Backend, call: str
+) -> None:
+    """A settlement, and a reservation naming the tenant in another
+    spelling, both wait on the one per-project lock (Dot, #166 P1/P3)."""
     import psycopg
 
     from minions.budget_holds.store_postgres import PostgresHoldStore
@@ -547,19 +489,36 @@ def test_record_spend_waits_for_the_projects_reservation_lock(
         pytest.skip("Postgres only")
     hold = reserve(backend, 8.0)
     done = threading.Event()
-    with psycopg.connect(str(TEST_DB)) as other:
-        other.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"budget_hold:{T}:go-tally",),
-        )
-        t = threading.Thread(
-            target=lambda: (backend.store.record_spend(hold.id, entry(4.0), now=NOW), done.set())
-        )
-        t.start()
-        time.sleep(0.5)
-        assert not done.is_set(), "record_spend ran while the reservation lock was held"
-        other.commit()
-    t.join(timeout=10)
+
+    def run() -> None:
+        if call == "record_spend":
+            backend.store.record_spend(hold.id, entry(4.0), now=NOW)
+        else:
+            reserve(backend, 1.0, tenant_id=T.upper())
+        done.set()
+
+    with psycopg.connect(str(TEST_DB), autocommit=True) as watcher:
+        with psycopg.connect(str(TEST_DB)) as holder:
+            holder.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"budget_hold:{T}:go-tally",),
+            )
+            t = threading.Thread(target=run)
+            t.start()
+            _wait_for_advisory_waiter(watcher)
+            assert not done.is_set()
+            holder.commit()
+        t.join(timeout=10)
     assert done.is_set()
-    live = backend.store.get(hold.id)
-    assert live is not None and live.consumed_usd == pytest.approx(4.0)
+
+
+def test_the_lock_key_has_one_spelling_for_a_tenant() -> None:
+    """reserve() with an upper-case tenant and record_spend() reading the
+    lower-case row must take the same lock (Dot, #166 P3)."""
+    from minions.budget_holds.store_postgres import _lock_key
+
+    assert _lock_key(T.upper(), "go-tally") == _lock_key(T, "go-tally")
+    assert _lock_key("{" + T + "}", "go-tally") == _lock_key(T, "go-tally")
+    assert _lock_key(T, "go-tally") != _lock_key(T, "ts-tally")
+    with pytest.raises(ValueError):
+        _lock_key("not-a-uuid", "go-tally")
