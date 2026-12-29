@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 from minions.db.connection import tenant_scope
 from minions.questions.answer_episode import AnswerCommand, AnswerRefusedError
 from minions.questions.answer_episode_postgres import PostgresAnswerAcceptanceStore
+from minions.questions.answer_projection import initial_marker
 from tests.test_owner_answer_episode import authority, binding
 
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
@@ -77,6 +78,8 @@ def pg_store(monkeypatch):
                                 "id": str(i.question_id),
                                 "project": "same",
                                 "status": "open",
+                                "question": "Release planning?",
+                                "owner_answer_episode": initial_marker(i),
                             }
                         ),
                     ),
@@ -162,9 +165,13 @@ def test_native_replay_and_competing_tab(pg_store):
         with pytest.raises(AnswerRefusedError):
             store.read(b)
     assert conn.execute("SELECT count(*) FROM owner_answer_acceptances").fetchone() == (3,)
-    assert conn.execute(
-        "SELECT status FROM questions WHERE id=%s", (str(b.question_id),)
-    ).fetchone() == ("open",)  # deliberately no live projection yet
+    status, payload = conn.execute(
+        "SELECT status,payload FROM questions WHERE id=%s", (str(b.question_id),)
+    ).fetchone()
+    assert status == "answered" and payload["owner_answer_episode"]["version"] == 3
+    assert payload["owner_answer_episode"]["revision"] == final.revision
+    assert payload["answer"] is None and payload["answered_by"] is None
+    assert payload["question"] == "Release planning?"
 
 
 def test_native_rls_no_scope_append_only_and_generation_fence(pg_store):
@@ -199,3 +206,32 @@ def test_native_rls_no_scope_append_only_and_generation_fence(pg_store):
     assert state["seen"] == seen
     assert conn.execute("SELECT count(*) FROM owner_answer_acceptances").fetchone() == (1,)
     assert receipt.version == 1
+
+
+def test_native_rollback_projection_failure_and_stale_row_refusal(pg_store):
+    import psycopg
+
+    conn, b, _, store, _ = pg_store
+    command = cmd(b)
+    conn.execute(
+        "ALTER TABLE questions ADD CONSTRAINT test_projection_failure CHECK (status <> 'answered')"
+    )
+    with tenant_scope(str(b.tenant_id)):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            store.accept(command)
+        assert store.read(b).version == 0
+    assert conn.execute("SELECT count(*) FROM owner_answer_acceptances").fetchone() == (0,)
+    conn.execute("ALTER TABLE questions DROP CONSTRAINT test_projection_failure")
+    with tenant_scope(str(b.tenant_id)):
+        turn = store.accept(command)
+        assert store.accept(command) == turn
+    # A stale old writer (test superuser) overwrites the existing projection.
+    conn.execute(
+        "UPDATE questions SET payload = payload - 'owner_answer_episode' WHERE id=%s",
+        (str(b.question_id),),
+    )
+    with tenant_scope(str(b.tenant_id)), pytest.raises(AnswerRefusedError, match="projection"):
+        store.accept(command)
+    with tenant_scope(str(b.tenant_id)), pytest.raises(AnswerRefusedError, match="projection"):
+        store.read(b)
+    assert conn.execute("SELECT count(*) FROM owner_answer_acceptances").fetchone() == (1,)

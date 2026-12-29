@@ -825,3 +825,14 @@ def test_acceptance_shape_held_pr_running_task_receipt_then_s2() -> None:
     assert (
         after_receipt is not None and after_receipt.model_dump_json() == receipt.model_dump_json()
     )
+
+
+
+def test_typed_episode_projection_never_authorizes_legacy_release() -> None:
+    d = decision(1)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
+    q.owner_answer_episode = {"version": 1, "revision": "a" * 64}
+    roundtrip = QuestionRecord.model_validate(q.model_dump(mode="json"))
+    assert roundtrip.owner_answer_episode is not None
+    assert not gr.owner_answer_releases([roundtrip], d.id, project=d.project)
+    assert gr.may_plan_next(facts_for(d)).released_by_receipt

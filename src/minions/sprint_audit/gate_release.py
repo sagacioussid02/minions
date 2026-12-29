@@ -267,6 +267,7 @@ def owner_release_answer_status(
         for q in candidates
         if _decision_uuid((q.filed_snapshot or {}).get("decision_id")) == expected
         and q.target_role == "operator"
+        and q.owner_answer_episode is None  # typed authority must use its exact ledger
         and q.status == "answered"
         and q.answered_by in ("operator", "owner")
         and not q.approval_stale_reason
