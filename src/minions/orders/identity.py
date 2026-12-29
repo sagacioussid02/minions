@@ -48,12 +48,18 @@ from minions.stage_receipts.model import canonical_id
 #: Payload keys that are part of what the order promises. Anything else in a
 #: task's payload is bookkeeping and never part of the revision.
 APPROVED_PAYLOAD_KEYS: tuple[str, ...] = ("files", "work_order", "kpi", "parent_plan_item")
+#: Payload keys that are the approved schedule: the wave gates when the order
+#: may start (``launch.waves``) and the war-room label orders the fan-out.
+#: Changing either changes what was approved, so both are in the revision
+#: (Dot, #773 item 2).
+APPROVED_SCHEDULE_KEYS: tuple[str, ...] = ("wave", "war_room_priority", "war_room_id")
 
 #: Bumped whenever what counts as content changes, so an old digest is never
 #: compared with a new one as if they meant the same thing.
 CONTENT_VERSION = 1
 
 _REPO = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?/[a-z0-9._-]+$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _canonical_json(value: object) -> str:
@@ -80,6 +86,7 @@ def order_content(task: Task) -> dict[str, Any]:
         "description": _text(task.description),
         "acceptance_criteria": _text(task.acceptance_criteria),
         "scope": {k: payload[k] for k in APPROVED_PAYLOAD_KEYS if k in payload},
+        "schedule": {k: payload[k] for k in APPROVED_SCHEDULE_KEYS if k in payload},
     }
 
 
@@ -116,10 +123,19 @@ class OrderIdentity(BaseModel):
     def _uuid(cls, v: str) -> str:
         return str(UUID(v.strip()))
 
-    @field_validator("decision_id", "order_id", "approved_revision", "order_revision")
+    @field_validator("decision_id", "order_id")
     @classmethod
     def _ids(cls, v: str) -> str:
         return canonical_id(v)
+
+    @field_validator("approved_revision", "order_revision")
+    @classmethod
+    def _revision(cls, v: str) -> str:
+        """A revision is exactly a computed SHA-256: never a placeholder
+        such as ``unknown`` (Dot, #773 item 3)."""
+        if not isinstance(v, str) or not _SHA256.match(v):
+            raise ValueError("a revision must be a lower-case SHA-256 digest")
+        return v
 
     @field_validator("repo")
     @classmethod
@@ -129,9 +145,12 @@ class OrderIdentity(BaseModel):
             raise ValueError(f"not an owner/repo: {v!r}")
         return out
 
-    @field_validator("generation")
+    @field_validator("generation", mode="before")
     @classmethod
-    def _generation(cls, v: int) -> int:
+    def _generation(cls, v: object) -> int:
+        """A strict positive integer: ``True`` is not generation 1."""
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError("generation must be an integer")
         if v < 1:
             raise ValueError("generation starts at 1")
         return v
@@ -210,11 +229,21 @@ def drift(frozen: FrozenPlan, current: Iterable[Task]) -> dict[str, Drift]:
 
     ``same``: unchanged since approval. ``revised``: its content changed, so
     it is not the approved order. ``added``: not in the approved plan.
-    ``removed``: approved but no longer present."""
+    ``removed``: approved but no longer present.
+
+    The current orders must be this plan's own: a task of another decision,
+    or an order that appears twice, is refused rather than compared (Dot,
+    #773 item 1). The caller binds tenant, project, repo and generation; the
+    frozen plan already carries them."""
     approved = frozen.by_order()
+    decisions = {o.decision_id for o in frozen.orders}
     out: dict[str, Drift] = {}
     for task in current:
+        if decisions and canonical_id(str(task.decision_id)) not in decisions:
+            raise ValueError(f"task {task.id} belongs to another decision")
         order = canonical_id(str(task.id))
+        if order in out:
+            raise ValueError(f"order {order} appears twice")
         if order not in approved:
             out[order] = "added"
         elif approved[order].order_revision == order_revision(task):

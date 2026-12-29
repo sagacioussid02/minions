@@ -175,6 +175,11 @@ def test_identity_one_spelling() -> None:
         {"repo": "go-tally"},
         {"generation": 0},
         {"order_revision": "has space"},
+        {"order_revision": "unknown"},
+        {"approved_revision": "unknown"},
+        {"approved_revision": "A" * 64},
+        {"generation": True},
+        {"generation": "1"},
     ],
 )
 def test_identity_rejects_bad_parts(bad: dict[str, object]) -> None:
@@ -211,3 +216,31 @@ def test_identity_fits_a_stage_receipt() -> None:
     )  # fmt: skip
     assert r.order_revision == ident.order_revision
     assert r.approved_revision == ident.approved_revision
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"wave": 1}, {"war_room_priority": "p0"}, {"war_room_id": "wr-2"}],
+)
+def test_the_approved_schedule_is_part_of_the_revision(change: dict[str, object]) -> None:
+    """Dot #773 item 2: moving an order from wave 2 to wave 1 admits it
+    early, so it is not the order that was approved."""
+    a = _task(payload={"files": ["money.go"], "wave": 2, "war_room_priority": "p1"})
+    b = a.model_copy(update={"payload": dict(a.payload) | change})
+    assert order_revision(a) != order_revision(b)
+
+
+def test_drift_refuses_another_decisions_task() -> None:
+    """Dot #773 item 1: same id and content from another decision is not same."""
+    t = _task()
+    plan = _freeze([t])
+    with pytest.raises(ValueError, match="another decision"):
+        drift(plan, [t.model_copy(update={"decision_id": uuid4()})])
+
+
+def test_drift_refuses_duplicate_rows() -> None:
+    """Dot #773 item 1: [revised, original] must not overwrite to same."""
+    t = _task()
+    plan = _freeze([t])
+    with pytest.raises(ValueError, match="twice"):
+        drift(plan, [t.model_copy(update={"title": "Changed"}), t])
