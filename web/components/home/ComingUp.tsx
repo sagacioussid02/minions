@@ -17,7 +17,7 @@ export function formatCountdown(ms: number): string {
 }
 
 /**
- * The next timed crew pass (ritual or deadline) in the list, or null. Site
+ * The next timed ritual or deadline in the complete schedule, or null. Site
  * checks tick every few minutes and would pin the countdown near zero, so
  * they never drive it — the rows below still show them.
  */
@@ -32,7 +32,7 @@ export function nextPass(items: UpcomingItem[], now: Date): UpcomingItem | null 
 }
 
 /**
- * The mock's Next Planning countdown: a 30px mono timer to the next pass,
+ * Countdown to the next scheduled ritual or deadline,
  * ticking once a second. The first paint uses the server's `now` so SSR and
  * hydration agree; the interval takes over from there.
  */
@@ -48,7 +48,7 @@ function NextCountdown({ item, now }: { item: UpcomingItem; now: Date }) {
       <div className="flex items-center gap-2">
         <span className="live-dot inline-block h-2 w-2 rounded-full bg-[var(--accent)]" aria-hidden />
         <span className="chrome-sans text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          Next pass
+          {item.kind === "deadline" ? "Next deadline" : "Next scheduled event"}
         </span>
       </div>
       <div className="mt-1 font-mono text-[30px] font-bold leading-none text-[var(--text-primary)]">
@@ -133,7 +133,7 @@ export function ComingUp({
   days?: number;
 }) {
   const shown = result ? capItems(result, CARD_ROWS) : null;
-  const next = shown ? nextPass(shown.items, now) : null;
+  const next = result ? nextPass(result.items, now) : null;
   return (
     <section
       id="coming-up"
@@ -142,7 +142,7 @@ export function ComingUp({
     >
       <div className="flex items-baseline justify-between gap-2">
         <div>
-          <p className="eyebrow">Next planning</p>
+          <p className="eyebrow">Schedule</p>
           <h2 className="mt-0.5 text-base font-semibold tracking-tight text-[var(--text-primary)]">Coming up</h2>
         </div>
         <span className="chrome-sans text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
