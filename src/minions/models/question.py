@@ -88,6 +88,10 @@ class QuestionRecord(BaseModel):
     # since the approval revision was captured: execution is blocked
     # and the question is re-asked with this reason recorded.
     approval_stale_reason: str | None = None
+    # #779: typed episode projection is not a legacy answer or effect.
+    # Persist the marker across model round-trips; legacy readers must not
+    # interpret a bound row as free-text authority. No live binding yet.
+    owner_answer_episode: dict | None = None
 
     status: QuestionStatus = QuestionStatus.OPEN
     answer: str | None = None
