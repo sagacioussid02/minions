@@ -152,6 +152,46 @@ intelligence_app = typer.Typer(
     help="Company knowledge: refresh a project's knowledge baseline and show its receipts.",
 )
 app.add_typer(intelligence_app, name="intelligence")
+throughput_app = typer.Typer(
+    no_args_is_help=True,
+    help="Throughput and value: read-only stage measurement (#751 T-1).",
+)
+app.add_typer(throughput_app, name="throughput")
+
+
+@throughput_app.command("stages")
+def throughput_stages(
+    tenant: Annotated[
+        str | None, typer.Option("--tenant", help="Tenant id (required unless --all-tenants).")
+    ] = None,
+    project: Annotated[str | None, typer.Option("--project", help="One project.")] = None,
+    days: Annotated[int, typer.Option("--days", help="Plans created in the last N days.")] = 14,
+    all_tenants: Annotated[
+        bool, typer.Option("--all-tenants", help="Operator-only read across tenants.")
+    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Per-order chains as JSON.")] = False,
+) -> None:
+    """How long approved orders take to merge and release, from authoritative
+    times only (one snapshot, read-only). Unknown, censored, not applicable
+    and invalid are counted, never read as zero."""
+    import json as _json
+    from dataclasses import asdict
+
+    from minions.throughput.load import read as read_stages
+    from minions.throughput.stages import render
+
+    if not tenant and not all_tenants:
+        typer.echo("Pass --tenant <id>, or --all-tenants for the operator-only read.", err=True)
+        raise typer.Exit(code=2)
+    if tenant and all_tenants:
+        typer.echo("Pass either --tenant or --all-tenants, not both.", err=True)
+        raise typer.Exit(code=2)
+    report = read_stages(tenant=tenant, project=project, days=days)
+    if as_json:
+        typer.echo(_json.dumps([asdict(c) for c in report.chains], default=str, indent=2))
+        return
+    for line in render(report):
+        typer.echo(line)
 
 
 def _intelligence_manifest(project: str, tenant: str | None) -> Any:
