@@ -36,7 +36,11 @@ export type SpendTotals = {
 
 export type SandboxSpend = Array<{
   project: string;
-  limit_usd: number;
+  /** null when more than one project row shares this name: no single
+   * project's limit applies to the spend recorded under it. */
+  limit_usd: number | null;
+  /** How many of the tenant's project rows resolve to this name. */
+  shared_projects?: number;
   recorded_spend_usd: number;
 }>;
 
@@ -100,7 +104,9 @@ const num = (v: unknown): number => {
 };
 
 /** Round to cents keeping the sign; under half a cent is 0 (never -0). */
-const cents = (v: number): number => (Math.abs(v) < 0.005 ? 0 : Math.round(v * 100) / 100);
+// Float dust only (0.1 + 0.2 - 0.3). Cents are a display policy
+// (lib/unattributed.ts), so -0.005 stays -0.005 here (Dot #784 r1).
+const signed = (v: number): number => (Math.abs(v) < 1e-9 ? 0 : v);
 
 /** Fold per-run rows into a project's spend; the null-run row is Unattributed. */
 export function foldProjectSpend(
@@ -496,23 +502,37 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
       WHERE tenant_id = ${tid}
         AND manifest_json->>'weekly_budget_usd' IS NOT NULL
     ),
-    -- One line per display name (#772 follow-up): two project rows that
-    -- resolve to the same name (a manifest name equal to another row's
-    -- key) would each join every row logged under that name and count it
-    -- twice. Collapse them first; the strictest limit stands for the line.
-    sandbox_projects AS (
+    -- Every same-tenant row by display name, sandbox or not (#772
+    -- follow-up, Dot #784 r1). Two rows that resolve to one name each
+    -- joined every cost row under it and counted it twice; and with more
+    -- than one row there is no single project whose limit that spend can
+    -- be compared to. So collapse by name over ALL rows first, then keep
+    -- the names that carry a sandbox limit: a shared name keeps its one
+    -- recorded line and states no limit.
+    project_names AS (
       SELECT
         COALESCE(tp.manifest_json->>'name', tp.project) AS project,
-        MIN((tp.manifest_json->>'sandbox_budget_usd')::float8) AS limit_usd
+        COUNT(*)::int AS shared_projects,
+        MIN((tp.manifest_json->>'sandbox_budget_usd')::float8) FILTER (
+          WHERE (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+        ) AS sandbox_limit_usd
       FROM tenant_projects tp
       WHERE tp.tenant_id = ${tid}
-        AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
       GROUP BY 1
+    ),
+    sandbox_projects AS (
+      SELECT
+        project,
+        shared_projects,
+        CASE WHEN shared_projects = 1 THEN sandbox_limit_usd END AS limit_usd
+      FROM project_names
+      WHERE sandbox_limit_usd IS NOT NULL
     ),
     sandbox_limits AS (
       SELECT
         sp.project,
         sp.limit_usd,
+        sp.shared_projects,
         COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
       FROM sandbox_projects sp
       -- Display buckets must partition the lifetime total (RCA-3 S1): a
@@ -532,7 +552,7 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
             AND COALESCE(f.payload->>'kind', 'final') = 'final'
             AND (${asOf}::timestamptz IS NULL OR f.ts <= ${asOf}::timestamptz)
         ))
-      GROUP BY sp.project, sp.limit_usd
+      GROUP BY sp.project, sp.limit_usd, sp.shared_projects
     ),
     -- What the ledger proves (#772), at the same cutoff: raw rows, runs
     -- created by then, and confirmed billing: a budget hold that
@@ -574,6 +594,7 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
           jsonb_build_object(
             'project', project,
             'limit_usd', limit_usd,
+            'shared_projects', shared_projects,
             'recorded_spend_usd', recorded_spend_usd
           ) ORDER BY project
         )
@@ -608,16 +629,17 @@ function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
   };
   // The remainder the per-project lines don't cover, shown as its own
   // "Unattributed" line so the displayed parts sum to the displayed
-  // lifetime total (RCA-3 S1). Rounded to cents and SIGNED (#772
-  // follow-up): a correction logged with no project is negative, and
-  // clipping it to zero made the lines add up to more than the total.
+  // lifetime total (RCA-3 S1): the raw parts sum to the raw total.
+  // SIGNED (#772 follow-up): a correction logged with no project is
+  // negative, and clipping it to zero made the lines add up to more than
+  // the total. Not rounded here; cents are the display's policy.
   const attributed = snapshot.sandbox_limits.reduce(
     (sum, line) => sum + num(line.recorded_spend_usd),
     0,
   );
   return {
     ...snapshot,
-    unattributed_usd: cents(num(snapshot.lifetime_usd) - attributed),
+    unattributed_usd: signed(num(snapshot.lifetime_usd) - attributed),
     ledger: { status: ledgerStatus(counts), ...counts, source_at: sourceAt },
   };
 }
@@ -632,19 +654,29 @@ function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
 export async function sandboxSpend(tid: string, asOf: Date | null = null): Promise<SandboxSpend> {
   const s = sql();
   return (await s`
-    WITH sandbox_projects AS (
-      -- One line per display name, as in the snapshot (#772 follow-up).
+    WITH project_names AS (
       SELECT
         COALESCE(tp.manifest_json->>'name', tp.project) AS project,
-        MIN((tp.manifest_json->>'sandbox_budget_usd')::float8) AS limit_usd
+        COUNT(*)::int AS shared_projects,
+        MIN((tp.manifest_json->>'sandbox_budget_usd')::float8) FILTER (
+          WHERE (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
+        ) AS sandbox_limit_usd
       FROM tenant_projects tp
       WHERE tp.tenant_id = ${tid}
-        AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
       GROUP BY 1
+    ),
+    sandbox_projects AS (
+      SELECT
+        project,
+        shared_projects,
+        CASE WHEN shared_projects = 1 THEN sandbox_limit_usd END AS limit_usd
+      FROM project_names
+      WHERE sandbox_limit_usd IS NOT NULL
     )
     SELECT
       sp.project,
       sp.limit_usd,
+      sp.shared_projects,
       COALESCE(SUM(c.cost_usd), 0)::float8 AS recorded_spend_usd
     FROM sandbox_projects sp
     LEFT JOIN cost_log c
@@ -659,7 +691,7 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
           AND COALESCE(f.payload->>'kind', 'final') = 'final'
           AND (${asOf}::timestamptz IS NULL OR f.ts <= ${asOf}::timestamptz)
       ))
-    GROUP BY sp.project, sp.limit_usd
+    GROUP BY sp.project, sp.limit_usd, sp.shared_projects
   `) as SandboxSpend;
 }
 

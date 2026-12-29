@@ -65,6 +65,14 @@ export function inProgressPoints(i: InProgressInput): string[] {
   return out.slice(0, 2);
 }
 
+/** Mirror of lib/unattributed.ts roundCents; kept local because this
+ * module is pure and import-free. A test pins the two equal. */
+export function roundCents(usd: number): number {
+  if (!Number.isFinite(usd)) return 0;
+  const r = (Math.sign(usd) * Math.round(Math.abs(usd) * 100 + 1e-9)) / 100;
+  return r === 0 ? 0 : r;
+}
+
 export function numbersLine(n: ProjectNumbers): string {
   const parts = [`${plural(n.sprints_proposed, "sprint")} proposed`, `${n.sprints_approved} approved`];
   if (n.sprints_held > 0) parts.push(`${n.sprints_held} held or withdrawn`);
@@ -72,9 +80,10 @@ export function numbersLine(n: ProjectNumbers): string {
   parts.push(`${plural(n.questions, "question")} asked`);
   const loose = n.unattributed_usd ?? 0;
   parts.push(
-    // Signed (#772 follow-up): a correction with no run reads as one.
-    Math.abs(loose) >= 0.005
-      ? `$${n.spend_usd.toFixed(2)} spent (${loose < 0 ? "-" : ""}$${Math.abs(loose).toFixed(2)} unattributed${loose < 0 ? " corrections" : ""})`
+    // Signed (#772 follow-up), cents by the same policy as
+    // lib/unattributed.ts (a test pins the two equal).
+    roundCents(loose) !== 0
+      ? `$${n.spend_usd.toFixed(2)} spent (${roundCents(loose) < 0 ? "-" : ""}$${Math.abs(roundCents(loose)).toFixed(2)} unattributed${roundCents(loose) < 0 ? " corrections" : ""})`
       : `$${n.spend_usd.toFixed(2)} spent`,
   );
   return parts.join(" · ");

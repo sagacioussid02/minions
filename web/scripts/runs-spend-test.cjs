@@ -92,7 +92,8 @@ test("snapshot per-project lines plus Unattributed sum to the lifetime total", a
   // The display join must not fold NULL-project rows into every line.
   assert.doesNotMatch(calls[0].text, /OR c\.project IS NULL/);
   // One line per display name (#772 follow-up), joined on that name.
-  assert.match(calls[0].text, /sandbox_projects AS[\s\S]*GROUP BY 1/);
+  // Collapsed by name over ALL tenant rows before the sandbox filter.
+  assert.match(calls[0].text, /project_names AS[\s\S]*GROUP BY 1[\s\S]*sandbox_projects AS/);
   assert.match(calls[0].text, /c\.project = sp\.project/);
 });
 

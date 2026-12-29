@@ -345,20 +345,77 @@ test("an Unattributed correction stays negative so the lines sum to the total (r
   await h.db.close();
 });
 
-test("two project rows with one display name are one line, counted once (real SQL)", async (t) => {
+test("one display name shared by two rows is one line with no single limit (real SQL, Dot #784 r1)", async (t) => {
   const h = await pglite(t);
   if (!h) return;
   const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
-  // Row 'old-key' is named 'demo' by its manifest; row 'demo' is keyed demo.
-  await h.db.query(
-    "INSERT INTO tenant_projects VALUES ($1, 'old-key', '{\"name\":\"demo\",\"sandbox_budget_usd\":10}')", [T]);
+  // A $5 sandbox 'demo' and a NON-sandbox sibling whose manifest also
+  // names it 'demo'; a separate project keeps its own limit.
   await h.db.query(
     "INSERT INTO tenant_projects VALUES ($1, 'demo', '{\"name\":\"demo\",\"sandbox_budget_usd\":5}')", [T]);
-  await cost(h.db, { project: "demo", usd: 2 });
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'paid-other', '{\"name\":\"demo\"}')", [T]);
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'solo', '{\"name\":\"solo\",\"sandbox_budget_usd\":10}')", [T]);
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'demo', '{\"name\":\"demo\",\"sandbox_budget_usd\":1}')", [OTHER]);
+  await cost(h.db, { project: "demo", usd: 3 });
+  await cost(h.db, { project: "demo", usd: 4 });
+  await cost(h.db, { project: "solo", usd: 1 });
+  await cost(h.db, { tenant: OTHER, project: "demo", usd: 99 });
+  const expected = [
+    { project: "demo", limit_usd: null, shared_projects: 2, recorded_spend_usd: 7 },
+    { project: "solo", limit_usd: 10, shared_projects: 1, recorded_spend_usd: 1 },
+  ];
   const snap = await runs.tenantSpendSnapshot(T, null);
-  assert.deepEqual(snap.sandbox_limits, [{ project: "demo", limit_usd: 5, recorded_spend_usd: 2 }]);
-  assert.equal(snap.unattributed_usd, 0); // before: two $2 lines, $4 > $2 total
-  assert.deepEqual(await runs.sandboxSpend(T, null), [{ project: "demo", limit_usd: 5, recorded_spend_usd: 2 }]);
+  assert.deepEqual(snap.sandbox_limits, expected); // counted once, no $5 cap claim
+  assert.equal(snap.lifetime_usd, 8);
+  assert.equal(snap.unattributed_usd, 0);
+  const byName = (rows) => [...rows].sort((x, y) => x.project.localeCompare(y.project));
+  assert.deepEqual(byName(await runs.sandboxSpend(T, null)), expected);
+  // Replay at a cutoff answers the same way.
+  const past = await runs.tenantSpendSnapshot(T, new Date("2026-12-30T00:00:00Z"));
+  assert.deepEqual(past.sandbox_limits, expected);
+  // The schema carries the absence of a limit, not a number.
+  const { CostSummarySchema } = load("lib/schemas.ts", { zod: require("zod") });
+  const line = CostSummarySchema.shape.sandbox_limits.element;
+  assert.equal(line.safeParse(expected[0]).success, true);
+  // The surfaces state the shared name instead of a limit.
+  for (const rel of ["components/sidebar/Sidebar.tsx", "app/hq/spend/page.tsx"]) {
+    const src = fs.readFileSync(path.join(WEB, rel), "utf8");
+    assert.match(src, /limit_usd === null/);
+    assert.match(src, /so no one[\s\S]{0,30}project(&apos;|')s sandbox limit applies/);
+  }
+  await h.db.close();
+});
+
+test("cents are one display policy: half a cent of either sign, dust, -0 (Dot #784 r1)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  await h.db.query(
+    "INSERT INTO cost_log (ts, tenant_id, project, cost_usd, payload) VALUES ('2026-12-29T11:00:00Z', $1, NULL, -0.005, '{}')",
+    [T]);
+  const snap = await runs.tenantSpendSnapshot(T, null);
+  assert.equal(snap.unattributed_usd, -0.005); // raw, never rounded to -0
+  const u = load("lib/unattributed.ts");
+  assert.equal(u.hasUnattributed(snap.unattributed_usd), true);
+  assert.equal(u.unattributedMoney(snap.unattributed_usd), "-$0.01");
+  assert.equal(u.unattributedLabel(snap.unattributed_usd), "Unattributed corrections");
+  const detail = runs.foldTenantRunSpend([{ project: null, run_id: null, cost_usd: -0.005 }]);
+  assert.equal(u.unattributedMoney(detail.groups[0].unattributed_usd), "-$0.01"); // same answer
+  const wc = load("lib/what-changed.ts");
+  for (const v of [0.005, -0.005, 0.0049, -0.0049, 0.015, -0.015, 0.001, -0.001, 0, -0, 1e-17, -1e-17, 2.675, -2.675, NaN]) {
+    const r = u.roundCents(v);
+    assert.ok(Object.is(r, wc.roundCents(v)), `mirror differs at ${v}`);
+    assert.ok(!Object.is(r, -0), `-0 at ${v}`);
+  }
+  assert.equal(u.roundCents(0.005), 0.01);
+  assert.equal(u.roundCents(-0.005), -0.01);
+  assert.equal(u.roundCents(0.0049), 0);
+  assert.equal(u.roundCents(0.015), 0.02);
+  assert.equal(u.hasUnattributed(-0.001), false);
+  assert.equal(u.unattributedLabel(-0.001), "Unattributed"); // dust is no correction
   await h.db.close();
 });
 

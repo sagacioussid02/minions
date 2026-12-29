@@ -6,6 +6,7 @@ import {
   type LiveHolds,
   type TenantRunSpendGroup,
   type TenantRunSpendLine,
+  type TenantSpendSnapshot,
 } from "@/lib/runs";
 import { stateLabel, type RunRow } from "@/lib/run-view";
 import { getTenantId } from "@/lib/tenant";
@@ -62,9 +63,7 @@ export default async function SpendDetailPage({
     spendDetailSnapshot(tid),
     tenantLiveHolds(tid),
   ]);
-  const limits = new Map(
-    snapshot.sandbox_limits.map((l) => [l.project, l.limit_usd]),
-  );
+  const limits = new Map(snapshot.sandbox_limits.map((l) => [l.project, l]));
   const selected = sp.project
     ? detail.groups.filter((g) => groupKey(g) === sp.project)
     : detail.groups;
@@ -174,7 +173,7 @@ function GroupSection({
   limit,
 }: {
   group: TenantRunSpendGroup;
-  limit: number | undefined;
+  limit: TenantSpendSnapshot["sandbox_limits"][number] | undefined;
 }) {
   return (
     <section className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
@@ -185,7 +184,9 @@ function GroupSection({
         <div className="text-sm tabular-nums text-[var(--text-secondary)]">
           {money(group.total_usd)} recorded
           {limit !== undefined &&
-            ` of ${money(limit)} lifetime sandbox limit`}
+            (limit.limit_usd === null
+              ? `, shared by ${limit.shared_projects ?? 2} projects, so no one project's sandbox limit applies`
+              : ` of ${money(limit.limit_usd)} lifetime sandbox limit`)}
         </div>
       </div>
       {group.runs.length === 0 && !hasUnattributed(group.unattributed_usd) ? (

@@ -216,8 +216,18 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
         <div key={limit.project}>
-          {limit.project}: ${limit.recorded_spend_usd.toFixed(2)} recorded of
-          {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
+          {limit.limit_usd === null ? (
+            <>
+              {limit.project}: ${limit.recorded_spend_usd.toFixed(2)} recorded,
+              {" "}shared by {limit.shared_projects ?? 2} projects, so no one
+              {" "}project&apos;s sandbox limit applies.
+            </>
+          ) : (
+            <>
+              {limit.project}: ${limit.recorded_spend_usd.toFixed(2)} recorded of
+              {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
+            </>
+          )}
         </div>
       ))}
       {hasUnattributed(loose) && (

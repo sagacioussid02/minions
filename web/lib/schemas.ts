@@ -152,7 +152,10 @@ export const CostSummarySchema = z.object({
   fraction_of_week_cap: z.number().nullable(),
   sandbox_limits: z.array(z.object({
     project: z.string(),
-    limit_usd: z.number(),
+    // null: more than one project row shares this name, so no single
+    // project's limit applies (#772 follow-up, Dot #784 r1).
+    limit_usd: z.number().nullable(),
+    shared_projects: z.number().int().positive().optional(),
     recorded_spend_usd: z.number(),
   })),
   // #772: what the ledger proves for this scope at this cutoff. Only
