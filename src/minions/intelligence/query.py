@@ -56,6 +56,8 @@ class Item:
     citation: str
     stale: bool
     risk: bool = False
+    # company-knowledge K-3: when the fact was observed (its freshness).
+    observed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,7 @@ def query(
             citation=_citation(f),
             stale=f.stale,
             risk=f.id in risk_ids,
+            observed_at=f.observed_at,
         )  # fmt: skip
         for f in page
     )

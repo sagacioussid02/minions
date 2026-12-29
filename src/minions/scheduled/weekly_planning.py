@@ -288,23 +288,38 @@ def _audit_gave_up(store: DecisionStore, manifest: Manifest) -> bool:
 
 
 def _knowledge_for(manifest: Manifest, *, live: bool) -> dict[str, Any]:
-    """The planning keywords for company-knowledge K-3: none for a project
-    outside the knowledge cohort; otherwise the pinned context (after a
-    bounded inline refresh on live runs), its state and an identity
-    re-check run just before the context is shown. Never raises."""
+    """The planning keywords for company-knowledge K-3: none for a tenant
+    with no project in the knowledge cohort (nothing is resolved or read);
+    otherwise the pinned context (after a bounded inline refresh on live
+    runs), its state, the refresh's disposition and the check run just
+    before the context is shown. Never raises."""
     try:
-        from minions.intelligence.live import resolve_ref
-        from minions.intelligence.planning import pin_for_planning
+        from minions.intelligence.cohort import enabled_projects
 
-        ctx, state = pin_for_planning(manifest, live=live)
+        tenant = str(manifest.tenant_id or "")
+        if not tenant or not enabled_projects(tenant):
+            return {}
+        from minions.intelligence.live import resolve_ref
+        from minions.intelligence.planning import (
+            KnowledgeContext,
+            pin_for_planning,
+            presentation_check,
+        )
+
+        pin = pin_for_planning(manifest, live=live)
     except Exception:  # noqa: BLE001 - knowledge never blocks planning
         return {}
-    if state == "disabled":
+    if pin.state == "disabled":
         return {}
+
+    def check(ctx: KnowledgeContext) -> str | None:
+        return presentation_check(ctx, manifest, resolve_ref=lambda: resolve_ref(manifest)[0])
+
     return {
-        "knowledge": ctx,
-        "knowledge_state": state,
-        "knowledge_ref": lambda: resolve_ref(manifest)[0],
+        "knowledge": pin.context,
+        "knowledge_state": pin.state,
+        "knowledge_check": check,
+        "knowledge_refresh": pin.refresh,
     }
 
 
