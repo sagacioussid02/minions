@@ -87,7 +87,9 @@ class WorkOrderCheckOutcome(BaseModel):
     # passed: every check passed. failed: a check failed, or stayed
     # unknown once a main-branch test record existed. pending: checks
     # are unknown and no test record exists yet — re-checked next sweep.
-    status: Literal["passed", "failed", "pending"]
+    # recorded (repair A round 2): a verdict written by an earlier pass,
+    # reported as history; it is NOT re-verified in this pass.
+    status: Literal["passed", "failed", "pending", "recorded"]
     merge_sha: str | None = None
     failure_decision_id: str | None = None
     checks_total: int = 0
@@ -645,14 +647,19 @@ def _is_test_path(path: str) -> bool:
 
 # Check-run names that count as the required test suite for a merge.
 # A lint/typecheck-only record is NOT a test record (Dot #747 point 2).
+# Repair A round 2 (Dot): exact names only. A name that merely contains
+# "test" ("lint test config") and a generic "ci" run are not test-suite
+# executions; a failure is read only from these exact suite names.
 _SUITE_CHECK_NAMES = frozenset(
-    {"tests", "test", "ci", "pytest", "tests + lint + types", "test + lint + types"}
+    {"tests", "test", "pytest", "tests + lint + types", "test + lint + types"}
 )
 
 
-def _is_suite_check(name: str) -> bool:
+def _is_suite_check(name: str, required: frozenset[str] | None = None) -> bool:
     n = name.strip().lower()
-    return n in _SUITE_CHECK_NAMES or "test" in n
+    if required is not None:
+        return n in required
+    return n in _SUITE_CHECK_NAMES
 
 
 class MainTestEvidence:
@@ -668,15 +675,15 @@ class MainTestEvidence:
       made only of lint / skipped runs, is no record at all:
       ``base_tests_passed()`` is None (pending/unverified — never a
       pass, never a failure).
-    - ``base_tests_passed()`` is True only when every applicable suite
-      run completed successfully; False when one completed with a
-      failure conclusion; None otherwise (skipped suite included).
-    - ``test_passed(name)`` is True only from a matching collected
-      named record: a completed successful check run explicitly named
-      for that test (``name`` or ``…::name``), or a per-test execution
-      receipt in ``test_receipts`` saying it passed. A test *definition*
-      in a source file is NOT execution and never decides it; a green
-      aggregate alone leaves a named test unknown.
+    - ``base_tests_passed()`` is True only when the required suite
+      inventory is known and every required suite run completed
+      successfully; False when an exact-named suite completed with a
+      failure conclusion; None otherwise (no inventory, a missing or
+      skipped suite included).
+    - ``test_passed(name)`` is True only from a per-test execution
+      receipt in ``test_receipts`` saying it passed, and False only from
+      one saying it failed (repair A). A check run's title, a failed or
+      green aggregate, a skip and a test *definition* never decide it.
     """
 
     def __init__(
@@ -686,9 +693,17 @@ class MainTestEvidence:
         read_file: Callable[[str], str | None] | None = None,
         files: list[str] | None = None,
         test_receipts: dict[str, str] | None = None,
+        required_suites: Iterable[str] | None = None,
     ) -> None:
         self._runs = check_runs
         self._receipts = test_receipts or {}
+        # Repair A round 2: the repo's required test-suite inventory (exact
+        # check names). Only with it can a full-suite PASS be proven.
+        self._required = (
+            frozenset(n.strip().lower() for n in required_suites)
+            if required_suites is not None
+            else None
+        )
         # Retained for call-site compatibility; definitions are not
         # evidence and are never consulted for a verdict.
         self._read_file = read_file
@@ -696,7 +711,7 @@ class MainTestEvidence:
 
     @property
     def _suite_runs(self) -> list[dict[str, Any]]:
-        return [r for r in self._runs if _is_suite_check(str(r.get("name") or ""))]
+        return [r for r in self._runs if _is_suite_check(str(r.get("name") or ""), self._required)]
 
     @property
     def has_record(self) -> bool:
@@ -715,35 +730,34 @@ class MainTestEvidence:
     def base_tests_passed(self) -> bool | None:
         if not self.has_record:
             return None
-        return not any(
-            str(r.get("conclusion") or "") in _FAILED_CHECK_CONCLUSIONS for r in self._suite_runs
-        )
+        conclusions = [str(r.get("conclusion") or "") for r in self._suite_runs]
+        if any(c in _FAILED_CHECK_CONCLUSIONS for c in conclusions):
+            return False
+        # Repair A (Dot, Dec 28): every applicable suite must have run
+        # and passed. A skipped, neutral or otherwise inconclusive suite
+        # beside a green one is not a full-suite pass: unknown.
+        # Round 2: green CI is not proof of suite execution without the
+        # required inventory: a pass needs every required suite present,
+        # completed and successful. Without an inventory: unknown.
+        if self._required is None or not self._required:
+            return None
+        seen = {str(r.get("name") or "").strip().lower() for r in self._suite_runs}
+        if not self._required <= seen:
+            return None
+        if all(c == "success" for c in conclusions):
+            return True
+        return None
 
     def test_passed(self, name: str) -> bool | None:
-        # An explicit per-test execution receipt decides first.
+        # Repair A: only an explicit per-test execution receipt decides.
+        # "failed" is the only failure; skipped, errored and anything
+        # else are unknown. A check run's title is not proof the test
+        # was collected, and a failed suite says nothing about a test it
+        # may never have run.
         receipt = self._receipts.get(name)
-        if receipt is not None:
-            return receipt == "passed"
-        # A check run explicitly NAMED for this test is a collected
-        # named record for it.
-        named = [
-            r
-            for r in self._runs
-            if str(r.get("name") or "") == name or str(r.get("name") or "").endswith(f"::{name}")
-        ]
-        if named:
-            if any(str(r.get("status") or "") != "completed" for r in named):
-                return None
-            if any(str(r.get("conclusion") or "") in _FAILED_CHECK_CONCLUSIONS for r in named):
-                return False
-            if any(str(r.get("conclusion") or "") == "success" for r in named):
-                return True
-            return None
-        # A completed FAILED suite at this exact SHA is a record the
-        # named test did not pass (it ran as part of that suite or the
-        # suite never got to it — either way it did not pass). A green
-        # suite alone, by contrast, proves nothing about the name.
-        if self.base_tests_passed() is False:
+        if receipt == "passed":
+            return True
+        if receipt == "failed":
             return False
         return None
 
@@ -927,31 +941,118 @@ def _finalized_work_order_outcome(
     evaluation window).
     """
     key = run.work_order_checked_key or ""
-    merge_sha, _, verdict = key.rpartition(":")
+    parts = key.split(":")
+    merge_sha, verdict = (parts[0], parts[-1]) if len(parts) >= 2 else ("", "")
+    # Repair A round 2 (Dot): this shortcut makes no GitHub read, so it
+    # cannot verify the merge the key names. It reports the earlier
+    # verdict as history ("recorded"), never as a pass or failure
+    # verified now; it only keeps the run out of this pass's window.
+    legacy = len(parts) == 2
     return WorkOrderCheckOutcome(
         project=run.project,
         pr_number=run.pr_number,
         task_id=run.task_id,
-        status="failed" if verdict == "failed" else "passed",
+        status="recorded",
         merge_sha=merge_sha or None,
         failure_decision_id=run.work_order_failure_decision_id,
         checks_total=checks_total,
-        reason="already evaluated for this merge",
+        reason=(
+            f"recorded earlier as {verdict} for merge {merge_sha[:12]}"
+            + (" (before order binding)" if legacy else "")
+            + "; not re-verified in this pass"
+        ),
     )
 
 
-def _repo_slug_from_pr_url(pr_url: str | None) -> str | None:
-    """``owner/repo`` from a PR URL, or None when it carries none."""
+def _pr_number_from_pr_url(pr_url: str | None) -> int | None:
+    """The PR number a canonical GitHub PR URL names, or None."""
+    found = _github_pr_parts(pr_url)
+    return found[1] if found else None
+
+
+def _order_key_revision(checks: list[WorkCheck]) -> str:
+    """The order revision a finalized key belongs to (repair A)."""
+    from minions.crews.test_evidence import order_revision
+
+    return order_revision(checks, None)
+
+
+def _key_finalized_for(key: str | None, checks: list[WorkCheck]) -> bool:
+    """Whether ``work_order_checked_key`` finalizes THIS order revision.
+
+    New keys are ``<merge_sha>:<order_rev>:<verdict>``: a key written
+    for another revision of the order (its checks changed) is not this
+    order's verdict. A legacy two-part key predates order binding and
+    stays final for its merge, as it was."""
+    if not key:
+        return False
+    parts = key.split(":")
+    # Repair A round 2: only the two terminal verdicts finalize. A key
+    # whose verdict is anything else ("unknown", empty) was never final.
+    if parts[-1] not in _FINAL_VERDICTS or not parts[0]:
+        return False
+    if len(parts) == 2:
+        return True
+    return len(parts) == 3 and parts[1] == _order_key_revision(checks)
+
+
+_FINAL_VERDICTS = frozenset({"pass", "failed"})
+
+
+def _github_pr_parts(pr_url: str | None) -> tuple[str, int] | None:
+    """``(owner/repo, number)`` from a canonical GitHub PR URL, or None.
+
+    Repair A round 2 (Dot): the URL must be ``https://github.com/<owner>/
+    <repo>/pull/<number>`` exactly (optionally with a trailing slash or a
+    sub-page like ``/files``). Any other host, scheme or shape, including
+    ``github.com`` embedded in another URL's path, names no PR."""
     if not pr_url:
         return None
-    marker = "github.com/"
-    idx = pr_url.find(marker)
-    if idx < 0:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(pr_url)
+    except ValueError:
         return None
-    parts = [seg for seg in pr_url[idx + len(marker) :].split("/") if seg]
-    if len(parts) < 2:
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != "github.com":
         return None
-    return f"{parts[0]}/{parts[1]}"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None or parsed.username or parsed.password:
+        return None
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    if len(parts) < 4 or parts[2] != "pull" or not parts[3].isdigit():
+        return None
+    return f"{parts[0]}/{parts[1]}", int(parts[3])
+
+
+def _repo_slug_from_pr_url(pr_url: str | None) -> str | None:
+    """``owner/repo`` from a canonical GitHub PR URL, or None."""
+    found = _github_pr_parts(pr_url)
+    return found[0] if found else None
+
+
+def _identity_mismatch(
+    *, manifest: Manifest, run: EngineerRunRecord, task: Task | None
+) -> str | None:
+    """Why this run cannot be bound to this manifest's order, or None.
+
+    Repair A (Dot, Dec 28): the run's PR URL must name the manifest's
+    repo AND the run's PR number, and the task must belong to the run's
+    decision. A missing URL or slug is not a match."""
+    slug = _repo_slug_from_pr_url(run.pr_url)
+    if slug is None:
+        return "run has no PR URL naming its repo"
+    if slug != manifest.source.repo:
+        return f"run PR repo {slug} does not match manifest repo {manifest.source.repo}"
+    url_number = _pr_number_from_pr_url(run.pr_url)
+    if url_number is None or url_number != run.pr_number:
+        return f"run PR URL names PR {url_number}, not PR {run.pr_number}"
+    if task is not None and str(task.decision_id) != str(run.decision_id):
+        return "task belongs to another decision than the run"
+    return None
 
 
 def _check_work_orders_for_project(
@@ -1041,22 +1142,19 @@ def _check_work_orders_scoped(
                 )
             )
             continue
-        slug = _repo_slug_from_pr_url(run.pr_url)
-        if slug is not None and slug != manifest.source.repo:
+        mismatch = _identity_mismatch(manifest=manifest, run=run, task=task)
+        if mismatch is not None:
             finalized.append(
                 WorkOrderCheckOutcome(
                     project=project,
                     pr_number=run.pr_number,
                     task_id=run.task_id,
                     status="pending",
-                    reason=(
-                        f"run PR repo {slug} does not match manifest repo "
-                        f"{manifest.source.repo}; read unverified"
-                    ),
+                    reason=f"{mismatch}; read unverified",
                 )
             )
             continue
-        if run.work_order_checked_key:
+        if _key_finalized_for(run.work_order_checked_key, checks):
             finalized.append(_finalized_work_order_outcome(run, checks_total=len(checks)))
             continue
         candidates.append((run, checks))
@@ -1085,7 +1183,9 @@ def _check_work_orders_scoped(
             for run, _ in candidates
         ]
     client_repo = getattr(github, "repo", None)
-    if client_repo is not None and client_repo != manifest.source.repo:
+    if client_repo != manifest.source.repo:
+        # Repair A: a client that does not say which repo it reads is not
+        # bound to this manifest either.
         return finalized + [
             WorkOrderCheckOutcome(
                 project=project,
@@ -1200,11 +1300,41 @@ def _check_one_work_order_inner(
         return base.model_copy(update={"reason": f"PR lookup failed: {e}"})
     if not pr.merged or not pr.merge_commit_sha:
         return base.model_copy(update={"reason": "PR is not merged"})
+    if pr.number != run.pr_number:
+        return base.model_copy(update={"reason": "GitHub returned another PR; read unverified"})
+    reviewed = getattr(run, "reviewed_head_sha", None)
+    merged_head = getattr(pr, "head_sha", None)
+    if not reviewed or not merged_head:
+        # Repair A round 2 (Dot): verified delivery needs BOTH heads known
+        # and equal. An unreviewed or historical run is read-unverified,
+        # never stamped; nothing else is blocked by it.
+        return base.model_copy(
+            update={
+                "reason": (
+                    "reviewed head not recorded" if not reviewed else "merged head not readable"
+                )
+                + "; unreviewed or historical delivery, read unverified"
+            }
+        )
+    if reviewed != merged_head:
+        # Repair A: what merged is not the head that was reviewed and
+        # tested, so this run's order cannot be judged from this merge.
+        return base.model_copy(
+            update={
+                "reason": (
+                    f"merged head {(merged_head or 'unknown')[:12]} is not the reviewed head "
+                    f"{reviewed[:12]}; read unverified"
+                )
+            }
+        )
     merge_sha = pr.merge_commit_sha
+    order_rev = _order_key_revision(checks)
     base = base.model_copy(update={"merge_sha": merge_sha, "checks_total": len(checks)})
 
-    if run.work_order_checked_key and run.work_order_checked_key.startswith(f"{merge_sha}:"):
-        status = "failed" if run.work_order_checked_key.endswith(":failed") else "passed"
+    if _key_finalized_for(run.work_order_checked_key, checks) and (
+        run.work_order_checked_key or ""
+    ).startswith(f"{merge_sha}:"):
+        status = "failed" if (run.work_order_checked_key or "").endswith(":failed") else "passed"
         return base.model_copy(
             update={
                 "status": status,
@@ -1285,7 +1415,7 @@ def _check_one_work_order_inner(
                 decision_id=filed_id,
             )
         run.work_order_failure_decision_id = first_decision_id
-        run.work_order_checked_key = f"{merge_sha}:failed"
+        run.work_order_checked_key = f"{merge_sha}:{order_rev}:failed"
         with suppress(Exception):
             runs_store.update(run)
         return base.model_copy(
@@ -1297,7 +1427,12 @@ def _check_one_work_order_inner(
         )
 
     if not unknown:
-        run.work_order_checked_key = f"{merge_sha}:pass"
+        if run.work_order_failure_decision_id:
+            # Repair A round 2: a failure filed for an earlier order
+            # revision is history, not this revision's active failure.
+            run.work_order_failure_history.append(run.work_order_failure_decision_id)
+            run.work_order_failure_decision_id = None
+        run.work_order_checked_key = f"{merge_sha}:{order_rev}:pass"
         with suppress(Exception):
             runs_store.update(run)
         return base.model_copy(update={"status": "passed"})

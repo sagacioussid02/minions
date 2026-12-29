@@ -126,8 +126,10 @@ def run_preflight(
     scratch = Path(tempfile.mkdtemp(prefix="minions-preflight-"))
     try:
         _populate_scratch(repo_clone, scratch, target_branch=target_branch)
+        patches = list(patches)
         _apply_patches(patches, scratch)
         commit_sha = _git_head(scratch) or "unknown"
+        scratch_verified = _scratch_is_commit_plus(scratch, patches)
 
         started = datetime.now(UTC)
         steps: list[PreflightStepResult] = []
@@ -137,6 +139,13 @@ def run_preflight(
             command = getattr(config, step_name)
             if not command:
                 continue
+            if step_name == "test" and scratch_verified:
+                # Repair A round 5 (Dot): re-check right before the test
+                # runs. Install/typecheck/build may rewrite tracked files;
+                # a tracked change the patches don't account for leaves
+                # the test evidence unbound (delivery is unaffected).
+                # Untracked build output (ignored or not) is not counted.
+                scratch_verified = _scratch_is_commit_plus(scratch, patches, untracked=False)
             missing = _missing_tool(command, scratch)
             if missing is not None:
                 adjustments.append(
@@ -179,6 +188,7 @@ def run_preflight(
         return PreflightReport(
             project=project_name,
             commit_sha=commit_sha,
+            scratch_verified=scratch_verified,
             started_at=started,
             finished_at=datetime.now(UTC),
             network_posture=config.network,
@@ -685,6 +695,53 @@ def _populate_scratch(repo_clone: Path, scratch: Path, *, target_branch: str | N
                 capture_output=True,
                 timeout=5,
             )
+
+
+def _scratch_is_commit_plus(
+    scratch: Path, patches: list[object], *, untracked: bool = True
+) -> bool:
+    """Whether the scratch copy is its HEAD commit plus exactly ``patches``
+    (repair A round 4): Git re-hashes every tracked file, and the only
+    modified or untracked paths may be the patched ones, each holding its
+    patch content. Never raises; unverifiable is False."""
+    try:
+        subprocess.run(
+            ["git", "-C", str(scratch), "update-index", "-q", "--really-refresh"],
+            check=False,
+            capture_output=True,
+            timeout=120,
+        )
+        status = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(scratch),
+                "status",
+                "--porcelain",
+                "--untracked-files=all" if untracked else "--untracked-files=no",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
+    except Exception:  # noqa: BLE001 — unverifiable is not verified
+        return False
+    wanted = {
+        str(getattr(p, "path", "")): getattr(p, "content", None)
+        for p in patches
+        if isinstance(getattr(p, "path", None), str)
+    }
+    changed = {line[3:].strip().strip('"') for line in status.splitlines() if line.strip()}
+    if not changed <= set(wanted):
+        return False
+    for path, content in wanted.items():
+        try:
+            if (scratch / path).read_text() != content:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _apply_patches(patches: Iterable[object], scratch: Path) -> None:
