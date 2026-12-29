@@ -4,11 +4,18 @@
   conditional, wrong scope/decision/actor, conflicting, stale and nonregression
   for independent verified/drained paths, every legacy bare affirmative, and
   actionable scheduler blocker for a non-release answer. Claude/Muse independent review.
-- [ ] A2: shared R-2 answer CAS with canonical scope/revision, typed acceptance,
-  two-total/one-crew clarification ledger, cap and fresh-question lineage.
-  Provide a scoped next answer/clarification path for a conditional answer; clear
-  stale approval only on an authorized new revision. No new displays or effects.
-  Separate migration and review.
+- [ ] A2a: dark typed episode/command and acceptance-store contract, tested with
+  a locked in-memory reference implementation. Scope, revision CAS, replay and
+  two-total/one-crew cap; no production fallback, migration or entrypoint.
+- [ ] A2b: persistent shared R-2 answer CAS + append-only acceptance ledger;
+  migration uses next available number after other program tracks. Trusted
+  binding and actor resolved/rechecked under row lock and RLS, update existing
+  question row and append acceptance atomically. Task/PR scope requires actual
+  T-2 epoch/revision. Do not invent bindings for legacy rows.
+- [ ] A2c: wire the actual authorized shared answer/clarification command and
+  linked fresh-question lineage; scoped next answer path for conditional text;
+  clear stale approval only on authorized revision. No new display or effect
+  until producer proof and review. Preserve existing other answer paths.
 - [ ] A3: append-only effect receipt storage with scoped constraints/RLS and
   dual backend contract; no fabricated legacy effects. Review before producers.
 - [ ] A3b: wire close release actual durable planning consumer first; local
