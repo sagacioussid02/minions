@@ -7,9 +7,12 @@ backend keeps:
 - one receipt per (tenant, idempotency key); writing the same scoped event
   again is ``duplicate``, and a different receipt under the same key is
   ``conflict`` (the first one stands);
-- reads are scoped to one tenant, project and set of decisions;
+- reads are scoped to one tenant, the project's canonical id and a set of
+  decisions;
 - inside ``tenant_scope`` a store reads and writes only that tenant, as RLS
   does for Postgres: another tenant's write is refused and its read is empty.
+  Tenant ids are compared in one spelling, so the same tenant written in
+  another case is never refused.
 
 The JSON backend holds an exclusive lock on a lock file beside the store for
 every read-modify-replace, so two store instances, or two processes, never
@@ -37,7 +40,7 @@ class StageReceiptStoreLike(Protocol):
     def put(self, receipt: StageReceipt) -> PutResult: ...
 
     def for_decisions(
-        self, tenant_id: str, project: str, decision_ids: Iterable[str]
+        self, tenant_id: str, project_id: str, decision_ids: Iterable[str]
     ) -> list[StageReceipt]: ...
 
 
@@ -57,20 +60,32 @@ def ordered(receipts: Iterable[StageReceipt]) -> list[StageReceipt]:
     return sorted(receipts, key=lambda r: (r.source_time, r.kind, r.id))
 
 
-def check_write_scope(receipt: StageReceipt) -> None:
+def scoped_tenant() -> str | None:
+    """The active ``tenant_scope`` in the receipts' spelling, or None."""
     scoped = active_tenant()
-    if scoped is not None and str(scoped) != receipt.tenant_id:
+    return None if scoped is None else str(UUID(str(scoped)))
+
+
+def check_write_scope(receipt: StageReceipt) -> None:
+    scoped = scoped_tenant()
+    if scoped is not None and scoped != receipt.tenant_id:
         raise TenantScopeError("a tenant scope cannot write another tenant's receipt")
 
 
-def scope_args(tenant_id: str, decision_ids: Iterable[str]) -> tuple[str, set[str]]:
-    """The read's tenant and decisions in the receipts' own spelling."""
-    return str(UUID(str(tenant_id))), {canonical_id(str(d)) for d in decision_ids}
+def scope_args(
+    tenant_id: str, project_id: str, decision_ids: Iterable[str]
+) -> tuple[str, str, set[str]]:
+    """The read's tenant, project and decisions in the receipts' own spelling."""
+    return (
+        str(UUID(str(tenant_id))),
+        str(UUID(str(project_id))),
+        {canonical_id(str(d)) for d in decision_ids},
+    )
 
 
 def read_allowed(tenant_id: str) -> bool:
-    scoped = active_tenant()
-    return scoped is None or str(scoped) == tenant_id
+    scoped = scoped_tenant()
+    return scoped is None or scoped == tenant_id
 
 
 class StageReceiptStore:
@@ -115,9 +130,9 @@ class StageReceiptStore:
             return "written"
 
     def for_decisions(
-        self, tenant_id: str, project: str, decision_ids: Iterable[str]
+        self, tenant_id: str, project_id: str, decision_ids: Iterable[str]
     ) -> list[StageReceipt]:
-        tenant, want = scope_args(tenant_id, decision_ids)
+        tenant, project, want = scope_args(tenant_id, project_id, decision_ids)
         if not read_allowed(tenant):
             return []
         with self._exclusive():
@@ -125,6 +140,6 @@ class StageReceiptStore:
         out = []
         for raw in rows:
             r = StageReceipt.model_validate(raw)
-            if r.tenant_id == tenant and r.project == project and r.decision_id in want:
+            if r.tenant_id == tenant and r.project_id == project and r.decision_id in want:
                 out.append(r)
         return ordered(out)

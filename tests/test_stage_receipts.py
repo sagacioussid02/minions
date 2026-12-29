@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,8 @@ from minions.stage_receipts.store import StageReceiptStore, TenantScopeError
 
 T, T2 = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
 P = "go-tally"
+PID = "dddddddd-0000-0000-0000-0000000000aa"
+PID2 = "dddddddd-0000-0000-0000-0000000000bb"
 D = "aaaaaaaa-0000-0000-0000-00000000000d"
 ORD = "bbbbbbbb-0000-0000-0000-00000000000e"
 REPO = "acme/go-tally"
@@ -46,19 +50,19 @@ VALID: dict[str, dict[str, Any]] = {
         "reference": "attempt:a1",
     },
     "pr_opened": {
-        "source": "github", "status": "opened", "repo": REPO, "pr_number": 7,
+        "source": "github", "status": "opened", "pr_number": 7, "attempt_id": "a1",
         "head_sha": HEAD, "reference": f"{REPO}#7",
     },
     "review_ready": {
-        "source": "github", "status": "ready", "repo": REPO, "pr_number": 7,
+        "source": "github", "status": "ready", "pr_number": 7,
         "head_sha": HEAD, "reference": f"{REPO}#7",
     },
     "merged": {
-        "source": "github", "status": "merged", "repo": REPO, "pr_number": 7,
+        "source": "github", "status": "merged", "pr_number": 7,
         "head_sha": HEAD, "merge_sha": MERGE, "reference": f"{REPO}#7",
     },
     "deployed": {
-        "source": "provider", "status": "success", "repo": REPO, "merge_sha": MERGE,
+        "source": "provider", "status": "success", "merge_sha": MERGE,
         "environment": "production", "reference": "deploy:dpl_123",
     },
 }  # fmt: skip
@@ -66,7 +70,9 @@ VALID: dict[str, dict[str, Any]] = {
 
 def fields(kind: str = "merged", **kw: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
-        "tenant_id": T, "project": P, "decision_id": D, "order_id": ORD, "kind": kind,
+        "tenant_id": T, "project_id": PID, "project": P, "generation": 1, "repo": REPO,
+        "decision_id": D, "approved_revision": "v1", "order_id": ORD, "order_revision": "r1",
+        "kind": kind,
         "source_time": AT, "observed_at": AT + timedelta(hours=1), **VALID[kind],
     }  # fmt: skip
     base.update(kw)
@@ -94,7 +100,7 @@ def test_every_kind_has_a_valid_shape(kind: str) -> None:
     [
         # A merge that names nothing, or comes from anywhere but GitHub.
         ("merged", {"source": "approval"}),
-        ("merged", {"repo": None, "pr_number": None, "reference": "x"}),
+        ("merged", {"pr_number": None, "reference": "x"}),
         ("merged", {"merge_sha": None}),
         ("merged", {"head_sha": None}),
         ("merged", {"status": "maybe merged"}),
@@ -104,6 +110,7 @@ def test_every_kind_has_a_valid_shape(kind: str) -> None:
         ("merged", {"reference": "merged it, see https://example.test"}),
         ("merged", {"repo": "not a repo"}),
         ("pr_opened", {"head_sha": None}),
+        ("pr_opened", {"attempt_id": None}),  # the attempt that opened it
         ("review_ready", {"status": "approved"}),
         # A release that names no environment or commit.
         ("deployed", {"environment": None}),
@@ -123,6 +130,31 @@ def test_every_kind_has_a_valid_shape(kind: str) -> None:
 def test_a_receipt_cannot_claim_what_it_cannot_name(kind: str, bad: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         receipt(kind, **bad)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    "missing",
+    ["project_id", "generation", "repo", "approved_revision", "order_revision"],
+)
+def test_a_receipt_without_its_whole_canonical_scope_is_refused(
+    tmp_path: Path, kind: str, missing: str
+) -> None:
+    """Partial or legacy evidence gets no receipt; nothing is filled in."""
+    store = store_at(tmp_path)
+    assert record(store, **fields(kind, **{missing: None})) == "rejected"
+    assert store.for_decisions(T, PID, [D]) == []
+
+
+def test_the_display_name_is_a_label_not_the_identity(tmp_path: Path) -> None:
+    """A rename keeps the project's canonical id, so it is the same event (and
+    differing facts conflict); a re-enrolled project with a new id is its own
+    chain."""
+    store = store_at(tmp_path)
+    assert store.put(receipt()) == "written"
+    assert store.put(receipt(project="go-tally-renamed")) == "conflict"
+    assert store.put(receipt(project_id=PID2)) == "written"
+    assert len(store.for_decisions(T, PID, [D])) == 1
 
 
 @pytest.mark.parametrize("status", ["failure", "cancelled", "pending"])
@@ -145,6 +177,7 @@ def test_a_failed_or_pending_deploy_is_typed_without_inventing_fields(status: st
         {"project": " go-tally"},
         {"pr_number": 0},
         {"generation": 0},
+        {"project_id": "go-tally"},
         {"extra_field": 1},
     ],
 )
@@ -197,7 +230,8 @@ def test_ids_are_one_spelling() -> None:
         {"order_revision": "r2"},
         {"order_id": "o2"},  # one PR shared by two orders: each gets its own
         {"decision_id": "d2", "reference": "decision:d2"},
-        {"project": "other"},
+        {"project_id": PID2},
+        {"repo": "acme/next", "reference": "acme/next#7"},
         {"tenant_id": T2},
     ],
 )
@@ -213,8 +247,8 @@ def test_a_new_scope_attempt_status_or_retry_is_kept_as_its_own_receipt(
     stored = [
         r
         for t, p, d in {
-            (a.tenant_id, a.project, a.decision_id),
-            (b.tenant_id, b.project, b.decision_id),
+            (a.tenant_id, a.project_id, a.decision_id),
+            (b.tenant_id, b.project_id, b.decision_id),
         }
         for r in store.for_decisions(t, p, [d])
     ]
@@ -230,7 +264,7 @@ def test_the_same_identity_with_other_facts_is_a_conflict_and_the_first_stands(
     assert store.put(receipt(observed_at=AT + timedelta(days=3))) == "duplicate"
     assert store.put(receipt(merge_sha="c" * 40)) == "conflict"
     assert store.put(receipt(head_sha="d" * 40)) == "conflict"
-    assert store.for_decisions(T, P, [D]) == [first]
+    assert store.for_decisions(T, PID, [D]) == [first]
 
 
 # ---- the JSON store -----------------------------------------------------------------
@@ -241,22 +275,29 @@ def test_reads_are_scoped_and_in_source_time_order(tmp_path: Path) -> None:
     store.put(receipt())
     store.put(receipt("pr_opened", source_time=AT - timedelta(hours=2)))
     store.put(receipt(tenant_id=T2))
-    store.put(receipt(project="other"))
-    got = store.for_decisions(T.upper(), P, [D.upper()])
+    store.put(receipt(project_id=PID2))
+    got = store.for_decisions(T.upper(), PID.upper(), [D.upper()])
     assert [r.kind for r in got] == ["pr_opened", "merged"]
-    assert store.for_decisions(T, P, []) == []
+    assert store.for_decisions(T, PID, []) == []
 
 
 def test_a_tenant_scope_reads_and_writes_only_its_own_tenant(tmp_path: Path) -> None:
     store = store_at(tmp_path)
     store.put(receipt(tenant_id=T2))
     with tenant_scope(T):
-        assert store.for_decisions(T2, P, [D]) == []
+        assert store.for_decisions(T2, PID, [D]) == []
         with pytest.raises(TenantScopeError):
             store.put(receipt(tenant_id=T2, status="merged", merge_sha="c" * 40))
         assert record(store, **fields(tenant_id=T2, source_time=AT - timedelta(1))) == "failed"
         assert store.put(receipt()) == "written"
-    assert len(store.for_decisions(T2, P, [D])) == 1
+    assert len(store.for_decisions(T2, PID, [D])) == 1
+
+
+def test_a_scope_in_another_spelling_is_the_same_tenant(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    with tenant_scope(T.upper()):
+        assert store.put(receipt()) == "written"
+        assert len(store.for_decisions(T, PID, [D])) == 1
 
 
 def test_two_store_instances_never_lose_each_others_appends(tmp_path: Path) -> None:
@@ -277,7 +318,7 @@ def test_two_store_instances_never_lose_each_others_appends(tmp_path: Path) -> N
     for t in threads:
         t.join()
     assert results.count("written") == 50
-    assert len(store_at(tmp_path).for_decisions(T, P, [D])) == 50
+    assert len(store_at(tmp_path).for_decisions(T, PID, [D])) == 50
     assert a.put(receipt(order_id="a0")) == "duplicate"
 
 
@@ -355,20 +396,38 @@ def test_postgres_keeps_the_same_rules_under_rls_and_the_real_default_grants(
         after_first = [r[0] for r in conn.execute(_PRIVS, (schema,)).fetchall()]
         conn.execute(MIGRATION.read_text())  # idempotent
         after_second = [r[0] for r in conn.execute(_PRIVS, (schema,)).fetchall()]
-        # The SQL checks refuse an untyped merge even from the owner role.
+        # The SQL checks refuse an untyped merge even from the owner role, and
+        # a receipt without its canonical scope.
+        full = (
+            "INSERT INTO order_stage_receipts (id, tenant_id, project_id, project, "
+            "generation, decision_id, approved_revision, order_id, order_revision, repo, "
+            "kind, status, source_time, observed_at, source, reference, idempotency_key) "
+            "VALUES (gen_random_uuid(), %s, %s, 'p', %s, 'd', 'v1', 'o', 'r1', %s, 'merged', "
+            "'merged', now(), now(), 'approval', 'x', 'k')"
+        )
         with pytest.raises(psycopg.errors.CheckViolation):
-            conn.execute(
-                "INSERT INTO order_stage_receipts (id, tenant_id, project, decision_id, "
-                "order_id, kind, status, source_time, observed_at, source, reference, "
-                "idempotency_key) VALUES (gen_random_uuid(), %s, 'p', 'd', 'o', 'merged', "
-                "'merged', now(), now(), 'approval', 'x', 'k')",
-                (T,),
-            )
+            conn.execute(full, (T, PID, 1, REPO))
+        with pytest.raises(psycopg.errors.NotNullViolation):
+            conn.execute(full, (T, PID, None, REPO))
     assert after_first == after_second == ["INSERT", "SELECT"]
 
     url = PG + ("&" if "?" in PG else "?") + f"options=-csearch_path%3D{schema}"
     monkeypatch.setenv("MINIONS_DATABASE_URL", url)
     monkeypatch.delenv("MINIONS_DB_APP_ROLE", raising=False)
+    import minions.stage_receipts.store_postgres as sp
+
+    seen: list[tuple[str, str | None]] = []
+    real_connect = sp.connect
+
+    @contextlib.contextmanager
+    def watching_connect() -> Iterator[Any]:
+        with real_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_user, current_setting('app.tenant_id', true)")
+                seen.append(cur.fetchone())
+            yield conn
+
+    monkeypatch.setattr(sp, "connect", watching_connect)
     store = PostgresStageReceiptStore()
     try:
         first = receipt()
@@ -377,12 +436,19 @@ def test_postgres_keeps_the_same_rules_under_rls_and_the_real_default_grants(
         assert store.put(receipt(merge_sha="c" * 40)) == "conflict"
         assert store.put(receipt(tenant_id=T2)) == "written"
         assert store.put(receipt(generation=2)) == "written"
-        got = store.for_decisions(T.upper(), P, [D.upper()])
-        assert {r.generation for r in got} == {None, 2}
-        assert next(r for r in got if r.generation is None) == first
+        got = store.for_decisions(T.upper(), PID.upper(), [D.upper()])
+        assert {r.generation for r in got} == {1, 2}
+        assert next(r for r in got if r.generation == 1) == first
+        # With no ambient scope, every call still ran as the app role with
+        # its own tenant set (never the BYPASSRLS login role).
+        assert seen and all(role == "minions_app" for role, _ in seen)
+        assert {g for _, g in seen} == {T, T2}
 
+        with tenant_scope(T.upper()):  # the same tenant, another spelling
+            assert store.put(receipt(order_id="o10")) == "written"
+            assert any(r.order_id == "o10" for r in store.for_decisions(T, PID, [D]))
         with tenant_scope(T):
-            assert store.for_decisions(T2, P, [D]) == []
+            assert store.for_decisions(T2, PID, [D]) == []
             assert store.put(receipt(status="merged", order_id="o9")) == "written"
             with pytest.raises(TenantScopeError):
                 store.put(receipt(tenant_id=T2, order_id="o8"))
@@ -405,17 +471,18 @@ def test_postgres_keeps_the_same_rules_under_rls_and_the_real_default_grants(
                 conn.cursor() as cur,
             ):
                 cur.execute(
-                    "INSERT INTO order_stage_receipts (id, tenant_id, project, decision_id, "
-                    "order_id, repo, pr_number, head_sha, merge_sha, kind, status, "
-                    "source_time, observed_at, source, reference, idempotency_key) VALUES "
-                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, 'merged', 'merged', %s, %s, "
+                    "INSERT INTO order_stage_receipts (id, tenant_id, project_id, project, "
+                    "generation, decision_id, approved_revision, order_id, order_revision, "
+                    "repo, pr_number, head_sha, merge_sha, kind, status, source_time, "
+                    "observed_at, source, reference, idempotency_key) VALUES (%s, %s, %s, "
+                    "%s, 1, %s, 'v1', %s, 'r1', %s, %s, %s, %s, 'merged', 'merged', %s, %s, "
                     "'github', %s, %s)",
                     (
-                        other.id, other.tenant_id, P, D, other.order_id, REPO, 7, HEAD,
+                        other.id, other.tenant_id, PID, P, D, other.order_id, REPO, 7, HEAD,
                         MERGE, AT, AT, f"{REPO}#7", other.idempotency_key,
                     ),
                 )  # fmt: skip
-        assert len(store.for_decisions(T, P, [D])) == 3  # first, generation 2, o9
+        assert len(store.for_decisions(T, PID, [D])) == 4  # first, generation 2, o10, o9
     finally:
         with psycopg.connect(PG, autocommit=True) as conn:
             conn.execute(

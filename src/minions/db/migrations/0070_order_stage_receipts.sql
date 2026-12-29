@@ -11,14 +11,17 @@
 CREATE TABLE IF NOT EXISTS order_stage_receipts (
     id                 UUID PRIMARY KEY,
     tenant_id          UUID NOT NULL,
+    -- The canonical project (tenant_projects.project_id); project is only
+    -- the display name at the time and is not part of the identity.
+    project_id         UUID NOT NULL,
     project            TEXT NOT NULL,
-    generation         INTEGER CHECK (generation IS NULL OR generation >= 1),
+    generation         INTEGER NOT NULL CHECK (generation >= 1),
     decision_id        TEXT NOT NULL,
-    approved_revision  TEXT,
+    approved_revision  TEXT NOT NULL,
     order_id           TEXT NOT NULL,
-    order_revision     TEXT,
+    order_revision     TEXT NOT NULL,
     attempt_id         TEXT,
-    repo               TEXT,
+    repo               TEXT NOT NULL,
     pr_number          INTEGER CHECK (pr_number IS NULL OR pr_number >= 1),
     head_sha           TEXT,
     merge_sha          TEXT,
@@ -34,7 +37,6 @@ CREATE TABLE IF NOT EXISTS order_stage_receipts (
     reference          TEXT NOT NULL,
     idempotency_key    TEXT NOT NULL,
     CONSTRAINT order_stage_receipts_event UNIQUE (tenant_id, idempotency_key),
-    CONSTRAINT order_stage_receipts_pr CHECK (pr_number IS NULL OR repo IS NOT NULL),
     -- The structural rules of each kind (the model checks the full shape).
     CONSTRAINT order_stage_receipts_typed CHECK (
         (kind = 'approved' AND source = 'approval' AND status = 'approved'
@@ -48,13 +50,14 @@ CREATE TABLE IF NOT EXISTS order_stage_receipts (
                     'pr_opened', 'retryable', 'held_owner', 'owner_action_required',
                     'machinery', 'uncertain', 'duplicate'))))
         OR (kind IN ('pr_opened', 'review_ready', 'merged') AND source = 'github'
-            AND repo IS NOT NULL AND pr_number IS NOT NULL AND head_sha IS NOT NULL
+            AND pr_number IS NOT NULL AND head_sha IS NOT NULL
+            AND (kind <> 'pr_opened' OR attempt_id IS NOT NULL)
             AND reference = repo || '#' || pr_number::text
             AND ((kind = 'pr_opened' AND status = 'opened')
                 OR (kind = 'review_ready' AND status = 'ready')
                 OR (kind = 'merged' AND status = 'merged' AND merge_sha IS NOT NULL)))
         OR (kind = 'deployed' AND source = 'provider'
-            AND repo IS NOT NULL AND merge_sha IS NOT NULL AND environment IS NOT NULL
+            AND merge_sha IS NOT NULL AND environment IS NOT NULL
             AND reference LIKE 'deploy:%'
             AND status IN ('success', 'failure', 'cancelled', 'pending'))
     ),
@@ -62,7 +65,7 @@ CREATE TABLE IF NOT EXISTS order_stage_receipts (
         CHECK (source_time <= observed_at + interval '5 minutes')
 );
 CREATE INDEX IF NOT EXISTS order_stage_receipts_scope
-    ON order_stage_receipts (tenant_id, project, decision_id);
+    ON order_stage_receipts (tenant_id, project_id, decision_id);
 
 ALTER TABLE order_stage_receipts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE order_stage_receipts FORCE ROW LEVEL SECURITY;

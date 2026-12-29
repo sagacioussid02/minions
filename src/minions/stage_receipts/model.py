@@ -5,8 +5,9 @@ event's own source gives for it (``source_time``), kept apart from the time
 this system saw it (``observed_at``). Receipts are append-only.
 
 **Identity.** A receipt's identity is the order's full canonical scope
-(tenant, project, generation, repository, decision and approved revision,
-order and order revision, attempt) plus the event's own identity (kind,
+(tenant, the project's canonical id, generation, repository, decision and
+approved revision, order and order revision, and the attempt where the kind
+is bound to one) plus the event's own identity (kind,
 reference, status and source time). It is serialised as canonical JSON, never
 a delimiter-joined string, with UUIDs in one spelling. So a repeated
 observation of the same scoped event is the same receipt; a new status, retry,
@@ -34,9 +35,14 @@ can never claim a merge, PR or release it cannot name exactly:
   environment, reference ``deploy:<provider id>``. Only ``success`` is a
   release; a failed, cancelled or pending deploy is typed as such.
 
-Only aware times are accepted, never guessed into a timezone, and an event's
-own time cannot be later than when it was seen (beyond a small clock skew).
-Missing or legacy evidence gets no receipt: the stage reads ``unknown``. A
+Every part of the canonical scope must be present: a receipt is proof of a
+step in one exact chain, so evidence that cannot name its generation, its
+revisions, its repository or the project's canonical id (which survives a
+rename or re-enrollment; the display name is kept only as a label) gets no
+receipt, and nothing is filled in. Only aware times are accepted, never
+guessed into a timezone, and an event's own time cannot be later than when it
+was seen (beyond a small clock skew). Missing or legacy evidence gets no
+receipt: the stage reads ``unknown``. A
 consumer still checks chronology, the exact head and ancestry and the
 intended environment itself, rather than trusting a receipt's type alone.
 """
@@ -91,7 +97,12 @@ class Rule(BaseModel):
     reference: str
 
 
-_PR = ("repo", "pr_number", "head_sha")
+#: Every receipt names its whole canonical scope.
+SCOPE: tuple[str, ...] = (
+    "tenant_id", "project_id", "generation", "repo", "decision_id", "approved_revision",
+    "order_id", "order_revision",
+)  # fmt: skip
+_PR = ("pr_number", "head_sha")
 
 #: Per kind: its one source, its statuses, what it must name, its reference.
 RULES: dict[str, Rule] = {
@@ -106,14 +117,16 @@ RULES: dict[str, Rule] = {
         source="engineer_run", statuses=VISIT_OUTCOMES, needs=("attempt_id",),
         reference="attempt",
     ),
-    "pr_opened": Rule(source="github", statuses=("opened",), needs=_PR, reference="pr"),
+    "pr_opened": Rule(
+        source="github", statuses=("opened",), needs=(*_PR, "attempt_id"), reference="pr"
+    ),
     "review_ready": Rule(source="github", statuses=("ready",), needs=_PR, reference="pr"),
     "merged": Rule(
         source="github", statuses=("merged",), needs=(*_PR, "merge_sha"), reference="pr"
     ),
     "deployed": Rule(
         source="provider", statuses=DEPLOY_STATUSES,
-        needs=("repo", "merge_sha", "environment"), reference="deploy",
+        needs=("merge_sha", "environment"), reference="deploy",
     ),
 }  # fmt: skip
 
@@ -145,6 +158,9 @@ class StageReceipt(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tenant_id: str
+    #: The project's canonical id (``tenant_projects.project_id``).
+    project_id: str
+    #: The display name at the time: a label, never part of the identity.
     project: str
     generation: int | None = None
     decision_id: str
@@ -171,9 +187,9 @@ class StageReceipt(BaseModel):
             raise ValueError("a time must carry its timezone")
         return v
 
-    @field_validator("tenant_id")
+    @field_validator("tenant_id", "project_id")
     @classmethod
-    def _tenant(cls, v: str) -> str:
+    def _uuid(cls, v: str) -> str:
         return str(UUID(v.strip()))
 
     @field_validator("decision_id", "order_id", "attempt_id", "approved_revision", "order_revision")
@@ -215,6 +231,9 @@ class StageReceipt(BaseModel):
     @model_validator(mode="after")
     def _typed(self) -> StageReceipt:
         rule = RULES[self.kind]
+        for need in SCOPE:
+            if getattr(self, need) is None:
+                raise ValueError(f"a receipt needs its canonical {need}")
         if self.source != rule.source:
             raise ValueError(f"{self.kind} comes only from {rule.source}")
         if self.status not in rule.statuses:
@@ -253,7 +272,7 @@ class StageReceipt(BaseModel):
         return {
             "v": 1,
             "tenant_id": self.tenant_id,
-            "project": self.project,
+            "project_id": self.project_id,
             "generation": self.generation,
             "repo": self.repo,
             "decision_id": self.decision_id,
