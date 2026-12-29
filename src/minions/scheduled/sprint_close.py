@@ -567,7 +567,72 @@ def build_close_deps(
         late_merges_for=late_merges_for,
         close_attempts_for=close_attempts_for,
         learning_correction_for=learning_correction_for,
+        retro=_close_retro(
+            receipts=receipts,
+            manifests_by_key=manifests_by_key,
+            engineer_runs_store=engineer_runs_store,
+            questions=questions,
+        ),
         holder=holder,
+    )
+
+
+def _close_retro(
+    *,
+    receipts: Any,
+    manifests_by_key: dict[tuple[str | None, str], Any],
+    engineer_runs_store: Any,
+    questions: Sequence[Any],
+) -> Any:
+    """The K-4 retro hook (company-knowledge). Writes only for projects in
+    the knowledge cohort; every other close is unchanged."""
+    from pathlib import Path
+
+    from minions.deployments.store_factory import make_deployment_store
+    from minions.intelligence.store_factory import make_intelligence_store
+    from minions.retro.live import make_close_retro
+    from minions.retro.store_factory import make_retro_store
+
+    data = Path(__file__).resolve().parents[3] / "data" / "local"
+
+    def stage_ids_for(d: Decision, window: Any) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for stage in ("floor", "lead"):
+            r = receipts.latest(
+                tenant_id=d.tenant_id or "",
+                project=d.project,
+                decision_id=str(d.id),
+                window_start=window.start,
+                phase="terminal",
+                stage=stage,
+            )
+            if r is not None and r.outcome != "failed":
+                out[stage] = [f"stage:{stage}:{i}" for i in r.written_ids] or [
+                    f"stage:{stage}:{d.id}:{window.start.isoformat()}"
+                ]
+        return out
+
+    def deployments_for(d: Decision) -> list[Any] | None:
+        try:
+            return list(
+                make_deployment_store(data / "deployments.json").list_for_project(d.project)
+            )
+        except Exception:  # noqa: BLE001 - unreadable deploys leave reverts unverified
+            return None
+
+    def current_for(scope: Any) -> Any:
+        return make_intelligence_store().current(
+            scope.tenant_id, scope.project_id, scope.generation
+        )
+
+    return make_close_retro(
+        store=make_retro_store(),
+        manifest_for=lambda d: manifests_by_key.get((d.tenant_id, d.project)),
+        runs_for=lambda: list(engineer_runs_store.list_all()),
+        stage_ids_for=stage_ids_for,
+        deployments_for=deployments_for,
+        questions=questions,
+        current_for=current_for,
     )
 
 

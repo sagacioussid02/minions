@@ -1142,6 +1142,14 @@ def eligible_candidates(
 # ---- the pass itself -------------------------------------------------------------------
 
 
+class RetroHook(Protocol):
+    """The K-4 retro, called after the terminal floor receipt exists."""
+
+    def at_close(
+        self, ctx: CloseContext, receipt: TerminalReceipt, fulfillments: Sequence[Fulfillment]
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
 class StageResult:
     outcome: str = "evaluated"
@@ -1194,6 +1202,10 @@ class CloseDeps:
     # affected learning rows and return the new row ids. The terminal
     # receipt itself is NEVER rewritten — corrections append.
     learning_correction_for: Callable[[Decision, Fulfillment], Sequence[str]] | None = None
+    # company-knowledge K-4: the retro, written after the terminal floor
+    # receipt exists. It never raises into the pass and never holds,
+    # reopens or delays the close; None leaves the close as it was.
+    retro: RetroHook | None = None
     per_visit: int = DEFAULT_PER_VISIT
     holder: str = "sprint_close"
 
@@ -1207,6 +1219,7 @@ class VisitReport:
     fulfillments_written: list[str] = field(default_factory=list)
     learning_corrections: list[str] = field(default_factory=list)
     questions_filed: list[str] = field(default_factory=list)
+    retros: list[str] = field(default_factory=list)
 
 
 def _failure_receipt(
@@ -1525,6 +1538,28 @@ def _late_merge_fulfillments(deps: CloseDeps, ctx: CloseContext, report: VisitRe
                     )
 
 
+def _retro(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> None:
+    """K-4: the retro, after the terminal floor receipt exists. Never raises:
+    its failure is the retro's own record, never the close's."""
+    if deps.retro is None:
+        return
+    d = ctx.decision
+    try:
+        receipt = deps.terminal.terminal_for(
+            tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+        )
+        if receipt is None or receipt.kind != "floor":
+            return
+        fulfillments = deps.terminal.fulfillments_for(
+            tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+        )
+        outcome = deps.retro.at_close(ctx, receipt, fulfillments)
+    except Exception:  # noqa: BLE001 - the retro never takes down the close
+        logger.warning("retro failed for sprint %s", d.id, exc_info=True)
+        outcome = "error"
+    report.retros.append(f"{d.id}:{outcome}")
+
+
 def run_close_visit(
     *,
     deps: CloseDeps,
@@ -1611,6 +1646,7 @@ def run_close_visit(
         except Exception:  # noqa: BLE001 - one sprint never takes down the pass
             logger.warning("fulfillment sync failed for sprint %s", d.id, exc_info=True)
         finally:
+            _retro(deps, ctx, report)
             try:
                 deps.claims.release(claim)
             except Exception:  # noqa: BLE001
@@ -1713,6 +1749,8 @@ def run_close_visit(
         except Exception:  # noqa: BLE001 - one sprint never takes down the pass
             logger.warning("close visit failed for sprint %s", d.id, exc_info=True)
         finally:
+            if phase == "terminal":
+                _retro(deps, ctx, report)
             try:
                 deps.claims.release(claim)
             except Exception:  # noqa: BLE001 - release failure is the TTL/reconcile path's job
