@@ -112,12 +112,18 @@ def has_database_url() -> bool:
 
 
 @contextmanager
-def connect() -> Iterator[Connection]:
+def connect(*, snapshot: bool = False) -> Iterator[Connection]:
     """Open a Postgres connection using the resolved URL.
 
     Yields a ``psycopg.Connection`` with autocommit OFF so callers can
     wrap multi-statement work in transactions. Caller's ``with`` block
     commits on success / rolls back on exception via psycopg's protocol.
+
+    ``snapshot=True`` (opt-in, for read-only reports) opens the first
+    transaction as REPEATABLE READ READ ONLY. It is set on the connection
+    before any statement runs, so the tenant scope's role switch and GUC
+    below run inside that one snapshot: Postgres refuses ``SET TRANSACTION
+    ISOLATION`` once a query has run in the transaction.
     """
     import psycopg
 
@@ -130,6 +136,9 @@ def connect() -> Iterator[Connection]:
     with psycopg.connect(
         url, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5
     ) as conn:
+        if snapshot:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            conn.read_only = True
         tenant_id = _active_tenant.get()
         if tenant_id is not None:
             role = _app_role()

@@ -1,9 +1,11 @@
 """Read the T-1a records from Postgres in one snapshot (read-only).
 
-Every query runs in one REPEATABLE READ transaction, so the read is a single
-snapshot with the database's own ``now()`` as ``as_of``. A tenant read runs
-inside ``tenant_scope`` (row-level security) and also filters on the tenant;
-the project filter applies to every relation. Nothing is written.
+Every query runs in one REPEATABLE READ READ ONLY transaction, opened by
+``connect(snapshot=True)`` before the tenant scope's role switch, so the read
+is a single snapshot with the database's own ``now()`` as ``as_of``. A tenant
+read runs inside ``tenant_scope`` (the NOBYPASSRLS app role and row-level
+security) and also filters on the tenant; the project filter applies to
+every relation. Nothing is written.
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ def _where(
 
 
 def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: int) -> Report:
-    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    """Read on a cursor whose transaction is already the snapshot."""
     cur.execute("SELECT now()")
     as_of: datetime = cur.fetchone()[0]
     since = as_of - timedelta(days=days)
@@ -73,12 +75,12 @@ def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: in
     orders = [Order(r[0], r[1], r[2], r[3]) for r in cur.fetchall() if r[2]]
 
     cur.execute(
-        f"SELECT decision_id, tenant_id::text, project, completed_at, payload FROM engineer_runs "
-        f"WHERE {scope_sql} AND decision_id = ANY(%s)",
+        "SELECT decision_id, tenant_id::text, project, completed_at, payload, task_key "
+        f"FROM engineer_runs WHERE {scope_sql} AND decision_id = ANY(%s)",
         (*scope_args, ids),
     )
     runs: list[Run] = []
-    for decision_id, tid, proj, completed_at, raw in cur.fetchall():
+    for decision_id, tid, proj, completed_at, raw, task_key in cur.fetchall():
         p = _j(raw)
         if not tid:
             continue
@@ -95,13 +97,25 @@ def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: in
                 pr_state=p.get("pr_state"),
                 merged_at=_ts(p.get("merged_at")),
                 merge_sha=p.get("merge_sha") or None,
+                pr_url=p.get("pr_url"),
+                pr_url_unverified=p.get("pr_url_unverified") or None,
+                task_key=task_key or "",
+                # No row records the repository the order was bound to, so
+                # identity stays unproven rather than borrowed from today's
+                # manifest.
+                bound_repo=None,
             )
         )
 
+    # Passes are counted, never attributed to an order. A tenant-wide pass
+    # (project NULL) is included in a project read.
+    t_sql, t_args = _where(tenant, None)
+    p_sql = "(project = %s OR project IS NULL)" if project is not None else "TRUE"
+    p_args = [project] if project is not None else []
     cur.execute(
-        f"SELECT tenant_id::text, project, claimed_at FROM jobs WHERE {scope_sql} "
+        f"SELECT tenant_id::text, project, claimed_at FROM jobs WHERE {t_sql} AND {p_sql} "
         "AND kind = 'execute_approved' AND claimed_at IS NOT NULL AND claimed_at >= %s",
-        (*scope_args, since),
+        (*t_args, *p_args, since),
     )
     claims = [PassClaim(r[0], r[1], r[2]) for r in cur.fetchall() if r[0]]
 
@@ -119,14 +133,13 @@ def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: in
         f"SELECT tenant_id::text, project, manifest_json FROM tenant_projects WHERE {scope_sql}",
         tuple(scope_args),
     )
+    # Today's deploy target, shown as context only: it cannot prove whether
+    # a historical merge needed a release.
     release: dict[tuple[str, str], str] = {}
     for tid, proj, raw in cur.fetchall():
         m = _j(raw)
-        name = m.get("name") or proj
         target = (m.get("deploy") or {}).get("target")
-        release[(tid, name)] = (
-            "not_applicable" if target == "none" else ("required" if target else "unknown")
-        )
+        release[(tid, m.get("name") or proj)] = str(target) if target else "unset"
 
     scope = f"tenant {tenant}" if tenant else "all tenants (operator)"
     if project:
@@ -151,7 +164,7 @@ def read(*, tenant: str | None, project: str | None, days: int) -> Report:
     from minions.db.connection import connect, tenant_scope
 
     scope = tenant_scope(tenant) if tenant else nullcontext()
-    with scope, connect() as conn, conn.cursor() as cur:
+    with scope, connect(snapshot=True) as conn, conn.cursor() as cur:
         report = read_snapshot(cur, tenant=tenant, project=project, days=days)
         conn.rollback()  # read-only: nothing to keep
     return report

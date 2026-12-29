@@ -1,26 +1,32 @@
 """T-1a: the stage read (openspec throughput-value, read-only).
 
 How long an approved order takes to become a merged and released change,
-measured only from authoritative times. The grain is plan, order, attempt,
-PR, merge and release, joined on canonical tenant and project as well as each
-record's own ids.
+measured only from authoritative times and exact identity. The grain is
+plan, order, attempt, PR, merge and release, joined on canonical tenant and
+project as well as each record's own ids.
 
-What counts as an authoritative time here, and nothing else:
+What the records prove today, and nothing more:
 
-- approval: the decision's ``resolved_at`` when it was approved;
-- the execute pass that picked the project up: the job table's ``claimed_at``;
-- crew-ready: the engineer run's own ``completed_at`` for the attempt that
-  opened the order's PR;
-- merge: GitHub's ``merged_at`` as synced onto that run, for that PR.
+- approval: the decision's ``resolved_at``, but only while its status is
+  ``approved``. Every later status change re-stamps ``resolved_at`` (an
+  ``executed`` decision carries the time it was marked executed), so for any
+  other status the approval time is unknown.
+- merge: GitHub's ``merged_at`` as synced onto the run, for the PR named by
+  the run's own canonical PR URL. The repository the order was meant for at
+  merge time is not recorded anywhere, so a merge's identity is ``proven``
+  only when a run carries its bound repository and it matches the URL. Today
+  no record does, so every merge is ``unproven`` (or ``unverified`` when the
+  URL is not a canonical PR on its number, or was flagged as a foreign repo)
+  and is reported as an observation, never as a measured merge.
 
-Run-event times are mirrored from record writes, so they are observations
-(``observed_at``) and are never used as event times. Engineer run records
-are last-write-wins, so earlier attempts are not provable from them; the
-spans between the pass claim and crew-ready, and from crew-ready to merge,
-stay ``unknown`` in the disjoint split until the typed stage receipts (T-1b)
-record them. A merge is ``time_only`` without its merge commit SHA, and
-release needs an exact successful deploy of that SHA, so a merge without a
-SHA can never be released here. Release figures are a measurement only, not
+Never used as event times: the execute pass's ``claimed_at`` (a pass is
+tenant- or project-wide and proves no order was picked), the run's
+``completed_at`` (its last save, rewritten by repairs, not the PR-open or
+review-ready time), mirrored run-event times, and the current manifest's
+deploy target (it cannot prove a historical release was not applicable).
+The queue, crew-ready and review spans therefore stay ``unknown`` until the
+typed stage receipts (T-1b) record them. Release needs an exact successful
+deploy of a proven merge's SHA; release figures are a measurement only, not
 delivery proof (the release and QA amendment is a separate spec).
 
 Every value is measured, ``unknown``, ``not_applicable``, ``censored`` (not
@@ -30,20 +36,22 @@ state is counted. Missing is never zero.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 State = Literal["measured", "unknown", "not_applicable", "censored", "invalid"]
 STATES: tuple[State, ...] = ("measured", "unknown", "not_applicable", "censored", "invalid")
+Identity = Literal["none", "unverified", "unproven", "proven"]
 
 #: The stages reported, in chain order.
 STAGES = (
-    "queue",  # approval -> the execute pass that picked the project up
-    "to_crew_ready",  # approval -> the attempt that opened the PR completed
-    "crew_ready_to_merge",  # that completion -> GitHub merged_at
+    "queue",  # approval -> the claim of this exact order
+    "to_crew_ready",  # approval -> the attempt that opened the PR was review-ready
+    "crew_ready_to_merge",  # review-ready -> GitHub merged_at
     "approval_to_merge",
     "release",  # merge -> a successful deploy of the exact merge SHA
 )
@@ -61,6 +69,10 @@ CLASSES = (
 
 APPROVED = ("approved", "executed")
 ENDED_WITHOUT_RUNNING = ("rejected", "withdrawn", "timed_out", "cancelled")
+
+_NO_CLAIM = "no record ties an execute pass to this order (passes are tenant- or project-wide)"
+_NO_READY = "the run's completed_at is its last save, not the PR-open or review-ready time"
+_PR_URL = re.compile(r"https://github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/pull/(\d+)/?")
 
 
 @dataclass(frozen=True)
@@ -95,14 +107,23 @@ class Run:
     pr_state: str | None = None
     merged_at: datetime | None = None
     merge_sha: str | None = None
+    pr_url: str | None = None
+    pr_url_unverified: str | None = None
+    #: The row's own composite-key column; must agree with ``task_id``.
+    task_key: str = ""
+    #: The repository the order was bound to when the run saved. Not
+    #: recorded on any row today, so the loader passes None.
+    bound_repo: str | None = None
 
 
 @dataclass(frozen=True)
 class PassClaim:
-    """A claimed execute pass for one project (the job table)."""
+    """A claimed execute pass (the job table). ``project`` None is a
+    tenant-wide pass. Reported as pass counts only, never as an order's
+    queue time."""
 
     tenant_id: str
-    project: str
+    project: str | None
     claimed_at: datetime
 
 
@@ -131,9 +152,14 @@ class Chain:
     task_id: str
     approved_at: datetime | None
     pr_number: int | None = None
-    crew_ready_at: datetime | None = None
-    merged_at: datetime | None = None
+    pr_repo: str | None = None
+    pr_state: str | None = None
+    identity: Identity = "none"
+    #: The run record's last save: an observation, never a stage boundary.
+    run_saved_at: datetime | None = None
+    observed_merged_at: datetime | None = None
     merge_proof: str = "none"  # "none" | "time_only" | "exact"
+    ended_unmerged: bool = False
     stages: dict[str, Value] = field(default_factory=dict)
     intervals: dict[str, float] = field(default_factory=dict)
     invalid: str = ""
@@ -147,6 +173,10 @@ class Report:
     taskless_plans: int = 0
     ended_without_running: int = 0
     shared_prs: int = 0
+    inconsistent_runs: int = 0
+    release_targets: dict[str, str] = field(default_factory=dict)
+    passes_tenant_wide: int = 0
+    passes_project: int = 0
 
     def counts(self, stage: str) -> dict[str, int]:
         c = Counter(ch.stages[stage].state for ch in self.chains if stage in ch.stages)
@@ -171,14 +201,38 @@ class Report:
         return out
 
     def merges(self) -> int:
-        """Distinct merged PRs: a PR shared by two orders is one merge."""
+        """Distinct verified merges: a measured approval-to-merge on a proven
+        PR. A PR shared by two orders is one merge."""
         return len(
             {
-                (ch.tenant_id, ch.project, ch.pr_number)
+                (ch.tenant_id, ch.pr_repo, ch.pr_number)
                 for ch in self.chains
-                if ch.merged_at is not None and ch.pr_number is not None
+                if ch.stages.get("approval_to_merge", Value("unknown")).state == "measured"
             }
         )
+
+    def observed_merges(self) -> dict[str, int]:
+        """Distinct merges seen on a run but not verified, by why."""
+        seen: dict[tuple[str, ...], str] = {}
+        for ch in self.chains:
+            if ch.observed_merged_at is None:
+                continue
+            v = ch.stages.get("approval_to_merge", Value("unknown"))
+            if v.state == "measured":
+                continue
+            if v.state == "invalid":
+                reason = "invalid"
+            elif v.state == "censored":
+                reason = "after_cutoff"
+            elif ch.identity != "proven":
+                reason = ch.identity
+            else:
+                reason = "no_approval_time"
+            seen.setdefault((ch.tenant_id, str(ch.pr_repo), str(ch.pr_number)), reason)
+        return dict(sorted(Counter(seen.values()).items()))
+
+    def ended_unmerged(self) -> int:
+        return sum(1 for ch in self.chains if ch.ended_unmerged)
 
 
 def _q(vals: Sequence[float], q: float) -> float | None:
@@ -204,6 +258,24 @@ def _key(*parts: object) -> tuple[str, ...]:
     return tuple(str(p) for p in parts)
 
 
+def canonical_pr(url: str | None) -> tuple[str, int] | None:
+    """(owner/repo lower-cased, number) of a canonical GitHub PR URL."""
+    m = _PR_URL.fullmatch((url or "").strip())
+    if m is None:
+        return None
+    return f"{m.group(1)}/{m.group(2)}".lower(), int(m.group(3))
+
+
+def _identity(run: Run) -> tuple[Identity, str | None]:
+    canon = canonical_pr(run.pr_url)
+    if run.pr_url_unverified or canon is None or canon[1] != run.pr_number:
+        return "unverified", canon[0] if canon else None
+    bound = (run.bound_repo or "").strip().lower().removesuffix(".git")
+    if bound and bound == canon[0]:
+        return "proven", canon[0]
+    return "unproven", canon[0]
+
+
 def build_chains(
     *,
     plans: Iterable[Plan],
@@ -215,30 +287,36 @@ def build_chains(
     as_of: datetime,
     scope: str,
 ) -> Report:
-    """Build every order's chain from already-scoped records."""
+    """Build every order's chain from already-scoped records.
+
+    ``release_by_project`` is the current manifest's deploy target, reported
+    as context only: it never decides a historical release state."""
     plan_list = list(plans)
     by_plan = {_key(p.tenant_id, p.project, p.decision_id): p for p in plan_list}
     order_list = [o for o in orders if _key(o.tenant_id, o.project, o.decision_id) in by_plan]
     with_orders = {_key(o.tenant_id, o.project, o.decision_id) for o in order_list}
+    report = Report(as_of=as_of, scope=scope, chains=[])
     runs_by_order: dict[tuple[str, ...], list[Run]] = {}
     for r in runs:
         if r.dry_run or r.task_id is None:
             continue
+        if r.task_key and r.task_key != r.task_id:
+            report.inconsistent_runs += 1  # the row's key and payload disagree
+            continue
         runs_by_order.setdefault(_key(r.tenant_id, r.project, r.decision_id, r.task_id), []).append(
             r
         )
-    claims_by_project: dict[tuple[str, ...], list[datetime]] = {}
     for c in claims:
-        claims_by_project.setdefault(_key(c.tenant_id, c.project), []).append(c.claimed_at)
-    for v in claims_by_project.values():
-        v.sort()
+        if c.project is None:
+            report.passes_tenant_wide += 1
+        else:
+            report.passes_project += 1
     good_deploys = {
         _key(d.tenant_id, d.project, d.merge_sha): d
         for d in deploys
         if d.status == "healthy" and d.environment == "production"
     }
-
-    report = Report(as_of=as_of, scope=scope, chains=[])
+    report.release_targets = {f"{t}/{p}": v for (t, p), v in sorted(release_by_project.items())}
     report.ended_without_running = sum(1 for p in plan_list if p.status in ENDED_WITHOUT_RUNNING)
     report.taskless_plans = sum(
         1
@@ -250,113 +328,149 @@ def build_chains(
         plan = by_plan[_key(o.tenant_id, o.project, o.decision_id)]
         if plan.status not in APPROVED:
             continue
-        approved_at = plan.resolved_at
+        # Only an approved decision still carries its approval time.
+        approved_at = plan.resolved_at if plan.status == "approved" else None
         ch = Chain(o.tenant_id, o.project, o.decision_id, o.task_id, approved_at)
         mine = runs_by_order.get(_key(o.tenant_id, o.project, o.decision_id, o.task_id), [])
         opened = [r for r in mine if not r.skipped and r.pr_number is not None and r.completed_at]
         merged = [r for r in opened if r.pr_state == "merged" and r.merged_at is not None]
-        # The merged PR's own attempt, never a sibling's: a PR that never
-        # merged does not lend its open time to the one that did.
+        # The merged PR's own attempt, never a sibling's.
         pool = merged or opened
         run = min(pool, key=lambda r: r.completed_at or as_of) if pool else None
         if run is not None:
             ch.pr_number = run.pr_number
-            ch.crew_ready_at = run.completed_at
+            ch.pr_state = run.pr_state
+            ch.identity, ch.pr_repo = _identity(run)
+            ch.run_saved_at = run.completed_at
             if run.pr_state == "merged" and run.merged_at is not None:
-                ch.merged_at = run.merged_at
+                ch.observed_merged_at = run.merged_at
                 ch.merge_proof = "exact" if run.merge_sha else "time_only"
-            pr_orders[_key(o.tenant_id, o.project, run.pr_number)] += 1
-        claim = next(
-            (
-                t
-                for t in claims_by_project.get(_key(o.tenant_id, o.project), [])
-                if approved_at is not None and t >= approved_at
-            ),
-            None,
-        )
-        if claim is not None and ch.crew_ready_at is not None and claim > ch.crew_ready_at:
-            claim = None  # a pass after the work was done did not pick it up
-        ch.stages["queue"] = _span(approved_at, claim, as_of)
-        ch.stages["to_crew_ready"] = _span(approved_at, ch.crew_ready_at, as_of)
-        ch.stages["crew_ready_to_merge"] = (
-            _span(ch.crew_ready_at, ch.merged_at, as_of)
-            if ch.crew_ready_at is not None
-            else Value("censored" if run is None else "unknown", why="no crew-ready yet")
-        )
-        ch.stages["approval_to_merge"] = _span(approved_at, ch.merged_at, as_of)
-        ch.stages["release"] = _release(ch, run, good_deploys, release_by_project, as_of)
+            ch.ended_unmerged = run.pr_state == "closed"
+            pr_orders[_key(o.tenant_id, ch.pr_repo, run.pr_number)] += 1
+        ch.stages["queue"] = Value("unknown", why=_NO_CLAIM)
+        ch.stages["to_crew_ready"] = Value("unknown", why=_NO_READY)
+        ch.stages["crew_ready_to_merge"] = Value("unknown", why=_NO_READY)
+        ch.stages["approval_to_merge"] = _to_merge(ch, as_of)
+        ch.stages["release"] = _release(ch, run, good_deploys, as_of)
         ch.invalid = _chronology(ch)
         if ch.invalid:
             ch.stages = {s: Value("invalid", why=ch.invalid) for s in STAGES}
         else:
-            ch.intervals = _intervals(ch, claim, as_of)
+            ch.intervals = _intervals(ch, as_of)
         report.chains.append(ch)
     report.shared_prs = sum(1 for n in pr_orders.values() if n > 1)
     return report
 
 
-def _release(
-    ch: Chain,
-    run: Run | None,
-    deploys: Mapping[tuple[str, ...], Deploy],
-    release_by_project: Mapping[tuple[str, str], str],
-    as_of: datetime,
-) -> Value:
-    need = release_by_project.get((ch.tenant_id, ch.project), "unknown")
-    if need == "not_applicable":
-        return Value("not_applicable", why="the project does not deploy")
-    if ch.merged_at is None:
+def _to_merge(ch: Chain, as_of: datetime) -> Value:
+    if ch.observed_merged_at is None:
+        if ch.ended_unmerged:
+            return Value("unknown", why="closed without merging; the end time is not recorded")
+        if ch.approved_at is None:
+            return Value("unknown", why="no authoritative approval time")
         return Value("censored", why="not merged as of the read")
+    if ch.observed_merged_at > as_of:
+        return Value("censored", why="after the read's cutoff")
+    if ch.identity != "proven":
+        return Value(
+            "unknown", why=f"merge identity {ch.identity}: repository at merge not recorded"
+        )
+    return _span(ch.approved_at, ch.observed_merged_at, as_of)
+
+
+def _release(
+    ch: Chain, run: Run | None, deploys: Mapping[tuple[str, ...], Deploy], as_of: datetime
+) -> Value:
+    if ch.observed_merged_at is None:
+        if ch.ended_unmerged:
+            return Value("not_applicable", why="closed without merging: nothing to release")
+        return Value("censored", why="not merged as of the read")
+    if ch.identity != "proven":
+        return Value("unknown", why="the merge is not proven, so no release can be joined")
     if run is None or not run.merge_sha:
         return Value("unknown", why="no merge SHA, so no deploy can be joined")
     dep = deploys.get(_key(ch.tenant_id, ch.project, run.merge_sha))
     if dep is None or dep.deployed_at is None:
         return Value("unknown", why="no successful deploy of the exact merge SHA")
-    return _span(ch.merged_at, dep.deployed_at, as_of)
+    return _span(ch.observed_merged_at, dep.deployed_at, as_of)
 
 
 def _chronology(ch: Chain) -> str:
-    """The causal edges this read can check."""
-    a, r, m = ch.approved_at, ch.crew_ready_at, ch.merged_at
-    if a is not None and r is not None and r < a:
-        return "crew-ready before approval"
+    """The causal edge this read can check from authoritative times."""
+    a, m = ch.approved_at, ch.observed_merged_at
     if a is not None and m is not None and m < a:
         return "merged before approval"
-    if r is not None and m is not None and m < r:
-        return "merged before the attempt that opened it completed"
     return ""
 
 
-def _intervals(ch: Chain, claim: datetime | None, as_of: datetime) -> dict[str, float]:
-    """The disjoint split, as far as authoritative times reach: approval to
-    the pass claim is waiting; past that the records cannot tell active,
-    failed, retry, owner-held and review time apart, so it is unknown; an
-    unfinished chain's tail up to the read is pending."""
+def _intervals(ch: Chain, as_of: datetime) -> dict[str, float]:
+    """The disjoint split, as far as authoritative times reach. No record
+    tells waiting, active, failed, retry, owner-held and review time apart
+    yet, so a measured approval-to-merge is all ``unknown``; an order still
+    open is ``pending`` up to the read. A terminal order that ended without
+    a merge, or one with no approval time, accrues nothing: its end is not
+    recorded."""
     out = dict.fromkeys(CLASSES, 0.0)
-    if ch.approved_at is None:
+    if ch.approved_at is None or ch.ended_unmerged:
         return out
-    end = ch.merged_at if ch.merged_at is not None and ch.merged_at <= as_of else None
-    stop = end or as_of
-    if claim is not None and claim <= stop:
-        out["waiting"] += (claim - ch.approved_at).total_seconds()
-        start = claim
-    else:
-        start = ch.approved_at
-    if end is None:
-        out["pending"] += max(0.0, (stop - start).total_seconds())
-    else:
-        out["unknown"] += max(0.0, (stop - start).total_seconds())
+    v = ch.stages.get("approval_to_merge")
+    if v is not None and v.state == "measured" and v.seconds is not None:
+        out["unknown"] += v.seconds
+    elif ch.observed_merged_at is None:
+        out["pending"] += max(0.0, (as_of - ch.approved_at).total_seconds())
     return out
+
+
+def _iso(v: datetime | None) -> str | None:
+    return v.isoformat() if v is not None else None
+
+
+def to_json(report: Report) -> dict[str, Any]:
+    """The whole report envelope: the same facts as ``render``."""
+    chains = []
+    for ch in report.chains:
+        d = asdict(ch)
+        for k in ("approved_at", "run_saved_at", "observed_merged_at"):
+            d[k] = _iso(getattr(ch, k))
+        chains.append(d)
+    return {
+        "as_of": report.as_of.isoformat(),
+        "scope": report.scope,
+        "orders": len(report.chains),
+        "verified_merges": report.merges(),
+        "observed_unverified_merges": report.observed_merges(),
+        "ended_unmerged": report.ended_unmerged(),
+        "shared_prs": report.shared_prs,
+        "taskless_plans": report.taskless_plans,
+        "ended_without_running": report.ended_without_running,
+        "inconsistent_runs": report.inconsistent_runs,
+        "execute_passes": {
+            "tenant_wide": report.passes_tenant_wide,
+            "project": report.passes_project,
+        },
+        "current_release_targets": report.release_targets,
+        "stages": {s: {"counts": report.counts(s), **report.stats(s)} for s in STAGES},
+        "interval_totals_s": report.interval_totals(),
+        "note": "a measurement only, not delivery proof",
+        "chains": chains,
+    }
 
 
 def render(report: Report) -> list[str]:
     """Plain lines for the CLI."""
+    observed = report.observed_merges()
     lines = [
         f"Stage read for {report.scope}, as of {report.as_of.isoformat()}",
-        f"orders {len(report.chains)}, distinct merged PRs {report.merges()}, "
+        f"orders {len(report.chains)}, verified merges {report.merges()}, "
+        "observed but unverified merges "
+        + (", ".join(f"{k} {v}" for k, v in observed.items()) or "0")
+        + f", closed without merging {report.ended_unmerged()}, "
         f"PRs shared by more than one order {report.shared_prs}",
         f"approved plans with no orders (taskless) {report.taskless_plans}, "
-        f"plans that ended without running {report.ended_without_running}",
+        f"plans that ended without running {report.ended_without_running}, "
+        f"runs whose key and task disagree {report.inconsistent_runs}",
+        f"execute passes claimed: tenant-wide {report.passes_tenant_wide}, "
+        f"project {report.passes_project} (not attributed to any order)",
     ]
     for stage in STAGES:
         c = report.counts(stage)
@@ -371,8 +485,13 @@ def render(report: Report) -> list[str]:
     lines.append(
         "disjoint time (hours): " + ", ".join(f"{k} {v / 3600:.1f}" for k, v in totals.items())
     )
+    if report.release_targets:
+        lines.append(
+            "current deploy targets (context only, not historical release proof): "
+            + ", ".join(f"{k} {v}" for k, v in report.release_targets.items())
+        )
     lines.append(
-        "Merges without a recorded merge SHA are time-only; release figures are a "
-        "measurement, not delivery proof."
+        "Unknown spans wait on per-order receipts; release figures are a measurement, "
+        "not delivery proof."
     )
     return lines

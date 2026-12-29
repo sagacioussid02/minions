@@ -169,16 +169,17 @@ def throughput_stages(
     all_tenants: Annotated[
         bool, typer.Option("--all-tenants", help="Operator-only read across tenants.")
     ] = False,
-    as_json: Annotated[bool, typer.Option("--json", help="Per-order chains as JSON.")] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="The whole report, with per-order chains, as JSON.")
+    ] = False,
 ) -> None:
     """How long approved orders take to merge and release, from authoritative
     times only (one snapshot, read-only). Unknown, censored, not applicable
     and invalid are counted, never read as zero."""
     import json as _json
-    from dataclasses import asdict
 
     from minions.throughput.load import read as read_stages
-    from minions.throughput.stages import render
+    from minions.throughput.stages import render, to_json
 
     if not tenant and not all_tenants:
         typer.echo("Pass --tenant <id>, or --all-tenants for the operator-only read.", err=True)
@@ -188,7 +189,7 @@ def throughput_stages(
         raise typer.Exit(code=2)
     report = read_stages(tenant=tenant, project=project, days=days)
     if as_json:
-        typer.echo(_json.dumps([asdict(c) for c in report.chains], default=str, indent=2))
+        typer.echo(_json.dumps(to_json(report), default=str, indent=2))
         return
     for line in render(report):
         typer.echo(line)
