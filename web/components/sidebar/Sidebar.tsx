@@ -7,6 +7,13 @@ import {
   type HeadlineCounters,
 } from "@/lib/schemas";
 import { costGaugeState } from "@/lib/cost-gauge";
+import {
+  hasUnattributed,
+  sharedNameNote,
+  unattributedLabel,
+  unattributedMoney,
+  usd,
+} from "@/lib/unattributed";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
@@ -84,7 +91,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
               $0.00 this week.
             </div>
             <div className="mt-1 text-xs text-[var(--text-muted)]">
-              ${summary.lifetime_usd.toFixed(2)} recorded all-time.
+              {usd(summary.lifetime_usd)} recorded all-time.
             </div>
           </>
         ) : (
@@ -143,7 +150,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
         </svg>
         <div>
           <div className="text-2xl font-semibold tabular-nums">
-            ${summary.week_to_date_usd.toFixed(2)}
+            {usd(summary.week_to_date_usd)}
           </div>
           <div className="text-sm text-[var(--text-muted)]">
             {summary.week_cap_usd !== null
@@ -151,7 +158,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
               : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
-            today ${summary.today_usd.toFixed(2)}
+            today {usd(summary.today_usd)}
           </div>
         </div>
       </div>
@@ -208,19 +215,29 @@ function SpendDetailLink() {
   );
 }
 
-function SandboxLimits({ summary }: { summary: CostSummary }) {
-  if (summary.sandbox_limits.length === 0 && summary.unattributed_usd <= 0) return null;
+export function SandboxLimits({ summary }: { summary: CostSummary }) {
+  const loose = summary.unattributed_usd;
+  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose)) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
         <div key={limit.project}>
-          {limit.project}: ${limit.recorded_spend_usd.toFixed(2)} recorded of
-          {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
+          {limit.limit_usd === null || (limit.shared_projects ?? 1) > 1 ? (
+            <>
+              {limit.project}: {usd(limit.recorded_spend_usd)} recorded,
+              {" "}{sharedNameNote(limit.shared_projects)}.
+            </>
+          ) : (
+            <>
+              {limit.project}: {usd(limit.recorded_spend_usd)} recorded of
+              {" "}{usd(limit.limit_usd)} lifetime sandbox limit.
+            </>
+          )}
         </div>
       ))}
-      {summary.unattributed_usd > 0 && (
+      {hasUnattributed(loose) && (
         <div>
-          Unattributed: ${summary.unattributed_usd.toFixed(2)} recorded.
+          {unattributedLabel(loose)}: {unattributedMoney(loose)} recorded.
         </div>
       )}
     </div>
