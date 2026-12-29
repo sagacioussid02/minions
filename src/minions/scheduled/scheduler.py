@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -107,6 +107,16 @@ CLOSE_GRACE_MAX_FINISHES = 6
 #: visit at most this often — late merges are credited to the original
 #: decision without re-running its close chain.
 FULFILLMENT_SYNC_AFTER = timedelta(hours=24)
+#: company-knowledge K-4: a closed sprint whose retro is still pending gets
+#: a grace visit this long after its last one (the retro bounds its own
+#: retries and then reads unverified), and a written retro gets a daily
+#: visit for this long after it was written, so late merges and a late
+#: owner answer reach it as addenda. Only cohort projects have retros.
+RETRO_RETRY_AFTER = timedelta(hours=1)
+RETRO_ADDENDA_FOR = timedelta(days=14)
+#: A closed cohort sprint with no retro row at all (the store was down at
+#: close) gets at most this many grace visits to write one.
+RETRO_MISSING_MAX = 6
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 # Planning is work, not a ritual: its recurrence follows the manifest
@@ -1099,6 +1109,184 @@ def fulfillment_sync_keys(rows: Iterable[tuple[Any, ...]], now: datetime) -> set
     return out
 
 
+def retro_due_keys(
+    retro_rows: Iterable[tuple[Any, ...]],
+    answers: Mapping[str, tuple[str, datetime]],
+    job_rows: Iterable[tuple[Any, ...]],
+    now: datetime,
+    *,
+    applied: Mapping[str, set[str]] | None = None,
+    missing: Iterable[tuple[Any, ...]] = (),
+) -> set[str]:
+    """Grace keys owed a visit for the K-4 retro.
+
+    ``retro_rows`` are (tenant, project, decision, status, written_at) of
+    saved retros; ``answers`` the newest answered sprint review per decision
+    as (canonical revision, answered_at), the revision being
+    ``retro.model.answer_revision``, the same one the close hook stores;
+    ``applied`` the answer revisions each decision's retro already holds
+    (the one included at close, and every stored owner-answer addendum);
+    ``missing`` (tenant, project, decision, closed_at) for closed, pinned
+    cohort sprints with no retro row at all; ``job_rows`` the finished
+    sprint_close jobs (key, last finish, finish count).
+
+    - ``pending``: owed once the last grace visit is over
+      ``RETRO_RETRY_AFTER`` old, or never ran (an end-only close).
+    - no row: the same, at most ``RETRO_MISSING_MAX`` grace visits and only
+      within ``RETRO_ADDENDA_FOR`` of the close.
+    - ``written``: owed while the newest answer's exact revision is not
+      applied, for ``RETRO_ADDENDA_FOR`` after the answer (hourly the first
+      day, then daily); otherwise daily for ``RETRO_ADDENDA_FOR`` after it
+      was written, for late merges.
+    - ``unverified`` is final and owes nothing.
+
+    Neither a finished job nor a later-saved addendum for another revision
+    counts as applying an answer: only its own revision does."""
+    last: dict[str, datetime] = {}
+    count: dict[str, int] = {}
+    for row in job_rows:
+        if row[1] is not None:
+            last[str(row[0])] = row[1]
+        count[str(row[0])] = int(row[2]) if len(row) > 2 and row[2] is not None else 1
+    held = applied or {}
+    out: set[str] = set()
+
+    def stale(key: str, gap: timedelta) -> bool:
+        finished = last.get(key)
+        return finished is None or finished < now - gap
+
+    for tid, proj, did, status, written_at in retro_rows:
+        key = sprint_close_key(tid, proj, did, "grace")
+        if status == "pending":
+            if stale(key, RETRO_RETRY_AFTER):
+                out.add(key)
+            continue
+        if status != "written" or written_at is None:
+            continue
+        answer = answers.get(str(did))
+        if (
+            answer is not None
+            and answer[0] not in held.get(str(did), set())
+            and now - answer[1] <= RETRO_ADDENDA_FOR
+        ):
+            gap = (
+                RETRO_RETRY_AFTER
+                if now - answer[1] <= timedelta(days=1)
+                else FULFILLMENT_SYNC_AFTER
+            )
+            if stale(key, gap):
+                out.add(key)
+            continue
+        if now - written_at <= RETRO_ADDENDA_FOR and stale(key, FULFILLMENT_SYNC_AFTER):
+            out.add(key)
+    for tid, proj, did, closed_at in missing:
+        key = sprint_close_key(tid, proj, did, "grace")
+        if count.get(key, 0) >= RETRO_MISSING_MAX:
+            continue
+        if closed_at is not None and now - closed_at > RETRO_ADDENDA_FOR:
+            continue
+        if stale(key, RETRO_RETRY_AFTER):
+            out.add(key)
+    return out
+
+
+def _uuid_text(value: object) -> str:
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        return ""
+
+
+def _retro_owed_keys(
+    job_rows: Sequence[tuple[Any, ...]],
+    now: datetime,
+    closed_sprints: set[tuple[str, str, str]],
+) -> set[str]:
+    """The retro keys owed, read on their own connection. Nothing is owed
+    when the knowledge switch is off or the cohort is empty, and only cohort
+    projects count. Any read failure (no 0069 yet) owes nothing."""
+    from minions.db.connection import connect
+    from minions.intelligence.cohort import read_state
+    from minions.retro.model import answer_revision
+
+    state = read_state()
+    if not state.switch_on or not state.keys:
+        return set()
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT tenant_id, project_id, project, decision_id, status, written_at, "
+                "owner_answer_revision FROM knowledge_retros "
+                "WHERE status IN ('pending', 'written')"
+            )
+            saved = [
+                r for r in cur.fetchall() if (_uuid_text(r[0]), _uuid_text(r[1])) in state.keys
+            ]
+            rows = [(r[0], r[2], r[3], r[4], r[5]) for r in saved]
+            cur.execute("SELECT decision_id FROM knowledge_retros")
+            known = {str(r[0]) for r in cur.fetchall()}
+            answers: dict[str, tuple[str, datetime]] = {}
+            applied: dict[str, set[str]] = {}
+            if saved:
+                project_of = {str(r[3]): str(r[2]) for r in saved}
+                for r in saved:
+                    if r[6]:
+                        applied.setdefault(str(r[3]), set()).add(str(r[6]))
+                cur.execute(
+                    "SELECT id, project, payload->>'related_decision_id', "
+                    "payload->>'answered_at' FROM questions "
+                    "WHERE payload->>'kind' = 'sprint_review' AND status = 'answered' "
+                    "AND payload->>'answered_at' IS NOT NULL "
+                    "AND payload->>'related_decision_id' = ANY(%s)",
+                    (list(project_of),),
+                )
+                for qid, qproj, did, raw in cur.fetchall():
+                    if project_of.get(str(did)) != str(qproj):
+                        continue
+                    try:
+                        when = datetime.fromisoformat(str(raw))
+                    except ValueError:
+                        continue
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=UTC)
+                    prior = answers.get(str(did))
+                    if prior is None or when > prior[1]:
+                        answers[str(did)] = (answer_revision(qid, when), when)
+                cur.execute(
+                    "SELECT r.decision_id, a.source_revision FROM knowledge_retro_addenda a "
+                    "JOIN knowledge_retros r ON r.id = a.retro_id "
+                    "WHERE a.source_kind = 'owner_answer' AND r.decision_id = ANY(%s)",
+                    (list(project_of),),
+                )
+                for did, rev in cur.fetchall():
+                    applied.setdefault(str(did), set()).add(str(rev))
+            unknown = [str(k[2]) for k in closed_sprints if str(k[2]) not in known]
+            missing: list[tuple[Any, ...]] = []
+            if unknown:
+                cur.execute(
+                    "SELECT tenant_id, project, id::text, "
+                    "COALESCE(structured_plan, payload->'structured_plan')->'knowledge'->>'tenant_id', "
+                    "COALESCE(structured_plan, payload->'structured_plan')->'knowledge'->>'project_id', "
+                    "payload->>'close_window_end' FROM decisions WHERE id::text = ANY(%s) "
+                    "AND COALESCE(structured_plan, payload->'structured_plan')"
+                    "->'knowledge'->>'enabled' = 'true'",
+                    (unknown,),
+                )
+                for t, proj, did, pin_t, pin_p, end in cur.fetchall():
+                    if (_uuid_text(pin_t), _uuid_text(pin_p)) not in state.keys:
+                        continue
+                    if not _uuid_text(t) or _uuid_text(t) != _uuid_text(pin_t):
+                        continue
+                    try:
+                        closed_at = datetime.fromisoformat(end) if end else None
+                    except ValueError:
+                        closed_at = None
+                    missing.append((t, proj, did, closed_at))
+    except Exception:  # noqa: BLE001 - retro scheduling never breaks the scheduler
+        return set()
+    return retro_due_keys(rows, answers, job_rows, now, applied=applied, missing=missing)
+
+
 def close_dues(
     close_rows: Iterable[tuple[Any, ...]],
     *,
@@ -1390,6 +1578,12 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
         closed_sprints = set()
         finished_keys = set()
         sync_keys = set()
+        job_rows = []
+    # K-4: closed sprints whose retro is owed a visit (cohort projects only).
+    if closed_sprints:
+        sync_keys = set(sync_keys) | _retro_owed_keys(
+            job_rows, datetime.now(tz=UTC), closed_sprints
+        )
     cadence_by_project: dict[tuple[Any, str], int] = {}
     for tenant_id, project, _created_at, manifest_json in project_rows:
         raw0 = manifest_json if isinstance(manifest_json, dict) else json.loads(manifest_json)
