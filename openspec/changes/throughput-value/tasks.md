@@ -17,18 +17,25 @@ be rebuilt against this revision.
 - [ ] **2. Stage receipts (T-1b).** The additive `order_stage_receipts` table
   (new migration) and idempotent writes from the producers that already know
   each fact. No backfill. Low risk.
-- [ ] **3. Typed visit dispositions (T-2).** Durable visit receipt with causal
-  fingerprint before any paid attempt; the deterministic pre-model check for
-  unsupported orders; bounded retryable attempts; scoped hold matching;
-  question reconciliation without re-paying; job outcomes that are neither dead
-  nor delivered for held work; bounded typed preflight retries. Medium risk.
-- [ ] **4. Owner notice and handoff action (T-2).** One concise notice per hold
-  fingerprint; the `owner_action_handoff` as one durable HQ action, no repeated
-  email. Medium risk.
+- [ ] **3. Order identity, claim and typed states (T-2).** The frozen order
+  identity; one atomic active claim across execute, repair, corrective,
+  preflight and failover paid paths; durable idempotent state receipts; the
+  deterministic pre-model check; bounded retries (3 by default, 1h then 4h);
+  `uncertain` reconciliation without a second charge; scoped hold matching;
+  job outcomes that are neither dead nor delivered for held work. No change to
+  consent, budget checks, the lock or cadence. Medium risk.
+- [ ] **4. Owner action, prevention and email (T-2).** PREVENT → NUDGE →
+  EMAIL: owner-only work as one durable HQ action, with `owner_action_handoff`
+  projected into the same identity; distinct-incident counting and one
+  suggested native rule on that action; genuine-failure email, deduped, under
+  15 seconds to read. No repository setting is changed by the crew. Medium
+  risk.
 - [ ] **5. T-3.** Close-visit dedupe and eager refill. Own spec revision first.
 - [ ] **6. T-4 and T-5.** Dispatch through the claim seam with budget holds,
   then the 2-in-flight canary. Sidd's yes before implementation.
-- [ ] **7. Acceptance.** As in design.md.
+- [ ] **7. Acceptance.** As in design.md: a T-1 baseline, then two
+  consecutive comparable sprints with higher verified completion, and the twin
+  case.
 
 ## Negative fixtures every implementation PR keeps green
 
@@ -58,3 +65,49 @@ From Dot on #755 (T-2):
   does not hold this order;
 - a held-only execute pass is neither `dead` nor delivered, and an independent
   order in the same pass still runs.
+
+From Dot on #765 (release and chronology, T-1):
+
+- a failed, unhealthy or abandoned deploy of the merge SHA with a
+  `verified_at` gets no release credit;
+- a healthy deploy in the wrong environment, or of a claimed but unverified
+  descendant, is `unverified`;
+- a deploy that names the reviewed head instead of a squash merge's commit
+  does not join;
+- merged before approval is `invalid`; a green check on a later moved head
+  does not stand in for the original review;
+- the same deploy event observed twice writes one receipt, and a new status
+  writes a second;
+- a 10-minute failed attempt followed by a 1-hour backoff is 10 minutes
+  `attempt_failed` and 1 hour `retry_wait`;
+- a PR shared by two orders proves neither order's acceptance outcome.
+
+From Dot on #765 (identity and claim, T-2):
+
+- two concurrent visits, or a visit and its restart, for one order call the
+  fake provider exactly once; the other ends `duplicate`;
+- a stale claim after its lease is recovered, and an ambiguous PR write is
+  reconciled to the existing PR with no new paid attempt;
+- a new approved order revision is a new identity; a claim from another
+  generation does not hold;
+- the fourth attempt never starts: after 3 retryable attempts the order is
+  `held_owner`;
+- a provider outage is `machinery`, files no owner question and is requeued;
+- a mixed pass (one PR opened, one held, one machinery) records each, is not
+  dead, and a rerun does not repeat the opened PR;
+- a failed save of the terminal receipt or question leaves `uncertain`, never
+  delivered or held.
+
+From Dot on #765 and the owner on #751 (owner action):
+
+- twin a9cfe4c5, swept and restarted: zero paid calls, zero retries, zero
+  emails, one HQ action naming both branches, unrelated orders still run;
+- repair B's owner-only handoff revisited is the same single HQ action;
+- two distinct merged crew branches in two sprints with the setting read as
+  off add one suggestion; the same incident retried adds none;
+- an unknown or already-enabled setting, a protected branch or a fork branch
+  gives no prevention claim;
+- a dismissed suggestion creates no new nudge; resolution closes the receipt
+  once and a later real occurrence gets a new identity;
+- a genuine failure sends one email that leads with the action and sends no
+  second email for the same failure identity.

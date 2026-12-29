@@ -24,7 +24,8 @@ revision.
 
 ## What changes
 
-This change specifies only #751 items 1 and 2, which may run alongside the
+This change specifies only #751 items 1 and 2 (revision 2, after Dot's
+spec hold on #765, comment 8171027955), which may run alongside the
 company-knowledge work. Items 3 to 5 are named, and each needs its own gate.
 
 1. **T-1 Stage measurement (read-only).** One honest read of how long an
@@ -33,12 +34,22 @@ company-knowledge work. Items 3 to 5 are named, and each needs its own gate.
    receipts only. Unknown, censored, not applicable and invalid are kept
    distinct and counted; nothing missing is read as zero. Additive typed stage
    receipts from now on fill the stages no existing record proves.
-2. **T-2 Blocked, held and retryable, typed.** A visit that cannot produce a PR
-   ends in a typed, recorded disposition bound to its exact order and scope,
-   never a dead job and never a silent success. An unsupported order is
-   classified before any paid model call. A transient failure is retried a
-   bounded number of times. The owner gets one concise notice per hold, and
-   an owner-only handoff becomes one durable action in HQ, not repeated mail.
+2. **T-2 Blocked, held and retryable, typed.** Each order gets one frozen
+   identity and one atomic active claim before any paid work, on every
+   existing paid path. A visit ends in a typed state (PR opened, retryable,
+   held for the owner, owner action required, machinery, uncertain,
+   duplicate) on a durable, idempotent receipt; it is never a dead job and
+   never a silent success. Retries are bounded. An uncertain provider call or
+   PR write is reconciled before any new paid attempt, never paid twice.
+3. **Owner-only work: PREVENT → NUDGE → EMAIL.** Owner direction (Sidd,
+   Dec 28, #751): "Nudge the owner but don't send owner regular emails for
+   this." Owner-only work, such as the twin a9cfe4c5 branch cleanup, ends as a
+   recorded skip `owner_action_required` with zero paid calls and zero
+   retries, and becomes one durable HQ "Waiting on you" action naming the
+   exact items. Two distinct real incidents of the same chore add one
+   suggested native rule to that same action, for the owner to approve. Only
+   genuine failures are emailed, once, in a form that reads in under 15
+   seconds.
 
 ## What does not change
 
@@ -65,5 +76,14 @@ them.
 ## Risk
 
 T-1 is read-only plus additive receipts (low risk). T-2 changes how a blocked
-visit is recorded and notified, and adds a typed pre-model check (medium risk).
-Neither changes what is planned, approved, merged or closed.
+visit is recorded and notified, adds a per-order claim and a typed pre-model
+check (medium risk). Neither changes what is planned, approved, merged or
+closed, and no repository setting is ever changed by the crew.
+
+## Acceptance
+
+Measured improvement, not only the absence of dead jobs: two consecutive new
+sprints after T-2, on the same repo as a T-1 baseline with comparable window,
+capacity, owner authorization and risk, with no manual recovery and higher
+verified merged-and-released completion than the baseline. Without a
+comparable baseline the result is unverified, not a pass.

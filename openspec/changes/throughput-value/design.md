@@ -1,8 +1,11 @@
 # Design: Throughput + Value, items 1 and 2 (#751)
 
-Revision 1. Folds in Dot's red team of the frozen drafts #755 (comment
-8166566040) and #758 (comment 8166783306). Each probe there becomes a negative
-fixture here (see tasks.md).
+Revision 2. Revision 1 folded in Dot's red team of the frozen drafts #755
+(comment 8166566040) and #758 (comment 8166783306). This revision folds in
+Dot's spec hold on #765 (comment 8171027955), the owner's direction on #751
+(comments 8166475107 and 8168091774), and the PREVENT → NUDGE → EMAIL ladder
+(Muse, Tasklane, Dec 28 23:44Z) with Dot's incident-counting rule (23:56Z).
+Each probe becomes a fixture in tasks.md.
 
 ## T-1. Stage measurement (read-only)
 
@@ -11,68 +14,96 @@ fixture here (see tasks.md).
 A measurement row is never "one decision". The chain is:
 
 1. **Approved plan**: the sprint decision, its approved revision and its
-   tenant, project and generation.
+   tenant, project and generation, with the approval time.
 2. **Order**: one concrete task of that plan (`runs.subject.task_id`), with the
    revision of the order that was approved. A legacy decision with no task is
    its own explicit category, `taskless`, and is never mixed into order counts.
 3. **Attempt**: one engineer run for that order (run id, its `started_at` and
    each retry as its own event, never folded into the final state).
 4. **PR**: canonical repo, PR number and the head SHAs it carried, bound to the
-   attempt that opened it. A repair, a supersede or a carry-over is a linked
-   activity on the same order, counted as repair work and not as a new order.
+   attempt that opened it. A repair, a supersede or a carry-over is linked
+   activity on the same order, counted as repair work, not as a new order.
 5. **Merge**: the exact merge of that PR, proven by `merged_at`, the merge
-   commit SHA and the PR's repo and number together. Job or run success is not
-   merge proof.
-6. **Release**: a deploy or release record joined to the exact merge commit
-   SHA (or a descendant the deploy record names), never by PR number or by
-   project alone.
+   commit SHA and the PR's repo and number together. The reviewed head is a
+   separate field (`DeploymentReceipt.reviewed_head_sha`) and is never used in
+   place of the merge SHA. Job or run success is not merge proof.
+6. **Release**: see below.
 
-Every relation is joined on canonical tenant, project and repo as well as its
-own ids, so a reused PR number, another generation or another project's record
-can never join. Two decisions that share one PR are one PR and one merged
-outcome, attributed to each order they carry, never two merges.
+Every relation is joined on canonical tenant, project, generation and repo as
+well as its own ids, so a reused PR number, another generation or another
+project's record can never join. A PR shared by two orders is one PR and one
+merge. It is attributed to each order it carries for timing, and it never by
+itself proves either order's acceptance outcome (that is #750's contract).
+
+### Release
+
+An exact merge-SHA join is necessary and not enough. A stage is `released`
+only with an authoritative successful deployed-build receipt for the intended
+environment whose deployed commit is the merge SHA, or a descendant of it whose
+ancestry was independently verified (never a claimed descendant). The existing
+`DeploymentRecord.status` and `DeploymentReceipt` give the states:
+
+- `released`: a healthy deployed build of that commit in the intended
+  environment;
+- `unhealthy`, `failed`, `abandoned`: the deploy did not succeed; no release
+  credit, whatever `verified_at` says;
+- `pending`: still checking;
+- `unverified`: no receipt binds a build to this commit, the environment is
+  not the intended one, or the ancestry is unproven.
+
+The provider's deploy time is the release time. The time we observed it and
+the time health was verified are kept separately and never substituted.
+
+### Chronology
+
+The full chain is approval → queue → claim → preflight → PR opened →
+review and CI → merge → deploy. A chain whose order is impossible (merged
+before approval, merged before opened, deployed before merge) is `invalid` and
+left out of every statistic. Review and CI are taken for the head that was
+merged: a green check on a later moved head does not stand in for the original
+review.
 
 ### Receipts and time
 
 - A stage time comes only from an authoritative source timestamp: GitHub's
   `created_at` and `merged_at` for a PR, the job table's enqueue, claim and
-  finish times, the engineer run's typed attempt events, the deploy record's
-  own time. A time the system merely observed (a mirror pass, a sync, "now")
-  is labelled `observed_at` and is never used as an event time.
+  finish times, the engineer run's typed attempt events, the provider's deploy
+  time. A time the system merely observed (a mirror pass, a sync, "now") is
+  labelled `observed_at` and is never used as an event time.
 - Events are read by structured kind, status and reference. Free text is never
   parsed as authority (a failed event that mentions a URL is not "opened").
-- Where no existing record proves a stage, T-1b adds typed **stage receipts**
-  going forward, in one new table (see below), written by the producers that
-  already know the fact: claimed, preflight started and finished, PR opened
-  (with GitHub's time), review state changes, owner hold started and ended,
-  provider retry. Old history is not backfilled with invented times.
+- Where no existing record proves a stage, T-1b adds typed stage receipts going
+  forward (see below). Old history is not backfilled with invented times.
+- An unknown end never yields an elapsed time.
 
 ### Intervals
 
-A span is computed only inside one chain (same order, attempt and PR). Time is
-split into disjoint classes, in this precedence where intervals overlap:
+A span is computed only inside one chain. Time is split into disjoint classes,
+in this precedence where intervals overlap:
 
-1. **owner_held**: waiting on the owner (a question, a hold, an owner-only
-   handoff);
-2. **failed**: from a failure to the next attempt;
-3. **active**: machine work with a typed start and stop (preflight, the
-   engineer's model call where its usage record gives both ends);
-4. **waiting**: queued or between stages, on the machine side;
-5. **pending**: not finished as of the read.
+1. **owner_held**: waiting on the owner (a question, a hold, an owner action);
+2. **attempt_failed**: the duration of an attempt that ended in failure, from
+   its start to its failure;
+3. **retry_wait**: from a failure to the next attempt (backoff or requeue);
+4. **active**: machine work with a typed start and stop (preflight, a model
+   call whose usage record gives both ends, a repair attempt);
+5. **waiting**: queued or between stages, on the machine side;
+6. **pending**: not finished as of the read.
 
-No interval is counted twice. A wall-clock span is never reported as active
-model or build time.
+No interval is counted twice, and the classes of one chain sum to its measured
+span. Repair work and queued work keep their own classes; a failed attempt does
+not swallow them. A wall-clock span is never reported as active model or build
+time.
 
 ### Missing, censored and invalid
 
 Each stage value is one of: a measured duration, `unknown` (a source is
 absent), `not_applicable` (the stage does not exist for this order, such as no
 deploy for a docs change), `censored` (not finished as of the read), or
-`invalid` (impossible chronology, such as merged before opened). Counts of each
-are reported. Missing is never zero. Medians and p90 are computed only over
-the cohort where that stage is measured, and each statistic states its cohort
-size; abandoned, rejected and withdrawn orders are reported separately so the
-survivors are not read as the whole.
+`invalid` (impossible chronology). Counts of each are reported. Missing is
+never zero. Medians and p90 are computed only over the cohort where that stage
+is measured, and each statistic states its cohort. Abandoned, rejected and
+withdrawn orders are reported separately.
 
 ### The read
 
@@ -86,96 +117,169 @@ survivors are not read as the whole.
 
 ### Stage receipts table (T-1b)
 
-`order_stage_receipts`, additive: tenant, project, generation, decision id,
-order id and revision, attempt id, repo, PR number, head SHA, stage kind,
-status, source time, observed time, source (enum), reference, and an
-idempotency key (unique), so a retried producer writes the same receipt once.
-Tenant RLS as every tenant table. A producer that cannot write its receipt
-carries on; the stage reads `unknown`.
+`order_stage_receipts`, additive: tenant, project, generation, decision id and
+approved revision, order id and revision, attempt id, repo, PR number, head SHA,
+merge SHA, environment, stage kind, status, source time, observed time, source
+(enum), reference, and an idempotency key. The key is the event's own identity
+(kind, reference, status and source time), so a repeated observation of the
+same event writes once, while a genuinely new status or a new retry is a new
+receipt. Tenant RLS as every tenant table. A producer that cannot write its
+receipt carries on; the stage reads `unknown`.
 
 ## T-2. Blocked, held and retryable, typed
 
-### Dispositions
+### Order identity and the admission claim
 
-Every engineer visit for an order ends in exactly one typed disposition,
-recorded on a durable visit receipt bound to an immutable **causal
-fingerprint**: tenant, project, repo, decision id, approved revision, order id
-and order revision, plus the reason class.
+The **order identity** is frozen before admission: canonical tenant, project,
+generation, repo, decision id, approved plan revision, order id and order
+revision. The disposition, its reason and the attempt id are separate fields,
+never part of the identity, so learning a reason after an attempt never changes
+which order it was.
 
-- `delivered`: a PR exists for the order.
-- `held_owner`: the order needs the owner (an answer, a permission, an
-  owner-only action). Unblocked only by that owner action or a replan.
-- `unsupported`: the order is not code the engineer can turn into a PR (for
-  example a branch deletion). This is decided by a deterministic check of the
-  order *before* any paid model call, never inferred from model output. The
-  order goes to the owner as an action, or is split into a valid PR task under
-  the existing approval rules. Nothing destructive is done automatically.
+Admission takes one **atomic active claim** on that identity: the same
+claim-and-fence pattern as the K-2 refresh receipts (epoch only grows, a lease,
+the current-claim check before each paid step). Only the claim holder may start
+paid work for the order, on every existing paid path: execute, repair, the
+corrective retry, preflight retries and provider failover. A second visit,
+concurrent or after a restart, sees the claim and ends `duplicate` with no paid
+call. This adds no concurrency: it is the existing tenant lock plus a per-order
+fence.
+
+### States
+
+```
+admitted ─► attempting ─► pr_opened                  (terminal for T-2)
+                     ├──► retryable ──(backoff)──► attempting
+                     ├──► held_owner                 (terminal until reopened)
+                     ├──► owner_action_required      (terminal until resolved)
+                     ├──► machinery ──(recovered)──► admitted
+                     └──► uncertain ──(reconciled)─► one of the above
+```
+
+- `pr_opened`: a PR exists for the order. It means crew-ready, not merged,
+  released or a fulfilled sprint unit; those are T-1's merge and release
+  stages and #750's outcome.
+- `retryable`: possibly transient model output or tool failure. One output
+  with no allowed changes is `retryable`, never terminal. At most **3**
+  attempts per order identity (configurable, default 3), with 1-hour then
+  4-hour backoff, then `held_owner` with the reason.
+- `held_owner`: the owner's judgment or answer is needed. Reopened only by
+  that answer or by a new approved plan or order revision (a new identity).
+- `owner_action_required`: work only the owner can do, which a PR cannot (see
+  below). Decided by a deterministic check of the order before any paid call,
+  never from model output. Zero paid calls, zero retries.
 - `machinery`: something on our side stopped it (store, provider, checkout).
-  It is requeued automatically when the machinery recovers, not retried in a
-  tight loop.
-- `retryable`: possibly transient model output or tool failure (for example no
-  allowed files in one output). At most N attempts per fingerprint with
-  backoff, then `held_owner` with the reason.
-- `duplicate`: another visit already holds or delivered this fingerprint.
+  It never needs the owner. It is requeued when the machinery recovers.
+- `uncertain`: a provider call or PR write may have happened but its result
+  was not recorded. Before any new paid attempt, the order is reconciled
+  against the provider and GitHub (an open PR on the order's branch, the
+  run's recorded call). Reconciliation never pays again.
 
-`no_allowed_changes` from one model output is `retryable`, never `unsupported`.
+Every transition is a durable, idempotent receipt. A terminal receipt is
+written once. An independent hold (another path's `owner_must_merge`, a
+handoff) is never overwritten.
 
-### Durable before paid
+### Durable before paid, and store failures
 
-- The visit receipt is written before a paid attempt. If it cannot be written,
-  no paid attempt starts, the visit is `machinery`, and the operator is told
-  once with the reason. A store outage never silently drops the dedupe.
-- A stored hold is honored only when its fingerprint matches the order being
+- If the claim or the visit receipt cannot be written, no paid attempt starts
+  and the visit is `machinery`. The operator is alerted once per outage where
+  that alert can be stored durably; during a store outage the alert is
+  best-effort and says so, never claiming exactly-once.
+- If the terminal receipt, the question or the HQ action cannot be saved, the
+  order stays `uncertain` and is reconciled next visit without a second
+  charge. It is never reported as delivered or held on a record that does not
+  exist.
+- A stored hold is honored only when its identity matches the order being
   visited, after the manifest and identity are resolved. A record from another
-  tenant, project, repo or revision is `unverified`, reconciled, and never
-  treated as this order's hold.
-- If the run is recorded but the owner question or notice could not be, the
-  question is reconciled on its own on the next visit, without paying the
-  engineer again, and the visit reads `held_owner (notice pending)` until the
-  notice exists. One question per fingerprint, across restarts.
+  tenant, project, generation, repo or revision is `unverified` and reconciled.
 
 ### Jobs
 
-- An execute job whose visits all ended `held_owner`, `unsupported` or
+- An execute job whose visits ended `held_owner`, `owner_action_required` or
   `duplicate` finishes as a recorded terminal visit with those counts. It is
-  not `dead`, and it is not counted as delivered. Independent orders and
-  projects in the same pass are not blocked by it.
+  not `dead` and not counted as delivered. Completed work is never rerun, and
+  independent orders and projects in the same pass still run.
 - `machinery` defers the job with a reason instead of failing it.
-- Preflight retries are bounded and typed the same way: an indefinite retry of
-  a non-transient failure becomes `held_owner` with the reason.
+- An `owner_action_required` order ends its job immediately as a recorded skip
+  with reason `owner_action_required`.
 
-### Owner notice (email format)
+### Owner-only work: PREVENT → NUDGE → EMAIL
 
-One notice per hold fingerprint, and never repeated for the same one:
+Owner direction (Sidd, Dec 28, #751): "Nudge the owner but don't send owner
+regular emails for this." The ladder:
 
-- **What to do**: the one action, in a line;
-- **Why**: the cause, in a sentence;
-- **What it unblocks**: the order and its sprint;
-- a link to the order in HQ.
+1. **NUDGE (owner action).** Owner judgment, permission and one-off chores
+   become **one durable HQ action** in the owner's "Waiting on you" list,
+   naming the exact items (for twin a9cfe4c5, both branch names) and the one
+   action. No dead-job email, no routine email and no new recurring digest
+   email for it. The action waits until the owner does it, answers it or
+   dismisses it. A permission the crew lacks is one explicit, scoped ask in the
+   same form.
+   - The existing `owner_action_handoff` (repair B) projects into this same
+     action identity: run, PR, head and question. Repeated questions or
+     attempts never create a second action. Owner action pending is neither
+     fulfilled nor a failure.
+   - On resolution (done, answered, dismissed) the action's receipt closes
+     once. A later genuine occurrence gets a new identity.
+2. **PREVENT (a suggested platform rule).** Two **distinct** verified
+   incidents of the same chore suggest a native rule that would make it
+   disappear. Distinct means a different immutable work identity, keyed by
+   tenant, project, repo, action class and the work's own identity (for
+   example the branch name and head); a retry, restart or repeat of the same
+   incident is not distinct. The suggestion is added to the **same** HQ
+   action, never a new nudge, with the evidence, the setting's current state
+   and scope, and the tradeoff. A repository-wide setting is the owner's to
+   approve and is never changed by the crew.
+   - For twin: GitHub's "Automatically delete head branches" removes future
+     merged PR head branches only. It does not clean existing stale, unmerged
+     or protected branches, follows the head repo for forks, and needs write
+     access. It is suggested only after reading the setting and the branches;
+     an unknown or already-enabled setting, or an ineligible branch, gives no
+     prevention claim.
+   - A suggestion counts as delivered only once the owner answers it. A
+     dismissed or ignored suggestion never creates another nudge; changed
+     facts supersede it in place.
+3. **EMAIL (genuine failures only).** Only a failure that needs the owner's
+   attention gets an email, deduped per failure identity. The email reads in
+   under 15 seconds: one sentence on what was attempted, why it cannot go on
+   and the one action that unblocks it, the project and decision in plain
+   words, and a link to HQ. Empty "unavailable" lines are dropped; the full
+   diagnostics stay in HQ for operators.
 
-No diagnostic dump. The technical detail stays on the visit receipt for
-operators.
+### The deterministic pre-model check
 
-### Owner-only handoffs (`owner_action_handoff`)
-
-An owner-only handoff (from the repair B recovery path) becomes one durable HQ
-action, keyed by run, PR, head and question. It shows in HQ until it is cleared
-(the head moves, the owner acts, or it is resolved). It gets at most one
-notice, in the format above, plus its line in the existing digest. It never
-causes repeated email.
+Before any paid call, the order is checked against a fixed list of action
+classes a PR cannot perform (deleting or renaming branches, changing
+repository settings, rotating secrets, inviting people, anything outside the
+repository's tree). A match is `owner_action_required`. The list only grows by
+spec revision. Nothing in the list is ever done automatically.
 
 ## Failure behavior
 
 - An unreadable source is `unknown`, never zero.
 - A receipt write that fails leaves the stage `unknown`; it never blocks work.
-- A visit store that fails stops paid work for that order and says so once.
+- A claim or visit store that fails stops paid work for that order and says so.
 - Hard stops stay where they are: spend, tenant isolation and destructive
   actions.
 
 ## Acceptance (separate from spec green)
 
-On one disposable repo: stage wait, active time, rework, spend per verified
-unit and owner touches are read for one sprint, with every unknown counted.
-Then two consecutive sprints run with no manual recovery, no dead execute job
-for a held or unsupported order, and no repeated owner email for one hold.
-T-3 to T-5 are judged against that baseline.
+Acceptance measures improvement, not only the absence of dead jobs.
+
+1. **Baseline.** On one disposable repo, T-1 reads one sprint before T-2: queue
+   wait, active time, retry wait, owner-held time, rework, owner touches,
+   spend per verified unit (from the authoritative cost ledger) and exact
+   merged and released outcomes, with every unknown counted.
+2. **Comparison.** Two consecutive new sprints after T-2, on the same repo with
+   comparable window, capacity, owner authorization and risk, run with no
+   manual recovery. They pass only with higher meaningful completion than the
+   baseline (verified merged and released orders, not PR count), no dead
+   execute job for held or owner-only work, and no repeated owner email for one
+   item. Without a comparable baseline the result is reported as unverified,
+   not as a pass.
+3. **Twin.** The twin a9cfe4c5 case produces zero emails, one HQ action listing
+   both branches, zero paid calls and zero retries, while unrelated approved
+   orders continue.
+
+T-3 to T-5 are judged against this measured evidence. No cadence, cost or
+concurrency is raised to manufacture a pass.
