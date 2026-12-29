@@ -301,6 +301,8 @@ class PostgresRefreshMixin:
         lease_seconds: int,
         now: datetime,
         requested_sha: str | None = None,
+        due_at: datetime | None = None,
+        overdue: bool = False,
     ) -> RefreshReceipt | None:
         probe = RefreshReceipt(
             tenant_id=tenant_id, project_id=project_id, generation=generation, reason=reason,
@@ -327,14 +329,17 @@ class PostgresRefreshMixin:
                     "epoch": int(row[0] if row else 0) + 1,
                     "lease_expires_at": now + timedelta(seconds=lease_seconds),
                     "requested_sha": requested_sha,
+                    "due_at": due_at,
+                    "overdue": overdue,
                 }
             )
             cur.execute(
                 "INSERT INTO project_intelligence_refresh_receipts (id, tenant_id, project_id, "
                 "generation, reason, epoch, outcome, requested_sha, started_at, "
-                "lease_expires_at) VALUES (%s, %s, %s, %s, %s, %s, 'in_flight', %s, %s, %s)",
+                "lease_expires_at, due_at, overdue) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'in_flight', %s, %s, %s, %s, %s)",
                 (claim.id, claim.tenant_id, claim.project_id, generation, reason, claim.epoch,
-                 requested_sha, now, claim.lease_expires_at),
+                 requested_sha, now, claim.lease_expires_at, due_at, overdue),
             )  # fmt: skip
             return claim
 

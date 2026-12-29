@@ -287,6 +287,42 @@ def _audit_gave_up(store: DecisionStore, manifest: Manifest) -> bool:
     return gave_up(newest)
 
 
+def _knowledge_for(manifest: Manifest, *, live: bool) -> dict[str, Any]:
+    """The planning keywords for company-knowledge K-3: none for a tenant
+    with no project in the knowledge cohort (nothing is resolved or read);
+    otherwise the pinned context (after a bounded inline refresh on live
+    runs), its state, the refresh's disposition and the check run just
+    before the context is shown. Never raises."""
+    try:
+        from minions.intelligence.cohort import enabled_projects
+
+        tenant = str(manifest.tenant_id or "")
+        if not tenant or not enabled_projects(tenant):
+            return {}
+        from minions.intelligence.live import resolve_canonical
+        from minions.intelligence.planning import (
+            KnowledgeContext,
+            pin_for_planning,
+            presentation_check,
+        )
+
+        pin = pin_for_planning(manifest, live=live)
+    except Exception:  # noqa: BLE001 - knowledge never blocks planning
+        return {}
+    if pin.state == "disabled":
+        return {}
+
+    def check(ctx: KnowledgeContext) -> str | None:
+        return presentation_check(ctx, manifest, resolve=lambda: resolve_canonical(manifest)[0])
+
+    return {
+        "knowledge": pin.context,
+        "knowledge_state": pin.state,
+        "knowledge_check": check,
+        "knowledge_refresh": pin.refresh,
+    }
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -708,6 +744,11 @@ def run_weekly_planning(
                     tenant_id=manifest.tenant_id,
                     fulfillments_for=_fulfillments_for,
                 )
+            # company-knowledge K-3 (shadow): a cohort project's plan reads its
+            # pinned baseline; every other project plans exactly as before
+            # (no keyword is passed, so injected planners are unaffected).
+            knowledge_kw = _knowledge_for(manifest, live=not dry_run)
+            first_draft: dict[str, Any] = {"grounded_first_draft": True} if repo_grounded else {}
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -721,7 +762,8 @@ def run_weekly_planning(
                         ),
                         ref_lookup=_ref_lookup(gh),
                         max_items=launch.max_plan_items if launch is not None else None,
-                        **({"grounded_first_draft": True} if repo_grounded else {}),
+                        **first_draft,
+                        **knowledge_kw,
                         exempt_small=launch is not None
                         and manifest.stage == "fresh"
                         and not repo_grounded,
