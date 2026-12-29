@@ -102,7 +102,8 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   // displayed total. The #166 counts-against-the-limit semantics live in
   // the Python budget guard, not in this display join.
   assert.equal(summary.lifetime_usd, 0.05);
-  assert.equal(summary.unattributed_usd, 0.03);
+  // Raw signed remainder; cents are the display's policy (#784).
+  assert.ok(Math.abs(summary.unattributed_usd - 0.03) < 1e-9);
   // #772: the same one statement also says what the ledger proves.
   assert.equal(summary.ledger.status, "recorded");
   assert.equal(summary.ledger.effective_rows, 3);
