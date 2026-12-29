@@ -76,6 +76,18 @@ def _merge_settings(consent: bool = True) -> Any:
     )
 
 
+def _settled(q: QuestionRecord, kw: dict[str, Any]) -> QuestionRecord:
+    """Repair B round 2: a settled question carries the approval revision
+    captured at settle time, as the real answer and decide paths do."""
+    from minions.questions.view import snapshot_facts
+
+    if q.status in (QuestionStatus.ANSWERED, QuestionStatus.DECIDED) and (
+        "approval_revision" not in kw
+    ):
+        q.approval_revision = snapshot_facts(q)
+    return q
+
+
 def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
     fields: dict[str, Any] = {
         "project": "wordtally",
@@ -86,7 +98,7 @@ def _question(status: QuestionStatus, **kw: Any) -> QuestionRecord:
         "status": status,
     }
     fields.update(kw)
-    return QuestionRecord(**fields)
+    return _settled(QuestionRecord(**fields), kw)
 
 
 def _merge_question(**kw: Any) -> QuestionRecord:

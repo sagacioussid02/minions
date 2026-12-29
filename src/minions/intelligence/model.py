@@ -98,7 +98,41 @@ class Current(Scoped):
     updated_at: datetime | None = None
 
 
+RefreshOutcome = Literal["in_flight", "written", "unchanged", "superseded", "skipped", "failed"]
+FINAL_OUTCOMES: tuple[str, ...] = ("written", "unchanged", "superseded", "skipped", "failed")
+
+
+class RefreshReceipt(Scoped):
+    """One refresh attempt (company-knowledge K-2), its claim and its result.
+
+    The attempt id is the receipt id. ``epoch`` only grows per scope: a claim
+    holds while its epoch is the scope's highest and its lease is unexpired.
+    The message is always redacted and bounded before it is stored."""
+
+    id: str = Field(default_factory=lambda: str(uuid4()))
+    reason: str
+    epoch: int = Field(ge=1)
+    outcome: RefreshOutcome = "in_flight"
+    reason_code: str | None = None
+    message: str | None = None
+    requested_sha: str | None = None
+    observed_sha: str | None = None
+    fingerprint: str | None = None
+    roster_hash: str | None = None
+    direction_revision: str | None = None
+    baseline_id: str | None = None
+    version: int | None = None
+    started_at: datetime
+    lease_expires_at: datetime
+    finished_at: datetime | None = None
+    due_at: datetime | None = None
+    overdue: bool = False
+
+
 __all__ = [
+    "FINAL_OUTCOMES",
+    "RefreshOutcome",
+    "RefreshReceipt",
     "Baseline",
     "Classification",
     "Current",

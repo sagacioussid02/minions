@@ -61,7 +61,7 @@ test("recurring checks collapse to one row per kind and project, at the soonest 
   assert.equal(checks.length, 3);
   const demo = checks.find((c) => c.id === "check:site_sentry:demo");
   assert.equal(demo.at, at(0.1));
-  assert.equal(demo.every, "every 10 minutes");
+  assert.equal(demo.every, "every 10 minutes when monitoring; discovery every 6 hours otherwise");
 });
 
 test("a pending job well past its time is overdue and says how late", () => {
@@ -95,6 +95,26 @@ test("a question the sweep asked has a real deadline and a reminder", () => {
   assert.ok(titles.includes("Reminder about: Which auth provider?"));
   assert.ok(r.items.every((i) => i.who === "owner"));
   assert.equal(r.items.find((i) => i.id === "nudge:q1:0").at, at(22)); // asked 2h ago + 24h
+});
+
+test("question deadlines and reminders point to the actual owner inbox", () => {
+  for (const founder of [false, true]) {
+    const r = build({ founder, questions: [q()] });
+    const href = founder ? "/admin#questions" : "/hq/decisions#questions";
+    assert.equal(r.items.find((i) => i.id === "question:q1").href, href);
+    assert.equal(r.items.find((i) => i.id === "nudge:q1:0").href, href);
+  }
+});
+
+test("the site check description distinguishes monitoring and discovery", () => {
+  const r = build({ jobs: [{ kind: "site_sentry", project: "demo", run_at: at(5), status: "pending" }] });
+  const check = r.items[0];
+  assert.equal(check.at, at(5));
+  assert.equal(check.href, "/hq/sentry");
+  assert.equal(check.every, "every 10 minutes when monitoring; discovery every 6 hours otherwise");
+  const scheduler = fs.readFileSync(path.join(__dirname, "../../src/minions/scheduled/scheduler.py"), "utf8");
+  assert.match(scheduler, /SENTRY_PROBE_INTERVAL = timedelta\(minutes=10\)/);
+  assert.match(scheduler, /SENTRY_DISCOVER_INTERVAL = timedelta\(hours=6\)/);
 });
 
 test("a high-risk question closes instead of being decided", () => {

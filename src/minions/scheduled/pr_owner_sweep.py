@@ -32,7 +32,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -330,6 +330,26 @@ def _process_one(
             record.ci_conclusion = ci_conclusion
             record.ci_last_checked_at = datetime.now(tz=UTC)
 
+            # Round 4/5 (Dot): an owner-only handoff (a close left to the
+            # owner, or a PR the crew could not get a usable answer on)
+            # stands until the PR moves: nothing is asked again meanwhile,
+            # and no conflict work mutates the branch (round 5).
+            from minions.crews.engineer_runs_store import owner_handoff_state
+
+            if record.owner_action_handoff:
+                handoff = owner_handoff_state(record, _observed_head(github, record))
+                with suppress(Exception):
+                    engineer_runs_store.update(record)
+                if handoff == "active":
+                    return OwnerSweepOutcome(
+                        decision_id=record.decision_id,
+                        project=record.project,
+                        pr_url=record.pr_url,
+                        status="skipped",
+                        reason=str(record.owner_action_handoff.get("reason") or "left to you"),
+                        reason_code=AWAITING_OPERATOR,
+                    )
+
             # A conflict is handled even after an escalation: keeping the
             # branch mergeable is useful whatever the owner decides.
             if failure == "merge_conflict":
@@ -347,6 +367,23 @@ def _process_one(
                     branch_updater=branch_updater,
                 )
 
+            # Repair B round 3 (Dot): an escalation whose question was
+            # denied by the ruling pass (out of scope, stale, unpinned) can
+            # never be answered into an action. Clear only the escalation's
+            # own fields, once, so this sweep can file a fresh, pinned
+            # question; holds, leases and counters stay as they are.
+            # Round 4: the one shared, bounded recovery helper (the hosted
+            # repair queue uses the same one).
+            from minions.crews.engineer_runs_store import (
+                owner_handoff_state,
+                recover_denied_escalation,
+            )
+
+            if record.escalated_question_id is not None and (
+                recover_denied_escalation(record) != "none"
+            ):
+                with suppress(Exception):
+                    engineer_runs_store.update(record)
             # Already escalated to the operator — stay quiet until they answer.
             if record.escalated_question_id is not None:
                 return OwnerSweepOutcome(
@@ -390,6 +427,9 @@ def _process_one(
                 )
                 if not dry_run:
                     record.escalated_question_id = question_id
+                    # Repair B round 3 (Dot): pin the head this escalation
+                    # was asked about, with the fresh question.
+                    record.escalated_at_head = _observed_head(github, record)
                     # PR-A3b: stamp ONLY if this escalation creates the hold.
                     from minions.crews.engineer_runs_store import stamp_escalation_hold
 
@@ -553,6 +593,8 @@ def _process_one(
                     )
                     if not dry_run:
                         record.escalated_question_id = question_id
+                        # Repair B round 3: pin the observed head as well.
+                        record.escalated_at_head = _observed_head(github, record)
                         # PR-A3b: stamp ONLY if this escalation creates the hold.
                         from minions.crews.engineer_runs_store import stamp_escalation_hold
 
@@ -1004,3 +1046,22 @@ __all__ = [
     "OwnerSweepReport",
     "run_pr_owner_sweep",
 ]
+
+
+def _observed_head(github: Any, record: Any) -> str | None:
+    """The PR's current head as read now, or None when unreadable."""
+    if github is None or getattr(record, "pr_number", None) is None:
+        return None
+    try:
+        return getattr(github.get_pull_request(record.pr_number), "head_sha", None) or None
+    except Exception:  # noqa: BLE001 - an unreadable head pins nothing
+        return None
+
+
+def _escalation_denied(record: Any) -> bool:
+    """Whether the ruling pass denied this escalation's question."""
+    qid = str(getattr(record, "escalated_question_id", "") or "")
+    return any(
+        str(r.question_id) == qid and r.result == "denied"
+        for r in getattr(record, "ruling_receipts", []) or []
+    )

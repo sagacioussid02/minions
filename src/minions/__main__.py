@@ -147,6 +147,123 @@ direction_app = typer.Typer(
     help="Project direction: baselines, what changed, and the crew's direction.",
 )
 app.add_typer(direction_app, name="direction")
+intelligence_app = typer.Typer(
+    no_args_is_help=True,
+    help="Company knowledge: refresh a project's knowledge baseline and show its receipts.",
+)
+app.add_typer(intelligence_app, name="intelligence")
+throughput_app = typer.Typer(
+    no_args_is_help=True,
+    help="Throughput and value: read-only stage measurement (#751 T-1).",
+)
+app.add_typer(throughput_app, name="throughput")
+
+
+@throughput_app.command("stages")
+def throughput_stages(
+    tenant: Annotated[
+        str | None, typer.Option("--tenant", help="Tenant id (required unless --all-tenants).")
+    ] = None,
+    project: Annotated[str | None, typer.Option("--project", help="One project.")] = None,
+    days: Annotated[int, typer.Option("--days", help="Plans created in the last N days.")] = 14,
+    all_tenants: Annotated[
+        bool, typer.Option("--all-tenants", help="Operator-only read across tenants.")
+    ] = False,
+    as_json: Annotated[
+        bool, typer.Option("--json", help="The whole report, with per-order chains, as JSON.")
+    ] = False,
+) -> None:
+    """How long approved orders take to merge and release, from authoritative
+    times only (one snapshot, read-only). Unknown, censored, not applicable
+    and invalid are counted, never read as zero."""
+    import json as _json
+
+    from minions.throughput.load import read as read_stages
+    from minions.throughput.stages import render, to_json
+
+    if not tenant and not all_tenants:
+        typer.echo("Pass --tenant <id>, or --all-tenants for the operator-only read.", err=True)
+        raise typer.Exit(code=2)
+    if tenant and all_tenants:
+        typer.echo("Pass either --tenant or --all-tenants, not both.", err=True)
+        raise typer.Exit(code=2)
+    report = read_stages(tenant=tenant, project=project, days=days)
+    if as_json:
+        typer.echo(_json.dumps(to_json(report), default=str, indent=2))
+        return
+    for line in render(report):
+        typer.echo(line)
+
+
+def _intelligence_manifest(project: str, tenant: str | None) -> Any:
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    return m
+
+
+@intelligence_app.command("refresh")
+def intelligence_refresh(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Refresh one project's knowledge baseline (company-knowledge K-2).
+
+    Dry run by default: it reads and reports what it would write, and writes
+    nothing (no claim, no version, no receipt). Calls no model."""
+    from minions.intelligence.live import refresh_project
+
+    m = _intelligence_manifest(project, tenant)
+    result = refresh_project(m, reason="manual", dry_run=dry_run)
+    prefix = "dry run: " if dry_run else ""
+    typer.echo(f"{prefix}{project}: {result.summary()}")
+
+
+@intelligence_app.command("show")
+def intelligence_show(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    limit: int = typer.Option(10, help="How many recent refresh receipts to show."),
+) -> None:
+    """The project's current baseline and its recent refresh receipts."""
+    from minions.db.connection import tenant_scope
+    from minions.intelligence.cohort import enabled
+    from minions.intelligence.live import resolve_ref
+    from minions.intelligence.store_factory import make_intelligence_store
+
+    m = _intelligence_manifest(project, tenant)
+    ref, why = resolve_ref(m)
+    if ref is None:
+        typer.echo(f"{project}: identity unknown ({why}); nothing to show")
+        return
+    on, off_why = enabled(ref.tenant_id, ref.project_id)
+    typer.echo(f"{project}: {'enabled' if on else 'not enabled (' + off_why + ')'}")
+    with tenant_scope(ref.tenant_id):
+        st: Any = make_intelligence_store()
+        cur = st.current(ref.tenant_id, ref.project_id, ref.generation)
+        typer.echo(
+            f"current baseline: v{cur.version} ({cur.baseline_id})"
+            if cur
+            else "no current baseline"
+        )
+        if not hasattr(st, "refresh_receipts"):
+            return
+        try:
+            rows = st.refresh_receipts(ref.tenant_id, ref.project_id, ref.generation)
+        except Exception as e:  # noqa: BLE001 - e.g. the receipts table is not applied yet
+            typer.echo(f"refresh receipts could not be read ({type(e).__name__})")
+            return
+        for r in rows[-limit:]:
+            sha = (r.observed_sha or "")[:12] or "-"
+            code = f" {r.reason_code}" if r.reason_code else ""
+            typer.echo(f"  {r.started_at:%Y-%m-%d %H:%M} {r.reason}: {r.outcome}{code} sha {sha}")
 
 
 @app.callback()
@@ -2997,6 +3114,22 @@ def worker(
             visit=str(job.payload.get("visit") or "end"),
         )
 
+    def _has_pending_proposal(tenant_id: UUID) -> bool:
+        """Whether the tenant has a pending sprint proposal now (#389)."""
+        from minions.scheduled.proposal_lifecycle import is_sprint_proposal
+
+        tenant = str(tenant_id)
+        return any(
+            d.tenant_id == tenant and is_sprint_proposal(d)
+            for d in _store().list_by_status(DecisionStatus.PENDING)
+        )
+
+    def _knowledge_catch_up(tenant_id: UUID) -> str:
+        """company-knowledge K-2 task 2: the refresh-only catch-up visit."""
+        from minions.intelligence.live import catch_up_tenant
+
+        return catch_up_tenant(str(tenant_id))
+
     def _proposal_check(tenant_id: UUID) -> str:
         """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
         from datetime import UTC, datetime
@@ -3216,7 +3349,13 @@ def worker(
             engineer_runs_store=runs,
             open_github=lambda m: _open_github_client(m, required=False),
             settings_for=_ruling_settings,
+            notifier=_notifier(),
         )
+        # Repair B round 4 (Dot): every ruling outcome is shown with its
+        # reason, so a handoff to the owner (for example a close left to
+        # them) is visible in the job, not only counted.
+        for ro in rulings:
+            typer.echo(f"ruling {ro.project} #{ro.pr_number}: {ro.status} ({ro.reason})")
         repairs = queue_tenant_repairs(
             tenant_id=tenant,
             records=runs.list_all(),
@@ -3228,6 +3367,9 @@ def worker(
             questions_store=make_question_store(QUESTIONS_PATH),
             notifier=_notifier(),
         )
+        for rp in repairs:
+            if rp.status == "parked":
+                typer.echo(f"repair {rp.project} #{rp.pr_number}: parked ({rp.reason})")
         repair_counts = {
             k: sum(1 for o in repairs if o.status == k)
             for k in ("dispatched", "leased", "escalated", "parked")
@@ -3645,7 +3787,11 @@ def worker(
             tenant_projects=_execute_projects, execute=_execute, lock=tenant_execute_lock
         ),
         JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(
+            check=_proposal_check,
+            has_pending=_has_pending_proposal,
+            catch_up=_knowledge_catch_up,
+        ),
         JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
         JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
         JobKind.SITE_SENTRY: make_site_sentry_handler(

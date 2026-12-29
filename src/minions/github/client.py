@@ -13,6 +13,7 @@ the final decision.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -49,10 +50,19 @@ class GitHubClient:
         api_base: str = "https://api.github.com",
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
+        before_request: Callable[[], None] | None = None,
+        timeout_for: Callable[[], float] | None = None,
     ) -> None:
+        """``before_request`` and ``timeout_for`` are optional and unset for
+        every existing caller: the knowledge refresh (company-knowledge K-2)
+        uses them to check its fence before each HTTP request (pages and
+        follow-up reads included) and to clamp each request's timeout to the
+        time it has left."""
         if "/" not in repo or repo.count("/") != 1:
             raise ValueError(f"repo must be 'owner/name', got {repo!r}")
         self.repo = repo
+        self._before_request = before_request
+        self._timeout_for = timeout_for
         self.api_base = api_base.rstrip("/")
         headers = {
             "Authorization": f"Bearer {token}",
@@ -92,8 +102,13 @@ class GitHubClient:
         json: Any | None = None,
         params: Any | None = None,
     ) -> httpx.Response:
+        if self._before_request is not None:
+            self._before_request()  # may raise; nothing is sent then
+        extra: dict[str, Any] = {}
+        if self._timeout_for is not None:
+            extra["timeout"] = self._timeout_for()
         try:
-            response = self._client.request(method, path, json=json, params=params)
+            response = self._client.request(method, path, json=json, params=params, **extra)
         except httpx.RequestError as e:
             raise GitHubError(f"network error on {method} {path}: {e}") from e
         if response.status_code >= 400:
@@ -653,7 +668,9 @@ class GitHubClient:
         ]
 
     def list_commit_check_runs(self, sha: str) -> list[dict[str, Any]]:
-        """Check runs on a commit: name, status, conclusion, url."""
+        """Check runs on a commit: name, status, conclusion, url, and the run's
+        own ``head_sha`` (company-knowledge K-2: a run counts for a revision
+        only when its own head SHA is that revision)."""
         r = self._request(
             "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": 100}
         )
@@ -663,6 +680,7 @@ class GitHubClient:
                 "status": str(run.get("status") or ""),
                 "conclusion": str(run.get("conclusion") or ""),
                 "html_url": str(run.get("html_url") or run.get("details_url") or ""),
+                "head_sha": run.get("head_sha") or None,
             }
             for run in (r.json().get("check_runs") or [])
         ]
@@ -810,6 +828,25 @@ class GitHubClient:
         (use :meth:`get_file_sha`). Returns the resulting commit SHA.
         Refuses protected branches.
         """
+        return str(
+            self.update_file_commit(
+                branch=branch, path=path, content=content, message=message, sha=sha
+            )["sha"]
+        )
+
+    def update_file_commit(
+        self,
+        *,
+        branch: str,
+        path: str,
+        content: bytes | str,
+        message: str,
+        sha: str | None = None,
+    ) -> dict[str, Any]:
+        """:meth:`update_file`, returning the write's own commit receipt
+        (``sha``, ``parents``: list of parent SHAs, ``tree``) from the same
+        response, so a caller can prove the chain it wrote without a later
+        read (repair A round 5). Refuses protected branches."""
         self._check_not_protected(branch, operation="update_file")
         content_bytes = content.encode("utf-8") if isinstance(content, str) else content
         body: dict[str, Any] = {
@@ -820,7 +857,12 @@ class GitHubClient:
         if sha is not None:
             body["sha"] = sha
         r = self._request("PUT", f"/repos/{self.repo}/contents/{path}", json=body)
-        return r.json()["commit"]["sha"]
+        commit = r.json()["commit"]
+        return {
+            "sha": commit["sha"],
+            "parents": [p.get("sha") for p in commit.get("parents") or []],
+            "tree": (commit.get("tree") or {}).get("sha"),
+        }
 
     # ---- Pull requests ----
 

@@ -103,3 +103,24 @@ test("Home puts Coming up beside Activity on wide screens and first on small one
   assert.match(home, /const upcoming = await loadUpcoming\(/);
   assert.ok(!/loadUpcomingRituals/.test(home));
 });
+
+test("a standup countdown never announces next planning", () => {
+  const out = html({ items: [item({ title: "Standup", at: at(5) }), item({ id: "p", title: "Sprint planning", at: at(9) })], later: 0 });
+  assert.ok(!/Next planning/.test(out));
+  assert.match(out, /Next scheduled event/);
+  assert.match(out, /until Standup/);
+});
+
+test("an owner question deadline is labelled as a deadline, not a crew pass", () => {
+  const out = html({ items: [item({ kind: "deadline", who: "owner", title: "Answer before it closes", at: at(1) })], later: 0 });
+  assert.match(out, /Next deadline/);
+  assert.match(out, /until Answer before it closes/);
+});
+
+test("recurring checks do not hide the next scheduled event beyond the visible row cap", () => {
+  const checks = Array.from({ length: 8 }, (_, i) => item({ id: `check${i}`, kind: "check", title: "Review pass", at: at(i + 1) }));
+  const out = html({ items: [...checks, item({ id: "plan", title: "Sprint planning", at: at(10) })], later: 0 });
+  assert.match(out, /until Sprint planning/);
+  assert.equal((out.match(/data-upcoming-kind=/g) ?? []).length, 8);
+  assert.match(out, /1 more later/);
+});
