@@ -827,7 +827,6 @@ def test_acceptance_shape_held_pr_running_task_receipt_then_s2() -> None:
     )
 
 
-
 def test_typed_episode_projection_never_authorizes_legacy_release() -> None:
     d = decision(1)
     q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
