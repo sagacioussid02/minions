@@ -653,7 +653,9 @@ class GitHubClient:
         ]
 
     def list_commit_check_runs(self, sha: str) -> list[dict[str, Any]]:
-        """Check runs on a commit: name, status, conclusion, url."""
+        """Check runs on a commit: name, status, conclusion, url, and the run's
+        own ``head_sha`` (company-knowledge K-2: a run counts for a revision
+        only when its own head SHA is that revision)."""
         r = self._request(
             "GET", f"/repos/{self.repo}/commits/{sha}/check-runs", params={"per_page": 100}
         )
@@ -663,6 +665,7 @@ class GitHubClient:
                 "status": str(run.get("status") or ""),
                 "conclusion": str(run.get("conclusion") or ""),
                 "html_url": str(run.get("html_url") or run.get("details_url") or ""),
+                "head_sha": run.get("head_sha") or None,
             }
             for run in (r.json().get("check_runs") or [])
         ]

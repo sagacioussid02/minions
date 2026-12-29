@@ -1,0 +1,474 @@
+"""Company knowledge task 1 (cohort, switch and refresh core), spec #753 rev 3.
+
+The negative fixtures named in tasks.md for this task, against the JSON
+backend and fake sources (no network, no model).
+"""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from minions.intelligence import cohort
+from minions.intelligence.collect import GitHubInputs, GitSnapshot, OwnerInputs, collect_devops
+from minions.intelligence.fingerprint import evidence_fingerprint, roster_hash
+from minions.intelligence.model import Baseline
+from minions.intelligence.refresh import NoAccess, SourceInputs, refresh
+from minions.intelligence.store import IntegrityError, IntelligenceStore
+from minions.intelligence.versioning import DomainRead, FactDraft
+from minions.startup.identity import ProjectRef
+
+T = "11111111-1111-4111-8111-111111111111"
+P = "22222222-2222-4222-8222-222222222222"
+ON = {cohort.COHORT: f"{T}:{P}"}
+T0 = datetime(2026, 12, 29, 1, 0, tzinfo=UTC)
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> tuple[Path, str]:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "README.md").write_text("# Demo\n\nA demo project.\n")
+    (root / "app.py").write_text("print('hi')\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "init")
+    return root, _git(root, "rev-parse", "HEAD")
+
+
+class _Source:
+    def __init__(self, root: Path, sha: str, **kw: Any) -> None:
+        self.root, self.sha = root, sha
+        self.issues = kw.get("issues", [{"number": 3}])
+        self.roster = kw.get("roster", {"engineer": "engineer"})
+        self.direction = kw.get("direction", "d1:v1")
+        self.verdict = kw.get("verdict", "ok")
+        self.on_inputs = kw.get("on_inputs")
+        self.reads = 0
+
+    def head(self) -> str | None:
+        return self.sha
+
+    def inputs(self, sha: str) -> SourceInputs:
+        self.reads += 1
+        if self.on_inputs:
+            self.on_inputs()
+        return SourceInputs(
+            snapshot=GitSnapshot(self.root, sha),
+            github=GitHubInputs(
+                check_runs=[
+                    {"name": "ci", "status": "completed", "conclusion": "success", "head_sha": sha}
+                ],
+                deployments=[],
+                open_issues=self.issues,
+                open_prs=[],
+                revision="read-at-x",
+            ),  # fmt: skip
+            owner=OwnerInputs(goals=["ship"], roster=self.roster, revision=self.direction),
+            direction_revision=self.direction,
+            roster_digest=roster_hash(self.roster),
+        )
+
+    def reverify(self, sha: str, roster: str | None, direction: str | None) -> str:
+        return str(self.verdict)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = T0
+
+    def __call__(self) -> datetime:
+        self.t += timedelta(seconds=1)
+        return self.t
+
+
+def _ref(**kw: Any) -> ProjectRef:
+    return ProjectRef(tenant_id=T, project_id=P, name="demo", **kw)
+
+
+def _run(store: IntelligenceStore, src: Any, *, env: dict[str, str] | None = ON, **kw: Any) -> Any:
+    return refresh(
+        kw.pop("ref", _ref()),
+        reason="manual",
+        store=store,  # type: ignore[arg-type]
+        source_for=lambda _r: src,
+        recheck=kw.pop("recheck", lambda _c: None),
+        now=kw.pop("now", _Clock()),
+        env=env,
+        **kw,
+    )
+
+
+# ---- K-0 cohort and switch -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {cohort.COHORT: ""},
+        {cohort.COHORT: "not-a-key"},
+        {cohort.COHORT: f"{T}:{P},broken"},  # never partly applied
+        {cohort.COHORT: "*"},
+    ],
+)
+def test_unset_empty_or_malformed_cohort_enables_nothing(env: dict[str, str]) -> None:
+    assert cohort.enabled(T, P, env)[0] is False
+
+
+def test_the_kill_switch_stops_a_cohort_project() -> None:
+    assert cohort.enabled(T, P, ON)[0] is True
+    assert cohort.enabled(T, P, {**ON, cohort.SWITCH: "off"})[0] is False
+
+
+def test_a_malformed_switch_fails_closed_and_is_reported() -> None:
+    on, why = cohort.enabled(T, P, {**ON, cohort.SWITCH: "maybe"})
+    assert on is False and "treated as off" in why
+
+
+def test_a_disabled_project_reads_nothing(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    src = _Source(*repo)
+    out = _run(IntelligenceStore(tmp_path / "i.json"), src, env={})
+    assert (out.outcome, out.reason_code, src.reads) == ("skipped", "disabled", 0)
+
+
+# ---- the write path ------------------------------------------------------------------
+
+
+def test_a_refresh_writes_then_unchanged_content_writes_nothing(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    first = _run(store, _Source(*repo))
+    assert first.outcome == "written" and first.version == 1
+    again = _run(store, _Source(*repo))
+    assert again.outcome == "unchanged"
+    assert store.current(T, P, 1).version == 1  # type: ignore[union-attr]
+    outcomes = [r.outcome for r in store.refresh_receipts(T, P, 1)]
+    assert outcomes == ["written", "unchanged"]
+
+
+def test_two_refreshes_racing_one_is_in_flight(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="other",
+                        lease_seconds=900, now=T0 + timedelta(seconds=1))  # fmt: skip
+    src = _Source(*repo)
+    out = _run(store, src)
+    assert (out.outcome, out.reason_code, src.reads) == ("skipped", "in_flight", 0)
+
+
+def test_lease_expiry_takeover_fences_the_old_worker(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+
+    def takeover() -> None:
+        # The first worker's lease expires and a second claims a higher epoch.
+        store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="takeover",
+                            lease_seconds=900, now=T0 + timedelta(hours=2))  # fmt: skip
+
+    clock = _Clock()
+    src = _Source(*repo, on_inputs=takeover)
+    out = _run(store, src, now=clock, lease_seconds=60)
+    clock.t = T0 + timedelta(hours=2, seconds=5)
+    assert out.outcome == "superseded" and out.reason_code == "lease_lost"
+    assert store.current(T, P, 1) is None  # no newer baseline, and nothing committed
+
+
+def test_a_delayed_worker_never_regresses_a_newer_current(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    root, sha = repo
+
+    def newer() -> None:
+        b = Baseline(tenant_id=T, project_id=P, generation=1, version=1,
+                     input_fingerprint="newer", disposition="partial")  # fmt: skip
+        store.insert_version(b)
+        store.promote(b, expected_baseline_id=None)
+
+    out = _run(store, _Source(root, sha, on_inputs=newer))
+    assert out.outcome == "superseded" and out.reason_code == "newer_version"
+    assert store.current(T, P, 1).input_fingerprint == "newer"  # type: ignore[union-attr]
+
+
+def test_an_interrupted_unpromoted_version_never_blocks_the_next(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    orphan = Baseline(tenant_id=T, project_id=P, generation=1, version=1,
+                      input_fingerprint="orphan", disposition="partial")  # fmt: skip
+    store.insert_version(orphan)  # inserted, never promoted
+    out = _run(store, _Source(*repo))
+    assert out.outcome == "written" and out.version == 2
+
+
+def test_a_generation_bump_mid_refresh_fails_closed(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    out = _run(store, _Source(*repo), recheck=lambda _c: "generation_changed")
+    assert (out.outcome, out.reason_code) == ("failed", "generation_changed")
+    assert store.current(T, P, 1) is None
+
+
+@pytest.mark.parametrize(
+    ("verdict", "outcome", "code"),
+    [
+        ("no_access", "failed", "no_access"),  # grant revoked during collection
+        ("moved", "superseded", "source_moved"),  # head moved, no newer version
+        ("unavailable", "failed", "unverified"),  # re-read unavailable
+    ],
+)
+def test_the_source_is_reverified_before_commit(
+    tmp_path: Path, repo: tuple[Path, str], verdict: str, outcome: str, code: str
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    out = _run(store, _Source(*repo, verdict=verdict))
+    assert (out.outcome, out.reason_code) == (outcome, code)
+    assert store.current(T, P, 1) is None
+    assert store.refresh_receipts(T, P, 1)[-1].outcome == outcome
+
+
+def test_an_integrity_error_is_failed_not_a_lost_race(
+    tmp_path: Path, repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise IntegrityError("duplicate key value violates unique constraint")
+
+    monkeypatch.setattr(store, "commit_refresh", boom)
+    out = _run(store, _Source(*repo))
+    assert (out.outcome, out.reason_code) == ("failed", "storage")
+
+
+def test_a_token_in_an_exception_is_never_stored(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+
+    def leak() -> None:
+        raise RuntimeError("clone https://x-access-token:ghs_SECRETSECRETSECRET@github.com/o/r")
+
+    out = _run(store, _Source(*repo, on_inputs=leak))
+    assert out.outcome == "failed"
+    stored = (tmp_path / "i.json").read_text()
+    assert "ghs_SECRETSECRETSECRET" not in stored and "ghs_SECRET" not in out.message
+
+
+def test_an_enrolled_project_before_beta_is_skipped(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    src = _Source(*repo)
+    out = _run(IntelligenceStore(tmp_path / "i.json"), src, ref=_ref(startup_mode="beta"))
+    assert (out.outcome, out.reason_code, src.reads) == ("skipped", "enrolled_before_beta", 0)
+
+
+def test_no_identity_is_skipped(tmp_path: Path) -> None:
+    out = refresh(
+        None, reason="manual", store=IntelligenceStore(tmp_path / "i.json"),  # type: ignore[arg-type]
+        source_for=lambda _r: None, recheck=lambda _c: None, env=ON,  # type: ignore[arg-type,return-value]
+    )  # fmt: skip
+    assert (out.outcome, out.reason_code) == ("skipped", "no_identity")
+
+
+def test_a_dry_run_writes_nothing(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    out = _run(store, _Source(*repo), dry_run=True)
+    assert out.outcome == "would_write"
+    assert store.current(T, P, 1) is None and store.refresh_receipts(T, P, 1) == []
+
+
+def test_no_access_from_the_source_is_skipped(tmp_path: Path) -> None:
+    def no(_r: Any) -> Any:
+        raise NoAccess("no installation grant for this tenant")
+
+    out = refresh(
+        _ref(), reason="manual", store=IntelligenceStore(tmp_path / "i.json"),  # type: ignore[arg-type]
+        source_for=no, recheck=lambda _c: None, env=ON,
+    )  # fmt: skip
+    assert (out.outcome, out.reason_code) == ("skipped", "no_access")
+
+
+# ---- authorized inputs ---------------------------------------------------------------
+
+
+def _manifest(repo: str = "o/r") -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        name="demo", tenant_id=T, source=SimpleNamespace(repo=repo, default_branch="main")
+    )
+
+
+def _tenant_source(**kw: Any) -> Any:
+    from types import SimpleNamespace
+
+    from minions.intelligence.sources import TenantSource
+
+    return TenantSource(
+        _manifest(),
+        _ref(),
+        token_for=kw.get("token_for", lambda _t: "ghs_token"),
+        client_for=kw.get("client_for", lambda _tok, repo: SimpleNamespace(repo=repo)),
+        roster_for=lambda _m: {"engineer": "engineer"},
+        direction_for=lambda _t, _p: (None, True),
+    )
+
+
+def test_a_client_for_another_repo_is_refused() -> None:
+    from types import SimpleNamespace
+
+    with pytest.raises(NoAccess):
+        _tenant_source(client_for=lambda _tok, _repo: SimpleNamespace(repo="other/repo"))
+
+
+def test_a_missing_grant_has_no_fallback() -> None:
+    def none(_t: str) -> str:
+        raise RuntimeError("no installation")
+
+    with pytest.raises(NoAccess):
+        _tenant_source(token_for=none)
+
+
+def test_the_working_tree_is_keyed_by_tenant_project_and_generation() -> None:
+    src = _tenant_source()
+    assert src.tree.parts[-3:] == (T, P, "g1")
+
+
+# ---- check evidence ------------------------------------------------------------------
+
+
+def _checks(runs: list[dict[str, Any]], repo: tuple[Path, str]) -> Any:
+    root, sha = repo
+    read = collect_devops(GitSnapshot(root, sha), GitHubInputs(check_runs=runs), T0)
+    return next(f for f in read.facts if f.subject == "checks_on_revision").value
+
+
+def test_sha_less_runs_are_unknown_and_never_match(repo: tuple[Path, str]) -> None:
+    run = {"name": "ci", "status": "completed", "conclusion": "success"}
+    assert _checks([run], repo) == "unknown"
+
+
+def test_runs_for_another_sha_do_not_count(repo: tuple[Path, str]) -> None:
+    run = {"name": "ci", "status": "completed", "conclusion": "success", "head_sha": "f" * 40}
+    assert _checks([run], repo) == "none"
+
+
+def test_skipped_only_runs_are_not_a_pass(repo: tuple[Path, str]) -> None:
+    sha = repo[1]
+    runs = [{"name": "a", "status": "completed", "conclusion": "skipped", "head_sha": sha},
+            {"name": "b", "status": "completed", "conclusion": "neutral", "head_sha": sha}]  # fmt: skip
+    assert _checks(runs, repo) == "skipped_only"
+    passed = [*runs, {"name": "c", "status": "completed", "conclusion": "success", "head_sha": sha}]
+    assert _checks(passed, repo) == "passed"
+
+
+def test_the_client_keeps_each_runs_head_sha() -> None:
+    import httpx
+
+    from minions.github.client import GitHubClient
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"check_runs": [
+            {"name": "ci", "status": "completed", "conclusion": "success", "head_sha": "abc"}]})  # fmt: skip
+
+    gh = GitHubClient(token="t", repo="o/r", transport=httpx.MockTransport(handler))
+    assert gh.list_commit_check_runs("abc")[0]["head_sha"] == "abc"
+
+
+# ---- fingerprint ---------------------------------------------------------------------
+
+
+def _fp(issues: list[int], roster: dict[str, str], direction: str | None) -> str:
+    facts = (FactDraft("backlog", "open_issues", len(issues), "observed", "corroborated",
+                       "api", "github_issues", "read-at-1", T0,
+                       locator={"numbers": issues}),)  # fmt: skip
+    return evidence_fingerprint(
+        [DomainRead("backlog", True, facts)], analyzed_sha="a" * 40,
+        direction_revision=direction, roster_digest=roster_hash(roster),
+    )  # fmt: skip
+
+
+def test_same_sha_with_changed_issues_roster_or_direction_changes_the_fingerprint() -> None:
+    base = _fp([3], {"engineer": "e"}, "d1:v1")
+    assert _fp([4], {"engineer": "e"}, "d1:v1") != base  # same count, other issue
+    assert _fp([3], {"engineer": "e", "qa": "q"}, "d1:v1") != base
+    assert _fp([3], {"engineer": "e"}, "d1:v2") != base
+    assert _fp([3], {"engineer": "e"}, "d1:v1") == base  # read time is not content
+
+
+# ---- both backends -------------------------------------------------------------------
+
+
+@pytest.fixture(params=["json", "postgres"])
+def both(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    if request.param == "json":
+        return IntelligenceStore(tmp_path / "i.json")
+    from tests.test_intelligence_records import MIGRATIONS, TEST_DB, _bootstrap
+
+    if not TEST_DB:
+        pytest.skip("set MINIONS_TEST_DATABASE_URL")
+    import psycopg
+
+    from minions.intelligence.store_postgres import PostgresIntelligenceStore
+
+    monkeypatch.setenv("MINIONS_DATABASE_URL", TEST_DB)
+    with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute("DROP TABLE IF EXISTS project_intelligence_refresh_receipts CASCADE")
+        _bootstrap(conn)
+        sql = (MIGRATIONS / "0068_project_intelligence_refresh_receipts.sql").read_text()
+        conn.execute(sql)
+        conn.execute(sql)  # idempotent
+    return PostgresIntelligenceStore()
+
+
+def test_claims_fence_and_epochs_only_grow(both: Any) -> None:
+    from tests.test_intelligence_records import P as RP
+    from tests.test_intelligence_records import T as RT
+
+    a = both.claim_refresh(tenant_id=RT, project_id=RP, generation=1, reason="a",
+                           lease_seconds=60, now=T0)  # fmt: skip
+    assert a is not None and a.epoch == 1
+    assert both.claim_refresh(tenant_id=RT, project_id=RP, generation=1, reason="b",
+                              lease_seconds=60, now=T0) is None  # fmt: skip
+    later = T0 + timedelta(minutes=5)  # a's lease has expired
+    b = both.claim_refresh(tenant_id=RT, project_id=RP, generation=1, reason="b",
+                           lease_seconds=60, now=later)  # fmt: skip
+    assert b is not None and b.epoch == 2
+    assert both.claim_holds(a, later) is False and both.claim_holds(b, later) is True
+    base = Baseline(tenant_id=RT, project_id=RP, generation=1, version=1,
+                    input_fingerprint="fp", disposition="partial")  # fmt: skip
+    out = both.commit_refresh(a, base, [], [], expected_current_id=None,
+                              recheck=lambda _c: None, now=later)  # fmt: skip
+    assert out[:2] == ("superseded", "lease_lost")
+    out = both.commit_refresh(b, base, [], [], expected_current_id=None,
+                              recheck=lambda _c: None, now=later)  # fmt: skip
+    assert out[0] == "written" and out[2] is not None and out[2].version == 1
+    assert both.current(RT, RP, 1).baseline_id == out[2].id
+    rows = {r.reason: r.outcome for r in both.refresh_receipts(RT, RP, 1)}
+    assert rows == {"a": "superseded", "b": "written"}
+
+
+def test_refresh_end_to_end_on_both_backends(both: Any, repo: tuple[Path, str]) -> None:
+    from tests.test_intelligence_records import P as RP
+    from tests.test_intelligence_records import T as RT
+
+    ref = ProjectRef(tenant_id=RT, project_id=RP, name="go-tally")
+    env = {cohort.COHORT: f"{RT}:{RP}"}
+    orphan = Baseline(tenant_id=RT, project_id=RP, generation=1, version=1,
+                      input_fingerprint="orphan", disposition="partial")  # fmt: skip
+    both.insert_version(orphan)  # an interrupted, unpromoted version
+    first = _run(both, _Source(*repo), ref=ref, env=env)
+    assert (first.outcome, first.version) == ("written", 2)
+    again = _run(both, _Source(*repo), ref=ref, env=env)
+    assert again.outcome == "unchanged"
+    issues = _run(both, _Source(*repo, issues=[{"number": 4}]), ref=ref, env=env)
+    assert (issues.outcome, issues.version) == ("written", 3), issues.message
