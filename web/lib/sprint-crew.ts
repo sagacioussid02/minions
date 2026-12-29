@@ -65,14 +65,36 @@ export type SprintCrew = {
   unassigned_points: number;
 };
 
+/**
+ * Every task of these cards once (#764). One sprint decision can appear as
+ * several cards (one per PR it opened), and every such card carries the
+ * decision's whole task list, so flattening the cards counted each task once
+ * per card: AaaG's 5 tasks read as 25 in review and 50 points. A task is one
+ * task by its id, whichever card it came through.
+ */
+export function uniqueTasks(cards: SprintCard[]): Task[] {
+  const seen = new Map<string, Task>();
+  for (const card of cards) {
+    for (const t of card.tasks) {
+      if (!seen.has(t.id)) seen.set(t.id, t);
+    }
+  }
+  return [...seen.values()];
+}
+
+/** A model tier worth showing: "unknown" says nothing, so it is left out. */
+function shownTier(tier: string | null | undefined): string | null {
+  return tier && tier !== "unknown" ? tier : null;
+}
+
 export function buildSprintCrew(cards: SprintCard[], agents: AgentState[]): SprintCrew {
   const byId = new Map(agents.map((a) => [a.id, a]));
   const groups = new Map<string, { tasks: Task[]; role: string; name: string | null }>();
   let unassigned_count = 0;
   let unassigned_points = 0;
 
-  for (const card of cards) {
-    for (const t of card.tasks) {
+  {
+    for (const t of uniqueTasks(cards)) {
       if (t.status === "cancelled") continue;
       if (!t.owner_agent_id) {
         if (t.status === "unassigned") {
@@ -104,7 +126,7 @@ export function buildSprintCrew(cards: SprintCard[], agents: AgentState[]): Spri
         agent_id,
         display_name: agent?.display_name?.trim() || g.name || agent_id,
         role: agent?.role ?? g.role,
-        model_tier: agent?.tier ?? null,
+        model_tier: shownTier(agent?.tier),
         role_tier: agent?.role_tier ?? null,
         agent,
         points_taken: tasks.reduce((n, t) => n + t.points, 0),
