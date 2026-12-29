@@ -38,12 +38,14 @@ fallback for that identity, ever, and unrelated work proceeds.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
@@ -93,6 +95,8 @@ class PlanningFacts:
     lead_receipt_id: str | None = None
     # The owner answered PR-D's release question affirmatively.
     owner_released: bool = False
+    # A scoped owner answer exists but did not establish unconditional authority.
+    owner_answer_not_released: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,13 +163,19 @@ def may_plan_next(facts: PlanningFacts) -> PlanningVerdict:
             **base,  # type: ignore[arg-type]
         )
     if facts.in_flight:
+        reason = (
+            f"waiting on Sprint {sprint_no} to finish (in flight); "
+            "no verified terminal close receipt yet"
+        )
+        if facts.owner_answer_not_released:
+            reason = (
+                f"owner answer did not establish an unconditional release for Sprint {sprint_no}; "
+                "planning remains blocked until a verified close or an explicit owner release"
+            )
         return PlanningVerdict(
             allowed=False,
             state="blocked_in_flight",
-            reason=(
-                f"waiting on Sprint {sprint_no} to finish (in flight); "
-                "no verified terminal close receipt yet"
-            ),
+            reason=reason,
             stamp=PRIOR_CLOSE_UNVERIFIED,
             **base,  # type: ignore[arg-type]
         )
@@ -184,35 +194,99 @@ def may_plan_next(facts: PlanningFacts) -> PlanningVerdict:
     )
 
 
+# A release question is a yes/no authorization, not an instruction parser.
+# Accept only a small, documented grammar for affirmative legacy answers.
+# Arbitrary suffixes (including conditions we do not know how to evaluate)
+# must never become unconditional permission. No LLM or proof lookup here.
+_RELEASE_PHRASE = r"(?:release(?: (?:it|planning))?(?: anyway)?|released|approve(?: it)?|approved|go ahead|proceed)"
 _AFFIRMATIVE = re.compile(
-    r"^\s*(yes|y|release|released|approve|approved|go ahead|proceed|ok|okay)\b",
+    rf"(?:(?:yes|y|ok|okay)(?:(?:, ?| [-–—] | )(?:please|(?:please )?{_RELEASE_PHRASE}(?: please)?))?|"
+    rf"(?:please )?{_RELEASE_PHRASE}(?: please)?)[.!]?",
     re.IGNORECASE,
 )
-_NEGATIVE = re.compile(r"\b(no|not|don'?t|never|wait|hold)\b", re.IGNORECASE)
 
 
-def owner_answer_releases(questions: Iterable[QuestionRecord], decision_id: object) -> bool:
-    """Whether the owner affirmatively answered PR-D's release
-    question (unverified give-up or legacy backfill) for this sprint.
-    An ambiguous or negative answer releases nothing."""
+def release_questions_by_scope(
+    rows: Iterable[Sequence[Any]],
+) -> dict[tuple[str, str], list[QuestionRecord]]:
+    """Use authoritative question columns, not an unscoped JSON payload.
+
+    The scheduler reads all tenant rows; the worker reads one tenant/project.
+    Both use the same scope and row-consistency checks. A bad row conveys
+    no permission and never blocks an unrelated tenant's independent release.
+    """
+    scoped: dict[tuple[str, str], list[QuestionRecord]] = {}
+    for row in rows:
+        try:
+            tenant, project, question_id, status, payload = row
+            if tenant is None or not isinstance(project, str) or not project:
+                continue
+            data = payload if isinstance(payload, dict) else json.loads(payload)
+            q = QuestionRecord.model_validate(data)
+            if str(q.id) == str(question_id) and q.project == project and q.status == status:
+                scoped.setdefault((str(tenant), project), []).append(q)
+        except (TypeError, ValueError):  # malformed payload/row is not evidence
+            continue
+    return scoped
+
+
+OwnerReleaseStatus = Literal["absent", "released", "not_released"]
+
+
+def _decision_uuid(value: object) -> UUID | None:
+    try:
+        return UUID(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def owner_release_answer_status(
+    questions: Iterable[QuestionRecord], decision_id: object, *, project: str
+) -> OwnerReleaseStatus:
+    """Read-only interpretation of a scoped owner response, never an effect receipt.
+
+    A conditional, negative or ambiguous response grants nothing. Distinguish
+    such a response from no current owner answer so the scheduler can report
+    its blocker honestly; a stale or foreign record proves no current answer.
+    """
+    expected = _decision_uuid(decision_id)
+    if expected is None:
+        return "absent"
+    candidates = []
     for q in questions:
-        if str(q.related_decision_id) != str(decision_id):
+        if q.project != project or q.related_decision_id != expected:
             continue
         snap = q.filed_snapshot or {}
         if not isinstance(snap, dict) or not (
-            snap.get(RELEASE_QUESTION_MARKER) or snap.get(LEGACY_QUESTION_MARKER)
+            snap.get(RELEASE_QUESTION_MARKER) is True or snap.get(LEGACY_QUESTION_MARKER) is True
         ):
             continue
-        if str(q.status) != "answered":
-            continue
-        if (q.answered_by or "") not in ("operator", "owner"):
-            continue
-        answer = (q.answer or "").strip()
-        if not answer or _NEGATIVE.search(answer):
-            continue
-        if _AFFIRMATIVE.search(answer):
-            return True
-    return False
+        candidates.append(q)
+    answered = [
+        q
+        for q in candidates
+        if _decision_uuid((q.filed_snapshot or {}).get("decision_id")) == expected
+        and q.target_role == "operator"
+        and q.status == "answered"
+        and q.answered_by in ("operator", "owner")
+        and not q.approval_stale_reason
+        and (q.answer or "").strip()
+    ]
+    if not answered:
+        return "absent"
+    if len(candidates) != 1:
+        return "not_released"
+    # Whitespace is not semantics; only the complete explicit phrase counts.
+    # A suffix/condition survives normalization and fails the whole match.
+    answer = " ".join((answered[0].answer or "").split())
+    return "released" if _AFFIRMATIVE.fullmatch(answer) else "not_released"
+
+
+def owner_answer_releases(
+    questions: Iterable[QuestionRecord], decision_id: object, *, project: str
+) -> bool:
+    """Whether the scoped owner gave one explicit unconditional release."""
+    return owner_release_answer_status(questions, decision_id, project=project) == "released"
 
 
 def predecessor_of(
@@ -260,6 +334,7 @@ def planning_facts(
         return PlanningFacts(tenant_id=tenant_id or "", project=project)
     audit_ids = {str(x) for x in audit_decision_ids}
     lead = (lead_receipt_ids or {}).get(pred.id) or (lead_receipt_ids or {}).get(str(pred.id))
+    release_status = owner_release_answer_status(questions, pred.id, project=pred.project)
     return PlanningFacts(
         tenant_id=tenant_id or pred.tenant_id or "",
         project=project,
@@ -268,7 +343,8 @@ def planning_facts(
         terminal=terminal,
         audit_exists=str(pred.id) in audit_ids,
         lead_receipt_id=lead,
-        owner_released=owner_answer_releases(questions, pred.id),
+        owner_released=release_status == "released",
+        owner_answer_not_released=release_status == "not_released",
     )
 
 
@@ -1079,6 +1155,7 @@ __all__ = [
     "may_dispatch",
     "may_plan_next",
     "owner_answer_releases",
+    "owner_release_answer_status",
     "planning_context_state",
     "planning_facts",
     "predecessor_of",

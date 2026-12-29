@@ -1,0 +1,47 @@
+# Tasks
+
+- [ ] A1: spec and narrow release-resolver regression fix; tests for exact yes,
+  conditional, wrong scope/decision/actor, conflicting, stale and nonregression
+  for independent verified/drained paths, every legacy bare affirmative, and
+  actionable scheduler blocker for a non-release answer. Claude/Muse independent review.
+- [ ] A2: shared R-2 answer CAS with canonical scope/revision, typed acceptance,
+  two-total/one-crew clarification ledger, cap and fresh-question lineage.
+  Provide a scoped next answer/clarification path for a conditional answer; clear
+  stale approval only on an authorized new revision. No new displays or effects.
+  Separate migration and review.
+- [ ] A3: append-only effect receipt storage with scoped constraints/RLS and
+  dual backend contract; no fabricated legacy effects. Review before producers.
+- [ ] A3b: wire close release actual durable planning consumer first; local
+  atomic effect + receipt or external claim/reconcile; later consumers require
+  their exact T-2/K-5/T-6 proof. Test loss/restart/concurrency, then canary.
+- [ ] A4: Decisions projection, then Crew Room read-only timeline when R-1
+  exists; no mock effect, stale and inaccessible receipts never shown as success.
+- [ ] Validate actual scoped owner answer -> one effect/receipt and unchanged
+  unrelated sprint throughput, real owner cap and no new model calls; Muse gate.
+
+## Acceptance cases
+
+- `yes`, `Yes, release planning`, `release it` enable only exact close release;
+  `release only if tests pass`, `yes after CI`, `yes but ask first`, `no`, unknown
+  prose and spoofed crew/foreign/closed/stale answers do not. Verified/drained
+  release stays independent. No other permission changes.
+- Two tabs/reconnect/retry, differing idempotency token same command: one accepted
+  revision and same receipt; conflicting token/answer, withdrawn or wrong scope
+  refuse; late override does not inherit previous effect/protection.
+- Owner follow-up x2, third refused; crew clarification x1, second refused;
+  concurrent cap attempts at most two, replay no quota; owner reply to clarification
+  counts; one linked fresh question after cap only if still blocked; no loops.
+- Answer accepted but not consumed, failed/silent worker, uncertain effect, stale
+  or unreadable receipt: waiting/unverified; no implied paid/merge/release.
+- Successful local effect + durable receipt atomically, rollback if receipt write
+  fails; crash after external effect reconciles exact identity without duplicate;
+  duplicate consumer/sweeps return existing effect. Real failure with typed reason
+  could-not-apply; historical answer revision never reinterpreted as current.
+- Verified prior receipt or drained fallback planning never gets owner-release
+  credit; actual scoped next plan created by owner release records one exact link.
+- Same display name, other tenant/generation/project, stale question/repo/head,
+  revoked authorization, preview mode, and spoofed IDs/URLs cannot read/write
+  receipts or apply actions. No additional email, model spend, settings or caps.
+- Decisions and room show the same typed source, links and time, including
+  historical revisions; pending/could-not-apply shown honestly. No display until
+  consumer-proof path verified.

@@ -893,18 +893,18 @@ def _close_release_flags(tenant_id: UUID, name: str, sprint: int) -> tuple[bool,
             )
             if verified:
                 return (True, False)
-            cur.execute("SELECT payload FROM questions")
-            from minions.models.question import QuestionRecord
-            from minions.sprint_audit.gate_release import owner_answer_releases
+            cur.execute(
+                "SELECT tenant_id, project, id, status, payload FROM questions "
+                "WHERE tenant_id = %s AND project = %s",
+                (str(tenant_id), name),
+            )
+            from minions.sprint_audit.gate_release import (
+                owner_answer_releases,
+                release_questions_by_scope,
+            )
 
-            questions = []
-            for (qpayload,) in cur.fetchall():
-                try:
-                    data = qpayload if isinstance(qpayload, dict) else _json.loads(qpayload)
-                    questions.append(QuestionRecord.model_validate(data))
-                except Exception:  # noqa: BLE001 - one bad row releases nothing
-                    continue
-            return (False, owner_answer_releases(questions, did))
+            questions = release_questions_by_scope(cur.fetchall()).get((str(tenant_id), name), [])
+            return (False, owner_answer_releases(questions, did, project=name))
     except Exception:  # noqa: BLE001 - pre-existing behavior on any read failure
         return (False, False)
 

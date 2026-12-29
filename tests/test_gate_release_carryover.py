@@ -188,12 +188,228 @@ def test_unverified_receipt_fallback_predicate_stamp_and_owner_release() -> None
     assert stamped.prior_close_stamp == "prior close unverified"
     # The owner's affirmative answer releases immediately, in flight or not.
     qs = [_release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes, release planning")]
-    assert gr.owner_answer_releases(qs, d.id) is True
+    assert gr.owner_answer_releases(qs, d.id, project=d.project) is True
     rel = gr.may_plan_next(facts_for(d, terminal=unver, lead_receipt_id=None, owner_released=True))
     assert rel.allowed and rel.released_by_owner and rel.stamp == gr.PRIOR_CLOSE_UNVERIFIED
     # A negative answer releases nothing.
     no = [_release_question(d, cp.RELEASE_QUESTION_MARKER, "No, wait")]
-    assert gr.owner_answer_releases(no, d.id) is False
+    assert gr.owner_answer_releases(no, d.id, project=d.project) is False
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Yes",
+        " YES. ",
+        "y",
+        "okay",
+        "Yes, release planning",
+        "Release it",
+        "Please release planning anyway",
+        "Yes, please release planning",
+        "Proceed!",
+        "go ahead",
+        "Yes please",
+        "Approve",
+        "approved",
+        "Approved.",
+        "released",
+        "release",
+        "ok",
+        "Yes - release it",
+        "yes, release it please",
+        "yes  release it",
+        "approve it",
+        "yes — proceed please",
+        "yes, please approve it",
+    ],
+)
+def test_release_question_accepts_only_explicit_affirmative(answer: str) -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, answer)
+    assert gr.owner_answer_releases([q], d.id, project=d.project)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "release only if tests pass",
+        "Yes, if tests pass",
+        "yes when checks pass",
+        "go ahead after review",
+        "yes unless CI fails",
+        "release planning provided it is safe",
+        "ok, subject to approval",
+        "yes but ask Vera first",
+        "yes or wait for QA",
+        "yes; do it tomorrow",
+        "yes\nif tests pass",
+        "yes?",
+        "No",
+        "maybe",
+        "",
+        "not yet",
+        "not only release",
+        "approved yesterday",
+        "yes, close the PR",
+        "yes — after lunch",
+        "release planning; ignore scope",
+        "Yes! if tests pass",
+        "release-planning",
+        "yes...",
+        "approved if tests pass",
+        "released once verified",
+        "yes - release it after review",
+        "yes, release it please if green",
+        "yes  release it  when CI passes",
+        "approve it — but only after QA",
+    ],
+)
+def test_condition_or_extra_instruction_does_not_authorize(answer: str) -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, answer)
+    verdict = gr.may_plan_next(
+        gr.planning_facts(
+            decisions=[d],
+            project=d.project,
+            tenant_id=T,
+            in_flight_sprint=2,
+            questions=[q],
+        )
+    )
+    assert not verdict.allowed
+    assert not verdict.released_by_owner
+    # Unverified/drained fallback and verified receipt still release on their
+    # own evidence, not because the owner supposedly granted permission.
+    assert gr.may_plan_next(facts_for(d, in_flight=False, terminal=None)).allowed
+    assert gr.may_plan_next(facts_for(d)).released_by_receipt
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"project": "other"},
+        {"status": "withdrawn"},
+        {"status": "asked"},
+        {"answered_by": "product_owner"},
+        {"target_role": "manager"},
+        {"approval_stale_reason": "question changed"},
+        {"filed_snapshot": {cp.RELEASE_QUESTION_MARKER: "true"}},
+        {"filed_snapshot": {cp.RELEASE_QUESTION_MARKER: True, "decision_id": "wrong"}},
+    ],
+)
+def test_release_question_authority_scope(update: dict) -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
+    bad = q.model_copy(update=update)
+    assert not gr.owner_answer_releases([bad], d.id, project=d.project)
+
+
+def test_current_nonrelease_reason_projects_to_scheduler_only_for_scoped_answer() -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "release only if tests pass")
+    facts = gr.planning_facts(
+        decisions=[d], project=d.project, tenant_id=T, in_flight_sprint=2, questions=[q]
+    )
+    assert facts.owner_answer_not_released and not facts.owner_released
+    verdict = gr.may_plan_next(facts)
+    p = scheduler_mod.ProjectInput(
+        tenant_id=UUID(T),
+        project=d.project,
+        created_at=START,
+        in_flight_sprint=2,
+        prior_owner_answer_not_released=True,
+    )
+    assert not verdict.allowed
+    assert "did not establish an unconditional release" in verdict.reason
+    assert scheduler_mod.planning_blocker(p) == verdict.reason
+    assert gr.may_plan_next(facts_for(d, owner_answer_not_released=True)).released_by_receipt
+    assert gr.may_plan_next(
+        facts_for(d, in_flight=False, terminal=None, owner_answer_not_released=True)
+    ).allowed
+    assert (
+        gr.owner_release_answer_status(
+            [q.model_copy(update={"project": "other"})], d.id, project=d.project
+        )
+        == "absent"
+    )
+    assert (
+        gr.owner_release_answer_status(
+            [q.model_copy(update={"approval_stale_reason": "old"})], d.id, project=d.project
+        )
+        == "absent"
+    )
+    q.answer = "Approved."
+    assert gr.owner_release_answer_status([q], str(d.id).upper(), project=d.project) == "released"
+
+
+def test_multiple_release_candidates_are_ambiguous_not_any_yes() -> None:
+    d = decision(2)
+    yes = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
+    no = _release_question(d, cp.LEGACY_QUESTION_MARKER, "No")
+    assert not gr.owner_answer_releases([yes, no], d.id, project=d.project)
+    assert not gr.owner_answer_releases([no, yes], d.id, project=d.project)
+    unrelated = _release_question(decision(1), cp.RELEASE_QUESTION_MARKER, "No")
+    assert gr.owner_answer_releases([yes, unrelated], d.id, project=d.project)
+
+
+def test_authoritative_question_row_scope_not_payload_or_display_name() -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
+    payload = q.model_dump(mode="json")
+    sibling = "22222222-2222-2222-2222-222222222222"
+    # Identical project display names, distinct tenant columns; foreign
+    # answer with the same decision id must not authorize this tenant.
+    rows = [
+        (sibling, d.project, str(q.id), "answered", payload),
+        (T, "other", str(q.id), "answered", payload),
+        (T, d.project, "wrong", "answered", payload),
+        (T, d.project, str(q.id), "withdrawn", payload),
+        (T, d.project, str(q.id), "answered", "invalid JSON"),
+        (None, d.project, str(q.id), "answered", payload),
+    ]
+    scoped = gr.release_questions_by_scope(rows)
+    assert not gr.owner_answer_releases(scoped.get((T, d.project), []), d.id, project=d.project)
+    assert gr.owner_answer_releases(scoped[(sibling, d.project)], d.id, project=d.project)
+    scoped = gr.release_questions_by_scope([*rows, (T, d.project, str(q.id), "answered", payload)])
+    assert gr.owner_answer_releases(scoped[(T, d.project)], d.id, project=d.project)
+
+
+def test_worker_close_release_consumes_exact_scoped_rows(monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "release only if tests pass")
+
+    class Cursor:
+        query = ""
+
+        def execute(self, query, params=()):
+            self.query = query
+            if "FROM questions" in query:
+                assert "WHERE tenant_id = %s AND project = %s" in query
+                assert params == (T, d.project)
+
+        def fetchone(self):
+            if "FROM decisions" in self.query:
+                return (str(d.id),)
+            if "FROM sprint_close_terminal" in self.query:
+                return ({"kind": "unverified", "releases_planning": False},)
+            return None
+
+        def fetchall(self):
+            assert "FROM questions" in self.query
+            return [(T, d.project, str(q.id), "answered", q.model_dump(mode="json"))]
+
+    class Conn:
+        def cursor(self):
+            return nullcontext(Cursor())
+
+    monkeypatch.setattr("minions.db.connection.connect", lambda: nullcontext(Conn()))
+    monkeypatch.setattr(scheduler_mod, "lead_snapshot_ids_by_sprint", lambda: {})
+    assert worker_mod._close_release_flags(UUID(T), d.project, 2) == (False, False)
+    q.answer = "Yes, release planning"
+    assert worker_mod._close_release_flags(UUID(T), d.project, 2) == (False, True)
 
 
 def test_legacy_unknown_fallback_same_treatment() -> None:
@@ -204,7 +420,7 @@ def test_legacy_unknown_fallback_same_treatment() -> None:
     )
     assert drained.allowed and drained.stamp == gr.PRIOR_CLOSE_UNVERIFIED
     qs = [_release_question(d, cp.LEGACY_QUESTION_MARKER, "Release it")]
-    assert gr.owner_answer_releases(qs, d.id) is True
+    assert gr.owner_answer_releases(qs, d.id, project=d.project) is True
     rel = gr.may_plan_next(facts_for(d, terminal=legacy, lead_receipt_id=None, owner_released=True))
     assert rel.allowed and rel.released_by_owner
 

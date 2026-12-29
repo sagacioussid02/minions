@@ -193,6 +193,7 @@ class ProjectInput:
     # False, which is exactly the pre-PR-C behavior.
     prior_close_verified: bool = False
     prior_owner_released: bool = False
+    prior_owner_answer_not_released: bool = False
     # beta-startup-lifecycle S-2: the project's startup facts. None means the
     # caller did not read them (callers that predate the gate), which keeps
     # today's behaviour; the production loader always fills them, and a
@@ -333,10 +334,13 @@ def planning_blocker(p: ProjectInput) -> str | None:
                 in_flight=True,
                 verified_release=p.prior_close_verified,
                 owner_released=p.prior_owner_released,
+                owner_answer_not_released=p.prior_owner_answer_not_released,
             )
         )
         if verdict.allowed:
             return None
+        if p.prior_owner_answer_not_released:
+            return verdict.reason
         return f"waiting on Sprint {p.in_flight_sprint} to finish (in flight)"
     return None
 
@@ -1607,6 +1611,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     # block, visibly, for that project only.
     prior_close_verified: dict[tuple[Any, str], bool] = {}
     prior_owner_released: dict[tuple[Any, str], bool] = {}
+    prior_owner_answer_not_released: dict[tuple[Any, str], bool] = {}
     if in_flight:
         try:
             with connect() as conn, conn.cursor() as cur:
@@ -1648,28 +1653,29 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                             str(did),
                             known_lead_ids=_gate_lead_ids.get(_key, set()),
                         )
-                cur.execute("SELECT payload FROM questions")
+                cur.execute("SELECT tenant_id, project, id, status, payload FROM questions")
                 qrows = cur.fetchall()
-            from minions.models.question import QuestionRecord
-            from minions.sprint_audit.gate_release import owner_answer_releases
+            from minions.sprint_audit.gate_release import (
+                owner_release_answer_status,
+                release_questions_by_scope,
+            )
 
-            questions: list[QuestionRecord] = []
-            for (payload,) in qrows:
-                try:
-                    data = payload if isinstance(payload, dict) else json.loads(payload)
-                    questions.append(QuestionRecord.model_validate(data))
-                except Exception:  # noqa: BLE001 - one bad row releases nothing
-                    continue
+            questions = release_questions_by_scope(qrows)
             for key, did in pred_ids.items():
                 prior_close_verified[key] = close_releases_planning(
                     terminals.get(sprint_key(key[0], key[1], did)),
                     audited=(str(key[0]), did) in audit_ids,
                     lead_satisfied=lead_ok.get(sprint_key(key[0], key[1], did)) is True,
                 )
-                prior_owner_released[key] = owner_answer_releases(questions, did)
+                release_status = owner_release_answer_status(
+                    questions.get((str(key[0]), key[1]), []), did, project=key[1]
+                )
+                prior_owner_released[key] = release_status == "released"
+                prior_owner_answer_not_released[key] = release_status == "not_released"
         except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
             prior_close_verified = {}
             prior_owner_released = {}
+            prior_owner_answer_not_released = {}
 
     # beta-startup-lifecycle S-2: every project's startup facts. A legacy
     # project answers from its row; a failed read holds every project's
@@ -1741,6 +1747,9 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                 ever_proposed=(tenant_id, name) in ever_proposed,
                 prior_close_verified=prior_close_verified.get((tenant_id, name), False),
                 prior_owner_released=prior_owner_released.get((tenant_id, name), False),
+                prior_owner_answer_not_released=prior_owner_answer_not_released.get(
+                    (tenant_id, name), False
+                ),
                 launch_brief_ready=has_saved_brief(raw),
                 close_due=tuple(close_due_by_project.get((tenant_id, name), ())),
                 startup=_facts(tenant_id, project),
