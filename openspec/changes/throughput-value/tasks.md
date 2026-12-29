@@ -34,6 +34,13 @@ be rebuilt against this revision.
 - [ ] **5. T-3.** Close-visit dedupe and eager refill. Own spec revision first.
 - [ ] **6. T-4 and T-5.** Dispatch through the claim seam with budget holds,
   then the 2-in-flight canary. Sidd's yes before implementation.
+- [ ] **6b. T-6 release chain.** Spec section T-6 (this amendment) first,
+  then, one PR each: read-only shadow receipts for the three clocks and the
+  evidence contract; the verification queue with the pinned-cadence
+  3-sprint threshold and its single owner decision; the test-gate approval
+  action behind its own authorization and a canary. No deploy, rerun, revert,
+  gate or setting change from the crew. Medium risk; the approval action is
+  high risk and needs Sidd's yes.
 - [ ] **7. Acceptance.** As in design.md: a T-1 baseline, then two
   consecutive comparable sprints with higher verified completion, and the twin
   case.
@@ -129,9 +136,39 @@ From Dot on #765 revision 2 (comment 8171121853):
 - a protected branch or a missing permission is one HQ action and no email;
   the email fixture is a verified release health failure needing a rollback
   decision;
-- a library or docs order on a project with no release is a verified
-  completion from its exact merge, reported apart and never as unknown;
+- a library or docs order whose non-deployment is backed by its pinned
+  evidence contract is a verified completion from its exact merge plus its
+  applicable acceptance, reported apart; an unreadable deploy configuration
+  is `unknown` and earns nothing from the merge alone;
+- a test-verified order with production held indefinitely earns verified
+  delivery while its release stays pending;
+- a direct-to-prod merge whose smoke check fails earns no release or
+  verification credit and opens one fix-forward or revert proposal;
+- an owner pause after two windows suspends the threshold, and on resume one
+  window remains; a scheduler outage still counts its windows; no duplicate
+  notice;
+- a required stage whose run cannot be read (denied or ambiguous) is
+  `unknown`, never `missing` after a timeout;
 - a retry with its own later claim keeps the chain valid;
 - an hour of backoff then 20 minutes in the queue is 1 hour `retry_wait` and
   20 minutes `waiting`; with no eligible or enqueue time the stretch is
   `unknown`.
+
+From Dot on #751 (T-6 release chain, comment 8173570651):
+
+- qxplore's exact partial failure gives a failed test-stage receipt, the prior
+  successful plan unchanged, one follow-up, prod `skipped` (not waiting on a
+  gate), no delivered or production credit, and the next sprint starts;
+- a rerun success for the same artifact is QA-verified; the prod gate is held
+  indefinitely with one owner nudge, no self-promotion and no change to the
+  frozen sprint;
+- a wrong SHA, another project or the same PR number in another repo never
+  joins;
+- an out-of-order duplicate event writes once; a rerun or superseded artifact
+  never cross-pairs;
+- a denied grant is not an approval; a skipped required job is not a pass;
+- a direct-prod merge with a failed deploy opens one fix-forward or revert
+  proposal and earns no release credit;
+- an item unverified for three scheduled windows on a 1-hour and on a weekly
+  project produces exactly one owner decision and no automatic action, and a
+  recovery after it is appended once to the origin sprint.
