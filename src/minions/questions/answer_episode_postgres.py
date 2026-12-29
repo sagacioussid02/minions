@@ -1,11 +1,12 @@
-"""Dark A2b1 storage for typed acceptance, not an active answer endpoint.
+"""Dark A2b storage for typed acceptance, not an active answer endpoint.
 
 The caller must supply a trusted resolver that reads and locks actual actor,
 grant and target state using the SAME connection. No precomputed Authority
 or browser input can authorize a transaction. No production resolver, filing
-hook, projection or effect consumer exists in this slice. Never use this as
-a legacy answer fallback. A2b2 must supply the authoritative resolver and fence
-the existing question projection before enabling a caller.
+hook or effect consumer exists in this slice. Acceptance and the neutral
+question projection now commit together; the actual legacy-writer DB fence
+and source authorization still MUST land before enabling a caller. Never
+use this as a legacy answer fallback.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from minions.questions.answer_episode import (
     _check_authority,
     accept_turn,
 )
+from minions.questions.answer_projection import assert_projection, project_acceptance
 
 # Trusted server-only resolver, called after locking current project/question,
 # before inspecting any acceptances. It must resolve current owner/crew identity,
@@ -36,7 +38,7 @@ ResolveAuthority = Callable[[Connection[Any], AnswerBinding, dict[str, Any]], Au
 
 def _load_locked(
     conn: Connection[Any], binding: AnswerBinding, resolve: ResolveAuthority
-) -> tuple[Episode, Authority]:
+) -> tuple[Episode, Authority, dict[str, Any]]:
     tenant = binding.tenant_id
     # Project then question: every future writer must use this lock order.
     # FOR SHARE conflicts with project UPDATE/DELETE, including generation/repo.
@@ -76,7 +78,7 @@ def _load_locked(
         raise AnswerRefusedError("question authority unavailable")
     authority = resolve(conn, binding, row[2])
     _check_authority(authority, binding)
-    return Episode(binding=binding), authority
+    return Episode(binding=binding), authority, row[2]
 
 
 def _history(conn: Connection[Any], initial: Episode) -> Episode:
@@ -125,10 +127,10 @@ def _require_scope(binding: AnswerBinding) -> None:
 
 
 class PostgresAnswerAcceptanceStore:
-    """Unwired ledger-only transaction. No register or public entrypoint.
+    """Unwired ledger and projection transaction. No register or public entrypoint.
 
     The application must not activate this until A2b2 wires a trusted filing
-    binding, current source resolver and atomic question projection/fence. Dark
+    binding, current source resolver and legacy-writer database fence. Dark
     integration tests seed real rows in isolated PostgreSQL.
     """
 
@@ -138,21 +140,25 @@ class PostgresAnswerAcceptanceStore:
     def read(self, binding: AnswerBinding) -> Episode:
         _require_scope(binding)
         with connect() as conn:
-            initial, _ = _load_locked(conn, binding, self._resolve)
-            return _history(conn, initial)
+            initial, _, payload = _load_locked(conn, binding, self._resolve)
+            episode = _history(conn, initial)
+            assert_projection(payload, episode)
+            return episode
 
     def accept(self, command: AnswerCommand) -> AcceptedTurn:
         b = command.binding
         _require_scope(b)
         with connect() as conn:
-            initial, authority = _load_locked(conn, b, self._resolve)
+            initial, authority, payload = _load_locked(conn, b, self._resolve)
             # Role-specific authorization must precede even the history read.
             _check_authority(authority, b, command.kind)
             episode = _history(conn, initial)
+            assert_projection(payload, episode)
             now_row = conn.execute("SELECT clock_timestamp()").fetchone()
             assert now_row is not None
             updated, turn = accept_turn(episode, command, authority, now=now_row[0])
             if updated.version != episode.version:
+                projected = project_acceptance(payload, episode, updated)
                 conn.execute(
                     """INSERT INTO owner_answer_acceptances
                        (tenant_id, question_id, version, revision, previous_revision,
@@ -169,4 +175,20 @@ class PostgresAnswerAcceptanceStore:
                         Jsonb(turn.model_dump(mode="json")),
                     ),
                 )
+                # Both writes are in this transaction; any failed projection
+                # rolls back the append and cannot return an accepted command.
+                result = conn.execute(
+                    """UPDATE questions SET status = %s, payload = %s
+                       WHERE tenant_id = %s AND id = %s AND status = %s AND payload = %s""",
+                    (
+                        projected["status"],
+                        Jsonb(projected),
+                        b.tenant_id,
+                        str(b.question_id),
+                        payload["status"],
+                        Jsonb(payload),
+                    ),
+                )
+                if result.rowcount != 1:
+                    raise AnswerRefusedError("question projection changed")
             return turn
