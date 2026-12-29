@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -18,7 +18,7 @@ from minions.intelligence.model import (
     RefreshReceipt,
     Score,
 )
-from minions.intelligence.store import IntegrityError, Recheck, check_version
+from minions.intelligence.store import IntegrityError, Recheck, _source_fields, check_version
 
 _B_COLS = (
     "id, tenant_id, project_id, generation, version, repo_sha, operation_id, "
@@ -371,6 +371,7 @@ class PostgresRefreshMixin:
         expected_current_id: str | None,
         recheck: Recheck,
         now: datetime,
+        receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]:
         """One transaction: fence (CAS on the claim), re-check in the same
         transaction, refuse a newer current, allocate max + 1, insert,
@@ -384,7 +385,8 @@ class PostgresRefreshMixin:
             def close(outcome: str, code: str | None, **extra: Any) -> None:
                 self._close(
                     cur, receipt,
-                    {"outcome": outcome, "reason_code": code, "finished_at": now, **extra},
+                    {**_source_fields(receipt_fields), "outcome": outcome,
+                     "reason_code": code, "finished_at": now, **extra},
                 )  # fmt: skip
 
             if not self._holds(cur, receipt, now):

@@ -141,3 +141,58 @@ def get_installation_token(tenant_id: str) -> str:
     # TTL rather than parsing it, matching GitHub's documented ~60-minute life.
     _token_cache[installation_id] = (token, time.time() + 55 * 60)
     return token
+
+
+def get_installation_token_strict(tenant_id: str, *, fresh: bool = False) -> str:
+    """The tenant's own installation token, with no fallback of any kind
+    (company-knowledge K-2): a tenant, the founder included, with no App
+    installation raises ``TenantInstallationMissingError``. ``fresh`` mints
+    a new token rather than reusing the cache, so a revoked grant is seen.
+
+    ``get_installation_token`` is unchanged for its other callers."""
+    installation_id = _load_installation_id(tenant_id)
+    if not fresh:
+        cached = _token_cache.get(installation_id)
+        if cached is not None and time.time() < cached[1] - _TOKEN_REFRESH_MARGIN_S:
+            return cached[0]
+    app_id, private_key_pem = _load_app_credentials()
+    r = httpx.post(
+        f"{GH_API}/app/installations/{installation_id}/access_tokens",
+        headers={
+            "Authorization": f"Bearer {_app_jwt(app_id, private_key_pem)}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=10.0,
+    )
+    r.raise_for_status()
+    token = str(r.json()["token"])
+    _token_cache[installation_id] = (token, time.time() + 55 * 60)
+    return token
+
+
+def installation_covers_repo(token: str, repo: str, *, timeout: float = 10.0) -> bool:
+    """Whether the installation behind ``token`` lists ``repo`` among its
+    repositories (membership, not public readability). Raises on an
+    unreadable answer so the caller can tell "no" from "unknown"."""
+    want = repo.strip().lower()
+    for page in range(1, 11):
+        r = httpx.get(
+            f"{GH_API}/installation/repositories",
+            params={"per_page": 100, "page": page},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=timeout,
+        )
+        if r.status_code in (401, 403, 404):
+            return False
+        r.raise_for_status()
+        repos = r.json().get("repositories") or []
+        if any(str(x.get("full_name", "")).lower() == want for x in repos):
+            return True
+        if len(repos) < 100:
+            return False
+    return False

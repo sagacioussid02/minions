@@ -342,23 +342,30 @@ def collect_devops(snap: GitSnapshot, gh: GitHubInputs, at: datetime) -> DomainR
                           gap="check runs for the analyzed commit could not be read",
                           bounds=_bounds(snap))  # fmt: skip
     # Company-knowledge K-2 (Dot): a run counts for this revision only when its
-    # own head SHA is the analyzed SHA. A run without one is unknown and never
-    # matches; skipped and neutral runs are never passes.
+    # own head SHA is the analyzed SHA; a run without one is unknown and never
+    # matches. "passed" is strict: every run is on this SHA and every one
+    # completed with success. Skipped or neutral runs beside successes, or any
+    # SHA-less run, make the inventory incomplete ("partial" / "unknown"),
+    # never a pass.
     on_sha = [c for c in gh.check_runs if c.get("head_sha") and c.get("head_sha") == snap.sha]
     unknown = [c for c in gh.check_runs if not c.get("head_sha")]
     done = [c for c in on_sha if c.get("status", "completed") == "completed"]
     failed = sorted(str(c.get("name")) for c in done
                     if c.get("conclusion") not in ("success", "neutral", "skipped"))  # fmt: skip
     succeeded = [c for c in done if c.get("conclusion") == "success"]
-    state: Literal["passed", "failed", "pending", "skipped_only", "none", "unknown"]
-    if not on_sha:
-        state = "unknown" if unknown else "none"
-    elif failed:
+    state: Literal["passed", "failed", "pending", "partial", "skipped_only", "none", "unknown"]
+    if failed:
         state = "failed"
     elif len(done) < len(on_sha):
         state = "pending"
-    elif succeeded:
+    elif unknown:
+        state = "unknown"
+    elif not on_sha:
+        state = "none"
+    elif len(succeeded) == len(on_sha):
         state = "passed"
+    elif succeeded:
+        state = "partial"
     else:
         state = "skipped_only"
     f.api("checks_on_revision", state, "github_checks", gh.revision,

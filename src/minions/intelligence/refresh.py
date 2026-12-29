@@ -19,7 +19,6 @@ Every message that leaves here is redacted and bounded.
 
 from __future__ import annotations
 
-import concurrent.futures
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -64,19 +63,59 @@ class SourceInputs:
     roster_digest: str | None
 
 
-class Source(Protocol):
-    """Authorized, scoped inputs for one project (K-2 step 2)."""
+class Fenced(Exception):  # noqa: N818 - a stop, not a bug
+    """Raised by :meth:`Fence.check`: the claim was lost or the deadline passed."""
 
-    def head(self) -> str | None:
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class Fence:
+    """The claim and the total deadline, checked before every external step
+    (company-knowledge K-2). ``timeout()`` clamps each step's own timeout to
+    the time left, so no step is left running in the background: work is cut
+    by its own bounded timeout, never abandoned in a thread."""
+
+    def __init__(
+        self,
+        *,
+        deadline: datetime,
+        now: Callable[[], datetime],
+        holds: Callable[[], bool],
+    ) -> None:
+        self.deadline, self._now, self._holds = deadline, now, holds
+
+    def left(self) -> float:
+        return max(0.0, (self.deadline - self._now()).total_seconds())
+
+    def check(self) -> None:
+        if self.left() <= 0:
+            raise Fenced("deadline")
+        if not self._holds():
+            raise Fenced("lease_lost")
+
+    def timeout(self, cap: float) -> float:
+        """A step's timeout: at most ``cap``, never past the deadline."""
+        self.check()
+        return max(0.5, min(cap, self.left()))
+
+
+class Source(Protocol):
+    """Authorized, scoped inputs for one project (K-2 step 2). Every method
+    calls ``fence.check()`` before each external read."""
+
+    def head(self, fence: Fence) -> str | None:
         """The remote default-branch head, or None when unreadable."""
 
-    def inputs(self, sha: str) -> SourceInputs:
+    def inputs(self, sha: str, fence: Fence) -> SourceInputs:
         """The snapshot at ``sha`` and its metadata. Raises NoAccess."""
 
     def reverify(
-        self, sha: str, roster_digest: str | None, direction_revision: str | None
+        self, sha: str, roster_digest: str | None, direction_revision: str | None, fence: Fence
     ) -> Verify:
-        """One short bounded re-read just before commit (K-2 step 5)."""
+        """A fresh grant and membership proof, the head and the fresh
+        configuration, just before commit (K-2 step 5)."""
 
 
 @dataclass(frozen=True)
@@ -135,19 +174,15 @@ def _collectors(inp: SourceInputs, at: datetime) -> list[tuple[str, Callable[[],
     ]
 
 
-def _within(fn: Callable[[], Any], seconds: float) -> tuple[bool, Any]:
-    """(finished, result) of ``fn`` within ``seconds``; never raises for time.
-    A call that does not finish is abandoned (its thread is not reused)."""
-    if seconds <= 0:
-        return False, None
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        fut = pool.submit(fn)
-        return True, fut.result(timeout=seconds)
-    except concurrent.futures.TimeoutError:
-        return False, None
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+def beta_baseline_committed(store: IntelligenceStoreLike, ref: ProjectRef) -> bool:
+    """Whether Beta's first baseline for this generation is committed: a
+    current pointer exists and version 1 carries its linked starting snapshot
+    (``commit_first_baseline`` writes both atomically). A stored but
+    unpromoted or unlinked version is not that evidence (K-1)."""
+    if store.current(ref.tenant_id, ref.project_id, ref.generation) is None:
+        return False
+    first = store.first_version(ref.tenant_id, ref.project_id, ref.generation)
+    return first is not None and first.version == 1 and bool(first.snapshot_project)
 
 
 def refresh(
@@ -155,7 +190,7 @@ def refresh(
     *,
     reason: str,
     store: RefreshStore,
-    source_for: Callable[[ProjectRef], Source],
+    source_for: Callable[[ProjectRef, Fence], Source],
     recheck: Recheck,
     dry_run: bool = False,
     now: Callable[[], datetime] = _utcnow,
@@ -170,92 +205,81 @@ def refresh(
     on, why = enabled(ref.tenant_id, ref.project_id, env)
     if not on:
         return RefreshResult("skipped", "disabled", safe_message(why))
-    if ref.enrolled and store.first_version(ref.tenant_id, ref.project_id, ref.generation) is None:
-        return RefreshResult(
-            "skipped", "enrolled_before_beta",
-            "the project is enrolled and its first baseline is Beta's to write",
-        )  # fmt: skip
     started = now()
-    claim: RefreshReceipt | None = None
-    if not dry_run:
-        claim = store.claim_refresh(
-            tenant_id=ref.tenant_id, project_id=ref.project_id, generation=ref.generation,
-            reason=reason, lease_seconds=lease_seconds, now=started,
-        )  # fmt: skip
-        if claim is None:
-            return RefreshResult("skipped", "in_flight", "another refresh holds this project")
-    receipt_id = claim.id if claim is not None else None
+    try:
+        if ref.enrolled and not beta_baseline_committed(store, ref):
+            return RefreshResult(
+                "skipped", "enrolled_before_beta",
+                "the project is enrolled and Beta's first baseline is not committed",
+            )  # fmt: skip
+        claim: RefreshReceipt | None = None
+        if not dry_run:
+            claim = store.claim_refresh(
+                tenant_id=ref.tenant_id, project_id=ref.project_id, generation=ref.generation,
+                reason=reason, lease_seconds=lease_seconds, now=started,
+            )  # fmt: skip
+            if claim is None:
+                return RefreshResult("skipped", "in_flight", "another refresh holds this project")
+        at_start = store.current(ref.tenant_id, ref.project_id, ref.generation)
+    except Exception as e:  # noqa: BLE001 - a store that cannot be read is a result
+        return RefreshResult("failed", "storage", safe_message(f"{type(e).__name__}: {e}"))
     # The current pointer as this collection starts: a version promoted after
     # it wins at commit (a delayed worker never regresses the current SHA).
-    at_start = store.current(ref.tenant_id, ref.project_id, ref.generation)
     expected_current_id = at_start.baseline_id if at_start is not None else None
-    extra: dict[str, Any] = {}
+    receipt_id = claim.id if claim is not None else None
+    fields: dict[str, Any] = {}
 
     def finish(outcome: Outcome, code: str | None, message: str = "", **kw: Any) -> RefreshResult:
+        """Close this attempt's own receipt once (a newer one is never touched)."""
         msg = safe_message(message) if message else ""
         if claim is not None and outcome in ("unchanged", "superseded", "skipped", "failed"):
             try:
                 store.finish_refresh(
                     claim, outcome=outcome, reason_code=code, message=msg or None,
-                    finished_at=now(), **extra,
+                    finished_at=now(), **fields,
                 )  # fmt: skip
             except Exception:  # noqa: BLE001 - the result is still reported
                 pass
         return RefreshResult(outcome, code, msg, receipt_id=receipt_id, **kw)
 
-    def still_mine() -> bool:
-        return claim is None or store.claim_holds(claim, now())
-
+    fence = Fence(
+        deadline=started + timedelta(seconds=deadline_seconds),
+        now=now,
+        holds=(lambda: True) if claim is None else (lambda: store.claim_holds(claim, now())),
+    )
     try:
-        # ---- 2. authorized inputs ---------------------------------------------------
+        # ---- 2. authorized inputs (the source checks the fence before each read) -----
         try:
-            source = source_for(ref)
+            fence.check()
+            source = source_for(ref, fence)
+            observed = source.head(fence)
         except NoAccess as e:
             return finish("skipped", "no_access", str(e))
-        deadline = started + timedelta(seconds=deadline_seconds)
-
-        def left() -> float:
-            return (deadline - now()).total_seconds()
-
-        done, observed = _within(source.head, left())
-        if not done:
-            return finish("failed", "deadline", "the default head could not be read in time")
         if not observed:
             return finish("failed", "unverified", "the default head could not be read")
-        extra["observed_sha"] = observed
-        if not still_mine():
-            return RefreshResult("superseded", "lease_lost", receipt_id=receipt_id)
+        fields["observed_sha"] = observed
         try:
-            done, inp = _within(lambda: source.inputs(observed), left())
+            inp = source.inputs(observed, fence)
         except NoAccess as e:
             return finish("skipped", "no_access", str(e))
-        if not done:
-            return finish("failed", "deadline", "the checkout could not be read in time")
-        extra["roster_hash"] = inp.roster_digest
-        extra["direction_revision"] = inp.direction_revision
-        # ---- 3. collect, checking the claim before each collector ---------------------
+        fields["roster_hash"] = inp.roster_digest
+        fields["direction_revision"] = inp.direction_revision
+        # ---- 3. collect, checking the fence before each collector --------------------
         at = now()
         reads: list[DomainRead] = []
-        for domain, fn in _collectors(inp, at):
-            if not still_mine():
-                return RefreshResult("superseded", "lease_lost", receipt_id=receipt_id)
-            done, read = _within(fn, left())
-            reads.append(
-                read
-                if done
-                else DomainRead(
-                    domain, False, gap="the refresh deadline passed before this was read"
-                )
-            )
+        for _domain, fn in _collectors(inp, at):
+            fence.check()
+            reads.append(fn())
         gaps = tuple(r.gap for r in reads if not r.read and r.gap)
         # ---- 4. fingerprint -------------------------------------------------------------
         fp = evidence_fingerprint(
             reads, analyzed_sha=observed, direction_revision=inp.direction_revision,
             roster_digest=inp.roster_digest,
         )  # fmt: skip
-        extra["fingerprint"] = fp
+        fields["fingerprint"] = fp
         current = store.current(ref.tenant_id, ref.project_id, ref.generation)
         if current is not None and current.input_fingerprint == fp:
+            fields.update(baseline_id=current.baseline_id, version=current.version)
             return finish(
                 "unchanged", None, observed_sha=observed, baseline_id=current.baseline_id,
                 version=current.version, gaps=gaps,
@@ -285,16 +309,14 @@ def refresh(
                 "would_write", None, observed_sha=observed, facts=len(facts), gaps=gaps
             )
         # ---- 5. re-verify the source --------------------------------------------------
-        done, verdict = _within(
-            lambda: source.reverify(observed, inp.roster_digest, inp.direction_revision),
-            max(left(), 5.0),
-        )
-        if not done or verdict == "unavailable":
+        verdict = source.reverify(observed, inp.roster_digest, inp.direction_revision, fence)
+        if verdict == "unavailable":
             return finish("failed", "unverified", "the source could not be re-verified")
         if verdict == "no_access":
             return finish("failed", "no_access", "the grant no longer covers the repo")
         if verdict == "moved":
             return finish("superseded", "source_moved", "the source moved during the refresh")
+        fence.check()
         # ---- 6. commit --------------------------------------------------------------
         assert claim is not None
 
@@ -304,7 +326,7 @@ def refresh(
 
         outcome, code, written = store.commit_refresh(
             claim, baseline, facts, scores, expected_current_id=expected_current_id,
-            recheck=inside, now=now(),
+            recheck=inside, receipt_fields=fields, now=now(),
         )  # fmt: skip
         return RefreshResult(
             outcome,  # type: ignore[arg-type]
@@ -316,6 +338,10 @@ def refresh(
             facts=len(facts),
             gaps=gaps,
         )
+    except Fenced as f:
+        if f.code == "lease_lost":
+            return finish("superseded", "lease_lost", "another refresh took this project over")
+        return finish("failed", "deadline", "the refresh deadline passed")
     except IntegrityError as e:
         return finish("failed", "storage", str(e))
     except Exception as e:  # noqa: BLE001 - one project never stops a sweep
@@ -329,11 +355,14 @@ def receipts_of(store: RefreshStoreLike, ref: ProjectRef) -> Sequence[RefreshRec
 __all__ = [
     "DEFAULT_DEADLINE_SECONDS",
     "DEFAULT_LEASE_SECONDS",
+    "Fence",
+    "Fenced",
     "NoAccess",
     "RefreshResult",
     "RefreshStore",
     "Source",
     "SourceInputs",
+    "beta_baseline_committed",
     "receipts_of",
     "refresh",
     "safe_message",

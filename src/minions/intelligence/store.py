@@ -18,7 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -115,11 +115,21 @@ class RefreshStoreLike(Protocol):
         expected_current_id: str | None,
         recheck: Recheck,
         now: datetime,
+        receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]: ...
 
     def refresh_receipts(
         self, tenant_id: str, project_id: str, generation: int
     ) -> list[RefreshReceipt]: ...
+
+
+_SOURCE_FIELDS = ("observed_sha", "fingerprint", "roster_hash", "direction_revision")
+
+
+def _source_fields(fields: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The collected source fields a receipt keeps in the commit (K-2), so
+    the due rule can read what a success was made from."""
+    return {k: v for k, v in (fields or {}).items() if k in _SOURCE_FIELDS}
 
 
 def holds(receipt: RefreshReceipt, scope_receipts: Sequence[RefreshReceipt], now: datetime) -> bool:
@@ -225,6 +235,7 @@ class IntelligenceStore:
         expected_current_id: str | None,
         recheck: Recheck,
         now: datetime,
+        receipt_fields: Mapping[str, Any] | None = None,
     ) -> tuple[str, str | None, Baseline | None]:
         """Fence, re-check, allocate (max + 1), insert, promote and receipt,
         all under one lock and one save, so no orphan is ever left."""
@@ -239,8 +250,8 @@ class IntelligenceStore:
                 for i, raw in enumerate(raws):
                     if raw.get("id") == receipt.id and raw.get("outcome") == "in_flight":
                         done = RefreshReceipt.model_validate(raw).model_copy(
-                            update={"outcome": outcome, "reason_code": code,
-                                    "finished_at": now, **extra}
+                            update={**_source_fields(receipt_fields), "outcome": outcome,
+                                    "reason_code": code, "finished_at": now, **extra}
                         )  # fmt: skip
                         raws[i] = done.model_dump(mode="json")
 

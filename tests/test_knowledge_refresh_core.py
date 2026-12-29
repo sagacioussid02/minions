@@ -58,10 +58,14 @@ class _Source:
         self.on_inputs = kw.get("on_inputs")
         self.reads = 0
 
-    def head(self) -> str | None:
+    repo = "o/r"
+
+    def head(self, fence: Any) -> str | None:
+        fence.check()
         return self.sha
 
-    def inputs(self, sha: str) -> SourceInputs:
+    def inputs(self, sha: str, fence: Any) -> SourceInputs:
+        fence.check()
         self.reads += 1
         if self.on_inputs:
             self.on_inputs()
@@ -81,7 +85,7 @@ class _Source:
             roster_digest=roster_hash(self.roster),
         )
 
-    def reverify(self, sha: str, roster: str | None, direction: str | None) -> str:
+    def reverify(self, sha: str, roster: str | None, direction: str | None, fence: Any) -> str:
         return str(self.verdict)
 
 
@@ -103,7 +107,7 @@ def _run(store: IntelligenceStore, src: Any, *, env: dict[str, str] | None = ON,
         kw.pop("ref", _ref()),
         reason="manual",
         store=store,  # type: ignore[arg-type]
-        source_for=lambda _r: src,
+        source_for=lambda _r, _f: src,
         recheck=kw.pop("recheck", lambda _c: None),
         now=kw.pop("now", _Clock()),
         env=env,
@@ -274,7 +278,7 @@ def test_an_enrolled_project_before_beta_is_skipped(tmp_path: Path, repo: tuple[
 def test_no_identity_is_skipped(tmp_path: Path) -> None:
     out = refresh(
         None, reason="manual", store=IntelligenceStore(tmp_path / "i.json"),  # type: ignore[arg-type]
-        source_for=lambda _r: None, recheck=lambda _c: None, env=ON,  # type: ignore[arg-type,return-value]
+        source_for=lambda _r, _f: None, recheck=lambda _c: None, env=ON,  # type: ignore[arg-type,return-value]
     )  # fmt: skip
     assert (out.outcome, out.reason_code) == ("skipped", "no_identity")
 
@@ -287,7 +291,7 @@ def test_a_dry_run_writes_nothing(tmp_path: Path, repo: tuple[Path, str]) -> Non
 
 
 def test_no_access_from_the_source_is_skipped(tmp_path: Path) -> None:
-    def no(_r: Any) -> Any:
+    def no(_r: Any, _f: Any) -> Any:
         raise NoAccess("no installation grant for this tenant")
 
     out = refresh(
@@ -308,30 +312,43 @@ def _manifest(repo: str = "o/r") -> Any:
     )
 
 
+def _fence(holds: Any = lambda: True) -> Any:
+    from minions.intelligence.refresh import Fence
+
+    return Fence(deadline=datetime.now(tz=UTC) + timedelta(minutes=5),
+                 now=lambda: datetime.now(tz=UTC), holds=holds)  # fmt: skip
+
+
 def _tenant_source(**kw: Any) -> Any:
     from types import SimpleNamespace
 
     from minions.intelligence.sources import TenantSource
 
     return TenantSource(
-        _manifest(),
+        kw.get("manifest", _manifest()),
         _ref(),
-        token_for=kw.get("token_for", lambda _t: "ghs_token"),
-        client_for=kw.get("client_for", lambda _tok, repo: SimpleNamespace(repo=repo)),
-        roster_for=lambda _m: {"engineer": "engineer"},
+        kw.get("fence", _fence()),
+        repo=kw.get("repo", "o/r"),
+        token_for=kw.get("token_for", lambda _t, _fresh: "ghs_token"),
+        covers=kw.get("covers", lambda _tok, _repo: True),
+        client_for=kw.get("client_for", lambda _tok, repo, _t: SimpleNamespace(repo=repo)),
+        manifest_now=kw.get("manifest_now", _manifest),
+        roster_for=kw.get("roster_for", lambda _m: {"engineer@demo": "Alice"}),
         direction_for=lambda _t, _p: (None, True),
     )
 
 
-def test_a_client_for_another_repo_is_refused() -> None:
+def test_a_client_for_another_repo_is_refused(repo: tuple[Path, str]) -> None:
     from types import SimpleNamespace
 
+    src = _tenant_source(client_for=lambda _tok, _repo, _t: SimpleNamespace(repo="other/repo"))
+    src._checkout = lambda _sha, _f: repo[0]  # type: ignore[method-assign]
     with pytest.raises(NoAccess):
-        _tenant_source(client_for=lambda _tok, _repo: SimpleNamespace(repo="other/repo"))
+        src.inputs(repo[1], _fence())
 
 
 def test_a_missing_grant_has_no_fallback() -> None:
-    def none(_t: str) -> str:
+    def none(_t: str, _fresh: bool) -> str:
         raise RuntimeError("no installation")
 
     with pytest.raises(NoAccess):
@@ -367,8 +384,14 @@ def test_skipped_only_runs_are_not_a_pass(repo: tuple[Path, str]) -> None:
     runs = [{"name": "a", "status": "completed", "conclusion": "skipped", "head_sha": sha},
             {"name": "b", "status": "completed", "conclusion": "neutral", "head_sha": sha}]  # fmt: skip
     assert _checks(runs, repo) == "skipped_only"
-    passed = [*runs, {"name": "c", "status": "completed", "conclusion": "success", "head_sha": sha}]
-    assert _checks(passed, repo) == "passed"
+    mixed = [*runs, {"name": "c", "status": "completed", "conclusion": "success", "head_sha": sha}]
+    assert _checks(mixed, repo) == "partial"  # Dot: "all success" is strict
+    ok = {"name": "c", "status": "completed", "conclusion": "success", "head_sha": sha}
+    assert _checks([ok], repo) == "passed"
+    # A success beside a run with no SHA is an incomplete inventory.
+    assert _checks([ok, {"name": "d", "status": "completed", "conclusion": "success"}], repo) == (
+        "unknown"
+    )
 
 
 def test_the_client_keeps_each_runs_head_sha() -> None:
@@ -472,3 +495,240 @@ def test_refresh_end_to_end_on_both_backends(both: Any, repo: tuple[Path, str]) 
     assert again.outcome == "unchanged"
     issues = _run(both, _Source(*repo, issues=[{"number": 4}]), ref=ref, env=env)
     assert (issues.outcome, issues.version) == ("written", 3), issues.message
+
+
+# ---- round 1 (Dot's hold on #761) ----------------------------------------------------
+
+
+def test_the_strict_grant_never_falls_back_for_the_founder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from minions.github import app_auth
+
+    def missing(_t: str) -> int:
+        raise app_auth.TenantInstallationMissingError("no installation")
+
+    monkeypatch.setattr(app_auth, "_load_installation_id", missing)
+    monkeypatch.setattr("minions.tenants.founder_on_worker", lambda: True)
+    monkeypatch.setattr("minions.tenants.founder_tenant_id", lambda: T)
+    with pytest.raises(app_auth.TenantInstallationMissingError):
+        app_auth.get_installation_token_strict(T)
+
+
+def test_an_installation_that_does_not_list_the_repo_is_no_access() -> None:
+    with pytest.raises(NoAccess):
+        _tenant_source(covers=lambda _tok, _repo: False)
+
+
+def test_a_grant_revoked_with_an_unchanged_head_fails_reverification() -> None:
+    calls: list[bool] = []
+
+    def token_for(_t: str, fresh: bool) -> str:
+        calls.append(fresh)
+        if fresh:
+            raise RuntimeError("installation suspended")
+        return "ghs_token"
+
+    src = _tenant_source(token_for=token_for)
+    src._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
+    assert src.reverify("a" * 40, None, "no-approved-direction", _fence()) == "no_access"
+    assert calls == [False, True]  # a fresh grant was minted, not the cached one reused
+
+
+def test_reverification_reads_membership_again() -> None:
+    answers = iter([True, False])
+    src = _tenant_source(covers=lambda _tok, _repo: next(answers))
+    src._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
+    assert src.reverify("a" * 40, None, "no-approved-direction", _fence()) == "no_access"
+
+
+def test_a_manifest_for_another_repo_or_tenant_is_refused() -> None:
+    from types import SimpleNamespace
+
+    with pytest.raises(NoAccess):
+        _tenant_source(repo="o/other")
+    other = SimpleNamespace(name="demo", tenant_id=P, source=_manifest().source)
+    with pytest.raises(NoAccess):
+        _tenant_source(manifest=other)
+
+
+def test_a_takeover_stops_every_further_read() -> None:
+    from minions.intelligence.refresh import Fenced
+    from minions.intelligence.sources import gather_github
+
+    state = {"mine": True}
+    reads: list[str] = []
+
+    class _GH:
+        def list_commit_check_runs(self, _sha: str) -> list[Any]:
+            reads.append("checks")
+            state["mine"] = False  # another worker takes the project over
+            return []
+
+        def latest_production_deployment(self) -> Any:
+            reads.append("deployments")
+
+        def list_open_issues(self) -> list[Any]:
+            reads.append("issues")
+            return []
+
+        def list_open_pull_requests(self) -> list[Any]:
+            reads.append("prs")
+            return []
+
+    with pytest.raises(Fenced):
+        gather_github(_GH(), "a" * 40, revision="r", fence=_fence(lambda: state["mine"]))
+    assert reads == ["checks"]
+
+
+def test_a_lost_claim_closes_its_own_receipt_once(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    clock = _Clock()
+
+    def takeover() -> None:
+        clock.t = T0 + timedelta(hours=2)
+        store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="takeover",
+                            lease_seconds=900, now=clock.t)  # fmt: skip
+
+    out = _run(store, _Source(*repo, on_inputs=takeover), now=clock, lease_seconds=60,
+               deadline_seconds=86400)  # fmt: skip
+    assert (out.outcome, out.reason_code) == ("superseded", "lease_lost")
+    rows = {r.reason: r.outcome for r in store.refresh_receipts(T, P, 1)}
+    assert rows == {"manual": "superseded", "takeover": "in_flight"}  # newer untouched
+
+
+def test_refresh_runs_in_the_callers_tenant_scope(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    from minions.db import connection
+
+    seen: list[Any] = []
+
+    def look() -> None:
+        seen.append(connection._active_tenant.get())
+
+    with connection.tenant_scope(T):
+        _run(IntelligenceStore(tmp_path / "i.json"), _Source(*repo, on_inputs=look))
+    assert seen == [T]
+
+
+def test_a_successful_receipt_keeps_its_source_fields(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    out = _run(store, _Source(*repo))
+    r = store.refresh_receipts(T, P, 1)[-1]
+    assert out.outcome == r.outcome == "written"
+    assert r.observed_sha == repo[1] and r.fingerprint and r.roster_hash
+    assert r.direction_revision == "d1:v1"
+
+
+def test_an_unavailable_store_is_a_typed_failure(tmp_path: Path, repo: tuple[Path, str]) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+
+    def down(**_kw: Any) -> Any:
+        raise OSError("connection to server at db://u:p@host failed")
+
+    store.claim_refresh = down  # type: ignore[method-assign]
+    out = _run(store, _Source(*repo))
+    assert (out.outcome, out.reason_code) == ("failed", "storage")
+    assert "u:p@" not in out.message
+
+
+def test_an_orphan_beta_version_is_not_beta_evidence(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+    orphan = Baseline(tenant_id=T, project_id=P, generation=1, version=1,
+                      input_fingerprint="o", disposition="partial")  # fmt: skip
+    store.insert_version(orphan)  # stored, never promoted, no starting snapshot
+    src = _Source(*repo)
+    out = _run(store, src, ref=_ref(startup_mode="beta"))
+    assert (out.outcome, out.reason_code, src.reads) == ("skipped", "enrolled_before_beta", 0)
+    linked = Baseline(tenant_id=T, project_id=P, generation=1, version=1,
+                      input_fingerprint="b", disposition="partial",
+                      snapshot_project="demo")  # fmt: skip
+    store2 = IntelligenceStore(tmp_path / "j.json")
+    store2.insert_version(linked)
+    store2.promote(linked, expected_baseline_id=None)
+    assert _run(store2, _Source(*repo), ref=_ref(startup_mode="beta")).outcome == "written"
+
+
+def test_the_roster_hash_sees_names_and_seats() -> None:
+    one = roster_hash({"engineer@demo": "Alice"})
+    assert one != roster_hash({"engineer@demo": "Bob", "engineer@demo#1": "Carol"})
+    assert one != roster_hash({"engineer@demo": "Bob"})
+
+
+def test_reverification_reads_the_fresh_roster() -> None:
+    from types import SimpleNamespace
+
+    fresh = SimpleNamespace(**{**vars(_manifest()), "agents": "changed"})
+    src = _tenant_source(
+        manifest_now=lambda: fresh,
+        roster_for=lambda m: {"engineer@demo": "Bob" if getattr(m, "agents", "") else "Alice"},
+    )
+    src._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
+    before = roster_hash({"engineer@demo": "Alice"})
+    assert src.reverify("a" * 40, before, "no-approved-direction", _fence()) == "moved"
+
+
+def test_the_production_roster_is_seat_by_seat() -> None:
+    from minions.intelligence.sources import roster_of
+    from minions.models.manifest import load_active_manifests
+    from tests.test_pr_review_loop import PROJECTS_DIR
+
+    m = next(iter(load_active_manifests(PROJECTS_DIR).values()))
+    seats = roster_of(m)
+    assert seats and all("@" in k for k in seats)
+
+
+def test_a_stale_repo_is_caught_inside_the_commit() -> None:
+    from types import SimpleNamespace
+
+    from minions.intelligence.live import Canonical, recheck_for
+
+    c = Canonical(_ref(), "o/r")
+    moved = Canonical(_ref(), "o/replacement")
+    assert recheck_for(c, lambda: (moved, ""))(None) == "repo_changed"
+    bumped = Canonical(ProjectRef(tenant_id=T, project_id=P, name="demo", generation=2), "o/r")
+    assert recheck_for(c, lambda: (bumped, ""))(None) == "generation_changed"
+    assert recheck_for(c, lambda: (c, ""))(None) is None
+
+    class _Cur:
+        def __init__(self, row: Any) -> None:
+            self.row, self.sql = row, ""
+
+        def execute(self, sql: str, _p: Any) -> None:
+            self.sql = sql
+
+        def fetchone(self) -> Any:
+            return self.row
+
+    cur = _Cur((P, 1, "O/Replacement"))
+    assert recheck_for(c, lambda: (c, ""))(cur) == "repo_changed"
+    assert "FOR SHARE" in cur.sql
+    assert recheck_for(c, lambda: (c, ""))(_Cur((P, 1, "o/r"))) is None
+    _ = SimpleNamespace
+
+
+def test_the_repo_recheck_reads_the_row_in_the_commit_transaction(both: Any) -> None:
+    if isinstance(both, IntelligenceStore):
+        pytest.skip("the row read is Postgres's")
+    from minions.db.connection import connect
+    from minions.intelligence.live import Canonical, recheck_for
+    from tests.test_intelligence_records import P as RP
+    from tests.test_intelligence_records import T as RT
+
+    c = Canonical(ProjectRef(tenant_id=RT, project_id=RP, name="go-tally"), "o/r")
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            'UPDATE tenant_projects SET manifest_json = \'{"source": {"repo": "O/R"}}\'::jsonb '
+            "WHERE project_id = %s",
+            (RP,),
+        )
+        assert recheck_for(c, lambda: (c, ""))(cur) is None
+        cur.execute(
+            "UPDATE tenant_projects SET manifest_json = "
+            '\'{"source": {"repo": "o/replacement"}}\'::jsonb WHERE project_id = %s',
+            (RP,),
+        )
+        assert recheck_for(c, lambda: (c, ""))(cur) == "repo_changed"
