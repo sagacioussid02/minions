@@ -27,6 +27,7 @@ function load(file) {
 
 const {
   buildSprintCrew,
+  uniqueTasks,
   sprintContextNote,
   memberAsAgent,
   effortPoints,
@@ -178,4 +179,44 @@ test("the context note names the project, sprint, goal and the agent's own cards
   assert.ok(note.includes("Sprint goal: Land CI at last"));
   assert.ok(note.includes("- Add CI workflow — blocked (3 pts)"));
   assert.ok(note.length <= 2000);
+});
+
+// #764: AaaG's board read "Vera — 50 pts · 25 in review — at capacity" for
+// 5 tasks of 10 points, because one decision is one card per PR it opened
+// and every such card carries the decision's whole task list.
+test("a decision shown as five PR cards counts each of its tasks once (#764)", () => {
+  const tasks = [1, 2, 3, 4, 5].map(() =>
+    task({
+      project: "AaaG",
+      owner_agent_id: "engineer@AaaG",
+      owner_display_name: "Vera",
+      estimated_effort: "s",
+      status: "review",
+    }),
+  );
+  const cards = tasks.map((_, i) => ({ ...card(tasks), pr_number: 41 + i }));
+  assert.equal(uniqueTasks(cards).length, 5);
+  const crew = buildSprintCrew(cards, [agent({ id: "engineer@AaaG", display_name: "Vera" })]);
+  assert.equal(crew.members.length, 1);
+  const vera = crew.members[0];
+  assert.equal(vera.in_review, 5);
+  assert.equal(vera.points_taken, 10);
+  assert.equal(vera.tasks.length, 5);
+});
+
+test("tasks of different decisions are all kept (#764)", () => {
+  const a = task({ decision_id: "d1" });
+  const b = task({ decision_id: "d2" });
+  const cards = [card([a]), { ...card([b]), decision_id: "d2" }, card([a])];
+  assert.deepEqual(
+    Array.from(uniqueTasks(cards), (t) => t.id),
+    [a.id, b.id],
+  );
+});
+
+test("an unknown model tier is not shown (#764)", () => {
+  const crew = buildSprintCrew([card([task()])], [agent({ tier: "unknown" })]);
+  assert.equal(crew.members[0].model_tier, null);
+  const known = buildSprintCrew([card([task()])], [agent({ tier: "sonnet" })]);
+  assert.equal(known.members[0].model_tier, "sonnet");
 });
