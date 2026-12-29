@@ -160,6 +160,30 @@ def test_knowledge_is_the_projects_confident_learning_newest_first() -> None:
     assert lines == ["new (engineer)", "old (engineer)"]
 
 
+def test_review_notes_are_not_knowledge() -> None:
+    # ts-tally, Dec 25: an unmerged PR's review note ("index.ts exports
+    # splitEvenly") read as a fact about main and blocked a correct PR.
+    class R:
+        def __init__(self, fact: str, source: str) -> None:
+            self.fact, self.confidence, self.role = fact, "medium", "engineer"
+            self.source_type = source
+            self.created_at = datetime(2026, 12, 25, tzinfo=UTC)
+
+    m = _manifest()
+    src = _sources(
+        m,
+        learning=_Learning(
+            [
+                R("index.ts exports splitEvenly", "review"),
+                R("PR review is changes_requested", "pr_review"),
+                R("Deploys fail without the API key", "deploy_outcome"),
+            ]
+        ),
+    )
+    lines = build_context(TID, m, src).section("knowledge").lines
+    assert lines == ["Deploys fail without the API key (engineer)"]
+
+
 def test_the_risk_words_come_from_the_risk_floor() -> None:
     m = _manifest()
     risk = " ".join(build_context(TID, m, _sources(m)).section("risk").lines)

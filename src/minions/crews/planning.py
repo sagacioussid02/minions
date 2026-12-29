@@ -17,10 +17,10 @@ from __future__ import annotations
 import json
 import logging
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
@@ -38,7 +38,6 @@ from minions.crews.plan_grounding import (
     drop_ungrounded_premises,
     grounding_violations,
     premise_violations,
-    small_repo_violations,
 )
 from minions.direction.model import DirectionRecord
 from minions.direction.planning import (
@@ -48,13 +47,34 @@ from minions.direction.planning import (
     enforce_milestones,
     milestone_violations,
 )
+from minions.intelligence.cohort import enabled as cohort_enabled
+from minions.intelligence.planning import (
+    KnowledgeContext,
+    knowledge_section,
+    local_scope_check,
+    presentable,
+    stamp_knowledge,
+)
+from minions.kpis.steering import KpiStatus, kpi_context_block, kpi_violations
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
 from minions.models.sprint_plan import StructuredSprintPlan
 from minions.observability import add_metadata, observe_crew
 from minions.onboarding.profile import SMALL_REPO_CAP
+from minions.questions.feedback import (
+    FeedbackItem,
+    feedback_context_block,
+    feedback_violations,
+    stamp_feedback,
+)
 from minions.sprint_audit.planning import audit_note, audit_violations, stamp_audit
 from minions.sprint_audit.store import StoredAudit
+from minions.sprint_audit.value_check import (
+    CloseEvidence,
+    close_evidence_block,
+    floor_violations,
+    stamp_floor,
+)
 from minions.war_room.models import WarRoom
 from minions.war_room.priority import brief_block, enforce_labels, highest, label_violations
 
@@ -87,14 +107,18 @@ class PlanningRefusedStaleError(RuntimeError):
 
 
 def _small_repo_rules(plan: StructuredSprintPlan) -> list[str]:
-    """The retry's instructions for a small repo (#299 D4)."""
-    out = [str(v) for v in small_repo_violations(plan)]
+    """The retry's instructions for a small repo (#299 D4).
+
+    The per-item scope rule that used to be applied here via
+    ``small_repo_violations`` now lives in the grounding pass for every
+    repo (work-orders-plan-gate D4); what remains is the small-repo cap.
+    """
     if plan.total_items() > SMALL_REPO_CAP:
-        out.append(
+        return [
             f"small repo: propose at most {SMALL_REPO_CAP} items (got {plan.total_items()}); "
             "leave categories empty rather than fill them"
-        )
-    return out
+        ]
+    return []
 
 
 class PlanningNothingGroundedError(RuntimeError):
@@ -212,6 +236,14 @@ def run_planning_crew(
     audit_unavailable: bool = False,
     goal: SettledGoal | None = None,
     architecture_note: str = "",
+    kpi_statuses: Sequence[KpiStatus] | None = None,
+    learning_note: str = "",
+    feedback: Sequence[FeedbackItem] | None = None,
+    close_evidence: CloseEvidence | None = None,
+    knowledge: KnowledgeContext | None = None,
+    knowledge_state: str = "disabled",
+    knowledge_check: Callable[[KnowledgeContext], str | None] | None = None,
+    knowledge_refresh: dict[str, Any] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -233,6 +265,26 @@ def run_planning_crew(
     ``goal`` is the sprint's settled goal (ten-sprint-plan D6): the plan's
     goal is its text word for word, and an unconfirmed goal allows no
     high-risk item. None means the crew writes the goal, as before.
+
+    ``kpi_statuses`` are the project's targeted-KPI statuses
+    (delivery-floor-owner-feedback D7): the crew sees current vs target,
+    and the plan must name each off-target KPI in an item's ``kpi``.
+    None/empty means no KPI steering this run.
+
+    ``feedback`` is the project's owner feedback from its latest
+    answered sprint_review (delivery-floor-owner-feedback D6): the crew
+    sees every item, and the plan must consume each one — an item's
+    ``addresses_feedback`` naming it, or a PO response in the plan's
+    ``feedback_responses``. None/empty means no feedback gate this run.
+
+    ``close_evidence`` is the prior sprint's close evidence
+    (crew-lead-loop D2): floor verdict/counts from its ``sprint_floor``
+    record, KPI deltas from the close report, ``sprint_review`` state
+    and the lead close assessment. The crew sees it, and the plan must
+    answer a below-floor prior — an item's ``addresses_floor`` naming
+    it, or the plan's ``floor_response`` — under the same
+    retry-then-stamp rule as feedback. None means no prior sprint (or
+    no readable floor record): the value check is inert.
     """
     if war_room is not None and war_room.project != manifest.name:
         war_room = None
@@ -255,6 +307,43 @@ def run_planning_crew(
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
     direction_note += architecture_note
+    # company-knowledge K-3: the pinned baseline, re-checked against the
+    # project being planned right now, in its own section (cohort only; a
+    # project outside the cohort sees no change). Citations are recorded,
+    # never required.
+    if knowledge is not None:
+        # Identity, cohort and switch, and the repo's installation grant,
+        # checked just before the section is assembled; anything missing
+        # or unverifiable shows no knowledge and planning goes on.
+        refused = local_scope_check(knowledge, manifest)  # whatever the callback says
+        if refused is None:
+            try:
+                refused = (
+                    knowledge_check(knowledge) if knowledge_check is not None else "unverified"
+                )
+            except Exception:  # noqa: BLE001 - an unverifiable context is not shown
+                refused = "unverified"
+        if refused is None and not cohort_enabled(knowledge.tenant_id, knowledge.project_id)[0]:
+            refused = "disabled"
+        if refused is not None:
+            logger.warning("knowledge context refused for %s: %s", manifest.name, refused)
+            knowledge, knowledge_state = None, f"context_refused:{refused}"
+        else:
+            knowledge = presentable(knowledge)  # the exact set shown and citable
+            direction_note += knowledge_section(knowledge)
+    # delivery-floor-owner-feedback D7: KPI targets steer the plan — the
+    # crew sees current vs target, and the plan rule below requires an
+    # item naming each off-target KPI.
+    kpi_note = kpi_context_block(kpi_statuses or [])
+    # delivery-floor-owner-feedback D6: the owner's sprint_review
+    # feedback steers the plan the same way — seen in context, consumed
+    # by the plan rule below, stamped when still unconsumed.
+    feedback_items = list(feedback or [])
+    feedback_note = feedback_context_block(feedback_items)
+    # crew-lead-loop D2: the prior sprint's floor result steers the plan
+    # the same way — seen in context (the close-evidence block), consumed
+    # by the value-check rule below, stamped when still unanswered.
+    floor_note = close_evidence_block(close_evidence)
     project = manifest.name
     cadence = manifest.cadence_profile
 
@@ -313,6 +402,11 @@ def run_planning_crew(
             dry.structured_plan, _ = enforce_goal(
                 dry.structured_plan, goal, direction=direction, sprint_number=sprint_number
             )
+            dry.structured_plan = stamp_feedback(dry.structured_plan, feedback_items)
+            dry.structured_plan = stamp_floor(dry.structured_plan, close_evidence)
+            dry.structured_plan = stamp_knowledge(
+                dry.structured_plan, knowledge, knowledge_state, knowledge_refresh
+            )
         return dry
 
     if api_key is None:
@@ -333,6 +427,10 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
+            learning_note=learning_note,
+            feedback_note=feedback_note,
+            floor_note=floor_note,
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -352,6 +450,10 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
+            learning_note=learning_note,
+            feedback_note=feedback_note,
+            floor_note=floor_note,
         )
 
     try:
@@ -367,15 +469,10 @@ def run_planning_crew(
         composition_violations.append("the sprint is not valid structured JSON")
     else:
         composition_violations.extend(_plan_actionability_violations(structured_plan))
-        owner_goal = goal is not None and goal.source in ("owner", "confirmed")
-        if not composition_violations and not small and not owner_goal:
-            # #299 D4: a small repo's cap overrides the category floor, so
-            # the floor can't force invented items back in. First-user test
-            # M2: neither can an owner's sprint goal — the floor turned
-            # "Sprint 0: fix the bug and add CLI tests" into a sprint led by
-            # the feature the owner had put in Sprint 1 ("re-introduced now
-            # ... because the sprint plan requires at least one feature").
-            composition_violations.extend(structured_plan.validate_composition())
+        # work-orders-plan-gate D4: there is no category composition floor
+        # any more — sections may be empty. What replaces it is the
+        # work-order contract, enforced per item by the grounding pass
+        # below (an executable item must record its planned scope).
         if grounded_first_draft and structured_plan.features:
             composition_violations.append("omit features without an owner brief")
         if small:
@@ -397,6 +494,9 @@ def run_planning_crew(
         composition_violations.extend(milestone_violations(structured_plan, direction))
         composition_violations.extend(audit_violations(structured_plan, last_audit))
         composition_violations.extend(goal_violations(structured_plan, goal))
+        composition_violations.extend(kpi_violations(structured_plan, kpi_statuses or []))
+        composition_violations.extend(feedback_violations(structured_plan, feedback_items))
+        composition_violations.extend(floor_violations(structured_plan, close_evidence))
     if composition_violations:
         logger.info(
             "sprint composition violations for %s: %s — retrying manager synthesis once",
@@ -416,6 +516,10 @@ def run_planning_crew(
             sprint_number=sprint_number,
             recent_sprints=recent_sprints,
             direction_note=direction_note,
+            kpi_note=kpi_note,
+            learning_note=learning_note,
+            feedback_note=feedback_note,
+            floor_note=floor_note,
         )
         if retried_text is not None:
             try:
@@ -432,12 +536,6 @@ def run_planning_crew(
                     dropped=["No actionable structured plan without an owner brief."],
                 )
             raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
-        if not small and (remaining := structured_plan.validate_composition()):
-            logger.warning(
-                "sprint composition still invalid after retry for %s: %s — submitting grounded items",
-                project,
-                "; ".join(remaining),
-            )
     if structured_plan is None:
         raise ValueError(f"planning failed for {project}: no actionable structured sprint plan")
     dropped: list[str] = []
@@ -445,8 +543,9 @@ def run_planning_crew(
         violations = grounding_violations(
             structured_plan, profile, ref_lookup, plan_facts, symbol_lookup
         )
-        if small:
-            violations += small_repo_violations(structured_plan)
+        # The no-planned-scope rule lives in grounding_violations for every
+        # repo now (work-orders D4), so the small-repo pass is not applied
+        # again here — that would flag the same items twice.
         structured_plan, dropped = drop_ungrounded(structured_plan, violations)
         if small:
             structured_plan, over = cap_items(structured_plan, SMALL_REPO_CAP)
@@ -481,8 +580,20 @@ def run_planning_crew(
             logger.warning("war room labels for %s: %s", project, "; ".join(war_room_notes))
     structured_plan, milestone_notes = enforce_milestones(structured_plan, direction)
     structured_plan = stamp_audit(structured_plan, last_audit)
+    structured_plan = stamp_feedback(structured_plan, feedback_items)
+    # Stamp the floor outcome against the FINAL retained plan (as the
+    # dry-run path does): enforce_goal can drop the high-risk
+    # floor-addressing order under an unconfirmed goal, and a stamp
+    # taken before that would claim an "order" answer the persisted
+    # plan no longer contains. Nothing between the two calls reads
+    # floor_answer/floor_unaddressed — the retry loop above works on
+    # candidate plans via floor_violations, not this final stamp.
     structured_plan, goal_notes = enforce_goal(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
+    )
+    structured_plan = stamp_floor(structured_plan, close_evidence)
+    structured_plan = stamp_knowledge(
+        structured_plan, knowledge, knowledge_state, knowledge_refresh
     )
     if structured_plan.total_items() == 0:
         raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
@@ -597,6 +708,10 @@ def _sprint_context_block(
     today: date | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
+    learning_note: str = "",
+    feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """Tell the crew which sprint it is planning and what today's date is.
 
@@ -639,6 +754,21 @@ def _sprint_context_block(
         out += "\n\n## Project direction\n" + direction
     if audit_head:
         out += audit_head + audit
+    if kpi_note:
+        # delivery-floor-owner-feedback D7: targeted KPIs, current vs target.
+        out += "\n\n## KPI targets\n" + kpi_note
+    if learning_note:
+        # delivery-floor-owner-feedback D8: what the crew has learned on
+        # this project, sprint-close outcome rows first.
+        out += "\n\n## Learning from past sprints\n" + learning_note
+    if feedback_note:
+        # delivery-floor-owner-feedback D6: the owner's sprint_review
+        # feedback; every item must be consumed by the plan.
+        out += "\n\n## Owner feedback\n" + feedback_note
+    if floor_note:
+        # crew-lead-loop D2: the prior sprint's close evidence; a
+        # below-floor result must be answered by the plan.
+        out += "\n\n## Prior sprint close evidence\n" + floor_note
     return out
 
 
@@ -654,6 +784,10 @@ def _run_debate_planning_pipeline(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
+    learning_note: str = "",
+    feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """5-voice debate. Returns the raw synthesizer output text.
 
@@ -689,7 +823,13 @@ def _run_debate_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
+        sprint_number,
+        recent_sprints=recent_sprints,
+        direction_note=direction_note,
+        kpi_note=kpi_note,
+        learning_note=learning_note,
+        feedback_note=feedback_note,
+        floor_note=floor_note,
     ) + _planning_guidance_block(manifest.planning_guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent "
@@ -805,6 +945,9 @@ def _run_debate_planning_pipeline(
                   "estimated_effort": "m",
                   "suggested_owner_role": "engineer",
                   "origin": "crew",
+                  "kpi": "rework_rate",
+                  "addresses_feedback": [],
+                  "addresses_floor": null,
                   "files": ["src/tally.go"],
                   "symbols": ["NetBalances"],
                   "adds_symbols": ["FormatMoney"],
@@ -818,6 +961,8 @@ def _run_debate_planning_pipeline(
               "tech_debt": [],
               "ops": [],
               "docs": [],
+              "feedback_responses": {{}},
+              "floor_response": "",
               "risks":     [ "short string per risk" ],
               "discussion": [
                 "PO raised the mobile add-to-cart item; Principal agreed it ships first.",
@@ -834,6 +979,22 @@ def _run_debate_planning_pipeline(
               - For items with estimated_effort 'l' or 'xl', break into 2-4
                 subtasks each (each subtask effort 's' or smaller). Cap total
                 subtasks across the whole plan at 8.
+              - Set "kpi" on every item: the key of the KPI (from the KPI
+                targets section, when present) that this item moves, or
+                "none" when it moves no KPI. Every KPI marked OFF TARGET
+                there must be named by at least one item.
+              - Consume EVERY item in the Owner feedback section: name its
+                id in the "addresses_feedback" list of the item that does
+                the work (a repair id wants a repair order), or answer it
+                in the top-level "feedback_responses" map (id → one line
+                on why it is not being done). The owner reads both in the
+                proposal.
+              - Answer the Prior sprint close evidence section: if the
+                prior sprint closed below floor, name its sprint number
+                in the "addresses_floor" field of the item that addresses
+                the shortfall, or answer it in the top-level
+                "floor_response" (one line on why no order is being
+                raised). The owner reads both in the proposal.
               - Set "origin" on every item: "instruction" only when the item
                 directly carries out something the operator guidance above
                 actually asks for; "crew" when it comes from the pitches, the
@@ -856,7 +1017,8 @@ def _run_debate_planning_pipeline(
                 anything outside the vocabulary is dropped.
               - discussion[] MUST capture concrete "X pushed Y, accepted/
                 rejected because Z" attribution. Aim for 3-6 lines.
-              - Empty arrays are fine for sections with no real items.
+              - Empty arrays are fine for sections with no real items —
+                never invent an item to fill a category.
         """),
         agent=mgr,
         expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
@@ -949,6 +1111,10 @@ def _run_legacy_planning_pipeline(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
+    learning_note: str = "",
+    feedback_note: str = "",
+    floor_note: str = "",
 ) -> str:
     """Legacy 3-agent PO → Principal → Manager pipeline. Fallback path.
 
@@ -969,7 +1135,13 @@ def _run_legacy_planning_pipeline(
         else ""
     )
     guidance_block = _sprint_context_block(
-        sprint_number, recent_sprints=recent_sprints, direction_note=direction_note
+        sprint_number,
+        recent_sprints=recent_sprints,
+        direction_note=direction_note,
+        kpi_note=kpi_note,
+        learning_note=learning_note,
+        feedback_note=feedback_note,
+        floor_note=floor_note,
     ) + _planning_guidance_block(guidance)
     grounding_rule = (
         "Use ONLY signals present in the project profile or operator guidance. Do NOT invent issues, "
@@ -1005,7 +1177,13 @@ def _run_legacy_planning_pipeline(
             no markdown fences). discussion may be an empty list in this
             fallback path. Set each item's "origin" to "instruction" only
             when it directly carries out the operator guidance, otherwise
-            "crew".
+            "crew". Set each item's "kpi" to the key of the KPI it moves
+            (see the KPI targets section), or "none". Consume every Owner
+            feedback item: name its id in an item's "addresses_feedback",
+            or answer it in the plan's "feedback_responses" map. Answer a
+            below-floor prior sprint (see the close evidence section):
+            name its sprint number in an item's "addresses_floor", or
+            answer it in the plan's "floor_response".
             {guidance_block}
         """),
         agent=mgr,
@@ -1047,9 +1225,13 @@ def _retry_manager_synthesis(
     sprint_number: int | None = None,
     recent_sprints: RecentSprints | None = None,
     direction_note: str = "",
+    kpi_note: str = "",
+    learning_note: str = "",
+    feedback_note: str = "",
+    floor_note: str = "",
     grounded_first_draft: bool = False,
 ) -> str | None:
-    """One-shot corrective Manager call when composition rules fail.
+    """One-shot corrective Manager call when the plan rules fail.
 
     Returns the new raw text on success, or None on failure.
     """
@@ -1064,10 +1246,12 @@ def _retry_manager_synthesis(
         category_rule = (
             "Leave features empty; only propose repo-grounded maintenance."
             if grounded_first_draft
-            else "Aim for at least one feature, one tech debt, one ops, one docs, "
-            "and one or two bugs, where grounded work exists. An empty category "
-            "is better than an item added to fill it; never pull work the owner "
-            "put in a later sprint, and never cross the owner's non-goals."
+            else "Sections may be empty — never invent items to fill a "
+            "category, never pull work the owner put in a later sprint, and "
+            "never cross the owner's non-goals. Every item must be a "
+            "grounded work order: it records the files it changes, the "
+            "symbols it relies on or adds, and checks written only in the "
+            "fixed vocabulary."
         )
         corrective = Task(
             description=textwrap.dedent(f"""\
@@ -1086,7 +1270,7 @@ def _retry_manager_synthesis(
                 Project profile:
                 {profile_block}
 
-                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note)}{_planning_guidance_block(guidance)}
+                {_sprint_context_block(sprint_number, recent_sprints=recent_sprints, direction_note=direction_note, kpi_note=kpi_note, learning_note=learning_note, feedback_note=feedback_note, floor_note=floor_note)}{_planning_guidance_block(guidance)}
 
                 Previous output (verbatim):
                 {prior_output}
@@ -1095,7 +1279,13 @@ def _retry_manager_synthesis(
                 fixes the violations. Empty categories are allowed. No prose,
                 no fences. Keep each surviving item's "origin" stamp
                 ("instruction" only for items the operator guidance directly
-                asks for, otherwise "crew").
+                asks for, otherwise "crew") and its "kpi" (the KPI key it
+                moves, or "none"). Keep each surviving item's
+                "addresses_feedback" ids and the plan's
+                "feedback_responses" entries — every Owner feedback item
+                must stay consumed. Keep each surviving item's
+                "addresses_floor" and the plan's "floor_response" — a
+                below-floor prior sprint must stay answered.
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",

@@ -55,6 +55,7 @@ def _exists(*names: str):
 def test_split_evenly_is_flagged_and_net_balances_is_not() -> None:
     item = PlanItem(
         title="Use the even split when settling the ledger",
+        files=["src/index.ts"],
         symbols=["splitEvenly", "netBalances"],
     )
     violations = grounding_violations(
@@ -66,8 +67,14 @@ def test_split_evenly_is_flagged_and_net_balances_is_not() -> None:
 
 
 def test_symbol_added_by_another_item_in_the_plan_passes() -> None:
-    user = PlanItem(title="Settle with the even split", symbols=["splitEvenly"])
-    adder = PlanItem(title="Add the even split helper", adds_symbols=["splitEvenly"])
+    user = PlanItem(
+        title="Settle with the even split", files=["src/index.ts"], symbols=["splitEvenly"]
+    )
+    adder = PlanItem(
+        title="Add the even split helper",
+        files=["src/index.ts"],
+        adds_symbols=["splitEvenly"],
+    )
     violations = grounding_violations(
         _plan(user, adder), _profile(), symbol_lookup=_exists("splitEqually")
     )
@@ -75,7 +82,9 @@ def test_symbol_added_by_another_item_in_the_plan_passes() -> None:
 
 
 def test_unknown_symbol_is_never_a_violation() -> None:
-    item = PlanItem(title="Settle with the even split", symbols=["splitEvenly"])
+    item = PlanItem(
+        title="Settle with the even split", files=["src/index.ts"], symbols=["splitEvenly"]
+    )
     violations = grounding_violations(_plan(item), _profile(), symbol_lookup=lambda _name: None)
     assert violations == []
 
@@ -83,6 +92,7 @@ def test_unknown_symbol_is_never_a_violation() -> None:
 def test_subtask_inherits_parent_symbols_and_reports_the_parent_index() -> None:
     parent = PlanItem(
         title="Settle the ledger evenly",
+        files=["src/index.ts"],
         symbols=["splitEvenly"],
         subtasks=[PlanItem(title="Add the ghost total", symbols=["ghostTotal"])],
     )
@@ -101,6 +111,7 @@ def test_subtask_inherits_parent_symbols_and_reports_the_parent_index() -> None:
 def test_repeated_symbol_on_one_item_is_one_violation() -> None:
     item = PlanItem(
         title="Settle with the even split",
+        files=["src/index.ts"],
         symbols=["splitEvenly", "splitEvenly"],
     )
     violations = grounding_violations(
@@ -110,7 +121,9 @@ def test_repeated_symbol_on_one_item_is_one_violation() -> None:
 
 
 def test_no_lookup_means_no_symbol_violations() -> None:
-    item = PlanItem(title="Settle with the even split", symbols=["splitEvenly"])
+    item = PlanItem(
+        title="Settle with the even split", files=["src/index.ts"], symbols=["splitEvenly"]
+    )
     assert grounding_violations(_plan(item), _profile()) == []
 
 

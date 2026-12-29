@@ -296,7 +296,7 @@ def negative_claim_reasons(sentence: str, profile: ProjectProfile | None) -> lis
 
 # Bump when the deterministic grounding rules change materially (#389). It is
 # stamped on every proposal, so a pending one minted by an older build says so.
-PLANNER_VERSION = "grounding-3"
+PLANNER_VERSION = "grounding-4"
 
 
 @dataclass
@@ -663,6 +663,25 @@ def _executability_reasons(item: PlanItem) -> list[str]:
     return reasons
 
 
+# ---- completeness rule (work-orders-plan-gate D4) ------------------------------
+#
+# The work-order contract that replaces the category composition floor:
+# sections may be empty, but every executable item must record its planned
+# scope. This generalises the small-repo rule (#299 D4, ``_NAMES_FILE`` as
+# ``small_repo_violations`` uses it) to all repos: ``files`` empty across
+# the item and its subtasks, and no file named in its text, means the item
+# is not an order the engineer can fulfil — or the scope gate can check.
+
+
+def _scope_reasons(item: PlanItem) -> list[str]:
+    """Completeness violations for one top-level item, subtasks included."""
+    has_files = any(node.files for node in _walk(item))
+    names_file = any(_NAMES_FILE.search(t) for t in _texts(item))
+    if not has_files and not names_file:
+        return ["records no planned scope (files) and names no file it changes"]
+    return []
+
+
 def grounding_violations(
     plan: StructuredSprintPlan,
     profile: ProjectProfile,
@@ -683,6 +702,8 @@ def grounding_violations(
                 for reason in _symbol_reasons(item, plan_adds, symbol_lookup):
                     out.append(Violation(section, i, item.title, reason))
             for reason in _executability_reasons(item):
+                out.append(Violation(section, i, item.title, reason))
+            for reason in _scope_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
     return out
 

@@ -175,3 +175,112 @@ def test_a_reviewer_cannot_approve_past_a_doc_violation() -> None:
     approve = StructuredReview(role="qa_engineer", verdict="approve", summary="ok", body="ok")
     out = _apply_claim_guard(approve, ["`README.md`'s example imports `splitEvenly` ..."])
     assert out.verdict == "request_changes"
+
+
+# --- Go (go-tally #4, Dec 25) ------------------------------------------------
+
+GO_TALLY = """// Package tally splits shared expenses.
+package tally
+
+import "errors"
+
+// Share is one person's payment.
+type Share struct {
+	Name      string
+	PaidCents int
+}
+
+func SplitEqually(totalCents, people int) (int, error) {
+	if people <= 0 {
+		return 0, errors.New("people must be positive")
+	}
+	return totalCents / people, nil
+}
+
+func NetBalances(shares []Share) (map[string]int, error) { return nil, nil }
+
+func (s Share) String() string { return s.Name }
+
+const (
+	MaxPeople = 100
+	minCents  = 1
+)
+"""
+
+GO_README = """# go-tally
+
+```go
+package main
+
+import (
+	"fmt"
+
+	"github.com/minionsy/go-tally"
+)
+
+func main() {
+	shares := []tally.Share{{Name: "Asha", PaidCents: 900}}
+	per, _ := tally.SplitEqually(900, 3)
+	fmt.Println(tally.FormatMoney(int64(per)), tally.MaxPeople)
+	b, _ := tally.NetBalances(shares)
+	fmt.Println(b)
+}
+```
+"""
+
+
+def _go_repo(extra: dict[str, str] | None = None) -> tuple[dict[str, str], list[str]]:
+    files = {
+        "go.mod": "module github.com/minionsy/go-tally\n\ngo 1.22\n",
+        "tally.go": GO_TALLY,
+        "tally_test.go": "package tally\n\nfunc FormatMoney() {}\n",
+        **(extra or {}),
+    }
+    return files, list(files)
+
+
+def test_go_readme_calling_an_undeclared_function_is_flagged() -> None:
+    files, listing = _go_repo()
+    out = doc_example_violations([_F("README.md", GO_README)], files.get, lambda: listing)
+    assert len(out) == 1
+    assert "tally.FormatMoney" in out[0] and "does not declare `FormatMoney`" in out[0]
+
+
+def test_go_names_the_package_declares_pass() -> None:
+    files, listing = _go_repo(
+        {"money.go": 'package tally\n\nfunc FormatMoney(c int64) string { return "" }\n'}
+    )
+    assert doc_example_violations([_F("README.md", GO_README)], files.get, lambda: listing) == []
+
+
+def test_go_aliased_import_and_subpackage() -> None:
+    readme = (
+        '```go\nimport (\n\tt "github.com/minionsy/go-tally"\n'
+        '\t"github.com/minionsy/go-tally/money"\n)\n\n'
+        "var _ = t.SplitEqually\nvar _ = money.Format\nvar _ = money.Parse\n```\n"
+    )
+    files, listing = _go_repo({"money/money.go": "package money\n\nfunc Format() {}\n"})
+    out = doc_example_violations([_F("README.md", readme)], files.get, lambda: listing)
+    assert out == [
+        "`README.md`'s example uses `money.Parse`, but package `money` (money) does not "
+        "declare `Parse`"
+    ]
+
+
+def test_go_snippet_without_imports_uses_the_root_package() -> None:
+    readme = "```go\nper, err := tally.Split(900, 3)\n```\n"
+    files, listing = _go_repo()
+    out = doc_example_violations([_F("README.md", readme)], files.get, lambda: listing)
+    assert len(out) == 1 and "tally.Split`" in out[0]
+
+
+def test_go_other_packages_and_unknown_state_are_not_judged() -> None:
+    readme = '```go\nimport "strings"\n\nvar _ = strings.Fields\nvar _ = tally.Nope\n```\n'
+    files, listing = _go_repo()
+    # strings is not this module; tally isn't imported though the block imports.
+    assert doc_example_violations([_F("README.md", readme)], files.get, lambda: listing) == []
+    # No file list: Go is not checked at all.
+    assert doc_example_violations([_F("README.md", GO_README)], files.get) == []
+    # One unreadable package file: unknown, never a violation.
+    reads = {k: v for k, v in files.items() if k != "tally.go"}
+    assert doc_example_violations([_F("README.md", GO_README)], reads.get, lambda: listing) == []

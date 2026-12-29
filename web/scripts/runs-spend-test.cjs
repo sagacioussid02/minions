@@ -287,3 +287,40 @@ test("as-of spend queries cut off the superseding final at asOf too (#559)", asy
   await runs3.sandboxSpend("tenant-a");
   assert.match(liveCalls[0].text, /\(\?::timestamptz IS NULL OR f\.ts <= \?::timestamptz\)/);
 });
+
+// I-4b task 5: live budget holds are read with their tenant and shown apart
+// from spend; a missing table (before migration 0067) means no holds.
+test("live holds are read for the tenant, open and unknown only", async () => {
+  const calls = [];
+  const runs = loadRuns(async (strings, ...values) => {
+    calls.push({ text: strings.join("?"), values });
+    return [
+      { id: "h-1", project: "demo-site", operation: "beta.discovery", status: "open",
+        reason: null, held_usd: "0.40", created_at: new Date("2026-12-28T10:00:00Z") },
+      { id: "h-2", project: "demo-site", operation: "beta.refresh", status: "unknown",
+        reason: "timed out", held_usd: 0.25, created_at: "2026-12-28T09:00:00Z" },
+    ];
+  });
+  const out = await runs.tenantLiveHolds("tenant-a");
+  assert.equal(out.unreadable, false);
+  assert.equal(out.holds.length, 2);
+  assert.equal(out.holds[0].held_usd, 0.4);
+  assert.equal(out.holds[1].status, "unknown");
+  assert.match(calls[0].text, /FROM budget_holds/);
+  assert.match(calls[0].text, /tenant_id = \?::uuid AND status IN \('open', 'unknown'\)/);
+  assert.deepEqual([...calls[0].values], ["tenant-a"]);
+});
+
+test("no holds table yet reads as no holds; any other failure says unreadable", async () => {
+  const missing = loadRuns(async () => {
+    throw Object.assign(new Error("relation does not exist"), { code: "42P01" });
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(await missing.tenantLiveHolds("t"))), {
+    holds: [],
+    unreadable: false,
+  });
+  const broken = loadRuns(async () => {
+    throw new Error("connection reset");
+  });
+  assert.equal((await broken.tenantLiveHolds("t")).unreadable, true);
+});

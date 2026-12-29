@@ -12,7 +12,7 @@ import os
 from collections.abc import Iterable
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from minions.baseline.model import BaselineFacts, ProjectBaseline
 from minions.baseline.store import BaselineStoreLike
@@ -94,13 +94,21 @@ def capture_from_profile(
     profile: ProjectProfile,
     *,
     head_sha: str | None = None,
+    generation: int = 1,
+    project_id: str | None = None,
+    conn: Any | None = None,
 ) -> bool:
-    """Write the onboarding baseline if the project has none. Never raises."""
+    """Write the onboarding baseline for ``generation`` if it has none.
+
+    Without ``conn`` it never raises: a baseline never blocks planning.
+    With ``conn`` the write joins the caller's transaction (the Beta
+    startup writes this snapshot in the same transaction as its first
+    intelligence baseline), so a failure raises and rolls both back."""
     tenant = baseline_tenant(manifest)
     if tenant is None:
         return False
     try:
-        if store.get(tenant, manifest.name) is not None:
+        if store.get(tenant, manifest.name, generation) is not None:
             return False
         sha = head_sha or (profile.recent_commits[0].sha if profile.recent_commits else None)
         return store.save_if_absent(
@@ -110,9 +118,14 @@ def capture_from_profile(
                 source="onboarding",
                 head_sha=sha,
                 facts=facts_from_profile(profile, manifest.stage),
-            )
+                generation=generation,
+                project_id=project_id,
+            ),
+            conn=conn,
         )
     except Exception as e:  # noqa: BLE001 - a baseline never blocks planning
+        if conn is not None:
+            raise
         logger.warning("baseline for %s not written: %s", manifest.name, e)
         return False
 

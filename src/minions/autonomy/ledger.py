@@ -25,6 +25,7 @@ def ledger_entry(
     error: str | None = None,
     outcome: str | None = None,
     action: str = "merge",
+    evidence: dict[str, Any] | None = None,
 ) -> ActivityEntry:
     extra: dict[str, Any] = {
         "action": action,
@@ -36,6 +37,12 @@ def ledger_entry(
         "risk": verdict.effective_risk,
         "gates": [g.to_dict() for g in verdict.gates],
     }
+    if evidence:
+        # Verification evidence (ledger-truth): how the recorded outcome
+        # was checked against GitHub — merge commit sha, the mergeable
+        # state observed, the attempt a conflict row belongs to. Additive
+        # payload keys only; HQ's LedgerRow reads the fields above.
+        extra.update(evidence)
     if undo:
         extra["undo"] = undo
     return ActivityEntry(

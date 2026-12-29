@@ -45,6 +45,22 @@ def test_npm_commands_said_to_run_in_ci_are_both_flagged() -> None:
     assert any("describes CI as running" in v for v in found)
 
 
+def test_a_renamed_docs_old_path_still_counts_as_existing() -> None:
+    # A renamed doc's old path counts as existing for the doc-link
+    # check: a doc linking to the pre-rename path is not flagged when
+    # the PR itself renames that path (both rename paths are in the
+    # merged file set, via changed_paths).
+    pr = _doc(["See the [guide](docs/guide.md) for details."], "README.md") + [
+        {
+            "filename": "docs/new-guide.md",
+            "previous_filename": "docs/guide.md",
+            "status": "renamed",
+            "patch": "",
+        }
+    ]
+    assert find_unverifiable_claims(pr, TREE, branch_protected=False) == []
+
+
 def test_a_runbook_claiming_live_ci_and_protection_is_flagged() -> None:
     runbook = [
         "The `test` job in GitHub Actions runs on every pull request.",

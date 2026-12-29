@@ -57,6 +57,7 @@ export async function POST(req: NextRequest) {
   if (event === "installation" && payload.action === "deleted") {
     const id = payload.installation?.id;
     if (id) {
+      // tenant-scoping: allow-global — a signed GitHub event removes its own install.
       await sql()`DELETE FROM tenant_github_installations WHERE installation_id = ${id}`;
     }
   }

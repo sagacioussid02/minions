@@ -17,6 +17,8 @@ from uuid import UUID
 from minions.models.question import QuestionRecord, QuestionStatus
 from minions.notify.base import Notifier
 from minions.questions.attribution import asker_line
+from minions.questions.floor_waiver import FLOOR_WAIVER, parse_floor_waiver_answer
+from minions.questions.sprint_review import SPRINT_REVIEW, parse_sprint_review_answer
 from minions.questions.store_factory import QuestionStoreLike
 from minions.questions.sweep import question_block
 from minions.questions.view import (
@@ -73,6 +75,22 @@ def answer_question(
     q.answered_at = now
     q.approval_stale_reason = None
     capture_approval_revision(q, runs=runs)  # type: ignore[arg-type]
+    if q.kind == SPRINT_REVIEW:
+        # Delivery-floor D5: a sprint_review answer is parsed ONCE, here
+        # where it is recorded, into the pinned shape task 7's learning
+        # supersede reads — per-order thumbs keyed by task id plus the
+        # look-into text — replacing the standard approval revision.
+        # Parsing never raises on an owner answer.
+        orders = (q.filed_snapshot or {}).get("orders") or []
+        q.approval_revision = parse_sprint_review_answer(answer, orders)
+    if q.kind == FLOOR_WAIVER:
+        # Delivery-floor D3: a floor_waiver answer is parsed ONCE, here
+        # where it is recorded, into the pinned explicit-choice shape
+        # the floor computation reads — {"choice", "reason"} — replacing
+        # the standard approval revision. Free text alone never waives:
+        # only an answer starting with the explicit Waive option parses
+        # to a waiver. Parsing never raises on an owner answer.
+        q.approval_revision = parse_floor_waiver_answer(answer)
     store.save(q)
     return q
 

@@ -30,6 +30,7 @@ from minions.crews.engineer_runs_store import (
     EngineerRunStore,
     PRReviewerAssignment,
     ReviewerVerdict,
+    owner_only_held,
 )
 from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus, DecisionType
@@ -50,7 +51,10 @@ logger = logging.getLogger(__name__)
 # Bump when the review's deterministic checks change, so approvals made by the
 # older checks are reviewed again once. 2: doc examples must import only what
 # the project exports (#613); build output isn't a false claim (#618).
-REVIEW_CHECKS_VERSION = 2
+# 3: Go doc examples must use only what the package declares.
+# 4: review notes are no longer "knowledge", and a prior concern the code
+# contradicts doesn't block; escalated change requests are reviewed again too.
+REVIEW_CHECKS_VERSION = 4
 
 
 OutcomeStatus = Literal[
@@ -82,6 +86,10 @@ class PRReviewLoopReport(BaseModel):
     started_at: str
     finished_at: str
     outcomes: list[PRReviewLoopOutcome] = Field(default_factory=list)
+    # Bounded post-merge work-order outcomes from the tenant pass
+    # (Dot #747 point 5): WorkOrderCheckOutcome objects, typed as Any
+    # to keep this module free of a post_deploy_verify import cycle.
+    work_order_outcomes: list[Any] = Field(default_factory=list)
 
     @property
     def assigned(self) -> int:
@@ -207,8 +215,14 @@ def _doc_example_check(github: Any, record: EngineerRunRecord) -> list[str]:
         path: str
         content: str
 
+    def list_files() -> list[str] | None:
+        try:
+            return list(github.list_files(branch=branch))
+        except Exception:  # noqa: BLE001 - no file list: Go examples go unchecked
+            return None
+
     docs = [_Doc(p, c) for p in doc_paths if (c := read(p)) is not None]
-    return doc_example_violations(docs, read)
+    return doc_example_violations(docs, read, list_files)
 
 
 # Per-sweep cache populated inside ``run_pr_review_loop`` before each
@@ -883,6 +897,8 @@ def run_pr_review_loop(
     design_answerer: DesignAnswerer | None = None,
     learning_store: Any = None,
     in_place_dispatch: Literal["owner_sweep", "fix_decision"] = "owner_sweep",
+    task_store: Any = None,
+    post_merge_limit: int = 5,
 ) -> PRReviewLoopReport:
     """Assign and run internal crew reviewers for open minions PRs.
 
@@ -1023,10 +1039,17 @@ def run_pr_review_loop(
                 head_sha: str | None = None
                 with suppress(Exception):
                     head_sha = github.get_pull_request(record.pr_number or 0).head_sha
+                # An escalated change request was made by the older checks too,
+                # and the repair loop has stopped on it, so nothing else would
+                # look at it again (ts-tally #6, Dec 25: blocked on a review
+                # note about another PR's branch).
                 stale_checks = (
                     record.review_status == "crew_approved"
-                    and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
-                )
+                    or (
+                        record.review_status == "changes_requested"
+                        and record.escalated_question_id is not None
+                    )
+                ) and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
                 if (
                     head_sha
                     and record.reviewed_head_sha
@@ -1041,6 +1064,23 @@ def run_pr_review_loop(
                     record.crew_approved_at = None
                     record.reviewed_head_sha = None
                     record.merge_attempted_at = None
+                elif (
+                    head_sha
+                    and not dry_run
+                    and record.review_status == "reviewing"
+                    and record.reviewers
+                    and all(r.comment_posted_at is not None for r in record.reviewers)
+                    and (record.review_checks_version or 0) < REVIEW_CHECKS_VERSION
+                ):
+                    # Every reviewer posted, none approved or asked for
+                    # changes, so nothing would ever move this PR. twin #116
+                    # and #117 sat like this from Nov 16: the old fleet's
+                    # reviewer calls failed and recorded a bare comment. Once
+                    # per checks version, review again from the start.
+                    record.reviewers = []
+                    record.review_status = "not_started"
+                    record.merge_attempted_at = None
+                    record.review_checks_version = REVIEW_CHECKS_VERSION
 
                 if loop_mode != "off" and head_sha:
                     # engineer-loop D1: verify the pushed code once per head.
@@ -1200,7 +1240,16 @@ def run_pr_review_loop(
                     and record.escalated_question_id is None
                     and _engineer_advanced_since_response(record)
                 ):
-                    if record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
+                    from minions.crews.engineer_runs_store import owner_handoff_state
+                    from minions.scheduled.pr_owner_sweep import _observed_head
+
+                    if record.owner_action_handoff and (
+                        owner_handoff_state(record, _observed_head(github, record)) == "active"
+                    ):
+                        # Repair B round 4 (Dot): left to the owner at this
+                        # head; nothing is asked again until the PR moves.
+                        outcome_status = "handoff"
+                    elif record.review_round < MAX_REVIEW_ROUNDS_PER_PR:
                         record.review_round += 1
                         record.creator_response_posted_at = datetime.now(tz=UTC)
                         if not dry_run:
@@ -1218,6 +1267,16 @@ def run_pr_review_loop(
                         )
                         if not dry_run:
                             record.escalated_question_id = question_id
+                            # Repair B round 3 (Dot): pin the observed head.
+                            from minions.scheduled.pr_owner_sweep import _observed_head
+
+                            record.escalated_at_head = _observed_head(github, record)
+                            # PR-A3b: stamp ONLY if this escalation creates the hold.
+                            from minions.crews.engineer_runs_store import (
+                                stamp_escalation_hold,
+                            )
+
+                            stamp_escalation_hold(record, question_id)
                         record.merge_blocked_reason = (
                             f"review_round cap of {MAX_REVIEW_ROUNDS_PER_PR} exceeded; "
                             "operator must intervene"
@@ -1231,7 +1290,9 @@ def run_pr_review_loop(
                 if (
                     record.review_status == "crew_approved"
                     and record.merge_attempted_at is None
-                    and not record.owner_must_merge
+                    # Repair B round 5 (Dot): one held predicate, which
+                    # also holds an owner-only handoff at this head.
+                    and not owner_only_held(record, head_sha)
                     and ci_conclusion == "success"
                     and allow_merge
                     # question-overlays D2: a live question about this PR or
@@ -1255,8 +1316,11 @@ def run_pr_review_loop(
                         )
                     if not permit.allowed:
                         # The settings say the owner merges this one: hand it over.
-                        record.owner_must_merge = True
-                        record.merge_blocked_reason = permit.reason
+                        # PR-A3b: a permit hold is independent, with its
+                        # own durable provenance.
+                        from minions.crews.engineer_runs_store import mark_independent_hold
+
+                        mark_independent_hold(record, permit.reason)
                         record.merge_refused_by = permit.setting
                         if not dry_run and record.human_handoff_posted_at is None:
                             github.comment_on_pull_request(
@@ -1331,10 +1395,45 @@ def run_pr_review_loop(
                 )
             )
 
+    # Bounded post-merge verification (Dot #747 point 5): the tenant
+    # review sweep is where merge evidence arrives, so a tenant's
+    # merged work orders are re-checked HERE — bounded per project,
+    # isolated per project — instead of waiting for the weekly founder
+    # post-deploy workflow. No deploy probes, no new owner Decision
+    # from this path (tenant failures are recorded, never filed), and
+    # delivery scheduling / owner gates are untouched.
+    work_order_outcomes: list[Any] = []
+    if tenant_id is not None and task_store is not None and not dry_run:
+        from minions.scheduled.post_deploy_verify import (
+            run_tenant_post_merge_work_order_checks,
+        )
+
+        class _NullNotifier:
+            def notify_approval_request(self, decision: Any) -> None:
+                pass
+
+            def notify_decision_resolved(self, decision: Any) -> None:
+                pass
+
+            def notify_text(self, *, subject: str, body: str) -> None:
+                pass
+
+        tenant_manifests = [m for (tid, _n), m in manifests.items() if tid == tenant_id]
+        work_order_outcomes = run_tenant_post_merge_work_order_checks(
+            manifests=tenant_manifests,
+            runs_store=engineer_runs_store,
+            task_store=task_store,
+            decision_store=store,
+            notifier=_NullNotifier(),
+            open_github_client=open_github_client,
+            limit=post_merge_limit,
+        )
+
     return PRReviewLoopReport(
         started_at=started,
         finished_at=datetime.now(tz=UTC).isoformat(),
         outcomes=outcomes,
+        work_order_outcomes=work_order_outcomes,
     )
 
 
@@ -1398,6 +1497,18 @@ def _record_requirements(
     record.waiting_on = None if merged else req.waiting_on(reqs, held=held)
     if mode == "shadow":
         record.shadow_would_block = req.shadow_would_block(reqs)
+
+
+def held_pr(held: set[str], record: EngineerRunRecord) -> bool:
+    """A live question about this PR itself holds its crew merge.
+
+    Unlike ``_held``, a question about the PR's whole decision (a sprint)
+    does not: Dec 25, go-tally #3 passed every gate and sat unmerged because
+    the engineer had been stopped on another task of the same sprint, and
+    that question's own default says "other work goes on"."""
+    from minions.questions.ask import blocks_pr
+
+    return bool(record.pr_url and blocks_pr(record.pr_url) in held)
 
 
 def _held(held: set[str], record: EngineerRunRecord) -> bool:
