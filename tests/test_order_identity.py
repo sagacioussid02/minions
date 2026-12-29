@@ -244,3 +244,41 @@ def test_drift_refuses_duplicate_rows() -> None:
     plan = _freeze([t])
     with pytest.raises(ValueError, match="twice"):
         drift(plan, [t.model_copy(update={"title": "Changed"}), t])
+
+
+def test_a_digest_with_a_trailing_newline_is_refused() -> None:
+    """Dot #773 round 2 item 1: one spelling for one revision."""
+    ident = _freeze([_task()]).orders[0]
+    for field in ("order_revision", "approved_revision"):
+        data = ident.model_dump() | {field: getattr(ident, field) + "\n"}
+        with pytest.raises(ValidationError):
+            OrderIdentity.model_validate(data)
+    data = ident.model_dump() | {"repo": "minionsy/go-tally\n"}
+    assert OrderIdentity.model_validate(data).repo == "minionsy/go-tally"  # stripped, not kept
+
+
+def test_an_empty_plan_has_no_identity() -> None:
+    """Dot #773 round 2 item 2: no invented revision for a taskless plan."""
+    with pytest.raises(ValueError, match="no order"):
+        _freeze([])
+    with pytest.raises(ValueError, match="no order"):
+        drift(FrozenPlan(approved_revision="a" * 64, orders=()), [_task()])
+
+
+@pytest.mark.parametrize(
+    "revisions",
+    [
+        {str(uuid4()): "unknown"},
+        {str(uuid4()): "a" * 64 + "\n"},
+        {},
+    ],
+)
+def test_approved_revision_refuses_bad_input(revisions: dict[str, str]) -> None:
+    with pytest.raises(ValueError):
+        approved_revision(str(DECISION), revisions)
+
+
+def test_approved_revision_refuses_one_order_in_two_spellings() -> None:
+    oid = str(uuid4())
+    with pytest.raises(ValueError, match="twice"):
+        approved_revision(str(DECISION), {oid: "a" * 64, oid.upper(): "b" * 64})

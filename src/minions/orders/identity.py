@@ -96,8 +96,21 @@ def order_revision(task: Task) -> str:
 
 
 def approved_revision(decision_id: str, revisions: Mapping[str, str]) -> str:
-    """The plan's revision: the decision and every order's revision."""
-    pairs = sorted((canonical_id(k), v) for k, v in revisions.items())
+    """The plan's revision: the decision and every order's revision.
+
+    Every order revision must be a computed SHA-256, and an order id may
+    appear once in any spelling (Dot, #773 round 2 item 3)."""
+    seen: dict[str, str] = {}
+    for k, v in revisions.items():
+        if not isinstance(v, str) or not _SHA256.fullmatch(v):
+            raise ValueError("an order revision must be a lower-case SHA-256 digest")
+        order = canonical_id(k)
+        if order in seen:
+            raise ValueError(f"order {order} appears twice")
+        seen[order] = v
+    if not seen:
+        raise ValueError("a plan with no orders has no revision")
+    pairs = sorted(seen.items())
     return _sha256(
         {"v": CONTENT_VERSION, "decision_id": canonical_id(decision_id), "orders": pairs}
     )
@@ -133,7 +146,7 @@ class OrderIdentity(BaseModel):
     def _revision(cls, v: str) -> str:
         """A revision is exactly a computed SHA-256: never a placeholder
         such as ``unknown`` (Dot, #773 item 3)."""
-        if not isinstance(v, str) or not _SHA256.match(v):
+        if not isinstance(v, str) or not _SHA256.fullmatch(v):
             raise ValueError("a revision must be a lower-case SHA-256 digest")
         return v
 
@@ -141,7 +154,7 @@ class OrderIdentity(BaseModel):
     @classmethod
     def _repo(cls, v: str) -> str:
         out = v.strip().lower().removesuffix(".git")
-        if not _REPO.match(out):
+        if not _REPO.fullmatch(out):
             raise ValueError(f"not an owner/repo: {v!r}")
         return out
 
@@ -204,6 +217,10 @@ def freeze(
         if order in revisions:
             raise ValueError(f"order {order} appears twice")
         revisions[order] = order_revision(task)
+    if not revisions:
+        # A taskless or legacy plan has no order identity: nothing is
+        # invented for it (Dot, #773 round 2 item 2).
+        raise ValueError("a plan with no orders has no order identity")
     plan = approved_revision(decision, revisions)
     orders = tuple(
         OrderIdentity(
@@ -237,9 +254,11 @@ def drift(frozen: FrozenPlan, current: Iterable[Task]) -> dict[str, Drift]:
     frozen plan already carries them."""
     approved = frozen.by_order()
     decisions = {o.decision_id for o in frozen.orders}
+    if not decisions:
+        raise ValueError("a frozen plan with no orders cannot be compared")
     out: dict[str, Drift] = {}
     for task in current:
-        if decisions and canonical_id(str(task.decision_id)) not in decisions:
+        if canonical_id(str(task.decision_id)) not in decisions:
             raise ValueError(f"task {task.id} belongs to another decision")
         order = canonical_id(str(task.id))
         if order in out:
