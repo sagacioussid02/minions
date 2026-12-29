@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import time
+from collections.abc import Callable
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -143,19 +144,33 @@ def get_installation_token(tenant_id: str) -> str:
     return token
 
 
-def get_installation_token_strict(tenant_id: str, *, fresh: bool = False) -> str:
+def get_installation_token_strict(
+    tenant_id: str,
+    *,
+    fresh: bool = False,
+    before_request: Callable[[], None] | None = None,
+    timeout_for: Callable[[], float] | None = None,
+) -> str:
     """The tenant's own installation token, with no fallback of any kind
     (company-knowledge K-2): a tenant, the founder included, with no App
     installation raises ``TenantInstallationMissingError``. ``fresh`` mints
     a new token rather than reusing the cache, so a revoked grant is seen.
+    ``before_request`` runs before each read (database or HTTP) and
+    ``timeout_for`` clamps the HTTP timeout (the knowledge refresh's fence).
 
     ``get_installation_token`` is unchanged for its other callers."""
+    if before_request is not None:
+        before_request()
     installation_id = _load_installation_id(tenant_id)
     if not fresh:
         cached = _token_cache.get(installation_id)
         if cached is not None and time.time() < cached[1] - _TOKEN_REFRESH_MARGIN_S:
             return cached[0]
+    if before_request is not None:
+        before_request()
     app_id, private_key_pem = _load_app_credentials()
+    if before_request is not None:
+        before_request()
     r = httpx.post(
         f"{GH_API}/app/installations/{installation_id}/access_tokens",
         headers={
@@ -163,7 +178,7 @@ def get_installation_token_strict(tenant_id: str, *, fresh: bool = False) -> str
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
-        timeout=10.0,
+        timeout=timeout_for() if timeout_for is not None else 10.0,
     )
     r.raise_for_status()
     token = str(r.json()["token"])
@@ -171,12 +186,21 @@ def get_installation_token_strict(tenant_id: str, *, fresh: bool = False) -> str
     return token
 
 
-def installation_covers_repo(token: str, repo: str, *, timeout: float = 10.0) -> bool:
+def installation_covers_repo(
+    token: str,
+    repo: str,
+    *,
+    timeout: float = 10.0,
+    before_request: Callable[[], None] | None = None,
+    timeout_for: Callable[[], float] | None = None,
+) -> bool:
     """Whether the installation behind ``token`` lists ``repo`` among its
     repositories (membership, not public readability). Raises on an
     unreadable answer so the caller can tell "no" from "unknown"."""
     want = repo.strip().lower()
     for page in range(1, 11):
+        if before_request is not None:
+            before_request()  # checked before every page
         r = httpx.get(
             f"{GH_API}/installation/repositories",
             params={"per_page": 100, "page": page},
@@ -185,7 +209,7 @@ def installation_covers_repo(token: str, repo: str, *, timeout: float = 10.0) ->
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
-            timeout=timeout,
+            timeout=timeout_for() if timeout_for is not None else timeout,
         )
         if r.status_code in (401, 403, 404):
             return False

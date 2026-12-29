@@ -355,11 +355,17 @@ class PostgresRefreshMixin:
         )
         return bool(cur.rowcount == 1)
 
-    def finish_refresh(self, receipt: RefreshReceipt, **fields: Any) -> bool:
+    def finish_refresh(
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+    ) -> str | None:
+        """As the JSON backend: a scoped CAS under the scope's lock."""
         if fields.get("outcome") not in FINAL_OUTCOMES:
             raise ValueError("finish a refresh with a final outcome")
         with connect() as conn, conn.cursor() as cur:
-            return self._close(cur, receipt, fields)
+            self._lock_scope(cur, receipt.tenant_id, receipt.project_id, receipt.generation)
+            if if_holds_at is not None and not self._holds(cur, receipt, if_holds_at):
+                fields = {**fields, "outcome": "superseded", "reason_code": "lease_lost"}
+            return str(fields["outcome"]) if self._close(cur, receipt, fields) else None
 
     def commit_refresh(
         self,

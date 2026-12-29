@@ -30,7 +30,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -87,9 +87,14 @@ _SECRET_OK = re.compile(r"\.(example|sample|template|dist)$")
 class GitSnapshot:
     """Read-only view of one commit's tree, through Git objects only."""
 
-    def __init__(self, root: Path, sha: str) -> None:
+    def __init__(
+        self, root: Path, sha: str, *, timeout_for: Callable[[float], float] | None = None
+    ) -> None:
+        """``timeout_for(cap)`` (optional) clamps each Git read's timeout to
+        the refresh's time left and may raise to stop the read (K-2 fence)."""
         self.root = root
         self.sha = sha
+        self._timeout_for = timeout_for
         self._files: list[str] | None = None
         self.truncated = False
 
@@ -107,7 +112,7 @@ class GitSnapshot:
                     check=True,
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=self._timeout(30),
                 ).stdout.splitlines()
                 self.truncated = len(out) > MAX_FILES
                 self._files = sorted(out)[:MAX_FILES]
@@ -122,11 +127,14 @@ class GitSnapshot:
                 ["git", "-C", str(self.root), "cat-file", "blob", f"{self.sha}:{path}"],
                 check=True,
                 capture_output=True,
-                timeout=10,
+                timeout=self._timeout(10),
             ).stdout
         except (subprocess.SubprocessError, OSError):
             return None
         return blob[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+
+    def _timeout(self, cap: float) -> float:
+        return self._timeout_for(cap) if self._timeout_for is not None else cap
 
 
 @dataclass(frozen=True)

@@ -329,9 +329,9 @@ def _tenant_source(**kw: Any) -> Any:
         _ref(),
         kw.get("fence", _fence()),
         repo=kw.get("repo", "o/r"),
-        token_for=kw.get("token_for", lambda _t, _fresh: "ghs_token"),
-        covers=kw.get("covers", lambda _tok, _repo: True),
-        client_for=kw.get("client_for", lambda _tok, repo, _t: SimpleNamespace(repo=repo)),
+        token_for=kw.get("token_for", lambda _t, _fresh, _f: "ghs_token"),
+        covers=kw.get("covers", lambda _tok, _repo, _f: True),
+        client_for=kw.get("client_for", lambda _tok, repo, _f: SimpleNamespace(repo=repo)),
         manifest_now=kw.get("manifest_now", _manifest),
         roster_for=kw.get("roster_for", lambda _m: {"engineer@demo": "Alice"}),
         direction_for=lambda _t, _p: (None, True),
@@ -341,14 +341,14 @@ def _tenant_source(**kw: Any) -> Any:
 def test_a_client_for_another_repo_is_refused(repo: tuple[Path, str]) -> None:
     from types import SimpleNamespace
 
-    src = _tenant_source(client_for=lambda _tok, _repo, _t: SimpleNamespace(repo="other/repo"))
+    src = _tenant_source(client_for=lambda _tok, _repo, _f: SimpleNamespace(repo="other/repo"))
     src._checkout = lambda _sha, _f: repo[0]  # type: ignore[method-assign]
     with pytest.raises(NoAccess):
         src.inputs(repo[1], _fence())
 
 
 def test_a_missing_grant_has_no_fallback() -> None:
-    def none(_t: str, _fresh: bool) -> str:
+    def none(_t: str, _fresh: bool, _f: Any) -> str:
         raise RuntimeError("no installation")
 
     with pytest.raises(NoAccess):
@@ -517,13 +517,13 @@ def test_the_strict_grant_never_falls_back_for_the_founder(
 
 def test_an_installation_that_does_not_list_the_repo_is_no_access() -> None:
     with pytest.raises(NoAccess):
-        _tenant_source(covers=lambda _tok, _repo: False)
+        _tenant_source(covers=lambda _tok, _repo, _f: False)
 
 
 def test_a_grant_revoked_with_an_unchanged_head_fails_reverification() -> None:
     calls: list[bool] = []
 
-    def token_for(_t: str, fresh: bool) -> str:
+    def token_for(_t: str, fresh: bool, _f: Any) -> str:
         calls.append(fresh)
         if fresh:
             raise RuntimeError("installation suspended")
@@ -537,7 +537,7 @@ def test_a_grant_revoked_with_an_unchanged_head_fails_reverification() -> None:
 
 def test_reverification_reads_membership_again() -> None:
     answers = iter([True, False])
-    src = _tenant_source(covers=lambda _tok, _repo: next(answers))
+    src = _tenant_source(covers=lambda _tok, _repo, _f: next(answers))
     src._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
     assert src.reverify("a" * 40, None, "no-approved-direction", _fence()) == "no_access"
 
@@ -732,3 +732,169 @@ def test_the_repo_recheck_reads_the_row_in_the_commit_transaction(both: Any) -> 
             (RP,),
         )
         assert recheck_for(c, lambda: (c, ""))(cur) == "repo_changed"
+
+
+# ---- round 2 (Dot's hold at 5d022e5) -------------------------------------------------
+
+
+def test_the_fence_stops_a_follow_up_request_inside_one_client_call() -> None:
+    import httpx
+
+    from minions.github.client import GitHubClient
+    from minions.intelligence.refresh import Fenced
+    from minions.intelligence.sources import gather_github
+
+    state = {"mine": True}
+    paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        if req.url.path.endswith("/check-runs"):
+            return httpx.Response(200, json={"check_runs": []})
+        if req.url.path.endswith("/deployments"):
+            state["mine"] = False  # taken over while this request is answered
+            return httpx.Response(200, json=[{"id": 1, "sha": "a" * 40, "created_at": "x"}])
+        return httpx.Response(200, json=[])
+
+    fence = _fence(lambda: state["mine"])
+    gh = GitHubClient(token="t", repo="o/r", transport=httpx.MockTransport(handler),
+                      before_request=fence.check, timeout_for=lambda: fence.timeout(15.0))  # fmt: skip
+    with pytest.raises(Fenced):
+        gather_github(gh, "a" * 40, revision="r", fence=fence)
+    assert not any("statuses" in p for p in paths)
+    assert not any(p.endswith(("/issues", "/pulls")) for p in paths)
+
+
+def test_membership_pages_are_fenced_one_by_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from minions.github import app_auth
+    from minions.intelligence.refresh import Fenced
+
+    pages: list[int] = []
+    state = {"mine": True}
+
+    def get(_url: str, *, params: dict[str, Any], **_kw: Any) -> httpx.Response:
+        pages.append(params["page"])
+        state["mine"] = False
+        req = httpx.Request("GET", "https://api.github.com/installation/repositories")
+        return httpx.Response(
+            200, json={"repositories": [{"full_name": f"o/x{i}"} for i in range(100)]}, request=req
+        )
+
+    monkeypatch.setattr(app_auth.httpx, "get", get)
+    fence = _fence(lambda: state["mine"])
+    with pytest.raises(Fenced):
+        app_auth.installation_covers_repo(
+            "t", "o/r", before_request=fence.check, timeout_for=lambda: fence.timeout(10.0)
+        )
+    assert pages == [1]
+
+
+def test_a_fenced_grant_stops_and_is_not_no_access() -> None:
+    from minions.intelligence.refresh import Fenced
+
+    def lost(_t: str, _fresh: bool, _f: Any) -> str:
+        raise Fenced("lease_lost")
+
+    with pytest.raises(Fenced):
+        _tenant_source(token_for=lost)
+
+
+def test_a_step_with_no_time_left_gets_no_grace() -> None:
+    from minions.intelligence.refresh import Fence, Fenced
+
+    t = {"now": T0}
+    fence = Fence(deadline=T0 + timedelta(seconds=0.2), now=lambda: t["now"], holds=lambda: True)
+    assert fence.timeout(10.0) == pytest.approx(0.2)
+    t["now"] = T0 + timedelta(seconds=1)
+    with pytest.raises(Fenced):
+        fence.timeout(10.0)
+
+
+def test_git_reads_are_clamped_to_the_time_left(repo: tuple[Path, str]) -> None:
+    caps: list[float] = []
+
+    def clamp(cap: float) -> float:
+        caps.append(cap)
+        return 0.25
+
+    snap = GitSnapshot(repo[0], repo[1], timeout_for=clamp)
+    assert snap.files() and snap.read("README.md")
+    assert caps == [30, 10]
+
+
+def test_a_takeover_after_the_last_collector_is_never_unchanged(
+    tmp_path: Path, repo: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from minions.intelligence import refresh as r
+
+    store = IntelligenceStore(tmp_path / "i.json")
+    assert _run(store, _Source(*repo)).outcome == "written"
+    clock = _Clock()
+    original = r._collectors
+
+    def with_takeover(inp: Any, at: datetime) -> Any:
+        out = list(original(inp, at))
+        name, last = out[-1]
+
+        def then_takeover() -> Any:
+            read = last()
+            clock.t = T0 + timedelta(hours=3)  # the lease expires and a successor claims
+            store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="successor",
+                                lease_seconds=900, now=clock.t)  # fmt: skip
+            return read
+
+        out[-1] = (name, then_takeover)
+        return out
+
+    monkeypatch.setattr(r, "_collectors", with_takeover)
+    out = _run(store, _Source(*repo), now=clock, lease_seconds=60, deadline_seconds=86400)
+    assert (out.outcome, out.reason_code) == ("superseded", "lease_lost")
+    rows = [(x.reason, x.outcome) for x in store.refresh_receipts(T, P, 1)]
+    assert rows[-2:] == [("manual", "superseded"), ("successor", "in_flight")]
+
+
+def test_a_racing_takeover_at_finalization_is_closed_superseded(both: Any) -> None:
+    store = both
+    a = store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="a",
+                            lease_seconds=60, now=T0)  # fmt: skip
+    assert a is not None
+    later = T0 + timedelta(minutes=5)
+    store.claim_refresh(tenant_id=T, project_id=P, generation=1, reason="b",
+                        lease_seconds=60, now=later)  # fmt: skip
+    got = store.finish_refresh(a, outcome="unchanged", if_holds_at=later, finished_at=later)
+    assert got == "superseded"
+    rows = {x.reason: (x.outcome, x.reason_code) for x in store.refresh_receipts(T, P, 1)}
+    assert rows == {"a": ("superseded", "lease_lost"), "b": ("in_flight", None)}
+
+
+def test_a_current_read_failure_after_the_claim_closes_the_claim(
+    tmp_path: Path, repo: tuple[Path, str]
+) -> None:
+    store = IntelligenceStore(tmp_path / "i.json")
+
+    def down(*_a: Any, **_k: Any) -> Any:
+        raise OSError("db://u:p@host unavailable")
+
+    store.current = down  # type: ignore[method-assign]
+    out = _run(store, _Source(*repo))
+    assert (out.outcome, out.reason_code) == ("failed", "storage")
+    assert out.receipt_id is not None and "u:p@" not in out.message
+    (only,) = store.refresh_receipts(T, P, 1)
+    assert (only.outcome, only.reason_code) == ("failed", "storage")
+
+
+def test_a_changed_default_branch_is_not_accepted() -> None:
+    from types import SimpleNamespace
+
+    m = _manifest()
+    fresh = SimpleNamespace(name="demo", tenant_id=T,
+                            source=SimpleNamespace(repo="o/r", default_branch="release"))  # fmt: skip
+    src = _tenant_source(manifest=m, manifest_now=lambda: fresh)
+    src._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
+    roster = roster_hash({"engineer@demo": "Alice"})
+    assert src.reverify("a" * 40, roster, "no-approved-direction", _fence()) == "moved"
+    same = _tenant_source(manifest=m, manifest_now=_manifest)
+    same._head_with = lambda _tok, _f: "a" * 40  # type: ignore[method-assign]
+    assert same.reverify("a" * 40, roster, "no-approved-direction", _fence()) == "ok"

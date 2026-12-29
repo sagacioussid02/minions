@@ -103,7 +103,9 @@ class RefreshStoreLike(Protocol):
 
     def claim_holds(self, receipt: RefreshReceipt, now: datetime) -> bool: ...
 
-    def finish_refresh(self, receipt: RefreshReceipt, **fields: Any) -> bool: ...
+    def finish_refresh(
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+    ) -> str | None: ...
 
     def commit_refresh(
         self,
@@ -210,20 +212,29 @@ class IntelligenceStore:
         scope = self._scope(receipt.tenant_id, receipt.project_id, receipt.generation)
         return holds(receipt, self._scope_receipts(self._load(), scope), now)
 
-    def finish_refresh(self, receipt: RefreshReceipt, **fields: Any) -> bool:
-        """Close this attempt's receipt once (only while it is in flight)."""
+    def finish_refresh(
+        self, receipt: RefreshReceipt, *, if_holds_at: datetime | None = None, **fields: Any
+    ) -> str | None:
+        """Close this attempt's own receipt once (only while it is in flight)
+        and return the outcome recorded, or None when nothing was closed.
+        With ``if_holds_at`` the outcome is recorded only if the claim still
+        holds then; otherwise it is closed ``superseded/lease_lost``."""
         if fields.get("outcome") not in FINAL_OUTCOMES:
             raise ValueError("finish a refresh with a final outcome")
         scope = self._scope(receipt.tenant_id, receipt.project_id, receipt.generation)
         with self._locked() as data:
+            if if_holds_at is not None and not holds(
+                receipt, self._scope_receipts(data, scope), if_holds_at
+            ):
+                fields = {**fields, "outcome": "superseded", "reason_code": "lease_lost"}
             rows = data["receipts"].get(scope, [])
             for i, raw in enumerate(rows):
                 if raw.get("id") == receipt.id and raw.get("outcome") == "in_flight":
                     done = RefreshReceipt.model_validate(raw).model_copy(update=fields)
                     rows[i] = done.model_dump(mode="json")
                     self._save(data)
-                    return True
-            return False
+                    return str(fields["outcome"])
+            return None
 
     def commit_refresh(
         self,

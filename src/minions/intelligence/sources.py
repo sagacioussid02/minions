@@ -21,7 +21,7 @@ from typing import Any
 
 from minions.intelligence.collect import GitHubInputs, GitSnapshot, OwnerInputs
 from minions.intelligence.fingerprint import roster_hash
-from minions.intelligence.refresh import Fence, NoAccess, SourceInputs, Verify
+from minions.intelligence.refresh import Fence, Fenced, NoAccess, SourceInputs, Verify
 from minions.startup.identity import ProjectRef
 
 DEFAULT_CACHE = Path(__file__).resolve().parents[3] / "data" / "intelligence-trees"
@@ -36,6 +36,8 @@ def _repo_of_url(url: str) -> str | None:
 def _safe(read: Callable[[], Any]) -> Any:
     try:
         return read()
+    except Fenced:
+        raise  # a lost claim or a passed deadline stops the attempt, never a gap
     except Exception:  # noqa: BLE001 - an unreadable source is a gap, never "absent"
         return None
 
@@ -111,9 +113,9 @@ class TenantSource:
         fence: Fence,
         *,
         repo: str,
-        token_for: Callable[[str, bool], str],
-        covers: Callable[[str, str], bool],
-        client_for: Callable[[str, str, float], Any],
+        token_for: Callable[[str, bool, Fence], str],
+        covers: Callable[[str, str, Fence], bool],
+        client_for: Callable[[str, str, Fence], Any],
         manifest_now: Callable[[], Any | None],
         roster_for: Callable[[Any], Mapping[str, str] | None] = roster_of,
         direction_for: Callable[[str, str], tuple[Any | None, bool]],
@@ -139,12 +141,16 @@ class TenantSource:
         """An installation token that provably covers the repo, or NoAccess."""
         fence.check()
         try:
-            token = self._token_for(self.ref.tenant_id, fresh)
+            token = self._token_for(self.ref.tenant_id, fresh, fence)
+        except Fenced:
+            raise
         except Exception as e:  # noqa: BLE001 - no grant is no access, never a fallback
             raise NoAccess(f"no installation grant for this tenant ({type(e).__name__})") from e
         fence.check()
         try:
-            covered = self._covers(token, self.repo)
+            covered = self._covers(token, self.repo, fence)
+        except Fenced:
+            raise
         except Exception as e:  # noqa: BLE001 - an unreadable answer is not a grant
             raise NoAccess(f"the grant could not be verified ({type(e).__name__})") from e
         if not covered:
@@ -200,11 +206,11 @@ class TenantSource:
         fence.check()
         direction, read = self.direction_for(self.ref.tenant_id, self.ref.name)
         owner, direction_rev = gather_owner(direction=direction, direction_read=read, roster=roster)
-        client = self._client_for(self.token, self.repo, fence.timeout(15.0))
+        client = self._client_for(self.token, self.repo, fence)
         if str(getattr(client, "repo", "")).lower() != self.repo.lower():
             raise NoAccess("the GitHub client is not for the project's repository")
         return SourceInputs(
-            snapshot=GitSnapshot(root, sha),
+            snapshot=GitSnapshot(root, sha, timeout_for=fence.timeout),
             github=gather_github(
                 client, sha, revision=datetime.now(tz=UTC).isoformat(), fence=fence
             ),
@@ -233,6 +239,10 @@ class TenantSource:
             return "unavailable"
         repo_now = str(getattr(getattr(fresh, "source", None), "repo", "") or "")
         if repo_now.lower() != self.repo.lower():
+            return "moved"
+        # The branch that defines the default head must be the one read.
+        branch_now = str(getattr(fresh.source, "default_branch", None) or "main")
+        if branch_now != self.branch:
             return "moved"
         roster = _safe(lambda: self.roster_for(fresh))
         fence.check()
@@ -274,9 +284,17 @@ def live_source(
         ref,
         fence,
         repo=repo,
-        token_for=lambda tenant, fresh: get_installation_token_strict(tenant, fresh=fresh),
-        covers=lambda token, r: installation_covers_repo(token, r, timeout=fence.timeout(10.0)),
-        client_for=lambda token, r, t: GitHubClient(token=token, repo=r, timeout=t),
+        token_for=lambda tenant, fresh, f: get_installation_token_strict(
+            tenant, fresh=fresh, before_request=f.check, timeout_for=lambda: f.timeout(10.0)
+        ),
+        covers=lambda token, r, f: installation_covers_repo(
+            token, r, before_request=f.check, timeout_for=lambda: f.timeout(10.0)
+        ),
+        # Every request (pages and follow-up reads included) is fenced and
+        # its timeout clamped to the time left.
+        client_for=lambda token, r, f: GitHubClient(
+            token=token, repo=r, before_request=f.check, timeout_for=lambda: f.timeout(15.0)
+        ),
         manifest_now=manifest_now,
         direction_for=direction,
         cache_dir=cache_dir,

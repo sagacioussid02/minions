@@ -96,9 +96,10 @@ class Fence:
             raise Fenced("lease_lost")
 
     def timeout(self, cap: float) -> float:
-        """A step's timeout: at most ``cap``, never past the deadline."""
+        """A step's timeout: at most ``cap`` and never past the deadline (no
+        minimum: a step with no time left is stopped, not given grace)."""
         self.check()
-        return max(0.5, min(cap, self.left()))
+        return min(cap, self.left())
 
 
 class Source(Protocol):
@@ -220,9 +221,31 @@ def refresh(
             )  # fmt: skip
             if claim is None:
                 return RefreshResult("skipped", "in_flight", "another refresh holds this project")
-        at_start = store.current(ref.tenant_id, ref.project_id, ref.generation)
     except Exception as e:  # noqa: BLE001 - a store that cannot be read is a result
         return RefreshResult("failed", "storage", safe_message(f"{type(e).__name__}: {e}"))
+    try:
+        at_start = store.current(ref.tenant_id, ref.project_id, ref.generation)
+    except Exception as e:  # noqa: BLE001 - close the claim we hold, never leave it in flight
+        msg = safe_message(f"{type(e).__name__}: {e}")
+        closed = False
+        if claim is not None:
+            try:
+                closed = bool(
+                    store.finish_refresh(
+                        claim,
+                        outcome="failed",
+                        reason_code="storage",
+                        message=msg,
+                        finished_at=now(),
+                    )  # fmt: skip
+                )
+            except Exception:  # noqa: BLE001 - reported below
+                closed = False
+        return RefreshResult(
+            "failed", "storage",
+            msg if closed or claim is None else msg + " (its receipt may still read in flight)",
+            receipt_id=claim.id if claim is not None else None,
+        )  # fmt: skip
     # The current pointer as this collection starts: a version promoted after
     # it wins at commit (a delayed worker never regresses the current SHA).
     expected_current_id = at_start.baseline_id if at_start is not None else None
@@ -230,16 +253,26 @@ def refresh(
     fields: dict[str, Any] = {}
 
     def finish(outcome: Outcome, code: str | None, message: str = "", **kw: Any) -> RefreshResult:
-        """Close this attempt's own receipt once (a newer one is never touched)."""
+        """Close this attempt's own receipt once (a newer one is never touched).
+
+        ``unchanged`` claims freshness, so it is recorded only while this
+        attempt still holds the claim (a scoped CAS at finalization); an
+        attempt that lost it is closed ``superseded/lease_lost`` instead."""
         msg = safe_message(message) if message else ""
         if claim is not None and outcome in ("unchanged", "superseded", "skipped", "failed"):
             try:
-                store.finish_refresh(
+                recorded = store.finish_refresh(
                     claim, outcome=outcome, reason_code=code, message=msg or None,
-                    finished_at=now(), **fields,
+                    finished_at=now(), if_holds_at=now() if outcome == "unchanged" else None,
+                    **fields,
                 )  # fmt: skip
             except Exception:  # noqa: BLE001 - the result is still reported
-                pass
+                recorded = None
+            if outcome == "unchanged" and recorded == "superseded":
+                return RefreshResult(
+                    "superseded", "lease_lost", "another refresh took this project over",
+                    receipt_id=receipt_id,
+                )  # fmt: skip
         return RefreshResult(outcome, code, msg, receipt_id=receipt_id, **kw)
 
     fence = Fence(
@@ -270,6 +303,7 @@ def refresh(
         for _domain, fn in _collectors(inp, at):
             fence.check()
             reads.append(fn())
+        fence.check()  # after the last collector, before any final decision
         gaps = tuple(r.gap for r in reads if not r.read and r.gap)
         # ---- 4. fingerprint -------------------------------------------------------------
         fp = evidence_fingerprint(
