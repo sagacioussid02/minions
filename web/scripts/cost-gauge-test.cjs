@@ -40,9 +40,27 @@ test("zero week but lifetime spend exists -> zero_week, never no_data", () => {
   );
 });
 
-test("no spend ever -> no_data", () => {
+// #772: zero dollars is shown only when rows were recorded; no rows
+// reads as the ledger's state, never a plausible $0.00.
+const ledger = (status) => ({ status });
+
+test("no spend ever reads as the ledger state, never $0.00", () => {
+  const zero = { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
+  assert.equal(costGaugeState({ ...zero, ledger: ledger("no_activity") }), "no_activity");
+  assert.equal(costGaugeState({ ...zero, ledger: ledger("unverified") }), "unverified");
+  assert.equal(costGaugeState({ ...zero, ledger: ledger("missing") }), "missing");
+  // An older answer without ledger proof is unverified, not "no data".
+  assert.equal(costGaugeState(zero), "unverified");
+});
+
+test("rows that net to zero are $0.00 recorded", () => {
+  const zero = { today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 };
+  assert.equal(costGaugeState({ ...zero, ledger: ledger("recorded") }), "recorded_zero");
+});
+
+test("a negative correction this week is still data", () => {
   assert.equal(
-    costGaugeState({ today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0 }),
-    "no_data",
+    costGaugeState({ today_usd: 0, week_to_date_usd: -1, lifetime_usd: 2, ledger: ledger("recorded") }),
+    "has_data",
   );
 });

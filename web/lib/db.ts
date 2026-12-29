@@ -11,6 +11,17 @@
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 
 let _sql: NeonQueryFunction<false, false> | null = null;
+let _url: string | null = null;
+
+/**
+ * The connection string the reader's client was actually built from
+ * (#772), so provenance names the reader's configuration rather than
+ * re-reading the environment. Server only; never send it — reduce it
+ * with build-info's dbEndpointLabel. Null before the first read.
+ */
+export function readerConnectionString(): string | null {
+  return _url;
+}
 
 export function sql(): NeonQueryFunction<false, false> {
   if (_sql) return _sql;
@@ -21,5 +32,6 @@ export function sql(): NeonQueryFunction<false, false> {
     );
   }
   _sql = neon(url);
+  _url = url;
   return _sql;
 }

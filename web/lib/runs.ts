@@ -50,7 +50,49 @@ export type TenantSpendSnapshot = SpendTotals & {
    * lifetime total (RCA-3 S1); rendered as its own "Unattributed" line.
    */
   unattributed_usd: number;
+  /** What the ledger proves for this scope at this cutoff (#772). */
+  ledger: LedgerEvidence;
 };
+
+/**
+ * What the cost ledger proves for one tenant at one cutoff (#772, Dot's
+ * taxonomy). A plain $0.00 is shown only when rows were recorded (a
+ * zero-dollar row or a net-zero correction still counts as recorded):
+ *   - recorded: effective or raw ledger rows exist;
+ *   - no_activity: no runs and no ledger rows yet;
+ *   - unverified: runs or other observed work (an engineer run with a
+ *     PR) exist, but nothing proves any of it was paid;
+ *   - missing: confirmed billing (a budget hold that consumed money)
+ *     but no ledger rows; a PR or a run alone is work, not billing;
+ *   - unreadable: the read failed; set by the caller, never defaulted.
+ */
+export type LedgerStatus = "recorded" | "no_activity" | "unverified" | "missing" | "unreadable";
+
+export type LedgerEvidence = {
+  status: Exclude<LedgerStatus, "unreadable">;
+  effective_rows: number;
+  raw_rows: number;
+  run_count: number;
+  /** Observed work outside runs (an engineer run with a PR) at the
+   * cutoff: tells unverified from no_activity, never billing. */
+  work_evidence: number;
+  paid_evidence: number;
+  /** The database's clock at the read (or the as-of cutoff), ISO. */
+  source_at: string;
+};
+
+export function ledgerStatus(c: {
+  effective_rows: number;
+  raw_rows: number;
+  run_count: number;
+  work_evidence?: number;
+  paid_evidence: number;
+}): Exclude<LedgerStatus, "unreadable"> {
+  if (c.effective_rows > 0 || c.raw_rows > 0) return "recorded";
+  if (c.paid_evidence > 0) return "missing";
+  if (c.run_count > 0 || (c.work_evidence ?? 0) > 0) return "unverified";
+  return "no_activity";
+}
 
 const num = (v: unknown): number => {
   const n = Number(v ?? 0);
@@ -202,8 +244,43 @@ export function foldTenantRunSpend(
  * the PR's state is engineer_runs' latest row for that URL. Enrich only\n * after summing the ledger; ambiguous PR candidates don't get attributed.
  */
 export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
+  return foldTenantRunSpend((await runSpendQuery(sql(), tid)) as RunSpendRow[]);
+}
+
+/**
+ * The spend detail page's headline and drill-down read in ONE read-only
+ * repeatable-read transaction (#772), so a final landing between two
+ * reads can never make the totals and the runs below them disagree.
+ */
+export async function spendDetailSnapshot(
+  tid: string,
+): Promise<{ snapshot: TenantSpendSnapshot; detail: TenantRunSpend }> {
   const s = sql();
-  const rows = (await s`
+  const [snap, detail] = (await s.transaction(
+    (tx) => [
+      snapshotQuery(tx as unknown as Tag, tid, null) as never,
+      runSpendQuery(tx as unknown as Tag, tid) as never,
+    ],
+    { readOnly: true, isolationLevel: "RepeatableRead" },
+  )) as unknown as [SnapshotRow[], RunSpendRow[]];
+  return { snapshot: foldSnapshot(snap), detail: foldTenantRunSpend(detail) };
+}
+
+type RunSpendRow = {
+  project: string | null;
+  run_id: string | null;
+  title: string | null;
+  kind: string | null;
+  state: string | null;
+  at: unknown;
+  cost_usd: number;
+  pr_number: number | null;
+  pr_url: string | null;
+  pr_state: string | null;
+};
+
+function runSpendQuery(s: Tag, tid: string) {
+  return s`
     WITH grouped AS (
       SELECT c.project, c.run_id, MAX(c.ts) AS last_charge_at,
              SUM(c.cost_usd)::float8 AS cost_usd
@@ -249,22 +326,14 @@ export async function tenantRunSpend(tid: string): Promise<TenantRunSpend> {
                   WHEN NULLIF(engineer.pr_url, '') IS NOT NULL THEN engineer.pr_number END AS pr_number
     ) pr
     ORDER BY g.cost_usd DESC
-  `) as Array<{
-    project: string | null;
-    run_id: string | null;
-    title: string | null;
-    kind: string | null;
-    state: string | null;
-    at: unknown;
-    cost_usd: number;
-    pr_number: number | null;
-    pr_url: string | null;
-    pr_state: string | null;
-  }>;
-  return foldTenantRunSpend(rows);
+  `;
 }
 
-/** What one run cost, its own rows plus its descendants'. */
+/**
+ * What one run cost, its own rows plus its descendants'. Effective
+ * entries only (#772): an estimate superseded by a same-tenant final is
+ * excluded wherever that final is attributed, so a run never counts both.
+ */
 export async function runSpend(tid: string, runId: string): Promise<number> {
   const s = sql();
   const rows = (await s`
@@ -277,21 +346,36 @@ export async function runSpend(tid: string, runId: string): Promise<number> {
     SELECT COALESCE(SUM(c.cost_usd), 0)::float8 AS cost_usd
     FROM cost_log c
     WHERE c.tenant_id = ${tid}::uuid AND c.run_id IN (SELECT id FROM tree)
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
   `) as Array<{ cost_usd: number }>;
   return num(rows[0]?.cost_usd);
 }
 
-/** Spend per decision, for lists of work that name the decision they did. */
+/**
+ * Spend per decision, for lists of work that name the decision they did.
+ * Effective entries only, the same predicate as the snapshot (#772).
+ */
 export async function spendByDecision(tid: string, decisionIds: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   const ids = [...new Set(decisionIds.filter(Boolean))];
   if (ids.length === 0) return out;
   const s = sql();
   const rows = (await s`
-    SELECT decision_id, SUM(cost_usd)::float8 AS cost_usd
-    FROM cost_log
-    WHERE tenant_id = ${tid} AND decision_id = ANY(${ids})
-    GROUP BY decision_id
+    SELECT c.decision_id, SUM(c.cost_usd)::float8 AS cost_usd
+    FROM cost_log c
+    WHERE c.tenant_id = ${tid} AND c.decision_id = ANY(${ids})
+      AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+        SELECT 1 FROM cost_log f
+        WHERE f.tenant_id = c.tenant_id
+          AND f.payload->>'supersedes' = c.payload->>'entry_id'
+          AND COALESCE(f.payload->>'kind', 'final') = 'final'
+      ))
+    GROUP BY c.decision_id
   `) as Array<{ decision_id: string; cost_usd: number }>;
   for (const r of rows) out.set(String(r.decision_id), num(r.cost_usd));
   return out;
@@ -359,9 +443,29 @@ export async function tenantSpendSnapshot(
   tid: string,
   asOf: Date | null = null,
 ): Promise<TenantSpendSnapshot> {
-  const s = sql();
+  const rows = (await snapshotQuery(sql(), tid, asOf)) as SnapshotRow[];
+  return foldSnapshot(rows);
+}
+
+type SnapshotRow = Omit<TenantSpendSnapshot, "unattributed_usd" | "ledger"> & {
+  effective_rows: number;
+  raw_rows: number;
+  run_count: number;
+  work_evidence: number;
+  paid_evidence: number;
+  source_at: unknown;
+};
+
+// The query function or a transaction's; both are template tags.
+type Tag = (strings: TemplateStringsArray, ...values: unknown[]) => unknown;
+
+/**
+ * The snapshot statement, not yet awaited, so the spend detail page can
+ * run it in one read-only transaction with its drill-down (#772).
+ */
+function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
   const { dayStart, weekStart } = spendWindowBounds(asOf ?? new Date());
-  const rows = (await s`
+  return s`
     WITH cost_totals AS (
       SELECT
         COALESCE(SUM(c.cost_usd) FILTER (
@@ -370,7 +474,8 @@ export async function tenantSpendSnapshot(
         COALESCE(SUM(c.cost_usd) FILTER (
           WHERE c.ts >= ${weekStart.toISOString()}::timestamptz
         ), 0)::float8 AS week_to_date_usd,
-        COALESCE(SUM(c.cost_usd), 0)::float8 AS lifetime_usd
+        COALESCE(SUM(c.cost_usd), 0)::float8 AS lifetime_usd,
+        COUNT(*)::int AS effective_rows
       FROM cost_log c
       WHERE c.tenant_id = ${tid}
         AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
@@ -414,11 +519,41 @@ export async function tenantSpendSnapshot(
       WHERE tp.tenant_id = ${tid}
         AND (tp.manifest_json->>'sandbox_budget_usd')::float8 > 0
       GROUP BY tp.project, tp.manifest_json
+    ),
+    -- What the ledger proves (#772), at the same cutoff: raw rows, runs
+    -- created by then, and confirmed billing: a budget hold that
+    -- consumed money. A PR or a run alone is work, not billing (a
+    -- deterministic dossier refresh opens PRs with no provider call).
+    -- Live, any hold that has consumed money counts. For a past cutoff
+    -- only holds closed by then count; an open hold's consumption time
+    -- is unknown, so it is never reconstructed. An engineer run with a
+    -- PR is observed work: unverified rather than no activity.
+    evidence AS (
+      SELECT
+        (SELECT COUNT(*) FROM cost_log c
+          WHERE c.tenant_id = ${tid}
+            AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz))::int AS raw_rows,
+        (SELECT COUNT(*) FROM runs r
+          WHERE r.tenant_id = ${tid}::uuid
+            AND (${asOf}::timestamptz IS NULL OR r.created_at <= ${asOf}::timestamptz))::int AS run_count,
+        (SELECT COUNT(*) FROM engineer_runs e
+          WHERE e.tenant_id = ${tid}::uuid AND NULLIF(e.pr_url, '') IS NOT NULL
+            AND (${asOf}::timestamptz IS NULL OR e.completed_at <= ${asOf}::timestamptz))::int AS work_evidence,
+        (SELECT COUNT(*) FROM budget_holds h
+          WHERE h.tenant_id = ${tid}::uuid AND h.consumed_usd > 0
+            AND (${asOf}::timestamptz IS NULL OR h.closed_at <= ${asOf}::timestamptz))::int AS paid_evidence,
+        COALESCE(${asOf}::timestamptz, now()) AS source_at
     )
     SELECT
       totals.today_usd,
       totals.week_to_date_usd,
       totals.lifetime_usd,
+      totals.effective_rows,
+      ev.raw_rows,
+      ev.run_count,
+      ev.work_evidence,
+      ev.paid_evidence,
+      ev.source_at,
       budget.budget_usd AS weekly_budget_usd,
       COALESCE((
         SELECT jsonb_agg(
@@ -432,13 +567,30 @@ export async function tenantSpendSnapshot(
       ), '[]'::jsonb) AS sandbox_limits
     FROM cost_totals totals
     CROSS JOIN weekly_budget budget
-  `) as TenantSpendSnapshot[];
-  const snapshot = rows[0] ?? {
-    today_usd: 0,
-    week_to_date_usd: 0,
-    lifetime_usd: 0,
-    weekly_budget_usd: 0,
-    sandbox_limits: [],
+    CROSS JOIN evidence ev
+  `;
+}
+
+/** One snapshot row folded into totals, Unattributed and ledger proof.
+ * No row means the read did not answer: that is an error, never $0.00. */
+function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
+  const row = rows[0];
+  if (!row) throw new Error("spend snapshot returned no row");
+  const counts = {
+    effective_rows: num(row.effective_rows),
+    raw_rows: num(row.raw_rows),
+    run_count: num(row.run_count),
+    work_evidence: num(row.work_evidence),
+    paid_evidence: num(row.paid_evidence),
+  };
+  const sourceAt = iso(row.source_at);
+  if (!sourceAt) throw new Error("spend snapshot has no source time");
+  const snapshot = {
+    today_usd: row.today_usd,
+    week_to_date_usd: row.week_to_date_usd,
+    lifetime_usd: row.lifetime_usd,
+    weekly_budget_usd: row.weekly_budget_usd,
+    sandbox_limits: row.sandbox_limits ?? [],
   };
   // The remainder the per-project lines don't cover, shown as its own
   // "Unattributed" line so the displayed parts sum to the displayed
@@ -451,6 +603,7 @@ export async function tenantSpendSnapshot(
   return {
     ...snapshot,
     unattributed_usd: remainder > 0 ? Math.round(remainder * 100) / 100 : 0,
+    ledger: { status: ledgerStatus(counts), ...counts, source_at: sourceAt },
   };
 }
 

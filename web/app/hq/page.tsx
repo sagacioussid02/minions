@@ -18,6 +18,7 @@ import { AskCrew } from "@/components/home/AskCrew";
 import { NewSinceVisit, VisitMarker } from "@/components/home/NewSinceVisit";
 import { loadOnboardingRecovery } from "@/lib/onboarding-recovery";
 import { sql } from "@/lib/db";
+import { withProvenance } from "@/lib/cost-provenance";
 import { loadNeedsYou, questionsInboxHref } from "@/lib/needs-you";
 import { agentNameMap, digestSince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import { crewIntros } from "@/lib/meet-the-crew";
@@ -36,7 +37,7 @@ import { loadSentryTargets } from "@/lib/sentry";
 import { getCurrentTenant } from "@/lib/tenant";
 import { describeTime } from "@/lib/cron-schedule";
 import {
-  costSummary,
+  costSummaryFor,
   getHeroEvent,
   headlineCounters,
   listActiveAgents,
@@ -68,7 +69,8 @@ export default async function Home({
     getCurrentTenant(),
     listActiveAgents(),
     listAgentProfiles().catch(() => []),
-    costSummary(),
+    // #772: one scope for the read and its provenance.
+    getCurrentTenant().then(async (t) => withProvenance(await costSummaryFor(t.tenant_id), t.tenant_id)),
     headlineCounters(),
     listOpenQuestions(),
     getHeroEvent(),

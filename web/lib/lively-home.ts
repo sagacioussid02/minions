@@ -42,7 +42,13 @@ export type AwayDigest = {
   /** Site checks actually verified, of the declared total (#309 headline). */
   health: { verified: number; failing: number; unverified: number; total: number };
   /** Spend this week against the cap, from costSummary(). */
-  spend: { weekUsd: number; capUsd: number | null; fraction: number | null };
+  spend: {
+    weekUsd: number;
+    capUsd: number | null;
+    fraction: number | null;
+    /** #772: only "recorded" may be read as a dollar figure. */
+    status: CostSummary["ledger"]["status"];
+  };
   /** Exact cutoff used by both the digest and feed. */
   cutoffIso: string;
   /** Number of new events in the current bounded activity feed. */
@@ -121,6 +127,7 @@ export function digestSince(
       weekUsd: cost.week_to_date_usd,
       capUsd: cost.week_cap_usd,
       fraction: cost.week_cap_usd ? cost.week_to_date_usd / cost.week_cap_usd : null,
+      status: cost.ledger.status,
     },
     cutoffIso,
     newEventCount: newEvents.length,

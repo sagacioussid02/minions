@@ -816,26 +816,6 @@ export async function listRecentEvents(opts: {
 
 // ---------- Cost ----------
 
-/**
- * The tenant's weekly budget: the sum of its projects' manifest budgets.
- * PR 5 task 5 removed the weekly-cap fallbacks (an env override and a
- * hardcoded $50): a budget is a manifest fact or it does not exist.
- * Budget-less records render honest absence — "no budget set" — never
- * an invented cap. New writes require the manifest budget (the Add
- * Project validation); existing records without one keep rendering
- * absence until a budget is set.
- */
-export async function tenantWeeklyBudget(tid: string): Promise<number | null> {
-  const s = sql();
-  const rows = (await s`
-    SELECT COALESCE(SUM((manifest_json->>'weekly_budget_usd')::float8), 0)::float8 AS weekly_budget_usd
-    FROM tenant_projects
-    WHERE tenant_id = ${tid} AND manifest_json->>'weekly_budget_usd' IS NOT NULL
-  `) as Array<{ weekly_budget_usd: number }>;
-  const budget = rows[0]?.weekly_budget_usd ?? 0;
-  return budget > 0 ? budget : null;
-}
-
 export async function tenantSandboxLimits(
   tid: string,
   asOf: Date | null = null,
@@ -843,8 +823,19 @@ export async function tenantSandboxLimits(
   return sandboxSpend(tid, asOf);
 }
 
+/**
+ * The live spend answer and what the ledger proves (#772); callers that
+ * serve it attach provenance (lib/cost-provenance). The weekly budget is
+ * a manifest fact read in the same snapshot (PR 5 task 5: no env or
+ * hardcoded fallback; null is honest absence).
+ */
 export async function costSummary(): Promise<CostSummary> {
-  const tid = await getTenantId();
+  return costSummaryFor(await getTenantId());
+}
+
+/** The spend answer for a tenant the caller already resolved, so the
+ * read and its provenance are bound to one scope (#772). */
+export async function costSummaryFor(tid: string): Promise<CostSummary> {
   const row = await tenantSpendSnapshot(tid);
   // Spend totals and per-project limits share one DB snapshot, and the
   // budget comes from that same snapshot — null when no manifest budget
@@ -858,6 +849,7 @@ export async function costSummary(): Promise<CostSummary> {
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
     sandbox_limits: row.sandbox_limits,
+    ledger: row.ledger,
   };
 }
 
