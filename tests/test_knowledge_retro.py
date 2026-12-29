@@ -29,7 +29,12 @@ from minions.retro.build import (
     build_lines,
 )
 from minions.retro.hook import CloseRetro
-from minions.retro.live import drift_for_plan, inputs_from, owner_answer_from, scope_for_manifest
+from minions.retro.live import (
+    drift_for_plan,
+    inputs_from,
+    owner_answer_from,
+    scope_for_manifest,
+)
 from minions.retro.model import MAX_LESSONS_PER_SEAT, MAX_RETRIES, Addendum, RetroScope, addendum_id
 from minions.retro.store import RetroStore
 from minions.sprint_audit import close_pass as cp
@@ -113,14 +118,15 @@ class World:
         def scope_for(d: Decision, _w: Any) -> tuple[RetroScope | None, str]:
             return (scope(d), "") if enabled else (None, "not_enabled")
 
-        def inputs_for(_ctx: Any, _r: Any, _s: RetroScope) -> RetroInputs:
+        def inputs_for(_ctx: Any, _r: Any, _s: RetroScope, _st: Any) -> RetroInputs:
             self.inputs_calls += 1
             if callable(self._inputs):
                 return self._inputs()  # type: ignore[no-any-return]
             return SIMPLE
 
+        self.lead_fails = False
         self.hook = CloseRetro(
-            store=self.store,
+            store_for=lambda: self.store,
             scope_for=scope_for,
             inputs_for=inputs_for,
             drift_for=lambda _d, _s: {"state": "not_pinned"},
@@ -130,9 +136,16 @@ class World:
             receipts=cp.InMemoryReceiptStore(),
             claims=cp.InMemoryClaimStore(),
             terminal=cp.InMemoryTerminalStore(),
-            stages=stages(),
+            stages={**stages(), "lead": self._lead},
             terminal_receipt_for=floor_receipt_for,
             retro=self.hook,
+        )
+
+    def _lead(self, ctx: cp.CloseContext) -> cp.StageResult:
+        if self.lead_fails:
+            raise RuntimeError("lead down")
+        return cp.StageResult(
+            outcome="evaluated", written_ids=(cp.lead_snapshot_id(ctx.decision.id, 0),)
         )
 
     def visit(self, d: Decision, when: datetime, which: str = "terminal") -> cp.VisitReport:
@@ -283,7 +296,7 @@ def test_a_failing_retro_never_holds_the_close(tmp_path: Path) -> None:
 
 def test_a_raising_hook_never_takes_down_the_close(tmp_path: Path) -> None:
     class Broken:
-        def at_close(self, *_a: Any) -> str:
+        def at_close(self, *_a: Any, **_k: Any) -> str:
             raise RuntimeError("hook down")
 
     w = World(tmp_path)
@@ -402,24 +415,61 @@ class _Canonical:
         self.ref = ref
 
 
-def test_scope_is_canonical_and_cohort_gated() -> None:
-    d = decision()
-    resolve = lambda _m: (_Canonical(_Ref(T, P, 2)), "")  # noqa: E731
-    s, why = scope_for_manifest(object(), d, WINDOW, resolve=resolve, enabled=lambda *_: (True, ""))
-    assert s is not None and (s.project_id, s.generation) == (P, 2) and why == ""
-    off, why = scope_for_manifest(
-        object(), d, WINDOW, resolve=resolve, enabled=lambda *_: (False, "off")
+class _Plan:
+    def __init__(self, knowledge: dict[str, Any] | None) -> None:
+        self.knowledge = knowledge
+
+
+def pin(generation: int = 1, **over: Any) -> dict[str, Any]:
+    base = {
+        "enabled": True, "tenant_id": T, "project_id": P, "generation": generation,
+        "baseline_id": "b1", "version": 1,
+    }  # fmt: skip
+    return {**base, **over}
+
+
+def pinned(d: Decision, knowledge: dict[str, Any] | None) -> Decision:
+    object.__setattr__(d, "structured_plan", _Plan(knowledge))
+    return d
+
+
+def resolver(generation: int = 1, tenant: str = T, project: str = P) -> Any:
+    return lambda _m: (_Canonical(_Ref(tenant, project, generation)), "")
+
+
+ON = lambda *_: (True, "")  # noqa: E731
+
+
+def test_scope_needs_the_cohort_and_the_plans_own_pin() -> None:
+    d = pinned(decision(), pin())
+    s, why = scope_for_manifest(object(), d, WINDOW, resolve=resolver(), enabled=ON)
+    assert s is not None and (s.project_id, s.generation) == (P, 1) and why == ""
+    off = scope_for_manifest(
+        object(), d, WINDOW, resolve=resolver(), enabled=lambda *_: (False, "")
     )
-    assert off is None and why == "not_enabled"
-    other = lambda _m: (_Canonical(_Ref(T2, P)), "")  # noqa: E731
-    assert (
-        scope_for_manifest(object(), d, WINDOW, resolve=other, enabled=lambda *_: (True, ""))[0]
-        is None
-    )
+    assert off == (None, "not_enabled")
+    other = scope_for_manifest(object(), d, WINDOW, resolve=resolver(tenant=T2), enabled=ON)
+    assert other == (None, "tenant_mismatch")
     assert scope_for_manifest(None, d, WINDOW)[0] is None
-    founder = decision(tenant="")
-    founder.tenant_id = None
-    assert scope_for_manifest(object(), founder, WINDOW, resolve=resolve)[0] is None
+    unpinned = pinned(decision(), None)
+    assert scope_for_manifest(object(), unpinned, WINDOW, resolve=resolver(), enabled=ON) == (
+        None,
+        "not_pinned",
+    )
+    foreign = pinned(decision(), pin(project_id=P2))
+    assert scope_for_manifest(object(), foreign, WINDOW, resolve=resolver(), enabled=ON) == (
+        None,
+        "pin_other_scope",
+    )
+
+
+def test_a_repo_replacement_never_moves_old_evidence_to_the_new_generation() -> None:
+    d = pinned(decision(), pin(generation=1))
+    s, _ = scope_for_manifest(object(), d, WINDOW, resolve=resolver(generation=2), enabled=ON)
+    assert s is not None and s.generation == 1
+    assert drift_for_plan(pin(generation=1), s, _Current("b1", 1), 2)["state"] == (
+        "generation_changed"
+    )
 
 
 def test_same_project_name_in_two_tenants_never_share_a_retro() -> None:
@@ -435,28 +485,33 @@ def test_same_project_name_in_two_tenants_never_share_a_retro() -> None:
 def test_a_cohort_env_that_is_off_writes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MINIONS_INTELLIGENCE_COHORT", f"{T}:{P}")
     monkeypatch.setenv("MINIONS_INTELLIGENCE_REFRESH", "off")
-    resolve = lambda _m: (_Canonical(_Ref(T, P)), "")  # noqa: E731
-    assert scope_for_manifest(object(), decision(), WINDOW, resolve=resolve)[0] is None
+    d = pinned(decision(), pin())
+    assert scope_for_manifest(object(), d, WINDOW, resolve=resolver())[0] is None
     monkeypatch.setenv("MINIONS_INTELLIGENCE_REFRESH", "on")
-    assert scope_for_manifest(object(), decision(), WINDOW, resolve=resolve)[0] is not None
+    assert scope_for_manifest(object(), d, WINDOW, resolve=resolver())[0] is not None
 
 
 class _Run:
     def __init__(self, d: Decision, **kw: Any) -> None:
         self.decision_id = str(d.id)
         self.tenant_id = d.tenant_id
+        self.project = kw.pop("project", d.project)
         self.task_id = kw.pop("task_id", "t1")
         self.skipped = kw.pop("skipped", False)
         self.skip_reason_code = kw.pop("code", None)
         self.pr_state = kw.pop("pr_state", None)
-        for k, v in kw.items():
-            setattr(self, k, v)
+        self.merged_at = kw.pop("merged_at", None)
+        self.completed_at = kw.pop("completed_at", START + timedelta(minutes=10))
+
+
+CUTOFF = WINDOW.end
 
 
 class _Receipt:
     def __init__(self, prs: list[dict[str, Any]]) -> None:
         self.id = "term-1"
         self.prs = prs
+        self.cutoff = CUTOFF
 
 
 class _Deploy:
@@ -465,37 +520,67 @@ class _Deploy:
         self.merge_sha, self.pr_number, self.revert_decision_id = merge_sha, pr, revert
 
 
-def test_inputs_take_only_this_tenants_runs_and_join_reverts_by_merge_sha() -> None:
+def stage_receipt(stage: str, outcome: str = "evaluated", ids: tuple[str, ...] = ("x",)) -> Any:
+    return cp.StageReceipt(
+        tenant_id=T, project="go-tally", decision_id="d", window_start=WINDOW.start,
+        window_end=WINDOW.end, phase="terminal", stage=stage, outcome=outcome,
+        written_ids=list(ids), created_at=CUTOFF,
+    )  # fmt: skip
+
+
+def test_inputs_are_this_projects_runs_as_of_the_cutoff() -> None:
     d = decision()
-    other = decision(tenant=T2)
     runs = [
         _Run(d, task_id="a", skipped=True, code="preflight_failed"),
-        _Run(d, task_id="b", pr_state="merged"),
-        _Run(other, task_id="c", skipped=True, code="x"),
+        _Run(d, task_id="b", pr_state="merged", merged_at=START + timedelta(minutes=30)),
+        _Run(d, task_id="c", pr_state="merged", merged_at=CUTOFF + timedelta(hours=1)),
+        _Run(d, task_id="d", pr_state="open"),
+        _Run(d, task_id="e", skipped=True, code="x", completed_at=CUTOFF + timedelta(hours=2)),
+        _Run(d, task_id="f", skipped=True, code="x", project="other-project"),
     ]
-    # A run with this decision id but another tenant does not count.
-    runs[2].decision_id = str(d.id)
-    with_sha = inputs_from(
+    other_tenant = _Run(decision(tenant=T2), task_id="g", skipped=True, code="x")
+    other_tenant.decision_id = str(d.id)
+    got = inputs_from(
         decision=d,
-        receipt=_Receipt([{"pr_number": 7, "merge_sha": "m7"}]),
-        runs=runs,
-        stage_ids={"floor": ["stage:floor:1"]},
-        deployments=[_Deploy("m7", 7, "rev"), _Deploy("m8", 7, "rev"), _Deploy("m7", 7, None)],
+        receipt=_Receipt([]),
+        runs=[*runs, other_tenant],
+        stages={"floor": stage_receipt("floor"), "lead": stage_receipt("lead", "failed")},
+        deployments=[],
     )
-    assert [r.task_id for r in with_sha.runs] == ["a", "b"]
-    assert [p.receipt_id for p in with_sha.preflight] == [f"run:{d.id}:a"]
-    assert with_sha.sources["reverts"] == "read" and len(with_sha.reverts) == 1
+    states = {r.task_id: r.state for r in got.runs}
+    assert states == {"a": "skipped", "b": "merged", "c": "open", "d": "unverified"}
+    assert got.sources["runs_after_close"] == "1" and got.sources["runs"] == "partial"
+    assert [p.receipt_id for p in got.preflight] == [r.receipt_id for r in got.runs[:1]]
+    # The floor cites its real receipt; a failed lead is not cited.
+    assert got.floor_ids and got.floor_ids[0].startswith("stage:") and got.lead_ids == []
+    assert got.sources["lead"] == "unverified" and got.sources["floor"] == "evaluated"
+
+
+def test_a_proposed_rollback_is_not_a_revert() -> None:
+    d = decision()
+    receipt = _Receipt([{"pr_number": 7, "merge_sha": "m7"}])
+    deploys = [_Deploy("m7", 7, "rv1"), _Deploy("m7", 7, "rv1"), _Deploy("m8", 7, "rv2")]
+    proposed = inputs_from(
+        decision=d, receipt=receipt, runs=[], stages={}, deployments=deploys,
+        revert_state_for=lambda _rid: "proposed",
+    )  # fmt: skip
+    assert [(r.pr_number, r.state) for r in proposed.reverts] == [(7, "proposed")]
+    assert not any("reverted" in ln.text for ln in build_lines(proposed))
+    assert any("proposed" in ln.text for ln in build_lines(proposed))
+    assert not any(c.cause == "revert" for c in build_lessons(proposed))
+    merged = inputs_from(
+        decision=d, receipt=receipt, runs=[], stages={}, deployments=deploys,
+        revert_state_for=lambda _rid: "merged",
+    )  # fmt: skip
+    assert any("reverted" in ln.text for ln in build_lines(merged))
+    assert [c.cause for c in build_lessons(merged)] == ["revert"]
     no_sha = inputs_from(
-        decision=d,
-        receipt=_Receipt([{"pr_number": 7, "merge_sha": None}]),
-        runs=runs,
-        stage_ids={},
-        deployments=[_Deploy("m7", 7, "rev")],
-    )
+        decision=d, receipt=_Receipt([{"pr_number": 7, "merge_sha": None}]), runs=[],
+        stages={}, deployments=deploys,
+    )  # fmt: skip
     assert no_sha.sources["reverts"] == "unverified" and no_sha.reverts == []
     unreadable = inputs_from(
-        decision=d, receipt=_Receipt([{"pr_number": 7, "merge_sha": "m7"}]), runs=runs,
-        stage_ids={}, deployments=None,
+        decision=d, receipt=receipt, runs=[], stages={}, deployments=None,
     )  # fmt: skip
     assert unreadable.sources["reverts"] == "unverified"
 
@@ -507,27 +592,22 @@ class _Current:
 
 def test_drift_compares_the_pinned_version_with_the_current_one() -> None:
     s = scope(decision())
-    pin = {
-        "enabled": True, "tenant_id": T, "project_id": P, "generation": 1,
-        "baseline_id": "b1", "version": 1,
-    }  # fmt: skip
     assert drift_for_plan(None, s, None) == {"state": "not_pinned"}
     assert drift_for_plan({"enabled": False}, s, None)["state"] == "not_pinned"
-    assert drift_for_plan(pin, s, _Current("b1", 1))["state"] == "none"
-    assert drift_for_plan(pin, s, _Current("b2", 2))["state"] == "drifted"
-    assert drift_for_plan(pin, s, None)["state"] == "unknown"
-    assert drift_for_plan(pin, s, RuntimeError("down"))["state"] == "unknown"
-    assert drift_for_plan({**pin, "generation": 2}, s, _Current("b2", 2))["state"] == (
-        "generation_changed"
-    )
-    assert drift_for_plan({**pin, "project_id": P2}, s, _Current("b1", 1))["state"] == (
-        "other_scope"
-    )
+    assert drift_for_plan(pin(), s, _Current("b1", 1))["state"] == "none"
+    assert drift_for_plan(pin(), s, _Current("b2", 2))["state"] == "drifted"
+    assert drift_for_plan(pin(), s, None)["state"] == "unknown"
+    assert drift_for_plan(pin(), s, RuntimeError("down"))["state"] == "unknown"
+    assert drift_for_plan(pin(), s, _Current("b1", 1), 1)["state"] == "none"
+    assert drift_for_plan(pin(project_id=P2), s, _Current("b1", 1))["state"] == "other_scope"
 
 
 class _Q:
-    def __init__(self, d: Decision, at: datetime, thumbs: dict[str, str]) -> None:
+    def __init__(
+        self, d: Decision, at: datetime, thumbs: dict[str, str], project: str | None = None
+    ) -> None:
         self.id = uuid4()
+        self.project = project or d.project
         self.related_decision_id = d.id
         self.answered_at = at
         self.kind = "sprint_review"
@@ -537,16 +617,113 @@ class _Q:
         self.filed_snapshot = None
 
 
-def test_owner_answer_revision_changes_with_the_answer() -> None:
+def test_owner_answer_is_scoped_to_this_project_and_its_orders() -> None:
     d = decision()
-    q = _Q(d, START, {"a": "up"})
-    first = owner_answer_from([q], d)
+    q = _Q(d, START, {"a": "up", "not-mine": "down"})
+    first = owner_answer_from([q], d, {"a"})
     assert first is not None and first.thumbs == {"a": "up"}
-    assert owner_answer_from([q], d) == first
+    assert owner_answer_from([q], d, {"a"}) == first
     q.model_extra = {"parsed_answer": {"thumbs": {"a": "down"}}}
-    second = owner_answer_from([q], d)
+    second = owner_answer_from([q], d, {"a"})
     assert second is not None and second.revision != first.revision
-    assert owner_answer_from([q], decision(2)) is None
+    assert owner_answer_from([q], decision(2), {"a"}) is None
+    elsewhere = _Q(d, START, {"a": "down"}, project="other-project")
+    assert owner_answer_from([elsewhere], d, {"a"}) is None
+    assert owner_answer_from([_Q(d, START, {"zzz": "down"})], d, {"a"}) is None
+
+
+# ---- the frozen boundary and reachability -----------------------------------------------
+
+
+def test_the_retro_waits_for_the_terminal_lead(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    w.lead_fails = True
+    d = decision()
+    report = w.visit(d, AFTER)
+    assert w.terminal(d) is not None
+    assert report.retros == [f"{d.id}:waiting_for_lead"]
+    assert w.store.get(scope(d).retro_id) is None
+    w.lead_fails = False
+    assert w.visit(d, AFTER + timedelta(hours=1), "grace").retros == [f"{d.id}:written"]
+
+
+def test_an_unavailable_store_never_fails_the_close(tmp_path: Path) -> None:
+    w = World(tmp_path)
+
+    def no_store() -> Any:
+        raise RuntimeError("factory down")
+
+    w.hook.store_for = no_store
+    d = decision()
+    report = w.visit(d, AFTER)
+    assert w.terminal(d) is not None
+    assert report.retros == [f"{d.id}:store_unavailable"]
+
+
+def test_no_cohort_builds_no_retro_hook_and_no_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    from minions.scheduled import sprint_close as sc
+
+    monkeypatch.delenv("MINIONS_INTELLIGENCE_COHORT", raising=False)
+
+    def forbidden() -> Any:
+        raise AssertionError("store built without a cohort")
+
+    monkeypatch.setattr("minions.retro.store_factory.make_retro_store", forbidden)
+    assert (
+        sc._close_retro(
+            manifests_by_key={},
+            engineer_runs_store=None,
+            questions=[],
+            tasks_for=None,
+            decision_store=None,
+        )  # fmt: skip
+        is None
+    )
+
+
+def test_retro_due_keys_reach_pending_end_only_and_late_answer_closes() -> None:
+    from minions.jobs.models import sprint_close_key
+    from minions.scheduled.scheduler import retro_due_keys
+
+    now = START + timedelta(days=3)
+    d1, d2, d3, d4, d5 = (str(uuid4()) for _ in range(5))
+    grace = lambda d: sprint_close_key(T, "go-tally", d, "grace")  # noqa: E731
+    rows = [
+        (T, "go-tally", d1, "pending", None),  # end-only close: grace never ran
+        (T, "go-tally", d2, "pending", None),  # retried 10 minutes ago
+        (T, "go-tally", d3, "written", now - timedelta(days=2)),  # late answer
+        (T, "go-tally", d4, "written", now - timedelta(days=30)),  # too old, no answer
+        (T, "go-tally", d5, "unverified", None),
+    ]
+    jobs = [
+        (grace(d2), now - timedelta(minutes=10), 1),
+        (grace(d3), now - timedelta(hours=2), 1),
+        (grace(d4), now - timedelta(days=29), 1),
+    ]
+    answered = {d3: now - timedelta(hours=1)}
+    assert retro_due_keys(rows, answered, jobs, now) == {grace(d1), grace(d3)}
+    # After the visit that took the late answer, it is not owed again.
+    jobs.append((grace(d3), now, 2))
+    assert retro_due_keys(rows, answered, jobs, now) == {grace(d1)}
+
+
+def test_a_closed_sprint_with_an_owed_retro_gets_its_grace_visit() -> None:
+    from minions.scheduled.scheduler import close_dues, retro_due_keys
+
+    d = str(uuid4())
+    now = START + timedelta(days=3)
+    keys = retro_due_keys([(T, "go-tally", d, "pending", None)], {}, [], now)
+    rows = [(T, "go-tally", d, START, START, START.isoformat(), WINDOW.end.isoformat())]
+    dues = close_dues(
+        rows, closed_sprints={(T, "go-tally", d)}, finished_keys=set(),
+        cadence_by_project={}, sync_keys=keys,
+    )  # fmt: skip
+    assert [(x.decision_id, x.visit) for x in dues[(T, "go-tally")]] == [(d, "grace")]
+    none = close_dues(
+        rows, closed_sprints={(T, "go-tally", d)}, finished_keys=set(),
+        cadence_by_project={}, sync_keys=set(),
+    )  # fmt: skip
+    assert none == {}
 
 
 # ---- Postgres -----------------------------------------------------------------------

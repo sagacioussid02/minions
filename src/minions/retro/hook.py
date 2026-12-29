@@ -26,8 +26,9 @@ from minions.retro.store import RetroStoreLike
 
 logger = logging.getLogger(__name__)
 
+
 ScopeFor = Callable[[Any, Any], tuple[RetroScope | None, str]]
-InputsFor = Callable[[Any, Any, RetroScope], RetroInputs]
+InputsFor = Callable[[Any, Any, RetroScope, Mapping[str, Any]], RetroInputs]
 DriftFor = Callable[[Any, RetroScope], Mapping[str, object]]
 AnswerFor = Callable[[Any], OwnerAnswer | None]
 
@@ -44,13 +45,22 @@ def _included(answer: OwnerAnswer | None, receipt: Any) -> OwnerAnswer | None:
 
 @dataclass
 class CloseRetro:
-    store: RetroStoreLike
+    """``store_for`` is called inside the hook's own error boundary, so an
+    unavailable store never fails the close that calls it."""
+
+    store_for: Callable[[], RetroStoreLike]
     scope_for: ScopeFor
     inputs_for: InputsFor
     drift_for: DriftFor
     owner_answer_for: AnswerFor
 
-    def at_close(self, ctx: Any, receipt: Any, fulfillments: Sequence[Any] = ()) -> str:
+    def at_close(
+        self,
+        ctx: Any,
+        receipt: Any,
+        fulfillments: Sequence[Any] = (),
+        stages: Mapping[str, Any] | None = None,
+    ) -> str:
         """Write the retro once, or record why it could not be written, then
         append addenda for late feedback and fulfillments. Returns an outcome
         code for the visit report."""
@@ -62,7 +72,8 @@ class CloseRetro:
         if scope is None:
             return f"disabled:{why}"[:80]
         try:
-            existing = self.store.get(scope.retro_id)
+            store = self.store_for()
+            existing = store.get(scope.retro_id)
         except Exception:  # noqa: BLE001 - store down: retried on the next visit
             logger.warning("retro store unreadable for sprint %s", scope.decision_id, exc_info=True)
             return "store_unavailable"
@@ -71,19 +82,25 @@ class CloseRetro:
         except Exception:  # noqa: BLE001 - an unreadable answer is not part of the retro
             answer = None
         if existing is None or existing.status == "pending":
-            existing = self._write(ctx, receipt, scope, answer)
+            existing = self._write(store, ctx, receipt, scope, answer, stages or {})
             if existing is None:
                 return "store_unavailable"
         if existing.status != "written":
             return existing.status
-        added = self._addenda(existing, receipt, fulfillments, answer)
+        added = self._addenda(store, existing, fulfillments, answer)
         return f"written+{added}" if added else "written"
 
     def _write(
-        self, ctx: Any, receipt: Any, scope: RetroScope, answer: OwnerAnswer | None
+        self,
+        store: RetroStoreLike,
+        ctx: Any,
+        receipt: Any,
+        scope: RetroScope,
+        answer: OwnerAnswer | None,
+        stages: Mapping[str, Any],
     ) -> Retro | None:
         try:
-            inputs = self.inputs_for(ctx, receipt, scope)
+            inputs = self.inputs_for(ctx, receipt, scope, stages)
             at_close = _included(answer, receipt)
             if at_close is not None:
                 inputs = replace(inputs, owner_answer=at_close)
@@ -105,19 +122,19 @@ class CloseRetro:
                 created_at=ctx.now,
                 written_at=ctx.now,
             )
-            return self.store.write(retro)
+            return store.write(retro)
         except Exception as exc:  # noqa: BLE001 - recorded, never raised into the close
             logger.warning("retro write failed for sprint %s", scope.decision_id, exc_info=True)
             try:
-                return self.store.fail(scope, str(receipt.id), type(exc).__name__, ctx.now)
+                return store.fail(scope, str(receipt.id), type(exc).__name__, ctx.now)
             except Exception:  # noqa: BLE001 - even the failure record failed: next visit
                 logger.warning("retro failure record failed for %s", scope.decision_id)
                 return None
 
     def _addenda(
         self,
+        store: RetroStoreLike,
         retro: Retro,
-        receipt: Any,
         fulfillments: Sequence[Any],
         answer: OwnerAnswer | None,
     ) -> int:
@@ -167,7 +184,7 @@ class CloseRetro:
                 )
         for a in candidates:
             try:
-                if self.store.put_addendum(a) is not None:
+                if store.put_addendum(a) is not None:
                     added += 1
             except Exception:  # noqa: BLE001 - one addendum never stops the others
                 logger.warning("retro addendum failed for %s", retro.id, exc_info=True)

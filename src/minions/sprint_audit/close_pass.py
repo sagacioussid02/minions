@@ -1146,7 +1146,11 @@ class RetroHook(Protocol):
     """The K-4 retro, called after the terminal floor receipt exists."""
 
     def at_close(
-        self, ctx: CloseContext, receipt: TerminalReceipt, fulfillments: Sequence[Fulfillment]
+        self,
+        ctx: CloseContext,
+        receipt: TerminalReceipt,
+        fulfillments: Sequence[Fulfillment],
+        stages: Mapping[str, StageReceipt],
     ) -> str: ...
 
 
@@ -1550,10 +1554,28 @@ def _retro(deps: CloseDeps, ctx: CloseContext, report: VisitReport) -> None:
         )
         if receipt is None or receipt.kind != "floor":
             return
+        stages: dict[str, StageReceipt] = {}
+        for stage in ("floor", "lead"):
+            latest = deps.receipts.latest(
+                tenant_id=d.tenant_id or "",
+                project=d.project,
+                decision_id=str(d.id),
+                window_start=ctx.window.start,
+                phase="terminal",
+                stage=stage,
+            )
+            if latest is not None:
+                stages[stage] = latest
+        # The retro is frozen once written, so it waits for the exact
+        # terminal chain: a satisfied lead receipt for this window. Until
+        # then it writes nothing; the close goes on as it would anyway.
+        if not lead_receipt_satisfies(stages.get("lead")):
+            report.retros.append(f"{d.id}:waiting_for_lead")
+            return
         fulfillments = deps.terminal.fulfillments_for(
             tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
         )
-        outcome = deps.retro.at_close(ctx, receipt, fulfillments)
+        outcome = deps.retro.at_close(ctx, receipt, fulfillments, stages)
     except Exception:  # noqa: BLE001 - the retro never takes down the close
         logger.warning("retro failed for sprint %s", d.id, exc_info=True)
         outcome = "error"

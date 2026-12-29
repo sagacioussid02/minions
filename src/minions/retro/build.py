@@ -36,8 +36,14 @@ class MergeInput:
 
 @dataclass(frozen=True)
 class RevertInput:
+    """A rollback linked to one of this sprint's merges. ``state`` is
+    ``merged`` only with proof that the reversal itself merged; a filed
+    rollback proposal is ``proposed``; anything unprovable is
+    ``unverified``."""
+
     pr_number: int
     receipt_id: str
+    state: str = "unverified"
 
 
 @dataclass(frozen=True)
@@ -105,12 +111,21 @@ def build_lines(inputs: RetroInputs) -> list[RetroLine]:
     for code in sorted(by_code):
         ids = by_code[code]
         lines.append(_line(f"{_plural(len(ids), 'run', 'runs')} ended without a PR: {code}.", ids))
-    reverts = [r for r in inputs.reverts if r.receipt_id]
-    if reverts:
+    reverted = [r for r in inputs.reverts if r.receipt_id and r.state == "merged"]
+    if reverted:
         lines.append(
             _line(
-                f"{_plural(len(reverts), 'merged PR was', 'merged PRs were')} reverted.",
-                [r.receipt_id for r in reverts],
+                f"{_plural(len(reverted), 'merged PR was', 'merged PRs were')} reverted.",
+                [r.receipt_id for r in reverted],
+            )
+        )
+    proposed = [r for r in inputs.reverts if r.receipt_id and r.state == "proposed"]
+    if proposed:
+        lines.append(
+            _line(
+                f"A rollback was proposed for {_plural(len(proposed), 'merged PR', 'merged PRs')}"
+                " and has not merged.",
+                [r.receipt_id for r in proposed],
             )
         )
     steps: dict[str, list[str]] = defaultdict(list)
@@ -148,7 +163,7 @@ def build_lessons(inputs: RetroInputs) -> list[LessonCandidate]:
             groups[key].append(p.receipt_id)
             texts[key] = f"Preflight failed at step {p.step}."
     for rv in inputs.reverts:
-        if rv.receipt_id:
+        if rv.receipt_id and rv.state == "merged":
             key = ("reviewer", "revert")
             groups[key].append(rv.receipt_id)
             texts[key] = "A merged change was reverted after review."
