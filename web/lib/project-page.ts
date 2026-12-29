@@ -167,8 +167,13 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
             AND status IN ('rejected', 'timed_out')
             AND COALESCE(payload->>'summary', '') NOT LIKE ${NOT_DRY_RUN}) AS held,
         (SELECT COUNT(*)::int FROM questions
-          WHERE tenant_id = ${tenantId}::uuid AND project = ${name}) AS questions
-    `) as Array<{ proposed: number; approved: number; held: number; questions: number }>;
+          WHERE tenant_id = ${tenantId}::uuid AND project = ${name}) AS questions,
+        -- Rows that resolve to this display name (#772 follow-up): above 1,
+        -- spend logged under it is a shared aggregate, not this project's.
+        (SELECT COUNT(*)::int FROM tenant_projects
+          WHERE tenant_id = ${tenantId}::uuid
+            AND COALESCE(manifest_json->>'name', project) = ${name}) AS shared_projects
+    `) as Array<{ proposed: number; approved: number; held: number; questions: number; shared_projects?: number }>;
     const spend = await projectSpend(tenantId, name);
     const r = rows[0];
     return {
@@ -179,6 +184,8 @@ export async function loadProjectPage(tenantId: string, project: ProjectRef): Pr
       questions: Number(r?.questions ?? 0),
       spend_usd: spend.total_usd,
       unattributed_usd: spend.unattributed_usd,
+      shared_projects: r?.shared_projects === undefined ? undefined : Number(r.shared_projects),
+      recorded_name: name,
     } satisfies ProjectNumbers;
   });
 
