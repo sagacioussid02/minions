@@ -7,14 +7,18 @@ append-only events, each bound to one exact **scope**:
 
 so a lesson from one project never reaches another project's prompt, even
 with the same name, and a re-enrolled project (a new generation) starts clean.
-The lesson version is a SHA-256 of what the lesson says (kind, seat and fact):
-a reworded lesson is a new version and earns nothing from the old one's use.
+The lesson version is a SHA-256 of what the lesson says (kind, seat and fact)
+and of where it came from (its source type and source id): a reworded lesson,
+or one whose provenance changed, is a new version and earns nothing from the
+old one's use, including never-decay protection.
 
 **No scope from a name.** Stored lessons carry only a display project name
-today. A scope is built only from a *persisted* binding (tenant, canonical
-project, generation and seat recorded with the lesson) that matches what the
-caller expects; a legacy, name-only lesson has no binding and gets no scope,
-so it can never be stamped into today's project or generation.
+today. A scope is built only from a *persisted* binding recorded with the
+lesson (its lesson id and version, tenant, canonical project, generation and
+seat) that belongs to exactly that lesson and matches what the caller
+expects; a legacy, name-only lesson has no binding and gets no scope, so it
+can never be stamped into today's project or generation, and another
+lesson's binding is never accepted.
 
 The four states, each a separate event and never inferred from another:
 
@@ -37,8 +41,17 @@ constraints and safety lessons never decay. Unknown close history is not
 decay. Decaying supersedes; nothing is deleted. Never decaying is not
 immortality: a corrected or superseded lesson is inactive (``active``).
 
+**The run is the presenting run.** ``run_id`` is the planner run whose prompt
+presented the lesson, not the run that executed the order. When the store
+and producers land, ``applied`` and ``verified`` must also join T-2's full
+approved plan revision and authorization epoch and the concrete execution
+attempt and terminal receipt of the order; the helper's four-key chain
+(decision, presenting run, order, order revision) does not claim that the
+planning run executed a named check.
+
 This module only computes. Writing the events, the producers, the persisted
-binding and the decay sweep come in later K-5 steps, and nothing emits
+binding (and checking it against a trusted store and the lesson's source
+receipt) and the decay sweep come in later K-5 steps, and nothing emits
 ``applied`` or ``verified`` before T-2's frozen order identity exists.
 """
 
@@ -112,9 +125,20 @@ def _digest(v: object, what: str) -> str:
 
 
 def lesson_version(record: AgentLearningRecord) -> str:
-    """What the lesson says, as a digest: kind, seat and fact."""
+    """What the lesson says and where it came from, as a digest: kind, seat,
+    fact, source type and source id. A change of provenance is a new
+    version (Dot, #774 round 2 item 3)."""
     fact = record.fact.replace("\r\n", "\n").strip()
-    return _sha256({"v": 1, "kind": record.kind, "seat": _seat(record.role), "fact": fact})
+    return _sha256(
+        {
+            "v": 2,
+            "kind": record.kind,
+            "seat": _seat(record.role),
+            "fact": fact,
+            "source_type": record.source_type.strip(),
+            "source_id": record.source_id.strip(),
+        }
+    )
 
 
 class LessonScope(BaseModel):
@@ -154,20 +178,28 @@ class LessonScope(BaseModel):
 
 
 class LessonBinding(BaseModel):
-    """The canonical binding persisted with a lesson when it was recorded.
-    Legacy lessons have none."""
+    """The canonical binding persisted with one lesson when it was recorded:
+    which lesson (id and version, so its source too) and where it belongs.
+    Legacy lessons have none. Make one with ``bind``."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    lesson_id: str
+    lesson_version: str
     tenant_id: str
     project_id: str
     generation: int
     seat: str
 
-    @field_validator("tenant_id", "project_id")
+    @field_validator("tenant_id", "project_id", "lesson_id")
     @classmethod
     def _uuid(cls, v: str) -> str:
         return str(UUID(str(v).strip()))
+
+    @field_validator("lesson_version", mode="before")
+    @classmethod
+    def _version(cls, v: object) -> str:
+        return _digest(v, "a lesson version")
 
     @field_validator("generation", mode="before")
     @classmethod
@@ -178,6 +210,20 @@ class LessonBinding(BaseModel):
     @classmethod
     def _seat_name(cls, v: str) -> str:
         return _seat(v)
+
+
+def bind(
+    record: AgentLearningRecord, *, tenant_id: str, project_id: str, generation: int
+) -> LessonBinding:
+    """The binding to persist with a lesson at the moment it is recorded."""
+    return LessonBinding(
+        lesson_id=str(record.id),
+        lesson_version=lesson_version(record),
+        tenant_id=tenant_id,
+        project_id=project_id,
+        generation=generation,
+        seat=record.role,
+    )
 
 
 class UnboundLessonError(ValueError):
@@ -200,6 +246,10 @@ def scope_for(
     (no binding) or one bound elsewhere is refused, never re-bound."""
     if stored is None:
         raise UnboundLessonError("a lesson with no persisted binding has no scope")
+    if stored.lesson_id != str(record.id):
+        raise UnboundLessonError("the binding belongs to another lesson")
+    if stored.lesson_version != lesson_version(record):
+        raise UnboundLessonError("the lesson changed (wording or provenance) since it was bound")
     expected = (str(UUID(str(tenant_id))), str(UUID(str(project_id))), generation)
     if (stored.tenant_id, stored.project_id, stored.generation) != expected:
         raise UnboundLessonError("the lesson is bound to another tenant, project or generation")
@@ -210,8 +260,8 @@ def scope_for(
         project_id=stored.project_id,
         generation=stored.generation,
         seat=stored.seat,
-        lesson_id=str(record.id),
-        lesson_version=lesson_version(record),
+        lesson_id=stored.lesson_id,
+        lesson_version=stored.lesson_version,
     )
 
 
@@ -346,8 +396,9 @@ Chain = tuple[str, str, str, str]  # decision, run, order, order revision
 
 @dataclass
 class LessonStatus:
-    """One lesson's state as read from its events."""
+    """One lesson's state as read from its events, bound to its scope."""
 
+    scope: LessonScope
     presented_in: set[tuple[str, str]] = field(default_factory=set)  # (decision, run)
     last_presented: datetime | None = None
     cited: set[Chain] = field(default_factory=set)
@@ -376,7 +427,7 @@ def status(scope: LessonScope, events: Iterable[LessonEvent]) -> LessonStatus:
         (e for e in events if e.scope == scope),
         key=lambda e: (e.source_time, STATES.index(e.state)),
     )
-    out = LessonStatus()
+    out = LessonStatus(scope=scope)
     for e in mine:
         if e.state == "presented":
             out.presented_in.add((e.decision_id, e.run_id))
@@ -409,13 +460,39 @@ def never_decays(record: AgentLearningRecord) -> bool:
     return bool(SAFETY_THEMES & themes)
 
 
-@dataclass(frozen=True)
-class TerminalClose:
-    """One terminal sprint close of the lesson's project (K-4 receipt)."""
+class TerminalClose(BaseModel):
+    """One terminal sprint close (K-4 receipt), pinned to its tenant,
+    canonical project and generation."""
 
-    close_id: str
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tenant_id: str
+    project_id: str
     generation: int
+    close_id: str
     closed_at: datetime
+
+    @field_validator("tenant_id", "project_id")
+    @classmethod
+    def _uuid(cls, v: str) -> str:
+        return str(UUID(str(v).strip()))
+
+    @field_validator("close_id")
+    @classmethod
+    def _close(cls, v: str) -> str:
+        return canonical_id(v)
+
+    @field_validator("generation", mode="before")
+    @classmethod
+    def _generation(cls, v: object) -> int:
+        return _strict_generation(v)
+
+    @field_validator("closed_at")
+    @classmethod
+    def _tz(cls, v: datetime) -> datetime:
+        if v.tzinfo is None or v.utcoffset() is None:
+            raise ValueError("a time must carry its timezone")
+        return v
 
 
 def decays(
@@ -429,8 +506,16 @@ def decays(
     """Whether a lesson decays: ``DECAY_SPRINTS`` distinct terminal closes of
     its project's generation have passed since its last presentation (or its
     creation, if never presented). ``closes`` is None when the close history
-    cannot be read: that is not decay. Closes of another generation, or in
-    the future, never count."""
+    cannot be read: that is not decay. Closes of another tenant, project or
+    generation, or in the future, never count.
+
+    The status must be this lesson's, read for this scope, and the scope
+    must be this record at its current version: a mismatch is refused, so
+    no lesson consumes another's history (Dot, #774 round 2 item 2)."""
+    if lesson.scope != scope:
+        raise UnboundLessonError("the status was read for another lesson or scope")
+    if scope.lesson_id != str(record.id) or scope.lesson_version != lesson_version(record):
+        raise UnboundLessonError("the scope is not this lesson at its current version")
     if never_decays(record) or not active(record, now=now) or closes is None:
         return False
     since = lesson.last_presented or record.created_at
@@ -439,6 +524,8 @@ def decays(
     counted = {
         c.close_id
         for c in closes
-        if c.generation == scope.generation and since < c.closed_at <= now
+        if (c.tenant_id, c.project_id, c.generation)
+        == (scope.tenant_id, scope.project_id, scope.generation)
+        and since < c.closed_at <= now
     }
     return len(counted) >= DECAY_SPRINTS

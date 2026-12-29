@@ -16,6 +16,7 @@ from minions.lessons.state import (
     TerminalClose,
     UnboundLessonError,
     active,
+    bind,
     decays,
     lesson_version,
     never_decays,
@@ -46,14 +47,21 @@ def _record(**kw: object) -> AgentLearningRecord:
     return AgentLearningRecord.model_validate(base)
 
 
-def _bind(project: str = GO, generation: int = 1, seat: str = "engineer") -> LessonBinding:
-    return LessonBinding(tenant_id=TENANT, project_id=project, generation=generation, seat=seat)
+REC = _record()
+
+
+def _bind(
+    rec: AgentLearningRecord = REC, project: str = GO, generation: int = 1, seat: str = "engineer",
+    tenant: str = TENANT,
+) -> LessonBinding:  # fmt: skip
+    return bind(rec, tenant_id=tenant, project_id=project, generation=generation).model_copy(
+        update={"seat": seat}
+    )
 
 
 def _scope(rec: AgentLearningRecord | None = None, project: str = GO) -> LessonScope:
-    return scope_for(
-        rec or _record(), _bind(project), tenant_id=TENANT, project_id=project, generation=1
-    )
+    rec = rec or REC
+    return scope_for(rec, _bind(rec, project), tenant_id=TENANT, project_id=project, generation=1)
 
 
 def _ev(scope: LessonScope, state: str, minutes: int, **kw: object) -> LessonEvent:
@@ -93,14 +101,13 @@ def test_a_legacy_lesson_with_no_binding_has_no_scope() -> None:
 
 @pytest.mark.parametrize(
     "binding",
-    [_bind(project=TS), _bind(generation=2), _bind(seat="qa"),
-     LessonBinding(tenant_id=str(uuid4()), project_id=GO, generation=1, seat="engineer")],
+    [_bind(project=TS), _bind(generation=2), _bind(seat="qa"), _bind(tenant=str(uuid4()))],
 )  # fmt: skip
 def test_a_lesson_cannot_be_rebound_elsewhere(binding: LessonBinding) -> None:
     """Dot #774 item 1: the same tenant's go-tally lesson is not stamped
     into another project, generation, seat or tenant."""
     with pytest.raises(UnboundLessonError):
-        scope_for(_record(), binding, tenant_id=TENANT, project_id=GO, generation=1)
+        scope_for(REC, binding, tenant_id=TENANT, project_id=GO, generation=1)
 
 
 def test_visible_needs_seat_version_and_an_active_record() -> None:
@@ -242,9 +249,14 @@ def test_idempotency_ignores_observation_time() -> None:
 # ---- decay --------------------------------------------------------------------------
 
 
-def _closes(n: int, *, generation: int = 1, same_time: bool = False) -> list[TerminalClose]:
+def _closes(
+    n: int, *, generation: int = 1, same_time: bool = False, project: str = GO,
+    tenant: str = TENANT,
+) -> list[TerminalClose]:  # fmt: skip
     return [
         TerminalClose(
+            tenant_id=tenant,
+            project_id=project,
             close_id=f"close-{i}",
             generation=generation,
             closed_at=T0 + timedelta(days=1 if same_time else 1 + 7 * i),
@@ -276,7 +288,13 @@ def test_other_generation_future_and_unknown_closes_do_not_count() -> None:
     s = _scope(rec)
     st = status(s, [])
     assert not decays(rec, s, st, _closes(5, generation=2), now=NOW)
-    future = [TerminalClose(f"f{i}", 1, NOW + timedelta(days=i + 1)) for i in range(5)]
+    future = [
+        TerminalClose(
+            tenant_id=TENANT, project_id=GO, generation=1, close_id=f"f{i}",
+            closed_at=NOW + timedelta(days=i + 1),
+        )
+        for i in range(5)
+    ]  # fmt: skip
     assert not decays(rec, s, st, future, now=NOW)
     assert not decays(rec, s, st, None, now=NOW)
 
@@ -324,3 +342,49 @@ def test_a_lesson_version_with_a_trailing_newline_is_refused() -> None:
         LessonScope.model_validate(
             scope.model_dump() | {"lesson_version": scope.lesson_version + "\n"}
         )
+
+
+# ---- Dot #774 round 2 items 2 and 3 ----------------------------------------------
+
+
+def test_closes_of_another_project_or_tenant_never_decay_a_lesson() -> None:
+    s = _scope(REC)
+    st = status(s, [])
+    assert not decays(REC, s, st, _closes(5, project=TS), now=NOW)
+    assert not decays(REC, s, st, _closes(5, tenant=str(uuid4())), now=NOW)
+
+
+def test_decay_refuses_another_lessons_status_or_record() -> None:
+    mine = _scope(REC)
+    other_rec = _record(fact="Pin the Go toolchain.")
+    other = _scope(other_rec)
+    with pytest.raises(UnboundLessonError):
+        decays(REC, mine, status(other, []), _closes(3), now=NOW)
+    with pytest.raises(UnboundLessonError):
+        decays(other_rec, mine, status(mine, []), _closes(3), now=NOW)
+
+
+def test_another_lessons_binding_is_refused() -> None:
+    other = _record(fact="Pin the Go toolchain.")
+    with pytest.raises(UnboundLessonError, match="another lesson"):
+        scope_for(REC, _bind(other), tenant_id=TENANT, project_id=GO, generation=1)
+
+
+def test_changed_provenance_is_a_new_version_and_loses_its_binding() -> None:
+    """Turning an engineer-run lesson into an owner override after the fact
+    does not keep its scope or gain never-decay protection."""
+    binding = _bind(REC)
+    changed = REC.model_copy(update={"source_type": "question_override"})
+    assert lesson_version(changed) != lesson_version(REC)
+    with pytest.raises(UnboundLessonError, match="changed"):
+        scope_for(changed, binding, tenant_id=TENANT, project_id=GO, generation=1)
+    with pytest.raises(UnboundLessonError):
+        decays(changed, _scope(REC), status(_scope(REC), []), _closes(3), now=NOW)
+
+
+def test_a_close_needs_its_scope_and_a_timezone() -> None:
+    ok = _closes(1)[0].model_dump()
+    for bad in ({"project_id": "go-tally"}, {"generation": True},
+                {"closed_at": NOW.replace(tzinfo=None)}):  # fmt: skip
+        with pytest.raises(ValidationError):
+            TerminalClose.model_validate(ok | bad)
