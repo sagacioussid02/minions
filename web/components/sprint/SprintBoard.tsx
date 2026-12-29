@@ -41,6 +41,7 @@ import { pickupNotice } from "@/lib/pickup-notice";
 import { withApproved } from "@/lib/sprint-approval";
 import {
   buildSprintCrew,
+  uniqueTasks,
   memberAsAgent,
   sprintContextNote,
   type SprintCrewMember,
@@ -646,7 +647,8 @@ function SprintHeaderStrip({
           .map((card) => card.sprint_number)
           .filter((value): value is number => value !== null)
           .sort((a, b) => b - a)[0];
-        const tasks = projectCards.flatMap((card) => card.tasks);
+        // Each task once, however many of this decision's cards carry it (#764).
+        const tasks = uniqueTasks(projectCards);
         const unassigned = tasks.filter((task) => task.status === "unassigned").length;
         const queued = tasks.filter((task) => task.status === "queued").length;
         const review = tasks.filter((task) => task.status === "review").length;
