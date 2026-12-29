@@ -18,10 +18,26 @@ export function hasUnattributed(usd: number): boolean {
   return roundCents(usd) !== 0;
 }
 
-export function unattributedMoney(usd: number): string {
-  const r = roundCents(usd);
+/** Every compared dollar amount on spend surfaces (headline, lifetime,
+ * group, project and Unattributed lines) goes through this, so one raw
+ * value always reads the same (Dot #784 r2). */
+export function usd(value: number): string {
+  const r = roundCents(value);
   const abs = "$" + Math.abs(r).toFixed(2);
   return r < 0 ? "-" + abs : abs;
+}
+
+export function unattributedMoney(value: number): string {
+  return usd(value);
+}
+
+/** The line for spend recorded under a display name that more than one
+ * project row resolves to. It states the aggregate and never compares it
+ * with one project's limit; limits still apply to each project. A count
+ * that was not supplied is "more than one", never a guessed number. */
+export function sharedNameNote(shared: number | undefined): string {
+  const who = shared !== undefined && shared > 1 ? `${shared} projects` : "more than one project";
+  return `shared by ${who}, so this aggregate can't be compared with any one project's limit; each project's own limit still applies`;
 }
 
 /** The label for the line: corrections when it takes spend away. */

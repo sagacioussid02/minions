@@ -28,6 +28,12 @@ export type ProjectNumbers = {
   spend_usd: number;
   /** Spend recorded before runs existed, or by work not yet tied to a run. */
   unattributed_usd?: number;
+  /** How many of the tenant's project rows resolve to this project's
+   * display name. Above 1, spend recorded under the name is the shared
+   * aggregate, not this project's own (#772 follow-up, Dot #784 r2). */
+  shared_projects?: number;
+  /** The display name spend is recorded under (for the shared line). */
+  recorded_name?: string;
 };
 
 export type InProgressInput = {
@@ -65,12 +71,18 @@ export function inProgressPoints(i: InProgressInput): string[] {
   return out.slice(0, 2);
 }
 
-/** Mirror of lib/unattributed.ts roundCents; kept local because this
- * module is pure and import-free. A test pins the two equal. */
+/** Mirror of lib/unattributed.ts roundCents and usd; kept local because
+ * this module is pure and import-free. A test pins the pairs equal. */
 export function roundCents(usd: number): number {
   if (!Number.isFinite(usd)) return 0;
   const r = (Math.sign(usd) * Math.round(Math.abs(usd) * 100 + 1e-9)) / 100;
   return r === 0 ? 0 : r;
+}
+
+export function usd(value: number): string {
+  const r = roundCents(value);
+  const abs = "$" + Math.abs(r).toFixed(2);
+  return r < 0 ? "-" + abs : abs;
 }
 
 export function numbersLine(n: ProjectNumbers): string {
@@ -79,12 +91,21 @@ export function numbersLine(n: ProjectNumbers): string {
   parts.push(`${plural(n.prs_merged, "PR")} merged`);
   parts.push(`${plural(n.questions, "question")} asked`);
   const loose = n.unattributed_usd ?? 0;
+  if (n.shared_projects !== undefined && n.shared_projects > 1) {
+    // The name is shared: what is recorded under it is the aggregate, and
+    // this project's own share is unknown. Say that, never "spent".
+    const where = n.recorded_name ? ` under the shared name ${n.recorded_name}` : " under a shared name";
+    parts.push(
+      `${usd(n.spend_usd)} recorded${where} (${n.shared_projects} projects; this project's own spend is unverified)`,
+    );
+    return parts.join(" · ");
+  }
   parts.push(
     // Signed (#772 follow-up), cents by the same policy as
     // lib/unattributed.ts (a test pins the two equal).
     roundCents(loose) !== 0
-      ? `$${n.spend_usd.toFixed(2)} spent (${roundCents(loose) < 0 ? "-" : ""}$${Math.abs(roundCents(loose)).toFixed(2)} unattributed${roundCents(loose) < 0 ? " corrections" : ""})`
-      : `$${n.spend_usd.toFixed(2)} spent`,
+      ? `${usd(n.spend_usd)} spent (${usd(loose)} unattributed${roundCents(loose) < 0 ? " corrections" : ""})`
+      : `${usd(n.spend_usd)} spent`,
   );
   return parts.join(" · ");
 }

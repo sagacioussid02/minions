@@ -381,10 +381,11 @@ test("one display name shared by two rows is one line with no single limit (real
   const line = CostSummarySchema.shape.sandbox_limits.element;
   assert.equal(line.safeParse(expected[0]).success, true);
   // The surfaces state the shared name instead of a limit.
-  for (const rel of ["components/sidebar/Sidebar.tsx", "app/hq/spend/page.tsx"]) {
+  // (Rendered output is checked in spend-display-784-test.cjs.)
+  for (const rel of ["components/sidebar/Sidebar.tsx", "components/spend/GroupSection.tsx"]) {
     const src = fs.readFileSync(path.join(WEB, rel), "utf8");
     assert.match(src, /limit_usd === null/);
-    assert.match(src, /so no one[\s\S]{0,30}project(&apos;|')s sandbox limit applies/);
+    assert.match(src, /sharedNameNote\(/);
   }
   await h.db.close();
 });

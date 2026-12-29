@@ -152,12 +152,19 @@ export const CostSummarySchema = z.object({
   fraction_of_week_cap: z.number().nullable(),
   sandbox_limits: z.array(z.object({
     project: z.string(),
-    // null: more than one project row shares this name, so no single
-    // project's limit applies (#772 follow-up, Dot #784 r1).
+    // null: more than one project row shares this name, so the aggregate
+    // is not compared with one project's limit (#772 follow-up, Dot #784).
     limit_usd: z.number().nullable(),
     shared_projects: z.number().int().positive().optional(),
     recorded_spend_usd: z.number(),
-  })),
+  }).refine(
+    // Dot #784 r2: a shared name never carries a numeric limit, and a
+    // missing limit always says why (a known count above 1).
+    (l) => (l.shared_projects !== undefined && l.shared_projects > 1)
+      ? l.limit_usd === null
+      : l.limit_usd !== null,
+    { message: "sandbox line: a shared name has no limit; a single project has one" },
+  )),
   // #772: what the ledger proves for this scope at this cutoff. Only
   // "recorded" may render a dollar figure; the rest render their state.
   ledger: z.object({
