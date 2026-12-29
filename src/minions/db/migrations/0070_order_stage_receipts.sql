@@ -3,9 +3,10 @@
 -- own identity for one order (order, kind, reference, status, source time),
 -- so a repeated observation writes once and a new status or retry writes a
 -- new row. source_time is the event's own time; observed_at is when this
--- system saw it and is never an event time. No existing table is altered;
--- RLS and grants follow 0068 (SELECT and INSERT only: nothing updates or
--- deletes a receipt).
+-- system saw it and is never an event time. No existing table is altered.
+-- RLS follows 0068. The app role may SELECT and INSERT only: the UPDATE,
+-- DELETE and TRUNCATE that 0028's default privileges hand every new table
+-- are revoked on this one, so nothing rewrites or removes a receipt.
 
 CREATE TABLE IF NOT EXISTS order_stage_receipts (
     id                 UUID PRIMARY KEY,
@@ -33,7 +34,32 @@ CREATE TABLE IF NOT EXISTS order_stage_receipts (
     reference          TEXT NOT NULL,
     idempotency_key    TEXT NOT NULL,
     CONSTRAINT order_stage_receipts_event UNIQUE (tenant_id, idempotency_key),
-    CONSTRAINT order_stage_receipts_pr CHECK (pr_number IS NULL OR repo IS NOT NULL)
+    CONSTRAINT order_stage_receipts_pr CHECK (pr_number IS NULL OR repo IS NOT NULL),
+    -- The structural rules of each kind (the model checks the full shape).
+    CONSTRAINT order_stage_receipts_typed CHECK (
+        (kind = 'approved' AND source = 'approval' AND status = 'approved'
+            AND reference = 'decision:' || decision_id)
+        OR (kind = 'claimed' AND source = 'job_table' AND status = 'claimed'
+            AND attempt_id IS NOT NULL AND reference LIKE 'job:%')
+        OR (kind IN ('attempt_started', 'attempt_finished') AND source = 'engineer_run'
+            AND attempt_id IS NOT NULL AND reference = 'attempt:' || attempt_id
+            AND ((kind = 'attempt_started' AND status = 'started')
+                OR (kind = 'attempt_finished' AND status IN (
+                    'pr_opened', 'retryable', 'held_owner', 'owner_action_required',
+                    'machinery', 'uncertain', 'duplicate'))))
+        OR (kind IN ('pr_opened', 'review_ready', 'merged') AND source = 'github'
+            AND repo IS NOT NULL AND pr_number IS NOT NULL AND head_sha IS NOT NULL
+            AND reference = repo || '#' || pr_number::text
+            AND ((kind = 'pr_opened' AND status = 'opened')
+                OR (kind = 'review_ready' AND status = 'ready')
+                OR (kind = 'merged' AND status = 'merged' AND merge_sha IS NOT NULL)))
+        OR (kind = 'deployed' AND source = 'provider'
+            AND repo IS NOT NULL AND merge_sha IS NOT NULL AND environment IS NOT NULL
+            AND reference LIKE 'deploy:%'
+            AND status IN ('success', 'failure', 'cancelled', 'pending'))
+    ),
+    CONSTRAINT order_stage_receipts_chronology
+        CHECK (source_time <= observed_at + interval '5 minutes')
 );
 CREATE INDEX IF NOT EXISTS order_stage_receipts_scope
     ON order_stage_receipts (tenant_id, project, decision_id);
@@ -53,6 +79,11 @@ BEGIN
                 NULLIF(current_setting('app.tenant_id', true), '')::uuid, tenant_id));
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'minions_app') THEN
+        -- 0028's default privileges already give minions_app UPDATE and
+        -- DELETE on every new table in public; take them back here, on
+        -- this table only, so the app role can append and read but never
+        -- rewrite or remove a receipt. Re-running is a no-op.
+        REVOKE UPDATE, DELETE, TRUNCATE ON order_stage_receipts FROM minions_app;
         GRANT SELECT, INSERT ON order_stage_receipts TO minions_app;
     END IF;
 END

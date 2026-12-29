@@ -4,22 +4,31 @@ Always go through ``store_factory.make_stage_receipt_store``. Rules every
 backend keeps:
 
 - receipts are append-only: nothing is updated or deleted;
-- one receipt per (tenant, idempotency key); writing the same event again is
-  ``duplicate``, and a different receipt under the same key is ``conflict``
-  (the first one stands);
-- reads are scoped to one tenant and project.
+- one receipt per (tenant, idempotency key); writing the same scoped event
+  again is ``duplicate``, and a different receipt under the same key is
+  ``conflict`` (the first one stands);
+- reads are scoped to one tenant, project and set of decisions;
+- inside ``tenant_scope`` a store reads and writes only that tenant, as RLS
+  does for Postgres: another tenant's write is refused and its read is empty.
+
+The JSON backend holds an exclusive lock on a lock file beside the store for
+every read-modify-replace, so two store instances, or two processes, never
+lose each other's appends.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
-import threading
+import os
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from uuid import UUID, uuid4
 
-from minions.stage_receipts.model import StageReceipt
+from minions.db.connection import active_tenant
+from minions.stage_receipts.model import StageReceipt, canonical_id
 
 PutResult = Literal["written", "duplicate", "conflict"]
 
@@ -30,6 +39,10 @@ class StageReceiptStoreLike(Protocol):
     def for_decisions(
         self, tenant_id: str, project: str, decision_ids: Iterable[str]
     ) -> list[StageReceipt]: ...
+
+
+class TenantScopeError(PermissionError):
+    """A write for another tenant than the active ``tenant_scope``."""
 
 
 def compare(existing: StageReceipt, new: StageReceipt) -> PutResult:
@@ -44,12 +57,38 @@ def ordered(receipts: Iterable[StageReceipt]) -> list[StageReceipt]:
     return sorted(receipts, key=lambda r: (r.source_time, r.kind, r.id))
 
 
+def check_write_scope(receipt: StageReceipt) -> None:
+    scoped = active_tenant()
+    if scoped is not None and str(scoped) != receipt.tenant_id:
+        raise TenantScopeError("a tenant scope cannot write another tenant's receipt")
+
+
+def scope_args(tenant_id: str, decision_ids: Iterable[str]) -> tuple[str, set[str]]:
+    """The read's tenant and decisions in the receipts' own spelling."""
+    return str(UUID(str(tenant_id))), {canonical_id(str(d)) for d in decision_ids}
+
+
+def read_allowed(tenant_id: str) -> bool:
+    scoped = active_tenant()
+    return scoped is None or str(scoped) == tenant_id
+
+
 class StageReceiptStore:
     """JSON backend, for local runs without a database."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._lock = threading.Lock()
+        self.lock_path = path.with_name(path.name + ".lock")
+
+    @contextlib.contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -58,33 +97,34 @@ class StageReceiptStore:
         data.setdefault("receipts", {})
         return data
 
-    @contextlib.contextmanager
-    def _locked(self) -> Iterator[dict[str, Any]]:
-        with self._lock:
-            data = self._load()
-            yield data
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data, indent=2, default=str))
-            tmp.replace(self.path)
+    def _replace(self, data: dict[str, Any]) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, default=str))
+        tmp.replace(self.path)
 
     def put(self, receipt: StageReceipt) -> PutResult:
+        check_write_scope(receipt)
         key = f"{receipt.tenant_id}:{receipt.idempotency_key}"
-        with self._locked() as data:
+        with self._exclusive():
+            data = self._load()
             raw = data["receipts"].get(key)
             if raw is not None:
                 return compare(StageReceipt.model_validate(raw), receipt)
             data["receipts"][key] = receipt.model_dump(mode="json")
+            self._replace(data)
             return "written"
 
     def for_decisions(
         self, tenant_id: str, project: str, decision_ids: Iterable[str]
     ) -> list[StageReceipt]:
-        want = {str(d) for d in decision_ids}
-        with self._lock:
+        tenant, want = scope_args(tenant_id, decision_ids)
+        if not read_allowed(tenant):
+            return []
+        with self._exclusive():
             rows = list(self._load()["receipts"].values())
-        return ordered(
-            r
-            for r in (StageReceipt.model_validate(x) for x in rows)
-            if r.tenant_id == tenant_id and r.project == project and r.decision_id in want
-        )
+        out = []
+        for raw in rows:
+            r = StageReceipt.model_validate(raw)
+            if r.tenant_id == tenant and r.project == project and r.decision_id in want:
+                out.append(r)
+        return ordered(out)

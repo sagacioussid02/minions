@@ -11,7 +11,14 @@ from typing import Any
 
 from minions.db.connection import connect
 from minions.stage_receipts.model import StageReceipt
-from minions.stage_receipts.store import PutResult, compare, ordered
+from minions.stage_receipts.store import (
+    PutResult,
+    check_write_scope,
+    compare,
+    ordered,
+    read_allowed,
+    scope_args,
+)
 
 _COLS = (
     "id, tenant_id, project, generation, decision_id, approved_revision, order_id, "
@@ -34,6 +41,7 @@ def _receipt(row: Any) -> StageReceipt:
 
 class PostgresStageReceiptStore:
     def put(self, receipt: StageReceipt) -> PutResult:
+        check_write_scope(receipt)  # RLS refuses it too; fail the same way as JSON
         r = receipt
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
@@ -64,14 +72,15 @@ class PostgresStageReceiptStore:
     def for_decisions(
         self, tenant_id: str, project: str, decision_ids: Iterable[str]
     ) -> list[StageReceipt]:
-        ids = [str(d) for d in decision_ids]
-        if not ids:
+        tenant, want = scope_args(tenant_id, decision_ids)
+        if not want or not read_allowed(tenant):
             return []
+        ids = sorted(want)
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"SELECT {_READ} FROM order_stage_receipts WHERE tenant_id = %s "
                 "AND project = %s AND decision_id = ANY(%s)",
-                (tenant_id, project, ids),
+                (tenant, project, ids),
             )
             rows = cur.fetchall()
             conn.rollback()

@@ -1,8 +1,9 @@
-"""#751 T-1b: the additive, append-only order stage receipts."""
+"""#751 T-1b: the additive, append-only, typed order stage receipts."""
 
 from __future__ import annotations
 
 import os
+import threading
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -11,64 +12,122 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from minions.stage_receipts.model import KINDS, SOURCES, StageReceipt
+from minions.db.connection import tenant_scope
+from minions.stage_receipts.model import KINDS, RULES, SOURCES, StageReceipt
 from minions.stage_receipts.record import record
-from minions.stage_receipts.store import StageReceiptStore
+from minions.stage_receipts.store import StageReceiptStore, TenantScopeError
 
 T, T2 = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
 P = "go-tally"
+D = "aaaaaaaa-0000-0000-0000-00000000000d"
+ORD = "bbbbbbbb-0000-0000-0000-00000000000e"
+REPO = "acme/go-tally"
+HEAD, MERGE = "a" * 40, "b" * 40
 AT = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+JOB = "cccccccc-0000-0000-0000-00000000000f"
 MIGRATION = Path(__file__).resolve().parents[1] / (
     "src/minions/db/migrations/0070_order_stage_receipts.sql"
 )
 PG = os.environ.get("MINIONS_TEST_DATABASE_URL")
 
+#: One valid receipt of every kind.
+VALID: dict[str, dict[str, Any]] = {
+    "approved": {"source": "approval", "status": "approved", "reference": f"decision:{D}"},
+    "claimed": {
+        "source": "job_table", "status": "claimed", "attempt_id": "a1",
+        "reference": f"job:{JOB}",
+    },
+    "attempt_started": {
+        "source": "engineer_run", "status": "started", "attempt_id": "a1",
+        "reference": "attempt:a1",
+    },
+    "attempt_finished": {
+        "source": "engineer_run", "status": "retryable", "attempt_id": "a1",
+        "reference": "attempt:a1",
+    },
+    "pr_opened": {
+        "source": "github", "status": "opened", "repo": REPO, "pr_number": 7,
+        "head_sha": HEAD, "reference": f"{REPO}#7",
+    },
+    "review_ready": {
+        "source": "github", "status": "ready", "repo": REPO, "pr_number": 7,
+        "head_sha": HEAD, "reference": f"{REPO}#7",
+    },
+    "merged": {
+        "source": "github", "status": "merged", "repo": REPO, "pr_number": 7,
+        "head_sha": HEAD, "merge_sha": MERGE, "reference": f"{REPO}#7",
+    },
+    "deployed": {
+        "source": "provider", "status": "success", "repo": REPO, "merge_sha": MERGE,
+        "environment": "production", "reference": "deploy:dpl_123",
+    },
+}  # fmt: skip
 
-def fields(**kw: Any) -> dict[str, Any]:
+
+def fields(kind: str = "merged", **kw: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
-        "tenant_id": T, "project": P, "decision_id": "d1", "order_id": "o1",
-        "repo": "acme/go-tally", "pr_number": 7, "kind": "merged", "status": "merged",
-        "source_time": AT, "observed_at": AT + timedelta(hours=1), "source": "github",
-        "reference": "acme/go-tally#7", "merge_sha": "m7",
+        "tenant_id": T, "project": P, "decision_id": D, "order_id": ORD, "kind": kind,
+        "source_time": AT, "observed_at": AT + timedelta(hours=1), **VALID[kind],
     }  # fmt: skip
     base.update(kw)
     return base
 
 
-def receipt(**kw: Any) -> StageReceipt:
-    return StageReceipt(**fields(**kw))
+def receipt(kind: str = "merged", **kw: Any) -> StageReceipt:
+    return StageReceipt(**fields(kind, **kw))
 
 
-# ---- the event's identity -------------------------------------------------------
+def store_at(tmp_path: Path) -> StageReceiptStore:
+    return StageReceiptStore(tmp_path / "r.json")
 
 
-def test_observing_the_same_event_again_is_the_same_receipt() -> None:
-    a = receipt()
-    b = receipt(observed_at=AT + timedelta(days=2))  # a later mirror pass
-    assert a.idempotency_key == b.idempotency_key and a.id == b.id
+# ---- typed evidence ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_kind_has_a_valid_shape(kind: str) -> None:
+    assert receipt(kind).kind == kind
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("kind", "bad"),
     [
-        {"status": "closed"},  # a new status
-        {"source_time": AT + timedelta(minutes=1)},  # a new retry
-        {"kind": "pr_opened"},
-        {"reference": "acme/go-tally#8"},
-        {"order_id": "o2"},  # the same PR for another order: its own receipt
-        {"tenant_id": T2},
+        # A merge that names nothing, or comes from anywhere but GitHub.
+        ("merged", {"source": "approval"}),
+        ("merged", {"repo": None, "pr_number": None, "reference": "x"}),
+        ("merged", {"merge_sha": None}),
+        ("merged", {"head_sha": None}),
+        ("merged", {"status": "maybe merged"}),
+        ("merged", {"merge_sha": "abc123"}),  # a short or partial SHA
+        ("merged", {"merge_sha": "B" * 40}),
+        ("merged", {"reference": "acme/go-tally#8"}),  # a reference for another PR
+        ("merged", {"reference": "merged it, see https://example.test"}),
+        ("merged", {"repo": "not a repo"}),
+        ("pr_opened", {"head_sha": None}),
+        ("review_ready", {"status": "approved"}),
+        # A release that names no environment or commit.
+        ("deployed", {"environment": None}),
+        ("deployed", {"merge_sha": None}),
+        ("deployed", {"status": "succeeded!"}),
+        ("deployed", {"reference": "deploy:"}),
+        ("deployed", {"environment": "Prod uction"}),
+        # Attempts and claims need their exact attempt.
+        ("claimed", {"attempt_id": None}),
+        ("claimed", {"reference": "job:not-a-uuid"}),
+        ("attempt_started", {"reference": "attempt:a2"}),
+        ("attempt_finished", {"status": "delivered"}),
+        ("approved", {"reference": "decision:other"}),
+        ("approved", {"source": "github"}),
     ],
 )
-def test_a_new_status_retry_order_or_tenant_is_a_new_receipt(change: dict[str, Any]) -> None:
-    assert receipt().idempotency_key != receipt(**change).idempotency_key
+def test_a_receipt_cannot_claim_what_it_cannot_name(kind: str, bad: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        receipt(kind, **bad)
 
 
-def test_the_same_instant_in_another_offset_is_the_same_event() -> None:
-    same = AT.astimezone(timezone(timedelta(hours=-7)))
-    assert receipt(source_time=same).idempotency_key == receipt().idempotency_key
-
-
-# ---- what a receipt refuses -------------------------------------------------------
+@pytest.mark.parametrize("status", ["failure", "cancelled", "pending"])
+def test_a_failed_or_pending_deploy_is_typed_without_inventing_fields(status: str) -> None:
+    assert receipt("deployed", status=status).status == status
 
 
 @pytest.mark.parametrize(
@@ -77,11 +136,13 @@ def test_the_same_instant_in_another_offset_is_the_same_event() -> None:
         {"source_time": datetime(2026, 12, 28, 12, 0)},  # naive: never guessed
         {"observed_at": datetime(2026, 12, 28, 13, 0)},
         {"source_time": None},
+        {"source_time": AT + timedelta(hours=2)},  # happened after it was seen
+        {"source": "observed"},
         {"kind": "opened_maybe"},
-        {"source": "observed"},  # an observation is never a source of event time
         {"order_id": ""},
-        {"reference": "  "},
-        {"repo": None},  # a PR number needs its repository
+        {"order_id": "two words"},
+        {"tenant_id": "not-a-uuid"},
+        {"project": " go-tally"},
         {"pr_number": 0},
         {"generation": 0},
         {"extra_field": 1},
@@ -89,64 +150,146 @@ def test_the_same_instant_in_another_offset_is_the_same_event() -> None:
 )
 def test_an_invalid_receipt_is_refused(bad: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        receipt(**bad)
+        StageReceipt(**{**fields(), **bad})
 
 
-def test_the_kinds_and_sources_match_the_migration() -> None:
+def test_a_small_clock_skew_is_allowed() -> None:
+    assert receipt(source_time=AT + timedelta(hours=1, minutes=4)).kind == "merged"
+
+
+def test_the_kinds_sources_and_statuses_match_the_migration() -> None:
     sql = MIGRATION.read_text()
     for k in KINDS:
         assert f"'{k}'" in sql
     for s in SOURCES:
         assert f"'{s}'" in sql
+    for rule in RULES.values():
+        for status in rule.statuses:
+            assert f"'{status}'" in sql
     assert "'observed'" not in sql
 
 
-def test_the_repository_is_canonical() -> None:
-    assert receipt(repo="Acme/Go-Tally.git").repo == "acme/go-tally"
+# ---- identity -----------------------------------------------------------------------
 
 
-# ---- the JSON store ----------------------------------------------------------------
-
-
-def test_the_store_is_append_only_and_tells_duplicate_from_conflict(tmp_path: Path) -> None:
-    store = StageReceiptStore(tmp_path / "r.json")
+def test_observing_the_same_event_again_is_the_same_receipt() -> None:
     a = receipt()
-    assert store.put(a) == "written"
+    assert a.id == receipt(observed_at=AT + timedelta(days=2)).id
+
+
+def test_ids_are_one_spelling() -> None:
+    a = receipt()
+    b = receipt(tenant_id=T.upper(), decision_id=D.upper(), order_id="{" + ORD + "}")
+    assert (b.tenant_id, b.decision_id, b.order_id) == (T, D, ORD)
+    assert a.id == b.id
+    same_instant = AT.astimezone(timezone(timedelta(hours=-7)))
+    assert receipt(source_time=same_instant).id == a.id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "failure"},
+        {"source_time": AT + timedelta(minutes=1)},
+        {"attempt_id": "a2", "reference": "attempt:a2"},  # a second attempt, same time
+        {"generation": 2},
+        {"approved_revision": "v2"},
+        {"order_revision": "r2"},
+        {"order_id": "o2"},  # one PR shared by two orders: each gets its own
+        {"decision_id": "d2", "reference": "decision:d2"},
+        {"project": "other"},
+        {"tenant_id": T2},
+    ],
+)
+def test_a_new_scope_attempt_status_or_retry_is_kept_as_its_own_receipt(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    kind = "approved" if "decision_id" in change else (
+        "attempt_finished" if "attempt_id" in change else (
+            "deployed" if "status" in change else "merged"))  # fmt: skip
+    store = store_at(tmp_path)
+    a, b = receipt(kind), receipt(kind, **change)
+    assert store.put(a) == "written" and store.put(b) == "written"
+    stored = [
+        r
+        for t, p, d in {
+            (a.tenant_id, a.project, a.decision_id),
+            (b.tenant_id, b.project, b.decision_id),
+        }
+        for r in store.for_decisions(t, p, [d])
+    ]
+    assert {r.id for r in stored} == {a.id, b.id}
+
+
+def test_the_same_identity_with_other_facts_is_a_conflict_and_the_first_stands(
+    tmp_path: Path,
+) -> None:
+    store = store_at(tmp_path)
+    first = receipt()
+    assert store.put(first) == "written"
     assert store.put(receipt(observed_at=AT + timedelta(days=3))) == "duplicate"
-    # Same event identity, different facts: the first stands.
-    assert store.put(receipt(merge_sha="other")) == "conflict"
-    assert store.for_decisions(T, P, ["d1"]) == [a]
-    assert store.put(receipt(status="closed")) == "written"
-    assert len(store.for_decisions(T, P, ["d1"])) == 2
+    assert store.put(receipt(merge_sha="c" * 40)) == "conflict"
+    assert store.put(receipt(head_sha="d" * 40)) == "conflict"
+    assert store.for_decisions(T, P, [D]) == [first]
 
 
-def test_reads_are_scoped_to_tenant_project_and_decision(tmp_path: Path) -> None:
-    store = StageReceiptStore(tmp_path / "r.json")
-    for kw in ({}, {"tenant_id": T2}, {"project": "other"}, {"decision_id": "d2"}):
-        store.put(receipt(**kw))
-    got = store.for_decisions(T, P, ["d1"])
-    assert [(r.tenant_id, r.project, r.decision_id) for r in got] == [(T, P, "d1")]
+# ---- the JSON store -----------------------------------------------------------------
+
+
+def test_reads_are_scoped_and_in_source_time_order(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    store.put(receipt())
+    store.put(receipt("pr_opened", source_time=AT - timedelta(hours=2)))
+    store.put(receipt(tenant_id=T2))
+    store.put(receipt(project="other"))
+    got = store.for_decisions(T.upper(), P, [D.upper()])
+    assert [r.kind for r in got] == ["pr_opened", "merged"]
     assert store.for_decisions(T, P, []) == []
 
 
-def test_reads_come_back_in_source_time_order(tmp_path: Path) -> None:
-    store = StageReceiptStore(tmp_path / "r.json")
-    late = receipt()
-    early = receipt(kind="pr_opened", status="opened", source_time=AT - timedelta(hours=2))
-    store.put(late)
-    store.put(early)
-    assert [r.kind for r in store.for_decisions(T, P, ["d1"])] == ["pr_opened", "merged"]
+def test_a_tenant_scope_reads_and_writes_only_its_own_tenant(tmp_path: Path) -> None:
+    store = store_at(tmp_path)
+    store.put(receipt(tenant_id=T2))
+    with tenant_scope(T):
+        assert store.for_decisions(T2, P, [D]) == []
+        with pytest.raises(TenantScopeError):
+            store.put(receipt(tenant_id=T2, status="merged", merge_sha="c" * 40))
+        assert record(store, **fields(tenant_id=T2, source_time=AT - timedelta(1))) == "failed"
+        assert store.put(receipt()) == "written"
+    assert len(store.for_decisions(T2, P, [D])) == 1
+
+
+def test_two_store_instances_never_lose_each_others_appends(tmp_path: Path) -> None:
+    """The factory hands out a new instance each time: appends from two of
+    them, interleaved across threads, all survive."""
+    a, b = store_at(tmp_path), store_at(tmp_path)
+    start = threading.Barrier(2)
+    results: list[str] = []
+
+    def write(store: StageReceiptStore, prefix: str) -> None:
+        start.wait()
+        for i in range(25):
+            results.append(store.put(receipt(order_id=f"{prefix}{i}")))
+
+    threads = [threading.Thread(target=write, args=(s, p)) for s, p in ((a, "a"), (b, "b"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count("written") == 50
+    assert len(store_at(tmp_path).for_decisions(T, P, [D])) == 50
+    assert a.put(receipt(order_id="a0")) == "duplicate"
 
 
 # ---- the producer's one entry point --------------------------------------------------
 
 
 def test_record_never_raises_and_says_what_happened(tmp_path: Path) -> None:
-    store = StageReceiptStore(tmp_path / "r.json")
+    store = store_at(tmp_path)
     assert record(store, **fields()) == "written"
     assert record(store, **fields()) == "duplicate"
-    assert record(store, **fields(merge_sha="x")) == "conflict"
-    assert record(store, **fields(source_time=datetime(2026, 12, 28, 12, 0))) == "rejected"
+    assert record(store, **fields(merge_sha="c" * 40)) == "conflict"
+    assert record(store, **fields(source="approval")) == "rejected"
     assert record(store, **fields(unknown=1)) == "rejected"
 
     class Down:
@@ -173,15 +316,24 @@ def test_the_factory_uses_json_when_asked(monkeypatch: pytest.MonkeyPatch, tmp_p
 
 # ---- Postgres ----------------------------------------------------------------------------
 
+_PRIVS = (
+    "SELECT privilege_type FROM information_schema.role_table_grants "
+    "WHERE grantee = 'minions_app' AND table_schema = %s "
+    "AND table_name = 'order_stage_receipts' ORDER BY 1"
+)
+
 
 @pytest.mark.skipif(not PG, reason="needs MINIONS_TEST_DATABASE_URL")
-def test_postgres_keeps_the_same_rules_under_rls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real migration (twice: idempotent), the real store, the app role
-    and RLS: a tenant sees and writes only its own receipts, and the app
-    role cannot update or delete one."""
+def test_postgres_keeps_the_same_rules_under_rls_and_the_real_default_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The schema first gets 0028's default privileges (UPDATE and DELETE on
+    every new table for minions_app), then the real migration runs twice.
+    The app role can then append and read its own tenant only, and can never
+    update, delete or truncate a receipt; the typed checks hold in SQL too."""
     import psycopg
 
-    from minions.db.connection import connect, tenant_scope
+    from minions.db.connection import connect
     from minions.stage_receipts.store_postgres import PostgresStageReceiptStore
 
     assert PG is not None
@@ -193,29 +345,51 @@ def test_postgres_keeps_the_same_rules_under_rls(monkeypatch: pytest.MonkeyPatch
         )
         conn.execute(f"CREATE SCHEMA {schema}")
         conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO minions_app")
+        # 0028's default privileges, for this schema.
+        conn.execute(
+            f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO minions_app"
+        )
         conn.execute(f"SET search_path TO {schema}")
         conn.execute(MIGRATION.read_text())
-        conn.execute(MIGRATION.read_text())
+        after_first = [r[0] for r in conn.execute(_PRIVS, (schema,)).fetchall()]
+        conn.execute(MIGRATION.read_text())  # idempotent
+        after_second = [r[0] for r in conn.execute(_PRIVS, (schema,)).fetchall()]
+        # The SQL checks refuse an untyped merge even from the owner role.
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "INSERT INTO order_stage_receipts (id, tenant_id, project, decision_id, "
+                "order_id, kind, status, source_time, observed_at, source, reference, "
+                "idempotency_key) VALUES (gen_random_uuid(), %s, 'p', 'd', 'o', 'merged', "
+                "'merged', now(), now(), 'approval', 'x', 'k')",
+                (T,),
+            )
+    assert after_first == after_second == ["INSERT", "SELECT"]
+
     url = PG + ("&" if "?" in PG else "?") + f"options=-csearch_path%3D{schema}"
     monkeypatch.setenv("MINIONS_DATABASE_URL", url)
     monkeypatch.delenv("MINIONS_DB_APP_ROLE", raising=False)
     store = PostgresStageReceiptStore()
     try:
-        a = receipt()
-        assert store.put(a) == "written"
+        first = receipt()
+        assert store.put(first) == "written"
         assert store.put(receipt(observed_at=AT + timedelta(days=1))) == "duplicate"
-        assert store.put(receipt(merge_sha="other")) == "conflict"
+        assert store.put(receipt(merge_sha="c" * 40)) == "conflict"
         assert store.put(receipt(tenant_id=T2)) == "written"
-        assert store.for_decisions(T, P, ["d1"]) == [a]
+        assert store.put(receipt(generation=2)) == "written"
+        got = store.for_decisions(T.upper(), P, [D.upper()])
+        assert {r.generation for r in got} == {None, 2}
+        assert next(r for r in got if r.generation is None) == first
 
         with tenant_scope(T):
-            assert [r.tenant_id for r in store.for_decisions(T2, P, ["d1"])] == []
-            assert store.put(receipt(status="closed")) == "written"
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                store.put(receipt(tenant_id=T2, status="other"))
+            assert store.for_decisions(T2, P, [D]) == []
+            assert store.put(receipt(status="merged", order_id="o9")) == "written"
+            with pytest.raises(TenantScopeError):
+                store.put(receipt(tenant_id=T2, order_id="o8"))
             for sql in (
-                "UPDATE order_stage_receipts SET status = 'x'",
+                "UPDATE order_stage_receipts SET status = 'merged'",
                 "DELETE FROM order_stage_receipts",
+                "TRUNCATE order_stage_receipts",
             ):
                 with (
                     pytest.raises(psycopg.errors.InsufficientPrivilege),
@@ -223,7 +397,29 @@ def test_postgres_keeps_the_same_rules_under_rls(monkeypatch: pytest.MonkeyPatch
                     conn.cursor() as cur,
                 ):
                     cur.execute(sql)
-        assert len(store.for_decisions(T, P, ["d1"])) == 2
+            # RLS refuses another tenant's row even past the store's own check.
+            other = receipt(tenant_id=T2, order_id="o7")
+            with (
+                pytest.raises(psycopg.errors.InsufficientPrivilege),
+                connect() as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "INSERT INTO order_stage_receipts (id, tenant_id, project, decision_id, "
+                    "order_id, repo, pr_number, head_sha, merge_sha, kind, status, "
+                    "source_time, observed_at, source, reference, idempotency_key) VALUES "
+                    "(%s, %s, %s, %s, %s, %s, %s, %s, %s, 'merged', 'merged', %s, %s, "
+                    "'github', %s, %s)",
+                    (
+                        other.id, other.tenant_id, P, D, other.order_id, REPO, 7, HEAD,
+                        MERGE, AT, AT, f"{REPO}#7", other.idempotency_key,
+                    ),
+                )  # fmt: skip
+        assert len(store.for_decisions(T, P, [D])) == 3  # first, generation 2, o9
     finally:
         with psycopg.connect(PG, autocommit=True) as conn:
+            conn.execute(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+                "REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM minions_app"
+            )
             conn.execute(f"DROP SCHEMA {schema} CASCADE")
