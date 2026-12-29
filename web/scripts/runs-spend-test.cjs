@@ -91,7 +91,9 @@ test("snapshot per-project lines plus Unattributed sum to the lifetime total", a
   assert.ok(Math.abs(lines + snap.unattributed_usd - snap.lifetime_usd) < 1e-9);
   // The display join must not fold NULL-project rows into every line.
   assert.doesNotMatch(calls[0].text, /OR c\.project IS NULL/);
-  assert.match(calls[0].text, /c\.project = COALESCE\(tp\.manifest_json->>'name', tp\.project\)/);
+  // One line per display name (#772 follow-up), joined on that name.
+  assert.match(calls[0].text, /sandbox_projects AS[\s\S]*GROUP BY 1/);
+  assert.match(calls[0].text, /c\.project = sp\.project/);
 });
 
 test("snapshot with no unattributed spend reports zero, not a remainder", async () => {

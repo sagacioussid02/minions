@@ -315,3 +315,66 @@ test("PR-only work with no runs is unverified, not no activity (Dot #780 r2, rea
   assert.equal((await runs.tenantSpendSnapshot(T, new Date("2026-12-29T13:00:00Z"))).ledger.status, "unverified");
   await h.db.close();
 });
+
+// #772 follow-up (inherited #780 residuals): a negative remainder is shown
+// signed, never clipped to zero, and two project rows that resolve to the
+// same display name are one line whose spend counts once.
+test("an Unattributed correction stays negative so the lines sum to the total (real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'demo', '{\"name\":\"demo\",\"sandbox_budget_usd\":5}')", [T]);
+  await cost(h.db, { project: "demo", usd: 3 });
+  await h.db.query(
+    "INSERT INTO cost_log (ts, tenant_id, project, cost_usd, payload) VALUES ('2026-12-29T11:00:00Z', $1, NULL, -0.5, '{\"kind\":\"correction\"}')",
+    [T]);
+  const snap = await runs.tenantSpendSnapshot(T, null);
+  assert.equal(snap.lifetime_usd, 2.5);
+  assert.equal(snap.sandbox_limits[0].recorded_spend_usd, 3);
+  assert.equal(snap.unattributed_usd, -0.5); // was clipped to 0 before
+  const lines = snap.sandbox_limits.reduce((a, l) => a + l.recorded_spend_usd, 0);
+  assert.ok(Math.abs(lines + snap.unattributed_usd - snap.lifetime_usd) < 1e-9);
+  // Sub-cent float dust is zero, never -0.
+  const dust = load("lib/runs.ts", { "./db": { sql: () => async () => [{
+    today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0.1 + 0.2, weekly_budget_usd: 0,
+    sandbox_limits: [{ project: "demo", limit_usd: 5, recorded_spend_usd: 0.3 }],
+    effective_rows: 2, raw_rows: 2, run_count: 0, work_evidence: 0, paid_evidence: 0,
+    source_at: "2026-12-29T12:00:00Z" }] } });
+  assert.ok(Object.is((await dust.tenantSpendSnapshot(T, null)).unattributed_usd, 0));
+  await h.db.close();
+});
+
+test("two project rows with one display name are one line, counted once (real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  // Row 'old-key' is named 'demo' by its manifest; row 'demo' is keyed demo.
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'old-key', '{\"name\":\"demo\",\"sandbox_budget_usd\":10}')", [T]);
+  await h.db.query(
+    "INSERT INTO tenant_projects VALUES ($1, 'demo', '{\"name\":\"demo\",\"sandbox_budget_usd\":5}')", [T]);
+  await cost(h.db, { project: "demo", usd: 2 });
+  const snap = await runs.tenantSpendSnapshot(T, null);
+  assert.deepEqual(snap.sandbox_limits, [{ project: "demo", limit_usd: 5, recorded_spend_usd: 2 }]);
+  assert.equal(snap.unattributed_usd, 0); // before: two $2 lines, $4 > $2 total
+  assert.deepEqual(await runs.sandboxSpend(T, null), [{ project: "demo", limit_usd: 5, recorded_spend_usd: 2 }]);
+  await h.db.close();
+});
+
+test("the Unattributed line names a negative remainder as corrections", () => {
+  const u = load("lib/unattributed.ts");
+  assert.equal(u.hasUnattributed(0.004), false);
+  assert.equal(u.hasUnattributed(-0.5), true);
+  assert.equal(u.unattributedMoney(-0.5), "-$0.50");
+  assert.equal(u.unattributedMoney(1.25), "$1.25");
+  assert.equal(u.unattributedLabel(-0.5), "Unattributed corrections");
+  assert.equal(u.unattributedLabel(0.5), "Unattributed");
+  const wc = load("lib/what-changed.ts");
+  const line = wc.numbersLine({ sprints_proposed: 1, sprints_approved: 1, sprints_held: 0,
+    prs_merged: 0, questions: 0, spend_usd: 2, unattributed_usd: -0.5 });
+  assert.match(line, /\$2\.00 spent \(-\$0\.50 unattributed corrections\)/);
+  const page = fs.readFileSync(path.join(WEB, "app/hq/spend/page.tsx"), "utf8");
+  assert.match(page, /Work exists, but nothing shows that any of it was paid for\./);
+  assert.doesNotMatch(page, /Runs exist/);
+});

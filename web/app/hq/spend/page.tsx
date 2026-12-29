@@ -9,6 +9,7 @@ import {
 } from "@/lib/runs";
 import { stateLabel, type RunRow } from "@/lib/run-view";
 import { getTenantId } from "@/lib/tenant";
+import { hasUnattributed, unattributedLabel, unattributedMoney } from "@/lib/unattributed";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Spend detail" };
@@ -33,7 +34,7 @@ const money = (n: number): string => `$${n.toFixed(2)}`;
 // #772: no ledger rows reads as what is known, never a plausible $0.00.
 const LEDGER_HEADLINE = {
   no_activity: "No activity yet, so no spend has been recorded.",
-  unverified: "No spend records; unverified. Runs exist, but nothing shows that any of them was paid for.",
+  unverified: "No spend records; unverified. Work exists, but nothing shows that any of it was paid for.",
   missing: "Spend data missing for this tenant: billing was confirmed, but no spend was recorded.",
 } as const;
 
@@ -187,20 +188,20 @@ function GroupSection({
             ` of ${money(limit)} lifetime sandbox limit`}
         </div>
       </div>
-      {group.runs.length === 0 && group.unattributed_usd <= 0 ? (
+      {group.runs.length === 0 && !hasUnattributed(group.unattributed_usd) ? (
         <p className="text-sm text-[var(--text-muted)]">No spend recorded.</p>
       ) : (
         <ul className="divide-y divide-[var(--line)]">
           {group.runs.map((line) => (
             <RunLine key={line.run_id} line={line} />
           ))}
-          {group.unattributed_usd > 0 && (
+          {hasUnattributed(group.unattributed_usd) && (
             <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
               <span className="text-[var(--text-secondary)]">
-                Unattributed (no run recorded)
+                {unattributedLabel(group.unattributed_usd)} (no run recorded)
               </span>
               <span className="ml-auto tabular-nums text-[var(--text-primary)]">
-                {money(group.unattributed_usd)}
+                {unattributedMoney(group.unattributed_usd)}
               </span>
             </li>
           )}

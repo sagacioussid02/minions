@@ -7,6 +7,7 @@ import {
   type HeadlineCounters,
 } from "@/lib/schemas";
 import { costGaugeState } from "@/lib/cost-gauge";
+import { hasUnattributed, unattributedLabel, unattributedMoney } from "@/lib/unattributed";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
@@ -209,7 +210,8 @@ function SpendDetailLink() {
 }
 
 function SandboxLimits({ summary }: { summary: CostSummary }) {
-  if (summary.sandbox_limits.length === 0 && summary.unattributed_usd <= 0) return null;
+  const loose = summary.unattributed_usd;
+  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose)) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -218,9 +220,9 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
-      {summary.unattributed_usd > 0 && (
+      {hasUnattributed(loose) && (
         <div>
-          Unattributed: ${summary.unattributed_usd.toFixed(2)} recorded.
+          {unattributedLabel(loose)}: {unattributedMoney(loose)} recorded.
         </div>
       )}
     </div>

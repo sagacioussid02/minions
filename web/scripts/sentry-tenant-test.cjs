@@ -143,6 +143,11 @@ const sidebar = load("components/sidebar/Sidebar.tsx", {
   "@/lib/sentry": sentry,
   "@/lib/roles": { prettyRole: (r) => r },
   "@/lib/cost-gauge": { costGaugeState: () => "has_data" },
+  "@/lib/unattributed": {
+    hasUnattributed: (v) => Math.abs(v) >= 0.005,
+    unattributedLabel: (v, b = "Unattributed") => (v < 0 ? b + " corrections" : b),
+    unattributedMoney: (v) => (v < 0 ? "-" : "") + "$" + Math.abs(v).toFixed(2),
+  },
   "@/lib/cost-client": { costQueryKey: (s) => ["cost", s], costScope: () => "unscoped", fetchCostFor: async () => ({}) },
   "@/components/crew/GuidancePanel": { GuidancePanel: () => null },
 });

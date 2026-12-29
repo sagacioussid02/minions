@@ -72,8 +72,9 @@ export function numbersLine(n: ProjectNumbers): string {
   parts.push(`${plural(n.questions, "question")} asked`);
   const loose = n.unattributed_usd ?? 0;
   parts.push(
-    loose >= 0.005
-      ? `$${n.spend_usd.toFixed(2)} spent ($${loose.toFixed(2)} unattributed)`
+    // Signed (#772 follow-up): a correction with no run reads as one.
+    Math.abs(loose) >= 0.005
+      ? `$${n.spend_usd.toFixed(2)} spent (${loose < 0 ? "-" : ""}$${Math.abs(loose).toFixed(2)} unattributed${loose < 0 ? " corrections" : ""})`
       : `$${n.spend_usd.toFixed(2)} spent`,
   );
   return parts.join(" · ");
