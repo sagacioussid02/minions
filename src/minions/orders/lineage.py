@@ -24,7 +24,8 @@ This helper is fail-closed:
 - Unknown states, malformed epochs, PR evidence for another repo, a plan
   with duplicate orders or a plan revision that does not match its orders,
   and records from another scope are all refused. So is contradictory
-  evidence: one order and epoch reported twice with different proof, one
+  evidence: one order and epoch reported twice with a different revision
+  or proof, one epoch attesting two approved plans, one
   lineage with two different PRs, or a PR or attempt claimed by two
   lineages (Dot #786 r2 item 1). Identical reports are counted once.
 
@@ -177,10 +178,17 @@ def _check_plan(plan: FrozenPlan) -> tuple[str, str, int, str, str]:
 
 
 def _dedupe(prior: Iterable[PriorOrder]) -> list[PriorOrder]:
-    """Each (order, content, epoch) once; contradictory evidence refused."""
-    by_key: dict[tuple[str, str, str], PriorOrder] = {}
+    """Each (order, epoch) once; contradictory evidence refused."""
+    # One report per (order, epoch): an epoch authorized one approved plan,
+    # so the same order under one epoch has one revision (Dot #786 r3).
+    by_key: dict[tuple[str, str], PriorOrder] = {}
+    plan_of_epoch: dict[str, str] = {}
     for p in prior:
-        key = (*p.lineage, p.epoch)
+        if plan_of_epoch.setdefault(p.epoch, p.identity.approved_revision) != (
+            p.identity.approved_revision
+        ):
+            raise ValueError(f"epoch {p.epoch} attests two different approved plans")
+        key = (p.identity.order_id, p.epoch)
         seen = by_key.get(key)
         if seen is not None and seen != p:
             raise ValueError(f"order {p.identity.order_id} reported twice with different evidence")

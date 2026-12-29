@@ -260,6 +260,19 @@ def test_contradictory_or_shared_evidence_is_refused() -> None:
     ):
         with pytest.raises(ValueError):
             reconcile(bad, again.frozen)
+    # One order under one epoch has one revision, and one epoch one plan (Dot r3).
+    rev_a = slot(first, "bug/0")
+    rev_b = slot(frozen(plan(bugs=[PlanItem(title="Off by two")])), "bug/0")
+    third = frozen(plan(bugs=[PlanItem(title="Off by three")]))
+    with pytest.raises(ValueError, match="different evidence|two different approved plans"):
+        reconcile(
+            [prior(rev_a, "closed", resolution="never_started"),
+             prior(rev_b, "closed", resolution="never_started")],
+            third.frozen,
+        )  # fmt: skip
+    other_plan = frozen(plan(docs=[PlanItem(title="Readme")]))
+    with pytest.raises(ValueError, match="two different approved plans"):
+        reconcile([prior(a, "closed"), prior(slot(other_plan, "docs/0"), "closed")], again.frozen)
     # The same lineage across approvals with the same exact proof carries.
     same = prior(a, "pr_opened", epoch=E2, pr="acme/tally#7", attempts=("a",))
     got = reconcile([p7, same], again.frozen).orders
