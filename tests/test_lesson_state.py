@@ -315,3 +315,12 @@ def test_a_po_decision_and_a_plain_risk_lesson_can_decay() -> None:
 def test_a_superseded_owner_lesson_is_inactive_not_immortal() -> None:
     r = _record(source_type="question_override").model_copy(update={"superseded_by": uuid4()})
     assert never_decays(r) and not active(r, now=NOW)
+
+
+def test_a_lesson_version_with_a_trailing_newline_is_refused() -> None:
+    """Same fix as Dot's #773 round 2 item 1: one spelling per digest."""
+    scope = _scope()
+    with pytest.raises(ValidationError):
+        LessonScope.model_validate(
+            scope.model_dump() | {"lesson_version": scope.lesson_version + "\n"}
+        )

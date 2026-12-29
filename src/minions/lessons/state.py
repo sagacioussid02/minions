@@ -106,7 +106,7 @@ def _strict_generation(v: object) -> int:
 
 
 def _digest(v: object, what: str) -> str:
-    if not isinstance(v, str) or not _SHA256.match(v):
+    if not isinstance(v, str) or not _SHA256.fullmatch(v):
         raise ValueError(f"{what} must be a lower-case SHA-256 digest")
     return v
 
@@ -143,7 +143,7 @@ class LessonScope(BaseModel):
     @classmethod
     def _seat_name(cls, v: str) -> str:
         out = _seat(v)
-        if not _SEAT.match(out):
+        if not _SEAT.fullmatch(out):
             raise ValueError(f"not a seat: {v!r}")
         return out
 
@@ -291,7 +291,7 @@ class LessonEvent(BaseModel):
         if v is None:
             return None
         kind, sep, ref = v.strip().partition(":")
-        if not sep or not _REF_ID.match(ref.strip()):
+        if not sep or not _REF_ID.fullmatch(ref.strip()):
             raise ValueError("evidence must be a typed reference <kind>:<id>")
         return f"{kind}:{ref.strip()}"
 
