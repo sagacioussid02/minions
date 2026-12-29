@@ -360,6 +360,8 @@ def accept_turn(
             # second follow-up cannot be an unanswered crew question.
             if episode.followups + 1 >= MAX_FOLLOWUPS:
                 raise AnswerRefusedError("no follow-up slot for clarification reply")
+        elif command.kind == "context" and episode.followups + 1 >= MAX_FOLLOWUPS:
+            raise AnswerRefusedError("last follow-up must be an explicit answer or reply")
         elif episode.clarification_pending and command.kind != "reply":
             raise AnswerRefusedError("reply to the clarification instead")
         elif command.kind == "reply" and not episode.clarification_pending:

@@ -58,7 +58,19 @@ only a new explicit answer/reply can be considered. Historical accepted and
 applied receipts remain independent, and the consumer still rechecks the latest
 revision and authorization epoch before actual work. A clarification may be
 asked only when two follow-up slots remain, leaving a slot for the owner's reply.
+After the first follow-up, the final slot must be an explicit answer/reply:
+owner context may not strand the owner without a way to re-answer.
 No cap/reset, target proof or completed effect is inferred from the episode.
+
+A2b1 adds strict-scope immutable binding and acceptance tables, and an unwired
+PostgreSQL ledger transaction that locks current project then question, checks
+current trusted authority before history/replay/CAS, verifies the whole bounded
+chain and appends once. It cannot create bindings or project question state.
+A2b2 must implement the trusted filing and server-side grant/target resolver,
+atomic question projection with legacy-writer fencing and consumer compatibility
+before any use, including forbidding the legacy resolver from interpreting typed
+context or an accepted but not consumed answer as a release. Do not claim that
+A2b1 alone provides the shared live command.
 
 An episode has an immutable root question id and current answer revision, a
 counter for **two total follow-up turns** after the original answer (owner context
