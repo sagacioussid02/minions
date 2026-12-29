@@ -41,13 +41,15 @@ def plan(d: str = "d1", status: str = "approved", at: datetime | None = A, **kw:
 
 
 def order(task: str, d: str = "d1", **kw: Any) -> Order:
-    return Order(task, d, kw.get("tenant", T), kw.get("project", P))
+    return Order(task, d, kw.get("tenant", T), kw.get("project", P), kw.get("status", "review"))
 
 
 def run(task: str | None, d: str = "d1", **kw: Any) -> Run:
     n = kw.get("pr_number")
     repo = kw.pop("repo", REPO)
-    base: dict[str, Any] = {"tenant_id": T, "project": P, "completed_at": h(1)}
+    base: dict[str, Any] = {
+        "tenant_id": T, "project": P, "completed_at": h(1), "task_key": task or "",
+    }  # fmt: skip
     if n is not None and "pr_url" not in kw:
         base["pr_url"] = f"https://github.com/{repo}/pull/{n}"
     base.update(kw)
@@ -137,9 +139,28 @@ def test_two_orders_sharing_one_pr_count_one_merge() -> None:
     assert len(rep.chains) == 2 and rep.merges() == 1 and rep.shared_prs == 1
 
 
-def test_a_run_whose_key_and_task_disagree_is_counted_and_never_joined() -> None:
-    rep = report(runs=[merged(task_key="o9", bound_repo=REPO)])
-    assert rep.inconsistent_runs == 1 and rep.chains[0].pr_number is None
+@pytest.mark.parametrize("key", ["o9", ""])
+def test_a_run_whose_key_and_task_disagree_is_counted_and_never_joined(key: str) -> None:
+    """An empty key marks a taskless row (migration 0012), never a match."""
+    rep = report(runs=[merged(task_key=key, bound_repo=REPO)])
+    ch = rep.chains[0]
+    assert rep.inconsistent_runs == 1 and ch.pr_number is None and ch.run_identity_unknown
+    assert stage(rep, "approval_to_merge").state == "unknown"
+    assert stage(rep, "release").state == "unknown"
+    assert rep.interval_totals() == dict.fromkeys(CLASSES, 0.0)  # no invented pending
+
+
+def test_unresolved_identities_are_never_deduplicated_or_shared() -> None:
+    rep = report(
+        orders=[order("o1"), order("o2")],
+        runs=[merged("o1", pr_url=None), merged("o2", pr_url=None)],
+    )
+    assert rep.shared_prs == 0 and rep.observed_merges() == {"unverified": 2}
+    flagged = report(
+        orders=[order("o1"), order("o2")],
+        runs=[merged("o1", pr_url_unverified="x"), merged("o2", pr_url_unverified="x")],
+    )
+    assert flagged.shared_prs == 0 and flagged.observed_merges() == {"unverified": 2}
 
 
 # ---- approval time --------------------------------------------------------------
@@ -172,12 +193,29 @@ def test_invalid_and_future_merges_are_never_verified_merges() -> None:
     assert rep.chains[0].intervals == {}
 
 
-def test_a_closed_unmerged_order_ends_and_accrues_no_pending() -> None:
+def test_a_closed_pr_alone_does_not_end_the_order() -> None:
+    """The order may be requeued: a closed PR is an observation only."""
     rep = report(runs=[run("o1", pr_number=7, pr_state="closed")])
-    assert rep.ended_unmerged() == 1
+    assert rep.closed_prs() == 1 and rep.orders_ended() == {}
+    assert stage(rep, "approval_to_merge").state == "censored"
+    assert rep.chains[0].intervals["pending"] == 24 * 3600
+
+
+@pytest.mark.parametrize("runs", [[], [run("o1", pr_number=7, pr_state="closed")]])
+def test_an_ended_task_stops_pending_without_inventing_a_delivery(runs: list[Run]) -> None:
+    rep = report(orders=[order("o1", status="cancelled")], runs=runs)
+    assert rep.orders_ended() == {"cancelled": 1}
     assert stage(rep, "approval_to_merge").state == "unknown"
-    assert stage(rep, "release").state == "not_applicable"
+    assert stage(rep, "release").state == "unknown"
     assert rep.interval_totals() == dict.fromkeys(CLASSES, 0.0)
+    assert rep.merges() == 0
+
+
+def test_a_done_task_without_a_verified_merge_is_counted_as_ended() -> None:
+    rep = report(orders=[order("o1", status="done")], runs=[merged()])
+    assert rep.orders_ended() == {"done": 1} and rep.merges() == 0
+    proven = report(orders=[order("o1", status="done")], runs=[merged(bound_repo=REPO)])
+    assert proven.orders_ended() == {} and proven.merges() == 1
 
 
 def test_an_open_order_is_censored_and_pending_to_the_read() -> None:
@@ -185,7 +223,7 @@ def test_an_open_order_is_censored_and_pending_to_the_read() -> None:
     assert stage(rep, "approval_to_merge").state == "censored"
     assert stage(rep, "release").state == "censored"
     assert rep.chains[0].intervals["pending"] == 24 * 3600
-    assert rep.ended_unmerged() == 0
+    assert rep.orders_ended() == {}
 
 
 def test_a_sibling_pr_that_never_merged_does_not_lend_its_identity() -> None:
@@ -196,7 +234,7 @@ def test_a_sibling_pr_that_never_merged_does_not_lend_its_identity() -> None:
         ]
     )
     ch = rep.chains[0]
-    assert ch.pr_number == 6 and not ch.ended_unmerged
+    assert ch.pr_number == 6 and not ch.pr_closed
     assert stage(rep, "approval_to_merge").seconds == 5 * 3600
 
 
@@ -281,7 +319,7 @@ def test_todays_deploy_target_never_makes_a_past_release_not_applicable() -> Non
 
 def test_text_and_json_carry_the_same_envelope() -> None:
     rep = report(
-        orders=[order("o1"), order("o2"), order("o3")],
+        orders=[order("o1"), order("o2"), order("o3", status="cancelled")],
         runs=[
             merged("o1", bound_repo=REPO),
             merged("o2", 8),
@@ -294,7 +332,9 @@ def test_text_and_json_carry_the_same_envelope() -> None:
     assert out["as_of"] == NOW.isoformat() and out["scope"] == "test"
     assert out["orders"] == 3 and out["verified_merges"] == 1
     assert out["observed_unverified_merges"] == {"unproven": 1}
-    assert out["ended_unmerged"] == 1
+    assert out["closed_prs_observed"] == 1
+    assert out["orders_ended_without_verified_merge"] == {"cancelled": 1}
+    assert out["invalid_source_rows"] == 0
     assert out["execute_passes"] == {"tenant_wide": 1, "project": 0}
     assert set(out["stages"]) == set(STAGES)
     assert out["stages"]["approval_to_merge"]["n"] == 1
@@ -304,8 +344,8 @@ def test_text_and_json_carry_the_same_envelope() -> None:
     lines = render(rep)
     assert lines[0].startswith("Stage read for test")
     assert "verified merges 1" in lines[1] and "unproven 1" in lines[1]
-    assert "closed without merging 1" in lines[1]
-    assert "tenant-wide 1" in lines[3]
+    assert "closed PRs observed 1" in lines[2]
+    assert "tenant-wide 1" in lines[4]
     assert any(ln.startswith("approval_to_merge:") and "n=1" in ln for ln in lines)
     assert "not delivery proof" in lines[-1]
 
@@ -358,6 +398,63 @@ def test_the_read_is_scoped_to_tenant_and_project_everywhere() -> None:
     jobs = next(s for s, _ in reads if "FROM jobs" in s)
     assert "project IS NULL" in jobs  # tenant-wide passes are counted too
     assert rep.as_of == NOW and "tenant" in rep.scope
+
+
+class _RowsCur(_Cur):
+    """Returns the given rows for the table each SELECT reads."""
+
+    def __init__(self, rows: dict[str, list[Any]]) -> None:
+        super().__init__()
+        self.rows = rows
+
+    def execute(self, sql: str, args: tuple[Any, ...] = ()) -> None:
+        super().execute(sql, args)
+        if sql != "SELECT now()":
+            table = sql.split(" FROM ")[1].split()[0]
+            self._rows = self.rows.get(table, [])
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"merged_at": "2026-12-28T13:00:00"},  # naive: never guess a timezone
+        {"merged_at": "yesterday"},
+        {"merged_at": 1735000000},
+        {"pr_number": "7"},
+        {"task_id": 7},
+        {"pr_url": ["x"]},
+    ],
+)
+def test_an_unreadable_source_field_invalidates_its_order_only(bad: dict[str, Any]) -> None:
+    now = datetime.now(UTC)
+    d1, d2 = str(uuid4()), str(uuid4())
+    good = {"task_id": "o2", "pr_number": 8, "pr_state": "merged",
+            "merged_at": (now - timedelta(hours=1)).isoformat(),
+            "pr_url": f"https://github.com/{REPO}/pull/8"}  # fmt: skip
+    broken = {"task_id": "o1", "pr_number": 7, "pr_state": "merged",
+              "merged_at": (now - timedelta(hours=1)).isoformat(),
+              "pr_url": f"https://github.com/{REPO}/pull/7"}  # fmt: skip
+    broken.update(bad)
+    cur = _RowsCur(
+        {
+            "decisions": [
+                (d1, T, P, "approved", now - timedelta(hours=4)),
+                (d2, T, P, "approved", now - timedelta(hours=4)),
+            ],
+            "tasks": [("o1", d1, T, P, "review"), ("o2", d2, T, P, "review")],
+            "engineer_runs": [
+                (d1, T, P, now - timedelta(hours=2), json.dumps(broken), "o1"),
+                (d2, T, P, now - timedelta(hours=2), json.dumps(good), "o2"),
+            ],
+        }
+    )
+    cur._rows = []
+    rep = read_snapshot(cur, tenant=T, project=P, days=7)
+    by_task = {c.task_id: c for c in rep.chains}
+    assert by_task["o1"].invalid.startswith("unreadable")
+    assert all(v.state == "invalid" for v in by_task["o1"].stages.values())
+    assert rep.invalid_source_rows == 1
+    assert by_task["o2"].invalid == "" and by_task["o2"].observed_merged_at is not None
 
 
 def test_the_operator_read_is_explicitly_cross_tenant() -> None:
@@ -435,7 +532,8 @@ _DDL = """
 CREATE TABLE decisions (id uuid PRIMARY KEY, project text, status text,
     created_at timestamptz, resolved_at timestamptz, payload jsonb,
     sprint_number integer, tenant_id uuid);
-CREATE TABLE tasks (id uuid PRIMARY KEY, decision_id uuid, project text, tenant_id uuid);
+CREATE TABLE tasks (id uuid PRIMARY KEY, decision_id uuid, project text, status text,
+    tenant_id uuid);
 CREATE TABLE engineer_runs (decision_id text, project text, completed_at timestamptz,
     payload jsonb, task_key text NOT NULL DEFAULT '', tenant_id uuid);
 CREATE TABLE jobs (id uuid PRIMARY KEY, tenant_id uuid, project text, kind text,
@@ -485,7 +583,9 @@ def test_the_scoped_cli_reads_one_tenant_in_one_read_only_snapshot(
                 "INSERT INTO decisions VALUES (%s, %s, 'approved', %s, %s, '{}', 1, %s)",
                 (d, P, now - timedelta(hours=5), now - timedelta(hours=4), tenant),
             )
-            conn.execute("INSERT INTO tasks VALUES (%s, %s, %s, %s)", (task, d, P, tenant))
+            conn.execute(
+                "INSERT INTO tasks VALUES (%s, %s, %s, %s, %s)", (task, d, P, "review", tenant)
+            )
             payload = {
                 "task_id": str(task), "pr_number": 7, "pr_state": "merged",
                 "merged_at": (now - timedelta(hours=1)).isoformat(),

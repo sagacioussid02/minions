@@ -68,6 +68,8 @@ CLASSES = (
 )
 
 APPROVED = ("approved", "executed")
+#: Task statuses after which an order does no more work.
+ORDER_ENDED = ("done", "cancelled")
 ENDED_WITHOUT_RUNNING = ("rejected", "withdrawn", "timed_out", "cancelled")
 
 _NO_CLAIM = "no record ties an execute pass to this order (passes are tenant- or project-wide)"
@@ -90,6 +92,7 @@ class Order:
     decision_id: str
     tenant_id: str
     project: str
+    status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,11 +112,15 @@ class Run:
     merge_sha: str | None = None
     pr_url: str | None = None
     pr_url_unverified: str | None = None
-    #: The row's own composite-key column; must agree with ``task_id``.
+    #: The row's own composite-key column; must equal ``task_id`` exactly
+    #: (an empty key is a taskless row, never a match).
     task_key: str = ""
     #: The repository the order was bound to when the run saved. Not
     #: recorded on any row today, so the loader passes None.
     bound_repo: str | None = None
+    #: Why a source time or field on the row could not be read (naive or
+    #: malformed time, wrong type); the row's order is then invalid.
+    bad_field: str = ""
 
 
 @dataclass(frozen=True)
@@ -159,7 +166,14 @@ class Chain:
     run_saved_at: datetime | None = None
     observed_merged_at: datetime | None = None
     merge_proof: str = "none"  # "none" | "time_only" | "exact"
-    ended_unmerged: bool = False
+    #: The picked PR was closed without merging: an observation only (the
+    #: order may have been requeued).
+    pr_closed: bool = False
+    #: The order's task status when it is one after which no work runs.
+    order_ended: str | None = None
+    #: A run for this order exists whose row key does not match it, so
+    #: which attempt belongs here is unknown.
+    run_identity_unknown: bool = False
     stages: dict[str, Value] = field(default_factory=dict)
     intervals: dict[str, float] = field(default_factory=dict)
     invalid: str = ""
@@ -174,6 +188,7 @@ class Report:
     ended_without_running: int = 0
     shared_prs: int = 0
     inconsistent_runs: int = 0
+    invalid_source_rows: int = 0
     release_targets: dict[str, str] = field(default_factory=dict)
     passes_tenant_wide: int = 0
     passes_project: int = 0
@@ -228,11 +243,29 @@ class Report:
                 reason = ch.identity
             else:
                 reason = "no_approval_time"
-            seen.setdefault((ch.tenant_id, str(ch.pr_repo), str(ch.pr_number)), reason)
+            seen.setdefault(_pr_key(ch), reason)
         return dict(sorted(Counter(seen.values()).items()))
 
-    def ended_unmerged(self) -> int:
-        return sum(1 for ch in self.chains if ch.ended_unmerged)
+    def closed_prs(self) -> int:
+        return len({_pr_key(ch) for ch in self.chains if ch.pr_closed})
+
+    def orders_ended(self) -> dict[str, int]:
+        """Orders whose task ended without a verified merge, by status."""
+        c = Counter(
+            ch.order_ended
+            for ch in self.chains
+            if ch.order_ended is not None
+            and ch.stages.get("approval_to_merge", Value("unknown")).state != "measured"
+        )
+        return dict(sorted(c.items()))
+
+
+def _pr_key(ch: Chain) -> tuple[str, ...]:
+    """One PR's identity. Only a canonical, unflagged URL can be shared or
+    deduplicated; anything else stays one observation per order."""
+    if ch.identity in ("proven", "unproven") and ch.pr_repo is not None:
+        return ("pr", ch.tenant_id, ch.pr_repo, str(ch.pr_number))
+    return ("order", ch.tenant_id, ch.project, ch.decision_id, ch.task_id)
 
 
 def _q(vals: Sequence[float], q: float) -> float | None:
@@ -297,15 +330,24 @@ def build_chains(
     with_orders = {_key(o.tenant_id, o.project, o.decision_id) for o in order_list}
     report = Report(as_of=as_of, scope=scope, chains=[])
     runs_by_order: dict[tuple[str, ...], list[Run]] = {}
+    unmatched: set[tuple[str, ...]] = set()
+    bad: dict[tuple[str, ...], str] = {}
     for r in runs:
         if r.dry_run or r.task_id is None:
             continue
-        if r.task_key and r.task_key != r.task_id:
-            report.inconsistent_runs += 1  # the row's key and payload disagree
+        k = _key(r.tenant_id, r.project, r.decision_id, r.task_id)
+        if r.bad_field:
+            # The row's own key column names its order even when a payload
+            # field (the task id included) cannot be read.
+            report.invalid_source_rows += 1
+            own = _key(r.tenant_id, r.project, r.decision_id, r.task_key) if r.task_key else k
+            bad.setdefault(own, r.bad_field)
             continue
-        runs_by_order.setdefault(_key(r.tenant_id, r.project, r.decision_id, r.task_id), []).append(
-            r
-        )
+        if r.task_key != r.task_id:
+            report.inconsistent_runs += 1  # the row's key and payload disagree
+            unmatched.add(k)
+            continue
+        runs_by_order.setdefault(k, []).append(r)
     for c in claims:
         if c.project is None:
             report.passes_tenant_wide += 1
@@ -331,7 +373,10 @@ def build_chains(
         # Only an approved decision still carries its approval time.
         approved_at = plan.resolved_at if plan.status == "approved" else None
         ch = Chain(o.tenant_id, o.project, o.decision_id, o.task_id, approved_at)
-        mine = runs_by_order.get(_key(o.tenant_id, o.project, o.decision_id, o.task_id), [])
+        okey = _key(o.tenant_id, o.project, o.decision_id, o.task_id)
+        ch.order_ended = o.status if o.status in ORDER_ENDED else None
+        ch.run_identity_unknown = okey in unmatched
+        mine = runs_by_order.get(okey, [])
         opened = [r for r in mine if not r.skipped and r.pr_number is not None and r.completed_at]
         merged = [r for r in opened if r.pr_state == "merged" and r.merged_at is not None]
         # The merged PR's own attempt, never a sibling's.
@@ -345,27 +390,31 @@ def build_chains(
             if run.pr_state == "merged" and run.merged_at is not None:
                 ch.observed_merged_at = run.merged_at
                 ch.merge_proof = "exact" if run.merge_sha else "time_only"
-            ch.ended_unmerged = run.pr_state == "closed"
-            pr_orders[_key(o.tenant_id, ch.pr_repo, run.pr_number)] += 1
+            ch.pr_closed = run.pr_state == "closed" and ch.observed_merged_at is None
+            pr_orders[_pr_key(ch)] += 1
         ch.stages["queue"] = Value("unknown", why=_NO_CLAIM)
         ch.stages["to_crew_ready"] = Value("unknown", why=_NO_READY)
         ch.stages["crew_ready_to_merge"] = Value("unknown", why=_NO_READY)
         ch.stages["approval_to_merge"] = _to_merge(ch, as_of)
         ch.stages["release"] = _release(ch, run, good_deploys, as_of)
-        ch.invalid = _chronology(ch)
+        ch.invalid = bad.get(okey) or _chronology(ch)
         if ch.invalid:
             ch.stages = {s: Value("invalid", why=ch.invalid) for s in STAGES}
         else:
             ch.intervals = _intervals(ch, as_of)
         report.chains.append(ch)
-    report.shared_prs = sum(1 for n in pr_orders.values() if n > 1)
+    report.shared_prs = sum(1 for k, n in pr_orders.items() if n > 1 and k[0] == "pr")
     return report
 
 
 def _to_merge(ch: Chain, as_of: datetime) -> Value:
+    if ch.run_identity_unknown:
+        return Value("unknown", why="a run for this order has no matching row key")
     if ch.observed_merged_at is None:
-        if ch.ended_unmerged:
-            return Value("unknown", why="closed without merging; the end time is not recorded")
+        if ch.order_ended is not None:
+            return Value(
+                "unknown", why=f"order {ch.order_ended} with no observed merge; end not recorded"
+            )
         if ch.approved_at is None:
             return Value("unknown", why="no authoritative approval time")
         return Value("censored", why="not merged as of the read")
@@ -381,9 +430,11 @@ def _to_merge(ch: Chain, as_of: datetime) -> Value:
 def _release(
     ch: Chain, run: Run | None, deploys: Mapping[tuple[str, ...], Deploy], as_of: datetime
 ) -> Value:
+    if ch.run_identity_unknown:
+        return Value("unknown", why="a run for this order has no matching row key")
     if ch.observed_merged_at is None:
-        if ch.ended_unmerged:
-            return Value("not_applicable", why="closed without merging: nothing to release")
+        if ch.order_ended is not None:
+            return Value("unknown", why=f"order {ch.order_ended} with no observed merge")
         return Value("censored", why="not merged as of the read")
     if ch.identity != "proven":
         return Value("unknown", why="the merge is not proven, so no release can be joined")
@@ -406,12 +457,12 @@ def _chronology(ch: Chain) -> str:
 def _intervals(ch: Chain, as_of: datetime) -> dict[str, float]:
     """The disjoint split, as far as authoritative times reach. No record
     tells waiting, active, failed, retry, owner-held and review time apart
-    yet, so a measured approval-to-merge is all ``unknown``; an order still
-    open is ``pending`` up to the read. A terminal order that ended without
-    a merge, or one with no approval time, accrues nothing: its end is not
-    recorded."""
+    yet, so a measured approval-to-merge is all ``unknown``; an order whose
+    task is still open is ``pending`` up to the read (a closed PR alone does
+    not end it). An ended order, one with no approval time, or one whose
+    runs cannot be matched accrues nothing: its end is not recorded."""
     out = dict.fromkeys(CLASSES, 0.0)
-    if ch.approved_at is None or ch.ended_unmerged:
+    if ch.approved_at is None or ch.order_ended is not None or ch.run_identity_unknown:
         return out
     v = ch.stages.get("approval_to_merge")
     if v is not None and v.state == "measured" and v.seconds is not None:
@@ -439,11 +490,13 @@ def to_json(report: Report) -> dict[str, Any]:
         "orders": len(report.chains),
         "verified_merges": report.merges(),
         "observed_unverified_merges": report.observed_merges(),
-        "ended_unmerged": report.ended_unmerged(),
+        "orders_ended_without_verified_merge": report.orders_ended(),
+        "closed_prs_observed": report.closed_prs(),
         "shared_prs": report.shared_prs,
         "taskless_plans": report.taskless_plans,
         "ended_without_running": report.ended_without_running,
         "inconsistent_runs": report.inconsistent_runs,
+        "invalid_source_rows": report.invalid_source_rows,
         "execute_passes": {
             "tenant_wide": report.passes_tenant_wide,
             "project": report.passes_project,
@@ -459,16 +512,20 @@ def to_json(report: Report) -> dict[str, Any]:
 def render(report: Report) -> list[str]:
     """Plain lines for the CLI."""
     observed = report.observed_merges()
+    ended = report.orders_ended()
     lines = [
         f"Stage read for {report.scope}, as of {report.as_of.isoformat()}",
         f"orders {len(report.chains)}, verified merges {report.merges()}, "
         "observed but unverified merges "
         + (", ".join(f"{k} {v}" for k, v in observed.items()) or "0")
-        + f", closed without merging {report.ended_unmerged()}, "
-        f"PRs shared by more than one order {report.shared_prs}",
+        + f", PRs shared by more than one order {report.shared_prs}",
+        "orders ended without a verified merge "
+        + (", ".join(f"{k} {v}" for k, v in ended.items()) or "0")
+        + f", closed PRs observed {report.closed_prs()}",
         f"approved plans with no orders (taskless) {report.taskless_plans}, "
         f"plans that ended without running {report.ended_without_running}, "
-        f"runs whose key and task disagree {report.inconsistent_runs}",
+        f"runs whose key and task disagree {report.inconsistent_runs}, "
+        f"rows with unreadable times or fields {report.invalid_source_rows}",
         f"execute passes claimed: tenant-wide {report.passes_tenant_wide}, "
         f"project {report.passes_project} (not attributed to any order)",
     ]

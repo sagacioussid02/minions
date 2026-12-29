@@ -26,15 +26,39 @@ def _j(v: Any) -> dict[str, Any]:
     return {}
 
 
-def _ts(v: Any) -> datetime | None:
+def _ts(v: Any) -> tuple[datetime | None, bool]:
+    """An aware time from a payload field, and whether it was unreadable.
+    A naive or malformed time is never guessed into a timezone."""
+    if v is None or v == "":
+        return None, False
     if isinstance(v, datetime):
-        return v
-    if isinstance(v, str) and v:
+        out: datetime | None = v
+    elif isinstance(v, str):
         try:
-            return datetime.fromisoformat(v)
+            out = datetime.fromisoformat(v)
         except ValueError:
-            return None
-    return None
+            return None, True
+    else:
+        return None, True
+    if out is None or out.tzinfo is None or out.utcoffset() is None:
+        return None, True
+    return out, False
+
+
+def _int(v: Any) -> tuple[int | None, bool]:
+    if v is None:
+        return None, False
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v, False
+    return None, True
+
+
+def _str(v: Any) -> tuple[str | None, bool]:
+    if v is None or v == "":
+        return None, False
+    if isinstance(v, str):
+        return v, False
+    return None, True
 
 
 def _where(
@@ -68,11 +92,11 @@ def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: in
     ids = [p.decision_id for p in plans]
 
     cur.execute(
-        f"SELECT id::text, decision_id::text, tenant_id::text, project FROM tasks "
+        f"SELECT id::text, decision_id::text, tenant_id::text, project, status FROM tasks "
         f"WHERE {scope_sql} AND decision_id::text = ANY(%s)",
         (*scope_args, ids),
     )
-    orders = [Order(r[0], r[1], r[2], r[3]) for r in cur.fetchall() if r[2]]
+    orders = [Order(r[0], r[1], r[2], r[3], r[4]) for r in cur.fetchall() if r[2]]
 
     cur.execute(
         "SELECT decision_id, tenant_id::text, project, completed_at, payload, task_key "
@@ -84,26 +108,48 @@ def read_snapshot(cur: Any, *, tenant: str | None, project: str | None, days: in
         p = _j(raw)
         if not tid:
             continue
+        merged_at, bad_m = _ts(p.get("merged_at"))
+        pr_number, bad_n = _int(p.get("pr_number"))
+        task_id, bad_t = _str(p.get("task_id"))
+        pr_url, bad_u = _str(p.get("pr_url"))
+        flagged, bad_f = _str(p.get("pr_url_unverified"))
+        merge_sha, bad_s = _str(p.get("merge_sha"))
+        pr_state, bad_p = _str(p.get("pr_state"))
+        bad = [
+            name
+            for name, b in (
+                ("merged_at", bad_m),
+                ("pr_number", bad_n),
+                ("task_id", bad_t),
+                ("pr_url", bad_u),
+                ("pr_url_unverified", bad_f),
+                ("merge_sha", bad_s),
+                ("pr_state", bad_p),
+            )  # fmt: skip
+            if b
+        ]
         runs.append(
             Run(
                 decision_id=str(decision_id),
-                task_id=p.get("task_id"),
+                task_id=task_id if not bad_t else str(p.get("task_id")),
                 tenant_id=tid,
                 project=proj,
                 completed_at=completed_at,
                 skipped=bool(p.get("skipped")),
-                dry_run=bool(p.get("dry_run")),
-                pr_number=p.get("pr_number"),
-                pr_state=p.get("pr_state"),
-                merged_at=_ts(p.get("merged_at")),
-                merge_sha=p.get("merge_sha") or None,
-                pr_url=p.get("pr_url"),
-                pr_url_unverified=p.get("pr_url_unverified") or None,
+                dry_run=p.get("dry_run") is True,
+                pr_number=pr_number,
+                pr_state=pr_state,
+                merged_at=merged_at,
+                merge_sha=merge_sha,
+                pr_url=pr_url,
+                # A flag that cannot be read is not proof the URL is clean.
+                pr_url_unverified=flagged if not bad_f else "unreadable flag",
                 task_key=task_key or "",
                 # No row records the repository the order was bound to, so
                 # identity stays unproven rather than borrowed from today's
                 # manifest.
                 bound_repo=None,
+                bad_field=("unreadable " + ", ".join(bad)) if bad else "",
             )
         )
 
