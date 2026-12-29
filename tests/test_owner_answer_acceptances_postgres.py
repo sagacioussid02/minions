@@ -13,11 +13,11 @@ from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
-from test_owner_answer_episode import authority, binding
 
 from minions.db.connection import tenant_scope
 from minions.questions.answer_episode import AnswerCommand, AnswerRefusedError
 from minions.questions.answer_episode_postgres import PostgresAnswerAcceptanceStore
+from tests.test_owner_answer_episode import authority, binding
 
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
 MIGRATION = next(Path("src/minions/db/migrations").glob("*_owner_answer_acceptances.sql"))
