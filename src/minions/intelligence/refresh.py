@@ -44,6 +44,9 @@ Verify = Literal["ok", "no_access", "moved", "unavailable"]
 DEFAULT_LEASE_SECONDS = 900
 DEFAULT_DEADLINE_SECONDS = 300
 MAX_MESSAGE = 500
+#: The catch-up tick (K-2 task 2); a refresh that starts more than one tick
+#: after it was due is recorded as overdue.
+CATCH_UP_TICK = timedelta(hours=6)
 
 
 class NoAccess(Exception):  # noqa: N818 - a reason, not a bug
@@ -198,8 +201,12 @@ def refresh(
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     env: dict[str, str] | None = None,
+    due_at: datetime | None = None,
 ) -> RefreshResult:
-    """Refresh one project's baseline. Never raises."""
+    """Refresh one project's baseline. Never raises.
+
+    ``due_at`` (the catch-up tick, K-2 task 2) is recorded on the receipt, and
+    the receipt is marked overdue when it starts more than one tick late."""
     # ---- 1. eligibility, before any clone or API call --------------------------------
     if ref is None:
         return RefreshResult("skipped", "no_identity", "the project has no tenant identity")
@@ -218,6 +225,7 @@ def refresh(
             claim = store.claim_refresh(
                 tenant_id=ref.tenant_id, project_id=ref.project_id, generation=ref.generation,
                 reason=reason, lease_seconds=lease_seconds, now=started,
+                due_at=due_at, overdue=due_at is not None and started - due_at > CATCH_UP_TICK,
             )  # fmt: skip
             if claim is None:
                 return RefreshResult("skipped", "in_flight", "another refresh holds this project")

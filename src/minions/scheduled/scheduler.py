@@ -200,6 +200,9 @@ class TenantInput:
     # dossier-at-onboarding D5: dossier asks the PR review sweep still has to
     # act on (waiting, approved, or declined with the PR not yet closed).
     dossier_waiting: int = 0
+    # company-knowledge K-2 task 2: the tenant's projects in the knowledge
+    # cohort. Non-zero adds the refresh-only catch-up visit below.
+    knowledge_projects: int = 0
 
 
 @dataclass
@@ -330,6 +333,23 @@ def planning_blocker(p: ProjectInput) -> str | None:
 
 def _is_ours(job: Job) -> bool:
     return job.payload.get("source") == SCHEDULER_SOURCE
+
+
+#: The refresh-only flag on a ``proposal_check`` visit (company-knowledge K-2).
+KNOWLEDGE_REFRESH: dict[str, bool] = {"knowledge_refresh": True}
+
+
+def _flag_knowledge_refresh(store: JobStore, tenant_id: UUID, now: datetime) -> None:
+    """Add the refresh flag to our own untouched pending visit that lacks it
+    (one queued before the tenant joined the cohort). Its time is kept."""
+    active = store.next_due(tenant_id, JobKind.PROPOSAL_CHECK, None)
+    if (
+        active is not None
+        and _is_ours(active)
+        and active.status == JobStatus.PENDING
+        and not active.payload.get("knowledge_refresh")
+    ):
+        store.reschedule_untouched(active, active.run_at, payload_updates=dict(KNOWLEDGE_REFRESH))
 
 
 def finished_initial_analysis(store: JobStore, tenant_id: UUID, project: str) -> Job | None:
@@ -718,10 +738,15 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
             )
         # #389: a pending proposal parks planning for its project, so it gets a
         # periodic re-check while it waits (and not once it is decided).
-        if any(
+        # company-knowledge K-2 task 2: a tenant with a knowledge-cohort project
+        # also gets this visit, flagged refresh-only, whether or not a proposal
+        # is pending (same key and interval). Other tenants are unchanged.
+        pending = any(
             p.tenant_id == t.tenant_id and p.pending_proposal_sprint is not None
             for p in inputs.projects
-        ):
+        )
+        knowledge = t.knowledge_projects > 0
+        if pending or knowledge:
             last_check = store.last_finished(t.tenant_id, JobKind.PROPOSAL_CHECK)
             _ensure(
                 store,
@@ -732,7 +757,10 @@ def materialize_jobs(store: JobStore, inputs: SchedulerInputs, now: datetime) ->
                 dedupe_key=proposal_check_key(t.tenant_id),
                 due=(last_check.run_at + PROPOSAL_CHECK_INTERVAL) if last_check else now,
                 now=now,
+                payload_updates=dict(KNOWLEDGE_REFRESH) if knowledge else None,
             )
+            if knowledge:
+                _flag_knowledge_refresh(store, t.tenant_id, now)
 
     return report
 
@@ -1148,6 +1176,16 @@ def close_dues(
     return out
 
 
+def _knowledge_projects(tenant_id: UUID) -> int:
+    """How many of the tenant's projects the knowledge cohort names (env)."""
+    from minions.intelligence.cohort import enabled_projects
+
+    try:
+        return len(enabled_projects(str(tenant_id)))
+    except Exception:  # noqa: BLE001 - an unreadable cohort is no cohort
+        return 0
+
+
 def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
     """Read every tenant project and the decision/run counts the scheduler
     needs. Unscoped (it spans tenants). The founder is excluded unless the
@@ -1524,6 +1562,7 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
             unmerged_runs=unmerged.get(tid, 0),
             postmerge_pending=postmerge.get(tid, 0),
             dossier_waiting=dossier_waiting.get(tid, 0),
+            knowledge_projects=_knowledge_projects(tid),
         )
         for tid in tenant_ids
     ]

@@ -562,12 +562,38 @@ def make_execute_handler(
     return handle
 
 
-def make_proposal_check_handler(*, check: Callable[[UUID], str]) -> Handler:
+def make_proposal_check_handler(
+    *,
+    check: Callable[[UUID], str],
+    has_pending: Callable[[UUID], bool] | None = None,
+    catch_up: Callable[[UUID], str] | None = None,
+) -> Handler:
     """Re-check the tenant's pending sprint proposals (#389). Withdrawals and
-    nudges are their own activity events, so a quiet pass records nothing."""
+    nudges are their own activity events, so a quiet pass records nothing.
+
+    A visit flagged ``knowledge_refresh`` (company-knowledge K-2 task 2) has
+    two independent branches. The proposal re-check runs only when the
+    tenant has a pending proposal now; the refresh catch-up runs after it, in
+    its own error boundary, and never changes the proposal branch's outcome.
+    An unflagged visit is handled exactly as before."""
 
     def handle(job: Job) -> str | None:
-        return check(job.tenant_id)
+        if not job.payload.get("knowledge_refresh") or catch_up is None:
+            return check(job.tenant_id)
+        parts: list[str] = []
+        failure: Exception | None = None
+        try:
+            if has_pending is None or has_pending(job.tenant_id):
+                parts.append(check(job.tenant_id))
+        except Exception as e:  # noqa: BLE001 - re-raised after the refresh branch
+            failure = e
+        try:
+            parts.append(catch_up(job.tenant_id))
+        except Exception as e:  # noqa: BLE001 - the refresh branch is its own
+            parts.append(f"knowledge refresh failed ({type(e).__name__})")
+        if failure is not None:
+            raise failure
+        return "; ".join(p for p in parts if p) or None
 
     return handle
 
