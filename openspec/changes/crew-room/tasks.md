@@ -5,17 +5,20 @@ ready, Dot no open probes, Muse verified). One PR per task, based on `main`.
 Consent, caps, cadence, crons, merge gates and settings stay as they are.
 
 - [ ] **0. Spec.** This change.
-- [ ] **1. Prerequisite: #749 ruling-authorization repair.** Standalone, not
-  part of the room. Low to medium risk.
+- [ ] **1. Prerequisites.** The #749/#760 ruling-authorization repair, and
+  one shared transactional answer command for Decisions and the room (see
+  design, R-2), each standalone and not part of the room. Medium risk.
 - [ ] **2. Room timeline (R-1).** Read-only HQ view over `activity_log` and
   the records it references, templated voice, collapsed sweeps,
   last-observed versus completed, paged. Low risk.
 - [ ] **3. Inline scoped answers (R-2).** Same answer record as Decisions,
   exact binding, version check, idempotent action receipt. If the receipt
   needs a table, its migration is the owner's to apply. Medium risk.
-- [ ] **4. Crew voice from sources (R-3).** Seat context from the pinned
-  baseline, lessons and suggestions; owner messages through the existing chat
-  path and cost ledger. Medium risk.
+- [ ] **4. Crew voice from sources (R-3).** Only after the #750 baseline, K-5
+  scoped retrieval and #166 admission are proven. Server-bound seat context,
+  cited replies, no claimed action without a receipt, a durable idempotent
+  message claim with cost admission and reconciliation. Unavailable, not
+  degraded, until then. Medium risk.
 - [ ] **5. V2, separate specs:** meeting requests with minutes receipts, and
   bounded steering with an impact preview.
 
@@ -33,3 +36,17 @@ Consent, caps, cadence, crons, merge gates and settings stay as they are.
   absent;
 - a job seen starting and never seen finishing reads "last seen running",
   never "done".
+- a legacy event whose project or tenant cannot be proven never appears in
+  any room; two same-named projects of one tenant, and a re-enrolled
+  project, show only their own events;
+- a spoofed role or activity payload, or a wrong PR or head, is refused;
+- a late or duplicate event appears once, in source-time order;
+- two tabs with different idempotency keys and different answers race and
+  exactly one applies; a question updated between display and apply is
+  refused; a wrong-project answer (#749) is refused; a request resumes
+  exactly once;
+- recorded job → PR → review and CI → merge → close shows with the exact
+  head, and a lost receipt shows no phantom success;
+- no duplicate billed turn after a failed response; a seat cites only the
+  facts it was presented;
+- 100 event updates make zero model calls.

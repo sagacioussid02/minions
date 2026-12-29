@@ -48,3 +48,32 @@ The room SHALL NOT start, stall or re-order any job, and the crew's work SHALL c
 #### Scenario: Owner absent
 - **WHEN** an owner question in the room is unanswered
 - **THEN** unrelated orders continue, as they do today
+
+### Requirement: Only provably scoped events reach a room
+An event SHALL appear in a room only when its tenant and canonical project and generation are proven. An event whose project or tenant cannot be proven SHALL NOT appear in any room, and no identity SHALL be inferred from a project name.
+
+#### Scenario: Two same-named projects
+- **WHEN** one tenant has two projects with the same name, or re-enrolled a project
+- **THEN** each room shows only events proven to its own canonical project and generation
+
+#### Scenario: A legacy name-only event
+- **WHEN** an older event carries only a project name
+- **THEN** it is not shown in the room
+
+### Requirement: Decisions and the room share one exact answer command
+An answer from Decisions or the room SHALL go through one transactional command that checks the current owner session, the exact scope, question version, state and permission, and writes the answer with its action receipt atomically. The same answer replayed SHALL return the earlier receipt; a different or stale answer SHALL write nothing.
+
+#### Scenario: Two tabs, two different answers
+- **WHEN** two tabs submit different answers to the same question at once
+- **THEN** exactly one applies and its work resumes once; the other writes nothing
+
+### Requirement: A paid crew reply is admitted and claimed once
+A crew reply that calls a model SHALL happen only on an explicit owner turn, after a durable, idempotent message claim and cost admission that includes any fallback provider. Events, polling, retries and reconnects SHALL make no model call.
+
+#### Scenario: Many events
+- **WHEN** 100 events update the room
+- **THEN** no model is called
+
+#### Scenario: A failed response
+- **WHEN** a reply fails after the provider was called
+- **THEN** the turn is reconciled under its claim and is not billed twice
