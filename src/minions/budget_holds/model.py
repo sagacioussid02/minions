@@ -20,8 +20,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from minions.cost import CostEntry
 
 HoldStatus = Literal["open", "settled", "unknown", "released"]
 LIVE: frozenset[str] = frozenset({"open", "unknown"})
@@ -91,11 +94,43 @@ def check_new(
         raise HoldRefusedError(f"a budget hold needs a positive amount, got {amount_usd!r}")
 
 
-def consume(hold: Hold, cost_usd: float, *, now: datetime) -> Hold:
-    """The hold after a cost row of ``cost_usd`` landed under it."""
+def consume(hold: Hold, cost_usd: float, *, now: datetime, replaces_usd: float = 0.0) -> Hold:
+    """The hold after a cost row of ``cost_usd`` landed under it.
+
+    ``replaces_usd`` is what an earlier row of the same call already consumed
+    under this hold and this row supersedes (an estimate replaced by its
+    final, :func:`superseded_under`). Only the difference is consumed, so the
+    hold's consumption follows the effective ledger (#166): an estimate of 4
+    and its final of 4 consume 4, not 8."""
     if not hold.live:
         return hold
-    return replace(hold, consumed_usd=hold.consumed_usd + max(cost_usd, 0.0), updated_at=now)
+    consumed = max(hold.consumed_usd + max(cost_usd, 0.0) - max(replaces_usd, 0.0), 0.0)
+    return replace(hold, consumed_usd=consumed, updated_at=now)
+
+
+def superseded_under(hold: Hold, entry: CostEntry, estimate: CostEntry | None) -> float:
+    """What ``entry`` replaces of this hold's consumption: the cost of the
+    estimate it supersedes when that estimate is the same call's, under this
+    hold. Otherwise 0, and the final is consumed whole.
+
+    "The same call" is exact identity, never a guess: the entry is a final
+    naming the estimate by id, both belong to the hold's tenant and project,
+    the hold has a run and both rows carry that same run, and the estimate
+    was written after the hold opened (so it was consumed by this hold)."""
+    if estimate is None or entry.kind != "final" or not entry.supersedes:
+        return 0.0
+    if estimate.kind != "estimate" or estimate.entry_id != entry.supersedes:
+        return 0.0
+    if not (
+        matches(hold, estimate.tenant_id, estimate.project)
+        and matches(hold, entry.tenant_id, entry.project)
+    ):
+        return 0.0
+    if hold.run_id is None or not (estimate.run_id == entry.run_id == hold.run_id):
+        return 0.0
+    if estimate.timestamp < hold.created_at:
+        return 0.0
+    return max(estimate.cost_usd, 0.0)
 
 
 def settle(hold: Hold, *, now: datetime) -> Hold:
@@ -137,6 +172,7 @@ def matches(hold: Hold, tenant_id: str | None, project: str | None) -> bool:
 
 __all__ = [
     "LIVE",
+    "superseded_under",
     "BudgetExhaustedError",
     "Hold",
     "HoldRefusedError",

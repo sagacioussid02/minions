@@ -51,18 +51,51 @@ def _hold(r: Any) -> Hold:
 def committed_in(cur: Any, *, tenant_id: str, project: str, since: datetime) -> float:
     """The shared rule in SQL for one project: effective spend since
     ``since`` plus its live holds."""
+    # One statement, so one snapshot (#166): two SELECTs under READ COMMITTED
+    # could see the ledger before a concurrent settlement and the holds
+    # after it, and undercount what is committed.
     cur.execute(
-        "SELECT COALESCE(SUM(c.cost_usd), 0) FROM cost_log c "
-        f"WHERE c.tenant_id = %s AND c.project = %s AND c.ts >= %s AND {effective_cost_sql('c')}",
-        (tenant_id, project, since),
+        "SELECT (SELECT COALESCE(SUM(c.cost_usd), 0) FROM cost_log c "
+        "WHERE c.tenant_id = %s AND c.project = %s AND c.ts >= %s AND "
+        f"{effective_cost_sql('c')}) + "
+        f"(SELECT COALESCE(SUM({held_sql('h')}), 0) FROM budget_holds h "
+        f"WHERE h.tenant_id = %s AND h.project = %s AND h.{LIVE_SQL})",
+        (tenant_id, project, since, tenant_id, project),
     )
-    spent = float(cur.fetchone()[0] or 0.0)
+    return float(cur.fetchone()[0] or 0.0)
+
+
+def _replaces(cur: Any, hold: Hold, entry: CostEntry) -> float:
+    """What ``entry`` replaces of this hold's consumption (see
+    :func:`model.superseded_under`), read in the same transaction."""
+    if entry.kind != "final" or not entry.supersedes:
+        return 0.0
     cur.execute(
-        f"SELECT COALESCE(SUM({held_sql('h')}), 0) FROM budget_holds h "
-        f"WHERE h.tenant_id = %s AND h.project = %s AND h.{LIVE_SQL}",
-        (tenant_id, project),
+        "SELECT ts, project, cost_usd, tenant_id, run_id, payload FROM cost_log "
+        "WHERE tenant_id = %s AND payload->>'entry_id' = %s "
+        "AND COALESCE(payload->>'kind', 'final') = 'estimate'",
+        (entry.tenant_id, entry.supersedes),
     )
-    return spent + float(cur.fetchone()[0] or 0.0)
+    rows = cur.fetchall()
+    if len(rows) != 1:
+        return 0.0
+    ts, project, cost, tenant, run_id, payload = rows[0]
+    payload = payload or {}
+    estimate = CostEntry(
+        timestamp=ts,
+        project=project or "",
+        decision_id="",
+        role="",
+        model="",
+        input_tokens=0,
+        output_tokens=0,
+        cost_usd=float(cost or 0.0),
+        tenant_id=str(tenant) if tenant is not None else None,
+        run_id=payload.get("run_id") or (str(run_id) if run_id is not None else None),
+        entry_id=payload.get("entry_id") or None,
+        kind="estimate",
+    )
+    return model.superseded_under(hold, entry, estimate)
 
 
 class PostgresHoldStore:
@@ -103,6 +136,16 @@ class PostgresHoldStore:
 
     def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
         with connect() as conn, conn.cursor() as cur:
+            # The same per-project lock reserve() takes, before the hold's row
+            # lock (#166), so a settlement and a reservation for one project
+            # never interleave. The lock key comes from the hold itself.
+            cur.execute("SELECT tenant_id, project FROM budget_holds WHERE id = %s", (hold_id,))
+            scope = cur.fetchone()
+            if scope is not None:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"budget_hold:{scope[0]}:{scope[1]}",),
+                )
             cur.execute(f"SELECT {_COLS} FROM budget_holds WHERE id = %s FOR UPDATE", (hold_id,))
             row = cur.fetchone()
             pg_insert(cur, entry)
@@ -111,7 +154,9 @@ class PostgresHoldStore:
             hold = _hold(row)
             if not model.matches(hold, entry.tenant_id, entry.project):
                 return
-            new = model.consume(hold, entry.cost_usd, now=now)
+            new = model.consume(
+                hold, entry.cost_usd, now=now, replaces_usd=_replaces(cur, hold, entry)
+            )
             if new is hold:
                 return
             cur.execute(

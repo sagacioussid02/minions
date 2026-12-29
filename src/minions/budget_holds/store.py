@@ -180,7 +180,20 @@ class HoldStore:
                 f.write(json.dumps(entry.to_dict()) + "\n")
             h = holds.get(hold_id)
             if h is not None and model.matches(h, entry.tenant_id, entry.project):
-                holds[hold_id] = model.consume(h, entry.cost_usd, now=now)
+                replaces = 0.0
+                if entry.kind == "final" and entry.supersedes:
+                    from minions.cost import read_log
+
+                    estimate = next(
+                        (
+                            e
+                            for e in read_log(p, tenant_id=entry.tenant_id)
+                            if e.entry_id == entry.supersedes and e.kind == "estimate"
+                        ),
+                        None,
+                    )
+                    replaces = model.superseded_under(h, entry, estimate)
+                holds[hold_id] = model.consume(h, entry.cost_usd, now=now, replaces_usd=replaces)
                 self._write(holds)
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold:
