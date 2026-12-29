@@ -106,6 +106,8 @@ class RefreshStoreLike(Protocol):
         lease_seconds: int,
         now: datetime,
         requested_sha: str | None = None,
+        due_at: datetime | None = None,
+        overdue: bool = False,
     ) -> RefreshReceipt | None: ...
 
     def claim_holds(self, receipt: RefreshReceipt, now: datetime) -> bool: ...
@@ -194,6 +196,8 @@ class IntelligenceStore:
         lease_seconds: int,
         now: datetime,
         requested_sha: str | None = None,
+        due_at: datetime | None = None,
+        overdue: bool = False,
     ) -> RefreshReceipt | None:
         probe = RefreshReceipt(
             tenant_id=tenant_id, project_id=project_id, generation=generation, reason=reason,
@@ -209,6 +213,8 @@ class IntelligenceStore:
                     "epoch": max((r.epoch for r in rows), default=0) + 1,
                     "lease_expires_at": now + timedelta(seconds=lease_seconds),
                     "requested_sha": requested_sha,
+                    "due_at": due_at,
+                    "overdue": overdue,
                 }
             )
             data["receipts"].setdefault(scope, []).append(claim.model_dump(mode="json"))

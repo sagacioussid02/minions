@@ -10,11 +10,18 @@ goes through here, so they share one write path. Nothing here raises.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from minions.intelligence.refresh import Fence, RefreshResult, RefreshStore, refresh
+from minions.intelligence.refresh import (
+    DEFAULT_DEADLINE_SECONDS,
+    Fence,
+    RefreshResult,
+    RefreshStore,
+    refresh,
+)
 from minions.startup.identity import ProjectRef, ProjectRefError
 
 
@@ -112,6 +119,8 @@ def refresh_project(
     store: RefreshStore | None = None,
     resolve: Callable[[Any], tuple[Canonical | None, str]] = resolve_canonical,
     source_for: Callable[[ProjectRef, Fence], Any] | None = None,
+    due_at: datetime | None = None,
+    deadline_seconds: float | None = None,
 ) -> RefreshResult:
     found, why = resolve(manifest)
     if found is None:
@@ -146,11 +155,87 @@ def refresh_project(
             source_for=source,
             recheck=recheck_for(canonical, lambda: resolve(manifest)),
             dry_run=dry_run,
+            due_at=due_at,
+            deadline_seconds=(
+                DEFAULT_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+            ),
         )
+
+
+def enabled_tenant_projects(
+    tenant_id: str,
+    *,
+    manifests: Mapping[str, Any] | None = None,
+    resolve: Callable[[Any], tuple[Canonical | None, str]] = resolve_canonical,
+    env: dict[str, str] | None = None,
+) -> tuple[list[Any], list[str]]:
+    """The tenant's cohort projects, each with its canonical identity, and
+    the cohort entries that name no project of this tenant."""
+    from minions.intelligence.catchup import Project
+    from minions.intelligence.cohort import enabled_projects
+
+    wanted = set(enabled_projects(tenant_id, env))
+    if not wanted:
+        return [], []
+    if manifests is None:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        manifests = load_tenant_manifests()
+    found: list[Any] = []
+    for m in manifests.values():
+        if str(getattr(m, "tenant_id", "") or "") != tenant_id:
+            continue
+        canonical, _why = resolve(m)
+        if canonical is not None and canonical.ref.project_id in wanted:
+            found.append(Project(ref=canonical.ref, manifest=m, repo=canonical.repo))
+            wanted.discard(canonical.ref.project_id)
+    return sorted(found, key=lambda p: p.ref.project_id), sorted(wanted)
+
+
+def catch_up_tenant(tenant_id: str, *, env: dict[str, str] | None = None) -> str:
+    """One refresh-only catch-up visit for the tenant (K-2 task 2): the due
+    rule, oldest-due first, at most three projects and ten minutes. Writes
+    only for cohort projects, never calls a model, never raises."""
+    from minions.db.connection import tenant_scope
+    from minions.intelligence.catchup import Probe, Project, run_visit
+    from minions.intelligence.sources import live_source
+    from minions.intelligence.store_factory import make_intelligence_store
+
+    try:
+        projects, missing = enabled_tenant_projects(tenant_id, env=env)
+    except Exception as e:  # noqa: BLE001 - reported, never raised
+        return f"knowledge refresh: the enabled projects could not be read ({type(e).__name__})"
+    note = f"; {len(missing)} cohort entries name no project here" if missing else ""
+    if not projects:
+        return "knowledge refresh: no enabled project" + note
+    with tenant_scope(tenant_id):
+        try:
+            store: Any = make_intelligence_store()
+        except Exception as e:  # noqa: BLE001 - an unavailable store is a result
+            return f"knowledge refresh: the store is unavailable ({type(e).__name__})"
+
+        def probe_for(p: Project, fence: Fence) -> Probe:
+            src = live_source(
+                p.manifest, p.ref, fence, repo=p.repo,
+                manifest_now=lambda: manifest_now(p.ref.tenant_id, p.ref.name),
+            )  # fmt: skip
+            head, roster, direction = src.probe(fence)
+            return Probe(head, roster, direction)
+
+        def refresh_for(p: Project, due: Any, seconds: float) -> RefreshResult:
+            return refresh_project(
+                p.manifest, reason="catch_up", dry_run=False, store=store,
+                due_at=due.due_at, deadline_seconds=seconds,
+            )  # fmt: skip
+
+        report = run_visit(projects, store=store, probe_for=probe_for, refresh_for=refresh_for)
+    return report.summary() + note
 
 
 __all__ = [
     "Canonical",
+    "catch_up_tenant",
+    "enabled_tenant_projects",
     "manifest_now",
     "recheck_for",
     "refresh_project",

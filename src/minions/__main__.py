@@ -3073,6 +3073,22 @@ def worker(
             visit=str(job.payload.get("visit") or "end"),
         )
 
+    def _has_pending_proposal(tenant_id: UUID) -> bool:
+        """Whether the tenant has a pending sprint proposal now (#389)."""
+        from minions.scheduled.proposal_lifecycle import is_sprint_proposal
+
+        tenant = str(tenant_id)
+        return any(
+            d.tenant_id == tenant and is_sprint_proposal(d)
+            for d in _store().list_by_status(DecisionStatus.PENDING)
+        )
+
+    def _knowledge_catch_up(tenant_id: UUID) -> str:
+        """company-knowledge K-2 task 2: the refresh-only catch-up visit."""
+        from minions.intelligence.live import catch_up_tenant
+
+        return catch_up_tenant(str(tenant_id))
+
     def _proposal_check(tenant_id: UUID) -> str:
         """#389: re-check, withdraw or nudge the tenant's pending sprint proposals."""
         from datetime import UTC, datetime
@@ -3730,7 +3746,11 @@ def worker(
             tenant_projects=_execute_projects, execute=_execute, lock=tenant_execute_lock
         ),
         JobKind.PR_SYNC: make_pr_sync_handler(sync=_sync),
-        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(check=_proposal_check),
+        JobKind.PROPOSAL_CHECK: make_proposal_check_handler(
+            check=_proposal_check,
+            has_pending=_has_pending_proposal,
+            catch_up=_knowledge_catch_up,
+        ),
         JobKind.SPRINT_CLOSE: make_sprint_close_handler(run=_sprint_close),
         JobKind.PROGRESS_SUMMARY: make_progress_summary_handler(run=_progress_summary),
         JobKind.SITE_SENTRY: make_site_sentry_handler(

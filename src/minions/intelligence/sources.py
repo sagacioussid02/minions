@@ -181,6 +181,23 @@ class TenantSource:
     def head(self, fence: Fence) -> str | None:
         return self._head_with(self.token, fence)
 
+    def probe(self, fence: Fence) -> tuple[str | None, str | None, str | None]:
+        """The catch-up due rule's cheap reads (K-2 task 2): the remote default
+        head (one ``ls-remote``, no clone), the roster hash and the direction
+        revision. A value that cannot be read is None (unknown)."""
+        head = self.head(fence)
+        fence.check()
+        roster = _safe(lambda: self.roster_for(self.manifest))
+        fence.check()
+        try:
+            direction, read = self.direction_for(self.ref.tenant_id, self.ref.name)
+        except Fenced:
+            raise
+        except Exception:  # noqa: BLE001 - an unreadable direction is unknown
+            direction, read = None, False
+        _owner, revision = gather_owner(direction=direction, direction_read=read, roster=roster)
+        return head, (roster_hash(roster) if roster is not None else None), revision
+
     def _checkout(self, sha: str, fence: Fence) -> Path:
         self.tree.mkdir(parents=True, exist_ok=True)
         if not (self.tree / ".git").is_dir():
