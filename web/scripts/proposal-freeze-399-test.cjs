@@ -29,7 +29,11 @@ function load(file, imports = {}) {
 
 const schemas = load("lib/schemas.ts");
 const inbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
-const proposal = load("lib/proposal-body.ts", { "./schemas": schemas });
+const proposal = load("lib/proposal-body.ts", {
+  "./schemas": schemas,
+  // A default import of JSON reads `.default` once transpiled.
+  "./generated/project-settings-wording.json": { default: require("../lib/generated/project-settings-wording.json") },
+});
 
 // A Sprint-24-like stored pair: the structured plan is the clean, grounded
 // 2-item plan; the stored markdown is a different synthesis that invents a
@@ -144,4 +148,25 @@ test("a decision with no structured plan keeps its stored markdown verbatim", ()
   const { conversation, body } = proposal.proposalBodyFor(legacy);
   assert.equal(body, DIVERGENT_MARKDOWN);
   assert.equal(conversation, null);
+});
+
+// ten-sprint-plan task 7: the goal's source renders under the goal, as
+// StructuredSprintPlan.render_markdown writes it (tests/test_plan_goal.py).
+test("the proposal shows where the goal came from, like the Python render", () => {
+  for (const [source, label] of [["owner", "Set by you"], ["confirmed", "Confirmed by you"]]) {
+    const plan = schemas.StructuredSprintPlanSchema.parse({ goal: "G", goal_source: source, features: [{ title: "x" }] });
+    const lines = proposal.renderStructuredPlanMarkdown(plan).split("\n");
+    assert.equal(lines[0], "**Sprint goal:** G");
+    assert.equal(lines[1], `_${label}_`);
+  }
+  const plain = schemas.StructuredSprintPlanSchema.parse({ goal: "G", features: [{ title: "x" }] });
+  assert.equal(proposal.renderStructuredPlanMarkdown(plain).split("\n")[1], "");
+  assert.equal(plain.goal_source, null);
+  assert.equal(schemas.StructuredSprintPlanSchema.parse({ goal: "G", goal_source: "made_up" }).goal_source, null);
+});
+
+test("the Sprint board shows the goal's source chip", () => {
+  const board = fs.readFileSync(path.join(__dirname, "..", "components/sprint/SprintBoard.tsx"), "utf8");
+  assert.match(board, /<GoalSourceChip plan=\{card\.structured_plan\} \/>/);
+  assert.match(board, /WORDS_FOR_GOALS\.goal_source/);
 });

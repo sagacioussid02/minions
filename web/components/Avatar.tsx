@@ -20,6 +20,7 @@ export function Avatar({
   mood = "active",
   className,
   label,
+  src,
 }: {
   seed: string;
   size?: number;
@@ -28,6 +29,13 @@ export function Avatar({
   className?: string;
   /** Display name for the no-seed fallback's initials. */
   label?: string;
+  /**
+   * An explicit portrait, overriding the seed's. For surfaces that
+   * assign portraits per person rather than per role (the Meet your
+   * crew overlay, lib/meet-the-crew.ts) — the seed still drives the
+   * motion delay, so the person breathes the same everywhere.
+   */
+  src?: string | null;
 }) {
   const shellStyle = {
     width: size,
@@ -37,7 +45,7 @@ export function Avatar({
       : "0 8px 18px rgb(15 23 42 / 0.22)",
   } as const;
 
-  const portrait = portraitForSeed(seed);
+  const portrait = src !== undefined ? src : portraitForSeed(seed);
 
   if (!portrait) {
     const initials = initialsFor(label);

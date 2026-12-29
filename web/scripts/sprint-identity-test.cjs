@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #199: HQ must keep sprint proposals distinguishable.
 const assert = require("node:assert/strict");
@@ -12,7 +13,16 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const mod = {};
-vm.runInNewContext(compiled, { exports: mod, require });
+const tfSource = fs.readFileSync(path.join(__dirname, "..", "lib/time-format.ts"), "utf8");
+const tfCompiled = ts.transpileModule(tfSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const tfMod = {};
+vm.runInNewContext(tfCompiled, { exports: tfMod, require });
+vm.runInNewContext(compiled, {
+  exports: mod,
+  require: (name) => (name === "./time-format" ? tfMod : require(name)),
+});
 const { latestSprintGoal, proposalIdentity } = mod;
 
 const plan = (goal) => ({ goal, features: [], bugs: [], tech_debt: [], ops: [], docs: [] });
@@ -42,10 +52,10 @@ test("unnumbered boards fall back to the first goal", () => {
 test("a proposal names its sprint and when it was proposed", () => {
   assert.equal(
     proposalIdentity({ sprint_number: 2, proposed_at: "2026-12-04T21:50:32.483Z" }),
-    "Sprint 2 · proposed 2026-12-04 21:50 UTC",
+    "Sprint 2 · proposed Dec 4, 2:50 PM MST",
   );
   assert.equal(
     proposalIdentity({ sprint_number: null, proposed_at: "2026-12-04T21:50:32.483Z" }),
-    "Unnumbered sprint · proposed 2026-12-04 21:50 UTC",
+    "Unnumbered sprint · proposed Dec 4, 2:50 PM MST",
   );
 });

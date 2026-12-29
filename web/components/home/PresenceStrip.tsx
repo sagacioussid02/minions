@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import {
   crewStripWindow,
+  groupPresenceByPerson,
   presenceLine,
   presenceStrip,
   splitPresence,
@@ -41,7 +42,8 @@ function elapsed(startedAt: string, nowMs: number): string {
 
 /**
  * Who is doing what, right now (#347 Phase 1; live since Phase 2): one chip
- * per active agent from the presence answer listActiveAgents computes.
+ * per active PERSON (#520: groupPresenceByPerson folds the per-seat
+ * presence answer listActiveAgents computes into people).
  *
  * Live the same way the Floor is: the ["agents", "live"] poll (shared query
  * key with the Floor, so both read one fetch) plus the presence SSE overlay
@@ -82,7 +84,14 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
       return patch ? { ...agent, ...patch } : agent;
     });
   }, [data.agents, presence.byId]);
-  const entries = useMemo(() => presenceStrip(agents), [agents]);
+  // One chip per person, not per seat instance (#520): presenceStrip is
+  // per (project, role), so the same named person serving two projects
+  // would render as two chips with their state split across them — and
+  // "Show all N crew" / "+N" below would count instances, not people.
+  // groupPresenceByPerson folds each person's instances into their
+  // busiest one; every count downstream of `entries` is then a count of
+  // people.
+  const entries = useMemo(() => groupPresenceByPerson(presenceStrip(agents)), [agents]);
 
   const [everyone, setEveryone] = useState(false);
   const { crew, others } = splitPresence(entries);
@@ -157,6 +166,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
               {e.run && e.status === "running" && !e.errored && (
                 <span className="tabular-nums"> · {elapsed(e.run.startedAt, nowMs)}</span>
               )}
+              {e.alsoCount > 0 && <span> · +{e.alsoCount} more</span>}
             </span>
           </span>
         </Link>

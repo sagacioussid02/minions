@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { OnboardShell } from "./OnboardShell";
 import type { GhRepo } from "@/lib/github-app";
+import type { OnboardingStep } from "@/lib/onboarding";
 
 const btnPrimary =
   "rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50";
@@ -14,20 +15,23 @@ export function StepRepos({
   repos,
   cap,
   selected,
+  furthest = "repos",
 }: {
   installUrl: string | null;
-  repos: GhRepo[] | null;
+  repos: GhRepo[] | null | "unavailable";
   cap: number;
   selected: string[];
+  furthest?: OnboardingStep;
 }) {
   const router = useRouter();
   const [picked, setPicked] = useState<Set<string>>(new Set(selected));
+  const [retrying, startRetry] = useTransition();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!installUrl) {
     return (
-      <OnboardShell stepIndex={0} title="Connect your repositories">
+      <OnboardShell step="repos" furthest={furthest} title="Connect your repositories">
         <p className="text-sm leading-relaxed text-[var(--text-muted)]">
           The minions GitHub App isn&apos;t configured for this deployment
           yet, so repositories can&apos;t be connected. This is a one-time
@@ -43,7 +47,7 @@ export function StepRepos({
 
   if (repos === null) {
     return (
-      <OnboardShell stepIndex={0} title="Connect your repositories">
+      <OnboardShell step="repos" furthest={furthest} title="Connect your repositories">
         <p className="mb-6 text-sm leading-relaxed text-[var(--text-muted)]">
           Install the minions GitHub App and choose the repositories it may work
           on. You can change this anytime from GitHub.
@@ -55,11 +59,36 @@ export function StepRepos({
     );
   }
 
+  if (repos === "unavailable") {
+    return (
+      <OnboardShell step="repos" furthest={furthest} title="Choose repositories">
+        <p role="alert" className="mb-6 text-sm leading-relaxed text-[var(--text-muted)]">
+          We couldn&apos;t load your repositories from GitHub. Try again before
+          changing your GitHub App settings.
+        </p>
+        <button
+          type="button"
+          onClick={() => startRetry(() => router.refresh())}
+          disabled={retrying}
+          className={btnPrimary}
+        >
+          {retrying ? "Retrying…" : "Try again"}
+        </button>
+      </OnboardShell>
+    );
+  }
+
+  // Keep the remembered selection across a refresh, but only count and save
+  // repositories that the installation currently lists.
+  const getAvailablePicked = (selection: Set<string>) =>
+    repos.filter((repo) => selection.has(repo.full_name));
+  const availablePicked = getAvailablePicked(picked);
+
   function toggle(fullName: string) {
     setPicked((prev) => {
       const next = new Set(prev);
       if (next.has(fullName)) next.delete(fullName);
-      else if (next.size < cap) next.add(fullName);
+      else if (getAvailablePicked(prev).length < cap) next.add(fullName);
       return next;
     });
   }
@@ -68,15 +97,15 @@ export function StepRepos({
     setBusy(true);
     setError(null);
     try {
-      const chosen = (repos ?? [])
-        .filter((r) => picked.has(r.full_name))
-        .map((r) => ({ full_name: r.full_name, default_branch: r.default_branch }));
+      const chosen = availablePicked.map((r) => ({ full_name: r.full_name, default_branch: r.default_branch }));
       const res = await fetch("/api/onboard/repos", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ repos: chosen }),
       });
       if (res.ok) {
+        // Back to the furthest step, also when this one was opened from the step bar.
+        router.push("/onboard");
         router.refresh();
         return;
       }
@@ -94,9 +123,9 @@ export function StepRepos({
   }
 
   return (
-    <OnboardShell stepIndex={0} title="Choose repositories">
+    <OnboardShell step="repos" furthest={furthest} title="Choose repositories">
       <p className="mb-4 text-sm text-[var(--text-muted)]">
-        Pick up to {cap}. ({picked.size}/{cap} selected)
+        Pick up to {cap}. ({availablePicked.length}/{cap} selected)
       </p>
       {repos.length === 0 ? (
         <p className="mb-6 text-sm text-[var(--text-muted)]">
@@ -109,7 +138,7 @@ export function StepRepos({
         <div className="mb-6 max-h-72 space-y-1 overflow-y-auto">
           {repos.map((r) => {
             const checked = picked.has(r.full_name);
-            const disabled = !checked && picked.size >= cap;
+            const disabled = !checked && availablePicked.length >= cap;
             return (
               <label
                 key={r.id}
@@ -144,7 +173,7 @@ export function StepRepos({
         <button
           type="button"
           onClick={cont}
-          disabled={busy || picked.size === 0}
+          disabled={busy || availablePicked.length === 0}
           className={btnPrimary}
         >
           Continue

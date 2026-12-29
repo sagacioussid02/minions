@@ -76,3 +76,31 @@ test("proposals and assignments, newest first and capped", () => {
     "Timed out without an answer",
   );
 });
+
+test("an open PR shows its merge requirements and what it waits on (engineer-loop D4)", () => {
+  const w = mod.workLine(
+    row({
+      run: {
+        pr_number: 12,
+        pr_state: "open",
+        waiting_on: "QA Engineer requested changes",
+        requirements: [
+          { name: "peer", met: true, detail: "Engineer (peer review) approved" },
+          { name: "qa", met: false, detail: "QA Engineer requested changes" },
+          { name: "verification", met: null, detail: "self-verification has not run on the head" },
+          { name: 7 },
+        ],
+      },
+    }),
+  );
+  assert.equal(w.detail, "Waits on: QA Engineer requested changes");
+  assert.equal(
+    w.requirements.map((r) => `${r.label}:${r.met}`).join(" | "),
+    "Peer review:true | QA:false | Self-verification:null",
+  );
+  const merged = mod.workLine(row({ run: { pr_number: 12, pr_state: "merged", requirements: [{ name: "qa", met: true }] } }));
+  assert.equal(merged.requirements.length, 0);
+  const old = mod.workLine(row());
+  assert.equal(old.requirements.length, 0);
+  assert.equal(old.detail, null);
+});

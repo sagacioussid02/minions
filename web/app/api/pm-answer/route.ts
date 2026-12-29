@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { PMAnswerSchema } from "@/lib/schemas";
-import { getTenantId } from "@/lib/tenant";
+import { getCurrentTenant, getTenantId } from "@/lib/tenant";
+import { loadSettings } from "@/lib/settings";
+import { loadPlanProgress, progressLines } from "@/lib/plan-progress";
+
+const PROGRESS_QUESTION = /progress|on track|how (are|is) (we|it|the project)|where (are|do) we|milestone|ten[- ]sprint|the plan|what (happens|is) next|what next|next steps?/i;
 
 export const dynamic = "force-dynamic";
 
@@ -74,7 +78,20 @@ async function createPmAnswer(project: string, question: string) {
   ];
   const summaries = decisionRows.map((d) => d.summary).filter(Boolean).join("; ");
   const latestRitual = ritualRows[0]?.payload?.summary;
-  const answer = secretish
+  // R19: "how are we progressing against the plan, and what happens next?" is
+  // answered from the same stored records the project page shows.
+  let progressAnswer: string | null = null;
+  if (!secretish && PROGRESS_QUESTION.test(question)) {
+    try {
+      const tenant = await getCurrentTenant();
+      const loaded = await loadSettings(s, tid, project, { founder: tenant.founder });
+      progressAnswer = progressLines(await loadPlanProgress(s, tenant, project, loaded.settings.intent.sprint_goals)).join(" ");
+      citations.push("plan");
+    } catch {
+      progressAnswer = null;
+    }
+  }
+  const answer = progressAnswer ?? (secretish
     ? (
         `For ${project}, I can discuss secret names and rotation process, but not values. ` +
         "Rotation should go through Security Champion or DevSecOps: create the new value, " +
@@ -84,7 +101,7 @@ async function createPmAnswer(project: string, question: string) {
     : (
         `${project} current PM view: ${String(latestRitual ?? "no Agile ritual yet")}. ` +
         `Recent Decisions: ${summaries || "none recorded"}.`
-      );
+      ));
 
   const payload = {
     id,

@@ -10,6 +10,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from minions.settings.model import TeamSettings
+
 logger = logging.getLogger(__name__)
 
 
@@ -209,6 +211,15 @@ class FlowControl(BaseModel):
     # budget on infinite retries.
     max_retries_per_pr: int = 3
 
+    # crew-ships-end-to-end D4: the same cap, applied to SKIPS counted by
+    # stable reason code. Consecutive identical-code skips escalate at
+    # max_retries_per_pr; these two ceilings bound the whole repair
+    # episode even when the reasons alternate, so alternation is not an
+    # escape hatch. Defaults: 3x the retry cap for the episode total, one
+    # week for the episode age.
+    skip_total_attempts_cap: int = 9
+    skip_elapsed_cap_hours: int = 168
+
 
 class InitiativeConfig(BaseModel):
     """Crew initiative knobs (openspec crew-initiative, design §1 and §8).
@@ -295,6 +306,11 @@ class Manifest(BaseModel):
     delivery_targets: DeliveryTargets = Field(default_factory=DeliveryTargets)
 
     team: TeamOverrides = Field(default_factory=TeamOverrides)
+
+    # team-presets D4: the owner's chosen team, read from project_settings
+    # when the manifest is loaded (never written to YAML or manifest_json).
+    # None: the owner has not chosen, and ``team`` above shapes the crew.
+    crew_team: TeamSettings | None = None
     headcount_limits: HeadcountLimits | None = None
     tier_overrides: TierOverrides = Field(default_factory=TierOverrides)
 
@@ -417,7 +433,11 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     `_deferred/`). Sorted by file name for deterministic ordering. Tenant
     manifests are merged in on a best-effort basis — a DB error (e.g. no
     MINIONS_DATABASE_URL in local/CI dev) never blocks the founder's own
-    portfolio from loading.
+    portfolio from loading — *unless* enforcement is on
+    (``MINIONS_ENFORCE_SOURCE_OF_TRUTH=1``): then a tenant-load failure
+    re-raises instead of silently dropping every tenant manifest, which
+    downstream sweeps would otherwise misreport as "manifest not found"
+    for every tenant project (RCA-2 R3).
     """
     manifests: dict[str, Manifest] = {}
     for yaml_path in sorted(projects_dir.glob("*.yaml")):
@@ -432,6 +452,47 @@ def load_active_manifests(projects_dir: Path) -> dict[str, Manifest]:
     try:
         manifests.update(load_tenant_manifests())
     except Exception as e:  # noqa: BLE001 — tenant sweep never blocks the founder
+        # Enforcement (PR 4) turns this swallow into a silent-divergence
+        # channel: the tenant manifests vanish and every tenant record is
+        # later reported "manifest not found" instead of failing loud at
+        # the real cause. Fail loud when enforcement is on; observe mode
+        # keeps the best-effort load (dark-safe).
+        from minions.db.enforcement import enforcement_enabled
+
+        if enforcement_enabled():
+            raise
         logger.warning("load_tenant_manifests failed, continuing without it: %s", e)
 
+    # PR 5 task 7: once the founder's projects are backfilled into
+    # tenant_projects, the DB rows are the same projects' truth and win
+    # over the YAML copies. No-op until the backfill runs; the YAML
+    # fallback itself is removed at a separately gated step.
+    import os
+
+    from minions.founder_projects import prefer_founder_db_rows
+
+    manifests = prefer_founder_db_rows(
+        manifests,
+        founder_tenant_id=(os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None,
+    )
+
+    attach_founder_teams(manifests)
     return manifests
+
+
+def attach_founder_teams(manifests: dict[str, Manifest]) -> None:
+    """Give the founder's YAML projects the team saved in their settings
+    (team-presets D4). Best effort: with no database the crew is unchanged."""
+    founder = [m for m in manifests.values() if m.tenant_id is None and m.crew_team is None]
+    if not founder:
+        return
+    from minions.config.portfolio_per_tenant import load_founder_teams
+
+    try:
+        teams = load_founder_teams([m.name for m in founder])
+    except Exception as e:  # noqa: BLE001 — a missing team never blocks a crew
+        logger.warning("load_founder_teams failed, crews keep their manifest team: %s", e)
+        return
+    for m in founder:
+        if m.name in teams:
+            m.crew_team = teams[m.name]

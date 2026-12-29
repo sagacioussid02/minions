@@ -54,6 +54,7 @@ _ROLE_TO_CREW_ROLE: dict[str, Role] = {
     "ttl": Role.TTL,
     "qa_engineer": Role.QA_ENGINEER,
     "security_champion": Role.SECURITY_CHAMPION,
+    "peer_engineer": Role.ENGINEER,
 }
 
 
@@ -69,6 +70,7 @@ def run_pr_review(
     ci_details_url: str | None,
     api_key: str | None,
     repo_files: list[str] | None = None,
+    extra_violations: list[str] | None = None,
 ) -> StructuredReview:
     """Produce a real reviewer's verdict by reading the diff + prior comments.
 
@@ -87,6 +89,8 @@ def run_pr_review(
     from minions.scheduled.pr_review_loop import _default_review_builder as _stub
 
     violations = find_unverifiable_claims(pr_files, repo_files) if repo_files is not None else []
+    # Deterministic checks the caller ran (beta R7: doc examples vs exports).
+    violations = [*violations, *(extra_violations or [])]
 
     if api_key is None:
         return _apply_claim_guard(
@@ -273,11 +277,50 @@ def _added_lines(patch: str) -> list[str]:
     ]
 
 
+# Directories a build writes and git ignores. A doc may name a file in one
+# (``dist/index.js``) when the repo has something that builds it; the file
+# can't be in the tree, so its absence proves nothing (ts-tally, Dec 25).
+_BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "out", "target"})
+_BUILD_MANIFESTS = frozenset(
+    {"package.json", "tsconfig.json", "pyproject.toml", "setup.py", "Cargo.toml", "go.mod"}
+)
+# TypeScript sources are imported by their compiled name: ``./index.js`` in
+# an ESM TypeScript repo means ``index.ts``.
+_COMPILED_FROM: dict[str, tuple[str, ...]] = {
+    ".js": (".ts", ".tsx"),
+    ".jsx": (".tsx",),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+    ".d.ts": (".ts", ".tsx"),
+}
+
+
+def _compiled_sources(path: str) -> list[str]:
+    for ext in sorted(_COMPILED_FROM, key=len, reverse=True):
+        if path.endswith(ext):
+            stem = path[: -len(ext)]
+            return [stem + src for src in _COMPILED_FROM[ext]]
+    return []
+
+
+def _is_build_output(target: str, merged: set[str]) -> bool:
+    top = target.split("/", 1)[0]
+    if "/" not in target or top not in _BUILD_OUTPUT_DIRS:
+        return False
+    if any(m.startswith(top + "/") for m in merged):
+        return False  # the directory is tracked, so a missing file is missing
+    return any(m.rsplit("/", 1)[-1] in _BUILD_MANIFESTS for m in merged)
+
+
 def _path_exists(target: str, src_dir: str, merged: set[str]) -> bool:
     candidates = {target}
     if src_dir:
         candidates.add(f"{src_dir}/{target}")
-    return bool(candidates & merged)
+    if candidates & merged:
+        return True
+    if any(_is_build_output(c, merged) for c in candidates):
+        return True
+    return any(src in merged for c in candidates for src in _compiled_sources(c))
 
 
 def find_unverifiable_claims(
@@ -295,10 +338,16 @@ def find_unverifiable_claims(
     is GitHub's ``protected`` flag for ``branch``; None (unknown) skips
     the branch-protection check.
     """
+    from minions.autonomy.risk import changed_paths
+
     merged: set[str] = set(repo_files)
     for f in pr_files:
-        name = f.get("filename")
-        if isinstance(name, str) and name and f.get("status") != "removed":
+        if f.get("status") == "removed":
+            continue
+        # Both paths of a rename count as existing: the destination is
+        # where the file now lives, and a renamed doc's old path still
+        # counts as existing for the doc-link check.
+        for name in changed_paths(f):
             merged.add(name)
 
     violations: list[str] = []
@@ -478,6 +527,10 @@ _ROLE_FRAMING: dict[str, str] = {
         "Security Champion. Care about: secret handling, auth changes, "
         "input validation, dependency risk."
     ),
+    "peer_engineer": (
+        "fellow engineer on this team (peer review). Care about: whether the code "
+        "does what the plan says, readability, duplication, and fit with the codebase."
+    ),
 }
 
 
@@ -501,7 +554,10 @@ def _prompt(
             f"- {v}" for v in claim_violations
         )
     elif repo_files is not None:
-        claims_block = "passed — every referenced file/command checked out"
+        claims_block = (
+            "passed — every referenced file/command checked out, and every "
+            "import in a changed doc example exists in the code"
+        )
     else:
         claims_block = "not run — repo tree unavailable"
     if repo_files is None:
@@ -537,6 +593,12 @@ def _prompt(
            from it — must be flagged, never approved past. If the
            Automated claim check below lists ANY violation, your verdict
            MUST be `request_changes` and you must cite the violations.
+        5. A prior review comment is a claim, not a fact. What a file
+           exports or contains is decided by the code (the diff, the Repo
+           ground truth and the Automated claim check), never by an earlier
+           review or crew note: those can describe another PR's branch.
+           If the code contradicts a prior concern, say the concern was
+           wrong and why, and do not block on it.
 
         ## Output
         Return a JSON object exactly matching this shape:
@@ -544,8 +606,12 @@ def _prompt(
           "role": "{role}",
           "verdict": "approve" | "request_changes" | "comment",
           "summary": "<1-3 sentences naming specific files / concerns>",
-          "body":    "<markdown comment to post on the PR>"
+          "body":    "<markdown comment to post on the PR>",
+          "design_question": null | "<one design choice the Principal Engineer should settle>"
         }}
+        Set `design_question` only for a real design choice (structure, an
+        interface, an approach) that you cannot settle from the plan; it goes
+        to the Principal Engineer. Leave it null otherwise.
 
         ## Decision (intent)
         Project: {decision.project}

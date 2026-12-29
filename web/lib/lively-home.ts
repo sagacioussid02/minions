@@ -9,6 +9,8 @@
  * detail page shows, because it is computed from the same rows (#347
  * acceptance: one source of truth).
  */
+import { WAITING_QUESTION_STATUSES } from "./decisions-inbox";
+import { isFailureEvent } from "./failure-events";
 import { checkCounts } from "./sentry";
 import type {
   ActivityEvent,
@@ -40,26 +42,29 @@ export type AwayDigest = {
   /** Site checks actually verified, of the declared total (#309 headline). */
   health: { verified: number; failing: number; unverified: number; total: number };
   /** Spend this week against the cap, from costSummary(). */
-  spend: { weekUsd: number; capUsd: number; fraction: number };
-  /** Id of the newest event at or before the watermark, for the feed divider. */
+  spend: { weekUsd: number; capUsd: number | null; fraction: number | null };
+  /** Exact cutoff used by both the digest and feed. */
+  cutoffIso: string;
+  /** Number of new events in the current bounded activity feed. */
+  newEventCount: number;
+  /** Id of the newest event at or before the watermark (legacy metadata). */
   watermarkEventId: number | null;
 };
 
-const FAILURE_SET: ReadonlySet<string> = new Set([
-  "job_dead",
-  "job_retrying",
-  "crew_failed",
-  "notification_failed",
-  "ritual_missed",
-]);
 
 const FINDING_SET: ReadonlySet<string> = new Set(FINDING_EVENTS);
+
+/** The digest, banner and row highlighting share this strict timestamp boundary. */
+export function activitySince(events: ActivityEvent[], cutoffIso: string): ActivityEvent[] {
+  const cutoff = Date.parse(cutoffIso);
+  return events.filter((e) => Date.parse(e.ts) > cutoff);
+}
 
 /**
  * Count what changed since the owner's last visit. `events` must be newest
  * first (listRecentEvents order); the watermark is a timestamp — only events
- * strictly after it count, so the digest and the feed divider (which works
- * on ids from the same list) always agree about what is "new".
+ * strictly after it count. The feed uses that same cutoff, not insertion
+ * order (late-arriving events can have higher ids but older timestamps).
  */
 export function digestSince(
   events: ActivityEvent[],
@@ -77,6 +82,8 @@ export function digestSince(
   // via the card copy (the page knows sinceIso was null).
   const cutoff = Number.isFinite(sinceMs) ? sinceMs : now.getTime() - 24 * 60 * 60 * 1000;
 
+  const cutoffIso = new Date(cutoff).toISOString();
+  const newEvents = activitySince(events, cutoffIso);
   const prsMerged = mergedAt.filter((t) => new Date(t).getTime() > cutoff).length;
   let findings = 0;
   let failures = 0;
@@ -85,7 +92,7 @@ export function digestSince(
     const t = new Date(e.ts).getTime();
     if (t > cutoff) {
       if (FINDING_SET.has(e.event)) findings += 1;
-      else if (FAILURE_SET.has(e.event)) failures += 1;
+      else if (isFailureEvent(e)) failures += 1;
     } else if (watermarkEventId === null) {
       watermarkEventId = e.id;
     }
@@ -113,8 +120,10 @@ export function digestSince(
     spend: {
       weekUsd: cost.week_to_date_usd,
       capUsd: cost.week_cap_usd,
-      fraction: cost.week_cap_usd > 0 ? cost.week_to_date_usd / cost.week_cap_usd : 0,
+      fraction: cost.week_cap_usd ? cost.week_to_date_usd / cost.week_cap_usd : null,
     },
+    cutoffIso,
+    newEventCount: newEvents.length,
     watermarkEventId,
   };
 }
@@ -132,6 +141,13 @@ export type PresenceEntry = {
   lastEventAt: string | null;
   lastEvent: string | null;
   errored: boolean;
+  /**
+   * How many further seat instances of this same person were folded into
+   * this entry by groupPresenceByPerson (0 for an ungrouped entry). The
+   * card renders it as "+N more" so the owner can see the person is
+   * active in more than one place without a second card.
+   */
+  alsoCount: number;
 };
 
 const STATUS_RANK: Record<AgentState["status"], number> = {
@@ -167,12 +183,58 @@ export function presenceStrip(agents: AgentState[]): PresenceEntry[] {
       lastEventAt: a.last_event_at,
       lastEvent: a.last_event,
       errored: a.errored,
+      alsoCount: 0,
     }))
     .sort(
       (x, y) =>
         STATUS_RANK[x.status] - STATUS_RANK[y.status] ||
         (y.lastEventAt ?? "").localeCompare(x.lastEventAt ?? ""),
     );
+}
+
+/**
+ * One card per PERSON (#520): presenceStrip yields one entry per seat
+ * instance — (project, role) — but a person is not a seat. The same
+ * named engineer serving two projects arrived as two "Vera — Engineer"
+ * cards with her state split across them, and the strip's counts counted
+ * instances ("Show all 80 crew" for far fewer people).
+ *
+ * Identity key: the data names people per role — the agent_names
+ * registry resolves an agent id to a person's name, with the shared
+ * bench (role@shared) covering projects that never named their own seat
+ * — so a person is (display name, role). Entries whose name is only the
+ * agent-id fallback (no display name recorded) cannot be shown to be
+ * the same person as anything else, so they never group. Distinct seat
+ * holders stay distinct: multi-seat names carry their suffix ("Sasha
+ * #2"), so they key apart naturally. The known limit of the key: two
+ * genuinely different people given the same name for the same role in
+ * different projects would fold into one card — the registry is the
+ * owner's own naming, and that collision is theirs to rename away.
+ *
+ * The input is presenceStrip's busiest-first order, so the first
+ * instance of a person is the primary and the rest fold into it. That
+ * order IS the activity precedence (STATUS_RANK, ties broken by most
+ * recent activity): running > blocked > reviewing > assigned >
+ * available — a live working status ("Reviewing PR #79") beats an
+ * assignment note, which beats last-active, which beats idle. The
+ * primary keeps its own agentId (the card's link/avatar), status,
+ * detail and run; the folded instances surface only as alsoCount.
+ */
+export function groupPresenceByPerson(entries: PresenceEntry[]): PresenceEntry[] {
+  const byPerson = new Map<string, PresenceEntry>();
+  const people: PresenceEntry[] = [];
+  for (const e of entries) {
+    const key = e.name !== e.agentId ? `person:${e.name}|${e.role}` : `agent:${e.agentId}`;
+    const primary = byPerson.get(key);
+    if (!primary) {
+      const copy = { ...e, alsoCount: 0 };
+      byPerson.set(key, copy);
+      people.push(copy);
+    } else {
+      primary.alsoCount += 1;
+    }
+  }
+  return people;
 }
 
 /** What an idle agent last did. Anything unlisted is only "Last active". */
@@ -372,12 +434,12 @@ export function crewInterlocutor(agents: AgentState[]): AgentState | null {
   return (first && agents.find((a) => a.id === first.agentId)) || agents[0];
 }
 
-/** Question statuses that count as "waiting on the owner" (loadNeedsYou). */
-export const WAITING_QUESTION_STATUSES: ReadonlySet<string> = new Set([
-  "open",
-  "escalated",
-  "asked",
-]);
+/**
+ * The canonical waiting-status set lives in decisions-inbox.ts (with the
+ * split every question surface must use); re-exported here so existing
+ * importers keep working.
+ */
+export { WAITING_QUESTION_STATUSES };
 
 /**
  * How many questions are waiting on the owner, from the /api/questions

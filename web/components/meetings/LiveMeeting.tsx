@@ -10,6 +10,7 @@ import {
   type ReplayControls as ReplayControlsType,
 } from "@/lib/meetings/use-meeting-feed";
 import { RoundTable } from "./RoundTable";
+import { LocalTime } from "@/components/time/LocalTime";
 
 /**
  * 2D meeting room. The feed (SSE for live runs, controlled replay timer
@@ -291,7 +292,7 @@ function MeetingHeader({
       <p className="mt-1 text-sm text-[var(--text-muted)]">{meeting.ritual_agenda}</p>
       <div className="mt-2 flex flex-wrap gap-4 font-mono text-[10px] text-[var(--text-muted)]">
         <span>run · {meeting.run_id.slice(0, 12)}</span>
-        <span>started · {new Date(baseMeeting.started_at).toLocaleString()}</span>
+        <span>started · <LocalTime iso={baseMeeting.started_at} variant="datetime" /></span>
         <span>turns · {baseMeeting.total_turns}</span>
         {lastHeartbeatAt > 0 && meeting.status === "in_progress" && (
           <span title="Last SSE heartbeat received from server">

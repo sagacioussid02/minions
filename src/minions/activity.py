@@ -46,6 +46,25 @@ def get_log_path() -> Path:
     return _log_path_override or DEFAULT_LOG_PATH
 
 
+def _guard_exception_fallback() -> None:
+    """Route a Postgres *failure's* JSONL diversion through the guard (R5).
+
+    The selection-time fallback in :func:`_use_postgres` already goes
+    through ``guard_store_fallback``; the exception paths in ``append`` /
+    ``read_events`` / ``read_log`` did not — a transient DB error silently
+    diverted activity writes and reads to a per-process JSONL file even
+    with enforcement on, a fallback that would have survived the PR 4
+    flip. Routing it through the guard makes enforcement fail loud
+    (:class:`StoreUnavailableError`) instead; in observe mode the guard
+    only logs and the diversion proceeds as before. The guard's reason
+    vocabulary has one store-unavailable value; the actual exception is
+    preserved in the caller's debug log line.
+    """
+    from minions.db.enforcement import guard_store_fallback
+
+    guard_store_fallback("activity", backend="jsonl", reason="no_database_url")
+
+
 def _use_postgres() -> bool:
     if _force_jsonl:
         return False
@@ -55,10 +74,18 @@ def _use_postgres() -> bool:
     if backend == "postgres":
         return True
     if backend == "json":
+        from minions.db.enforcement import guard_store_fallback
+
+        guard_store_fallback("activity", backend="jsonl", reason="explicit_json")
         return False
     from minions.db.connection import has_database_url
 
-    return has_database_url()
+    if has_database_url():
+        return True
+    from minions.db.enforcement import guard_store_fallback
+
+    guard_store_fallback("activity", backend="jsonl", reason="no_database_url")
+    return False
 
 
 # A crew_started event "expires" after this many seconds without a
@@ -74,6 +101,10 @@ Event = Literal[
     "crew_checkin",
     "scrum_created",
     "sprint_planned",
+    # R8 shadow wiring: one live shadow comparison (legacy derivation vs
+    # SprintLifecycle view, divergences classified) per planning-path
+    # sprint transition. Operator's feed only; no reader consumes it.
+    "sprint_shadow_compared",
     # #299: every proposed item contradicted the repo's facts, so no sprint.
     "sprint_skipped",
     "ritual_missed",
@@ -98,6 +129,10 @@ Event = Literal[
     "site_down",
     "site_recovered",
     "deploy_check_failed",
+    # Site Sentry incidents (#532): a sustained failure opened an incident
+    # (work filed, crew dispatched) or the incident resolved itself.
+    "site_incident_opened",
+    "site_incident_resolved",
     # Self-healing ops (openspec self-healing-ops D3): the operator's feed only.
     "incident_opened",
     "incident_resolved",
@@ -119,6 +154,8 @@ Event = Literal[
     "launch_budget_warning",
     "launch_budget_hold",
     "launch_budget_raised",
+    # team-presets D6: a member who joined a project says hello (web-written).
+    "crew_hello",
     # The operator's cohort-wide daily cap was reached: launch work is paused
     # everywhere until the next UTC day (operator's feed only).
     "operator_cap_reached",
@@ -126,6 +163,20 @@ Event = Literal[
     # and the result of the owner's test notification.
     "autonomy_consent_changed",
     "notifier_test",
+    # Proposal lifecycle (#389): a pending proposal the system withdrew because
+    # it no longer holds, and the one nudge when an undecided one has aged.
+    "proposal_withdrawn",
+    "proposal_aged",
+    # work-orders-plan-gate task 7: a merged work order's check failed — or
+    # could not be verified — when re-run on main by the post-deploy sweep.
+    "work_order_check_failed",
+    # delivery-floor D2: one floor evaluation per sprint and verdict —
+    # crew_ready / merged / waiting_on_owner against the sprint's target.
+    "sprint_floor",
+    # crew-lead-loop task 1 (D1): the PO's lead record per sprint —
+    # commitment, status copied from the floor record, structured
+    # decisions, and the templated close assessment.
+    "sprint_lead",
 ]
 
 
@@ -188,6 +239,7 @@ def append(entry: ActivityEntry, *, path: Path | None = None) -> None:
             _pg_append(entry)
             return
         except Exception as e:  # noqa: BLE001 — observability never crashes work
+            _guard_exception_fallback()
             logger.debug("activity.append pg failed, falling back to JSONL: %s", e)
     p = _log_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +285,7 @@ def read_events(
         try:
             return _pg_read_events(wanted, project=project, tenant_id=tenant_id)
         except Exception as e:  # noqa: BLE001
+            _guard_exception_fallback()
             logger.debug("activity.read_events pg failed, falling back to JSONL: %s", e)
     return [
         e
@@ -248,6 +301,7 @@ def read_log(path: Path | None = None) -> list[ActivityEntry]:
         try:
             return _pg_read_log()
         except Exception as e:  # noqa: BLE001
+            _guard_exception_fallback()
             logger.debug("activity.read_log pg failed, falling back to JSONL: %s", e)
     p = _log_path(path)
     if not p.exists():

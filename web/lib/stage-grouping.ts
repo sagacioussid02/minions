@@ -14,6 +14,13 @@ export type EventGroup =
       durationMs: number;
       live: boolean;
       failed: boolean;
+      /**
+       * #487: the run finished in under a second and its block holds
+       * nothing but its own start and finish — no work was recorded, so
+       * the run is not work: the headline says so instead of "worked for
+       * under a second", and the run never rolls up as work.
+       */
+      instant: boolean;
       /** Agent role ids on the run, from the events' payloads, in first-seen order. */
       agents: string[];
       /** The Decision this run served, when any event in the run names one. */
@@ -50,6 +57,8 @@ export function groupByRun(events: ActivityEvent[], nowMs = Date.now()): EventGr
         }
       }
       const decisionEvent = block.find((item) => item.decision_id);
+      const durationMs = new Date(endTs).getTime() - new Date(startTs).getTime();
+      const failed = block.some((item) => item.event === "crew_failed" || item.error);
       groups.push({
         kind: "run",
         run_id: event.run_id,
@@ -59,9 +68,16 @@ export function groupByRun(events: ActivityEvent[], nowMs = Date.now()): EventGr
         events: block,
         startTs,
         endTs,
-        durationMs: new Date(endTs).getTime() - new Date(startTs).getTime(),
+        durationMs,
         live: liveIds.has(event.run_id),
-        failed: block.some((item) => item.event === "crew_failed" || item.error),
+        failed,
+        instant:
+          !failed &&
+          durationMs < INSTANT_RUN_MAX_MS &&
+          block.some((item) => item.event === "crew_finished") &&
+          block.every(
+            (item) => item.event === "crew_started" || item.event === "crew_finished",
+          ),
         agents,
         decision_id: decisionEvent?.decision_id ?? null,
         decision_summary: decisionEvent?.decision_summary ?? null,
@@ -184,8 +200,9 @@ export function rollUpRituals(groups: EventGroup[]): FeedGroup[] {
  * Phase 3): consecutive finished run groups with the same crew and
  * project collapse into one expandable group, the way ritual rows do.
  * Only plain finished runs qualify — a live run is news, a failed run
- * needs its error read, and a decision-linked run is the owner's
- * business; none of those ever roll up.
+ * needs its error read, a decision-linked run is the owner's business,
+ * and an instant run (#487) recorded no work to count; none of those
+ * ever roll up.
  */
 export type RunsGroup = {
   kind: "runs";
@@ -205,7 +222,7 @@ export const RUN_ROLLUP_MIN = 3;
 
 /** The rollup key for a run group, or null when the run must keep its own row. */
 export function runRollupKey(g: RunGroup): string | null {
-  if (g.live || g.failed || g.decision_id) return null;
+  if (g.live || g.failed || g.decision_id || g.instant) return null;
   return `run|${g.crew ?? ""}|${g.project ?? ""}`;
 }
 
@@ -260,6 +277,14 @@ export function rollUpRuns(groups: FeedGroup[]): FeedGroup[] {
   return out;
 }
 
+/**
+ * #487: a finished run shorter than this that recorded nothing but its
+ * own start and finish did no work the feed can show. The bar is the
+ * feed's own "under a second" wording: below it, a duration is not
+ * evidence of work.
+ */
+export const INSTANT_RUN_MAX_MS = 1000;
+
 export function formatDuration(ms: number): string {
   if (ms < 1000) return "under a second";
   const seconds = Math.round(ms / 1000);
@@ -307,9 +332,12 @@ export type RunHeadline = {
  * Phase 3): "Kira, Engineer (Engineering) @ hello-minions — worked for
  * 3 minutes · for Sprint 23 proposal". A live run claims no duration —
  * it says when it started. A failed run says "failed"; its recorded
- * error renders under the header, as before. What the run produced is
- * NOT stated: crew runs record no outcome text today, and the headline
- * never invents one.
+ * error renders under the header, as before. A run that finished in
+ * under a second with nothing recorded (#487) is not work either: it
+ * says it ended with no work recorded — the recorded truth, since such
+ * a run leaves no failure reason behind to quote. What the run produced
+ * is NOT stated: crew runs record no outcome text today, and the
+ * headline never invents one.
  */
 export function runHeadline(
   group: RunGroup,
@@ -329,6 +357,8 @@ export function runHeadline(
         : `working now · started ${formatDuration(elapsed)} ago`;
   } else if (group.failed) {
     state = "failed";
+  } else if (group.instant) {
+    state = "ended in under a second — no work recorded";
   } else {
     state = `worked for ${formatDuration(group.durationMs)}`;
   }

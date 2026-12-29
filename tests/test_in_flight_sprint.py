@@ -212,3 +212,43 @@ def test_recent_approved_sprints_lists_only_this_projects_approved_work(tmp_path
         PriorSprint(5, ["Write README"], "not_started"),
         PriorSprint(3, ["Old"], "not_started"),
     ]
+
+
+def test_pilot_flag_does_not_disable_overlap_guard_without_reserved_scope(
+    monkeypatch: Any,
+) -> None:
+    """A pilot flag is not proof of independent work or available capacity."""
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY", "1")
+    monkeypatch.setenv("MINIONS_RELIABLE_SPRINT_DELIVERY_TENANTS", str(A))
+    inputs = SchedulerInputs(
+        projects=[
+            ProjectInput(
+                tenant_id=A,
+                project="p",
+                created_at=NOW - timedelta(days=3),
+                planning_cadence_hours=1,
+                in_flight_sprint=6,
+            )
+        ]
+    )
+    store = FakeJobStore()
+    stale_queued = store.enqueue(
+        Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW)
+    )
+
+    def unexpected_run(*_args: Any) -> None:
+        raise AssertionError("must not invoke the planner with unproved overlap scope")
+
+    for now in (NOW, NOW + timedelta(hours=1)):
+        # Rebuild dependencies with the same persistent state, as a restarted
+        # scheduler/worker would. The old slot cannot become a second proposal.
+        report = materialize_jobs(store, inputs, now)
+        assert [job.id for job in _active_planning(store)] == [stale_queued.id]
+        assert report.outcomes[0].reason == "waiting on Sprint 6 to finish (in flight)"
+        handler = make_planning_handler(
+            run_planning=unexpected_run,
+            pending_proposal=lambda t, p: None,
+            already_planned=lambda job_id: False,
+            in_flight=lambda t, p: 6,
+        )
+        assert handler(stale_queued) == "skipped: Sprint 6 still in flight"

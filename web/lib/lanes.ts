@@ -92,6 +92,10 @@ export type LaneTask = {
   title: string;
   status: string;
   updated_at: string;
+  // Optional: the board shows who, how big and which sprint when the row has them.
+  owner_display_name?: string | null;
+  estimated_effort?: string | null;
+  sprint_number?: number | null;
 };
 export type LaneItem = {
   project: string;
@@ -100,6 +104,7 @@ export type LaneItem = {
   title: string;
   state: string;
   tier: string;
+  score?: number | null;
 };
 export type LaneReview = {
   project: string;
@@ -127,13 +132,27 @@ export type IdleReason =
   | "no_source"
   | "never_swept";
 
-export type LaneWork = { title: string; since: string | null; href: string | null };
+export type LaneWork = {
+  title: string;
+  since: string | null;
+  href: string | null;
+  /** Who is on it (a seat's name, or the role when no name is recorded). */
+  owner?: string | null;
+  /** xs | s | m | l | xl, from the task's estimate. */
+  effort?: string | null;
+  /** Where it sits in the plan: owner-tier items and the sprint, from records only. */
+  priority?: string | null;
+  /** What stage the record says it is in. */
+  stage?: string | null;
+};
 
 export type LaneRow = {
   lane: Lane;
   state: "working" | "queued" | "idle";
   working: LaneWork[];
   queued: number;
+  /** The ready-not-started work, when the records name it. */
+  next?: LaneWork[];
   idle: { reason: IdleReason; sweptAt: string | null; detail: string | null } | null;
 };
 
@@ -154,20 +173,41 @@ export function buildLaneRows(input: LaneInputs): LaneRow[] {
   const working = new Map<Lane, LaneWork[]>();
   const queued = new Map<Lane, number>();
   const ownerWaiting = new Set<Lane>();
+  const next = new Map<Lane, LaneWork[]>();
   const push = (lane: Lane, w: LaneWork) => working.set(lane, [...(working.get(lane) ?? []), w]);
-  const bump = (lane: Lane) => queued.set(lane, (queued.get(lane) ?? 0) + 1);
+  const bump = (lane: Lane, w?: LaneWork) => {
+    queued.set(lane, (queued.get(lane) ?? 0) + 1);
+    if (w) next.set(lane, [...(next.get(lane) ?? []), w]);
+  };
 
   for (const t of input.tasks) {
     const lane = laneOfTask(t.category, t.owner_role);
-    if (t.status === "in_progress") push(lane, { title: t.title, since: t.updated_at, href: null });
-    else if (t.status === "queued") bump(lane);
+    const work: LaneWork = {
+      title: t.title,
+      since: t.updated_at,
+      href: null,
+      owner: t.owner_display_name || (t.owner_role ? t.owner_role.replace(/_/g, " ") : null),
+      effort: t.estimated_effort ?? null,
+      priority: t.sprint_number != null ? `Sprint ${t.sprint_number}` : null,
+      stage: t.status === "in_progress" ? "In progress" : "Queued",
+    };
+    if (t.status === "in_progress") push(lane, work);
+    else if (t.status === "queued") bump(lane, work);
   }
   for (const i of input.items) {
     const lane = laneOfItem(i.kind, i.source);
-    if (i.state === "started") push(lane, { title: i.title, since: null, href: null });
+    const work: LaneWork = {
+      title: i.title,
+      since: null,
+      href: null,
+      owner: null,
+      priority: itemPriority(i.score, i.tier),
+      stage: i.state === "started" ? "Started" : "Proposed",
+    };
+    if (i.state === "started") push(lane, work);
     else if (i.state === "proposed") {
       if (i.tier === "owner") ownerWaiting.add(lane);
-      else bump(lane);
+      else bump(lane, work);
     }
   }
   for (const r of input.reviews) {
@@ -176,6 +216,7 @@ export function buildLaneRows(input: LaneInputs): LaneRow[] {
       title: r.pr_number !== null ? `PR #${r.pr_number}` : "a pull request",
       since: r.updated_at,
       href: r.pr_url,
+      stage: r.review_status === "changes_requested" ? "Changes requested" : "In review",
     });
   }
 
@@ -183,11 +224,39 @@ export function buildLaneRows(input: LaneInputs): LaneRow[] {
   return LANES.map((lane): LaneRow => {
     const w = working.get(lane) ?? [];
     const q = queued.get(lane) ?? 0;
-    if (w.length > 0) return { lane, state: "working", working: w, queued: q, idle: null };
-    if (q > 0) return { lane, state: "queued", working: [], queued: q, idle: null };
+    if (w.length > 0) {
+      return { lane, state: "working", working: w, queued: q, next: next.get(lane) ?? [], idle: null };
+    }
+    if (q > 0) {
+      return { lane, state: "queued", working: [], queued: q, next: next.get(lane) ?? [], idle: null };
+    }
     return { lane, state: "idle", working: [], queued: 0, idle: idleOf(lane, input, sweepOf, ownerWaiting) };
   });
 }
+
+/** An initiative item's priority from its score (0..1); null when none was recorded. */
+function itemPriority(score: number | null | undefined, tier: string): string | null {
+  if (score == null) return null;
+  const level = score >= 0.7 ? "High" : score >= 0.4 ? "Medium" : "Low";
+  return tier === "owner" ? `${level} · needs you` : level;
+}
+
+/** An in-progress item older than this reads as abandoned, not live. */
+export const STALE_AFTER_DAYS = 14;
+
+export function isStale(since: string | null, nowMs: number): boolean {
+  if (!since) return false;
+  return nowMs - new Date(since).getTime() > STALE_AFTER_DAYS * 86_400_000;
+}
+
+/** How long a size means, in the words an owner uses. */
+export const EFFORT_LABEL: Record<string, string> = {
+  xs: "under an hour",
+  s: "a few hours",
+  m: "about a day",
+  l: "2-3 days",
+  xl: "a week or more",
+};
 
 function idleOf(
   lane: Lane,
@@ -264,12 +333,13 @@ export async function loadLaneBoard(db: Sql, tenantId: string): Promise<ProjectL
         FROM tenant_projects WHERE tenant_id = ${tenantId} ORDER BY 1
       ` as Promise<Array<{ name: string }>>,
       db`
-        SELECT project, category, owner_role, title, status, updated_at
+        SELECT project, category, owner_role, owner_display_name, estimated_effort,
+               sprint_number, title, status, updated_at
         FROM tasks
         WHERE tenant_id = ${tenantId} AND status IN ('in_progress', 'queued')
       ` as Promise<Array<Omit<LaneTask, "updated_at"> & { updated_at: unknown }>>,
       db`
-        SELECT project, kind, source, title, state, tier
+        SELECT project, kind, source, title, state, tier, score
         FROM initiative_items
         WHERE tenant_id = ${tenantId} AND state IN ('proposed', 'started')
       ` as Promise<LaneItem[]>,

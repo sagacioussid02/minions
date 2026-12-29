@@ -107,7 +107,7 @@ export function parseSetupInput(raw: unknown): SetupInput | null {
 
 /** What the card should ask for, from what is recorded. */
 export function setupNeeds(row: SetupRow): { chooseStage: boolean; needsBrief: boolean; pending: boolean } {
-  const pending = row.stage === null; // the crew has not looked at the repo yet
+  const pending = row.stage === null; // analysis and stage classification are separate
   const chooseStage = row.stage === "unknown";
   const needsBrief = row.stage === "fresh" && !row.brief.goal.trim() && !row.brief.poc_means.trim();
   return { chooseStage, needsBrief, pending };
@@ -143,10 +143,12 @@ export async function loadLaunchSetup(db: Sql, tenantId: string): Promise<SetupR
     }[];
     if (rows.length === 0) return [];
     const approved = (await db`
-      SELECT project, COUNT(*)::int AS n
+      SELECT project, COUNT(DISTINCT sprint_number)::int AS n
       FROM decisions
       WHERE tenant_id = ${tenantId} AND status IN ('approved', 'executed')
         AND sprint_number IS NOT NULL
+        AND type <> 'dossier_merge'
+        AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
       GROUP BY project
     `) as { project: string; n: number }[];
     const byName = new Map(approved.map((a) => [a.project, a.n]));

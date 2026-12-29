@@ -18,7 +18,7 @@ never overwrite the newer run's state.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 from minions.jobs.models import STALE_AFTER, Job, JobKind
@@ -60,8 +60,19 @@ class JobStore(Protocol):
         """running → succeeded, with an optional short ``outcome`` note (A2)."""
         ...
 
-    def fail(self, job_id: UUID, error: str, *, now: datetime, worker_id: str | None = None) -> Job:
+    def fail(
+        self,
+        job_id: UUID,
+        error: str,
+        *,
+        now: datetime,
+        worker_id: str | None = None,
+        final: bool = False,
+    ) -> Job:
         """Record a failed attempt. Retries after the backoff, or ends ``dead``.
+
+        ``final`` ends the job ``dead`` now: for a failure a retry cannot change
+        (a guardrail block), where retrying only hides it behind a later skip.
 
         ``error`` is redacted and truncated before it is stored (A9).
         """
@@ -71,6 +82,12 @@ class JobStore(Protocol):
         self, job_id: UUID, run_at: datetime, *, reason: str, worker_id: str | None = None
     ) -> None:
         """running → pending at ``run_at``, refunding the attempt (A5)."""
+        ...
+
+    def reschedule_untouched(
+        self, expected: Job, run_at: datetime, *, payload_updates: dict[str, Any] | None = None
+    ) -> bool:
+        """Move only the same unclaimed, untouched pending job snapshot."""
         ...
 
     def reschedule(self, job_id: UUID, run_at: datetime) -> None:

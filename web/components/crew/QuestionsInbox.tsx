@@ -3,6 +3,10 @@
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isWaitingQuestion } from "@/lib/decisions-inbox";
+import { formatLocalDate } from "@/lib/time-format";
+import { askerOf } from "@/lib/question-asker";
+import { kickoffProjectOf } from "@/lib/kickoff-question";
 import { type Question } from "@/lib/schemas";
 
 async function fetchQuestions(): Promise<{ questions: Question[] }> {
@@ -17,7 +21,12 @@ async function fetchQuestions(): Promise<{ questions: Question[] }> {
  */
 export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = {}) {
   const q = useQuery({ queryKey: ["questions"], queryFn: fetchQuestions, refetchInterval: 15000 });
-  const open = q.data?.questions ?? [];
+  // /api/questions also carries recently settled rows (answering one
+  // reopens it); only the waiting set counts as "waiting on you" — the
+  // same WAITING_QUESTION_STATUSES Home and Decisions use.
+  const all = q.data?.questions ?? [];
+  const open = all.filter(isWaitingQuestion);
+  const settled = all.filter((item) => !isWaitingQuestion(item));
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
@@ -52,6 +61,20 @@ export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = 
           </li>
         ))}
       </ul>
+      {settled.length > 0 && (
+        <>
+          <h3 className="mb-3 mt-5 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
+            Recently settled — answering reopens
+          </h3>
+          <ul className="flex flex-col gap-4">
+            {settled.map((item) => (
+              <li key={item.id}>
+                <AnswerForm q={item} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </section>
   );
 }
@@ -75,6 +98,19 @@ export function AnswerForm({ q }: { q: Question }) {
       void qc.invalidateQueries({ queryKey: ["work-requests"] });
     },
   });
+  const kickoffProject = q.status === "decided" || q.status === "dropped" ? null : kickoffProjectOf(q);
+  const kickoff = useMutation({
+    mutationFn: async () => {
+      const r = await fetch("/api/questions/kickoff", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question_id: q.id }),
+      });
+      const j = (await r.json().catch(() => ({}))) as { error?: string };
+      if (!r.ok) throw new Error(j.error ?? `failed (${r.status})`);
+    },
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["questions"] }),
+  });
   return (
     <form
       className="flex flex-col gap-2"
@@ -83,17 +119,42 @@ export function AnswerForm({ q }: { q: Question }) {
         if (answer.trim()) send.mutate();
       }}
     >
-      <div className="text-xs text-[var(--text-muted)]">
-        {q.project} · {q.asker_role.replace(/_/g, " ")}
-      </div>
+      <AskerLine q={q} />
       {/* Question text can originate from the crew/LLM: rendered as text only. */}
       <p className="whitespace-pre-wrap text-sm">{q.question}</p>
+      {q.why && <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">Why: {q.why}</p>}
+      {q.default_answer && (
+        <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
+          If you don&apos;t answer: {q.default_answer}
+        </p>
+      )}
       {questionClock(q) && <p className="text-xs text-[var(--text-muted)]">{questionClock(q)}</p>}
       <QuestionMeta q={q} />
       {q.recommendation && q.status !== "decided" && (
         <p className="whitespace-pre-wrap text-xs text-[var(--text-muted)]">
           CTO&apos;s recommendation: {q.recommendation}
         </p>
+      )}
+      {kickoffProject && (
+        <div className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={() => kickoff.mutate()}
+            disabled={kickoff.isPending || send.isPending}
+            className="self-start rounded-md border border-[var(--accent)] bg-[var(--accent)]/10 px-3 py-1.5 text-xs uppercase tracking-wider disabled:opacity-40"
+          >
+            {kickoff.isPending ? "Starting…" : "Approve & run kickoff"}
+          </button>
+          <p className="text-[11px] text-[var(--text-muted)]">
+            Runs it for you, no CLI needed. The crew drafts the charter (a few cents of model
+            use) and it waits for your approval before anything is built.
+          </p>
+          {kickoff.isError && (
+            <p role="alert" className="text-xs text-red-400">
+              {(kickoff.error as Error).message}
+            </p>
+          )}
+        </div>
       )}
       <div className="flex gap-2">
         <input
@@ -120,6 +181,27 @@ export function AnswerForm({ q }: { q: Question }) {
   );
 }
 
+/** Who is asking: a named crew member with role and team, or the system process. */
+export function AskerLine({ q }: { q: Question }) {
+  const asker = askerOf(q.asker_role, q.asker_display_name);
+  return (
+    <div className="text-xs text-[var(--text-muted)]">
+      {q.project} ·{" "}
+      {asker.kind === "crew" ? (
+        <>
+          {asker.name && <span className="font-medium text-[var(--text-primary)]">{asker.name}</span>}
+          {asker.name ? " · " : ""}
+          {asker.title}, {asker.team} asks
+        </>
+      ) : (
+        <>
+          <span className="font-medium text-[var(--text-primary)]">Raised by the system</span> · {asker.process}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** What happens if the owner stays silent (question-deadlines D1). Null before the PO asks. */
 export function questionClock(q: Question, now: Date = new Date()): string | null {
   if (q.status === "decided") {
@@ -131,8 +213,13 @@ export function questionClock(q: Question, now: Date = new Date()): string | nul
   }
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
-  const day = at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const day = formatLocalDate(at, { weekday: true });
   const late = at.getTime() <= now.getTime();
+  if (q.direction_id) {
+    return late
+      ? "The crew is going ahead on its default; it is listed as an assumption in the direction."
+      : `On ${day} the crew goes ahead on its default unless you answer.`;
+  }
   if (q.authority === "owner") {
     return late
       ? "High risk: past its deadline, it is dropped on the next sweep unless you answer."

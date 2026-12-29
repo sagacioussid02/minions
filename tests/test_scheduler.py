@@ -17,6 +17,9 @@ from minions.jobs import Job, JobKind, JobStatus, ritual_key
 from minions.jobs.fake import FakeJobStore
 from minions.models.manifest import Manifest
 from minions.scheduled.scheduler import (
+    ANALYSIS_WAITING_REASON,
+    MIN_PLANNING_CADENCE_HOURS,
+    MIN_RITUAL_CADENCE_HOURS,
     SCHEDULER_SOURCE,
     ProjectInput,
     SchedulerInputs,
@@ -97,14 +100,26 @@ def test_cadence_bounds_are_inclusive(hours: int) -> None:
     ("raw", "expected"),
     [
         ({}, 168),
+        # Planning is work: it follows the manifest cadence down to 1h.
+        # Scrum is a ritual: beta design rule 5 keeps its daily floor
+        # (minionsy had 1 and ran 168 scrums a week).
         ({"planning_cadence_hours": 1}, 1),
+        ({"planning_cadence_hours": 2}, 2),
+        ({"scrum_cadence_hours": 1}, 24),
+        ({"planning_cadence_hours": 30}, 30),
         ({"planning_cadence_hours": 0}, 168),
         ({"planning_cadence_hours": "abc"}, 168),
         ({"planning_cadence_hours": 9999}, 168),
     ],
 )
 def test_the_loader_falls_back_on_bad_stored_values(raw: dict[str, Any], expected: int) -> None:
-    assert cadence_hours(raw, "planning_cadence_hours") == expected
+    name = next(iter(raw), "planning_cadence_hours")
+    # Mirror the load_scheduler_inputs call sites: planning gets the 1h
+    # floor, scrum keeps the ritual floor.
+    floor = (
+        MIN_PLANNING_CADENCE_HOURS if name == "planning_cadence_hours" else MIN_RITUAL_CADENCE_HOURS
+    )
+    assert cadence_hours(raw, name, floor=floor) == expected
 
 
 # ---- recurrence ------------------------------------------------------------
@@ -121,6 +136,50 @@ def test_first_occurrence_is_due_one_interval_after_creation() -> None:
     assert planning.payload == {"source": SCHEDULER_SOURCE}
     (scrum,) = _active(store, JobKind.SCRUM)
     assert scrum.run_at == created + timedelta(hours=168)
+
+
+def _project_from_manifest(
+    *, planning: int | None = None, scrum: int | None = None
+) -> ProjectInput:
+    """A project as load_scheduler_inputs builds it from a stored manifest."""
+    raw: dict[str, Any] = {}
+    if planning is not None:
+        raw["planning_cadence_hours"] = planning
+    if scrum is not None:
+        raw["scrum_cadence_hours"] = scrum
+    return _project(
+        planning_cadence_hours=cadence_hours(
+            raw, "planning_cadence_hours", floor=MIN_PLANNING_CADENCE_HOURS
+        ),
+        scrum_cadence_hours=cadence_hours(raw, "scrum_cadence_hours"),
+    )
+
+
+@pytest.mark.parametrize(("manifest_hours", "expected_hours"), [(168, 168), (1, 1), (2, 2)])
+def test_next_planning_follows_the_manifest_planning_cadence(
+    manifest_hours: int, expected_hours: int
+) -> None:
+    """Dot's #686 proof: a completed planning job recurs after the manifest
+    planning cadence, not after a floored 24h."""
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
+    _finish(store, JobKind.WEEKLY_PLANNING, NOW)
+
+    materialize_jobs(store, _inputs(_project_from_manifest(planning=manifest_hours)), NOW)
+
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == NOW + timedelta(hours=expected_hours)
+
+
+def test_next_scrum_keeps_the_daily_floor_below_a_daily_manifest_cadence() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.SCRUM, run_at=NOW))
+    _finish(store, JobKind.SCRUM, NOW)
+
+    materialize_jobs(store, _inputs(_project_from_manifest(scrum=1)), NOW)
+
+    (scrum,) = _active(store, JobKind.SCRUM)
+    assert scrum.run_at == NOW + timedelta(hours=24)
 
 
 def test_hourly_cadence_is_stable_across_repeated_calls() -> None:
@@ -236,6 +295,63 @@ def test_after_approval_the_next_planning_is_one_interval_later() -> None:
 
     (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
     assert planning.run_at == approved + H
+
+
+# ---- first planning follows analysis, not the dossier decision (#541) -------
+
+
+def test_first_planning_waits_on_active_initial_analysis() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(store, _inputs(_project()), NOW)
+    assert _active(store, JobKind.WEEKLY_PLANNING) == []
+    assert [o.reason for o in report.outcomes if o.action == "blocked"] == [ANALYSIS_WAITING_REASON]
+    assert len(_active(store, JobKind.SCRUM)) == 1
+
+
+def test_analysis_refresh_does_not_change_established_cadence() -> None:
+    store = FakeJobStore()
+    planned = NOW - timedelta(minutes=30)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=planned))
+    _finish(store, JobKind.WEEKLY_PLANNING, planned)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW))
+    report = materialize_jobs(
+        store, _inputs(_project(ever_proposed=True, planning_cadence_hours=1)), NOW
+    )
+    (planning,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert planning.run_at == planned + H
+    assert not [o for o in report.outcomes if o.action == "blocked"]
+
+
+def test_first_planning_does_not_bypass_retry_backoff() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    planned = store.enqueue(
+        Job(
+            tenant_id=A,
+            project="p",
+            kind=JobKind.WEEKLY_PLANNING,
+            run_at=NOW,
+            payload={"source": SCHEDULER_SOURCE},
+        )
+    )
+    assert store.claim_due(worker_id="w", now=NOW)[0].id == planned.id
+    retry = store.fail(planned.id, "transient provider failure", now=NOW, worker_id="w")
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.id == retry.id and active.run_at == retry.run_at > NOW
+
+
+def test_first_planning_no_proposal_uses_cadence_after_attempt() -> None:
+    store = FakeJobStore()
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.DOSSIER_ANALYSIS, run_at=NOW - H))
+    _finish(store, JobKind.DOSSIER_ANALYSIS, NOW - H)
+    store.enqueue(Job(tenant_id=A, project="p", kind=JobKind.WEEKLY_PLANNING, run_at=NOW))
+    _finish(store, JobKind.WEEKLY_PLANNING, NOW)
+    materialize_jobs(store, _inputs(_project()), NOW)
+    (active,) = _active(store, JobKind.WEEKLY_PLANNING)
+    assert active.run_at == NOW + timedelta(days=7)
 
 
 # ---- onboarding (A12) ----------------------------------------------------------
@@ -359,3 +475,68 @@ def test_pr_review_is_materialized_with_pr_sync_and_never_without_open_prs() -> 
     store2 = FakeJobStore()
     materialize_jobs(store2, _inputs(tenants=[TenantInput(tenant_id=B)]), NOW)
     assert _active(store2, JobKind.PR_REVIEW, None) == []
+
+
+# ---- #389: a pending proposal gets a periodic re-check ---------------------------
+
+
+def test_a_pending_proposal_schedules_a_proposal_check() -> None:
+    from minions.jobs.fake import FakeJobStore
+    from minions.scheduled.scheduler import (
+        ProjectInput,
+        SchedulerInputs,
+        TenantInput,
+        materialize_jobs,
+    )
+
+    tid = UUID(int=7)
+    now = datetime(2026, 12, 17, tzinfo=UTC)
+
+    def kinds(pending: int | None) -> list[str]:
+        store = FakeJobStore()
+        inputs = SchedulerInputs(
+            projects=[
+                ProjectInput(
+                    tenant_id=tid, project="p", created_at=now, pending_proposal_sprint=pending
+                )
+            ],
+            tenants=[TenantInput(tenant_id=tid)],
+        )
+        materialize_jobs(store, inputs, now)
+        return sorted(j.kind.value for j in store.all())
+
+    assert "proposal_check" in kinds(3)
+    assert "proposal_check" not in kinds(None)
+
+
+# ---- project-direction A2: "what changed" is rewritten after new merges --------
+
+
+def test_a_merge_newer_than_the_summary_queues_one_rewrite() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H, summary_through_at=NOW - 5 * H)
+    materialize_jobs(store, _inputs(p), NOW)
+    materialize_jobs(store, _inputs(p), NOW)  # idempotent: a burst still makes one job
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW
+
+
+def test_no_rewrite_when_the_summary_covers_the_newest_merge_or_nothing_merged() -> None:
+    store = FakeJobStore()
+    materialize_jobs(
+        store, _inputs(_project(newest_merge_at=NOW - H, summary_through_at=NOW - H)), NOW
+    )
+    materialize_jobs(store, _inputs(_project(project="q")), NOW)
+    assert not [j for j in store.all() if j.kind == JobKind.PROGRESS_SUMMARY]
+
+
+def test_rewrites_are_at_most_every_six_hours() -> None:
+    store = FakeJobStore()
+    p = _project(newest_merge_at=NOW - H)
+    materialize_jobs(store, _inputs(p), NOW)
+    _finish(store, JobKind.PROGRESS_SUMMARY, NOW)
+    later = NOW + H
+    newer = _project(newest_merge_at=later, summary_through_at=NOW - H)
+    materialize_jobs(store, _inputs(newer), later)
+    (job,) = _active(store, JobKind.PROGRESS_SUMMARY)
+    assert job.run_at == NOW + 6 * H

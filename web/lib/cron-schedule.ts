@@ -24,6 +24,7 @@
  * combine restrictive DOM and DOW.
  */
 
+import { formatLocalTime } from "./time-format";
 import ritualSchedules from "../../src/minions/scheduled/ritual_schedules.json";
 import workflowSchedules from "../../src/minions/scheduled/workflow_schedules.json";
 
@@ -168,8 +169,10 @@ export function formatTimeUntil(target: Date, from: Date = new Date()): string {
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/** "21:15 UTC (in 2h 14m)", or "Wed 14:00 UTC (in 3d …)" past a day — the
- * format embedded in tooltips and footers. */
+/** "2:15 PM MST (in 2h 14m)", or "Wed 2:15 PM MST (in 3d …)" past a day —
+ * the format embedded in tooltips and footers. Local time via the shared
+ * formatter (lib/time-format): the zone abbreviation travels with the
+ * time, so the string means the same thing wherever it was rendered. */
 export function describeNextRun(expr: string, from: Date = new Date()): string {
   const next = nextCronTick(expr, from);
   if (!next) return "schedule unknown";
@@ -178,14 +181,12 @@ export function describeNextRun(expr: string, from: Date = new Date()): string {
 
 /** Same format for a known time, e.g. a queued job's run_at. */
 export function describeTime(next: Date, from: Date = new Date()): string {
-  const hh = String(next.getUTCHours()).padStart(2, "0");
-  const mm = String(next.getUTCMinutes()).padStart(2, "0");
-  // A bare "14:00" is ambiguous once the run is more than a day out.
+  // A bare time is ambiguous once the run is more than a day out.
   const day =
     next.getTime() - from.getTime() >= 24 * 60 * 60 * 1000
-      ? `${WEEKDAYS[next.getUTCDay()]} `
+      ? `${WEEKDAYS[next.getDay()]} `
       : "";
-  return `${day}${hh}:${mm} UTC (${formatTimeUntil(next, from)})`;
+  return `${day}${formatLocalTime(next)} (${formatTimeUntil(next, from)})`;
 }
 
 /**

@@ -113,7 +113,7 @@ function StatusBadge({ j }: { j: JobRow }) {
   );
 }
 
-function JobLine({ j, now }: { j: JobRow; now: Date }) {
+function JobLine({ j, now, blocked }: { j: JobRow; now: Date; blocked?: string }) {
   const note = jobNote(j);
   const when = relative(j, now);
   return (
@@ -128,8 +128,8 @@ function JobLine({ j, now }: { j: JobRow; now: Date }) {
         <span className="font-medium text-[var(--text-primary)]">{KIND_LABEL[j.kind] ?? j.kind}</span>
         {j.project && <span className="text-[var(--text-muted)]">{j.project}</span>}
         <RecoveredNote j={j} now={now} />
-        <span className="ml-auto text-[var(--text-muted)]" title={when.iso}>
-          {j.status === "dead" ? `failed ${when.text}` : when.text}
+        <span className="ml-auto text-[var(--text-muted)]" title={blocked ? undefined : when.iso}>
+          {blocked ?? (j.status === "dead" ? `failed ${when.text}` : when.text)}
         </span>
         <span className="text-[var(--text-muted)]">
           try {j.attempts}/{j.max_attempts}
@@ -150,8 +150,8 @@ function JobLine({ j, now }: { j: JobRow; now: Date }) {
   );
 }
 
-function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
-  if (g.count === 1) return <JobLine j={g.latest} now={now} />;
+function JobGroupLine({ g, now, blocked }: { g: JobGroup; now: Date; blocked?: string }) {
+  if (g.count === 1) return <JobLine j={g.latest} now={now} blocked={blocked} />;
   const when = relative(g.latest, now);
   const note = jobNote(g.latest);
   return (
@@ -216,11 +216,27 @@ function JobGroupLine({ g, now }: { g: JobGroup; now: Date }) {
  * job succeeds — a failure is never only in SQL. Once it has, the failure
  * stays listed as "Failed · recovered" with when it succeeded since, and
  * leaves the Failed count (#266).
+ *
+ * The list is all active jobs plus recent history (including pinned dead
+ * jobs); the header counts are the whole queue's, from jobQueueCounts, when the caller
+ * provides them (RCA-2 R6) — counting the window labelled window counts
+ * as totals, and they flapped between loads.
  */
-export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Date }) {
+export function JobsPanel({
+  jobs, now = new Date(), planningWait = {}, counts: queueCounts,
+}: {
+  jobs: JobRow[];
+  now?: Date;
+  planningWait?: Record<string, string>;
+  counts?: Record<string, number>;
+}) {
   const [filter, setFilter] = useState("all");
-  const counts = jobStatusCounts(jobs);
-  const upcoming = nextRun(jobs);
+  const counts = queueCounts ?? jobStatusCounts(jobs);
+  const blocked = (j: JobRow) =>
+    j.kind === "weekly_planning" && j.status === "pending" && j.project
+      ? planningWait[j.project]
+      : undefined;
+  const upcoming = nextRun(jobs.filter((j) => !blocked(j)));
   const showBanner = upcoming !== null && (filter === "all" || statusKey(upcoming) === filter);
   // The banner surfaces the next run at the top; its row stays in the
   // list too — a retrying next run carries an error that must remain
@@ -232,6 +248,9 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
     <section id="jobs" aria-label="Jobs" className="flex scroll-mt-16 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-xs uppercase tracking-wider text-[var(--text-muted)]">Jobs</h2>
+        {/* RCA-2 R6: the list below is active jobs plus recent history; the counts in
+            the filter header are the whole queue's. Say which is which. */}
+        <span className="text-[10px] text-[var(--text-muted)]">active + recent history</span>
         <div className="ml-auto flex flex-wrap gap-1" role="group" aria-label="Filter jobs by status">
           {FILTERS.filter((f) => f.key === "all" || (counts[f.key] ?? 0) > 0).map((f) => (
             <button
@@ -264,11 +283,15 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
             </div>
           )}
           {groups.length === 0 ? (
-            <p className="text-sm text-[var(--text-muted)]">No jobs with this status.</p>
+            <p className="text-sm text-[var(--text-muted)]">
+              {(counts[filter] ?? 0) > 0
+                ? "No jobs with this status in the visible history."
+                : "No jobs with this status."}
+            </p>
           ) : (
             <ul className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
               {groups.map((g) => (
-                <JobGroupLine key={g.key} g={g} now={now} />
+                <JobGroupLine key={g.key} g={g} now={now} blocked={blocked(g.latest)} />
               ))}
             </ul>
           )}
@@ -277,3 +300,4 @@ export function JobsPanel({ jobs, now = new Date() }: { jobs: JobRow[]; now?: Da
     </section>
   );
 }
+

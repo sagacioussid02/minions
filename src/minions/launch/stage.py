@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from minions.onboarding.testfiles import is_test_path
+
 Stage = Literal["fresh", "poc_ready", "unknown"]
 
 POC_READY_AT = 4
@@ -149,11 +151,7 @@ def collect_stage_facts(
         if pkg.exists() and re.search(r'"(start|dev)"\s*:', _read(pkg)):
             entry, entry_detail = True, "package.json start/dev script"
 
-    tests = any(
-        r.startswith(("tests/", "test/")) or "/__tests__/" in r or "/tests/" in r
-        or Path(r).name.startswith("test_") or ".test." in r or ".spec." in r
-        for r in rels
-    )  # fmt: skip
+    tests = any(is_test_path(r) for r in rels)
     ci = has_ci if has_ci is not None else any(
         r.startswith((".github/workflows/", ".circleci/")) or r in (".gitlab-ci.yml", "Jenkinsfile")
         for r in rels

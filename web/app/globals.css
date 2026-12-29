@@ -1,42 +1,66 @@
 @import "tailwindcss";
 
 /*
- * Operator console palette — Apple-polished dark mode.
+ * Operator console palette — the Lively Home warm theme (#347 Phase 4).
  *
- *  --bg-canvas      : page background (deep slate, near-black)
+ * Ported from the approved Lively Home mock: warm cream canvas, ink-brown
+ * text, terracotta accent. The variable NAMES are the ones components have
+ * always used (--bg-canvas, --bg-surface, --line, --text-primary, --accent,
+ * --surface-0/1/2, --state-*); Phase 4 changes their values, and adds the
+ * mock's own tokens (--bg2, --amber, --teal, --violet, --green, --red,
+ * --gold, --rose + tint backgrounds, --shadow, --radius) alongside.
+ *
+ *  --bg-canvas      : page background (warm cream)
  *  --bg-surface     : cards / panels
  *  --bg-elevated    : modals + sidebar
  *  --line           : 1px borders
  *  --text-primary   : main copy
  *  --text-muted     : secondary copy
- *  --accent         : single accent (cyan) — matches existing Streamlit dashboard
+ *  --accent         : single accent (terracotta)
  *  --project-{1..5} : per-project hues for chips, color tints, dots
  *  --role-*         : role-tier colors for icons + handoff particles
  *  --state-*        : status colors (success/warn/danger/idle)
  */
 
 :root {
-  --bg-canvas: #eaf1fb;
-  --bg-surface: #f8fbff;
-  --bg-elevated: #ffffff;
+  --bg-canvas: #fdf8f1;
+  --bg2: #f7ede0;
+  --bg-surface: #fffdf9;
+  --bg-elevated: #fffdf9;
+  --bg-hover: #f7ede0;
 
   /*
-   * Surface ramp used by cards, panels and the agent-chat drawer. These were
-   * previously referenced (var(--surface-0/1/2)) but never defined, so every
-   * card and the chat input rendered transparent over the page gradient —
-   * which made the roster background muddy and the chat textarea unreadable.
+   * Surface ramp used by cards, panels and the agent-chat drawer.
    *   --surface-0 : opaque panel / drawer (chat aside, modals)
    *   --surface-1 : cards + inputs (sits above the canvas)
    *   --surface-2 : nested rows / hover (sits above surface-1)
    */
-  --surface-0: #ffffff;
-  --surface-1: #f4f8ff;
-  --surface-2: #e3ecf9;
+  --surface-0: #fffdf9;
+  --surface-1: #fff6ea;
+  --surface-2: #f7ede0;
 
-  --line: #cbd7e6;
-  --text-primary: #172033;
-  --text-muted: #64748b;
-  --accent: #0ea5e9; /* sky-500 */
+  --line: #e8dcc8;
+  --line-strong: #dccdb2;
+  --text-primary: #211a12;
+  --text-muted: #5c5142;
+  --text-faint: #8a7d68;
+  --accent: #c2410c; /* terracotta */
+  --accent-strong: #9a3412;
+
+  /* The mock's semantic hues + their tint backgrounds. */
+  --amber: #b45309;
+  --amber-bg: #fef3c7;
+  --red: #b91c1c;
+  --red-bg: #fee2e2;
+  --green: #15803d;
+  --green-bg: #dcfce7;
+  --violet: #6d28d9;
+  --teal: #0f766e;
+  --rose: #be185d;
+  --gold: #a16207;
+
+  --shadow: 0 1px 2px rgba(60, 40, 10, 0.06), 0 8px 24px rgba(60, 40, 10, 0.06);
+  --radius: 16px;
 
   --project-1: #14b8a6; /* teal-500 */
   --project-2: #f43f5e; /* rose-500 */
@@ -49,10 +73,11 @@
   --role-audit: #f59e0b; /* amber-500 */
   --role-specialist: #65a30d; /* lime-600 */
 
-  --state-success: #34d399;
-  --state-warn: #fbbf24;
-  --state-danger: #f87171;
-  --state-idle: #475569;
+  --state-success: #15803d;
+  --state-warn: #b45309;
+  --state-warning: #b45309;
+  --state-danger: #b91c1c;
+  --state-idle: #8a7d68;
 }
 
 @theme inline {
@@ -65,7 +90,14 @@
   --color-surface-1: var(--surface-1);
   --color-surface-2: var(--surface-2);
   --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
   --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-faint: var(--text-faint);
+  --color-amber-warm: var(--amber);
+  --color-teal-warm: var(--teal);
+  --color-violet-warm: var(--violet);
+  --color-gold: var(--gold);
 
   --color-project-1: var(--project-1);
   --color-project-2: var(--project-2);
@@ -90,13 +122,54 @@
 html,
 body {
   background:
-    radial-gradient(circle at 20% 10%, rgb(14 165 233 / 0.16), transparent 26rem),
-    radial-gradient(circle at 85% 0%, rgb(139 92 246 / 0.14), transparent 24rem),
+    radial-gradient(circle at 20% 10%, rgb(245 158 11 / 0.1), transparent 26rem),
+    radial-gradient(circle at 85% 0%, rgb(194 65 12 / 0.08), transparent 24rem),
     var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-geist-sans), Inter, system-ui, -apple-system, sans-serif;
   font-feature-settings: "ss01", "cv11";
   text-rendering: optimizeLegibility;
+}
+
+/*
+ * Lively Home typography (#347 Phase 4), scoped to the HQ console via the
+ * wrapper app/hq/layout.tsx renders: Georgia/Iowan serif for body copy and
+ * headings, the system sans for UI chrome (header, nav, buttons, form
+ * controls), ui-monospace for timers/countdowns/code. Pages outside /hq
+ * (onboarding, demo, admin) keep the sans body they have always had.
+ */
+.hq-scope {
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif;
+}
+
+.hq-scope :is(header, nav, button, input, select, textarea, [role="button"]) {
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+}
+
+/* Sans for small UI labels inside serif territory (stage heads, tags, pills). */
+.chrome-sans {
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+}
+
+/* The mock's eyebrow: 12px/700 sans, uppercase, letterspaced, accent ink. */
+.eyebrow {
+  font-family: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+
+/* Live dot on the pipeline / next-planning surfaces. Reduced motion below
+   stills it, per the mock's a11y contract. */
+@keyframes minions-live-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.live-dot {
+  animation: minions-live-dot 1.6s ease-in-out infinite;
 }
 
 /* Subtle breathing pulse for idle agent cards. Respects reduced motion. */
@@ -298,18 +371,18 @@ input[type="range"].slider::-moz-range-thumb {
 @keyframes minions-agent-spotlight {
   0%, 100% {
     transform: translateY(0) scale(1);
-    box-shadow: 0 0 0 0 rgb(14 165 233 / 0);
+    box-shadow: 0 0 0 0 rgb(194 65 12 / 0);
   }
   50% {
     transform: translateY(-4px) scale(1.025);
-    box-shadow: 0 16px 36px rgb(14 165 233 / 0.24);
+    box-shadow: 0 16px 36px rgb(194 65 12 / 0.22);
   }
 }
 
 .agent-spotlight {
   border-color: var(--accent) !important;
   background:
-    radial-gradient(circle at 50% 0%, rgb(14 165 233 / 0.18), transparent 55%),
+    radial-gradient(circle at 50% 0%, rgb(194 65 12 / 0.14), transparent 55%),
     var(--bg-elevated);
   animation: minions-agent-spotlight 1.4s ease-in-out infinite;
   opacity: 1 !important;
@@ -323,7 +396,8 @@ input[type="range"].slider::-moz-range-thumb {
   .ambient-dot,
   .row-in,
   .avatar-portrait,
-  .agent-spotlight {
+  .agent-spotlight,
+  .live-dot {
     animation: none !important;
   }
 }

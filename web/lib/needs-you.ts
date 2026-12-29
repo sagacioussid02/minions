@@ -4,8 +4,10 @@
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
+import { formatLocalDate } from "./time-format";
 import { loadPlatformNotes, type PlatformNote } from "./incidents";
 import type { ActivityEvent } from "./schemas";
+import { FAILURE_EVENT_KINDS } from "./failure-events";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -22,6 +24,12 @@ export type NeedsYou = {
   pending: PendingApproval[];
   pendingTotal: number;
   latestFailure: ActivityEvent | null;
+  /**
+   * #410: failed-owner-email events in the window that the latest-failure rule
+   * leaves out because the proposal has since been decided. Counted so the
+   * tile can say they happened instead of reading "No failures".
+   */
+  settledFailures?: number;
   nextRun: NextRun;
   /** Platform incidents touching this tenant's projects (self-healing-ops D8). */
   platform: PlatformNote[];
@@ -45,7 +53,7 @@ export type EmailFailing = {
  * outlives the failure window must not go quiet.
  */
 export function emailFailingLine(e: EmailFailing): string {
-  const when = new Date(e.at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const when = formatLocalDate(e.at);
   return (
     `Emails aren't reaching you: the email about “${e.summary}” (${when}) failed to send. ` +
     "Proposals and questions still wait for you here, on Decisions."
@@ -67,19 +75,25 @@ export type QuestionsWaiting = {
   /** High-risk ones only the owner can decide, and when the next is dropped. */
   highRisk: number;
   nextDrop: string | null;
+  /**
+   * Crew-approved, green PRs waiting for the owner to merge (beta design
+   * rule 4). Counted apart: they have no deadline and are never dropped, so
+   * they are not "high-risk questions".
+   */
+  readyToMerge?: number;
 };
 
-const NO_QUESTIONS: QuestionsWaiting = { total: 0, nextDecide: null, highRisk: 0, nextDrop: null };
+const NO_QUESTIONS: QuestionsWaiting = {
+  total: 0,
+  nextDecide: null,
+  highRisk: 0,
+  nextDrop: null,
+  readyToMerge: 0,
+};
 
-// Events that mean something went wrong and may need the owner.
-export const FAILURE_EVENTS = [
-  "job_dead",
-  "job_retrying",
-  "crew_failed",
-  "notification_failed",
-  "llm_fallback",
-  "ritual_missed",
-] as const;
+// Events that mean something went wrong and may need the owner: the one
+// definition every HQ surface shares (first-user test M3, lib/failure-events.ts).
+export const FAILURE_EVENTS = FAILURE_EVENT_KINDS;
 
 const KIND_LABEL: Record<string, string> = {
   weekly_planning: "Sprint planning",
@@ -112,6 +126,21 @@ export async function loadNeedsYou(
     WHERE al.tenant_id = ${tenantId}::uuid
       AND al.event = ANY(${FAILURE_EVENTS as unknown as string[]})
       AND al.ts > NOW() - INTERVAL '48 hours'
+      -- #415: a job failure stops being the latest failure once a later job of
+      -- the same kind and project has succeeded (the Jobs panel already treats
+      -- it as recovered); a failure with no kind to match stays.
+      AND NOT (
+        al.event IN ('job_dead', 'job_retrying')
+        AND al.payload->>'kind' IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM jobs s
+          WHERE s.tenant_id = ${tenantId}::uuid
+            AND s.kind = al.payload->>'kind'
+            AND s.project IS NOT DISTINCT FROM al.project
+            AND s.status = 'succeeded'
+            AND s.finished_at > al.ts
+        )
+      )
       -- #312: a proposal's failed email stops being news once the owner has
       -- decided it (they found it in HQ). The email-failing line above the
       -- tiles still says so while sends keep failing.
@@ -128,6 +157,22 @@ export async function loadNeedsYou(
     ORDER BY al.ts DESC
     LIMIT 1
   `) as Array<Omit<ActivityEvent, "id" | "ts"> & { id: number | bigint; ts: Date | string }>;
+
+  const settledRows = (await db`
+    SELECT count(*)::int AS n
+    FROM activity_log al
+    WHERE al.tenant_id = ${tenantId}::uuid
+      AND al.event = 'notification_failed'
+      AND al.ts > NOW() - INTERVAL '48 hours'
+      AND al.decision_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM decisions d
+        WHERE d.tenant_id = ${tenantId}::uuid
+          AND d.id::text = al.decision_id
+          AND d.status <> 'pending'
+      )
+  `.catch(() => [])) as Array<{ n: number }>;
+  const settledFailures = Number(settledRows[0]?.n ?? 0);
 
   let nextRun: NextRun = null;
   if (isFounder) {
@@ -151,19 +196,26 @@ export async function loadNeedsYou(
   const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
 
   const questionRows = (await db`
-    SELECT count(*)::int AS total,
+    SELECT count(*) FILTER (WHERE COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS total,
            min((payload->>'decide_at')::timestamptz)
              FILTER (WHERE COALESCE(payload->>'authority', 'po') <> 'owner') AS next_decide,
-           count(*) FILTER (WHERE payload->>'authority' = 'owner')::int AS high_risk,
+           count(*) FILTER (WHERE payload->>'authority' = 'owner'
+             AND COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS high_risk,
            min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE payload->>'authority' = 'owner') AS next_drop
+             FILTER (WHERE payload->>'authority' = 'owner'
+               AND COALESCE(payload->>'kind', '') <> 'merge_pr') AS next_drop,
+           count(*) FILTER (WHERE payload->>'kind' = 'merge_pr')::int AS ready_to_merge
     FROM questions
     WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
+      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+        AND payload->>'escalated_at' IS NULL
+        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
   `.catch(() => [])) as Array<{
     total: number;
     next_decide: Date | string | null;
     high_risk: number;
     next_drop: Date | string | null;
+    ready_to_merge: number;
   }>;
   const qr = questionRows[0];
   const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
@@ -173,6 +225,7 @@ export async function loadNeedsYou(
         nextDecide: iso(qr.next_decide),
         highRisk: Number(qr.high_risk),
         nextDrop: iso(qr.next_drop),
+        readyToMerge: Number(qr.ready_to_merge ?? 0),
       }
     : NO_QUESTIONS;
 
@@ -207,6 +260,7 @@ export async function loadNeedsYou(
           ts: failure.ts instanceof Date ? failure.ts.toISOString() : String(failure.ts),
         }
       : null,
+    settledFailures,
     nextRun,
     platform,
     questions,
@@ -215,17 +269,17 @@ export async function loadNeedsYou(
 }
 
 function day(isoDate: string): string {
-  return new Date(isoDate).toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
+  return formatLocalDate(isoDate, { weekday: true });
 }
 
 /** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */
 export function questionsLine(q: QuestionsWaiting, now: Date = new Date()): string | null {
-  if (q.total === 0) return null;
-  const parts = [`${q.total} question${q.total === 1 ? "" : "s"}`];
+  const ready = q.readyToMerge ?? 0;
+  if (q.total === 0 && ready === 0) return null;
+  const parts: string[] = [];
+  if (ready > 0) parts.push(`${ready} PR${ready === 1 ? "" : "s"} ready for you to merge`);
+  if (q.total === 0) return parts.join(" · ");
+  parts.push(`${q.total} question${q.total === 1 ? "" : "s"}`);
   if (q.nextDecide) {
     parts.push(
       new Date(q.nextDecide).getTime() <= now.getTime()

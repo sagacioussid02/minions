@@ -5,6 +5,7 @@
  * another sprint's goal.
  */
 import type { SprintCard } from "./schemas";
+import { formatLocalDateTime } from "./time-format";
 
 /** The goal of the highest-numbered sprint among a project's cards. */
 export function latestSprintGoal(
@@ -16,11 +17,11 @@ export function latestSprintGoal(
   return pool.find((card) => card.structured_plan?.goal)?.structured_plan?.goal;
 }
 
-/** "Sprint 2 · proposed 2026-12-04 21:50 UTC": who this proposal is, fixed per decision. */
+/** "Sprint 2 · proposed Dec 4, 2:50 PM MST": who this proposal is, fixed per decision. */
 export function proposalIdentity(
   card: Pick<SprintCard, "sprint_number" | "proposed_at">,
 ): string {
-  const when = card.proposed_at.slice(0, 16).replace("T", " ");
+  const when = formatLocalDateTime(card.proposed_at);
   const sprint = card.sprint_number === null ? "Unnumbered sprint" : `Sprint ${card.sprint_number}`;
-  return `${sprint} · proposed ${when} UTC`;
+  return `${sprint} · proposed ${when}`;
 }

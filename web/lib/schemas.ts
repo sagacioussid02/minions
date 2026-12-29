@@ -129,6 +129,11 @@ export const ActivityEventSchema = z.object({
   run_id: z.string().nullable(),
   error: z.string().nullable(),
   payload: z.record(z.string(), z.unknown()).nullable(),
+  // RCA-2 R4: for job_dead/job_retrying rows, when a later job of the same
+  // kind and project first succeeded (the #415 recovery rule) — the row is
+  // history, not a current failure. Absent on producers that don't compute
+  // it (lib/queries.ts listRecentEvents does).
+  recovered_at: z.string().datetime().nullable().optional(),
 });
 export type ActivityEvent = z.infer<typeof ActivityEventSchema>;
 
@@ -138,8 +143,13 @@ export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
   lifetime_usd: z.number(),
-  week_cap_usd: z.number(),
-  fraction_of_week_cap: z.number(),
+  // RCA-3 S1: spend no per-project line covers, shown as its own
+  // "Unattributed" line so the displayed parts sum to lifetime_usd.
+  unattributed_usd: z.number(),
+  // PR 5 task 5: null = no manifest budget set (honest absence; the
+  // env/hardcoded weekly-cap fallbacks are gone).
+  week_cap_usd: z.number().nullable(),
+  fraction_of_week_cap: z.number().nullable(),
   sandbox_limits: z.array(z.object({
     project: z.string(),
     limit_usd: z.number(),
@@ -155,11 +165,30 @@ export const QuestionSchema = z.object({
   project: z.string(),
   asker_role: z.string(),
   asker_agent_id: z.string(),
+  // project-direction C: the asker's roster name, why they ask, and what the
+  // crew assumes without an answer. Optional: old rows and other readers lack them.
+  asker_display_name: z.string().nullable().optional(),
   target_role: z.string(),
   question: z.string(),
   context: z.string().nullable(),
+  why: z.string().nullable().optional(),
+  default_answer: z.string().nullable().optional(),
+  // project-direction B3: a direction meeting's question; its default becomes
+  // an assumption at the deadline instead of a PO decision.
+  direction_id: z.string().nullable().optional(),
   related_decision_id: z.string().nullable(),
   related_pr_url: z.string().nullable(),
+  // PR 5 task 4: the reference (repo + number) stored on the question,
+  // and the CURRENT live view resolved at read from the owning records
+  // — never a fact copied into the question's payload. When the
+  // reference can't be resolved, related_reference_unavailable says so
+  // explicitly instead of the display falling back to a stale copy.
+  related_pr_repo: z.string().nullable().optional(),
+  related_pr_number: z.number().nullable().optional(),
+  related_pr_state: z.string().nullable().optional(),
+  related_pr_title: z.string().nullable().optional(),
+  related_decision_status: z.string().nullable().optional(),
+  related_reference_unavailable: z.boolean().optional(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
@@ -280,6 +309,9 @@ export type PlanItem = {
   // when the crew proposed it. null = the plan predates the stamp; the UI
   // shows no tag rather than guessing.
   origin: "instruction" | "crew" | null;
+  // Project direction (project-direction B5): the milestone the item serves;
+  // null = off-roadmap, or a plan made before any direction existed.
+  milestone: string | null;
 };
 export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
   z.object({
@@ -301,6 +333,12 @@ export const PlanItemSchema: z.ZodType<PlanItem> = z.lazy(() =>
       .optional()
       .catch(null)
       .transform((v) => v ?? null),
+    milestone: z
+      .string()
+      .nullable()
+      .optional()
+      .catch(null)
+      .transform((v) => (v && v.trim() ? v.trim() : null)),
   }),
 );
 
@@ -315,6 +353,18 @@ export const StructuredSprintPlanSchema = z.object({
   // Meeting minutes from the multi-voice debate (Phase A). Empty list
   // for legacy / fallback paths.
   discussion: z.array(z.string()).optional().default([]),
+  // The direction version the plan was made against; null = none existed,
+  // so "off-roadmap" means nothing for this plan.
+  direction_version: z.number().nullable().optional().catch(null).transform((v) => v ?? null),
+  // ten-sprint-plan D6: where the goal came from (null: the crew wrote it),
+  // and the direction milestone the sprint serves ("" when none).
+  goal_source: z
+    .enum(["owner", "confirmed", "unconfirmed"])
+    .nullable()
+    .optional()
+    .catch(null)
+    .transform((v) => v ?? null),
+  milestone: z.string().optional().catch("").transform((v) => v ?? ""),
 });
 export type StructuredSprintPlan = z.infer<typeof StructuredSprintPlanSchema>;
 
@@ -443,6 +493,20 @@ export const SprintCardSchema = z.object({
   operator_comment_posted: z.boolean(),
   merge_blocked_reason: z.string().nullable(),
   human_handoff_posted_at: z.string().datetime().nullable(),
+  // GitHub's own review state (first-user test B3: the owner's "Request
+  // changes" review was invisible to the board) and since when the PR has
+  // waited on a repair, for the stall line in card-plan.ts.
+  gh_review_state: z.string().nullable().default(null),
+  gh_changes_requested_at: z.string().nullable().default(null),
+  gh_changes_requested_commit: z.string().nullable().default(null),
+  gh_head_sha: z.string().nullable().default(null),
+  gh_review_event_at: z.string().nullable().default(null),
+  last_synced_at: z.string().nullable().default(null),
+  crew_changes_requested_at: z.string().nullable().default(null),
+  repair: z
+    .object({ status: z.enum(["queued", "ran"]), at: z.string() })
+    .nullable()
+    .default(null),
   // Live crew indicator — populated when an `activity_log.crew_started` event
   // for this decision_id has no matching `crew_finished`/`crew_failed` within
   // the last 10 minutes. Tells the operator "this card is being worked on
@@ -621,6 +685,17 @@ export type HeadlineCounters = z.infer<typeof HeadlineCountersSchema>;
 
 // ---------- Site Sentry ----------
 
+// A check's site incident (#532): Site Sentry files crew work when a
+// check fails twice in a row and resolves it when the check passes
+// twice in a row. null when the check has no incident on record.
+export const SiteIncidentSchema = z.object({
+  state: z.enum(["open", "resolved"]),
+  opened_at: z.string(),
+  resolved_at: z.string().nullable(),
+  decision_id: z.string().nullable(),
+});
+export type SiteIncident = z.infer<typeof SiteIncidentSchema>;
+
 export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
   // Display label from the manifest declaration ("Guest auth"); null → path.
@@ -640,6 +715,7 @@ export const SiteHealthCheckSchema = z.object({
   p99_ms_24h: z.number(),
   uptime_24h: z.number(),
   samples_24h: z.number(),
+  incident: SiteIncidentSchema.nullable(),
 });
 export type SiteHealthCheck = z.infer<typeof SiteHealthCheckSchema>;
 

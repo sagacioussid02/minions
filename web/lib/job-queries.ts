@@ -2,9 +2,9 @@
  * HQ reads of the tenant job queue (epic #212, WS5). Contract:
  * openspec/changes/tenant-control-plane/design.md, C7.
  *
- * For tenants, "next planning / next scrum" comes from the queue, never from
- * the cron JSON: the scheduler keeps the next occurrence queued with its real
- * run_at. The founder keeps the JSON-based display (out of v1 scope).
+ * For every tenant, founder included (PR 5 task 3), "next planning /
+ * next scrum" comes from the queue, never from the cron JSON: the
+ * scheduler keeps the next occurrence queued with its real run_at.
  *
  * Every query filters by tenant_id; the web connects as the table owner with
  * no tenant GUC, so RLS doesn't do it for us.
@@ -21,6 +21,8 @@ export type RitualState =
   | { project: string; state: "running"; runAt: string }
   | { project: string; state: "waiting"; sprint: number }
   | { project: string; state: "in_flight"; sprint: number }
+  | { project: string; state: "analysis" }
+  | { project: string; state: "launch_brief" }
   | { project: string; state: "none" };
 
 export type JobRow = {
@@ -84,13 +86,55 @@ export async function tenantRitualStates(
               )
             )
           )
-      ) AS in_flight_sprint
+      ) AS in_flight_sprint,
+      EXISTS (
+        SELECT 1 FROM jobs a
+        WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+          AND a.kind = 'dossier_analysis' AND a.status IN ('pending', 'running')
+      ) AND NOT COALESCE((
+        SELECT COALESCE(a.outcome, '') NOT LIKE 'dossier analysis dry_run:%'
+        FROM jobs a
+        WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+          AND a.kind = 'dossier_analysis' AND a.status IN ('succeeded', 'dead')
+        ORDER BY a.run_at DESC, a.created_at DESC
+        LIMIT 1
+      ), FALSE) AS analysis_pending,
+      NOT EXISTS (
+        -- #533: the project has never proposed a sprint (the scheduler's
+        -- EVER_PROPOSED_SQL, mirrored so the two agree). Only a project
+        -- that has never proposed waits for initial analysis.
+        SELECT 1 FROM decisions d
+        WHERE d.tenant_id = tp.tenant_id
+          AND d.project = COALESCE(tp.manifest_json->>'name', tp.project)
+          AND (d.sprint_number IS NOT NULL
+               OR d.payload->>'sprint_number' IS NOT NULL
+               OR d.structured_plan IS NOT NULL)
+          AND COALESCE(d.payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
+         ) AS never_proposed,
+      CASE WHEN ${kind}::text = 'weekly_planning' THEN
+      (tp.manifest_json->>'stage' = 'fresh'
+        AND tp.manifest_json->>'launch_eligible' = 'true'
+        AND BTRIM(COALESCE(tp.manifest_json #>> '{launch_brief,goal}', '')) = ''
+        AND BTRIM(COALESCE(tp.manifest_json #>> '{launch_brief,poc_means}', '')) = ''
+        AND (
+          SELECT a.status = 'succeeded'
+            AND a.outcome IN (
+              'skipped: fresh project needs a launch brief before the crew can plan',
+              'skipped: fresh project needs a launch brief before the crew can plan (repository evidence checked)'
+            )
+          FROM jobs a
+          WHERE a.tenant_id = tp.tenant_id AND a.project = tp.project
+            AND a.kind = 'weekly_planning' AND a.status IN ('succeeded', 'dead')
+          ORDER BY a.finished_at DESC NULLS LAST, a.created_at DESC, a.id DESC
+          LIMIT 1
+        )
+      ) ELSE FALSE END AS launch_brief_missing
     FROM tenant_projects tp
     LEFT JOIN LATERAL (
       SELECT status, run_at FROM jobs
       WHERE jobs.tenant_id = tp.tenant_id AND jobs.project = tp.project
         AND jobs.kind = ${kind} AND jobs.status IN ('pending', 'running')
-      ORDER BY run_at
+      ORDER BY run_at, created_at
       LIMIT 1
     ) j ON TRUE
     WHERE tp.tenant_id = ${tenantId}::uuid
@@ -101,6 +145,9 @@ export async function tenantRitualStates(
     run_at: unknown;
     pending_sprint: number | null;
     in_flight_sprint: number | null;
+    analysis_pending: boolean | null;
+    never_proposed: boolean | null;
+    launch_brief_missing: boolean | null;
   }>;
   return rows.map((r) => ritualStateFromRow(r, kind));
 }
@@ -112,15 +159,25 @@ export function ritualStateFromRow(
     run_at: unknown;
     pending_sprint: number | null;
     in_flight_sprint?: number | null;
+    analysis_pending?: boolean | null;
+    never_proposed?: boolean | null;
+    launch_brief_missing?: boolean | null;
   },
   kind: RitualKind,
 ): RitualState {
-  if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
-  if (r.status === "pending") return { project: r.project, state: "scheduled", runAt: toIso(r.run_at) };
-  // No active planning job while a proposal waits is the scheduler's rule (A11).
+  // A stale planning occurrence cannot run ahead of the active initial analysis.
+  if (kind === "weekly_planning" && r.analysis_pending && r.never_proposed) {
+    return { project: r.project, state: "analysis" };
+  }
+  // A stale queue row must not hide a pending proposal (A11).
   if (kind === "weekly_planning" && r.pending_sprint !== null) {
     return { project: r.project, state: "waiting", sprint: Number(r.pending_sprint) };
   }
+  if (r.status === "running") return { project: r.project, state: "running", runAt: toIso(r.run_at) };
+  if (kind === "weekly_planning" && r.never_proposed && r.launch_brief_missing) {
+    return { project: r.project, state: "launch_brief" };
+  }
+  if (r.status === "pending") return { project: r.project, state: "scheduled", runAt: toIso(r.run_at) };
   if (kind === "weekly_planning" && r.in_flight_sprint != null) {
     return { project: r.project, state: "in_flight", sprint: Number(r.in_flight_sprint) };
   }
@@ -139,6 +196,10 @@ export function describeRitualState(s: RitualState, now: Date = new Date()): str
       return `waiting on your approval of Sprint ${s.sprint}`;
     case "in_flight":
       return `waiting on Sprint ${s.sprint} to finish`;
+    case "analysis":
+      return "waiting for the initial repo analysis to finish";
+    case "launch_brief":
+      return "waiting for you to add a launch brief";
     case "none":
       return "not queued yet";
   }
@@ -152,11 +213,21 @@ export function describeRitualStates(states: RitualState[], now: Date = new Date
 }
 
 /**
- * The tenant's recent jobs for the Jobs panel, with dead jobs pinned at the
- * top until a later job of the same kind and project succeeds.
+ * All active jobs plus the recent history window, with unrecovered dead
+ * jobs pinned. Old queued/running work must not disappear behind frequent
+ * short-lived jobs.
  */
 export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise<JobRow[]> {
   const recent = (await db`
+    WITH recent_ids AS (
+      SELECT j.id FROM jobs j
+      WHERE j.tenant_id = ${tenantId}::uuid
+        -- Keep routine successful site checks out of the history (#262).
+        AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
+      -- Batch jobs can share created_at; keep the stable id tiebreak.
+      ORDER BY j.created_at DESC, j.id DESC
+      LIMIT ${limit}
+    )
     SELECT j.id::text, j.kind, j.project, j.status, j.run_at, j.attempts, j.max_attempts,
            j.outcome, j.last_error, j.created_at, j.finished_at,
            -- #266: a dead job that the same kind and project has since
@@ -174,12 +245,10 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
            ) END AS recovered_at
     FROM jobs j
     WHERE j.tenant_id = ${tenantId}::uuid
-      -- A site check succeeds every 10 minutes; listing them would push every
-      -- ritual off the panel (#262). Failed and pending ones still show, and
-      -- the Sentry page has the samples.
-      AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
-    ORDER BY j.created_at DESC
-    LIMIT ${limit}
+      -- Active work is always visible; only history is windowed.
+      AND (j.status IN ('pending', 'running')
+        OR j.id IN (SELECT id FROM recent_ids))
+    ORDER BY j.created_at DESC, j.id DESC
   `) as Array<Record<string, unknown>>;
   const dead = (await db`
     SELECT d.id::text, d.kind, d.project, d.status, d.run_at, d.attempts, d.max_attempts,
@@ -195,7 +264,7 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
           AND s.status = 'succeeded'
           AND s.finished_at > d.finished_at
       )
-    ORDER BY d.finished_at DESC
+    ORDER BY d.finished_at DESC, d.id DESC
   `) as Array<Record<string, unknown>>;
   return orderJobs(dead.map(toJobRow), recent.map(toJobRow));
 }
@@ -332,6 +401,55 @@ export function jobStatusCounts(jobs: JobRow[]): Record<string, number> {
 }
 
 /**
+ * Header counts over the tenant's WHOLE queue (RCA-2 R6), keyed like
+ * jobStatusCounts. The panel's list is a stitched window (pinned dead ∪ active ∪
+ * latest 20) read by two statements at two instants; counting that
+ * window labelled window counts as queue totals, and the counts flapped
+ * between loads of an unchanged queue. One aggregate statement = every
+ * count taken at the same instant, over every job in the queue. The
+ * population matches recentJobs' (succeeded site checks stay out, as
+ * they do from the list), and each row is keyed by the same rule
+ * jobStatusKey applies (retrying / recovered / email_failed split out).
+ */
+export async function jobQueueCounts(
+  db: Sql,
+  tenantId: string,
+): Promise<Record<string, number>> {
+  const emailPattern = `%${EMAIL_FAILED_MARKER}%`;
+  const rows = (await db`
+    WITH keyed AS (
+      SELECT
+        CASE
+          WHEN j.status = 'pending' AND j.last_error IS NOT NULL THEN 'retrying'
+          WHEN j.status = 'dead' AND rec.first_success IS NOT NULL THEN 'recovered'
+          WHEN j.status = 'succeeded' AND COALESCE(j.outcome, '') LIKE ${emailPattern} THEN 'email_failed'
+          ELSE j.status
+        END AS key
+      FROM jobs j
+      LEFT JOIN LATERAL (
+        -- The #266 recovery fact, as recentJobs computes it per row.
+        SELECT MIN(s.finished_at) AS first_success
+        FROM jobs s
+        WHERE s.tenant_id = j.tenant_id
+          AND s.kind = j.kind
+          AND s.project IS NOT DISTINCT FROM j.project
+          AND s.status = 'succeeded'
+          AND s.finished_at > j.finished_at
+      ) rec ON j.status = 'dead'
+      WHERE j.tenant_id = ${tenantId}::uuid
+        AND NOT (j.kind = 'site_sentry' AND j.status = 'succeeded')
+    )
+    SELECT key, COUNT(*)::int AS n FROM keyed GROUP BY key
+  `) as Array<{ key: string; n: number }>;
+  const counts: Record<string, number> = { all: 0 };
+  for (const r of rows) {
+    counts[r.key] = Number(r.n);
+    counts.all = (counts.all ?? 0) + Number(r.n);
+  }
+  return counts;
+}
+
+/**
  * The note shown under a job: its outcome, or its error presented for
  * humans (#244) — `text` is the headline, `detail` the raw error for an
  * expandable view, `truncated` says the headline is a rewrite/shortening
@@ -362,3 +480,4 @@ export function jobNote(
   if (j.outcome) return { text: j.outcome, detail: null, truncated: false, isError: false };
   return null;
 }
+

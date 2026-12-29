@@ -97,12 +97,41 @@ def _rank(task: Task) -> tuple[int, object]:
     return (order.get(p, 2) if p is not None else 2, task.created_at)
 
 
+_GOAL_STOPWORDS = frozenset(
+    {"with", "from", "that", "this", "into", "them", "their", "when", "then", "should"}
+)
+
+
+def _words(text: str) -> set[str]:
+    import re
+
+    out: set[str] = set()
+    for w in re.findall(r"[a-z0-9_]+", text.lower()):
+        if len(w) < 4 or w in _GOAL_STOPWORDS:
+            continue
+        out.add(w[:-1] if w.endswith("s") else w)
+    return out
+
+
+def serves_goal(task: Task, goal: str | None) -> bool:
+    """True when the task's title or description shares a word with the
+    sprint goal (first-user test M2: the goal is what the sprint is for)."""
+    if not goal:
+        return False
+    return bool(_words(goal) & _words(f"{task.title} {task.description or ''}"))
+
+
 def pick_tasks(
-    queued: Sequence[Task], room: WarRoom | None, cap: int | None = None
+    queued: Sequence[Task],
+    room: WarRoom | None,
+    cap: int | None = None,
+    *,
+    goal: str | None = None,
 ) -> tuple[list[Task], list[Task]]:
     """``(claims, parked)`` for one approved sprint's queued tasks.
 
-    With no live war room: the oldest task, nothing parked (unchanged).
+    With no live war room: the oldest task that serves the sprint ``goal``
+    (or the oldest task, when none does), nothing parked.
     With one: P2 tasks of this room are parked; the first claim is the
     highest-priority remaining task; more P0/P1 tasks join only when every
     claimed task declared files and none overlap, up to ``cap``.
@@ -110,7 +139,11 @@ def pick_tasks(
     if not queued:
         return [], []
     if room is None:
-        return [min(queued, key=lambda t: t.created_at)], []
+        # The sprint goal's tasks go first. Before (first-user test M2), the
+        # oldest task always went first, and refinement creates features
+        # first, so the owner's "fix the bug and add CLI tests" sprint
+        # opened with the feature the owner had put in the next sprint.
+        return [min(queued, key=lambda t: (not serves_goal(t, goal), t.created_at))], []
 
     cap = fanout_cap() if cap is None else max(1, cap)
     parked = [t for t in queued if is_parked(t, room)]

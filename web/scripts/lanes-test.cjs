@@ -24,7 +24,9 @@ function load(file, imports = {}) {
 }
 
 const sentry = load("lib/sentry.ts");
-const lively = load("lib/lively-home.ts", { "./sentry": sentry });
+const schemas = load("lib/schemas.ts");
+const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const lively = load("lib/lively-home.ts", { "./failure-events": load("lib/failure-events.ts"), "./sentry": sentry, "./schemas": schemas, "./decisions-inbox": decisionsInbox });
 const lanes = load("lib/lanes.ts", { "./lively-home": lively });
 
 const NOW = new Date("2026-12-15T12:00:00.000Z");
@@ -209,16 +211,21 @@ test("the board renders each lane with its plain line", () => {
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     react: { ...React },
     "@/lib/lanes": lanes,
+    "@/lib/lively-home": lively,
   });
   const rows = lanes.buildLaneRows({
     ...empty,
-    tasks: [{ project: "p", category: "bug", owner_role: "engineer", title: "Fix the login redirect", status: "in_progress", updated_at: ago(5) }],
+    tasks: [
+      { project: "p", category: "bug", owner_role: "engineer", owner_display_name: "Sasha", estimated_effort: "s", sprint_number: 4, title: "Fix the login redirect", status: "in_progress", updated_at: ago(5) },
+      { project: "p", category: "feature", owner_role: "engineer", title: "Old abandoned task", status: "in_progress", updated_at: ago(60 * 24 * 40) },
+    ],
     sweeps: [{ project: "p", lane: "incident", swept_at: ago(12), signals_found: 0, outcome: "nothing_found", detail: null }],
   });
   const html = renderToStaticMarkup(
     React.createElement(board.LaneBoard, { initial: [{ project: "demo-site", rows }], renderedAt: NOW.toISOString() }),
   );
-  for (const text of ["Crew lanes", "Bug fixes", "Working on Fix the login redirect", "Swept 12m ago, nothing found", "Nothing looks at this lane yet"]) {
+  // Idle lanes sit folded under the table, so only their count shows at first.
+  for (const text of ["Crew lanes", "Lane", "Status", "Who", "Size", "Priority", "Since", "Bug fixes", "Fix the login redirect", "Sasha", "S", "a few hours", "Sprint 4", "stale: untouched 40d ago", "7 idle lanes: why"]) {
     assert.ok(html.includes(text), text);
   }
   assert.equal(renderToStaticMarkup(React.createElement(board.LaneBoard, { initial: [], renderedAt: NOW.toISOString() })), "");

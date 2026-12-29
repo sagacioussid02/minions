@@ -16,6 +16,11 @@ rationale, acceptance criteria and subtasks:
   rejected or is still pending.
 - **File contents** (#328). "README.md says/decided X" where X is quoted or
   names a license: X must actually be in that file on the default branch.
+- **Symbols** (work-orders-plan-gate D2). An item that relies on a symbol
+  the default branch does not export and no item in the plan adds.
+- **Executability** (work-orders-plan-gate D3). An item whose deliverable
+  is on a path the engineer is forbidden to change, is a sign-off, or is
+  pure verification with no recorded scope.
 
 The last two also run over the plan's goal, risks and discussion (the
 premise prose around the items), see ``premise_violations``.
@@ -27,10 +32,12 @@ then drops what still violates.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from minions.crews.api_surface import go_exports, is_source_path, py_exports, ts_exports
+from minions.crews.engineer import is_forbidden_path
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.onboarding.profile import ProjectProfile
 
@@ -42,6 +49,10 @@ FileLookup = Callable[[str], str | None]
 RefState = Literal["open_issue", "closed_issue", "open_pr", "merged_pr", "closed_pr", "missing"]
 # number -> state, or None when it can't be read (unknown is never a violation)
 RefLookup = Callable[[int], RefState | None]
+
+# symbol name -> True (exists on the default branch), False (does not
+# exist), or None when it can't be determined (unknown is never a violation)
+SymbolLookup = Callable[[str], bool | None]
 
 SECTIONS: tuple[str, ...] = ("features", "bugs", "tech_debt", "ops", "docs")
 MAX_LOOKUPS = 10  # GitHub reads per plan, for numbers the profile doesn't know
@@ -240,6 +251,54 @@ def item_violations(item: PlanItem, profile: ProjectProfile, refs: _Refs) -> lis
     return reasons
 
 
+# ---- "there is no X" claims (#419) ----------------------------------------------
+#
+# A plan that says the repo has no tests, README or CI, or is a clean slate, is
+# stating a fact the profile can check. The pattern needs the noun to END the
+# claim ("no existing CI gate", "no tests."), so "no tests for the parser" or
+# "no CI cache" is a narrower claim and is left alone.
+
+_END = r"(?=\s*(?:[,.;:)—–-]|$|\band\b|\bor\b|\byet\b|\bexists?\b|\bconfigured\b))"
+_NO = r"\b(?:no|without|lacks?|missing)\s+(?:an?\s+|any\s+)?(?:existing\s+|current\s+)?"
+_NO_CI = re.compile(
+    _NO
+    + r"(?:CI|continuous integration|GitHub Actions)(?:\s+(?:gate|pipeline|workflows?|config(?:uration)?|setup))?"
+    + _END,
+    re.IGNORECASE,
+)
+_NO_README = re.compile(_NO + r"README(?:\.md)?" + _END, re.IGNORECASE)
+_NO_TESTS = re.compile(_NO + r"(?:tests?|test suite|test files?|unit tests?)" + _END, re.IGNORECASE)
+_CLEAN_SLATE = re.compile(
+    r"\bclean slate\b"
+    r"|\b(?:empty|blank)\s+(?:repo|repository|project|codebase)\b"
+    r"|\b(?:repo|repository|project|codebase)\s+is\s+(?:effectively\s+|essentially\s+)?empty\b",
+    re.IGNORECASE,
+)
+
+
+def negative_claim_reasons(sentence: str, profile: ProjectProfile | None) -> list[str]:
+    """A sentence that says something is absent which the repo profile shows is there."""
+    if profile is None:
+        return []
+    out: list[str] = []
+    if profile.has_ci and _NO_CI.search(sentence):
+        out.append("says there is no CI, but the repo has CI workflows")
+    if profile.has_readme and _NO_README.search(sentence):
+        out.append("says there is no README, but the repo has one")
+    if profile.has_tests and _NO_TESTS.search(sentence):
+        out.append("says there are no tests, but the repo has test files")
+    if _CLEAN_SLATE.search(sentence) and (
+        profile.package_files or sum(profile.languages.values()) > 0
+    ):
+        out.append("calls the repo empty or a clean slate, but it already has code")
+    return out
+
+
+# Bump when the deterministic grounding rules change materially (#389). It is
+# stamped on every proposal, so a pending one minted by an older build says so.
+PLANNER_VERSION = "grounding-4"
+
+
 @dataclass
 class PlanFacts:
     """Facts beyond the profile that premises are checked against (#328).
@@ -314,15 +373,313 @@ def file_claim_reasons(sentence: str, facts: PlanFacts) -> list[str]:
     return reasons
 
 
-def _fact_reasons(sentences: list[str], facts: PlanFacts | None) -> list[str]:
-    if facts is None:
+def _fact_reasons(
+    sentences: list[str], facts: PlanFacts | None, profile: ProjectProfile | None = None
+) -> list[str]:
+    if facts is None and profile is None:
         return []
     reasons: list[str] = []
     for sentence in sentences:
-        for why in sprint_citation_reasons(sentence, facts) + file_claim_reasons(sentence, facts):
+        found = negative_claim_reasons(sentence, profile)
+        if facts is not None:
+            found += sprint_citation_reasons(sentence, facts) + file_claim_reasons(sentence, facts)
+        for why in found:
             if why not in reasons:
                 reasons.append(why)
     return reasons
+
+
+# ---- symbol gate (work-orders-plan-gate D2) ------------------------------------
+#
+# An item that says it relies on a symbol the repo does not have — and no
+# item in the plan adds — is an order the engineer cannot fulfil as
+# written (the ts-tally ``splitEvenly`` rename). Existence comes from an
+# injected SymbolLookup; unknown is never a violation, like every other
+# lookup in this file.
+
+MAX_SYMBOL_FILE_READS = 25  # default-branch files read per plan to build the surface
+
+
+def _plan_adds(plan: StructuredSprintPlan) -> set[str]:
+    """Every symbol any item or subtask in the plan declares it creates."""
+    adds: set[str] = set()
+
+    def walk(item: PlanItem) -> None:
+        adds.update(item.adds_symbols)
+        for sub in item.subtasks:
+            walk(sub)
+
+    for section in SECTIONS:
+        for item in getattr(plan, section):
+            walk(item)
+    return adds
+
+
+def _symbol_reasons(
+    item: PlanItem,
+    plan_adds: set[str],
+    lookup: SymbolLookup,
+    inherited: tuple[str, ...] = (),
+) -> list[str]:
+    """Symbol violations for one top-level item, subtasks included.
+
+    A subtask's effective symbols are its own plus its parent's (the
+    ``_texts`` recursion pattern); every reason is reported against the
+    top-level item, which is what ``drop_ungrounded`` keys on.
+    """
+    reasons: list[str] = []
+    seen: set[str] = set()
+
+    def walk(node: PlanItem, parent_symbols: tuple[str, ...]) -> None:
+        effective = parent_symbols + tuple(node.symbols)
+        for name in effective:
+            if name in plan_adds or name in seen:
+                continue
+            seen.add(name)
+            try:
+                exists = lookup(name)
+            except Exception:  # noqa: BLE001 - unknown, never a violation
+                exists = None
+            if exists is False:
+                reasons.append(
+                    f"relies on {name}, which does not exist on the default branch "
+                    "and no item in this plan adds it"
+                )
+        for sub in node.subtasks:
+            walk(sub, effective)
+
+    walk(item, inherited)
+    return reasons
+
+
+def surface_symbol_lookup(
+    read_file: FileLookup | None,
+    list_files: Callable[[], Iterable[str] | None] | None,
+) -> SymbolLookup | None:
+    """The production SymbolLookup: the default branch's public surface,
+    extracted with the ``api_surface`` extractors.
+
+    ``read_file`` is the same default-branch reader ``PlanFacts`` is built
+    on; ``list_files`` supplies the repo tree listing (the GitHub client's
+    ``list_files`` at the planning call sites — every production caller
+    has one, so no plan-derived file list is needed). The surface is
+    built lazily on the first lookup and cached: source files (per
+    ``api_surface.is_source_path``, test files excluded) are read in
+    sorted order, at most ``MAX_SYMBOL_FILE_READS`` per plan, mirroring
+    ``PlanFacts``' read cap. A name found in the scanned files exists;
+    a name not found is "does not exist" only when the scan was complete
+    — beyond the cap, or when any read failed, it is unknown (None).
+    Returns None (gate inert) when either source is unavailable.
+    """
+    if read_file is None or list_files is None:
+        return None
+    state: dict[str, object] = {}
+
+    def build() -> tuple[set[str], bool]:
+        if "surface" not in state:
+            surface: set[str] = set()
+            complete = True
+            try:
+                paths = list_files()
+            except Exception:  # noqa: BLE001 - unknown, never a violation
+                paths = None
+            if paths is None:
+                complete = False
+                paths = []
+            sources = sorted(p for p in paths if is_source_path(p))
+            if len(sources) > MAX_SYMBOL_FILE_READS:
+                complete = False
+                sources = sources[:MAX_SYMBOL_FILE_READS]
+            for path in sources:
+                try:
+                    content = read_file(path)
+                except Exception:  # noqa: BLE001 - unknown, never a violation
+                    content = None
+                if content is None:
+                    complete = False
+                    continue
+                if path.endswith(".py"):
+                    exports = py_exports(content, package_init=path.endswith("__init__.py"))
+                    if exports is None:
+                        complete = False
+                    else:
+                        surface.update(exports)
+                elif path.endswith((".go",)):
+                    surface.update(go_exports(content))
+                else:
+                    surface.update(ts_exports(content).named)
+            state["surface"] = surface
+            state["complete"] = complete
+        return state["surface"], state["complete"]  # type: ignore[return-value]
+
+    def lookup(name: str) -> bool | None:
+        surface, complete = build()
+        if name in surface:
+            return True
+        return False if complete else None
+
+    return lookup
+
+
+# ---- executability gate (work-orders-plan-gate D3) ------------------------------
+#
+# An item the engineer cannot execute as written is refused in the same
+# pass, with the same retry-then-drop fate as any other violation. The
+# forbidden-path test is the engineer's own ``is_forbidden_path`` (imported
+# at module level: engineer.py does not import this module, directly or
+# transitively, so there is no cycle). ``_NAMES_FILE`` is defined further
+# down with the small-repo rules; it is only read at call time.
+
+# Deliverable phrasing that makes an item a sign-off, not a change.
+# A sign-off phrase in the title names the deliverable itself, so a bare
+# match there refuses. Acceptance criteria are also a deliverable
+# statement, but a bare mention there is not enough: an item may only
+# *reference* a decision record (the #328 LICENSE item ships a file whose
+# text was approved in one). Criteria refuse only when they ask for a
+# sign-off to be made or obtained — a creation/obtaining verb within
+# ~60 chars before the sign-off noun, a passive form of one just after
+# it, or a "... before implementation" phrase. A negated mention ("no
+# Decision Record is required") or one already on record never matches.
+_SIGN_OFF_TITLE_PHRASES: tuple[str, ...] = (
+    "decision record",
+    "sign-off",
+    "sign off",
+    "operator approval",
+    "approval before implementation",
+    "sign-off before",
+    "record before implementation",
+)
+_SIGN_OFF_TARGET = re.compile(r"decision record|sign-off|sign off|approval", re.IGNORECASE)
+_SIGN_OFF_VERB = re.compile(
+    r"\b(?:creat\w+|produc\w+|writ\w+|wrote|record\w+|draft\w+|submit\w+|obtain\w+|"
+    r"seek\w+|decid\w+|fil\w+|get\w+)\b",
+    re.IGNORECASE,
+)
+_SIGN_OFF_PASSIVE = re.compile(
+    r"^\s*(?:is|be|been|being|was|were|must be|will be)\s+"
+    r"(?:creat\w+|produc\w+|writ\w+|wrote|record\w+|draft\w+|submit\w+|obtain\w+|"
+    r"seek\w+|decid\w+|fil\w+|get\w+)\b",
+    re.IGNORECASE,
+)
+_SIGN_OFF_BEFORE_IMPL: tuple[str, ...] = (
+    "decision record before implementation",
+    "approval before implementation",
+)
+_NEGATED_BEFORE = re.compile(r"\b(?:no|not)\s+(?:a\s+|an\s+|the\s+)?$", re.IGNORECASE)
+
+
+def _sign_off_negated(text: str, start: int, end: int) -> bool:
+    """A mention that asks for nothing: negated, or already on record."""
+    if _NEGATED_BEFORE.search(text[:start]):
+        return True
+    after = text[end : end + 40].lower()
+    return "already on record" in after or "not required" in after
+
+
+def _title_sign_off(text: str) -> str | None:
+    lowered = text.lower()
+    return next((p for p in _SIGN_OFF_TITLE_PHRASES if p in lowered), None)
+
+
+def _acceptance_sign_off(text: str) -> str | None:
+    lowered = text.lower()
+    for m in re.finditer(r"operator approval", lowered):
+        if not _sign_off_negated(text, m.start(), m.end()):
+            return "operator approval"
+    for phrase in _SIGN_OFF_BEFORE_IMPL:
+        for m in re.finditer(re.escape(phrase), lowered):
+            if not _sign_off_negated(text, m.start(), m.end()):
+                return phrase
+    for m in _SIGN_OFF_TARGET.finditer(text):
+        if _sign_off_negated(text, m.start(), m.end()):
+            continue
+        window = lowered[max(0, m.start() - 60) : m.start()]
+        for verb in _SIGN_OFF_VERB.finditer(window):
+            if verb.group(0).lower().startswith("fil"):
+                # "file" the noun ("a LICENSE file containing ...") is not
+                # filing anything; the verb is followed by its object.
+                following = re.match(r"\s*(\w+)", window[verb.end() :])
+                if following is None or following.group(1) not in ("a", "an", "the", "for"):
+                    continue
+            return m.group(0).lower()
+        if _SIGN_OFF_PASSIVE.match(text[m.end() : m.end() + 48]):
+            return m.group(0).lower()
+    return None
+
+
+# A title leading with a verification verb: an optional article or -ly
+# adverb, an optional "re-" prefix, then the verb at a word boundary.
+_VERIFICATION_LEAD = re.compile(
+    r"^\s*(?:(?:the|a|an)\s+)?(?:\w+ly\s+)?(?:re-)?"
+    r"(?:verify|confirm|audit|check|ensure)\b",
+    re.IGNORECASE,
+)
+
+
+def _walk(item: PlanItem) -> Iterable[PlanItem]:
+    yield item
+    for sub in item.subtasks:
+        yield from _walk(sub)
+
+
+def _executability_reasons(item: PlanItem) -> list[str]:
+    """Executability violations for one top-level item, subtasks included.
+
+    Every reason is reported against the top-level item, the convention
+    ``_symbol_reasons`` follows and ``drop_ungrounded`` keys on.
+    """
+    reasons: list[str] = []
+
+    def add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    # 1. Forbidden path: recorded in ``files``, or named in the item's text.
+    for node in _walk(item):
+        for path in node.files:
+            if is_forbidden_path(path):
+                add(f"deliverable is on a path the engineer is forbidden to change: {path}")
+    for text in _texts(item):
+        for m in _NAMES_FILE.finditer(text):
+            path = m.group(0)
+            if is_forbidden_path(path):
+                add(f"deliverable is on a path the engineer is forbidden to change: {path}")
+
+    # 2. Sign-off deliverable: one reason per item, first match wins. The
+    # title is matched bare; acceptance criteria need a deliverable pattern.
+    for node in _walk(item):
+        matched = _title_sign_off(node.title) or _acceptance_sign_off(node.acceptance_criteria)
+        if matched is not None:
+            add(f"deliverable is a sign-off, not a change: {matched}")
+            break
+
+    # 3. Pure verification: a verification lead verb and no recorded scope.
+    if _VERIFICATION_LEAD.search(item.title):
+        has_files = any(node.files for node in _walk(item))
+        has_adds = any(node.adds_symbols for node in _walk(item))
+        names_file = any(_NAMES_FILE.search(t) for t in _texts(item))
+        if not has_files and not has_adds and not names_file:
+            add("pure verification with nothing to change (names no file, records no scope)")
+    return reasons
+
+
+# ---- completeness rule (work-orders-plan-gate D4) ------------------------------
+#
+# The work-order contract that replaces the category composition floor:
+# sections may be empty, but every executable item must record its planned
+# scope. This generalises the small-repo rule (#299 D4, ``_NAMES_FILE`` as
+# ``small_repo_violations`` uses it) to all repos: ``files`` empty across
+# the item and its subtasks, and no file named in its text, means the item
+# is not an order the engineer can fulfil — or the scope gate can check.
+
+
+def _scope_reasons(item: PlanItem) -> list[str]:
+    """Completeness violations for one top-level item, subtasks included."""
+    has_files = any(node.files for node in _walk(item))
+    names_file = any(_NAMES_FILE.search(t) for t in _texts(item))
+    if not has_files and not names_file:
+        return ["records no planned scope (files) and names no file it changes"]
+    return []
 
 
 def grounding_violations(
@@ -330,14 +687,23 @@ def grounding_violations(
     profile: ProjectProfile,
     lookup: RefLookup | None = None,
     facts: PlanFacts | None = None,
+    symbol_lookup: SymbolLookup | None = None,
 ) -> list[Violation]:
     refs = _Refs(profile, lookup)
+    plan_adds = _plan_adds(plan) if symbol_lookup is not None else set()
     out: list[Violation] = []
     for section in SECTIONS:
         for i, item in enumerate(getattr(plan, section)):
             for reason in item_violations(item, profile, refs):
                 out.append(Violation(section, i, item.title, reason))
-            for reason in _fact_reasons(_sentences(item), facts):
+            for reason in _fact_reasons(_sentences(item), facts, profile):
+                out.append(Violation(section, i, item.title, reason))
+            if symbol_lookup is not None:
+                for reason in _symbol_reasons(item, plan_adds, symbol_lookup):
+                    out.append(Violation(section, i, item.title, reason))
+            for reason in _executability_reasons(item):
+                out.append(Violation(section, i, item.title, reason))
+            for reason in _scope_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
     return out
 
@@ -346,15 +712,19 @@ def _split(text: str) -> list[str]:
     return [s for s in _SENTENCE.split(text) if s.strip()]
 
 
-def premise_violations(plan: StructuredSprintPlan, facts: PlanFacts | None) -> list[str]:
+def premise_violations(
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
+) -> list[str]:
     """The same fact checks over the prose around the items: goal, risks and
     discussion. Fed into the one corrective retry, like item violations."""
     out: list[str] = []
-    for why in _fact_reasons(_split(plan.goal), facts):
+    for why in _fact_reasons(_split(plan.goal), facts, profile):
         out.append(f"sprint goal: {why}")
     for field_name in ("risks", "discussion"):
         for line in getattr(plan, field_name):
-            for why in _fact_reasons(_split(line), facts):
+            for why in _fact_reasons(_split(line), facts, profile):
                 out.append(
                     f'{field_name[:-1] if field_name == "risks" else field_name} "{line[:60]}": {why}'
                 )
@@ -362,25 +732,27 @@ def premise_violations(plan: StructuredSprintPlan, facts: PlanFacts | None) -> l
 
 
 def drop_ungrounded_premises(
-    plan: StructuredSprintPlan, facts: PlanFacts | None
+    plan: StructuredSprintPlan,
+    facts: PlanFacts | None,
+    profile: ProjectProfile | None = None,
 ) -> tuple[StructuredSprintPlan, list[str]]:
     """Strip risk and discussion lines that still rest on a false premise
     after the retry, and replace a goal that does with the items' titles.
     The owner never reads a premise the facts contradict."""
-    if facts is None:
+    if facts is None and profile is None:
         return plan, []
     notes: list[str] = []
     update: dict[str, object] = {}
     for field_name in ("risks", "discussion"):
         keep = []
         for line in getattr(plan, field_name):
-            reasons = _fact_reasons(_split(line), facts)
+            reasons = _fact_reasons(_split(line), facts, profile)
             if reasons:
                 notes.append(f"removed a {field_name} line ({'; '.join(reasons)})")
             else:
                 keep.append(line)
         update[field_name] = keep
-    goal_reasons = _fact_reasons(_split(plan.goal), facts)
+    goal_reasons = _fact_reasons(_split(plan.goal), facts, profile)
     if goal_reasons:
         titles = [item.title for section in SECTIONS for item in getattr(plan, section)]
         update["goal"] = "; ".join(titles) if titles else "Sprint proposal"

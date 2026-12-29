@@ -18,7 +18,7 @@ export function CrewBoard({
   meetings: { label: string; when: string }[];
 }) {
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
         <span>
           {data.slots_used_this_week} work slot{data.slots_used_this_week === 1 ? "" : "s"} used
@@ -60,7 +60,7 @@ function ProjectRow({ p }: { p: CrewProject }) {
   return (
     <section
       aria-label={p.project}
-      className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4"
+      className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3"
     >
       <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-mono text-base text-[var(--accent)]">{p.project}</h2>
@@ -69,7 +69,7 @@ function ProjectRow({ p }: { p: CrewProject }) {
         </span>
       </div>
       <p className="mb-3 text-sm">{p.goal ?? "No active charter yet."}</p>
-      <dl className="mb-4 flex flex-wrap gap-x-5 gap-y-1 text-xs">
+      <dl className="mb-3 flex flex-wrap gap-x-5 gap-y-1 text-xs">
         {QUEUE.map(([key, label]) => (
           <div key={key} className="flex gap-1">
             <dt className="text-[var(--text-muted)]">{label}</dt>

@@ -18,6 +18,7 @@
  */
 
 import { sql } from "../db";
+import { agentChatSpendToday, agentChatSpendTodayAllTenants } from "../runs";
 import { getTenantId } from "../tenant";
 
 // Anthropic public pricing as of 2026-Q2 (USD per 1M tokens). Unknown
@@ -102,16 +103,7 @@ export function tenantDailyCap(tenant: {
  */
 export async function agentChatSpendTodayUsd(): Promise<number> {
   try {
-    const s = sql();
-    const tid = await getTenantId();
-    const rows = (await s`
-      SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW())
-        AND tenant_id = ${tid}
-        AND payload->>'surface' = 'agent_chat'
-    `) as Array<{ total: number }>;
-    return rows[0]?.total ?? 0;
+    return await agentChatSpendToday(await getTenantId());
   } catch (err) {
     console.warn("[agent-chat cost] spend-today query failed; returning 0", err);
     return 0;
@@ -124,15 +116,7 @@ export async function agentChatSpendTodayUsd(): Promise<number> {
  */
 export async function agentChatSpendTodayAllTenantsUsd(): Promise<number> {
   try {
-    const s = sql();
-    // tenant-scoping: allow-global — the global cap must sum every tenant.
-    const rows = (await s`
-      SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
-      FROM cost_log
-      WHERE ts >= DATE_TRUNC('day', NOW())
-        AND payload->>'surface' = 'agent_chat'
-    `) as Array<{ total: number }>;
-    return rows[0]?.total ?? 0;
+    return await agentChatSpendTodayAllTenants();
   } catch (err) {
     console.warn("[agent-chat cost] global spend query failed; failing closed", err);
     return Number.POSITIVE_INFINITY;

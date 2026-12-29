@@ -64,18 +64,24 @@ def settings_for(counted: int, *, extended: bool = False) -> LaunchSettings | No
 
 
 def sprints_counted(decisions: Iterable[Any], project: str, tenant_id: str | None) -> int:
-    """Approved or executed sprint decisions for one project. Rejected and dry
-    runs do not count."""
-    n = 0
+    """Distinct sprint numbers with an approved or executed decision, for one
+    project. Rejected decisions, dry runs and dossier merges do not count.
+
+    The same rule as the scheduler's launch query and HQ's launch line (review
+    of #602): a sprint split into several decisions is still one sprint."""
+    sprints: set[int] = set()
     for d in decisions:
         if d.project != project or d.tenant_id != tenant_id or d.sprint_number is None:
             continue
         if str(getattr(d.status, "value", d.status)) not in _COUNTED_STATUSES:
             continue
+        kind = getattr(d, "type", None)
+        if str(getattr(kind, "value", kind)) == "dossier_merge":
+            continue
         if "[DRY RUN]" in (d.summary or ""):
             continue
-        n += 1
-    return n
+        sprints.add(int(d.sprint_number))
+    return len(sprints)
 
 
 def eligible(m: Manifest) -> bool:

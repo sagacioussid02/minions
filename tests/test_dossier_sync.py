@@ -214,3 +214,149 @@ def test_sync_is_idempotent(tmp_path: Path) -> None:
         dossier_store=drafts, decision_store=decisions, engineer_runs_store=runs
     )
     assert second.transitions == []
+
+
+# ---- PR 5 task 1: GitHub reconciliation of dossier PRs ----------------------
+
+
+def _gh_client(handler):
+    import httpx
+
+    from minions.github.client import GitHubClient
+
+    return GitHubClient(token="t", repo="o/r", transport=httpx.MockTransport(handler))
+
+
+def _gh_manifest():
+    from minions.models.manifest import Manifest
+
+    return Manifest.model_validate(
+        {
+            "name": "p",
+            "description": "test",
+            "source": {"kind": "github", "path": "/tmp", "repo": "o/r", "default_branch": "main"},
+            "weekly_budget_usd": 1.0,
+            "monthly_budget_usd": 4.0,
+            "owner": "o@o",
+        }
+    )
+
+
+def _pr_open_draft(**kw) -> DossierDraft:
+    return _draft(
+        "p",
+        status=DossierStatus.PR_OPEN,
+        pr_url="https://github.com/o/r/pull/7",
+        pr_number=7,
+        **kw,
+    )
+
+
+def test_dossier_github_external_close_rejects(tmp_path: Path) -> None:
+    from minions.dossiers.sync import sync_dossier_prs_with_github
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    store.save(_pr_open_draft())
+
+    def handler(req):
+        import httpx
+
+        return httpx.Response(
+            200,
+            json={
+                "number": 7,
+                "title": "dossier",
+                "body": "",
+                "state": "closed",
+                "head": {"ref": "x"},
+                "base": {"ref": "main"},
+                "draft": False,
+                "html_url": "u",
+                "merged": False,
+                "merged_at": None,
+            },
+        )
+
+    report = sync_dossier_prs_with_github(
+        dossier_store=store,
+        manifests={"p": _gh_manifest()},
+        open_github_client=lambda m: _gh_client(handler),
+    )
+    assert len(report.transitions) == 1
+    after = store.list_all()[0]
+    assert after.status is DossierStatus.REJECTED
+    assert after.gh_pr_state == "closed"
+
+
+def test_dossier_github_reopen_only_restores_gh_closed(tmp_path: Path) -> None:
+    from minions.dossiers.sync import sync_dossier_prs_with_github
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    store.save(
+        _draft(
+            "p",
+            status=DossierStatus.REJECTED,
+            pr_url="https://github.com/o/r/pull/7",
+            pr_number=7,
+            gh_pr_state="closed",
+        )
+    )
+    # A decision-rejected draft (no gh close) must NOT be resurrected.
+    store.save(
+        _draft(
+            "p",
+            sha="zzz",
+            status=DossierStatus.REJECTED,
+            pr_url="https://github.com/o/r/pull/8",
+            pr_number=8,
+        )
+    )
+
+    def handler(req):
+        import httpx
+
+        return httpx.Response(
+            200,
+            json={
+                "number": 7,
+                "title": "dossier",
+                "body": "",
+                "state": "open",
+                "head": {"ref": "x"},
+                "base": {"ref": "main"},
+                "draft": False,
+                "html_url": "u",
+                "merged": False,
+                "merged_at": None,
+            },
+        )
+
+    sync_dossier_prs_with_github(
+        dossier_store=store,
+        manifests={"p": _gh_manifest()},
+        open_github_client=lambda m: _gh_client(handler),
+    )
+    by_number = {d.pr_number: d for d in store.list_all()}
+    assert by_number[7].status is DossierStatus.PR_OPEN
+    assert by_number[8].status is DossierStatus.REJECTED
+
+
+def test_dossier_github_404_is_terminal_nonexistent(tmp_path: Path) -> None:
+    from minions.dossiers.sync import sync_dossier_prs_with_github
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    store.save(_pr_open_draft())
+
+    def handler(req):
+        import httpx
+
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    sync_dossier_prs_with_github(
+        dossier_store=store,
+        manifests={"p": _gh_manifest()},
+        open_github_client=lambda m: _gh_client(handler),
+    )
+    after = store.list_all()[0]
+    assert after.status is DossierStatus.REJECTED
+    assert after.gh_pr_state == "nonexistent"

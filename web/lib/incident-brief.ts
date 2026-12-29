@@ -5,6 +5,7 @@
  */
 
 import { incidentCause } from "./error-presentation";
+import { formatLocalDateTime } from "./time-format";
 
 export type IncidentFacts = {
   summary: string;
@@ -47,8 +48,7 @@ const KIND_LABEL: Record<string, string> = {
 };
 
 function stamp(d: Date): string {
-  const day = d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-  return `${day}, ${d.toISOString().slice(11, 16)} UTC`;
+  return formatLocalDateTime(d);
 }
 
 const times = (n: number) => (n === 1 ? "once" : n === 2 ? "twice" : `${n} times`);

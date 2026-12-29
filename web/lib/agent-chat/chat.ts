@@ -14,7 +14,12 @@
  */
 
 import Anthropic from "@anthropic-ai/sdk";
-import { operatorQuestionsSection, teamMemberLine, type ChatContext } from "./context";
+import {
+  operatorQuestionsSection,
+  teamMemberLine,
+  workStateSection,
+  type ChatContext,
+} from "./context";
 import type { MessageRow } from "./repo";
 
 export const DEFAULT_MODEL = "claude-haiku-4-5-20251001";
@@ -70,6 +75,10 @@ export function renderSystemPrompt(ctx: ChatContext): string {
   const questionsSection = operatorQuestionsSection(ctx.operatorQuestions);
   if (questionsSection) {
     parts.push(questionsSection);
+  }
+  const workSection = workStateSection(ctx.workState);
+  if (workSection) {
+    parts.push(workSection);
   }
 
   if (ctx.learning.length > 0) {

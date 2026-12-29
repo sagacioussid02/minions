@@ -15,6 +15,9 @@ AgileRitual = Literal[
     "monthly_demo",
     # question-deadlines D4: the PO's judged meeting on an unanswered question.
     "judgment",
+    # Legacy: written by the org fleet (one founder row, Nov 30). Kept so
+    # that row still reads.
+    "sprint_review",
 ]
 
 

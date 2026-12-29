@@ -51,6 +51,21 @@ class JobKind(StrEnum):
     # Crew initiative (#337): the Manager and PE triage the project's signals
     # and file what the crew can take on by itself. Daily, opt-in per project.
     INITIATIVE = "initiative"
+    # Proposal lifecycle (#389): re-check a tenant's pending sprint proposals,
+    # withdraw one the repo no longer supports, nudge the owner when one ages.
+    PROPOSAL_CHECK = "proposal_check"
+    # Project direction (openspec project-direction): rewrite a project's
+    # "what changed" points after new merges, and the crew's direction meeting.
+    PROGRESS_SUMMARY = "progress_summary"
+    DIRECTION_SESSION = "direction_session"
+    # Dossier at onboarding (D1): read the repo, draft and verify the dossier,
+    # then queue planning and scrum. Once per project, plus the backstop.
+    DOSSIER_ANALYSIS = "dossier_analysis"
+    # Dedicated sprint close pass (clean-sprint-unblock D-D): one job per
+    # (tenant, project, sprint, visit) at midpoint+margin, window end and
+    # window end+grace, scheduled from the window frozen at approval. NOT
+    # the pr_review ticker and NOT a section of execute_approved.
+    SPRINT_CLOSE = "sprint_close"
 
 
 RITUAL_KINDS: tuple[JobKind, ...] = (JobKind.WEEKLY_PLANNING, JobKind.SCRUM)
@@ -92,6 +107,13 @@ class Job(BaseModel):
     heartbeat_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now)
     finished_at: datetime | None = None
+    # Writer stamps (One Source of Truth PR 1, design D3; migration 0052):
+    # which fleet queued this job, from which deployment commit, into
+    # which database. Filled by the stores at enqueue; None on rows queued
+    # before the stamps existed.
+    writer_fleet: str | None = None
+    writer_commit: str | None = None
+    writer_db: str | None = None
 
     @property
     def is_active(self) -> bool:
@@ -146,6 +168,10 @@ def pr_sync_key(tenant_id: UUID | str) -> str:
     return f"{tenant_id}:{JobKind.PR_SYNC.value}"
 
 
+def proposal_check_key(tenant_id: UUID | str) -> str:
+    return f"{tenant_id}:{JobKind.PROPOSAL_CHECK.value}"
+
+
 def pr_review_key(tenant_id: UUID | str) -> str:
     return f"{tenant_id}:{JobKind.PR_REVIEW.value}"
 
@@ -166,9 +192,34 @@ def initiative_key(tenant_id: UUID | str, project: str) -> str:
     return f"{tenant_id}:{project}:{JobKind.INITIATIVE.value}"
 
 
+def dossier_analysis_key(tenant_id: UUID | str, project: str, *, onboarding: bool = False) -> str:
+    """One active analysis per tenant project (dossier-at-onboarding D1).
+    Onboarding's own key is separate, so a backstop job never swallows the
+    one the owner just started."""
+    key = f"{tenant_id}:{project}:{JobKind.DOSSIER_ANALYSIS.value}"
+    return f"{key}:onboarding" if onboarding else key
+
+
+def progress_summary_key(tenant_id: UUID | str, project: str) -> str:
+    """One active "what changed" rewrite per tenant project (project-direction A2)."""
+    return f"{tenant_id}:{project}:{JobKind.PROGRESS_SUMMARY.value}"
+
+
 def po_judgment_key(tenant_id: UUID | str, question_id: UUID | str, authority: str) -> str:
     """One active meeting per question and authority (question-deadlines D2)."""
     return f"{tenant_id}:{JobKind.PO_JUDGMENT.value}:{question_id}:{authority}"
+
+
+def sprint_close_key(
+    tenant_id: UUID | str, project: str, decision_id: UUID | str, visit: str
+) -> str:
+    """One active close-pass job per (tenant, project, sprint, visit).
+
+    ``visit`` is one of ``midpoint`` / ``end`` / ``grace`` (the three due
+    times D-D1 materializes from the frozen window)."""
+    if visit not in ("midpoint", "end", "grace"):
+        raise ValueError(f"unknown close visit: {visit!r}")
+    return f"{tenant_id}:{project}:{JobKind.SPRINT_CLOSE.value}:{decision_id}:{visit}"
 
 
 def war_room_replan_key(tenant_id: UUID | str, project: str, now: datetime) -> str:

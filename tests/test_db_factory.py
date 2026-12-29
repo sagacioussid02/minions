@@ -35,7 +35,7 @@ def test_factory_forces_json_when_env_set(tmp_path: Path, monkeypatch: pytest.Mo
 
     assert isinstance(make_decision_store(tmp_path / "d.json"), DecisionStore)
     assert isinstance(make_audit_findings_store(tmp_path / "a.json"), AuditFindingStore)
-    assert isinstance(make_engineer_runs_store(tmp_path / "e.json"), EngineerRunStore)
+    assert isinstance(make_engineer_runs_store(tmp_path / "e.json").inner, EngineerRunStore)  # type: ignore[attr-defined]
     assert isinstance(make_dossier_store(tmp_path / "do.json"), DossierDraftStore)
 
 

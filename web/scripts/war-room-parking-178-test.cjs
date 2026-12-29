@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Issue #178 chunk 4: the parking lot. P2 work filed under a war room waits
 // while it is live and is listed on the Crew page once it ends.
@@ -27,7 +28,7 @@ function load(file, imports = {}) {
 }
 
 const wr = load("lib/war-room.ts");
-const lotView = load("components/war-room/ParkingLot.tsx", { "@/lib/war-room": wr });
+const lotView = load("components/war-room/ParkingLot.tsx", { "@/lib/war-room": wr, "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }) });
 
 // A fake tagged-template db: answers each query in turn and records its text.
 function fakeDb(answers) {

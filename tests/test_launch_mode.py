@@ -82,6 +82,25 @@ def test_rejected_pending_dry_run_and_other_projects_do_not_count() -> None:
     assert sprints_counted([*ds, _d(6, "executed")], "demo", TID) == 1
 
 
+def test_a_sprint_split_into_decisions_counts_once_and_dossier_merges_never() -> None:
+    # Review of #602: HQ counted distinct sprints while this counted rows, so
+    # the launch line and the planner disagreed about which sprint was next.
+    ds = [_d(1), _d(1, "executed"), _d(2), _d(3, type="dossier_merge")]
+    assert sprints_counted(ds, "demo", TID) == 2
+
+
+def test_the_scheduler_launch_query_uses_the_same_rule() -> None:
+    import inspect
+
+    from minions.scheduled import scheduler
+
+    src = inspect.getsource(scheduler)
+    i = src.index("COUNT(DISTINCT sprint_number) FILTER (WHERE status IN ('approved', 'executed'))")
+    block = src[i : i + 400]
+    assert "type <> 'dossier_merge'" in block
+    assert "[DRY RUN]" in block
+
+
 def test_settings_by_sprint_and_the_end_of_launch() -> None:
     s0, s1, s2 = settings_for(0), settings_for(1), settings_for(2)
     assert s0 and s1 and s2

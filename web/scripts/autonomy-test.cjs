@@ -14,7 +14,8 @@ function load(file) {
   }).outputText;
   const mod = {};
   vm.runInNewContext(compiled, {
-    exports: mod, Date, console, Promise, Map, Set, JSON, Number, require,
+    exports: mod, Date, console, Promise, Map, Set, JSON, Number,
+    require: (name) => (name === "./settings" ? load("lib/settings.ts") : require(name)),
   });
   return mod;
 }
@@ -67,6 +68,7 @@ function fakeDb(updated) {
     const text = strings.join("?");
     calls.push({ text, values });
     if (text.includes("UPDATE tenant_projects")) return Promise.resolve(updated ? [{ name: "Demo" }] : []);
+    if (text.includes("INSERT INTO project_settings (")) return Promise.resolve([{ version: 1 }]);
     return Promise.resolve([]);
   };
   return { db, calls };
@@ -85,6 +87,10 @@ test("saving is scoped to the tenant and project, and consent changes are record
     const payload = JSON.parse(insert.values.find((v) => typeof v === "string" && v.startsWith("{")));
     assert.equal(payload.action, action);
     assert.equal(payload.by, "user_1");
+    // project-settings D4: the consent change is written to the settings too.
+    const settings = calls.find((c) => c.text.includes("INSERT INTO project_settings ("));
+    assert.ok(settings, action + " writes the settings");
+    assert.ok(settings.values.includes("t1") && settings.values.includes("Demo") && settings.values.includes("user_1"));
   }
 });
 
@@ -122,6 +128,7 @@ test("lifting a freeze clears it, only where it is set, and is recorded as a con
   assert.match(upd, /autonomy_frozen_at' IS NOT NULL/);
   assert.match(upd, /tenant_id = /);
   assert.ok(l.calls.some((c) => c.text.includes("INSERT INTO activity_log")));
+  assert.ok(!l.calls.some((c) => c.text.includes("project_settings")), "a freeze is not a setting");
   const none = fakeDb(false);
   assert.equal(await au.saveAutonomy(none.db, "t1", { project: "p", action: "lift_freeze" }, "u"), false);
 });

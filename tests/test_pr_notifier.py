@@ -100,6 +100,10 @@ def test_operator_comment_is_posted_after_pr_open() -> None:
             return httpx.Response(404, json={"message": "Not Found"})
         if req.method == "PUT" and path == "/repos/org/repo/contents/CHANGELOG.md":
             return httpx.Response(201, json={"commit": {"sha": "newcommit"}})
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation lookup (One Source of Truth PR 4): no PR
+            # exists for the branch yet.
+            return httpx.Response(200, json=[])
         if req.method == "POST" and path == "/repos/org/repo/pulls":
             body = json_lib.loads(req.content)
             return httpx.Response(
@@ -160,6 +164,10 @@ def test_operator_comment_failure_does_not_break_pr() -> None:
             return httpx.Response(404, json={"message": "Not Found"})
         if req.method == "PUT" and path == "/repos/org/repo/contents/CHANGELOG.md":
             return httpx.Response(201, json={"commit": {"sha": "newcommit"}})
+        if req.method == "GET" and path == "/repos/org/repo/pulls":
+            # D4 reconciliation lookup (One Source of Truth PR 4): no PR
+            # exists for the branch yet.
+            return httpx.Response(200, json=[])
         if req.method == "POST" and path == "/repos/org/repo/pulls":
             return httpx.Response(
                 201,

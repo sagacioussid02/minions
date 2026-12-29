@@ -10,6 +10,7 @@
 import { type ActivityEvent } from "./schemas";
 import { prettyRole } from "./roles";
 import { incidentCause, presentError } from "./error-presentation";
+import { isFailureEvent } from "./failure-events";
 
 function actor(e: ActivityEvent): string {
   const role = e.role ? prettyRole(e.role) : null;
@@ -25,6 +26,11 @@ function incidentTitle(p: Record<string, unknown>): string {
   const text = [p["detail"], p["summary"]].find((v) => typeof v === "string" && v);
   return incidentCause(typeof text === "string" ? text : "").title;
 }
+
+// Guardrail kinds (src/minions/activity.py record_guardrail_block), as rules.
+const GUARDRAIL_KIND: Record<string, string> = {
+  protected_branch: "the protected-branch rule (no pushes to main)",
+};
 
 // Job kinds from the tenant job queue (epic #212), as the feed names them.
 const JOB_LABEL: Record<string, string> = {
@@ -74,12 +80,29 @@ export function describe(e: ActivityEvent): string {
     case "sprint_planned":
       return `${who} prepared the sprint plan`;
     case "sprint_skipped": {
-      // #299: every proposed item contradicted the repo's facts.
+      // #299: no sprint — but say which skip this was. #488: when the
+      // grounding check dropped every item, name each item and its
+      // contradiction (the payload carries them); never bundle a guess
+      // at the causes.
       const p = e.payload ?? {};
       const n = typeof p["sprint_number"] === "number" ? ` ${p["sprint_number"]}` : "";
-      const dropped = Array.isArray(p["dropped"]) ? p["dropped"].length : 0;
       const where = e.project ? ` for ${e.project}` : "";
-      return `No sprint${n}${where}: all ${dropped || ""} proposed item${dropped === 1 ? "" : "s"} contradicted the repo (closed issues, another stack's tools, or CI that doesn't exist)`.replace("all  ", "all ");
+      if (p["reason"] === "repo_unreadable") {
+        const detail = typeof p["detail"] === "string" && p["detail"] ? `: ${p["detail"]}` : "";
+        return `No sprint${n}${where}: the repo could not be read, so nothing was planned${detail}`;
+      }
+      if (p["reason"] === "needs_launch_brief") {
+        return `No sprint${n}${where}: a fresh project needs a launch brief before the crew can plan`;
+      }
+      const dropped = Array.isArray(p["dropped"])
+        ? (p["dropped"] as unknown[]).filter((d): d is string => typeof d === "string")
+        : [];
+      const total = typeof p["dropped_total"] === "number" ? p["dropped_total"] : dropped.length;
+      if (!dropped.length) {
+        return `No sprint${n}${where}: nothing proposed survived the check against the repo`;
+      }
+      const more = total > dropped.length ? `; and ${total - dropped.length} more` : "";
+      return `No sprint${n}${where}: ${total} proposed item${total === 1 ? "" : "s"} contradicted the repo — ${dropped.join("; ")}${more}`;
     }
     case "ritual_missed": {
       const label =
@@ -93,11 +116,27 @@ export function describe(e: ActivityEvent): string {
       const p = e.payload ?? {};
       const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
       const where = e.project ? ` for ${e.project}` : "";
+      const attemptNum = typeof p["attempt"] === "number" ? p["attempt"] : null;
+      const maxAttempts = typeof p["max_attempts"] === "number" ? p["max_attempts"] : null;
       const attempt =
-        typeof p["attempt"] === "number" && typeof p["max_attempts"] === "number"
-          ? ` (try ${p["attempt"]} of ${p["max_attempts"]})`
-          : "";
-      const verdict = e.event === "job_dead" ? "FAILED, out of retries" : "failed, will retry";
+        attemptNum !== null && maxAttempts !== null ? ` (try ${attemptNum} of ${maxAttempts})` : "";
+      // #423: "out of retries" only when the attempt count says so — a job
+      // dead on try 1 of 3 (e.g. guardrail-blocked) is FAILED, not out of
+      // retries.
+      const outOfRetries = attemptNum !== null && maxAttempts !== null && attemptNum >= maxAttempts;
+      const verdict =
+        e.event === "job_dead"
+          ? outOfRetries
+            ? "FAILED, out of retries"
+            : "FAILED"
+          : "failed, will retry";
+      // RCA-2 R4: a failure a later run of the same job has succeeded past
+      // is history, not a current failure — the same #415 recovery rule
+      // Home's tile and the Jobs list apply. Say it recovered instead of
+      // leaving the River contradicting Home's "no failures".
+      if (e.recovered_at) {
+        return `${label}${where} ${verdict}${attempt} — recovered: a later run succeeded${e.error ? `: ${presentError(e.error).headline}` : ""}`;
+      }
       return `${label}${where} ${verdict}${attempt}${e.error ? `: ${presentError(e.error).headline}` : ""}`;
     }
     case "llm_fallback": {
@@ -108,6 +147,11 @@ export function describe(e: ActivityEvent): string {
       const model = typeof p["model"] === "string" ? ` (${p["model"]})` : "";
       const where = e.project ? ` for ${e.project}` : "";
       return `LLM DEGRADED${where}: running on ${step}${model}${e.error ? ` because ${presentError(e.error).headline}` : ""}`;
+    }
+    case "ask_failed": {
+      // First-user test B1: Ask your crew failed and nothing said so.
+      const why = e.error ? `: ${presentError(e.error).headline}` : "";
+      return `Ask your crew could not answer${e.project ? ` for ${e.project}` : ""}${why}`;
     }
     case "llm_fallback_unconfigured": {
       // #284: a config warning before any outage — the cascade has no step
@@ -212,10 +256,27 @@ export function describe(e: ActivityEvent): string {
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} updated the launch budget`;
     }
+    case "crew_hello": {
+      // team-presets D6: the member's own intro, composed from stored fields.
+      const line = e.payload?.["intro"];
+      return typeof line === "string" && line ? line : `${who} joined the team`;
+    }
     case "launch_sprint_closed": {
       // The crew's own summary line (built from task and PR facts, never a model).
       const line = e.payload?.["summary"];
       return typeof line === "string" && line ? line : `${who} closed a launch sprint`;
+    }
+    case "guardrail_blocked": {
+      // Say what was refused and where, not just that something was: the
+      // recorded detail ("push refused on 'main' in owner/repo") is the
+      // whole story, and the kind names the rule.
+      const kinds = Array.isArray(e.payload?.["agents"]) ? (e.payload["agents"] as unknown[]) : [];
+      const kind = typeof kinds[0] === "string" ? kinds[0] : "";
+      const rule = GUARDRAIL_KIND[kind] ?? "a safety rule";
+      const where = e.project ? ` @ ${e.project}` : "";
+      return e.error
+        ? `Blocked by ${rule}${where}: ${e.error}`
+        : `Blocked by ${rule}${where}`;
     }
     default:
       // Friendly fall-through: "engineer @ AaaG · pr pushed 4 files" —
@@ -267,18 +328,10 @@ export function eventClass(e: ActivityEvent): EventClass | null {
     case "pr_opened":
     case "pr_merged":
       return "pr";
-    case "crew_failed":
-    case "job_dead":
-    case "job_retrying":
-    case "ritual_missed":
-    case "notification_failed":
-    case "llm_fallback":
-    case "llm_fallback_unconfigured":
-    case "site_down":
-    case "deploy_check_failed":
-      return "failure";
     default:
-      return null;
+      // One failure definition for the River and Home's Failures tile
+      // (first-user test M3); see lib/failure-events.ts.
+      return isFailureEvent(e) ? "failure" : null;
   }
 }
 
@@ -289,7 +342,7 @@ export function deepLinks(e: ActivityEvent): Array<{ label: string; href: string
     // scrum row's decision id is the ritual record — its scrum notes.
     out.push({
       label: e.event === "scrum_created" ? "Scrum notes" : "Decision",
-      href: `/decision/${e.decision_id}`,
+      href: `/hq/decisions/${e.decision_id}`,
     });
   }
   const prUrl = (e.payload?.["pr_url"] as string | undefined) ?? null;

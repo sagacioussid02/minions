@@ -10,6 +10,7 @@ import type {
 } from "@/lib/schemas";
 import { agentSeedFor, prettyRole } from "@/lib/roles";
 import { Avatar } from "@/components/Avatar";
+import { LocalTime } from "@/components/time/LocalTime";
 import { AgentLabel } from "@/components/AgentLabel";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { RoundTable } from "@/components/meetings/RoundTable";
@@ -293,7 +294,7 @@ function MeetingRow({
           </p>
           {/* Meeting metadata: start, duration, attendees, turns. */}
           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
-            <span>started · {fmtDateTime(meeting.started_at)}</span>
+            <span>started · <LocalTime iso={meeting.started_at} variant="datetime" /></span>
             <span>
               {live ? "running" : "total"} ·{" "}
               {fmtDuration(meeting.started_at, meeting.last_event_at)}
@@ -312,10 +313,7 @@ function MeetingRow({
   );
 }
 
-function fmtDateTime(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
-}
+
 
 function fmtDuration(startIso: string, endIso: string): string {
   const ms = new Date(endIso).getTime() - new Date(startIso).getTime();

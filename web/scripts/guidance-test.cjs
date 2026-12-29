@@ -82,3 +82,39 @@ test("one-off requests fail explicitly while the worker is unavailable", async (
   assert.equal(result.status, 503);
   assert.match(result.body.error, /unavailable/);
 });
+
+function loadPanelHelpers() {
+  const source = fs.readFileSync(path.join(__dirname, "../components/crew/GuidancePanel.tsx"), "utf8");
+  const slice = source.slice(
+    source.indexOf("export function pickProject"),
+    source.indexOf("export function guidanceRows"),
+  );
+  const compiled = ts.transpileModule(slice, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, { exports: mod });
+  return { source, pickProject: mod.pickProject };
+}
+
+test("the instructions card picks the selected project, else the first registered one", () => {
+  const { pickProject } = loadPanelHelpers();
+  const projects = [
+    { project: "alpha", name: "Alpha", guidance: "" },
+    { project: "beta", name: "Beta", guidance: "focus" },
+  ];
+  assert.equal(pickProject([], null), null);
+  assert.equal(pickProject(projects, null).project, "alpha");
+  assert.equal(pickProject(projects, "beta").project, "beta");
+  assert.equal(pickProject(projects, "beta").guidance, "focus");
+  // A pick whose project was since removed falls back to the first project.
+  assert.equal(pickProject(projects, "gone").project, "alpha");
+});
+
+test("the instructions card is a project selector with one editor, not stacked editors", () => {
+  const { source } = loadPanelHelpers();
+  assert.match(source, /<select/);
+  assert.match(source, /pickProject\(query\.data\.projects, selected\)/);
+  assert.match(source, /<GuidanceEditor key=\{project\.project\} project=\{project\} \/>/);
+  assert.doesNotMatch(source, /projects\.map\(\(project\) => <GuidanceEditor/);
+});

@@ -22,7 +22,7 @@ function load(file, imports = {}) {
 
 const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", { "./roles": roles, "./error-presentation": ep });
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 const vocab = load("lib/vocabulary.ts");
 
 test("a skipped sprint names the sprint, the project and why", () => {
@@ -32,7 +32,7 @@ test("a skipped sprint names the sprint, the project and why", () => {
   });
   assert.equal(
     line,
-    "No sprint 21 for demo-site: all 2 proposed items contradicted the repo (closed issues, another stack's tools, or CI that doesn't exist)",
+    'No sprint 21 for demo-site: 2 proposed items contradicted the repo — "Close issue #1" (…); "Confirm CI is live" (…)',
   );
   assert.equal(vocab.eventPhrase("sprint_skipped"), "skipped a sprint: nothing grounded");
 });

@@ -31,6 +31,7 @@ const TIER_BY_ROLE: Record<string, RoleTier> = {
   qa_engineer: "audit",
   security_champion: "audit",
   test_architect: "audit",
+  ui_healthchecker: "audit",
   // Shared specialists
   cloud_devops: "specialist",
   devsecops: "specialist",
@@ -95,6 +96,7 @@ const ROLE_SHORT_LABEL: Record<string, string> = {
   performance_engineer: "Perf Engg",
   data_engineer: "Data Engg",
   documentation_engineer: "Docs Engg",
+  ui_healthchecker: "UI Health",
 };
 
 export function roleShortLabel(role: string): string {

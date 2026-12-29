@@ -21,7 +21,7 @@ function load(file, imports = {}) {
   return exports;
 }
 
-const jobs = load("lib/jobs.ts", { "./actions-dispatch": { dispatchTenantWorkflow: async () => true } });
+const jobs = load("lib/jobs.ts", { "./actions-dispatch": { dispatchTenantWorkflow: async () => true }, "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) }, });
 const { deploymentUpdateFromEvent, applyDeploymentUpdate, acceptableUrl, enqueueDeployChecks } = load(
   "lib/deployment-webhook.ts",
   { "./jobs": jobs },

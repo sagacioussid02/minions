@@ -4,7 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { approvalHref, type ApprovalItem, type ApprovalPlanItem } from "@/lib/decisions-inbox";
+import {
+  approvalHref,
+  waitingLabel,
+  type ApprovalItem,
+  type ApprovalPlanItem,
+} from "@/lib/decisions-inbox";
 import type { HeadlineCounters } from "@/lib/schemas";
 
 async function fetchHeadline(): Promise<HeadlineCounters> {
@@ -114,6 +119,9 @@ function DecisionCard({ item, onResolved }: { item: ApprovalItem; onResolved: (t
         <span>{item.project}</span>
         {item.sprint_number !== null && <span>Sprint {item.sprint_number}</span>}
         {item.risk && <span>{item.risk} risk</span>}
+        {waitingLabel(item.created_at, Date.now()) && (
+          <span suppressHydrationWarning>{waitingLabel(item.created_at, Date.now())}</span>
+        )}
       </div>
       <p className="mt-2 break-words text-base text-[var(--text-primary)]">{item.summary}</p>
       <PlanItems items={item.plan_items} />

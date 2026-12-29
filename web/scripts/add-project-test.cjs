@@ -39,7 +39,7 @@ const recordingSql = async (strings, ...values) => {
   dbCalls.push({ strings, values });
   return [];
 };
-const tp = load("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql } });
+const tp = load("lib/tenant-projects.ts", { "./db": { sql: () => recordingSql }, "./writer-stamp": { writerStamp: () => ({ writer_fleet: "web", writer_commit: "test-commit", writer_db: "test-endpoint/test-db" }) }, });
 
 const goodManifest = () =>
   tp.buildManifest({
@@ -216,12 +216,9 @@ test("the add route verifies server-side and writes only through the validated p
   assert.match(route, /listInstallationRepos/);
   assert.match(route, /createProjectValidated/);
   assert.doesNotMatch(route, /[^A-Za-z]createProject\(/);
-  // First planning + scrum queued like onboarding's Step C, same dedupe keys.
-  assert.match(route, /enqueueJob/);
-  assert.match(route, /weekly_planning/);
-  assert.match(route, /scrum/);
-  assert.match(route, /ritualKey/);
-  assert.match(route, /add_project/);
+  // onboarding-v2 task 5: nothing is queued here; finishing the project's
+  // own steps queues its analysis, which queues the first planning.
+  assert.doesNotMatch(route, /enqueueJob/);
   // Adding a project must not disturb the tenant's onboarding state.
   assert.doesNotMatch(route, /saveOnboardingStep/);
 });

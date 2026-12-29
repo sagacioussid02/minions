@@ -22,7 +22,7 @@ export default async function MeetingsPage() {
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <main className="flex-1 space-y-8 overflow-y-auto p-6">
+      <main className="flex-1 space-y-5 overflow-y-auto p-4">
         <UpcomingRituals rituals={upcoming} />
         <MeetingsList meetings={meetings} />
       </main>

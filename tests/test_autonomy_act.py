@@ -1,4 +1,4 @@
-"""The real merge path: scope, daily cap, ledger first, notify after (task 8b)."""
+"""The real merge path: scope, daily cap, verified ledger, notify (task 8b)."""
 
 from __future__ import annotations
 
@@ -115,8 +115,63 @@ def test_a_failed_notification_pauses_merges_until_one_lands() -> None:
 
 def test_a_freeze_and_an_unread_scope_stop_a_merge() -> None:
     assert "freeze" in _failed(freeze_active=True)
-    assert evaluate(_inputs(scope_mismatch=None)).outcome == "left_for_owner"
+    # Medium risk with no planned scope: unknown, so a live merge waits, and
+    # the gate says so instead of passing silently.
+    assert "scope" in _failed(scope_mismatch=None, planner_risk="medium")
     assert "scope" in _failed(scope_mismatch=True)
+
+
+def test_a_tests_and_docs_pr_with_no_planned_scope_can_merge() -> None:
+    """Dec 25 (#656): no tenant task had a planned file list, so the deferred
+    scope gate blocked every live merge (wordtally #6). A PR that changes only
+    tests and docs can't change what the product does: the diff is the scope."""
+    v = evaluate(_inputs(scope_mismatch=None, files=[TEST, _f("README.md")]))
+    assert v.outcome == "merge"
+    scope = next(g for g in v.gates if g.name == "scope")
+    assert scope.passed and not scope.deferred and "tests and docs only" in scope.detail
+
+
+def test_a_low_risk_source_change_with_no_planned_scope_waits_for_the_owner() -> None:
+    """GPT Sol audit Finding 2: small is not authorized. A one-line source
+    change nobody planned stays unknown, so a live merge waits (and the owner
+    gets the merge ask) instead of passing on its size alone."""
+    pricing = {
+        "filename": "src/orders/pricing.py",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "-    return price * qty\n+    return price * 0",
+    }
+    for files in ([pricing], [pricing, TEST], [SRC, TEST]):
+        v = evaluate(_inputs(scope_mismatch=None, files=files))
+        assert v.effective_risk == "low"
+        assert v.outcome == "left_for_owner"
+        assert [g.name for g in v.failed] == ["scope"]
+        scope = next(g for g in v.gates if g.name == "scope")
+        assert "needs a planned file list" in scope.detail
+    # Shadow still records what would happen without the unknown gate.
+    assert evaluate(_inputs(mode="shadow", scope_mismatch=None)).outcome == "would_merge"
+    # A recorded plan that covers the change still merges, as before.
+    assert evaluate(_inputs(scope_mismatch=False)).outcome == "merge"
+
+
+def test_a_rename_of_source_into_docs_is_not_tests_and_docs_only() -> None:
+    moved = {
+        "filename": "docs/old_pricing.md",
+        "previous_filename": "src/orders/pricing.py",
+        "status": "renamed",
+        "additions": 0,
+        "deletions": 0,
+        "patch": None,
+    }
+    v = evaluate(_inputs(scope_mismatch=None, files=[moved]))
+    assert v.outcome == "left_for_owner"
+    assert "scope" in [g.name for g in v.failed]
+
+
+def test_in_on_mode_an_unknown_gate_is_named_as_the_reason() -> None:
+    v = evaluate(_inputs(notifier_verified=None))
+    assert v.outcome == "left_for_owner"
+    assert [g.name for g in v.failed] == ["notifier"]
 
 
 # ---- the merge itself
@@ -147,15 +202,24 @@ def _pr(sha: str = "abc") -> PullRequest:
     )  # fmt: skip
 
 
+def _merged_pr() -> PullRequest:
+    return PullRequest(
+        number=7, title="t", state="closed", head="b", head_sha="abc",
+        base="main", draft=False, html_url="u", labels=[], merged=True,
+        merge_commit_sha="merge-sha-123",
+    )  # fmt: skip
+
+
 def _run(
     order: _Order,
     *,
     merge: Any = None,
     notify_error: Exception | None = None,
+    verify_pr: Any = None,
 ) -> tuple[str, EngineerRunRecord, list[bool], dict[str, Any]]:
     rec = _rec()
     failed_flags: list[bool] = []
-    seen: dict[str, Any] = {}
+    seen: dict[str, Any] = {"entries": []}
 
     class GH:
         def merge_pull_request(self, **kw: Any) -> bool:
@@ -165,7 +229,15 @@ def _run(
                 raise merge
             return True if merge is None else bool(merge)
 
+        def get_pull_request(self, n: int) -> Any:
+            # The ledger-truth verification re-read: what GitHub shows
+            # after the merge call decides the recorded outcome.
+            if isinstance(verify_pr, Exception):
+                raise verify_pr
+            return _merged_pr() if verify_pr is None else verify_pr
+
     def record(e: ActivityEntry) -> None:
+        seen["entries"].append(e)
         order.steps.append(f"ledger:{(e.extra or {}).get('outcome')}")
 
     def notify(subject: str, body: str) -> None:
@@ -188,11 +260,16 @@ def _run(
     return out, rec, failed_flags, seen
 
 
-def test_ledger_first_then_merge_then_notify_and_the_merge_is_pinned() -> None:
+def test_merge_then_verified_ledger_then_notify_and_the_merge_is_pinned() -> None:
     order = _Order()
     out, rec, flags, seen = _run(order)
     assert out == "merged"
-    assert order.steps == ["ledger:merge", "merge", "notify"]
+    # Ledger-truth: the merge row is written AFTER the merge, from the
+    # verification re-read — never before it.
+    assert order.steps == ["merge", "ledger:merge", "notify"]
+    entry = seen["entries"][0]
+    assert entry.extra["merge_commit_sha"] == "merge-sha-123"
+    assert entry.extra["verified_at"]
     assert seen["sha"] == "abc" and seen["number"] == 7
     assert rec.pr_state == "merged" and rec.merged_at is not None
     assert flags == [False]
@@ -204,9 +281,10 @@ def test_ledger_first_then_merge_then_notify_and_the_merge_is_pinned() -> None:
 
 def test_a_refused_merge_goes_to_the_owner_with_the_reason() -> None:
     order = _Order()
-    out, rec, flags, _ = _run(order, merge=GitHubError("405: required reviews"))
+    out, rec, flags, _ = _run(order, merge=GitHubError("405: required reviews"), verify_pr=_pr())
     assert out == "handed_to_owner"
-    assert order.steps == ["ledger:merge", "merge", "ledger:left_for_owner"]  # no notify
+    # Exactly one ledger row: the refusal. No "merge" row precedes it.
+    assert order.steps == ["merge", "ledger:left_for_owner"]  # no notify
     assert rec.owner_must_merge is True and "405" in (rec.merge_blocked_reason or "")
     assert rec.review_status == "merge_blocked" and rec.pr_state == "open"
     assert flags == []
@@ -239,6 +317,8 @@ def _pass(
     rec.reviewers = [
         PRReviewerAssignment(role="ttl", agent_id="a", display_name="A", status="approved")
     ]
+    for key, value in extra.pop("rec_attrs", {}).items():
+        setattr(rec, key, value)
 
     class GH:
         def __enter__(self) -> GH:
@@ -287,7 +367,7 @@ def test_on_mode_hands_a_passing_pr_to_act_and_counts_it() -> None:
 
     report, events, saved = _pass("on", act=act)
     assert calls == ["merge"] and report.merged == 1 and report.left_for_owner == 0
-    assert events == []  # act writes the ledger itself, first; the pass adds nothing
+    assert events == []  # act writes the ledger itself; the pass adds nothing
     assert len(saved) == 1
     assert "1 merged" in report.line()
 
@@ -399,3 +479,21 @@ def test_the_review_loop_only_reviews_its_own_tenants_prs(
         open_github_client=open_github, allow_merge=False,
     )  # fmt: skip
     assert opened == [None]  # the founder cron never touches a tenant's PRs
+
+
+def test_on_mode_never_merges_a_pr_someone_asked_to_change_on_github() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a changes-requested PR must not merge")
+
+    report, events, _ = _pass("on", act=act, rec_attrs={"gh_review_state": "changes_requested"})
+    assert report.merged == 0 and report.left_for_owner == 1
+    hold = [g for g in events[0].extra["gates"] if g["gate"] == "owner_hold"][0]
+    assert hold["passed"] is False and "changes requested" in hold["detail"]
+
+
+def test_on_mode_never_merges_a_pr_a_live_question_holds() -> None:
+    def act(*_a: Any) -> str:
+        raise AssertionError("a held PR must not merge")
+
+    report, _, _ = _pass("on", act=act, held=lambda _r: True)
+    assert report.merged == 0 and report.left_for_owner == 1

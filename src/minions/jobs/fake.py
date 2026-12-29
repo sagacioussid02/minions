@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import threading
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
+from minions.db.identity import stamp_run
 from minions.jobs.models import (
     LOST_WORKER_ERROR,
     STALE_AFTER,
@@ -66,6 +68,8 @@ class FakeJobStore:
                     if existing.dedupe_key == job.dedupe_key and existing.is_active:
                         return existing.model_copy()
             stored = job.model_copy(deep=True)
+            # Writer provenance, same as PostgresJobStore.enqueue (PR 1, D3).
+            stamp_run(stored, backend="memory")
             self._jobs[stored.id] = stored
             return stored.model_copy()
 
@@ -130,13 +134,21 @@ class FakeJobStore:
             job.finished_at = now or datetime.now(tz=UTC)
             self._release(job)
 
-    def fail(self, job_id: UUID, error: str, *, now: datetime, worker_id: str | None = None) -> Job:
+    def fail(
+        self,
+        job_id: UUID,
+        error: str,
+        *,
+        now: datetime,
+        worker_id: str | None = None,
+        final: bool = False,
+    ) -> Job:
         with self._lock:
             job = self._held(job_id, worker_id)
             job.last_error = redact(error)
             job.outcome = None  # a note from an earlier attempt (e.g. a defer) no longer applies
             self._release(job)
-            if is_out_of_attempts(job):
+            if final or is_out_of_attempts(job):
                 job.status = JobStatus.DEAD
                 job.finished_at = now
             else:
@@ -154,6 +166,25 @@ class FakeJobStore:
             job.attempts = max(job.attempts - 1, 0)
             job.outcome = reason
             self._release(job)
+
+    def reschedule_untouched(
+        self, expected: Job, run_at: datetime, *, payload_updates: dict[str, Any] | None = None
+    ) -> bool:
+        with self._lock:
+            job = self._jobs.get(expected.id)
+            if (
+                job is None
+                or job.tenant_id != expected.tenant_id
+                or job.status != JobStatus.PENDING
+                or job.run_at != expected.run_at
+                or job.attempts != 0
+                or job.outcome is not None
+            ):
+                return False
+            job.run_at = run_at
+            if payload_updates:
+                job.payload = {**job.payload, **payload_updates}
+            return True
 
     def reschedule(self, job_id: UUID, run_at: datetime) -> None:
         with self._lock:

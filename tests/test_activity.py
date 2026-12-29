@@ -274,3 +274,56 @@ def test_pg_read_log_preserves_tenant_id(monkeypatch: pytest.MonkeyPatch) -> Non
 
     assert "tenant_id" in queries[0]
     assert entries[0].tenant_id == "tenant-a"
+
+
+# ---- Postgres failure path + the enforcement guard (RCA-2 R5) ---------------
+
+
+def _break_pg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select the Postgres path with every PG op raising (transient DB error)."""
+    monkeypatch.setattr(activity, "_use_postgres", lambda: True)
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("pg connection reset")
+
+    monkeypatch.setattr(activity, "_pg_append", _boom)
+    monkeypatch.setattr(activity, "_pg_read_log", _boom)
+    monkeypatch.setattr(activity, "_pg_read_events", _boom)
+
+
+def test_pg_failure_falls_back_to_jsonl_when_enforcement_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Observe mode: a PG error still diverts to JSONL — the guard only
+    logs, so behavior is unchanged until the flip."""
+    _break_pg(monkeypatch)
+    append(_entry())
+    out = read_log()
+    assert [x.run_id for x in out] == ["r1"]
+    events = activity.read_events(["crew_started"])
+    assert [x.run_id for x in events] == ["r1"]
+
+
+def test_pg_failure_raises_when_enforcement_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforcement on: the exception-path JSONL fallback is refused loudly
+    (StoreUnavailableError) on all three paths — append, read_events,
+    read_log — instead of silently diverting to a per-process file."""
+    from minions.db.enforcement import StoreUnavailableError, reset_enforcement
+
+    _break_pg(monkeypatch)
+    monkeypatch.setenv("MINIONS_ENFORCE_SOURCE_OF_TRUTH", "1")
+    reset_enforcement()
+    try:
+        with pytest.raises(StoreUnavailableError):
+            append(_entry())
+        with pytest.raises(StoreUnavailableError):
+            read_log()
+        with pytest.raises(StoreUnavailableError):
+            activity.read_events(["crew_started"])
+    finally:
+        # Remove the env var BEFORE the last cache reset, or the next
+        # enforcement_enabled() call re-caches True and poisons later tests.
+        monkeypatch.delenv("MINIONS_ENFORCE_SOURCE_OF_TRUTH", raising=False)
+        reset_enforcement()
+    # The refused append never reached the JSONL file either.
+    assert read_log() == []

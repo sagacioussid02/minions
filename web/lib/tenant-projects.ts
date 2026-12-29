@@ -6,6 +6,7 @@
  */
 
 import { sql } from "./db";
+import { writerStamp } from "./writer-stamp";
 
 export async function countProjects(tenantId: string): Promise<number> {
   const db = sql();
@@ -13,6 +14,22 @@ export async function countProjects(tenantId: string): Promise<number> {
     SELECT count(*)::int AS n FROM tenant_projects WHERE tenant_id = ${tenantId}
   `) as { n: number }[];
   return rows[0]?.n ?? 0;
+}
+
+/**
+ * Would saving these projects take the tenant over its cap? Only projects that
+ * are not already connected count: re-saving one the tenant already has (the
+ * wizard re-entered, or a retry after a partial save) updates it, it does not
+ * add one (#392). The cap is for adding, not for finishing setup.
+ */
+export function exceedsProjectCap(
+  existingSlugs: readonly string[],
+  submittedSlugs: readonly string[],
+  cap: number,
+): boolean {
+  const have = new Set(existingSlugs);
+  const added = new Set(submittedSlugs.filter((s) => !have.has(s)));
+  return have.size + added.size > cap;
 }
 
 export type TenantProjectSummary = { project: string; name: string; description: string };
@@ -40,10 +57,16 @@ export async function createProject(
   manifest: Record<string, unknown>,
 ): Promise<void> {
   const db = sql();
+  const stamp = writerStamp();
   await db`
-    INSERT INTO tenant_projects (tenant_id, project, manifest_json)
-    VALUES (${tenantId}, ${project}, ${JSON.stringify(manifest)}::jsonb)
-    ON CONFLICT (tenant_id, project) DO UPDATE SET manifest_json =
+    INSERT INTO tenant_projects (tenant_id, project, manifest_json, writer_fleet, writer_commit, writer_db)
+    VALUES (${tenantId}, ${project}, ${JSON.stringify(manifest)}::jsonb,
+            ${stamp.writer_fleet}, ${stamp.writer_commit}, ${stamp.writer_db})
+    ON CONFLICT (tenant_id, project) DO UPDATE SET
+      writer_fleet = EXCLUDED.writer_fleet,
+      writer_commit = EXCLUDED.writer_commit,
+      writer_db = EXCLUDED.writer_db,
+      manifest_json =
       CASE WHEN tenant_projects.manifest_json ? 'planning_guidance'
         THEN jsonb_set(
           EXCLUDED.manifest_json,

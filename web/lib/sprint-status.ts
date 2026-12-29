@@ -16,6 +16,7 @@
  * stored body is never mutated.
  */
 import type { SprintCard } from "./schemas";
+import { formatLocalDate } from "./time-format";
 
 type StatusCard = Pick<
   SprintCard,
@@ -25,9 +26,8 @@ type StatusCard = Pick<
 
 function shortDate(iso: string | null): string | null {
   if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const out = formatLocalDate(iso);
+  return out === "" ? null : out;
 }
 
 /** "Approved by you on Dec 9 · PR #7 merged" — the card's real state. */

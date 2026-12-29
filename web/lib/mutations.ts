@@ -6,6 +6,7 @@
 
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
+import { writerStamp } from "./writer-stamp";
 
 /**
  * Approve a pending decision owned by the caller's tenant. Returns false
@@ -19,16 +20,14 @@ export async function approveDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'approved',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"approved"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "approved via operator console"}::text)
-      )
+    SET status = 'approved', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"approved"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "approved via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'
@@ -49,16 +48,14 @@ export async function rejectDecision(
 ): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
+  const stamp = writerStamp();
   const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'rejected',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"rejected"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "rejected via operator console"}::text)
-      )
+    SET status = 'rejected', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"rejected"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "rejected via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
       AND status = 'pending'
@@ -119,6 +116,8 @@ export async function loadMergeContext(decisionId: string): Promise<{
       er.pr_url,
       (er.payload->>'pr_number')::int AS pr_number,
       er.payload->>'ci_conclusion' AS ci_conclusion,
+      er.payload->>'gh_review_state' AS gh_review_state,
+      er.payload->>'review_status' AS review_status,
       er.pr_state
     FROM decisions d
     LEFT JOIN engineer_runs er ON er.decision_id = d.id::text AND er.tenant_id = ${tid}
@@ -132,6 +131,8 @@ export async function loadMergeContext(decisionId: string): Promise<{
     pr_url: string | null;
     pr_number: number | null;
     ci_conclusion: string | null;
+    gh_review_state: string | null;
+    review_status: string | null;
     pr_state: string | null;
   }>;
   if (rows.length === 0) return { ok: false, reason: "decision not found" };
@@ -140,6 +141,11 @@ export async function loadMergeContext(decisionId: string): Promise<{
   if (r.risk !== "low") return { ok: false, reason: `risk is ${r.risk}, not low` };
   if (r.ci_conclusion !== "success")
     return { ok: false, reason: `ci is ${r.ci_conclusion ?? "unknown"}, not success` };
+  // Review of #602: a standing request for changes blocks the merge here too.
+  if (r.gh_review_state === "changes_requested")
+    return { ok: false, reason: "a reviewer on GitHub has requested changes" };
+  if (r.review_status === "changes_requested")
+    return { ok: false, reason: "a crew reviewer has requested changes" };
   if (!r.pr_number || !r.pr_url) return { ok: false, reason: "no associated PR" };
   if (r.pr_state === "merged") return { ok: false, reason: "already merged" };
   return {

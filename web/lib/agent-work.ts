@@ -43,7 +43,44 @@ export type WorkLine = {
   facts: string[];
   pr_url: string | null;
   decision_id: string | null;
+  /** An open PR's merge requirements, as the review loop last recorded them (engineer-loop D4). */
+  requirements: Requirement[];
 };
+
+export type Requirement = {
+  name: string;
+  label: string;
+  /** null: not decided yet. */
+  met: boolean | null;
+  detail: string;
+};
+
+const REQUIREMENT_LABEL: Record<string, string> = {
+  peer: "Peer review",
+  qa: "QA",
+  verification: "Self-verification",
+  permission: "Merge permission",
+};
+
+/** The requirements recorded on an engineer run; malformed entries are dropped. */
+export function requirementsOf(run: Record<string, unknown> | null): Requirement[] {
+  const raw = run?.requirements;
+  if (!Array.isArray(raw)) return [];
+  const out: Requirement[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const name = text(o.name);
+    if (!name) continue;
+    out.push({
+      name,
+      label: REQUIREMENT_LABEL[name] ?? name,
+      met: o.met === true ? true : o.met === false ? false : null,
+      detail: text(o.detail) ?? "",
+    });
+  }
+  return out;
+}
 
 const EFFORT: Record<string, string> = { xs: "XS", s: "S", m: "M", l: "L", xl: "XL" };
 
@@ -84,7 +121,10 @@ function runOutcome(row: WorkRow): Outcome {
   if (run.skipped === true || run.skipped === "true") {
     return { outcome: "Stopped before a PR", tone: "bad", detail: text(run.skip_reason) };
   }
-  if (pr !== null || row.pr_url) return { outcome: `${name} open`, tone: "open", detail: null };
+  if (pr !== null || row.pr_url) {
+    const waits = text(run.waiting_on);
+    return { outcome: `${name} open`, tone: "open", detail: waits ? `Waits on: ${waits}` : null };
+  }
   return { outcome: "No PR recorded", tone: "plain", detail: null };
 }
 
@@ -155,6 +195,7 @@ export function workLine(row: WorkRow): WorkLine {
     // A URL that failed the repo check is never linked.
     pr_url: row.run?.pr_url_unverified ? null : row.pr_url,
     decision_id: row.decision_id,
+    requirements: row.kind === "built" && tone === "open" ? requirementsOf(row.run) : [],
   };
 }
 

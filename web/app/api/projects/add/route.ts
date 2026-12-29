@@ -12,9 +12,6 @@ import {
   listProjectConnections,
   planAddProject,
 } from "@/lib/tenant-projects";
-import { sql } from "@/lib/db";
-import { dispatchTenantWorkflow } from "@/lib/actions-dispatch";
-import { dispatchViaActions, enqueueJob, ritualKey, wakeWorker } from "@/lib/jobs";
 
 type AddProjectBody = {
   repoFullName?: string;
@@ -112,43 +109,9 @@ export async function POST(req: NextRequest) {
 
   await createProjectValidated(tenant.tenant_id, plan.slug, plan.manifest);
 
-  // Queue the first planning and scrum for the new project, due now — the
-  // same first-occurrence enqueue onboarding performs (dossier route).
-  // The rows are durable: a failed wake only delays them to the next
-  // dispatcher tick. A failed insert is reported, never swallowed.
-  const db = sql();
-  let queued = 0;
-  let failed = 0;
-  for (const kind of ["weekly_planning", "scrum"] as const) {
-    try {
-      await enqueueJob(db, {
-        tenantId: tenant.tenant_id,
-        kind,
-        project: plan.slug,
-        dedupeKey: ritualKey(tenant.tenant_id, plan.slug, kind),
-        payload: { source: "add_project" },
-      });
-      queued++;
-    } catch (err) {
-      failed++;
-      console.error(`[projects/add] could not queue ${kind} for ${plan.slug}`, err);
-    }
-  }
-
-  if (dispatchViaActions()) {
-    await dispatchTenantWorkflow("tenant_bootstrap.yml", { tenant_id: tenant.tenant_id });
-  } else if (queued > 0) {
-    await wakeWorker();
-  }
-
-  if (failed > 0) {
-    return NextResponse.json({
-      ok: true,
-      project: plan.slug,
-      jobs: { queued, failed },
-      warning:
-        "The project is connected, but the crew's first sprint could not be fully queued. Its regular schedule will start it.",
-    });
-  }
-  return NextResponse.json({ ok: true, project: plan.slug, jobs: { queued, failed } });
+  // Nothing is queued here (onboarding-v2 task 5): the owner goes through the
+  // project's own steps next, and finishing them queues its analysis, which
+  // queues the first planning. If the owner stops halfway, the scheduler's
+  // backstop analyses a project that has no dossier.
+  return NextResponse.json({ ok: true, project: plan.slug });
 }

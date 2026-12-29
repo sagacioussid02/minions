@@ -184,7 +184,13 @@ def test_sync_resolves_tenant_manifests_by_tenant_and_name(tmp_path: Path) -> No
     )
 
     assert [o.error for o in report.outcomes] == [None]
-    assert seen == ["/repos/acme-labs/demo-site/pulls/2"]
+    # The lifecycle read comes first; PR 5 task 1 then enriches the same
+    # record with GitHub's review + check state.
+    assert seen == [
+        "/repos/acme-labs/demo-site/pulls/2",
+        "/repos/acme-labs/demo-site/pulls/2/reviews",
+        "/repos/acme-labs/demo-site/commits/s/check-runs",
+    ]
     synced = store.get("dec-1")
     assert synced is not None
     assert synced.pr_state == "merged"
@@ -280,4 +286,10 @@ def test_a_run_hidden_by_rls_does_not_sink_the_whole_sync(tmp_path: Path) -> Non
         decision_store=decisions,
     )
     assert [o.error for o in report.outcomes] == [None]
-    assert seen == ["/repos/acme-labs/demo-site/pulls/2"]
+    # The lifecycle read comes first; PR 5 task 1 then enriches the same
+    # record with GitHub's review + check state.
+    assert seen == [
+        "/repos/acme-labs/demo-site/pulls/2",
+        "/repos/acme-labs/demo-site/pulls/2/reviews",
+        "/repos/acme-labs/demo-site/commits/s/check-runs",
+    ]

@@ -21,6 +21,7 @@ import {
   tenantDailyCap,
   userTurnsLastMinute,
 } from "@/lib/agent-chat/cost";
+import { sql } from "@/lib/db";
 import { getCurrentTenant } from "@/lib/tenant";
 import {
   appendMessage,
@@ -180,6 +181,22 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
     return NextResponse.json(payload);
   } catch (err) {
     console.error("[/api/agents/.../chat POST]", err);
+    // First-user test B1: an Ask failure was only logged here, so Home said
+    // "No new failures" while the owner read a raw API error. Record it as
+    // an activity event the Failures tile counts. Best effort.
+    try {
+      await sql()`
+        INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload, tenant_id)
+        VALUES (
+          NOW(), 'ask_failed', ${parsed.project ?? null}, '', 'agent_chat',
+          ${`ask-failed-${agent_id}-${Date.now()}`},
+          ${(err instanceof Error ? err.message : String(err)).slice(0, 500)},
+          ${JSON.stringify({ agent_id, agents: [parsed.role] })}::jsonb, ${tenant.tenant_id}
+        )
+      `;
+    } catch (logErr) {
+      console.error("[/api/agents/.../chat POST] could not record ask_failed", logErr);
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "internal" },
       { status: 500 },

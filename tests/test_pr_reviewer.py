@@ -213,3 +213,43 @@ def test_review_without_repo_tree_keeps_legacy_behavior() -> None:
         repo_files=None,
     )
     assert review.verdict == "approve"
+
+
+# ---------------------------------------------------------------------------
+# Dec 25: ts-tally's API_SURFACE.md named `dist/index.js` and `dist/index.d.ts`.
+# Both come from `tsc`; dist/ is git-ignored, so they can never be in the tree.
+# The claim check refused the PR twice and no PR opened.
+# ---------------------------------------------------------------------------
+
+
+def _doc_pr(*lines: str, name: str = "API_SURFACE.md") -> list[dict]:
+    patch = "@@ -0,0 +1,3 @@\n" + "".join(f"+{line}\n" for line in lines)
+    return [{"filename": name, "status": "added", "additions": len(lines), "patch": patch}]
+
+
+TS_REPO = ["package.json", "tsconfig.json", "src/index.ts", "src/split.ts", "README.md"]
+
+
+def test_build_output_named_in_docs_is_not_a_false_claim() -> None:
+    pr = _doc_pr("Entry: `dist/index.js`, types in `dist/index.d.ts`.")
+    assert find_unverifiable_claims(pr, TS_REPO) == []
+
+
+def test_typescript_sources_count_under_their_compiled_name() -> None:
+    pr = _doc_pr("See [the entry](src/index.js) and `src/split.js`.")
+    assert find_unverifiable_claims(pr, TS_REPO) == []
+
+
+def test_build_output_still_needs_something_that_builds_it() -> None:
+    pr = _doc_pr("Entry: `dist/index.js`.")
+    assert find_unverifiable_claims(pr, ["README.md", "index.html"]) != []
+
+
+def test_a_tracked_output_dir_is_checked_like_any_other() -> None:
+    pr = _doc_pr("Entry: `dist/missing.js`.")
+    assert find_unverifiable_claims(pr, [*TS_REPO, "dist/index.js"]) != []
+
+
+def test_a_missing_source_is_still_flagged() -> None:
+    pr = _doc_pr("Helpers live in `src/helpers.js`.")
+    assert find_unverifiable_claims(pr, TS_REPO) != []

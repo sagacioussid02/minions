@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 
 from minions.approval.store import IMMUTABLE_PROPOSAL_FIELDS
 from minions.db.connection import connect
+from minions.db.tolerant import parse_rows
 from minions.models.decision import Decision, DecisionStatus
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,41 @@ _UPSERT_SET = """
         '{}'::jsonb
     )
 """
+
+
+def _decision_from_row(
+    payload_raw: object, tenant_id_column: object, resolved_at_column: object = None
+) -> Decision:
+    """Rebuild a Decision from a (payload, tenant_id) row.
+
+    The payload is the model's own dump, but its ``tenant_id`` is not the
+    whole truth: ``save`` deliberately omits the column for an unstamped
+    decision so the column DEFAULT attributes the row (founder decisions
+    are filed with ``tenant_id=None`` — "None means the founder" — and land
+    under the founder tenant). Reads used to reconstruct from the payload
+    alone, so a founder decision came back with ``tenant_id=None`` forever
+    and never matched the founder tenant's manifests in the tenant execute
+    sweep (issue #589). The column is the attribution of record: when the
+    payload carries no tenant, the column value fills in. A payload that
+    DOES carry a tenant wins — it is what the writer last stamped, and a
+    re-stamp must not be overridden by the older column value.
+    """
+    payload = payload_raw if isinstance(payload_raw, dict) else json.loads(str(payload_raw))
+    decision = Decision.model_validate(payload)
+    if decision.tenant_id is None and tenant_id_column is not None:
+        decision.tenant_id = str(tenant_id_column)
+    # The ``resolved_at`` COLUMN is the approval time of record. The web
+    # console approves by writing the column and the payload's status, not
+    # the payload's ``resolved_at``; Python writes both to the same value
+    # (``save`` never wipes the column). Read from the payload alone, a
+    # console-approved sprint had no approval time, so its window started
+    # at creation: quantumanic Sprint 13 was judged "window ended" 36
+    # minutes after approval (Dec 27, #725). Where the two disagree, the
+    # column wins, so a console approval is never shadowed by an older
+    # payload time.
+    if isinstance(resolved_at_column, datetime) and decision.status is not DecisionStatus.PENDING:
+        decision.resolved_at = resolved_at_column
+    return decision
 
 
 class PostgresDecisionStore:
@@ -123,35 +159,31 @@ class PostgresDecisionStore:
     def get(self, decision_id: UUID | str) -> Decision | None:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT payload FROM decisions WHERE id = %s",
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s",
                 (str(decision_id),),
             )
             row = cur.fetchone()
         if row is None:
             return None
-        payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
-        return Decision.model_validate(payload)
+        return _decision_from_row(*row)
 
     def list_all(self) -> list[Decision]:
         with connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT payload FROM decisions ORDER BY created_at DESC")
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions ORDER BY created_at DESC"
+            )
             rows = cur.fetchall()
-        return [
-            Decision.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(*r))
 
     def list_by_status(self, status: DecisionStatus) -> list[Decision]:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT payload FROM decisions WHERE status = %s ORDER BY created_at DESC",
+                "SELECT payload, tenant_id, resolved_at FROM decisions "
+                "WHERE status = %s ORDER BY created_at DESC",
                 (status.value,),
             )
             rows = cur.fetchall()
-        return [
-            Decision.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0]))
-            for r in rows
-        ]
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(*r))
 
     def update_status(
         self,

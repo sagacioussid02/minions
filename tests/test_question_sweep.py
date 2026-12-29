@@ -328,3 +328,124 @@ def test_clocks_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Clocks.from_env().decide_after == 49 * H
     monkeypatch.setenv("MINIONS_QUESTION_NUDGE_HOURS", "soon")
     assert Clocks.from_env().nudges == Clocks().nudges
+
+
+# ---- project-direction B3: a direction meeting's questions ----------------------
+
+
+def test_a_direction_question_is_asked_at_once_with_a_72_hour_window() -> None:
+    q = _q(
+        "Who is the first user?",
+        status=QuestionStatus.OPEN,
+        created_at=T0 - H,  # an hour old: a role's question would still wait a day
+        direction_id="dir-1",
+        why="The vision depends on it.",
+        default_answer="Solo developers.",
+    )
+    w = _World(q)
+    w.sweep(T0)
+    got = w.get(q)
+    assert got.status is QuestionStatus.ASKED
+    assert got.decide_at == T0 + 72 * H
+    (_, _, body) = w.emails[0]
+    assert "Product Owner, Project team asks" in body
+    assert "Why: The vision depends on it." in body
+    assert "If you don't answer: Solo developers." in body
+    # The record's default is the one consequence line; the composer's
+    # direction text is not appended as a second "if you don't answer".
+    assert body.count("If you don't answer") == 1
+
+
+def test_a_direction_question_past_its_deadline_is_left_to_the_direction_meeting() -> None:
+    q = _q(
+        "Who is the first user?",
+        status=QuestionStatus.ASKED,
+        asked_at=T0 - 80 * H,
+        nudges_sent=2,
+        decide_at=T0 - H,
+        direction_id="dir-1",
+        default_answer="Solo developers.",
+    )
+    w = _World(q)
+    report = w.sweep(T0, judge=True)
+    assert w.queued == [] and report.dropped == []
+    assert w.get(q).status is QuestionStatus.ASKED
+
+
+# --- beta design rule 4: merge asks and goal reminders ---------------------------
+
+
+def test_merge_ask_is_asked_at_once_reminded_and_never_judged_or_dropped() -> None:
+    q = _q(
+        'PR #6 "fix: countWords" is ready for you to merge.',
+        kind="merge_pr",
+        status=QuestionStatus.OPEN,
+        created_at=T0,
+        related_pr_url="https://github.com/duetclaude/wordtally/pull/6",
+    )
+    w = _World(q)
+    w.prs[q.related_pr_url] = "open"  # type: ignore[index]
+
+    r = w.sweep(T0)
+    saved = w.get(q)
+    assert r.asked == [str(q.id)] and len(w.emails) == 1
+    assert saved.status is QuestionStatus.ASKED and saved.authority == "owner"
+    assert saved.decide_at is None
+
+    w.sweep(T0 + 24 * H)
+    w.sweep(T0 + 72 * H)
+    assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
+    for now in (T0 + 100 * H, T0 + 300 * H):
+        w.sweep(now, judge=True)
+    assert w.queued == []
+    assert w.get(q).status is QuestionStatus.ASKED
+
+    w.prs[q.related_pr_url] = "merged"  # type: ignore[index]
+    w.sweep(T0 + 301 * H)
+    assert w.get(q).status is QuestionStatus.WITHDRAWN
+
+
+def test_floor_waiver_is_asked_at_once_reminded_and_never_judged_or_dropped() -> None:
+    """Delivery-floor D3: a waiver is the owner's act or it does not exist —
+    the same exclusions as merge_pr."""
+    q = _q(
+        "Sprint 1 closed below its delivery floor: 0 crew-ready of a target of 1. Waive it?",
+        kind="floor_waiver",
+        status=QuestionStatus.OPEN,
+        created_at=T0,
+    )
+    w = _World(q)
+
+    r = w.sweep(T0)
+    saved = w.get(q)
+    assert r.asked == [str(q.id)] and len(w.emails) == 1
+    assert saved.status is QuestionStatus.ASKED and saved.authority == "owner"
+    assert saved.decide_at is None
+
+    w.sweep(T0 + 24 * H)
+    w.sweep(T0 + 72 * H)
+    assert w.get(q).nudges_sent == 2 and len(w.emails) == 3
+    for now in (T0 + 100 * H, T0 + 300 * H):
+        w.sweep(now, judge=True)
+    assert w.queued == []
+    assert w.get(q).status is QuestionStatus.ASKED
+
+
+def test_sprint_goal_past_its_deadline_is_still_reminded() -> None:
+    """hello-minions, Dec 18: the goal question's deadline was 30 minutes
+    after it was asked, and the sweep skipped it from then on, so the owner
+    heard nothing more while planning waited on it."""
+    q = _q(
+        "Is this the goal for sprint 25?",
+        kind="sprint_goal",
+        status=QuestionStatus.ASKED,
+        asked_at=T0,
+        authority="po",
+        decide_at=T0 + 0.5 * H,
+    )
+    w = _World(q)
+    w.sweep(T0 + 24 * H, judge=True)
+    assert w.get(q).nudges_sent == 1 and len(w.emails) == 1
+    w.sweep(T0 + 72 * H, judge=True)
+    assert w.get(q).nudges_sent == 2
+    assert w.queued == []  # still settled by planning, never the PO meeting

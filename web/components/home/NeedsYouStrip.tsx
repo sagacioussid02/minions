@@ -106,7 +106,13 @@ export function NeedsYouStrip({
 
       <Tile
         label="Questions for you"
-        tone={(data.questions?.highRisk ?? 0) > 0 ? "danger" : (data.questions?.total ?? 0) > 0 ? "attention" : "muted"}
+        tone={
+          (data.questions?.highRisk ?? 0) > 0
+            ? "danger"
+            : (data.questions?.total ?? 0) + (data.questions?.readyToMerge ?? 0) > 0
+              ? "attention"
+              : "muted"
+        }
       >
         {data.questions && questionsLine(data.questions) ? (
           <Link href={questionsHref} className="block hover:text-[var(--accent)]">
@@ -123,7 +129,11 @@ export function NeedsYouStrip({
             {clip(describe(failure), 140)}
           </Link>
         ) : (
-          <span className="text-[var(--text-muted)]">No failures in the last 48 hours.</span>
+          <span className="text-[var(--text-muted)]">
+            {data.settledFailures
+              ? `No open failures. ${data.settledFailures} owner-email failure${data.settledFailures === 1 ? " was" : "s were"} logged in the last 48 hours and settled when you decided the proposal.`
+              : "No unrecovered failures in the last 48 hours."}
+          </span>
         )}
       </Tile>
 

@@ -25,10 +25,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -54,6 +54,81 @@ jobs:
       - name: Pytest
         run: pytest -q
 
+  # Two tenants in a real, throwaway Postgres: a tenant-scoped connection must
+  # not read another tenant's rows (RLS + the NOBYPASSRLS minions_app role).
+  # Without a database this test skips, so before this job it never ran in CI
+  # (GPT Sol audit Finding 3). No secrets: the database lives and dies with
+  # the job.
+  tenant-isolation:
+    name: tenant isolation (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: minions_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MINIONS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/minions_test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: uv pip install --system -e ".[dev]"
+
+      # -rs lists skips, and the grep fails the job if the database test was
+      # skipped, so a broken connection can't pass as green.
+      # shell: bash turns on pipefail, so a pytest failure isn't hidden by tee.
+      - name: Two-tenant isolation test
+        shell: bash
+        run: |
+          pytest tests/test_tenant_isolation.py -q -rs | tee isolation.log
+          ! grep -q "SKIPPED" isolation.log
+
+  # HQ's own tests: web/scripts/*-test.cjs, run with Node's test runner.
+  # They load the TypeScript sources directly, so they need no build. Before
+  # this job they ran only by hand, and seven of them had drifted from the
+  # code they test without anyone noticing.
+  hq-tests:
+    name: HQ tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The runner's preinstalled Node; the tests need only node:test.
+      - name: Node version
+        run: node --version
+
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: HQ tests
+        run: npm test
+
   # Runs the README Quickstart verbatim in a clean env: no tokens, no .env,
   # no database. Catches onboarding regressions the unit tests can't.
   quickstart-smoke:
@@ -63,10 +138,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0

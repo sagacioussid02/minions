@@ -7,6 +7,7 @@ import {
   type HeadlineCounters,
 } from "@/lib/schemas";
 import { costGaugeState } from "@/lib/cost-gauge";
+import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
 
 type CostResp = CostSummary;
@@ -45,7 +46,7 @@ export function Sidebar({
   });
 
   return (
-    <aside className="flex w-80 shrink-0 flex-col gap-4 border-r border-[var(--line)] bg-[var(--bg-surface)] p-4">
+    <aside className="flex w-80 shrink-0 flex-col gap-3 border-r border-[var(--line)] bg-[var(--bg-surface)] p-3">
       <CostGauge summary={cost.data} />
       <SentryTile initial={initialSite} />
       <Counters c={headline.data} />
@@ -57,7 +58,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
   const state = costGaugeState(summary);
   if (state !== "has_data") {
     return (
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+      <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
         <div className="mb-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
           Spend this week
         </div>
@@ -76,9 +77,12 @@ function CostGauge({ summary }: { summary: CostSummary }) {
           </div>
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
-          Weekly budget ${summary.week_cap_usd.toFixed(0)}.
+          {summary.week_cap_usd !== null
+            ? `Weekly budget $${summary.week_cap_usd.toFixed(0)}.`
+            : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
+        <SpendDetailLink />
       </div>
     );
   }
@@ -92,7 +96,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
   const dash = 2 * Math.PI * 36;
   const offset = dash * (1 - frac);
   return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
       <div className="mb-3 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Spend this week
       </div>
@@ -125,7 +129,9 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             ${summary.week_to_date_usd.toFixed(2)}
           </div>
           <div className="text-sm text-[var(--text-muted)]">
-            of ${summary.week_cap_usd.toFixed(0)} weekly budget
+            {summary.week_cap_usd !== null
+              ? `of $${summary.week_cap_usd.toFixed(0)} weekly budget`
+              : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
             today ${summary.today_usd.toFixed(2)}
@@ -136,12 +142,23 @@ function CostGauge({ summary }: { summary: CostSummary }) {
         Recorded spend is estimated and may be incomplete.
       </div>
       <SandboxLimits summary={summary} />
+      <SpendDetailLink />
+    </div>
+  );
+}
+
+function SpendDetailLink() {
+  return (
+    <div className="mt-2 text-xs">
+      <Link href="/hq/spend" className="text-[var(--accent)] hover:underline">
+        Run-level spend detail →
+      </Link>
     </div>
   );
 }
 
 function SandboxLimits({ summary }: { summary: CostSummary }) {
-  if (summary.sandbox_limits.length === 0) return null;
+  if (summary.sandbox_limits.length === 0 && summary.unattributed_usd <= 0) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -150,6 +167,11 @@ function SandboxLimits({ summary }: { summary: CostSummary }) {
           {" "}${limit.limit_usd.toFixed(2)} lifetime sandbox limit.
         </div>
       ))}
+      {summary.unattributed_usd > 0 && (
+        <div>
+          Unattributed: ${summary.unattributed_usd.toFixed(2)} recorded.
+        </div>
+      )}
     </div>
   );
 }
@@ -164,7 +186,7 @@ function Counters({ c }: { c: HeadlineCounters }) {
     ["Queued fixes", c.queued_fixes, "/hq/prs"],
   ];
   return (
-    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4">
+    <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
       <div className="mb-3 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Right now
       </div>
@@ -210,6 +232,14 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   const targets = view.targets ?? [];
   const tile = siteTile(view, targets);
   const { green, total } = siteCounts(view, targets);
+  // The compact rail footer (#347 Phase 4): when the freshest probe ran,
+  // from the samples themselves — the latest last_check_at across checks.
+  const lastChecked = view.projects
+    .flatMap((p) => p.checks)
+    .reduce<string | null>(
+      (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
+      null,
+    );
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
@@ -222,7 +252,7 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   return (
     <Link
       href="/hq/sentry"
-      className="block rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-4 transition-colors hover:border-[var(--accent)]/50"
+      className="block rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3 transition-colors hover:border-[var(--accent)]/50"
     >
       <div className="mb-2 flex items-center gap-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
         Site health
@@ -246,6 +276,11 @@ export function SentryTile({ initial }: { initial: SiteView }) {
         <p className="text-xs text-[var(--text-muted)]">
           No site to watch yet. Sentry starts once a project&apos;s repo has a production
           deployment.
+        </p>
+      )}
+      {total > 0 && lastChecked && (
+        <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
+          {green} of {total} verified · last checked <LocalTime iso={lastChecked} variant="time" />
         </p>
       )}
       {q.isError && (

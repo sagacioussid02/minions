@@ -1,5 +1,8 @@
 "use client";
 
+import { AuditChip, SprintAuditsProvider } from "@/components/sprint/AuditChip";
+import WORDS_FOR_GOALS from "@/lib/generated/project-settings-wording.json";
+import type { SprintAuditView } from "@/lib/sprint-audit";
 import {
   createContext,
   useCallback,
@@ -14,8 +17,12 @@ import { Avatar } from "@/components/Avatar";
 import { ExpandableText } from "@/components/ExpandableText";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { SprintCrewList } from "@/components/sprint/SprintCrewList";
+import { SprintPipeline } from "@/components/sprint/SprintPipeline";
 import { TaskDrawer } from "@/components/sprint/TaskDrawer";
 import { WarRoomChip } from "@/components/war-room/WarRoomChip";
+import { milestoneChip, roadmapLine } from "@/lib/plan-milestones";
+import { LaunchBriefNotice } from "@/components/home/LaunchBriefNotice";
+import { launchHeaderFor } from "@/lib/launch-state";
 import { warRoomPriorityOf } from "@/lib/war-room";
 import {
   type AgentState,
@@ -34,11 +41,13 @@ import { pickupNotice } from "@/lib/pickup-notice";
 import { withApproved } from "@/lib/sprint-approval";
 import {
   buildSprintCrew,
+  uniqueTasks,
   memberAsAgent,
   sprintContextNote,
   type SprintCrewMember,
 } from "@/lib/sprint-crew";
 import { decisionStatusLine, stripApprovalSection } from "@/lib/sprint-status";
+import { blockedTaskCode, blockedTaskReason } from "@/lib/task-blocked";
 import { proposalBodyFor } from "@/lib/proposal-body";
 import { latestSprintGoal, proposalIdentity } from "@/lib/sprint-identity";
 
@@ -180,11 +189,16 @@ export function SprintBoard({
   initialProject = null,
   initialWindow = "last_30d",
   initialAgents = [],
+  initialAudits = {},
+  launchBriefProjects = [],
 }: {
   initial: Board;
   initialProject?: string | null;
   initialWindow?: SprintWindow;
   initialAgents?: AgentState[];
+  // sprint-audit: the latest verdict per sprint decision (read server-side).
+  initialAudits?: Record<string, SprintAuditView>;
+  launchBriefProjects?: string[];
 }) {
   // The URL is the single source of truth for navigation state — so views are
   // shareable, survive the 5s refetch/refresh, and the browser Back button
@@ -209,8 +223,12 @@ export function SprintBoard({
   const windowParam = searchParams.get("window") as SprintWindow | null;
   const window: SprintWindow =
     windowParam && WINDOW_VALUES.has(windowParam) ? windowParam : "last_30d";
-  const view: "swimlane" | "board" =
-    searchParams.get("view") === "board" ? "board" : "swimlane";
+  const view: "swimlane" | "board" | "pipeline" =
+    searchParams.get("view") === "board"
+      ? "board"
+      : searchParams.get("view") === "pipeline"
+        ? "pipeline"
+        : "swimlane";
   const ownerFilter = searchParams.get("agent");
   const sprintParam = searchParams.get("sprint");
   const sprintFilter = sprintParam && /^\d+$/.test(sprintParam) ? Number(sprintParam) : null;
@@ -221,7 +239,7 @@ export function SprintBoard({
     setParams((sp) => (p ? sp.set("project", p) : sp.delete("project")));
   const setWindow = (w: SprintWindow) =>
     setParams((sp) => (w === "last_30d" ? sp.delete("window") : sp.set("window", w)));
-  const setView = (v: "swimlane" | "board") =>
+  const setView = (v: "swimlane" | "board" | "pipeline") =>
     setParams((sp) => (v === "swimlane" ? sp.delete("view") : sp.set("view", v)));
   const setOwnerFilter = (v: string | null) =>
     setParams((sp) => (v ? sp.set("agent", v) : sp.delete("agent")));
@@ -355,8 +373,10 @@ export function SprintBoard({
   }, [filteredCards, ownerFilter]);
 
   return (
+    <SprintAuditsProvider audits={initialAudits}>
     <ViewerIsFounder.Provider value={board.viewer_is_founder}>
       <div className="flex flex-col gap-4">
+        <LaunchBriefNotice projects={tab ? launchBriefProjects.filter((project) => project === tab) : launchBriefProjects} />
         {/* Condensed control bar: project tabs on the left; window, filters and
             the view toggle share one wrapping row on the right so the board sits
             higher up the page. */}
@@ -393,6 +413,8 @@ export function SprintBoard({
             onClear={clearFilters}
             onWiden={() => setWindow("last_30d")}
           />
+        ) : view === "pipeline" ? (
+          <SprintPipeline cards={filteredCards} />
         ) : view === "swimlane" ? (
           <SwimlaneBoard cards={filteredCards} onTaskSelect={openTask} />
         ) : (
@@ -434,6 +456,7 @@ export function SprintBoard({
         )}
       </div>
     </ViewerIsFounder.Provider>
+    </SprintAuditsProvider>
   );
 }
 
@@ -624,7 +647,8 @@ function SprintHeaderStrip({
           .map((card) => card.sprint_number)
           .filter((value): value is number => value !== null)
           .sort((a, b) => b - a)[0];
-        const tasks = projectCards.flatMap((card) => card.tasks);
+        // Each task once, however many of this decision's cards carry it (#764).
+        const tasks = uniqueTasks(projectCards);
         const unassigned = tasks.filter((task) => task.status === "unassigned").length;
         const queued = tasks.filter((task) => task.status === "queued").length;
         const review = tasks.filter((task) => task.status === "review").length;
@@ -633,6 +657,9 @@ function SprintHeaderStrip({
         // card happens to come first. Mixing them showed one sprint's number
         // over another sprint's goal (#199).
         const goal = latestSprintGoal(projectCards, sprint);
+        // #533: no numbered sprint yet means the project is still launching;
+        // the header tells that story instead of a placeholder "Sprint ?".
+        const launch = sprint === undefined ? launchHeaderFor(projectCards) : null;
         const isActive = activeProject === project;
         return (
           <div
@@ -653,11 +680,11 @@ function SprintHeaderStrip({
                 {project}
               </span>
               <span className="ml-auto text-xs text-[var(--text-muted)]">
-                Sprint {sprint ?? "?"}
+                {sprint !== undefined ? `Sprint ${sprint}` : (launch?.label ?? "Setting up")}
               </span>
             </button>
             <div className="mt-1 line-clamp-2 text-xs text-[var(--text-muted)]">
-              {goal ?? "No structured sprint goal recorded yet."}
+              {goal ?? launch?.line ?? "No structured sprint goal recorded yet."}
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
               <Pill label={`${tasks.length} tasks`} tone="muted" />
@@ -757,12 +784,12 @@ function ViewToggle({
   view,
   onChange,
 }: {
-  view: "swimlane" | "board";
-  onChange: (v: "swimlane" | "board") => void;
+  view: "swimlane" | "board" | "pipeline";
+  onChange: (v: "swimlane" | "board" | "pipeline") => void;
 }) {
   return (
     <div className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--line)] p-0.5 text-[10px]">
-      {(["swimlane", "board"] as const).map((v) => (
+      {(["swimlane", "board", "pipeline"] as const).map((v) => (
         <button
           key={v}
           type="button"
@@ -969,6 +996,8 @@ function SubtaskCard({
 }) {
   const isUnassigned = task.status === "unassigned";
   const isBlocked = task.status === "blocked";
+  const blockedReason = blockedTaskReason(task);
+  const blockedCode = blockedTaskCode(task);
   const owner = task.owner_display_name;
   return (
     <div className={parent ? "border-l-2 border-[var(--line)] pl-2" : undefined}>
@@ -1002,7 +1031,36 @@ function SubtaskCard({
             {owner ? `👤 ${owner}` : isUnassigned ? "⏳ auto-assigned" : "—"}
           </span>
         </div>
+        {isBlocked && (
+          <div
+            className="mt-1 line-clamp-2 text-[10px] leading-snug text-[var(--state-danger)]"
+            title={blockedReason ?? undefined}
+          >
+            {blockedReason ??
+              "Blocked — no reason was recorded for this task."}
+            {blockedCode && <span className="font-mono"> ({blockedCode})</span>}
+          </div>
+        )}
       </button>
+    </div>
+  );
+}
+
+const GOAL_WORDS = WORDS_FOR_GOALS.goal_source;
+
+// ten-sprint-plan D6: where the sprint's goal came from, and its milestone.
+function GoalSourceChip({ plan }: { plan: SprintCard["structured_plan"] }) {
+  if (!plan || (!plan.goal_source && !plan.milestone)) return null;
+  const tone =
+    plan.goal_source === "unconfirmed"
+      ? "border-[var(--state-warning,#d97706)]/50 text-[var(--text-muted)]"
+      : "border-[var(--accent)]/40 text-[var(--text-primary)]";
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]" data-goal-source={plan.goal_source ?? "crew"}>
+      {plan.goal_source && (
+        <span className={`rounded border px-1.5 py-0.5 ${tone}`}>{GOAL_WORDS[plan.goal_source]}</span>
+      )}
+      {plan.milestone && <span className="text-[var(--text-muted)]">Milestone: {plan.milestone}</span>}
     </div>
   );
 }
@@ -1206,11 +1264,16 @@ function Card({
               className="mt-1 block rounded-md border-l-2 border-[var(--accent)]/60 bg-[var(--bg-surface)]/60 px-2 py-1 text-[11px] font-medium leading-snug text-[var(--text-primary)]"
             />
           )}
+          <GoalSourceChip plan={card.structured_plan} />
           {card.sprint_number !== null && (
             <div className="mt-1 text-[10px] font-medium uppercase tracking-wider text-[var(--accent)]">
               Sprint {card.sprint_number}
             </div>
           )}
+          <AuditChip
+            decisionId={card.decision_id}
+            repoUrl={card.pr_url ? card.pr_url.replace(/\/pull\/\d+.*$/, "") : null}
+          />
           <SubtaskProgress tasks={card.tasks} />
           {(card.rationale || proposalBody) && (
             <details className="mt-2 text-xs">
@@ -1557,6 +1620,11 @@ function StructuredPlanMini({
       <div className="line-clamp-2 text-[10px] leading-snug text-[var(--text-muted)]">
         Goal: {card.structured_plan.goal}
       </div>
+      {roadmapLine(card.structured_plan) && (
+        <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">
+          {roadmapLine(card.structured_plan)}
+        </div>
+      )}
       <div className="mt-2 space-y-1.5">
         {sections.map(([label, key]) => {
           const items: PlanItem[] = card.structured_plan?.[key] ?? [];
@@ -1598,6 +1666,7 @@ function StructuredPlanMini({
                           )}
                         </span>
                         <WarRoomChip priority={item.war_room_priority} />
+                        <MilestoneChip chip={milestoneChip(card.structured_plan, item)} />
                         <span className="rounded bg-[var(--bg-surface)] px-1 font-mono text-[9px] uppercase text-[var(--text-muted)]">
                           {item.estimated_effort}
                         </span>
@@ -1634,6 +1703,23 @@ function StructuredPlanMini({
         })}
       </div>
     </div>
+  );
+}
+
+function MilestoneChip({ chip }: { chip: { label: string; offRoadmap: boolean } | null }) {
+  if (!chip) return null;
+  return (
+    <span
+      className={`truncate rounded px-1 text-[9px] ${
+        chip.offRoadmap
+          ? "border border-dashed border-[var(--line)] text-[var(--text-muted)]"
+          : "bg-violet-50 text-violet-800"
+      }`}
+      style={{ maxWidth: "7rem" }}
+      title={chip.offRoadmap ? "Not part of the project direction's milestones" : `Milestone: ${chip.label}`}
+    >
+      {chip.label}
+    </span>
   );
 }
 

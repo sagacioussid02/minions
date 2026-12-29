@@ -67,7 +67,7 @@ def _agent_id_for(role: str, project: str) -> str:
     return f"{role}@{project}" if role in _PER_PROJECT_ROLES else f"{role}@shared"
 
 
-def _eligible_candidates(role: str, project: str) -> list[str]:
+def _eligible_candidates(role: str, project: str, tenant_id: str | None = None) -> list[str]:
     """Return all eligible agent_ids for ``role`` in ``project``.
 
     Multi-seat support (openspec/multi-seat-roster Phase C): when the
@@ -83,7 +83,7 @@ def _eligible_candidates(role: str, project: str) -> list[str]:
     try:
         from minions.agents.roster import seats_for
 
-        n = seats_for(role, project)
+        n = seats_for(role, project, tenant_id)
     except Exception:  # noqa: BLE001
         n = 1
     if n <= 1:
@@ -100,6 +100,7 @@ def _resolve_owner(
     project: str,
     open_load: dict[str, int],
     max_wip: int | None = None,
+    tenant_id: str | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Return ``(role, agent_id|None, display|None)`` for the new Task.
 
@@ -116,7 +117,7 @@ def _resolve_owner(
     role = (item.suggested_owner_role or "").strip().lower()
     if not role:
         role = CATEGORY_DEFAULT_OWNER[category]
-    candidates = _eligible_candidates(role, project)
+    candidates = _eligible_candidates(role, project, tenant_id)
     cap = MAX_WIP_PER_AGENT if max_wip is None else max_wip
     free = [aid for aid in candidates if open_load.get(aid, 0) < cap]
     if not free:
@@ -180,6 +181,7 @@ def refine_decision(
                                 parent_title=item.title,
                                 parent_priority=item.war_room_priority,
                                 parent_wave=item.wave,
+                                parent_kpi=item.kpi,
                                 item=sub,
                                 category=category,
                                 decision=decision,
@@ -202,6 +204,30 @@ def refine_decision(
     return created
 
 
+def create_task_for_item(
+    decision: Decision,
+    *,
+    item: PlanItem,
+    category: TaskCategory,
+    task_store: TaskStoreLike,
+    open_load: dict[str, int] | None = None,
+) -> Task:
+    """Create ONE Task from a PlanItem on a decision that already has tasks.
+
+    The single-item counterpart of :func:`refine_decision` (which is
+    whole-plan and idempotent): the delivery-floor replan appends its
+    replacement order through this, so a replanned order becomes a Task
+    by exactly the path a planned item takes."""
+    return _create_task_for_item(
+        parent_title=None,
+        item=item,
+        category=category,
+        decision=decision,
+        open_load=open_load if open_load is not None else task_store.count_open_by_owner(),
+        task_store=task_store,
+    )
+
+
 def _create_task_for_item(
     *,
     parent_title: str | None,
@@ -209,6 +235,7 @@ def _create_task_for_item(
     category: TaskCategory,
     parent_priority: str | None = None,
     parent_wave: int | None = None,
+    parent_kpi: str | None = None,
     decision: Decision,
     open_load: dict[str, int],
     task_store: TaskStoreLike,
@@ -218,6 +245,7 @@ def _create_task_for_item(
         category=category,
         project=decision.project,
         open_load=open_load,
+        tenant_id=str(decision.tenant_id) if decision.tenant_id else None,
     )
     title = f"[{parent_title}] {item.title}" if parent_title else item.title
     payload: dict[str, object] = {}
@@ -233,9 +261,33 @@ def _create_task_for_item(
     # #178 D5: the planned files decide which P0/P1 tasks may run in parallel.
     if item.files:
         payload["files"] = list(item.files)
+    # work-orders-plan-gate D1: carry the full work order onto the Task in
+    # one read (files included), next to the existing payload["files"].
+    # The stamp is UNCONDITIONAL (red-team hole 3): a plan item that only
+    # names a file in prose passes the plan gate but carries no structured
+    # lists — if it got no work_order key, the floor would treat it as a
+    # pre-work-order task ("nothing to fail" → checks-passed), while a
+    # better-specified order with files but zero checks counts as None.
+    # Stamping an empty order makes new tasks fall into the zero-checks →
+    # None rule; tasks created before this change have no key and keep
+    # the legacy treatment.
+    payload["work_order"] = {
+        "files": list(item.files),
+        "symbols": list(item.symbols),
+        "adds_symbols": list(item.adds_symbols),
+        "checks": [check.model_dump() for check in item.checks],
+        "not_paths": list(item.not_paths),
+        "not_symbols": list(item.not_symbols),
+    }
     wave = item.wave if item.wave is not None else parent_wave
     if wave is not None:
         payload["wave"] = wave
+    # delivery-floor-owner-feedback D7: the KPI the order moves, so the
+    # sprint-close report can record that KPI's change for shipped orders.
+    # A subtask inherits its parent's KPI when it names none of its own.
+    kpi = item.kpi or parent_kpi
+    if kpi:
+        payload["kpi"] = kpi
     task = Task(
         decision_id=decision.id,
         project=decision.project,

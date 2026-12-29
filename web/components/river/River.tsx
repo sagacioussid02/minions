@@ -18,7 +18,7 @@ import {
   runHeadline,
   runWhoLabel,
 } from "@/lib/stage-grouping";
-import { format } from "date-fns";
+import { LocalTime } from "@/components/time/LocalTime";
 
 type EventsResponse = { events: ActivityEvent[] };
 
@@ -31,17 +31,17 @@ async function fetchEvents(): Promise<EventsResponse> {
 export function River({
   initial,
   referenceNow,
-  highlightAfterId,
+  highlightIds,
   agentNames,
 }: {
   initial: ActivityEvent[];
   referenceNow?: string;
   /**
-   * Events with id greater than this get a subtle "new" highlight (#347
+   * Events selected by the caller get a subtle "new" highlight (#347
    * Phase 2 — Home passes the last-visit watermark). Unset everywhere
    * else (Replay passes a reference time instead), so no highlight.
    */
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   /**
    * Role/agent id → display name from the roster, so run rows can name
    * their agents ("Kira") instead of only prettied roles (#347 Phase 3).
@@ -104,24 +104,24 @@ export function River({
             <ActivityRow
               key={`s-${g.event.id}`}
               event={g.event}
-              isNew={highlightAfterId != null && g.event.id > highlightAfterId}
+              isNew={highlightIds?.has(g.event.id) ?? false}
             />
           ) : g.kind === "run" ? (
             <RunRow
               key={`r-${g.run_id}-${i}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ) : g.kind === "runs" ? (
             <RunsRow
               key={`rs-${g.key}-${i}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ) : (
-            <RitualRow key={`t-${g.key}-${i}`} group={g} highlightAfterId={highlightAfterId} />
+            <RitualRow key={`t-${g.key}-${i}`} group={g} highlightIds={highlightIds} />
           ),
         )}
       </ul>
@@ -194,8 +194,8 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
   // failed (epic #212).
   const missedRitual =
     event.event === "ritual_missed" ||
-    event.event === "job_dead" ||
-    event.event === "job_retrying" ||
+    // RCA-2 R4: a recovered job failure is history — no incident styling.
+    ((event.event === "job_dead" || event.event === "job_retrying") && !event.recovered_at) ||
     event.event === "llm_fallback" ||
     event.event === "llm_fallback_unconfigured" ||
     event.event === "notification_failed";
@@ -204,7 +204,7 @@ function ActivityRow({ event, isNew = false }: { event: ActivityEvent; isNew?: b
       ? "min-w-0 whitespace-pre-wrap break-words text-[var(--text-primary)]"
       : "truncate text-[var(--text-primary)]";
   const links = deepLinks(event);
-  const ts = format(new Date(event.ts), "HH:mm:ss");
+  const ts = <LocalTime iso={event.ts} variant="time" seconds />;
   const evidence = eventEvidence(event);
   const text = describe(event);
   const cls = eventClass(event);
@@ -339,20 +339,20 @@ function EvidencePanel({ evidence }: { evidence: EventEvidence }) {
 
 function RunRow({
   group,
-  highlightAfterId,
+  highlightIds,
   labelFor,
 }: {
   group: RunGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   /** Agent/crew id → the label the owner knows it by (display name, else prettied role). */
   labelFor: (id: string) => string;
 }) {
   const [open, setOpen] = useState(false);
   const tier = group.role ? tierFor(group.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
   const headline = runHeadline(group, { labelFor });
   const hasNew =
-    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
+    group.events.some((e) => highlightIds?.has(e.id) ?? false);
 
   return (
     <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
@@ -392,7 +392,7 @@ function RunRow({
         </button>
         {headline.decisionId && (
           <a
-            href={`/decision/${headline.decisionId}`}
+            href={`/hq/decisions/${headline.decisionId}`}
             className="mr-4 shrink-0 rounded border border-[var(--line)] px-2 py-0.5 font-mono text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/40 hover:text-[var(--text-primary)]"
           >
             Decision
@@ -412,7 +412,7 @@ function RunRow({
             <ActivityRow
               key={`nest-${e.id}`}
               event={e}
-              isNew={highlightAfterId != null && e.id > highlightAfterId}
+              isNew={highlightIds?.has(e.id) ?? false}
             />
           ))}
         </ul>
@@ -430,23 +430,22 @@ function RunRow({
  */
 function RunsRow({
   group,
-  highlightAfterId,
+  highlightIds,
   labelFor,
 }: {
   group: RunsGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
   labelFor: (id: string) => string;
 }) {
   const [open, setOpen] = useState(false);
   const first = group.groups[0];
   const tier = first.role ? tierFor(first.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
-  const latest = format(new Date(group.endTs), "HH:mm");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
+  const latest = <LocalTime iso={group.endTs} variant="time" />;
   const who = runWhoLabel(first, labelFor);
   const eventCount = group.groups.reduce((n, g) => n + g.events.length, 0);
   const hasNew =
-    highlightAfterId != null &&
-    group.groups.some((g) => g.events.some((e) => e.id > highlightAfterId));
+    group.groups.some((g) => g.events.some((e) => highlightIds?.has(e.id) ?? false));
 
   return (
     <li className={`row-in ${hasNew ? "bg-[var(--accent)]/5" : ""}`}>
@@ -494,7 +493,7 @@ function RunsRow({
             <RunRow
               key={`nest-${g.run_id}`}
               group={g}
-              highlightAfterId={highlightAfterId}
+              highlightIds={highlightIds}
               labelFor={labelFor}
             />
           ))}
@@ -513,18 +512,18 @@ function RunsRow({
  */
 function RitualRow({
   group,
-  highlightAfterId,
+  highlightIds,
 }: {
   group: RitualGroup;
-  highlightAfterId?: number | null;
+  highlightIds?: ReadonlySet<number>;
 }) {
   const [open, setOpen] = useState(false);
   const first = group.events[0];
   const tier = first.role ? tierFor(first.role) : "engineering";
-  const ts = format(new Date(group.endTs), "HH:mm:ss");
-  const from = format(new Date(group.startTs), "HH:mm");
+  const ts = <LocalTime iso={group.endTs} variant="time" seconds />;
+  const from = <LocalTime iso={group.startTs} variant="time" />;
   const hasNew =
-    highlightAfterId != null && group.events.some((e) => e.id > highlightAfterId);
+    group.events.some((e) => highlightIds?.has(e.id) ?? false);
   // The newest row of a pair is the job's "done" row, which carries no
   // summary — the latest summary is the first one any row in the group has.
   const latestSummary = group.events.map((e) => eventSummary(e)).find(Boolean) ?? null;
@@ -578,7 +577,7 @@ function RitualRow({
             <ActivityRow
               key={`nest-${e.id}`}
               event={e}
-              isNew={highlightAfterId != null && e.id > highlightAfterId}
+              isNew={highlightIds?.has(e.id) ?? false}
             />
           ))}
         </ul>

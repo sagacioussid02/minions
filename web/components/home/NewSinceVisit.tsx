@@ -3,7 +3,7 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { River } from "@/components/river/River";
-import { LAST_VISIT_KEY } from "@/lib/lively-home";
+import { activitySince, LAST_VISIT_KEY } from "@/lib/lively-home";
 import type { ActivityEvent } from "@/lib/schemas";
 
 type EventsResponse = { events: ActivityEvent[] };
@@ -46,12 +46,14 @@ export function VisitMarker() {
  */
 export function NewSinceVisit({
   initial,
-  watermarkEventId,
+  cutoffIso,
+  firstVisit,
   agentNames,
 }: {
   initial: ActivityEvent[];
-  /** From digestSince(): the newest event NOT counted as new, if any. */
-  watermarkEventId: number | null;
+  /** The same resolved timestamp as the digest, including first-visit fallback. */
+  cutoffIso: string;
+  firstVisit: boolean;
   /** Role/agent id → display name, forwarded to the feed's run rows. */
   agentNames?: Record<string, string>;
 }) {
@@ -62,10 +64,9 @@ export function NewSinceVisit({
     refetchInterval: 30_000,
   });
   const events = data?.events ?? initial;
-  const newCount =
-    watermarkEventId === null
-      ? 0
-      : events.filter((e) => e.id > watermarkEventId).length;
+  const newEvents = activitySince(events, cutoffIso);
+  const newCount = newEvents.length;
+  const highlightIds = new Set(newEvents.map((e) => e.id));
 
   return (
     <>
@@ -74,11 +75,10 @@ export function NewSinceVisit({
           role="status"
           className="mb-2 rounded-md border border-[var(--accent)]/50 bg-[var(--accent)]/10 px-3 py-1.5 text-xs text-[var(--text-primary)]"
         >
-          {newCount} new event{newCount === 1 ? "" : "s"} since your last visit — the
-          newest are at the top of the feed below.
+          {newCount} new event{newCount === 1 ? "" : "s"} {firstVisit ? "in the last 24 hours" : "since your last visit"} in this feed — recent entries appear below.
         </div>
       )}
-      <River initial={initial} highlightAfterId={watermarkEventId} agentNames={agentNames} />
+      <River initial={initial} highlightIds={highlightIds} agentNames={agentNames} />
     </>
   );
 }

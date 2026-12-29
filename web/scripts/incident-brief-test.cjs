@@ -1,3 +1,4 @@
+process.env.TZ = "America/Denver"; // pin the zone: display formats are viewer-local
 /* eslint-disable @typescript-eslint/no-require-imports */
 // An incident card has to say what broke, when, what it hit, who has it and
 // whether the owner has to act. The raw provider error is not an answer.
@@ -17,7 +18,9 @@ function load(file, imports = {}) {
   return exports;
 }
 
+const timeFormat = load("lib/time-format.ts");
 const { incidentBrief } = load("lib/incident-brief.ts", {
+  "./time-format": timeFormat,
   "./error-presentation": load("lib/error-presentation.ts"),
 });
 
@@ -48,7 +51,7 @@ test("an open credit outage is the owner's, in plain words", () => {
   assert.equal(b.owner, "You");
   assert.match(b.next, /Add credits/);
   assert.equal(b.affected, "Engineer runs, sprint planning on demo-site");
-  assert.equal(b.when, "Dec 11, 18:00 UTC to Dec 11, 23:00 UTC, failed 3 times");
+  assert.equal(b.when, "Dec 11, 11:00 AM MST to Dec 11, 4:00 PM MST, failed 3 times");
 });
 
 test("one that stopped on its own asks for nothing and says how to prevent it", () => {

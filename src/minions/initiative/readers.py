@@ -33,6 +33,8 @@ def health_samples_reader(tenant_id: str, project: str) -> Callable[[], list[Hea
                 "SELECT id::text, check_path, ts, ok, status_code, error "
                 "FROM site_health_samples "
                 "WHERE tenant_id = %s AND project = %s AND ts > NOW() - %s "
+                # PR 5 task 6: quarantined (demo-seed) rows are not observations.
+                "AND quarantined_at IS NULL "
                 "ORDER BY ts",
                 (tenant_id, project, HEALTH_LOOKBACK),
             )
@@ -85,13 +87,15 @@ def dossier_reader(
     row-level security picks this tenant's row when two share a project name."""
 
     def read() -> str | None:
+        from minions.dossiers.accepted import accepted_dossier
+
         if has_database_url():
             from minions.db.connection import tenant_scope
 
             with tenant_scope(tenant_id):
-                draft = store.latest_merged(project)
+                draft = accepted_dossier(store, project)
         else:
-            draft = store.latest_merged(project)
+            draft = accepted_dossier(store, project)
         return draft.markdown if draft is not None else None
 
     return read

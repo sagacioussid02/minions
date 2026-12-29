@@ -36,7 +36,7 @@ function load(file, imports = {}, extra = "") {
 
 const roles = load("lib/roles.ts");
 const ep = load("lib/error-presentation.ts");
-const renderer = load("lib/activity-renderer.ts", {
+const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"),
   "./roles": roles,
   "./error-presentation": ep,
 });
@@ -154,16 +154,17 @@ test("eventSummary returns only what the payload carries", () => {
 test("deepLinks name what they open: scrum notes, not a bare hash", () => {
   const [, notesRow] = scrumPair(0, 0, "s");
   assert.deepEqual(JSON.parse(JSON.stringify(renderer.deepLinks(notesRow))), [
-    { label: "Scrum notes", href: "/decision/rec-0" },
+    { label: "Scrum notes", href: "/hq/decisions/rec-0" },
   ]);
   const decision = ev(3, "decision_submitted", 0, { decision_id: "abcd1234ef" });
   assert.deepEqual(JSON.parse(JSON.stringify(renderer.deepLinks(decision))), [
-    { label: "Decision", href: "/decision/abcd1234ef" },
+    { label: "Decision", href: "/hq/decisions/abcd1234ef" },
   ]);
 });
 
 function loadRiver() {
   return load("components/river/River.tsx", {
+    "@/components/time/LocalTime": load("components/time/LocalTime.tsx", { "@/lib/time-format": load("lib/time-format.ts") }),
     "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
     "@/lib/activity-renderer": renderer,
     "@/lib/roles": roles,

@@ -15,6 +15,9 @@ mutating any of the underlying stores' contracts.
 
 from __future__ import annotations
 
+import logging
+import re
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -26,12 +29,18 @@ from minions.dossiers.refresh import (
     is_dossier_refresh_decision,
 )
 from minions.dossiers.store_factory import DossierStoreLike
+from minions.github.client import GitHubError
 from minions.models.decision import Decision, DecisionStatus
 from minions.models.dossier import DossierDraft, DossierStatus
+from minions.pr_url_check import pr_url_mismatch
 
 if TYPE_CHECKING:
     from minions.approval.store import DecisionStore
+    from minions.github.client import GitHubClient
     from minions.learning.store_factory import AgentLearningStoreLike
+    from minions.models.manifest import Manifest
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -272,4 +281,141 @@ def _supersede_older_drafts(
     return out
 
 
-__all__ = ["SyncOutcome", "SyncReport", "sync_dossier_drafts"]
+_PR_NUMBER_RE = re.compile(r"/pull/(\d+)")
+
+
+def sync_dossier_prs_with_github(
+    *,
+    dossier_store: DossierStoreLike,
+    manifests: dict[str, Manifest],
+    open_github_client: Callable[[Manifest], GitHubClient | None],
+) -> SyncReport:
+    """Reconcile dossier PR lifecycle against GitHub itself (PR 5 task 1).
+
+    PR 2 shipped the dossier open-PR set as an honest *local* projection
+    (the draft's own lifecycle); external events — the owner closing or
+    reopening the dossier PR directly on GitHub — were not reconciled.
+    This pass is that reconciliation, reserved to PR 5 by the spec:
+
+    * GitHub says **merged** → the draft is ``merged``.
+    * GitHub says **closed unmerged** → the draft is ``rejected`` (the
+      same local meaning the decision-driven path gives a closed PR),
+      stamped ``gh_pr_state="closed"`` so a later reopen is provable.
+    * GitHub says **open** for a draft this pass previously closed
+      (``gh_pr_state="closed"``) → back to ``pr_open`` (external reopen).
+      A draft rejected by its *decision* is never resurrected — its
+      ``gh_pr_state`` is not ``"closed"``.
+    * GitHub **404** → the PR does not exist: ``rejected`` with
+      ``gh_pr_state="nonexistent"`` — terminal, never reopened.
+    * The row's ``pr_url`` must name the manifest's repo; a mismatch is
+      skipped (never synced from the wrong repo), exactly as PR sync.
+
+    Transient failures leave the local projection untouched — the next
+    pass retries; only GitHub's word moves the state.
+    """
+    transitions: list[SyncOutcome] = []
+    clients: dict[str, GitHubClient | None] = {}
+    for draft in dossier_store.list_all():
+        if draft.pr_url is None:
+            continue
+        candidate = draft.status is DossierStatus.PR_OPEN or (
+            draft.status is DossierStatus.REJECTED and draft.gh_pr_state == "closed"
+        )
+        if not candidate:
+            continue
+        manifest = manifests.get(draft.project)
+        if manifest is None:
+            continue
+        if pr_url_mismatch(draft.pr_url, manifest.source.repo) is not None:
+            continue
+        number = draft.pr_number
+        if number is None:
+            m = _PR_NUMBER_RE.search(draft.pr_url)
+            number = int(m.group(1)) if m else None
+        if number is None:
+            continue
+        if draft.project not in clients:
+            try:
+                clients[draft.project] = open_github_client(manifest)
+            except Exception:  # noqa: BLE001 — one project's client must not sink the pass
+                clients[draft.project] = None
+        gh = clients[draft.project]
+        if gh is None:
+            continue
+        try:
+            pr = gh.get_pull_request(number)
+        except GitHubError as e:
+            if e.status_code == 404:
+                draft.gh_pr_state = "nonexistent"
+                transitions.append(
+                    _transition(
+                        draft,
+                        DossierStatus.REJECTED,
+                        f"GitHub returned 404 for dossier PR #{number}: it does not exist",
+                        dossier_store=dossier_store,
+                    )
+                )
+            else:
+                logger.debug("dossier GitHub sync: %s PR #%s: %s", draft.project, number, e)
+            continue
+        except Exception:  # noqa: BLE001 — transient; local projection stands
+            logger.debug(
+                "dossier GitHub sync failed for %s PR #%s",
+                draft.project,
+                number,
+                exc_info=True,
+            )
+            continue
+
+        if pr.merged:
+            draft.gh_pr_state = "merged"
+            if draft.status is not DossierStatus.MERGED:
+                transitions.append(
+                    _transition(
+                        draft,
+                        DossierStatus.MERGED,
+                        f"dossier PR {draft.pr_url} merged on GitHub",
+                        dossier_store=dossier_store,
+                    )
+                )
+            else:
+                with suppress(Exception):
+                    dossier_store.save(draft)
+        elif pr.state == "closed":
+            draft.gh_pr_state = "closed"
+            if draft.status is DossierStatus.PR_OPEN:
+                transitions.append(
+                    _transition(
+                        draft,
+                        DossierStatus.REJECTED,
+                        f"dossier PR {draft.pr_url} closed on GitHub without merging",
+                        dossier_store=dossier_store,
+                    )
+                )
+            else:
+                with suppress(Exception):
+                    dossier_store.save(draft)
+        else:  # open on GitHub
+            was = draft.gh_pr_state
+            draft.gh_pr_state = "open"
+            if draft.status is DossierStatus.REJECTED and was == "closed":
+                transitions.append(
+                    _transition(
+                        draft,
+                        DossierStatus.PR_OPEN,
+                        f"dossier PR {draft.pr_url} reopened on GitHub",
+                        dossier_store=dossier_store,
+                    )
+                )
+            elif draft.status is DossierStatus.PR_OPEN and was != "open":
+                with suppress(Exception):
+                    dossier_store.save(draft)
+    return SyncReport(transitions=transitions)
+
+
+__all__ = [
+    "SyncOutcome",
+    "SyncReport",
+    "sync_dossier_drafts",
+    "sync_dossier_prs_with_github",
+]

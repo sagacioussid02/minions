@@ -10,6 +10,7 @@
  * dispatch stays visible until the run starts.
  */
 import { CRON_SCHEDULES, describeScheduleFor } from "./cron-schedule";
+import { formatLocalTime } from "./time-format";
 import type { SprintCard } from "./schemas";
 
 export type PickupNotice = {
@@ -20,13 +21,10 @@ export type PickupNotice = {
 };
 
 type PickupCard = Pick<SprintCard, "expedited" | "engineer_dispatch"> &
-  Partial<Pick<SprintCard, "execution_job">>;
+  Partial<Pick<SprintCard, "execution_job" | "pr_url">>;
 
 function hhmm(iso: string): string {
-  const d = new Date(iso);
-  const hh = String(d.getUTCHours()).padStart(2, "0");
-  const mm = String(d.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm} UTC`;
+  return formatLocalTime(iso);
 }
 
 export function pickupNotice(
@@ -73,7 +71,14 @@ export function pickupNotice(
       };
     }
     if (job.status === "succeeded") {
-      return { tone: "muted", text: "Engineer run finished; waiting for its PR to show up here", title };
+      // First-user test M3: the card said this while it linked PR #5.
+      return {
+        tone: "muted",
+        text: card.pr_url
+          ? "Engineer run finished; its PR is linked on this card"
+          : "Engineer run finished; waiting for its PR to show up here",
+        title,
+      };
     }
     const runAt = new Date(job.run_at);
     if (job.last_error) {
