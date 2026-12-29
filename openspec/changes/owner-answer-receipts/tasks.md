@@ -2,10 +2,13 @@
 
 - [ ] A1: spec and narrow release-resolver regression fix; tests for exact yes,
   conditional, wrong scope/decision/actor, conflicting, stale and nonregression
-  for independent verified/drained paths. Claude/Muse independent review.
+  for independent verified/drained paths, every legacy bare affirmative, and
+  actionable scheduler blocker for a non-release answer. Claude/Muse independent review.
 - [ ] A2: shared R-2 answer CAS with canonical scope/revision, typed acceptance,
   two-total/one-crew clarification ledger, cap and fresh-question lineage.
-  No new displays or effects. Separate migration and review.
+  Provide a scoped next answer/clarification path for a conditional answer; clear
+  stale approval only on an authorized new revision. No new displays or effects.
+  Separate migration and review.
 - [ ] A3: append-only effect receipt storage with scoped constraints/RLS and
   dual backend contract; no fabricated legacy effects. Review before producers.
 - [ ] A3b: wire close release actual durable planning consumer first; local

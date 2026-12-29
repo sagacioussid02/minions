@@ -211,6 +211,17 @@ def test_unverified_receipt_fallback_predicate_stamp_and_owner_release() -> None
         "go ahead",
         "Yes please",
         "Approve",
+        "approved",
+        "Approved.",
+        "released",
+        "release",
+        "ok",
+        "Yes - release it",
+        "yes, release it please",
+        "yes  release it",
+        "approve it",
+        "yes — proceed please",
+        "yes, please approve it",
     ],
 )
 def test_release_question_accepts_only_explicit_affirmative(answer: str) -> None:
@@ -246,6 +257,12 @@ def test_release_question_accepts_only_explicit_affirmative(answer: str) -> None
         "Yes! if tests pass",
         "release-planning",
         "yes...",
+        "approved if tests pass",
+        "released once verified",
+        "yes - release it after review",
+        "yes, release it please if green",
+        "yes  release it  when CI passes",
+        "approve it — but only after QA",
     ],
 )
 def test_condition_or_extra_instruction_does_not_authorize(answer: str) -> None:
@@ -286,6 +303,44 @@ def test_release_question_authority_scope(update: dict) -> None:
     q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "Yes")
     bad = q.model_copy(update=update)
     assert not gr.owner_answer_releases([bad], d.id, project=d.project)
+
+
+def test_current_nonrelease_reason_projects_to_scheduler_only_for_scoped_answer() -> None:
+    d = decision(2)
+    q = _release_question(d, cp.RELEASE_QUESTION_MARKER, "release only if tests pass")
+    facts = gr.planning_facts(
+        decisions=[d], project=d.project, tenant_id=T, in_flight_sprint=2, questions=[q]
+    )
+    assert facts.owner_answer_not_released and not facts.owner_released
+    verdict = gr.may_plan_next(facts)
+    p = scheduler_mod.ProjectInput(
+        tenant_id=UUID(T),
+        project=d.project,
+        created_at=START,
+        in_flight_sprint=2,
+        prior_owner_answer_not_released=True,
+    )
+    assert not verdict.allowed
+    assert "did not establish an unconditional release" in verdict.reason
+    assert scheduler_mod.planning_blocker(p) == verdict.reason
+    assert gr.may_plan_next(facts_for(d, owner_answer_not_released=True)).released_by_receipt
+    assert gr.may_plan_next(
+        facts_for(d, in_flight=False, terminal=None, owner_answer_not_released=True)
+    ).allowed
+    assert (
+        gr.owner_release_answer_status(
+            [q.model_copy(update={"project": "other"})], d.id, project=d.project
+        )
+        == "absent"
+    )
+    assert (
+        gr.owner_release_answer_status(
+            [q.model_copy(update={"approval_stale_reason": "old"})], d.id, project=d.project
+        )
+        == "absent"
+    )
+    q.answer = "Approved."
+    assert gr.owner_release_answer_status([q], str(d.id).upper(), project=d.project) == "released"
 
 
 def test_multiple_release_candidates_are_ambiguous_not_any_yes() -> None:

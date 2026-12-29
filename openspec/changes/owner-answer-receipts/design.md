@@ -17,7 +17,18 @@ owner answer; a stale, withdrawn, automatic, wrong or conflicting question
 cannot authorize. Existing valid bare affirmative responses still work. A
 conditional response neither releases nor changes unrelated work; verified and
 drained release paths retain their own evidence. Do not silently turn an old
-question into a new permission. Clarification is A2, not a hidden resolver action.
+question into a new permission. The scheduler's actual blocked outcome states when a scoped current owner
+answer did not establish unconditional release; verified/drained release reasons
+remain independent. No new question or mutation in A1. Preserve all bare legacy
+affirmatives (`yes`, `y`, `release`, `released`, `approve`, `approved`, `go ahead`,
+`proceed`, `ok`, `okay`) and explicit polite variants with whitespace/dash/comma
+normalization; still full-match. Clarification is A2, not a hidden resolver action.
+A2 entry criterion: a conditional/non-release answered card must provide a scoped
+clarification/new answer path with an honest awaiting-authority reason, not leave
+an answered card silently stuck. HQ's current Jobs summary does not yet render
+this scheduler reason; the shared R-2 command must clear stale approval only on
+an authorized new revision and A4 renders that same typed state. No old answer
+reset or new UI in A1.
 
 ## A2 — one shared answer command and clarification episode
 
