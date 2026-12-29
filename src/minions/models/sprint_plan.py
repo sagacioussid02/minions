@@ -12,7 +12,7 @@ See openspec/changes/sprint-tasks-memory/ for the full design.
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -192,6 +192,23 @@ class PlanItem(BaseModel):
     checks: list[WorkCheck] = Field(default_factory=list)
     not_paths: list[str] = Field(default_factory=list)
     not_symbols: list[str] = Field(default_factory=list)
+    # company-knowledge K-3: ids of facts in the plan's pinned knowledge
+    # baseline that this order rests on. Checked against that baseline after
+    # planning; an id from anywhere else is dropped and recorded on the plan's
+    # ``knowledge``. Optional: plans written before this change parse empty.
+    evidence_facts: list[str] = Field(default_factory=list)
+
+    @field_validator("evidence_facts", mode="before")
+    @classmethod
+    def _evidence_facts_text(cls, v: object) -> object:
+        """Fact ids as text; anything else is dropped, not fatal."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v.strip()] if v.strip() else []
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if isinstance(x, str | int) and str(x).strip()]
+        return []
 
     @field_validator("addresses_floor", mode="before")
     @classmethod
@@ -378,6 +395,11 @@ class StructuredSprintPlan(BaseModel):
     # sprint, which carries neither field.
     prior_close_unverified: bool = False
     prior_close_stamp: str = ""
+    # company-knowledge K-3: stamped by planning, never written by the
+    # planner: the knowledge baseline the plan was made from (id, version,
+    # repo SHA), citation coverage and rejected citations; or why there was
+    # none. Empty on plans predating the change.
+    knowledge: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("floor_response", mode="before")
     @classmethod

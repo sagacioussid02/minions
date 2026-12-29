@@ -47,6 +47,7 @@ from minions.direction.planning import (
     enforce_milestones,
     milestone_violations,
 )
+from minions.intelligence.planning import KnowledgeContext, stamp_knowledge
 from minions.kpis.steering import KpiStatus, kpi_context_block, kpi_violations
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
@@ -232,6 +233,7 @@ def run_planning_crew(
     learning_note: str = "",
     feedback: Sequence[FeedbackItem] | None = None,
     close_evidence: CloseEvidence | None = None,
+    knowledge: KnowledgeContext | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -295,6 +297,10 @@ def run_planning_crew(
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
     direction_note += architecture_note
+    # company-knowledge K-3: the pinned baseline, read through query, in its
+    # own section. Shadow: citations are recorded, never required.
+    if knowledge is not None and knowledge.note:
+        direction_note += knowledge.note
     # delivery-floor-owner-feedback D7: KPI targets steer the plan — the
     # crew sees current vs target, and the plan rule below requires an
     # item naming each off-target KPI.
@@ -553,6 +559,7 @@ def run_planning_crew(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
     structured_plan = stamp_floor(structured_plan, close_evidence)
+    structured_plan = stamp_knowledge(structured_plan, knowledge)
     if structured_plan.total_items() == 0:
         raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
     if milestone_notes:
@@ -906,6 +913,7 @@ def _run_debate_planning_pipeline(
                   "kpi": "rework_rate",
                   "addresses_feedback": [],
                   "addresses_floor": null,
+                  "evidence_facts": [],
                   "files": ["src/tally.go"],
                   "symbols": ["NetBalances"],
                   "adds_symbols": ["FormatMoney"],
@@ -953,6 +961,10 @@ def _run_debate_planning_pipeline(
                 the shortfall, or answer it in the top-level
                 "floor_response" (one line on why no order is being
                 raised). The owner reads both in the proposal.
+              - When a "What we know about this project" section is present,
+                list in an item's "evidence_facts" the bracketed ids of the
+                facts it rests on. Cite only ids shown there; leave it empty
+                when none apply.
               - Set "origin" on every item: "instruction" only when the item
                 directly carries out something the operator guidance above
                 actually asks for; "crew" when it comes from the pitches, the
@@ -1243,7 +1255,8 @@ def _retry_manager_synthesis(
                 "feedback_responses" entries — every Owner feedback item
                 must stay consumed. Keep each surviving item's
                 "addresses_floor" and the plan's "floor_response" — a
-                below-floor prior sprint must stay answered.
+                below-floor prior sprint must stay answered. Keep each
+                surviving item's "evidence_facts".
             """),
             agent=mgr,
             expected_output="Single JSON object conforming to StructuredSprintPlan. No prose.",
