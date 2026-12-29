@@ -161,6 +161,56 @@ def test_a_pr_that_stops_being_ready_loses_its_ask(tmp_path: Path) -> None:
     assert withdraw_merge_asks(rec, store=store, reason="again") == 0
 
 
+def test_surface_merge_ask_names_the_failed_prerequisite_and_files_no_ask(
+    tmp_path: Path,
+) -> None:
+    """PR-A3 Fix 4: a PR that is not independently merge-ready gets no
+    misleading "ready" ask; the precise failed prerequisite (the gate's
+    own name + detail) lands on the run record the owner/crew read."""
+    from minions.questions.merge_ask import surface_merge_ask
+
+    store = QuestionStore(tmp_path / "q.json")
+    rec = _rec()
+    pr = SimpleNamespace(head_sha="aaaa111", title="t")
+    out = surface_merge_ask(rec, pr, _verdict(ci="checks failing"), store=store, now=T0)
+
+    assert out is None
+    assert store.list_all() == []
+    assert rec.merge_blocked_reason is not None
+    assert "ci" in rec.merge_blocked_reason and "checks failing" in rec.merge_blocked_reason
+
+
+def test_surface_merge_ask_changes_requested_withdraws_and_names_it(tmp_path: Path) -> None:
+    from minions.questions.merge_ask import surface_merge_ask
+
+    store = QuestionStore(tmp_path / "q.json")
+    rec = _rec()
+    pr = SimpleNamespace(head_sha="aaaa111", title="t")
+    ask = ensure_merge_ask(rec, pr, store=store, now=T0)
+    assert ask is not None
+    rec.gh_review_state = "changes_requested"
+    rec.gh_changes_requested_commit = "aaaa111"
+
+    out = surface_merge_ask(rec, pr, _verdict(), store=store, now=T0)
+
+    assert out is None
+    (q,) = store.list_all()
+    assert q.status is QuestionStatus.WITHDRAWN
+    assert "changes were requested" in (q.withdrawn_reason or "")
+    assert rec.merge_blocked_reason is not None
+    assert "changes were requested" in rec.merge_blocked_reason
+
+
+def test_surface_merge_ask_ready_files_the_ask(tmp_path: Path) -> None:
+    from minions.questions.merge_ask import surface_merge_ask
+
+    store = QuestionStore(tmp_path / "q.json")
+    rec = _rec()
+    pr = SimpleNamespace(head_sha="aaaa111", title="t")
+    ask = surface_merge_ask(rec, pr, _verdict(settings="owner merges"), store=store, now=T0)
+    assert ask is not None and ask.kind == MERGE_ASK
+
+
 def test_a_pr_with_requested_changes_is_not_ready_for_the_owner() -> None:
     from minions.questions.merge_ask import changes_requested
 

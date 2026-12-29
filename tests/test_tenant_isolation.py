@@ -53,6 +53,9 @@ def test_a_tenant_scope_cannot_read_another_tenants_rows(
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
         conn.execute((MIGRATIONS / "0027_job_queue.sql").read_text())
         conn.execute((MIGRATIONS / "0028_tenant_app_role.sql").read_text())
+        # The job store writes the writer stamps (0052); without them every
+        # enqueue fails. This test never ran in CI before, so it had drifted.
+        conn.execute((MIGRATIONS / "0052_job_writer_stamps.sql").read_text())
         conn.execute("TRUNCATE jobs")
 
     store = PostgresJobStore()

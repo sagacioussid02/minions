@@ -88,14 +88,21 @@ def sweep(
     )  # fmt: skip
 
 
-def test_candidates_are_the_two_newest_live_sprints() -> None:
+def test_candidates_are_all_live_sprints_oldest_first() -> None:
+    # D-D6 (PR-D): the newest-two coverage cap is removed — every eligible
+    # sprint is a candidate, oldest first.
     ds = [decision(1), decision(2), decision(3), decision(4, DecisionStatus.PENDING),
           decision(1, project="other")]  # fmt: skip
-    got = {
+    got = [
         (c.decision.project, c.decision.sprint_number, c.later_plan_approved)
         for c in candidates(ds)
-    }
-    assert got == {("demo", 2, True), ("demo", 3, False), ("other", 1, False)}
+    ]
+    assert got == [
+        ("demo", 1, True),
+        ("other", 1, False),
+        ("demo", 2, True),
+        ("demo", 3, False),
+    ]
 
 
 def test_all_tasks_ended_closes_and_audits(tmp_path: Path, runs: RunStore) -> None:

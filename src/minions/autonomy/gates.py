@@ -12,7 +12,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from minions.autonomy.risk import Files, max_risk, protected_hits, risk_floor, scan_secrets
+from minions.autonomy.risk import (
+    Files,
+    max_risk,
+    only_tests_or_docs,
+    protected_hits,
+    risk_floor,
+    scan_secrets,
+)
 
 Mode = Literal["shadow", "on", "off"]
 Outcome = Literal["would_merge", "merge", "left_for_owner"]
@@ -111,16 +118,22 @@ def evaluate(i: GateInputs) -> Verdict:
         gates.append(Gate("protected_paths", not hits, hits[0] if hits else "none"))
 
     # 3. no scope mismatch
-    if i.scope_mismatch is None and risk == "low":
-        # Dec 25: no tenant task carried a planned file list, so in `on` mode
-        # this deferred gate blocked every merge and named no reason. A low
-        # effective risk already means the change is small and contained
-        # (tests, docs or one directory), so the reviewed diff is its scope.
+    if i.scope_mismatch is None and risk == "low" and files and only_tests_or_docs(files):
+        # Dec 25 (#656): no tenant task carried a planned file list, so in
+        # `on` mode this deferred gate blocked every merge. A PR that changes
+        # only tests and docs can't change what the product does, so with no
+        # plan the reviewed diff is its scope. Source code is different: a
+        # small change is not an authorized one (GPT Sol audit Finding 2), so
+        # an unplanned source change stays unknown and a live merge waits for
+        # the owner (who gets the merge ask).
         gates.append(
-            Gate("scope", True, "no planned scope recorded; low risk, so the reviewed diff is it")
+            Gate("scope", True, "no planned scope recorded; tests and docs only, so the diff is it")
         )
     elif i.scope_mismatch is None:
-        gates.append(Gate("scope", True, "no planned scope recorded", deferred=True))
+        detail = "no planned scope recorded"
+        if risk == "low":
+            detail += "; it changes source code, which needs a planned file list to merge alone"
+        gates.append(Gate("scope", True, detail, deferred=True))
     else:
         detail = "ok" if not i.scope_mismatch else (i.scope_detail or "mismatch")
         gates.append(Gate("scope", not i.scope_mismatch, detail))

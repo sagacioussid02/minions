@@ -662,3 +662,52 @@ def test_only_a_question_about_the_pr_itself_holds_its_crew_merge() -> None:
     assert held_pr({blocks_pr(rec.pr_url)}, rec)
     assert not held_pr({blocks_decision(rec.decision_id)}, rec)
     assert not held_pr(set(), rec)
+
+
+def test_a_review_where_everyone_only_commented_is_redone_once(tmp_path: Path) -> None:
+    """twin #116/#117: every reviewer posted a bare comment (their calls had
+    failed), so the PR stayed "reviewing" for six weeks."""
+    from minions.crews.engineer_runs_store import PRReviewerAssignment
+    from minions.scheduled.pr_review_loop import REVIEW_CHECKS_VERSION
+
+    decisions = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "runs.json")
+    decision = _decision()
+    decisions.save(decision)
+    rec = _run_record(str(decision.id), pr_number=9)
+    rec.review_status = "reviewing"
+    rec.reviewers = [
+        PRReviewerAssignment(
+            role="ttl",
+            agent_id="ttl@x",
+            display_name="TTL",
+            status="commented",
+            verdict="comment",
+            summary="Reviewer could not complete this pass (reviewer LLM call failed).",
+            comment_posted_at=datetime.now(tz=UTC),
+        )
+    ]
+    _save_record(runs, rec)
+    runs.update(rec)
+
+    class _HeadGH(_FakeGH):
+        def get_pull_request(self, number: int) -> Any:
+            pr = super().get_pull_request(number)
+            return pr.model_copy(update={"head_sha": "aaa111"})
+
+    gh = _HeadGH({9: ("success", None)})
+
+    def _loop() -> None:
+        run_pr_review_loop(
+            projects_dir=PROJECTS_DIR,
+            store=decisions,
+            engineer_runs_store=runs,
+            open_github_client=lambda _m: gh,
+            in_place_dispatch="fix_decision",
+        )
+
+    _loop()
+    after = runs.get(str(decision.id))
+    assert after is not None
+    assert after.review_status == "crew_approved"
+    assert after.review_checks_version == REVIEW_CHECKS_VERSION

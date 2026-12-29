@@ -73,7 +73,7 @@ export const TeamChange = z
   .strict();
 export type TeamChange = z.infer<typeof TeamChange>;
 
-/** delivery-floor D9: the sprint window's length, in hours (24–720). */
+/** delivery-floor D9: the sprint window's length, in hours (1–720). */
 export const CadenceChange = z
   .object({
     kind: z.literal("planning_cadence"),

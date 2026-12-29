@@ -11,10 +11,20 @@ from minions.agents.naming import (
     resolve_display_name,
     set_display_name,
 )
-from minions.crews.refinement import refine_decision
+from minions.crews.refinement import create_task_for_item, refine_decision
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+from minions.sprint_audit.floor import work_order_checks_pass
 from minions.tasks.store import TaskStore
+
+EMPTY_WORK_ORDER = {
+    "files": [],
+    "symbols": [],
+    "adds_symbols": [],
+    "checks": [],
+    "not_paths": [],
+    "not_symbols": [],
+}
 
 
 def _plan() -> StructuredSprintPlan:
@@ -230,8 +240,69 @@ def test_refinement_stamps_work_order_on_task(tmp_path: Path) -> None:
         "not_paths": ["docs/tally.md"],
         "not_symbols": ["NetBalances"],
     }
-    # An item with no work-order fields stamps no work_order key.
-    assert "work_order" not in by_title["plain item"].payload
+    # An item with no work-order fields still stamps an (empty) work
+    # order — red-team hole 3: the stamp is unconditional for new tasks.
+    assert by_title["plain item"].payload["work_order"] == EMPTY_WORK_ORDER
+
+
+def test_prose_only_item_stamps_empty_work_order_and_does_not_count(tmp_path: Path) -> None:
+    """Red-team hole 3: an item that merely names a file in prose passes
+    the plan gate's completeness rule but carries no structured lists.
+    It must still get a work_order stamp, so the floor's zero-checks →
+    None rule applies and it never counts as checks-passed (the merged
+    and crew-ready bases both read this same signal)."""
+    store = TaskStore(tmp_path / "tasks.json")
+    plan = StructuredSprintPlan(
+        goal="g",
+        features=[
+            PlanItem(
+                title="Fix the tally.go parser",
+                rationale="tally.go drops cents on negative amounts",
+                estimated_effort="s",
+            ),
+        ],
+    )
+    decision = _approved_sprint_decision(plan)
+    tasks = refine_decision(decision, task_store=store)
+    assert len(tasks) == 1
+    assert tasks[0].payload["work_order"] == EMPTY_WORK_ORDER
+    assert work_order_checks_pass(tasks[0], None) is None
+
+
+def test_task_without_work_order_key_keeps_legacy_floor_treatment(tmp_path: Path) -> None:
+    """Tasks created before the unconditional stamp have no work_order
+    key at all; the floor keeps treating them as before (nothing to
+    fail → checks-passed)."""
+    store = TaskStore(tmp_path / "tasks.json")
+    plan = StructuredSprintPlan(
+        goal="g",
+        features=[PlanItem(title="plain item", estimated_effort="s")],
+    )
+    decision = _approved_sprint_decision(plan)
+    tasks = refine_decision(decision, task_store=store)
+    legacy = tasks[0].model_copy(deep=True)
+    del legacy.payload["work_order"]
+    assert "work_order" not in legacy.payload
+    assert work_order_checks_pass(legacy, None) is True
+
+
+def test_create_task_for_item_stamps_work_order_on_prose_only_item(tmp_path: Path) -> None:
+    """The single-item path (delivery-floor replan appends its orders
+    through create_task_for_item) stamps the same unconditional order."""
+    store = TaskStore(tmp_path / "tasks.json")
+    decision = _approved_sprint_decision(StructuredSprintPlan(goal="g"))
+    task = create_task_for_item(
+        decision,
+        item=PlanItem(
+            title="Fix the tally.go parser",
+            rationale="tally.go drops cents on negative amounts",
+            estimated_effort="s",
+        ),
+        category="feature",
+        task_store=store,
+    )
+    assert task.payload["work_order"] == EMPTY_WORK_ORDER
+    assert work_order_checks_pass(task, None) is None
 
 
 def test_item_without_subtasks_behaves_as_before(tmp_path: Path) -> None:
@@ -245,7 +316,7 @@ def test_item_without_subtasks_behaves_as_before(tmp_path: Path) -> None:
     tasks = refine_decision(decision, task_store=store)
     assert len(tasks) == 1
     assert tasks[0].title == "single feature"
-    assert tasks[0].payload == {}
+    assert tasks[0].payload == {"work_order": EMPTY_WORK_ORDER}
 
 
 # -- Phase D: WIP cap + unassigned + load balancing ----------------------------

@@ -93,10 +93,10 @@ def changes_since_onboarding_data(cur: Any, tenant_id: str, project: str | None)
 
 
 def build_server(tenant_id: str | None = None) -> Any:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
     tid = tenant_id or tenant_from_env()
-    mcp = FastMCP("minions")
+    mcp = MCPServer("minions")
 
     @mcp.tool()
     def crew_overview() -> dict[str, Any]:

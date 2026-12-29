@@ -90,8 +90,9 @@ def _rec() -> EngineerRunRecord:
 
 
 class _GH:
-    def __init__(self, files: list[dict[str, Any]]) -> None:
+    def __init__(self, files: list[dict[str, Any]], labels: list[str] | None = None) -> None:
         self.files = files
+        self.labels = list(labels or [])
         self.labels_added: list[str] = []
         self.comments: list[str] = []
 
@@ -104,7 +105,7 @@ class _GH:
     def get_pull_request(self, n: int) -> PullRequest:
         return PullRequest(
             number=7, title="t", state="open", head="b", head_sha="abc",
-            base="main", draft=False, html_url="u", labels=[],
+            base="main", draft=False, html_url="u", labels=list(self.labels),
         )  # fmt: skip
 
     def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
@@ -188,8 +189,9 @@ def test_no_work_order_keeps_todays_deferred_scope() -> None:
     gh = _GH([SRC])
     _report, events = _pass(gh)  # no planned files, no work order
     gate = _scope_gate(events)
-    # Low risk with no plan: the reviewed diff is the scope (Dec 25).
-    assert gate["passed"] is True and gate["deferred"] is False
+    # Source with no plan stays unknown (GPT Sol audit Finding 2): deferred,
+    # never passed on size alone. Only a tests-and-docs diff passes outright.
+    assert gate["deferred"] is True
     assert gate["detail"].startswith("no planned scope recorded")
     assert gh.labels_added == [] and gh.comments == []
 
@@ -200,6 +202,68 @@ def test_not_symbol_without_an_api_diff_is_not_held() -> None:
     gate = _scope_gate(events)
     assert gate["passed"] is True and gate["deferred"] is False
     assert gh.labels_added == []
+
+
+# ---- deleted test files held on the real PR (claims task 2, D2)
+
+
+def _removed(filename: str) -> dict[str, Any]:
+    return {"filename": filename, "status": "removed", "additions": 0, "deletions": 9, "patch": ""}
+
+
+def test_is_test_related_path_covers_tests_and_test_config() -> None:
+    from minions.crews.api_surface import is_test_related_path
+
+    assert is_test_related_path("tests/test_app.py")
+    assert is_test_related_path("src/index.test.ts")
+    # Red-team adaptation: test config files count as test paths.
+    for cfg in (
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "vitest.config.ts",
+        "jest.config.js",
+        "web/jest.config.mjs",
+    ):
+        assert is_test_related_path(cfg), cfg
+    assert not is_test_related_path("src/app.py")
+    assert not is_test_related_path("package.json")
+    assert not is_test_related_path("README.md")
+
+
+def test_removed_test_file_is_held_with_the_file_named() -> None:
+    gh = _GH([SRC, _removed("tests/test_app.py")])
+    report, events = _pass(gh)
+    gate = _scope_gate(events)
+    assert gate["passed"] is False
+    assert "tests/test_app.py" in gate["detail"]
+    assert report.would_merge == 0 and report.left_for_owner == 1
+    assert gh.labels_added == [HOLD_LABEL]
+    assert "tests/test_app.py" in gh.comments[0]
+
+
+def test_removed_test_config_file_is_held() -> None:
+    gh = _GH([SRC, _removed("pytest.ini")])
+    report, _events = _pass(gh)
+    assert report.left_for_owner == 1
+    assert gh.labels_added == [HOLD_LABEL]
+    assert "pytest.ini" in gh.comments[0]
+
+
+def test_removed_non_test_source_file_is_not_held() -> None:
+    gh = _GH([SRC, _removed("src/old_module.py")])
+    report, _events = _pass(gh)
+    assert report.would_merge == 1
+    assert gh.labels_added == [] and gh.comments == []
+
+
+def test_removed_test_file_on_an_already_labelled_pr_is_not_recommented() -> None:
+    gh = _GH([SRC, _removed("tests/test_app.py")], labels=[HOLD_LABEL])
+    report, _events = _pass(gh)
+    # Still left for the owner, but no duplicate hold comment or label.
+    assert report.left_for_owner == 1
+    assert gh.labels_added == [] and gh.comments == []
 
 
 # ---- the conflicts pass
@@ -311,6 +375,92 @@ def test_api_diff_builder_sees_a_renamed_export_as_removed() -> None:
     assert diff is not None
     assert "src/tally.py: NetBalances" in diff.removed
     assert "src/tally.py: KeepMe" in diff.verified
+
+
+def test_api_diff_builder_sees_a_rename_out_of_source_as_removed() -> None:
+    # Regression (Claude re-check 1271d311): a source file renamed to a
+    # non-source path never reached the guard when the filter looked
+    # only at the destination — every export it held disappeared with
+    # no API finding. A pure rename (content byte-identical at the
+    # destination) must still count its exports as removed.
+    class _RenamedOut(_DiffGH):
+        def __init__(self) -> None:
+            super().__init__()
+            self.contents[("docs/tally.py.txt", "abc")] = _BASE_PY
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "docs/tally.py.txt",
+                    "previous_filename": "src/tally.py",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["docs/tally.py.txt", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedOut())(_rec())
+    assert diff is not None
+    assert "src/tally.py: NetBalances" in diff.removed
+    assert "src/tally.py: KeepMe" in diff.removed
+
+
+def test_api_diff_builder_rename_between_source_paths_still_works() -> None:
+    # Control: a rename from one source path to another keeps the
+    # normal path — base read at the old path, head at the new one.
+    class _RenamedWithin(_DiffGH):
+        def __init__(self) -> None:
+            super().__init__()
+            self.contents[("src/totals.py", "abc")] = _HEAD_PY
+
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "src/totals.py",
+                    "previous_filename": "src/tally.py",
+                    "status": "renamed",
+                    "additions": 2,
+                    "deletions": 2,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["src/totals.py", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedWithin())(_rec())
+    assert diff is not None
+    assert "src/totals.py: NetBalances" in diff.removed
+    assert "src/totals.py: KeepMe" in diff.verified
+
+
+def test_api_diff_builder_non_source_rename_produces_no_finding() -> None:
+    # Control: a rename touching no source path on either side is not
+    # a source change at all.
+    class _RenamedDocs(_DiffGH):
+        def list_pull_request_files(self, n: int, *, per_page: int = 30) -> list[dict[str, Any]]:
+            return [
+                {
+                    "filename": "docs/guide.md",
+                    "previous_filename": "docs/old-guide.md",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": "",
+                }
+            ]
+
+        def list_files(self, *, branch: str) -> list[str]:
+            return ["docs/guide.md", "README.md"]
+
+    diff = cli._make_api_diff(lambda _p: _RenamedDocs())(_rec())
+    assert diff is not None
+    assert diff.removed == []
+    assert diff.checked is False
 
 
 def test_api_diff_builder_without_a_pr_number_is_none() -> None:

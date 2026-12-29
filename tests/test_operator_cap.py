@@ -49,8 +49,27 @@ def _decisions(m: Any, n: int) -> list[Any]:
 def test_caps_read_positive_numbers_only() -> None:
     assert oc.caps({}) == (None, None)
     assert oc.caps({oc.USD_ENV: "25", oc.MINUTES_ENV: "300"}) == (25.0, 300.0)
-    assert oc.caps({oc.USD_ENV: "0", oc.MINUTES_ENV: "abc"}) == (None, None)
-    assert oc.caps({oc.USD_ENV: "-3"}) == (None, None)
+
+
+def test_a_set_but_invalid_cap_is_an_error_not_a_silent_disable() -> None:
+    # Audit Finding 4(b): "abc"/"0"/"-3" used to parse to None — the same
+    # value as "not set" — so a typo silently removed the cap.
+    for raw in ("abc", "0", "-3"):
+        with pytest.raises(oc.CapConfigError):
+            oc.caps({oc.USD_ENV: raw})
+    s = oc.status(NOW, env={oc.USD_ENV: "abc"}, use_cache=False)
+    assert s.reached and s.config_error is not None and "not a number" in s.config_error
+    assert oc.pause_reason(NOW, env={oc.USD_ENV: "abc"}) is not None
+
+
+def test_a_non_finite_cap_is_rejected() -> None:
+    # Audit Finding 4(c): float("inf") passed the old `n > 0` check, so an
+    # infinite cap was accepted and could never be reached.
+    for raw in ("inf", "-inf", "Infinity", "nan"):
+        with pytest.raises(oc.CapConfigError):
+            oc.caps({oc.USD_ENV: raw})
+    s = oc.evaluate_cap(oc.DayTotals(1e12, 0), day="d", usd_cap=float("inf"), minutes_cap=None)
+    assert s.reached and s.config_error is not None and "finite" in s.config_error
 
 
 def test_actions_minutes_are_runs_summed_and_rounded_up() -> None:
@@ -71,13 +90,34 @@ def test_status_under_and_over_each_cap() -> None:
     assert len(both.reasons) == 2
 
 
-def test_no_cap_set_means_not_enforced_and_nothing_is_read() -> None:
+def test_no_cap_set_fails_closed_and_nothing_is_read() -> None:
+    # Audit Finding 4(a): an unset cap used to mean silently unlimited, even
+    # with arbitrary spend. Now launch work holds, with the reason visible.
     def boom(_since: datetime) -> oc.DayTotals:
         raise AssertionError("must not read when no cap is set")
 
     s = oc.status(NOW, reader=boom, env={}, use_cache=False)
-    assert not s.enforced and not s.reached
-    assert "no operator daily cap" in s.line()
+    assert s.enforced and s.reached and s.config_error is not None
+    assert "no operator daily cap set" in s.config_error
+    assert "no operator daily cap set" in s.line() and "paused" in s.line()
+    assert oc.pause_reason(NOW, env={}) is not None
+
+
+def test_pause_reason_reads_fresh_totals_not_the_display_cache() -> None:
+    # Audit Finding 4(d): pause_reason used the 60s status cache, so spend
+    # crossing the cap stayed invisible to enforcement for up to a minute.
+    calls = {"n": 0}
+
+    def reader(_since: datetime) -> oc.DayTotals:
+        calls["n"] += 1
+        return oc.DayTotals(1.0 if calls["n"] == 1 else 999.0, 0)
+
+    env = {oc.USD_ENV: "10"}
+    cached = oc.status(NOW, reader=reader, env=env)  # display path: caches "under"
+    assert not cached.reached and calls["n"] == 1
+    assert oc.status(NOW, reader=reader, env=env).llm_usd == 1.0  # cache still serves display
+    reason = oc.pause_reason(NOW, reader=reader, env=env)
+    assert reason is not None and "daily LLM cap is reached" in reason and calls["n"] == 2
 
 
 def test_an_unreadable_total_holds_launch_and_says_why() -> None:

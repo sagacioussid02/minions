@@ -42,10 +42,10 @@ export type ProjectSettings = {
   planning_cadence_hours: number | null;
 };
 
-export const PLANNING_CADENCE_MIN_HOURS = 24;
+export const PLANNING_CADENCE_MIN_HOURS = 1;
 export const PLANNING_CADENCE_MAX_HOURS = 720;
 
-/** A stored planning cadence, or null when it is missing or outside 24–720. */
+/** A stored planning cadence, or null when it is missing or outside 1–720. */
 export function normalizeCadence(raw: unknown): number | null {
   const n = Number(raw);
   return Number.isInteger(n) && n >= PLANNING_CADENCE_MIN_HOURS && n <= PLANNING_CADENCE_MAX_HOURS ? n : null;
