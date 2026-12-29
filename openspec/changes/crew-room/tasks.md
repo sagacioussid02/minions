@@ -5,9 +5,11 @@ ready, Dot no open probes, Muse verified). One PR per task, based on `main`.
 Consent, caps, cadence, crons, merge gates and settings stay as they are.
 
 - [ ] **0. Spec.** This change.
-- [ ] **1. Prerequisites.** The #749/#760 ruling-authorization repair, and
-  one shared transactional answer command for Decisions and the room (see
-  design, R-2), each standalone and not part of the room. Medium risk.
+- [ ] **1. Prerequisite for R-2 only.** One shared transactional answer
+  command for Decisions and the room (see design, R-2), standalone and not
+  part of the room. The #749/#760 ruling-authorization repair is already
+  merged. R-1 (task 2) does not depend on this and can ship first. Medium
+  risk.
 - [ ] **2. Room timeline (R-1).** Read-only HQ view over `activity_log` and
   the records it references, templated voice, collapsed sweeps,
   last-observed versus completed, paged. Low risk.
@@ -17,10 +19,12 @@ Consent, caps, cadence, crons, merge gates and settings stay as they are.
 - [ ] **4. Crew voice from sources (R-3).** Only after the #750 baseline, K-5
   scoped retrieval and #166 admission are proven. Server-bound seat context,
   cited replies, no claimed action without a receipt, a durable idempotent
-  message claim with cost admission and reconciliation. Unavailable, not
-  degraded, until then. Medium risk.
+  message claim with cost admission and reconciliation. Stays dark
+  (unavailable, not degraded) until K-1/K-5 and a safe paid claim are
+  proven. Medium risk.
 - [ ] **5. V2, separate specs:** meeting requests with minutes receipts, and
-  bounded steering with an impact preview.
+  bounded steering with an impact preview. The room timeline does not
+  deliver the real PO meeting or steering capability.
 
 ## Fixtures every implementation PR keeps green
 

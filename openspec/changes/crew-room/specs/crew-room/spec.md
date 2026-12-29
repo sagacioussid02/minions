@@ -18,15 +18,19 @@ Every line in the room SHALL be derived at read time from an existing record (an
 - **THEN** only their own tenant's events are shown
 
 ### Requirement: Answers in the room are exact and idempotent
-An answer given in the room SHALL use the same answer record as the Decisions page, bound to the exact question, tenant, project and question version, and SHALL be applied exactly once per card.
+An answer given in the room SHALL use the same answer record as the Decisions page, bound to the exact question, tenant, project and question version, and SHALL be applied once per logical question revision and action.
 
 #### Scenario: Two tabs
 - **WHEN** the owner submits the same answer card from two tabs
-- **THEN** it is applied once
+- **THEN** it is applied once, and the identical replay returns the first receipt
+
+#### Scenario: Two different answers race
+- **WHEN** two tabs submit different answers to the same question revision
+- **THEN** the first is applied, and the second is refused with no write and no side effect
 
 #### Scenario: A stale card
 - **WHEN** the question was answered elsewhere, re-asked or withdrawn after the card was shown
-- **THEN** the answer is refused with a plain reason and the current card
+- **THEN** the answer is refused with a plain reason, and the current card is shown only if the caller is authorized to see it
 
 ### Requirement: A room message is never a formal yes
 A message in the room SHALL NOT approve, merge, release a hold, change a budget or cap, change autonomy or perform a destructive action. Those SHALL remain the formal card's own control, shown inline and linked.
@@ -36,14 +40,14 @@ A message in the room SHALL NOT approve, merge, release a hold, change a budget 
 - **THEN** nothing is merged, and the room shows the PR's formal card with its own control
 
 ### Requirement: Crew voice comes only from sourced context
-A seat's words in the room SHALL come from a fixed template for recorded events, or, for a reply to the owner, from the existing chat path given only the seat's role, its slice of the pinned baseline with fact ids, its in-scope lessons and its open suggestions.
+A seat's words in the room SHALL come from a fixed template for recorded events, or, for a reply to the owner, from a server-bound room reply path (reusing chat provider and storage plumbing, not the persona prompt) given only the seat's role, its slice of the pinned baseline with fact ids, its in-scope lessons and its open suggestions.
 
 #### Scenario: A lesson from another project
 - **WHEN** a lesson exists with the same text in another project of the same tenant
 - **THEN** it is not part of this room's seat context
 
 ### Requirement: The room never blocks work
-The room SHALL NOT start, stall or re-order any job, and the crew's work SHALL continue when the owner is absent.
+Free chat in the room SHALL NOT start, stall or re-order any job, and the crew's work SHALL continue when the owner is absent. A typed, authorized answer SHALL resume only its own scoped work, through the existing receipt and outbox; unrelated work is unaffected.
 
 #### Scenario: Owner absent
 - **WHEN** an owner question in the room is unanswered

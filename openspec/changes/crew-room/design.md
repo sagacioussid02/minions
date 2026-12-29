@@ -7,13 +7,16 @@
   decisions, meetings, the pinned knowledge baseline, lessons and initiative
   suggestions. If the source record is gone or unreadable, the line is gone
   or says so; the room never holds a copy that could disagree.
-- **Voice is attribution, not invention.** A line is "spoken" by the seat
-  that recorded the event. Its words come from a fixed template per event
-  kind filled with the event's own facts, never from a model call per line.
-- **Scope is exact.** Every line, card and answer is bound to canonical
-  tenant id, project id, generation, sprint, decision and order where the
-  source has them. A line with a missing binding is shown as unbound and
-  never joined by name.
+- **Voice is attribution, not invention.** A line is "spoken" only by the
+  seat that actually acted. A job, the system or a GitHub event is shown
+  under a fixed, attributed system label, and an observer is never shown as
+  the actor; no persona is invented when the actor is absent. Its words come
+  from a fixed template per event kind filled with the event's own facts,
+  never from a model call per line.
+- **Scope is exact.** Every line, card and answer requires a proven tenant
+  id, canonical project id and generation; an event without them never
+  reaches a room. Only an optional sprint or order that is unavailable is
+  labelled unbound. Nothing is ever joined by name.
 
 ## R-1. Timeline
 
@@ -37,9 +40,11 @@
 - The answer is bound to the exact question id, its tenant and project, and
   the question's version (a re-asked or edited question is a new version).
   A stale card (answered elsewhere, re-asked, withdrawn) is refused with a
-  plain reason and the current card.
-- Each answer carries an idempotency key from the card; two tabs, a
-  reconnect or a double click apply it exactly once.
+  plain reason; the current card is shown only if the caller is authorized
+  to see it, and a generic refusal otherwise.
+- Each answer is applied once per logical question revision and action: an
+  identical replay from two tabs, a reconnect or a double click returns the
+  first receipt, and a different or stale answer is refused with no write.
 - Depends on the #749 ruling-authorization repair: before any answer or
   default is applied, the tenant, project, repo, task, decision, question and
   version must match, and a missing, moved or unreadable head never routes or
@@ -146,7 +151,7 @@
 ### Phasing
 
 - R-1, the read-only timeline, ships once this spec is green.
-- R-2 depends on #760 and the shared answer command above.
+- R-1 is independent. R-2 depends on the shared answer command above (#760 is already merged). R-3 stays dark until K-1, K-5 and a safe paid claim are proven.
 - R-3 depends on the #750 baseline, K-5 scoped retrieval and #166
   admission, and stays unavailable until those are proven.
 - The room never jumps ahead of meaningful sprint delivery, and never
