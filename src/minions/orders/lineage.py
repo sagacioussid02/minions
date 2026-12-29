@@ -17,9 +17,16 @@ This helper is fail-closed:
   authorization to pay or reopen the same content.
 - Changed content in a slot whose old work is live, uncertain, or has any PR
   evidence is reconciled first, never replaced from its state alone.
+- Changed content replaces now only over old work that is **proven
+  resolved**: a typed, verified ``resolution`` (never started, or
+  reconciled), never the absence of a PR reference (Dot #786 r2 item 2).
+  Unproven old work is reconciled first; a withdrawal likewise.
 - Unknown states, malformed epochs, PR evidence for another repo, a plan
   with duplicate orders or a plan revision that does not match its orders,
-  and records from another scope are all refused.
+  and records from another scope are all refused. So is contradictory
+  evidence: one order and epoch reported twice with different proof, one
+  lineage with two different PRs, or a PR or attempt claimed by two
+  lineages (Dot #786 r2 item 1). Identical reports are counted once.
 
 Pure. The future claim reads every durable prior receipt under the same lock
 that admits; this helper cannot itself prove a transactional reconcile.
@@ -53,6 +60,11 @@ LIVE: frozenset[str] = frozenset({"admitted", "attempting", "retryable", "uncert
 #: Waiting on the owner: an independent hold, never overwritten or paid past.
 HELD: frozenset[str] = frozenset({"held_owner", "owner_action_required"})
 
+#: A verified, receipt-backed account of old work that did not open a PR:
+#: ``never_started`` (no attempt ran) or ``reconciled`` (its attempts were
+#: reconciled to a terminal result with no PR). None means unproven.
+Resolution = Literal["never_started", "reconciled"]
+
 Action = Literal["admit", "carry", "reconcile_first", "replace", "reconcile_then_replace"]
 Withdrawal = Literal["withdraw", "reconcile_then_withdraw"]
 
@@ -73,6 +85,7 @@ class PriorOrder:
     state: PriorState
     opened_pr: str | None = None
     attempts: tuple[str, ...] = ()
+    resolution: Resolution | None = None
 
     def __post_init__(self) -> None:
         if self.state not in STATES:
@@ -93,6 +106,26 @@ class PriorOrder:
             isinstance(a, str) and _ATTEMPT.fullmatch(a) for a in self.attempts
         ):
             raise ValueError("attempt ids must be distinct plain ids")
+        if self.state == "owner_action_required" and self.attempts:
+            # Decided before any paid call: an attempt contradicts it.
+            raise ValueError("owner_action_required work has no paid attempts")
+        if self.resolution is not None:
+            if self.resolution not in ("never_started", "reconciled"):
+                raise ValueError(f"unknown resolution {self.resolution!r}")
+            if self.opened_pr is not None or self.state in LIVE:
+                raise ValueError("work with a PR or still live is not resolved")
+            if self.resolution == "never_started" and self.attempts:
+                raise ValueError("work with attempts did not never start")
+
+    @property
+    def lineage(self) -> tuple[str, str]:
+        return (self.identity.order_id, self.identity.order_revision)
+
+    @property
+    def resolved(self) -> bool:
+        """Proven to have left nothing behind: no PR, nothing live, and a
+        verified resolution."""
+        return self.opened_pr is None and self.state not in LIVE and self.resolution is not None
 
 
 @dataclass(frozen=True)
@@ -143,16 +176,36 @@ def _check_plan(plan: FrozenPlan) -> tuple[str, str, int, str, str]:
     return scope
 
 
-def _busy(p: PriorOrder) -> bool:
-    """Old work that must be reconciled before its slot changes hands."""
-    return p.state in LIVE or p.opened_pr is not None
+def _dedupe(prior: Iterable[PriorOrder]) -> list[PriorOrder]:
+    """Each (order, content, epoch) once; contradictory evidence refused."""
+    by_key: dict[tuple[str, str, str], PriorOrder] = {}
+    for p in prior:
+        key = (*p.lineage, p.epoch)
+        seen = by_key.get(key)
+        if seen is not None and seen != p:
+            raise ValueError(f"order {p.identity.order_id} reported twice with different evidence")
+        by_key[key] = p
+    out = list(by_key.values())
+    pr_of: dict[tuple[str, str], str] = {}
+    owner_of_pr: dict[str, tuple[str, str]] = {}
+    owner_of_attempt: dict[str, tuple[str, str]] = {}
+    for p in out:
+        if p.opened_pr is not None:
+            if pr_of.setdefault(p.lineage, p.opened_pr) != p.opened_pr:
+                raise ValueError(f"order {p.identity.order_id} claims two different PRs")
+            if owner_of_pr.setdefault(p.opened_pr, p.lineage) != p.lineage:
+                raise ValueError(f"PR {p.opened_pr} is claimed by two orders")
+        for a in p.attempts:
+            if owner_of_attempt.setdefault(a, p.lineage) != p.lineage:
+                raise ValueError(f"attempt {a} is claimed by two orders")
+    return out
 
 
 def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
     """How a newly approved plan relates to the earlier approvals' work."""
     scope = _check_plan(plan)
     by_slot: dict[str, list[PriorOrder]] = {}
-    for p in prior:
+    for p in _dedupe(prior):
         if _scope(p.identity) != scope:
             raise ValueError(
                 f"prior order {p.identity.order_id} is from another tenant, project, "
@@ -165,7 +218,7 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
         slot = by_slot.get(order.order_id, [])
         same = tuple(p for p in slot if p.identity.same_order(order))
         other = tuple(p for p in slot if not p.identity.same_order(order))
-        stale = tuple(p for p in other if _busy(p))
+        stale = tuple(p for p in other if not p.resolved)
         opened = any(p.opened_pr is not None for p in same)
         if not slot:
             out.append(OrderPlan(order, "admit", True, True))
@@ -188,8 +241,8 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
         elif stale:
             out.append(OrderPlan(order, "reconcile_then_replace", False, True, blocked_by=stale))
         else:
-            # Old content that is provably closed or held with no PR and no
-            # live attempt: a new approved revision is a new identity.
+            # Old content proven resolved (verified, no PR, nothing live):
+            # a new approved revision is a new identity.
             out.append(OrderPlan(order, "replace", True, True))
 
     kept = {o.order_id for o in plan.orders}
@@ -198,5 +251,5 @@ def reconcile(prior: Iterable[PriorOrder], plan: FrozenPlan) -> Reconciliation:
         if slot_id in kept:
             continue
         for p in items:
-            withdrawn.append((p, "reconcile_then_withdraw" if _busy(p) else "withdraw"))
+            withdrawn.append((p, "withdraw" if p.resolved else "reconcile_then_withdraw"))
     return Reconciliation(orders=tuple(out), withdrawn=tuple(withdrawn))

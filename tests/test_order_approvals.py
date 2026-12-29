@@ -153,8 +153,17 @@ def test_a_plan_with_no_orders_and_bad_scopes_are_refused() -> None:
 E1 = "aaaaaaaa-0000-4000-8000-000000000001"
 
 
-def prior(order, state: str, *, epoch: str = E1, pr: str | None = None) -> PriorOrder:  # type: ignore[no-untyped-def]
-    return PriorOrder(identity=order, epoch=epoch, state=state, opened_pr=pr)  # type: ignore[arg-type]
+def prior(
+    order, state: str, *, epoch: str = E1, pr: str | None = None, attempts=(), resolution=None
+) -> PriorOrder:  # type: ignore[no-untyped-def]
+    return PriorOrder(
+        identity=order,
+        epoch=epoch,
+        state=state,
+        opened_pr=pr,
+        attempts=attempts,
+        resolution=resolution,
+    )  # type: ignore[arg-type]
 
 
 def slot(m, path: str):  # type: ignore[no-untyped-def]
@@ -200,7 +209,8 @@ def test_live_or_unexplained_work_is_never_admissible_now() -> None:
         assert mine.initial_open_after_reconcile is True  # no PR yet
 
 
-def test_changed_content_reconciles_the_old_slot_before_replacing() -> None:
+def test_changed_content_replaces_now_only_over_proven_resolved_work() -> None:
+    """Dot #786 r2 item 2: absence of a PR reference is not proof."""
     first = frozen(plan())
     changed = frozen(plan(bugs=[PlanItem(title="Off by two")]))
     old = slot(first, "bug/0")
@@ -209,15 +219,51 @@ def test_changed_content_reconciles_the_old_slot_before_replacing() -> None:
         (prior(old, "attempting"), "reconcile_then_replace", False),
         (prior(old, "held_owner", pr="acme/tally#9"), "reconcile_then_replace", False),
         (prior(old, "closed", pr="acme/tally#9"), "reconcile_then_replace", False),
-        (prior(old, "closed"), "replace", True),
-        (prior(old, "held_owner"), "replace", True),
+        (prior(old, "closed"), "reconcile_then_replace", False),
+        (prior(old, "closed", attempts=("prior-attempt",)), "reconcile_then_replace", False),
+        (prior(old, "held_owner", attempts=("prior-attempt",)), "reconcile_then_replace", False),
+        (prior(old, "owner_action_required"), "reconcile_then_replace", False),
+        (prior(old, "closed", resolution="never_started"), "replace", True),
+        (prior(old, "owner_action_required", resolution="never_started"), "replace", True),
+        (prior(old, "held_owner", attempts=("a1",), resolution="reconciled"), "replace", True),
     ]
     for p, action, now in cases:
         got = next(
             x for x in reconcile([p], changed.frozen).orders if x.order.order_id == old.order_id
         )
-        assert (got.action, got.admissible_now) == (action, now), p.state
+        assert (got.action, got.admissible_now) == (action, now), (
+            p.state,
+            p.attempts,
+            p.resolution,
+        )
         assert got.carried == ()  # old content's evidence never becomes the new order's
+    # Unrelated new slots are not held by an unresolved old one.
+    more = frozen(plan(bugs=[PlanItem(title="Off by two")], docs=[PlanItem(title="Readme")]))
+    got = reconcile([prior(old, "closed")], more.frozen).orders
+    assert [x.admissible_now for x in got if more.paths[x.order.order_id] == "docs/0"] == [True]
+
+
+def test_contradictory_or_shared_evidence_is_refused() -> None:
+    """Dot #786 r2 item 1: no double credit."""
+    first, again = frozen(plan()), frozen(plan())
+    a, b = slot(first, "feature/0"), slot(first, "bug/0")
+    p7 = prior(a, "pr_opened", pr="acme/tally#7", attempts=("a",))
+    # The identical report twice counts once.
+    got = reconcile([p7, p7], again.frozen).orders
+    assert len(next(x for x in got if x.order.order_id == a.order_id).carried) == 1
+    E2 = "aaaaaaaa-0000-4000-8000-000000000002"
+    for bad in (
+        [p7, prior(a, "pr_opened", pr="acme/tally#8", attempts=("a",))],  # same order/epoch
+        [p7, prior(a, "pr_opened", epoch=E2, pr="acme/tally#8")],  # one lineage, two PRs
+        [p7, prior(b, "pr_opened", pr="acme/tally#7")],  # one PR, two orders
+        [p7, prior(b, "closed", attempts=("a",))],  # one attempt, two orders
+    ):
+        with pytest.raises(ValueError):
+            reconcile(bad, again.frozen)
+    # The same lineage across approvals with the same exact proof carries.
+    same = prior(a, "pr_opened", epoch=E2, pr="acme/tally#7", attempts=("a",))
+    got = reconcile([p7, same], again.frozen).orders
+    assert len(next(x for x in got if x.order.order_id == a.order_id).carried) == 2
 
 
 def test_withdrawn_orders_foreign_records_and_bad_inputs_are_refused() -> None:
@@ -228,7 +274,12 @@ def test_withdrawn_orders_foreign_records_and_bad_inputs_are_refused() -> None:
     assert [(p.identity.order_id, w) for p, w in r.withdrawn] == [
         (old.order_id, "reconcile_then_withdraw")
     ]
-    assert reconcile([prior(old, "closed")], smaller.frozen).withdrawn[0][1] == "withdraw"
+    assert (
+        reconcile([prior(old, "closed")], smaller.frozen).withdrawn[0][1]
+        == "reconcile_then_withdraw"
+    )
+    proven = prior(old, "closed", resolution="never_started")
+    assert reconcile([proven], smaller.frozen).withdrawn[0][1] == "withdraw"
     foreign = frozen(plan(), scope(generation=2)).frozen.orders[0]
     with pytest.raises(ValueError, match="another tenant"):
         reconcile([prior(foreign, "closed")], first.frozen)
@@ -241,6 +292,11 @@ def test_withdrawn_orders_foreign_records_and_bad_inputs_are_refused() -> None:
         lambda: prior(o, "closed", pr="other/repo#3"),
         lambda: prior(o, "closed", pr="acme/tally#0"),
         lambda: PriorOrder(identity=o, epoch=E1, state="closed", attempts=("a", "a")),
+        lambda: prior(o, "owner_action_required", attempts=("a",)),
+        lambda: prior(o, "closed", attempts=("a",), resolution="never_started"),
+        lambda: prior(o, "attempting", resolution="reconciled"),
+        lambda: prior(o, "closed", pr="acme/tally#3", resolution="reconciled"),
+        lambda: prior(o, "closed", resolution="maybe"),
     ):
         with pytest.raises(ValueError):
             bad()
