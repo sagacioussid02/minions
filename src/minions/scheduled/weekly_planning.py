@@ -299,7 +299,7 @@ def _knowledge_for(manifest: Manifest, *, live: bool) -> dict[str, Any]:
         tenant = str(manifest.tenant_id or "")
         if not tenant or not enabled_projects(tenant):
             return {}
-        from minions.intelligence.live import resolve_ref
+        from minions.intelligence.live import resolve_canonical
         from minions.intelligence.planning import (
             KnowledgeContext,
             pin_for_planning,
@@ -313,7 +313,7 @@ def _knowledge_for(manifest: Manifest, *, live: bool) -> dict[str, Any]:
         return {}
 
     def check(ctx: KnowledgeContext) -> str | None:
-        return presentation_check(ctx, manifest, resolve_ref=lambda: resolve_ref(manifest)[0])
+        return presentation_check(ctx, manifest, resolve=lambda: resolve_canonical(manifest)[0])
 
     return {
         "knowledge": pin.context,

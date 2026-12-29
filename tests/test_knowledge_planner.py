@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -64,7 +65,7 @@ def _fact(fid: str, *labels: str) -> PresentedFact:
 def _ctx(*facts: PresentedFact, generation: int = 1) -> KnowledgeContext:
     return KnowledgeContext(
         tenant_id=T1, project_id=P1, project="demo", generation=generation,
-        baseline_id="b1", version=1, repo_sha="a" * 40, facts=facts,
+        baseline_id="b1", version=1, repo_sha="a" * 40, facts=facts, repo="o/r",
     )  # fmt: skip
 
 
@@ -113,12 +114,11 @@ def test_a_baseline_of_another_generation_is_not_pinned(
 
 
 def test_a_context_for_another_project_or_generation_is_refused() -> None:
-    manifest = SimpleNamespace(tenant_id=T1, name="demo")
+    manifest = SimpleNamespace(tenant_id=T1, name="demo", source=SimpleNamespace(repo="o/r"))
     ctx = _ctx(_fact("f1"))
     assert check_context(ctx, manifest, _ref()) is None
-    assert check_context(ctx, SimpleNamespace(tenant_id=T1, name="other"), _ref()) == (
-        "project_mismatch"
-    )
+    other = SimpleNamespace(tenant_id=T1, name="other", source=SimpleNamespace(repo="o/r"))
+    assert check_context(ctx, other, _ref()) == ("project_mismatch")
     assert check_context(ctx, manifest, _ref(pid=OTHER)) == "project_mismatch"
     assert check_context(ctx, manifest, _ref(generation=2)) == "generation_changed"
     assert check_context(ctx, manifest, None) == "no_identity"
@@ -206,11 +206,20 @@ def _demo() -> Any:
     return load_manifest(REPO_ROOT / "projects" / "demo.yaml")
 
 
-def _check(ref: ProjectRef | None = None, grant: bool = True) -> Any:
-    manifest = SimpleNamespace(tenant_id=T1, name="demo")
+def _demo_tenant() -> Any:
+    m = _demo()
+    return m.model_copy(
+        update={"tenant_id": T1, "name": "demo",
+                "source": m.source.model_copy(update={"repo": "o/r"})}
+    )  # fmt: skip
+
+
+def _check(ref: ProjectRef | None = None, grant: bool = True, canonical: str = "o/r") -> Any:
+    manifest = SimpleNamespace(tenant_id=T1, name="demo", source=SimpleNamespace(repo="o/r"))
     return lambda ctx: presentation_check(
-        ctx, manifest, resolve_ref=lambda: ref or _ref(), grant=lambda _t, _r: grant, env=ON
-    )
+        ctx, manifest, resolve=lambda: Canonical(ref or _ref(), canonical),
+        grant=lambda _t, r: grant and r == "o/r", env=ON,
+    )  # fmt: skip
 
 
 @pytest.fixture(autouse=True)
@@ -227,7 +236,7 @@ def test_a_plan_outside_the_cohort_is_stamped_disabled() -> None:
 
 
 def test_a_context_that_no_longer_matches_is_refused_and_recorded() -> None:
-    manifest = _demo().model_copy(update={"tenant_id": T1, "name": "demo"})
+    manifest = _demo_tenant()
     decision = run_planning_crew(
         manifest, dry_run=True, knowledge=_ctx(_fact("f1")), knowledge_state="enabled",
         knowledge_check=_check(ref=_ref(generation=2)),
@@ -237,7 +246,7 @@ def test_a_context_that_no_longer_matches_is_refused_and_recorded() -> None:
 
 
 def test_a_matching_context_is_stamped_enabled() -> None:
-    manifest = _demo().model_copy(update={"tenant_id": T1, "name": "demo"})
+    manifest = _demo_tenant()
     decision = run_planning_crew(
         manifest, dry_run=True, knowledge=_ctx(_fact("f1")), knowledge_state="enabled",
         knowledge_check=_check(),
@@ -303,8 +312,8 @@ def test_a_failed_inline_refresh_plans_with_the_previous_pin(
     assert (ctx.refresh_outcome, ctx.refresh_reason) == ("failed", "TimeoutError")
     assert ctx.pinned_success_at is not None and not ctx.current
     # the previous pin is shown only once the grant is proven, and as unverified
-    assert presentation_check(ctx, _manifest(), resolve_ref=_ref, grant=lambda *_: True,
-                              env=ON) is None  # fmt: skip
+    assert presentation_check(ctx, _manifest(), resolve=lambda: Canonical(_ref(), "o/r"),
+                              grant=lambda *_: True, env=ON) is None  # fmt: skip
     assert all("unverified" in f.labels for f in presentable(ctx).facts)
 
 
@@ -327,10 +336,6 @@ def test_the_weekly_planner_passes_no_keyword_outside_the_cohort() -> None:
 
 
 # ---- round 1 (Dot's hold at b83e4d3) ------------------------------------------------
-
-
-def _demo_tenant() -> Any:
-    return _demo().model_copy(update={"tenant_id": T1, "name": "demo"})
 
 
 def test_the_switch_turned_off_before_presentation_shows_nothing(
@@ -368,7 +373,7 @@ def test_an_unverifiable_check_never_stops_planning() -> None:
     assert decision.structured_plan is not None
     assert decision.structured_plan.knowledge == {"missing": "context_refused:unverified"}
     raising_grant = presentation_check(
-        _ctx(_fact("f1")), _manifest(), resolve_ref=_ref, env=ON,
+        _ctx(_fact("f1")), _manifest(), resolve=lambda: Canonical(_ref(), "o/r"), env=ON,
         grant=lambda *_a: (_ for _ in ()).throw(OSError("network")),
     )  # fmt: skip
     assert raising_grant == "grant_unverified"
@@ -455,7 +460,7 @@ def test_a_pin_behind_the_head_is_labelled_unverified_and_never_grounded(
     assert pin.context is not None and not pin.context.current
     ctx = presentable(pin.context)
     text = knowledge_section(ctx)
-    assert "NOT verified against the default head" in text and "bbbbbbbbbbbb" in text
+    assert "NOT verified as current" in text and "bbbbbbbbbbbb" in text
     assert "observed 2026-12-29" in text
     item = PlanItem(title="t", evidence_facts=[ctx.facts[0].fact_id])
     plan = stamp_knowledge(_plan(item), ctx, "enabled")
@@ -480,3 +485,114 @@ def test_a_pin_at_the_head_gives_useful_citations(
                            "enabled")  # fmt: skip
     assert plan.knowledge["current"] is True and plan.knowledge["orders_with_usable_citation"] == 1
     assert plan.knowledge["refresh"]["pinned_success_at"] is not None
+
+
+# ---- round 2 (Dot's hold at f772971) ------------------------------------------------
+
+
+def test_a_context_for_another_repo_is_refused_before_any_grant_check() -> None:
+    from dataclasses import replace
+
+    grants: list[str] = []
+    other = replace(_ctx(_fact("f1")), repo="other/repo")
+    got = presentation_check(
+        other, _manifest(), resolve=lambda: Canonical(_ref(), "o/r"),
+        grant=lambda _t, r: grants.append(r) or True, env=ON,  # type: ignore[func-returns-value]
+    )  # fmt: skip
+    assert got == "repo_mismatch" and grants == []
+    moved = presentation_check(
+        _ctx(_fact("f1")), _manifest(), resolve=lambda: Canonical(_ref(), "o/moved"),
+        grant=lambda _t, r: grants.append(r) or True, env=ON,  # type: ignore[func-returns-value]
+    )  # fmt: skip
+    assert moved == "repo_mismatch" and grants == []
+
+
+def test_the_planner_refuses_a_foreign_context_whatever_the_callback_says() -> None:
+    from dataclasses import replace
+
+    from minions.intelligence.cohort import COHORT
+
+    tenant_b = "33333333-3333-4333-8333-333333333333"
+    foreign = replace(_ctx(_fact("f1")), tenant_id=tenant_b)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(COHORT, f"{T1}:{P1},{tenant_b}:{P1}")
+        decision = run_planning_crew(
+            _demo_tenant(), dry_run=True, knowledge=foreign, knowledge_state="enabled",
+            knowledge_check=lambda _c: None,  # an overpermissive callback
+        )  # fmt: skip
+    assert decision.structured_plan is not None
+    assert decision.structured_plan.knowledge == {"missing": "context_refused:tenant_mismatch"}
+
+
+def test_the_grant_check_has_one_bounded_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    import httpx
+
+    from minions.github import app_auth
+    from minions.intelligence.planning import verify_grant
+    from minions.intelligence.refresh import Fenced
+
+    clock = {"t": datetime(2026, 12, 29, tzinfo=UTC)}
+    pages: list[int] = []
+    timeouts: list[float] = []
+
+    def mint(_t: str, **k: Any) -> str:
+        k["before_request"]()
+        timeouts.append(k["timeout_for"]())
+        clock["t"] += timedelta(seconds=4)
+        return "ghs_x"
+
+    def get(_url: str, *, params: dict[str, Any], timeout: float, **_k: Any) -> httpx.Response:
+        pages.append(params["page"])
+        timeouts.append(timeout)
+        clock["t"] += timedelta(seconds=7)  # slow pages use up the budget
+        req = httpx.Request("GET", "https://api.github.com/installation/repositories")
+        return httpx.Response(200, json={"repositories": [{"full_name": f"o/x{params['page']}"}
+                              for _ in range(100)]}, request=req)  # fmt: skip
+
+    monkeypatch.setattr(app_auth, "get_installation_token_strict", mint)
+    monkeypatch.setattr(app_auth.httpx, "get", get)
+    with pytest.raises(Fenced):
+        verify_grant(T1, "o/r", now=lambda: clock["t"])
+    assert pages == [1] and timeouts[0] == 10.0 and timeouts[1] == pytest.approx(6.0)
+
+
+def test_the_grant_check_passes_inside_its_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from minions.github import app_auth
+    from minions.intelligence.planning import verify_grant
+
+    monkeypatch.setattr(app_auth, "get_installation_token_strict", lambda _t, **_k: "ghs_x")
+
+    def get(_url: str, **_k: Any) -> httpx.Response:
+        req = httpx.Request("GET", "https://api.github.com/installation/repositories")
+        return httpx.Response(200, json={"repositories": [{"full_name": "o/r"}]}, request=req)
+
+    monkeypatch.setattr(app_auth.httpx, "get", get)
+    assert verify_grant(T1, "o/r") is True
+
+
+def test_a_same_head_pin_without_its_own_receipt_is_not_current(
+    tmp_path: Path,
+    repo: tuple[Path, str],  # noqa: F811
+) -> None:
+    store = _written(tmp_path, repo)
+    cur = store.current(T1, P1, 1)
+    assert cur is not None
+    found = store.get_version(cur.baseline_id)
+    assert found is not None
+    v1, facts, _scores = found
+    v2 = v1.model_copy(update={"id": "v2-id", "version": 2})  # the same SHA, no receipt
+    store.insert_version(v2, [f.model_copy(update={"baseline_id": "v2-id"}) for f in facts], [])
+    assert store.promote(v2, expected_baseline_id=v1.id)
+    pin = pin_for_planning(
+        _manifest(), live=True, store=store, resolve=_resolve(), env=ON,
+        refresh=lambda *_a, **_k: RefreshResult("failed", "storage", observed_sha=repo[1]),
+    )  # fmt: skip
+    ctx = pin.context
+    assert ctx is not None and ctx.head_matches and not ctx.pinned_verified and not ctx.current
+    text = knowledge_section(presentable(ctx))
+    assert "NOT verified as current" in text and "which matches the pin" in text
+    assert "no receipt proves this exact baseline" in text and "refresh: failed/storage" in text

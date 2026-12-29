@@ -51,6 +51,7 @@ from minions.intelligence.cohort import enabled as cohort_enabled
 from minions.intelligence.planning import (
     KnowledgeContext,
     knowledge_section,
+    local_scope_check,
     presentable,
     stamp_knowledge,
 )
@@ -314,10 +315,14 @@ def run_planning_crew(
         # Identity, cohort and switch, and the repo's installation grant,
         # checked just before the section is assembled; anything missing
         # or unverifiable shows no knowledge and planning goes on.
-        try:
-            refused = knowledge_check(knowledge) if knowledge_check is not None else "unverified"
-        except Exception:  # noqa: BLE001 - an unverifiable context is not shown
-            refused = "unverified"
+        refused = local_scope_check(knowledge, manifest)  # whatever the callback says
+        if refused is None:
+            try:
+                refused = (
+                    knowledge_check(knowledge) if knowledge_check is not None else "unverified"
+                )
+            except Exception:  # noqa: BLE001 - an unverifiable context is not shown
+                refused = "unverified"
         if refused is None and not cohort_enabled(knowledge.tenant_id, knowledge.project_id)[0]:
             refused = "disabled"
         if refused is not None:
