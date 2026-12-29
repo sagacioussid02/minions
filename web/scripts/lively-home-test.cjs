@@ -63,6 +63,7 @@ const cost = {
   week_cap_usd: 25,
   fraction_of_week_cap: 0.06,
   sandbox_limits: [],
+  ledger: { status: "recorded", effective_rows: 9, raw_rows: 9, run_count: 3, work_evidence: 0, paid_evidence: 0, source_at: "2026-12-29T20:00:00Z" },
 };
 const health = {
   projects: [

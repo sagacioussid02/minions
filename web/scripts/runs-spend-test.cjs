@@ -71,6 +71,12 @@ const SNAPSHOT_ROW = {
     { project: "ts-tally", limit_usd: 25, recorded_spend_usd: 1.32 },
     { project: "go-tally", limit_usd: 25, recorded_spend_usd: 0.57 },
   ],
+  effective_rows: 12,
+  raw_rows: 12,
+  run_count: 4,
+  work_evidence: 0,
+  paid_evidence: 1,
+  source_at: "2026-12-29T20:00:00Z",
 };
 
 test("snapshot per-project lines plus Unattributed sum to the lifetime total", async () => {
@@ -262,8 +268,10 @@ test("as-of spend queries cut off the superseding final at asOf too (#559)", asy
   for (const seg of snapExists) {
     assert.match(seg, /f\.ts <= \?::timestamptz/, seg.slice(0, 200));
   }
-  // asOf binds: outer row + superseding final, in both subqueries.
-  assert.equal(snapshotCalls[0].values.filter((v) => v === asOf).length, 8);
+  // asOf binds: outer row + superseding final, in both subqueries (8),
+  // plus #772's evidence at the same cutoff: raw rows, runs, engineer
+  // runs and consumed holds (2 each) and the source time (1).
+  assert.equal(snapshotCalls[0].values.filter((v) => v === asOf).length, 17);
 
   const sandboxCalls = [];
   const runs2 = loadRuns(async (strings, ...values) => {

@@ -64,6 +64,30 @@ export function servingDbHostLabel(): string {
   );
 }
 
+/**
+ * Host and database name of the connection the reader uses (#772),
+ * resolved exactly as `web/lib/db.ts` does (MINIONS_DATABASE_URL ??
+ * DATABASE_URL) — not the writer stamp's opposite precedence. The
+ * database name keeps only [A-Za-z0-9_-]; never credentials, port or
+ * query. "db unknown" when the URL is missing or malformed.
+ */
+export function dbEndpointLabel(rawUrl: string | null | undefined): string {
+  const host = dbHostLabel(rawUrl);
+  if (host === DB_HOST_UNKNOWN || !rawUrl) return DB_HOST_UNKNOWN;
+  let name = "";
+  try {
+    name = decodeURIComponent(new URL(rawUrl).pathname.replace(/^\//, ""));
+  } catch {
+    name = "";
+  }
+  name = name.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 63);
+  return name ? `${host}/${name}` : host;
+}
+
+export function servingDbEndpointLabel(): string {
+  return dbEndpointLabel(process.env.MINIONS_DATABASE_URL ?? process.env.DATABASE_URL);
+}
+
 export function buildInfo(): BuildInfo {
   const sha =
     process.env.MINIONS_BUILD_COMMIT || process.env.VERCEL_GIT_COMMIT_SHA || "";
@@ -71,7 +95,10 @@ export function buildInfo(): BuildInfo {
     commit: sha ? sha.slice(0, 7) : "local",
     builtAt: process.env.MINIONS_BUILD_TIME || null,
     env: process.env.VERCEL_ENV || "local",
-    deploymentId: process.env.VERCEL_DEPLOYMENT_ID || "local",
+    // On Vercel a missing deployment id is unknown, not local (#772).
+    deploymentId:
+      process.env.VERCEL_DEPLOYMENT_ID ||
+      (process.env.VERCEL || process.env.VERCEL_ENV ? "unknown" : "local"),
     dbHost: servingDbHostLabel(),
   };
 }

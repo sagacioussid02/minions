@@ -133,7 +133,7 @@ test("Replay events use a tenant-scoped 60-minute window and retain decision sum
     "./roles": { tierFor: () => "engineering" },
     "./activity-renderer": { describe: () => "", deepLinks: () => [] },
     "./tenant": tenant,
-    "./queries": { tenantSandboxLimits: async () => [], tenantWeeklyBudget: async () => 0, loadTeams: async () => ({}) },
+    "./queries": { tenantSandboxLimits: async () => [], loadTeams: async () => ({}) },
     "./team": team,
     "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
   };
