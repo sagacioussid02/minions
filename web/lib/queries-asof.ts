@@ -372,5 +372,7 @@ export async function costSummaryAt(asOf: Date): Promise<CostSummary> {
     week_cap_usd: weekCap,
     fraction_of_week_cap: weekCap ? row.week_to_date_usd / weekCap : null,
     sandbox_limits: row.sandbox_limits,
+    // The ledger proof at the cutoff: counts as of then, never today's.
+    ledger: row.ledger,
   };
 }

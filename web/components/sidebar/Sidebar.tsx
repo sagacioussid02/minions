@@ -7,17 +7,12 @@ import {
   type HeadlineCounters,
 } from "@/lib/schemas";
 import { costGaugeState } from "@/lib/cost-gauge";
+import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
 import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
-
-async function fetchCost(): Promise<CostResp> {
-  const r = await fetch("/api/cost", { cache: "no-store" });
-  if (!r.ok) throw new Error("cost fetch failed");
-  return r.json();
-}
 
 async function fetchHeadline(): Promise<HeadlineResp> {
   const r = await fetch("/api/headline", { cache: "no-store" });
@@ -35,8 +30,8 @@ export function Sidebar({
   initialSite: SiteView;
 }) {
   const cost = useQuery({
-    queryKey: ["cost"],
-    queryFn: fetchCost,
+    queryKey: costQueryKey(costScope(initialCost)),
+    queryFn: () => fetchCostFor(costScope(initialCost)),
     initialData: initialCost,
   });
   const headline = useQuery({
@@ -47,15 +42,36 @@ export function Sidebar({
 
   return (
     <aside className="flex w-80 shrink-0 flex-col gap-3 border-r border-[var(--line)] bg-[var(--bg-surface)] p-3">
-      <CostGauge summary={cost.data} />
+      <CostGauge summary={cost.data} stale={cost.isError} />
       <SentryTile initial={initialSite} />
       <Counters c={headline.data} />
     </aside>
   );
 }
 
-function CostGauge({ summary }: { summary: CostSummary }) {
+function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean }) {
   const state = costGaugeState(summary);
+  if (state === "no_activity" || state === "unverified" || state === "missing") {
+    // #772: no ledger rows. Say what is known instead of a plausible $0.00.
+    return (
+      <div
+        className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3"
+        data-ledger-status={state}
+      >
+        <div className="mb-2 text-sm uppercase tracking-wider text-[var(--text-muted)]">
+          Spend this week
+        </div>
+        <div
+          className="text-sm"
+          style={{ color: state === "missing" ? "var(--state-danger)" : "var(--text-muted)" }}
+        >
+          {LEDGER_COPY[state]}
+        </div>
+        <SpendProvenance summary={summary} stale={stale} />
+        <SpendDetailLink />
+      </div>
+    );
+  }
   if (state !== "has_data") {
     return (
       <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-3">
@@ -72,8 +88,8 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             </div>
           </>
         ) : (
-          <div className="text-sm text-[var(--text-muted)]">
-            No cost data recorded yet.
+          <div className="text-sm text-[var(--text-primary)]">
+            $0.00 recorded.
           </div>
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
@@ -82,6 +98,7 @@ function CostGauge({ summary }: { summary: CostSummary }) {
             : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
+        <SpendProvenance summary={summary} stale={stale} />
         <SpendDetailLink />
       </div>
     );
@@ -142,7 +159,41 @@ function CostGauge({ summary }: { summary: CostSummary }) {
         Recorded spend is estimated and may be incomplete.
       </div>
       <SandboxLimits summary={summary} />
+      <SpendProvenance summary={summary} stale={stale} />
       <SpendDetailLink />
+    </div>
+  );
+}
+
+const LEDGER_COPY = {
+  no_activity: "No activity yet, so no spend.",
+  unverified: "No spend records; unverified.",
+  missing: "Spend data missing for this tenant: work was paid for but no spend was recorded.",
+} as const;
+
+/**
+ * Data-as-of provenance beside the live spend card (#772): when the
+ * answer was read, which deployment and database served it, the request
+ * and how many ledger rows it rests on. A failed refresh keeps the last
+ * answer and says it is stale.
+ */
+function SpendProvenance({ summary, stale }: { summary: CostSummary; stale: boolean }) {
+  const p = summary.provenance;
+  return (
+    <div className="mt-2 text-[10px] leading-4 text-[var(--text-muted)]" data-spend-provenance>
+      {stale && (
+        <div style={{ color: "var(--state-warn)" }}>
+          Stale: the last refresh failed.
+        </div>
+      )}
+      <div>
+        as of <LocalTime iso={summary.ledger.source_at} /> · {summary.ledger.effective_rows} ledger rows
+      </div>
+      {p && (
+        <div className="break-all">
+          dpl {p.deployment_id} · db {p.db_label} · req {p.request_id}
+        </div>
+      )}
     </div>
   );
 }

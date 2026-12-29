@@ -48,6 +48,11 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     sandbox_limits: [
       { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },
     ],
+    effective_rows: 3,
+    raw_rows: 3,
+    run_count: 2,
+    paid_evidence: 0,
+    source_at: "2026-12-29T20:00:00Z",
   };
   const query = async (strings, ...values) => {
     calls.push({ text: strings.join("?"), values });
@@ -97,5 +102,11 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
   // the Python budget guard, not in this display join.
   assert.equal(summary.lifetime_usd, 0.05);
   assert.equal(summary.unattributed_usd, 0.03);
+  // #772: the same one statement also says what the ledger proves.
+  assert.equal(summary.ledger.status, "recorded");
+  assert.equal(summary.ledger.effective_rows, 3);
+  assert.equal(summary.ledger.source_at, "2026-12-29T20:00:00.000Z");
+  assert.match(calls[0].text, /FROM runs r/);
+  assert.match(calls[0].text, /FROM budget_holds h/);
   assert.doesNotMatch(calls[0].text, /OR c\.project IS NULL/);
 });

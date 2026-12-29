@@ -143,6 +143,7 @@ const sidebar = load("components/sidebar/Sidebar.tsx", {
   "@/lib/sentry": sentry,
   "@/lib/roles": { prettyRole: (r) => r },
   "@/lib/cost-gauge": { costGaugeState: () => "has_data" },
+  "@/lib/cost-client": { costQueryKey: (s) => ["cost", s], costScope: () => "unscoped", fetchCostFor: async () => ({}) },
   "@/components/crew/GuidancePanel": { GuidancePanel: () => null },
 });
 

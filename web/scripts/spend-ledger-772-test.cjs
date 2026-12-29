@@ -1,0 +1,264 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// #772 (HQ flip cure, Dot's plan review): one effective ledger for every
+// spend read, a ledger state instead of a plausible $0.00, one snapshot
+// for the spend detail page, and provenance on the cost answer itself.
+// The SQL tests execute the real statements in PGlite.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+const WEB = path.join(__dirname, "..");
+
+function load(rel, imports = {}) {
+  const source = fs.readFileSync(path.join(WEB, rel), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
+  }).outputText;
+  const exports = {};
+  vm.runInNewContext(compiled, {
+    exports, module: { exports }, process, Number, Map, Set, Date, JSON, Math, Error, Promise, URL,
+    fetch: (...a) => global.fetch(...a),
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return exports;
+}
+
+const T = "11111111-1111-4111-8111-111111111111";
+const OTHER = "22222222-2222-4222-8222-222222222222";
+const RUN = "aaaaaaaa-0000-4000-8000-000000000001";
+const CHILD = "aaaaaaaa-0000-4000-8000-000000000002";
+const OTHER_RUN = "aaaaaaaa-0000-4000-8000-000000000003";
+
+async function pglite(t) {
+  let PGlite;
+  try {
+    ({ PGlite } = require("@electric-sql/pglite"));
+  } catch {
+    t.skip("PGlite not installed");
+    return null;
+  }
+  const db = new PGlite();
+  await db.exec(`
+    CREATE TABLE cost_log (id bigserial, ts timestamptz, tenant_id uuid, run_id uuid, project text,
+      role text, decision_id text, cost_usd float8, payload jsonb);
+    CREATE TABLE runs (id uuid, tenant_id uuid, parent_id uuid, created_at timestamptz, kind text,
+      title text, state text, subject jsonb);
+    CREATE TABLE tenant_projects (tenant_id uuid, project text, manifest_json jsonb);
+    CREATE TABLE budget_holds (id uuid, tenant_id uuid, project text, operation text, status text,
+      reason text, amount_usd float8, consumed_usd float8, created_at timestamptz, closed_at timestamptz);
+    CREATE TABLE engineer_runs (tenant_id uuid, decision_id text, task_key text, pr_url text,
+      pr_state text, completed_at timestamptz, payload jsonb);
+  `);
+  const tagged = async (strings, ...vals) => {
+    let text = strings[0];
+    for (let i = 1; i < strings.length; i++) text += `$${i}` + strings[i];
+    return (await db.query(text, vals.map((v) => (v instanceof Date ? v.toISOString() : v)))).rows;
+  };
+  return { db, tagged };
+}
+
+async function cost(db, row) {
+  await db.query(
+    "INSERT INTO cost_log (ts, tenant_id, run_id, project, decision_id, cost_usd, payload) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    [row.ts ?? "2026-12-29T10:00:00Z", row.tenant ?? T, row.run ?? null, row.project ?? "demo",
+     row.decision ?? null, row.usd, JSON.stringify(row.payload ?? {})],
+  );
+}
+
+// Dot's fixture: estimate $5, final $3 replaces it (attributed to the
+// child run), signed correction -$1, and a foreign tenant's $99.
+async function dotFixture(db) {
+  await db.query("INSERT INTO runs (id, tenant_id, parent_id, created_at) VALUES ($1,$2,NULL,'2026-12-29T09:00:00Z')", [RUN, T]);
+  await db.query("INSERT INTO runs (id, tenant_id, parent_id, created_at) VALUES ($1,$2,$3,'2026-12-29T09:01:00Z')", [CHILD, T, RUN]);
+  await db.query("INSERT INTO runs (id, tenant_id, parent_id, created_at) VALUES ($1,$2,NULL,'2026-12-29T09:00:00Z')", [OTHER_RUN, OTHER]);
+  await cost(db, { ts: "2026-12-29T10:00:00Z", run: RUN, decision: "d-1", usd: 5,
+    payload: { kind: "estimate", entry_id: "e-1" } });
+  await cost(db, { ts: "2026-12-29T11:00:00Z", run: CHILD, decision: "d-1", usd: 3,
+    payload: { kind: "final", supersedes: "e-1" } });
+  await cost(db, { ts: "2026-12-29T12:00:00Z", run: RUN, decision: "d-1", usd: -1,
+    payload: { kind: "correction" } });
+  await cost(db, { ts: "2026-12-29T10:00:00Z", tenant: OTHER, run: OTHER_RUN, decision: "d-1", usd: 99 });
+}
+
+test("run, decision and tenant totals use one effective ledger (real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  await dotFixture(h.db);
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  // Before #772 the run and decision paths counted the superseded
+  // estimate too ($7); now every path agrees on $2.
+  assert.equal(await runs.runSpend(T, RUN), 2);
+  assert.equal((await runs.spendByDecision(T, ["d-1"])).get("d-1"), 2);
+  const snap = await runs.tenantSpendSnapshot(T, null);
+  assert.equal(snap.lifetime_usd, 2);
+  assert.equal(snap.ledger.status, "recorded");
+  assert.equal(snap.ledger.effective_rows, 2); // final + correction
+  assert.equal(snap.ledger.raw_rows, 3);
+  // As of before the final, the estimate still counts on every path.
+  const before = await runs.tenantSpendSnapshot(T, new Date("2026-12-29T10:30:00Z"));
+  assert.equal(before.lifetime_usd, 5);
+  assert.equal(before.ledger.source_at, "2026-12-29T10:30:00.000Z");
+  await h.db.close();
+});
+
+test("a direct run line and its descendants are not double counted", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  await dotFixture(h.db);
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  assert.equal(await runs.runSpend(T, CHILD), 3); // the child's own final
+  assert.equal(await runs.runSpend(T, RUN), 2); // parent: -1 own + 3 child
+  await h.db.close();
+});
+
+test("the ledger state follows evidence at the cutoff, never today's counts (real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  const status = async (asOf = null) => (await runs.tenantSpendSnapshot(T, asOf)).ledger.status;
+  // Fresh tenant, a project and no runs.
+  await h.db.query("INSERT INTO tenant_projects VALUES ($1, 'demo', '{\"name\":\"demo\"}')", [T]);
+  assert.equal(await status(), "no_activity");
+  // Free-only or failed-before-provider runs: runs, nothing shows payment.
+  await h.db.query("INSERT INTO runs (id, tenant_id, created_at) VALUES ($1,$2,'2026-12-29T09:00:00Z')", [RUN, T]);
+  assert.equal(await status(), "unverified");
+  // Before that run existed, the past view had no activity.
+  assert.equal(await status(new Date("2026-12-29T08:00:00Z")), "no_activity");
+  // A paid attempt with no ledger: an engineer run opened a PR.
+  await h.db.query("INSERT INTO engineer_runs (tenant_id, pr_url, completed_at) VALUES ($1, 'https://x/pull/1', '2026-12-29T12:00:00Z')", [T]);
+  assert.equal(await status(), "missing");
+  assert.equal(await status(new Date("2026-12-29T10:00:00Z")), "unverified");
+  // A zero-dollar row is recorded, not missing.
+  await cost(h.db, { ts: "2026-12-29T13:00:00Z", usd: 0 });
+  assert.equal(await status(), "recorded");
+  // Another tenant's rows prove nothing here.
+  assert.equal((await runs.tenantSpendSnapshot(OTHER, null)).ledger.status, "no_activity");
+  await h.db.close();
+});
+
+test("a correction that nets to zero is recorded, and a consumed hold is evidence (real SQL)", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  const runs = load("lib/runs.ts", { "./db": { sql: () => h.tagged } });
+  await h.db.query("INSERT INTO budget_holds (tenant_id, consumed_usd, status, closed_at) VALUES ($1, 0.4, 'settled', '2026-12-29T10:00:00Z')", [T]);
+  assert.equal((await runs.tenantSpendSnapshot(T, null)).ledger.status, "missing");
+  await cost(h.db, { usd: 0.4 });
+  await cost(h.db, { usd: -0.4, payload: { kind: "correction" } });
+  const snap = await runs.tenantSpendSnapshot(T, null);
+  assert.equal(snap.lifetime_usd, 0);
+  assert.equal(snap.ledger.status, "recorded");
+  await h.db.close();
+});
+
+test("the spend detail headline and drill-down come from one read-only snapshot", async (t) => {
+  const h = await pglite(t);
+  if (!h) return;
+  await dotFixture(h.db);
+  const opts = [];
+  const lazy = (strings, ...vals) => ({ strings, vals });
+  const tag = Object.assign(h.tagged, {
+    transaction: async (fn, o) => {
+      opts.push(o);
+      const queries = fn(lazy);
+      await h.db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const out = [];
+      for (const q of queries) out.push(await h.tagged(q.strings, ...q.vals));
+      await h.db.exec("COMMIT");
+      return out;
+    },
+  });
+  const runs = load("lib/runs.ts", { "./db": { sql: () => tag } });
+  const { snapshot, detail } = await runs.spendDetailSnapshot(T);
+  assert.deepEqual({ ...opts[0] }, { readOnly: true, isolationLevel: "RepeatableRead" });
+  assert.equal(snapshot.lifetime_usd, 2);
+  assert.equal(detail.total_usd, 2); // the parts sum to the headline
+  await h.db.close();
+});
+
+test("a snapshot that returns no row is unreadable, never $0.00", async () => {
+  const runs = load("lib/runs.ts", { "./db": { sql: () => async () => [] } });
+  await assert.rejects(runs.tenantSpendSnapshot(T), /no row/);
+});
+
+test("ledgerStatus: Dot's taxonomy", () => {
+  const { ledgerStatus } = load("lib/runs.ts", { "./db": { sql: () => null } });
+  const c = (o) => ({ effective_rows: 0, raw_rows: 0, run_count: 0, paid_evidence: 0, ...o });
+  assert.equal(ledgerStatus(c({})), "no_activity");
+  assert.equal(ledgerStatus(c({ run_count: 3 })), "unverified");
+  assert.equal(ledgerStatus(c({ run_count: 3, paid_evidence: 1 })), "missing");
+  assert.equal(ledgerStatus(c({ raw_rows: 1 })), "recorded"); // only superseded rows
+  assert.equal(ledgerStatus(c({ effective_rows: 2, paid_evidence: 1 })), "recorded");
+});
+
+// ---- provenance ----------------------------------------------------------------
+
+test("the DB label uses the reader's precedence, never the writer stamp's", () => {
+  const bi = load("lib/build-info.ts");
+  const saved = { ...process.env };
+  try {
+    process.env.MINIONS_DATABASE_URL = "postgresql://u:secret@right-pooler.example.test:5432/neondb?sslmode=require";
+    process.env.DATABASE_URL = "postgresql://u:secret@wrong.example.test/other";
+    assert.equal(bi.servingDbEndpointLabel(), "right-pooler.example.test/neondb");
+    assert.doesNotMatch(bi.servingDbEndpointLabel(), /secret|5432|sslmode|u:/);
+    delete process.env.MINIONS_DATABASE_URL;
+    assert.equal(bi.servingDbEndpointLabel(), "wrong.example.test/other");
+    assert.equal(bi.dbEndpointLabel("not a url"), "db unknown");
+    assert.equal(bi.dbEndpointLabel(undefined), "db unknown");
+    // A missing deployment id on Vercel is unknown, not local.
+    delete process.env.VERCEL_DEPLOYMENT_ID;
+    process.env.VERCEL = "1";
+    assert.equal(bi.buildInfo().deploymentId, "unknown");
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    assert.equal(bi.buildInfo().deploymentId, "local");
+  } finally {
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+});
+
+test("provenance names the scope only by an opaque fingerprint", () => {
+  const bi = load("lib/build-info.ts");
+  const p = load("lib/cost-provenance.ts", { "./build-info": bi });
+  const a = p.tenantFingerprint(T);
+  assert.match(a, /^[0-9a-f]{12}$/);
+  assert.equal(p.tenantFingerprint(T.toUpperCase()), a);
+  assert.notEqual(p.tenantFingerprint(OTHER), a);
+  const summary = { ledger: { source_at: "2026-12-29T20:00:00.000Z", effective_rows: 7 } };
+  const out = p.withProvenance(summary, T, "iad1::abc-123");
+  assert.equal(out.provenance.tenant_fp, a);
+  assert.equal(out.provenance.request_id, "iad1::abc-123");
+  assert.equal(out.provenance.ledger_rows, 7);
+  assert.doesNotMatch(JSON.stringify(out.provenance), new RegExp(T));
+  // An unsafe header never becomes the request id.
+  assert.notEqual(p.safeRequestId("<script>"), "<script>");
+});
+
+test("the client discards an answer for another scope and never reads errors as zero", async () => {
+  const schemas = load("lib/schemas.ts");
+  const client = load("lib/cost-client.ts", { "./schemas": schemas });
+  const body = (fp) => ({
+    today_usd: 0, week_to_date_usd: 0, lifetime_usd: 0, unattributed_usd: 0,
+    week_cap_usd: null, fraction_of_week_cap: null, sandbox_limits: [],
+    ledger: { status: "no_activity", effective_rows: 0, raw_rows: 0, run_count: 0, paid_evidence: 0,
+      source_at: "2026-12-29T20:00:00.000Z" },
+    provenance: { deployment_id: "dpl_1", env: "production", commit: "abc1234", db_label: "h/db",
+      tenant_fp: fp, request_id: "r", source_at: "2026-12-29T20:00:00.000Z", ledger_rows: 0 },
+  });
+  const realFetch = global.fetch;
+  try {
+    global.fetch = async () => ({ ok: true, json: async () => body("aaaaaaaaaaaa") });
+    assert.equal((await client.fetchCostFor("aaaaaaaaaaaa")).ledger.status, "no_activity");
+    await assert.rejects(client.fetchCostFor("bbbbbbbbbbbb"), /another scope/);
+    global.fetch = async () => ({ ok: false, json: async () => ({ status: "unreadable" }) });
+    await assert.rejects(client.fetchCostFor("aaaaaaaaaaaa"), /unreadable/);
+    global.fetch = async () => ({ ok: true, json: async () => ({ today_usd: 0 }) });
+    await assert.rejects(client.fetchCostFor("aaaaaaaaaaaa"), /unreadable/);
+  } finally {
+    global.fetch = realFetch;
+  }
+  assert.deepEqual([...client.costQueryKey("aaaaaaaaaaaa")], ["cost", "aaaaaaaaaaaa"]);
+});

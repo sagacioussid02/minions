@@ -9,6 +9,7 @@ import {
   type AwayDigest as Digest,
 } from "@/lib/lively-home";
 import type { SiteView } from "@/lib/sentry";
+import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import type {
   ActivityEvent,
   CostSummary,
@@ -27,11 +28,6 @@ async function fetchAwayEvents(): Promise<EventsResp> {
   return r.json();
 }
 
-async function fetchCost(): Promise<CostSummary> {
-  const r = await fetch("/api/cost", { cache: "no-store" });
-  if (!r.ok) throw new Error("cost fetch failed");
-  return r.json();
-}
 
 async function fetchHeadline(): Promise<HeadlineCounters> {
   const r = await fetch("/api/headline", { cache: "no-store" });
@@ -96,8 +92,8 @@ export function AwayDigest({
     refetchInterval: 30_000,
   });
   const cost = useQuery({
-    queryKey: ["cost"],
-    queryFn: fetchCost,
+    queryKey: costQueryKey(costScope(initialCost)),
+    queryFn: () => fetchCostFor(costScope(initialCost)),
     initialData: initialCost,
   });
   const headline = useQuery({

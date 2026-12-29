@@ -155,6 +155,28 @@ export const CostSummarySchema = z.object({
     limit_usd: z.number(),
     recorded_spend_usd: z.number(),
   })),
+  // #772: what the ledger proves for this scope at this cutoff. Only
+  // "recorded" may render a dollar figure; the rest render their state.
+  ledger: z.object({
+    status: z.enum(["recorded", "no_activity", "unverified", "missing"]),
+    effective_rows: z.number().int().nonnegative(),
+    raw_rows: z.number().int().nonnegative(),
+    run_count: z.number().int().nonnegative(),
+    paid_evidence: z.number().int().nonnegative(),
+    source_at: z.string().datetime(),
+  }),
+  // #772: who served this answer. Present on live reads (/api/cost and
+  // Home's server render); Replay renders without it.
+  provenance: z.object({
+    deployment_id: z.string(),
+    env: z.string(),
+    commit: z.string(),
+    db_label: z.string(),
+    tenant_fp: z.string().regex(/^[0-9a-f]{12}$/),
+    request_id: z.string(),
+    source_at: z.string().datetime(),
+    ledger_rows: z.number().int().nonnegative(),
+  }).optional(),
 });
 export type CostSummary = z.infer<typeof CostSummarySchema>;
 

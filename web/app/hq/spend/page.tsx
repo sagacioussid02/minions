@@ -1,9 +1,8 @@
 import Link from "next/link";
 import { LocalTime } from "@/components/time/LocalTime";
 import {
+  spendDetailSnapshot,
   tenantLiveHolds,
-  tenantRunSpend,
-  tenantSpendSnapshot,
   type LiveHolds,
   type TenantRunSpendGroup,
   type TenantRunSpendLine,
@@ -31,6 +30,13 @@ const KIND_LABELS: Record<string, string> = {
 
 const money = (n: number): string => `$${n.toFixed(2)}`;
 
+// #772: no ledger rows reads as what is known, never a plausible $0.00.
+const LEDGER_HEADLINE = {
+  no_activity: "No activity yet, so no spend has been recorded.",
+  unverified: "No spend records; unverified. Runs exist, but nothing shows that any of them was paid for.",
+  missing: "Spend data missing for this tenant: work was paid for, but no spend was recorded.",
+} as const;
+
 const UNATTRIBUTED = "__unattributed";
 const groupKey = (g: TenantRunSpendGroup): string => g.project ?? UNATTRIBUTED;
 const groupName = (g: TenantRunSpendGroup): string => g.project ?? "Unattributed";
@@ -49,9 +55,10 @@ export default async function SpendDetailPage({
 }) {
   const sp = await searchParams;
   const tid = await getTenantId();
-  const [snapshot, detail, holds] = await Promise.all([
-    tenantSpendSnapshot(tid),
-    tenantRunSpend(tid),
+  // #772: headline and drill-down come from ONE read-only snapshot, so
+  // they cannot disagree; live holds are a separate, labelled section.
+  const [{ snapshot, detail }, holds] = await Promise.all([
+    spendDetailSnapshot(tid),
     tenantLiveHolds(tid),
   ]);
   const limits = new Map(
@@ -68,12 +75,30 @@ export default async function SpendDetailPage({
           <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">
             Spend detail
           </h1>
-          <p className="text-sm text-[var(--text-muted)]">
-            {money(snapshot.lifetime_usd)} recorded all-time ·{" "}
-            {money(snapshot.week_to_date_usd)} this week. Every run that
-            consumed money, most expensive first — the runs below sum to
-            these totals. Spend with no run recorded is grouped as
-            Unattributed.
+          {snapshot.ledger.status === "recorded" ? (
+            <p className="text-sm text-[var(--text-muted)]">
+              {money(snapshot.lifetime_usd)} recorded all-time ·{" "}
+              {money(snapshot.week_to_date_usd)} this week. Every run that
+              consumed money, most expensive first — the runs below sum to
+              these totals. Spend with no run recorded is grouped as
+              Unattributed.
+            </p>
+          ) : (
+            <p
+              className="text-sm"
+              data-ledger-status={snapshot.ledger.status}
+              style={{
+                color: snapshot.ledger.status === "missing"
+                  ? "var(--state-danger)"
+                  : "var(--text-muted)",
+              }}
+            >
+              {LEDGER_HEADLINE[snapshot.ledger.status]}
+            </p>
+          )}
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            As of <LocalTime iso={snapshot.ledger.source_at} /> ·{" "}
+            {snapshot.ledger.effective_rows} ledger rows.
           </p>
         </section>
 
@@ -99,7 +124,7 @@ export default async function SpendDetailPage({
 
         {detail.groups.length === 0 ? (
           <p className="text-sm text-[var(--text-secondary)]">
-            No cost data recorded yet.
+            No spend lines to list.
           </p>
         ) : selected.length > 1 ? (
           // Compactness: independent project groups sit two-up on wide
