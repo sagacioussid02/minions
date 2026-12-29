@@ -128,4 +128,29 @@ def refresh_for_manifest(
         )
 
 
-__all__ = ["DEFAULT_CACHE", "head_sha", "refresh_for_manifest", "resolve_ref"]
+def refresh_quietly(
+    manifest: Manifest,
+    *,
+    reason: str,
+    github_client: Any | None = None,
+    run: Callable[..., RefreshResult] | None = None,
+) -> str:
+    """Refresh for a job that does something else first (progress summary
+    after merges, planning). Never raises: the host job's outcome is its own,
+    and a refresh that fails is one line in that job's summary."""
+    try:
+        result = (run or refresh_for_manifest)(
+            manifest, reason=reason, dry_run=False, github_client=github_client
+        )
+    except Exception as e:  # noqa: BLE001 - never fail the host job
+        return f"knowledge refresh failed: {type(e).__name__}: {str(e)[:200]}"
+    return f"knowledge {result.summary()}"
+
+
+__all__ = [
+    "DEFAULT_CACHE",
+    "head_sha",
+    "refresh_for_manifest",
+    "refresh_quietly",
+    "resolve_ref",
+]

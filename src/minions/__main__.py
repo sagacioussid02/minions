@@ -2969,17 +2969,24 @@ def worker(
                 call = summary_call(tenant_id=str(tenant_id), project=m.name)
             except Exception:  # noqa: BLE001 - no model: the fallback writes it
                 call = None
-        return run_progress_summary(
+        gh = _open_github_client(m, required=False)
+        summary = run_progress_summary(
             run_store=make_run_store(),
             tenant_id=str(tenant_id),
             project=m.name,
             runs=make_engineer_runs_store(ENGINEER_RUNS_PATH).list_by_project(m.name),
             store=make_summary_store(),
-            gh=_open_github_client(m, required=False),
+            gh=gh,
             call=call,
             now=datetime.now(tz=UTC),
             dry_run=False,
         )
+        # company-knowledge K-2: this job runs after new merges, so the
+        # project's knowledge baseline is refreshed from the merged head here.
+        # Deterministic, no model call; a failure is one line, never the job's.
+        from minions.intelligence.live import refresh_quietly
+
+        return f"{summary}; {refresh_quietly(m, reason='merge', github_client=gh)}"
 
     def _sprint_close(job: Any) -> str:
         """One dedicated close-pass visit (clean-sprint-unblock D-D)."""
