@@ -77,6 +77,11 @@ class GH:
         return [{"filename": "src/a.py", "additions": 40, "deletions": 2, "patch": "@@\n+x"}]
 
 
+def history_for(records: list[ActivityEntry]) -> Any:
+    """The ``floor_history`` seam over a record list, oldest first."""
+    return lambda decision_id: [e for e in records if e.decision_id == str(decision_id)]
+
+
 def run_sweep(
     *,
     d: Decision,
@@ -100,7 +105,7 @@ def run_sweep(
         crew_merging_for=lambda _d: crew_merging,
         is_closed=lambda _d, _t: closed,
         window_for=lambda _d: window,
-        existing_run_ids=lambda: {e.run_id for e in records},
+        floor_history=history_for(records),
         record=records.append,
         now=NOW,
     )

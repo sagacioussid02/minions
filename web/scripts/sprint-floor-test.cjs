@@ -100,6 +100,42 @@ test("the latest-record read is tenant scoped and reads the record only", async 
   assert.doesNotMatch(calls[0].text, /sprint_audits|engineer_runs|tasks/);
 });
 
+test("same-ts records tiebreak on sprint_number: the higher sprint wins", async () => {
+  const ts = new Date("2026-12-24T12:00:00Z");
+  const rowFor = (n) => ({
+    payload: JSON.stringify({ ...JSON.parse(ROW.payload), decision_id: `d-${n}`, sprint_number: n }),
+    ts,
+  });
+  const rows = [rowFor(3), rowFor(4)];
+  const calls = [];
+  // Mock db following the file's tagged-template pattern, emulating the
+  // ORDER BY the query asks Postgres for (ts DESC, then the sprint_number
+  // tiebreak when present) so a dropped tiebreak fails this test.
+  const db = async (strings, ...values) => {
+    const text = strings.join("?");
+    calls.push({ text, values });
+    const sorted = [...rows].sort((a, b) => {
+      const byTs = b.ts - a.ts;
+      if (byTs !== 0) return byTs;
+      if (!/\(payload->>'sprint_number'\)::int DESC NULLS LAST/.test(text)) return 0;
+      const an = JSON.parse(a.payload).sprint_number;
+      const bn = JSON.parse(b.payload).sprint_number;
+      if (an == null && bn == null) return 0;
+      if (an == null) return 1;
+      if (bn == null) return -1;
+      return bn - an;
+    });
+    return sorted.slice(0, 1);
+  };
+  const v = await floor.latestSprintFloor(db, "tenant-a", "demo");
+  assert.match(
+    calls[0].text,
+    /ORDER BY ts DESC, \(payload->>'sprint_number'\)::int DESC NULLS LAST\s+LIMIT 1/,
+  );
+  assert.equal(v.sprint_number, 4);
+  assert.equal(v.decision_id, "d-4");
+});
+
 test("the project page renders the floor line from the record", () => {
   const page = read("app/hq/projects/[slug]/page.tsx");
   assert.match(page, /latestSprintFloor\(db, tenant\.tenant_id, project\.name\)/);

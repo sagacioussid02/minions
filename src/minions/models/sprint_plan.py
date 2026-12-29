@@ -12,7 +12,7 @@ See openspec/changes/sprint-tasks-memory/ for the full design.
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -184,9 +184,51 @@ class PlanItem(BaseModel):
     # order addresses (see minions/questions/feedback.py for the id
     # scheme). Optional: plans written before this change parse empty.
     addresses_feedback: list[str] = Field(default_factory=list)
+    # crew-lead-loop D2: the prior sprint this order answers for its
+    # below-floor close, naming that sprint (its sprint number as text,
+    # e.g. "3"; a bare declaration is also accepted — see the validator).
+    # Optional: plans written before this change parse with None.
+    addresses_floor: str | None = None
     checks: list[WorkCheck] = Field(default_factory=list)
     not_paths: list[str] = Field(default_factory=list)
     not_symbols: list[str] = Field(default_factory=list)
+    # company-knowledge K-3: the ids of the pinned facts this order rests on.
+    # Kept only when they were presented to the crew (stamp_knowledge);
+    # empty on plans predating it and on every plan outside the cohort.
+    evidence_facts: list[str] = Field(default_factory=list)
+
+    @field_validator("evidence_facts", mode="before")
+    @classmethod
+    def _evidence_facts(cls, v: object) -> object:
+        """Cited ids as text; anything malformed is dropped, never fatal."""
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list):
+            return []
+        return [str(x).strip() for x in v if isinstance(x, str | int) and str(x).strip()]
+
+    @field_validator("addresses_floor", mode="before")
+    @classmethod
+    def _addresses_floor_text(cls, v: object) -> object:
+        """The prior sprint an order addresses, as text naming it.
+
+        Accepts the sprint number (int or numeric text), a sprint label
+        ("Sprint 3"), or a bare ``true`` declaration from the planner.
+        Blank / false / malformed means the order makes no floor claim,
+        never a failed plan — the value check then treats the prior
+        below-floor result as unanswered by this order."""
+        if v is None or v is False:
+            return None
+        if v is True:
+            return "prior"
+        if isinstance(v, int):
+            return str(v) if v >= 1 else None
+        if isinstance(v, str):
+            s = v.strip()
+            if not s or s.lower() in ("false", "none", "no"):
+                return None
+            return "prior" if s.lower() in ("true", "yes") else s
+        return None
 
     @field_validator("kpi", mode="before")
     @classmethod
@@ -330,6 +372,60 @@ class StructuredSprintPlan(BaseModel):
     # "Not addressed: …" lines. Both empty on plans predating the gate.
     feedback_responses: dict[str, str] = Field(default_factory=dict)
     feedback_unaddressed: list[str] = Field(default_factory=list)
+    # crew-lead-loop D2: the PO's explicit response to the prior sprint's
+    # below-floor close, written by the planner and rendered in the
+    # proposal where the owner reads it (the feedback_responses pattern).
+    # Empty on plans predating the value check or with no such close.
+    floor_response: str = ""
+    # Stamped by planning after the corrective retry, never written by
+    # the planner: how the plan answered the prior below-floor close
+    # ("order" / "response" / "unanswered"), the stamp line when it did
+    # not answer it, and — D16 Phase A — whether the plan is stamped
+    # response-only (a second consecutive response-only answer).
+    floor_answer: str | None = None
+    floor_unaddressed: list[str] = Field(default_factory=list)
+    floor_response_only: bool = False
+    # clean-sprint-unblock PR-C (D-D5 third state): stamped by planning
+    # when this plan's predecessor sprint has no VERIFIED terminal
+    # close receipt (unverified / legacy-unknown / fallback-released).
+    # "prior close unverified" — never indistinguishable from a first
+    # sprint, which carries neither field.
+    prior_close_unverified: bool = False
+    prior_close_stamp: str = ""
+    # company-knowledge K-3: the server's knowledge stamp, written by
+    # stamp_knowledge on every plan; a model-supplied value never stays.
+    knowledge: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("knowledge", mode="before")
+    @classmethod
+    def _knowledge(cls, v: object) -> object:
+        return v if isinstance(v, dict) else {}
+
+    @field_validator("floor_response", mode="before")
+    @classmethod
+    def _floor_response_text(cls, v: object) -> object:
+        """A PO floor response as text; malformed means no response."""
+        return v.strip() if isinstance(v, str) else ""
+
+    @field_validator("floor_answer", mode="before")
+    @classmethod
+    def _floor_answer_text(cls, v: object) -> object:
+        """The stamped floor-answer kind; unknown kinds are dropped."""
+        if isinstance(v, str) and v.strip().lower() in ("order", "response", "unanswered"):
+            return v.strip().lower()
+        return None
+
+    @field_validator("floor_unaddressed", mode="before")
+    @classmethod
+    def _floor_unaddressed(cls, v: object) -> object:
+        """Stamp lines as text; anything else is dropped, not fatal."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        return []
 
     @field_validator("feedback_responses", mode="before")
     @classmethod
@@ -398,6 +494,8 @@ class StructuredSprintPlan(BaseModel):
                     lines.append(f"  - _kpi_: {item.kpi}")
                 if item.addresses_feedback:
                     lines.append(f"  - _addresses feedback_: {', '.join(item.addresses_feedback)}")
+                if item.addresses_floor:
+                    lines.append(f"  - _addresses floor_: {item.addresses_floor}")
                 if item.rationale:
                     lines.append(f"  - _why_: {item.rationale}")
                 if item.acceptance_criteria:
@@ -428,6 +526,27 @@ class StructuredSprintPlan(BaseModel):
         if self.feedback_unaddressed:
             lines.append("### Owner feedback not addressed")
             for line in self.feedback_unaddressed:
+                lines.append(f"- {line}")
+            lines.append("")
+        if self.floor_response:
+            # crew-lead-loop D2: the PO's answer to the prior sprint's
+            # below-floor close, where the owner reads the proposal.
+            lines.append("### Prior sprint floor response")
+            lines.append(f"- {self.floor_response}")
+            lines.append("")
+        if self.floor_response_only:
+            # crew-lead-loop D16 (Phase A): a second consecutive
+            # response-only answer is stamped, visibly, on the plan.
+            lines.append("### Prior sprint floor: response-only")
+            lines.append(
+                "- Stamped response-only: a floor response counted as green "
+                "once already; this plan answers a second consecutive "
+                "below-floor close with a response and no order."
+            )
+            lines.append("")
+        if self.floor_unaddressed:
+            lines.append("### Prior sprint floor not addressed")
+            for line in self.floor_unaddressed:
                 lines.append(f"- {line}")
             lines.append("")
         if self.risks:

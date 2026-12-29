@@ -66,6 +66,59 @@ def changes_requested(rec: EngineerRunRecord, head_sha: str | None) -> bool:
     return head.startswith(asked_on) or asked_on.startswith(head)
 
 
+def merge_ask_blocker(rec: EngineerRunRecord, pr: Any, verdict: Any) -> str | None:
+    """The precise prerequisite that keeps this PR from being merge-ready
+    for the owner, or None when it is ready (PR-A3).
+
+    Mirrors the checks the ordinary path (``__main__._ask_owner``) runs
+    before filing a merge ask — changes requested on GitHub first, then
+    the ready gates — and names the failed prerequisite from the checks'
+    own outcomes: the gate's name and its recorded detail, never a
+    generic "not ready"."""
+    if changes_requested(rec, getattr(pr, "head_sha", None)):
+        return "changes were requested on GitHub; the repair answers them first"
+    if ready_for_owner(verdict):
+        return None
+    gates = {g.name: g for g in getattr(verdict, "gates", [])}
+    failed: list[str] = []
+    for name in sorted(READY_GATES):
+        gate = gates.get(name)
+        if gate is None:
+            failed.append(f"{name} (no result recorded)")
+        elif not gate.passed:
+            detail = str(getattr(gate, "detail", "") or "").strip()
+            failed.append(f"{name}: {detail}" if detail else name)
+    return f"the PR is no longer ready to merge ({', '.join(failed)})"
+
+
+def surface_merge_ask(
+    rec: EngineerRunRecord,
+    pr: Any,
+    verdict: Any,
+    *,
+    store: _QuestionStore,
+    comment: Callable[[int, str], None] | None = None,
+    why_not_crew: str | None = None,
+    now: datetime | None = None,
+) -> QuestionRecord | None:
+    """The ordinary path's merge-ask surface, with its prerequisites.
+
+    Ready: the one merge ask is filed (``ensure_merge_ask``). Not ready:
+    no "ready" ask is filed or left standing — any live ask is withdrawn
+    with the failed prerequisite as its reason, and the same precise
+    reason is written on the run record (``merge_blocked_reason``), the
+    record the owner and crew read, so a PR the crew cleared but cannot
+    hand over never goes silently unasked (PR-A3)."""
+    blocker = merge_ask_blocker(rec, pr, verdict)
+    if blocker is not None:
+        withdraw_merge_asks(rec, store=store, reason=blocker)
+        rec.merge_blocked_reason = blocker
+        return None
+    return ensure_merge_ask(
+        rec, pr, store=store, comment=comment, why_not_crew=why_not_crew, now=now
+    )
+
+
 def withdraw_merge_asks(rec: EngineerRunRecord, *, store: _QuestionStore, reason: str) -> int:
     """Withdraw the live merge asks for ``rec``'s PR; it is no longer ready.
 

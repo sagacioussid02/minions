@@ -46,7 +46,9 @@ _UPSERT_SET = """
 """
 
 
-def _decision_from_row(payload_raw: object, tenant_id_column: object) -> Decision:
+def _decision_from_row(
+    payload_raw: object, tenant_id_column: object, resolved_at_column: object = None
+) -> Decision:
     """Rebuild a Decision from a (payload, tenant_id) row.
 
     The payload is the model's own dump, but its ``tenant_id`` is not the
@@ -65,6 +67,17 @@ def _decision_from_row(payload_raw: object, tenant_id_column: object) -> Decisio
     decision = Decision.model_validate(payload)
     if decision.tenant_id is None and tenant_id_column is not None:
         decision.tenant_id = str(tenant_id_column)
+    # The ``resolved_at`` COLUMN is the approval time of record. The web
+    # console approves by writing the column and the payload's status, not
+    # the payload's ``resolved_at``; Python writes both to the same value
+    # (``save`` never wipes the column). Read from the payload alone, a
+    # console-approved sprint had no approval time, so its window started
+    # at creation: quantumanic Sprint 13 was judged "window ended" 36
+    # minutes after approval (Dec 27, #725). Where the two disagree, the
+    # column wins, so a console approval is never shadowed by an older
+    # payload time.
+    if isinstance(resolved_at_column, datetime) and decision.status is not DecisionStatus.PENDING:
+        decision.resolved_at = resolved_at_column
     return decision
 
 
@@ -146,29 +159,31 @@ class PostgresDecisionStore:
     def get(self, decision_id: UUID | str) -> Decision | None:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT payload, tenant_id FROM decisions WHERE id = %s",
+                "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s",
                 (str(decision_id),),
             )
             row = cur.fetchone()
         if row is None:
             return None
-        return _decision_from_row(row[0], row[1])
+        return _decision_from_row(*row)
 
     def list_all(self) -> list[Decision]:
         with connect() as conn, conn.cursor() as cur:
-            cur.execute("SELECT payload, tenant_id FROM decisions ORDER BY created_at DESC")
+            cur.execute(
+                "SELECT payload, tenant_id, resolved_at FROM decisions ORDER BY created_at DESC"
+            )
             rows = cur.fetchall()
-        return parse_rows("decisions", rows, lambda r: _decision_from_row(r[0], r[1]))
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(*r))
 
     def list_by_status(self, status: DecisionStatus) -> list[Decision]:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT payload, tenant_id FROM decisions "
+                "SELECT payload, tenant_id, resolved_at FROM decisions "
                 "WHERE status = %s ORDER BY created_at DESC",
                 (status.value,),
             )
             rows = cur.fetchall()
-        return parse_rows("decisions", rows, lambda r: _decision_from_row(r[0], r[1]))
+        return parse_rows("decisions", rows, lambda r: _decision_from_row(*r))
 
     def update_status(
         self,

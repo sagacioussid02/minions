@@ -31,10 +31,19 @@ Unknown is never ready: any signal that cannot be read counts against
 readiness, never for it.
 
 The sweep half (``evaluate_floors``) runs in the sprint-audit/close sweep:
-every sprint that closes and every in-window sprint gets one
-``sprint_floor`` activity record per verdict and counts (run id stable
-per sprint + verdict + counts, so an unchanged floor writes nothing
-twice but changed counts always write a fresh record). A sprint that
+every sprint that closes and every in-window sprint gets a
+``sprint_floor`` activity record whenever its floor state differs from
+the sprint's LATEST existing floor record — the comparison tuple is
+(verdict, basis, closed, crew_ready, merged, target, waiver_reason), so
+a verdict that flips away and back, a basis change, or the sprint
+closing each writes a fresh record even when verdict and counts are
+identical to an older record, while an unchanged floor writes nothing.
+Record ids are a per-sprint sequence: ``sprint-floor-{decision}-{n}``
+where ``n`` is the count of prior floor records for that decision
+read at sweep time (0-based: the first record is ``-0``). Two
+overlapping sweeps can read the same count and write the same id —
+activity_log has no unique key, so both rows land; that is harmless
+because readers take the newest record by ts. A sprint that
 closes below floor files exactly one ``floor_waiver`` owner question
 (D3); only the owner's own explicit ``Waive`` choice on it waives the
 floor — free text alone never does (``questions/floor_waiver.py``).
@@ -125,10 +134,16 @@ class FloorResult:
         return self.merged if self.basis == "merged" else self.crew_ready
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 _CHECK_LINE = re.compile(r": (pass|fail|unknown)(?:\s|—|$)")
 
 
-def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
+_NOT_READ: Any = object()
+
+
+def work_order_checks_pass(
+    task: Task | None, run: Any | None, *, live_head: Any = _NOT_READ
+) -> bool | None:
     """The PR-time work-order outcome for ``task`` from its run record.
 
     The task's checks live in ``payload["work_order"]["checks"]``; their
@@ -152,16 +167,142 @@ def work_order_checks_pass(task: Task | None, run: Any | None) -> bool | None:
     lines = [str(x) for x in (getattr(run, "work_order_check_results", None) or [])]
     if len(lines) < len(checks):
         return None
+    by_check = _receipts_by_check(task, checks, run, live_head=live_head)
     statuses = []
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _CHECK_LINE.search(line)
         if m is None:
             return None
-        statuses.append(m.group(1))
+        status = m.group(1)
+        check = checks[i] if i < len(checks) else None
+        if by_check is not None:
+            # Repair A round 2 (Dot): with typed receipts present, each
+            # expected check is decided by its own receipt, matched by
+            # exact (kind, arg, text), never by line position or text.
+            receipt = by_check.get(_check_key(check))
+            status = _receipt_status(receipt) if receipt is not None else "unknown"
+        elif status == "pass" and _is_test_check(check):
+            # Repair A round 2: a rendered line is not proof. A test-check
+            # pass needs a typed receipt; text alone reads unknown.
+            status = "unknown"
+        statuses.append(status)
     return all(s == "pass" for s in statuses)
 
 
-def work_order_post_merge_failed(run: Any | None) -> bool:
+def _is_test_check(check: object) -> bool:
+    kind = check.get("kind") if isinstance(check, dict) else getattr(check, "kind", None)
+    return bool(kind in ("test_passes", "base_tests_pass"))
+
+
+def _check_key(check: object) -> tuple[str, str, str]:
+    from minions.models.sprint_plan import WorkCheck
+
+    if isinstance(check, dict):
+        try:
+            check = WorkCheck.model_validate(check)
+        except Exception:  # noqa: BLE001 — an unreadable check matches nothing
+            return ("", "", "")
+    return (
+        str(getattr(check, "kind", "") or ""),
+        str(getattr(check, "arg", "") or ""),
+        str(getattr(check, "text", "") or ""),
+    )
+
+
+def _receipt_status(receipt: Mapping[str, Any]) -> str:
+    raw = str(receipt.get("status") or "")
+    return raw if raw in ("pass", "fail") else "unknown"
+
+
+def _receipts_by_check(
+    task: Any, checks: list[Any], run: Any, *, live_head: Any = _NOT_READ
+) -> dict[tuple[str, str, str], Mapping[str, Any]] | None:
+    """The run's typed check receipts for THIS order, one per expected
+    check, or None when the run carries none (legacy text-only rows).
+
+    Every receipt must name the run's decision and this task, the run's
+    recorded tested SHA, a tree digest, and this order's revision under
+    that tree; the receipt set must be exactly the expected checks (no
+    duplicate, extra or missing entry). Anything else binds nothing and
+    every check reads unknown ({} is returned)."""
+    from minions.crews.test_evidence import order_revision
+
+    raw = getattr(run, "work_order_check_receipts", None)
+    if not isinstance(raw, list) or not raw:
+        return None
+    run_sha = getattr(run, "tested_sha", None)
+    if not run_sha:
+        return {}
+    task_id = str(getattr(task, "id", "") or "")
+    decision_id = str(getattr(run, "decision_id", "") or "")
+    # Repair A round 3 (Dot): receipts are bound to the run-level stamp
+    # written by the same re-evaluation, and the task itself must belong
+    # to this run's decision and project. Values inside a receipt never
+    # vouch for themselves.
+    stamp = getattr(run, "work_order_receipts_stamp", None)
+    if not isinstance(stamp, Mapping):
+        return {}
+    stamp_tree = stamp.get("tree_digest")
+    if (
+        stamp.get("tested_sha") != run_sha
+        or not isinstance(stamp_tree, str)
+        or not _HEX64.fullmatch(stamp_tree)
+        or str(stamp.get("decision_id") or "") != decision_id
+        or (task_id and str(stamp.get("task_id") or "") != task_id)
+        or str(stamp.get("project") or "") != str(getattr(run, "project", "") or "")
+    ):
+        return {}
+    # Repair A round 4 (Dot): the proof must be for the head that was
+    # actually pushed, and that head must be the one reviewed and still
+    # current. A later in-place or manual move, or a missing mapping,
+    # makes the current checks unknown (the old receipts stay as history).
+    pushed = stamp.get("pushed_head_sha")
+    reviewed = getattr(run, "reviewed_head_sha", None)
+    current = getattr(run, "gh_head_sha", None)
+    if not pushed or pushed != reviewed or (current and current != pushed):
+        return {}
+    if live_head is not _NOT_READ and live_head != pushed:
+        # Repair A round 5 (Dot): the PR's head as GitHub reports it in
+        # this same pass decides; a cached head cannot outvote it, and a
+        # missing live head is unknown.
+        return {}
+    task_decision = getattr(task, "decision_id", None)
+    if task_decision is not None and str(task_decision) != decision_id:
+        return {}
+    task_project = getattr(task, "project", None)
+    if task_project is not None and str(task_project) != str(getattr(run, "project", "") or ""):
+        return {}
+    expected = [_check_key(c) for c in checks]
+    if len(set(expected)) != len(expected):
+        return {}
+    out: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    for r in raw:
+        if not isinstance(r, Mapping):
+            return {}
+        tree = r.get("tree_digest")
+        if (
+            r.get("tested_sha") != run_sha
+            or tree != stamp_tree
+            or str(r.get("decision_id") or "") != decision_id
+            or (task_id and str(r.get("task_id") or "") != task_id)
+            or r.get("order_revision") != order_revision(checks, str(tree))
+        ):
+            return {}
+        key = (str(r.get("kind") or ""), str(r.get("arg") or ""), str(r.get("text") or ""))
+        if key in out or key not in expected:
+            return {}
+        out[key] = r
+    if set(out) != set(expected):
+        return {}
+    trees = {str(r.get("tree_digest")) for r in out.values()}
+    if len(trees) != 1:
+        return {}
+    return out
+
+
+def work_order_post_merge_failed(
+    run: Any | None, task: Any | None = None, *, live_merge: Any = _NOT_READ
+) -> bool:
     """Whether the post-merge re-check failed this run's work order.
 
     The post-merge sweep (``scheduled/post_deploy_verify.py``,
@@ -174,9 +315,34 @@ def work_order_post_merge_failed(run: Any | None) -> bool:
     the run is that record, read here. No run / no stamp → False."""
     if run is None:
         return False
+    key = getattr(run, "work_order_checked_key", None)
+    if task is not None and isinstance(key, str):
+        # Repair A round 3 (Dot): a failure counts only for the CURRENT
+        # order revision. A key for another revision, or a failure id with
+        # no current key, is history: the current verdict is unknown, not
+        # failed (and never passed).
+        from minions.crews.test_evidence import order_revision
+
+        order = (getattr(task, "payload", None) or {}).get("work_order")
+        raw = order.get("checks") if isinstance(order, dict) else None
+        parts = key.split(":")
+        if len(parts) == 3 and isinstance(raw, list):
+            if live_merge is not _NOT_READ and (not live_merge or parts[0] != live_merge):
+                # Repair A round 5 (Dot): a key for another merge, or no
+                # merge read now, does not decide this PR's current floor.
+                return False
+            return parts[2] == "failed" and parts[1] == order_revision(raw, None)
+        if len(parts) == 2:
+            # A legacy two-part key carries no revision to compare: it
+            # stays as it was (a recorded failure is never a pass).
+            return parts[1] == "failed"
+        return False
+    if task is not None:
+        # Round 4: a failure id with no key that binds it to this order
+        # is history, not this order's current verdict.
+        return False
     if getattr(run, "work_order_failure_decision_id", None):
         return True
-    key = getattr(run, "work_order_checked_key", None)
     return isinstance(key, str) and key.endswith(":failed")
 
 
@@ -308,20 +474,57 @@ def compute_floor(
     )
 
 
-def run_id_for(decision_id: object, result: FloorResult) -> str:
-    """One floor record per sprint, verdict AND counts.
+# The dedupe comparison tuple, in order: everything about a floor record
+# that a reader (HQ's latest-record read, the crew-lead lead record) can
+# act on. ``waiting_on_owner`` is derived from crew_ready - merged, so it
+# needs no slot of its own.
+FloorTuple = tuple[Any, Any, Any, Any, Any, Any, Any]
 
-    The counts ride in the id: while the verdict is unchanged but the
-    counts move (the owner merges one of two ready PRs), a fresh record
-    is written instead of the stale one standing; and a verdict that
-    flips away and back (met → below_floor → met) writes a fresh record
-    for the second ``met`` whenever the counts differ from the first.
-    A record with identical verdict and counts keeps the same id, so an
-    unchanged floor still writes nothing twice."""
+
+def floor_tuple(result: FloorResult, *, closed: bool) -> FloorTuple:
+    """The comparison tuple for a freshly computed floor."""
     return (
-        f"sprint-floor-{decision_id}-{result.verdict}"
-        f"-{result.crew_ready}-{result.merged}-{result.target}"
+        result.verdict,
+        result.basis,
+        closed,
+        result.crew_ready,
+        result.merged,
+        result.target,
+        result.waiver_reason,
     )
+
+
+def floor_tuple_of(entry: ActivityEntry) -> FloorTuple:
+    """The comparison tuple of a stored floor record, from its ``extra``.
+
+    ``waiver_reason`` is only stamped on the record when one exists, so a
+    missing key reads as None — the same value an unwaived result carries."""
+    extra = entry.extra or {}
+    return (
+        extra.get("verdict"),
+        extra.get("basis"),
+        extra.get("closed"),
+        extra.get("crew_ready"),
+        extra.get("merged"),
+        extra.get("target"),
+        extra.get("waiver_reason"),
+    )
+
+
+def run_id_for(decision_id: object, sequence: int) -> str:
+    """The id of a sprint's ``sequence``-th floor record (0-based).
+
+    ``sequence`` is the count of prior floor records for the decision
+    read at sweep time. Within a single sweep that gives a fresh id
+    when a verdict flips away and back (met → below_floor → met on a
+    consent toggle, counts identical throughout), instead of colliding
+    with the first record and leaving HQ showing the stale
+    ``below_floor`` one. But ids CAN repeat: two overlapping sweeps
+    (minions-cron and minions-expedited both run execute-approved) can
+    read the same prior-record count and write the same id, and
+    activity_log has no unique key, so both rows land. That is
+    harmless because readers take the newest record by ts."""
+    return f"sprint-floor-{decision_id}-{sequence}"
 
 
 def floor_entry(
@@ -332,6 +535,7 @@ def floor_entry(
     decision_id: object,
     sprint_number: int | None,
     closed: bool,
+    sequence: int,
     now: datetime | None = None,
 ) -> ActivityEntry:
     extra: dict[str, Any] = {
@@ -343,13 +547,18 @@ def floor_entry(
         "basis": result.basis,
         "verdict": result.verdict,
         "closed": closed,
+        # The PR numbers behind the counts (crew-lead task 1): the lead
+        # record reads its owner-touches-per-merged-PR from these, so
+        # it never recomputes readiness. Not part of the dedupe tuple.
+        "ready_prs": list(result.ready_prs),
+        "merged_prs": list(result.merged_prs),
     }
     if result.waiver_reason:
         extra["waiver_reason"] = result.waiver_reason
     return ActivityEntry(
         timestamp=now or datetime.now(tz=UTC),
         event=EVENT,
-        run_id=run_id_for(decision_id, result),
+        run_id=run_id_for(decision_id, sequence),
         crew="sprint_audit",
         project=project,
         decision_id=str(decision_id),
@@ -405,7 +614,10 @@ class _PullRequests(Protocol):
 
 
 def _gather_prs(
-    tasks: Sequence[Task], gh: _PullRequests
+    tasks: Sequence[Task],
+    gh: _PullRequests,
+    *,
+    merges_out: dict[int, str | None] | None = None,
 ) -> tuple[list[SprintPR], dict[int, str | None]]:
     """Each task's PR with its files — merged or not.
 
@@ -431,6 +643,8 @@ def _gather_prs(
         )
         prs.append(SprintPR(n, bool(pr.merged), files, task_id))
         heads[n] = getattr(pr, "head_sha", None)
+        if merges_out is not None:
+            merges_out[n] = getattr(pr, "merge_commit_sha", None) if pr.merged else None
     return prs, heads
 
 
@@ -446,27 +660,45 @@ def evaluate_floors(
     crew_merging_for: Callable[[Decision], bool | None],
     is_closed: Callable[[Decision, Sequence[Task]], bool],
     window_for: Callable[[Decision], SprintWindow | None] | None = None,
-    existing_run_ids: Callable[[], set[str]] | None = None,
+    floor_history: Callable[[object], Sequence[ActivityEntry]] | None = None,
     record: Callable[[ActivityEntry], Any],
     now: datetime | None = None,
+    has_terminal_receipt: Callable[[Decision], bool] | None = None,
+    first_sprint_from: Iterable[Decision] | None = None,
 ) -> list[FloorResult]:
     """Evaluate the floor for every closing and in-window sprint the sweep
     visits (the same candidates as the sprint audit). Never raises: a
     floor failure must not fail the sweep.
 
-    Writes one ``sprint_floor`` record per (sprint, verdict, counts); for a
-    sprint closing below floor, files the one ``floor_waiver`` question;
+    Writes a ``sprint_floor`` record only when the sprint's floor state
+    differs from its latest existing record (see ``floor_tuple``);
+    ``floor_history`` supplies, per decision id, that sprint's prior
+    floor records oldest first (the activity store's ``read_events``
+    order), and records written during this sweep join the history so a
+    sprint visited twice in one sweep still dedupes. For a sprint
+    closing below floor, files the one ``floor_waiver`` question;
     and for every closed sprint, files the one ``sprint_review`` owner
     ask (D5) listing its shipped orders.
     Returns the results evaluated, in candidate order."""
     now = now or datetime.now(tz=UTC)
-    seen_ids = existing_run_ids() if existing_run_ids is not None else set()
+    histories: dict[str, list[ActivityEntry]] = {}
+
+    def prior_for(decision_id: object) -> list[ActivityEntry]:
+        key = str(decision_id)
+        if key not in histories:
+            histories[key] = list(floor_history(decision_id)) if floor_history is not None else []
+        return histories[key]
+
     results: list[FloorResult] = []
     all_decisions = list(decisions)
     # The project's first sprint is its lowest sprint number with an
     # approved plan (approved or executed), as the audit counts sprints.
+    # ``first_sprint_from`` is every decision to count from: the close
+    # pass visits ONE sprint, and counting from that one alone made every
+    # sprint its project's first, so its floor record said a target of 1
+    # while the sweep's waiver question said 2 (go-tally Sprint 4, Dec 28).
     first_numbers: dict[tuple[str | None, str], int] = {}
-    for d in all_decisions:
+    for d in list(first_sprint_from) if first_sprint_from is not None else all_decisions:
         if isinstance(d.sprint_number, int) and d.status in (
             DecisionStatus.APPROVED,
             DecisionStatus.EXECUTED,
@@ -485,7 +717,8 @@ def evaluate_floors(
             gh = github_for(d)
             if gh is None:
                 continue
-            prs, heads = _gather_prs(tasks, gh)
+            merges: dict[int, str | None] = {}
+            prs, heads = _gather_prs(tasks, gh, merges_out=merges)
             by_id = {str(t.id): t for t in tasks}
             signals: dict[int, PrSignals] = {}
             for pr in prs:
@@ -493,11 +726,15 @@ def evaluate_floors(
                 run = run_for(task) if task is not None else None
                 signals[pr.number] = PrSignals(
                     verdict=None if pr.merged else verdict_for(d, pr.number, heads.get(pr.number)),
-                    checks_pass=work_order_checks_pass(task, run),
+                    # Repair A round 5 (Dot): the live head and merge read in
+                    # this pass, from the same PR read, decide.
+                    checks_pass=work_order_checks_pass(task, run, live_head=heads.get(pr.number)),
                     ask_delivered=merge_ask_delivered(
                         questions, pr.number, task.pr_url if task is not None else None
                     ),
-                    post_merge_failed=work_order_post_merge_failed(run),
+                    post_merge_failed=work_order_post_merge_failed(
+                        run, task, live_merge=merges.get(pr.number)
+                    ),
                 )
             result = compute_floor(
                 tasks=tasks,
@@ -509,18 +746,26 @@ def evaluate_floors(
                 crew_merging=crew_merging_for(d),
             )
             results.append(result)
-            entry = floor_entry(
-                result,
-                tenant_id=d.tenant_id,
-                project=d.project,
-                decision_id=d.id,
-                sprint_number=d.sprint_number,
-                closed=closed,
-                now=now,
-            )
-            if entry.run_id not in seen_ids:
+            prior = prior_for(d.id)
+            # D-D4 immutability: once the terminal close receipt exists,
+            # no sweep writes a further sprint_floor record for the
+            # sprint — a late merge appends a fulfillment record on the
+            # close pass's channel, it never rewrites the receipt.
+            if has_terminal_receipt is not None and has_terminal_receipt(d):
+                pass  # the result stands; only the record write is barred
+            elif not prior or floor_tuple_of(prior[-1]) != floor_tuple(result, closed=closed):
+                entry = floor_entry(
+                    result,
+                    tenant_id=d.tenant_id,
+                    project=d.project,
+                    decision_id=d.id,
+                    sprint_number=d.sprint_number,
+                    closed=closed,
+                    sequence=len(prior),
+                    now=now,
+                )
                 record(entry)
-                seen_ids.add(entry.run_id)
+                prior.append(entry)
             if closed and result.verdict == "below_floor":
                 already = any(
                     q.kind == FLOOR_WAIVER and str(q.related_decision_id) == str(d.id)

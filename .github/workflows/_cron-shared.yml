@@ -114,8 +114,19 @@ jobs:
           # over all of them. Unset is on. Set the repo variable to "off" to
           # stop every crew merge, or "shadow" to only record what would merge.
           MINIONS_AUTONOMY: ${{ vars.MINIONS_AUTONOMY || 'on' }}
+          # Operator daily spending cap (launch/operator_cap.py). Unset fails
+          # closed since #672 and holds every crew merge (gate 9), so the
+          # worker always gets one. Change the amount with the repo variable.
+          MINIONS_OPERATOR_DAILY_CAP_USD: ${{ vars.MINIONS_OPERATOR_DAILY_CAP_USD || '25' }}
+          MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES: ${{ vars.MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES }}
           # Crew initiative kill switch (#337): set the repo variable to "off".
           MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
+          # Company knowledge (#750, intelligence/cohort.py): which projects
+          # refresh and plan from the knowledge baseline. A comma list of
+          # "<tenant uuid>:<project uuid>"; unset or malformed means none.
+          # MINIONS_INTELLIGENCE_REFRESH "off" stops all of it; unset is on.
+          MINIONS_INTELLIGENCE_COHORT: ${{ vars.MINIONS_INTELLIGENCE_COHORT }}
+          MINIONS_INTELLIGENCE_REFRESH: ${{ vars.MINIONS_INTELLIGENCE_REFRESH }}
           # Principal Engineer architecture suggestions (leadership-kpis D4): a dry run
           # unless the repo variable is "on"; "off" or unset stops them.
           MINIONS_PE_SUGGESTIONS: ${{ vars.MINIONS_PE_SUGGESTIONS }}

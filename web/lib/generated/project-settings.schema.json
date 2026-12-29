@@ -263,7 +263,7 @@
       "anyOf": [
         {
           "maximum": 720,
-          "minimum": 24,
+          "minimum": 1,
           "type": "integer"
         },
         {

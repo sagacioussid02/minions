@@ -1,0 +1,264 @@
+# Company knowledge
+
+## ADDED Requirements
+
+### Requirement: Knowledge runs only for an explicit cohort
+Refresh and the planning read path SHALL run only for projects named in `MINIONS_INTELLIGENCE_COHORT` while `MINIONS_INTELLIGENCE_REFRESH` is unset or `on`. An unset, empty or malformed cohort SHALL enable no project, and a malformed switch SHALL fail closed as `off`. A disabled project SHALL plan exactly as before this change.
+
+#### Scenario: The setting is unset
+- **WHEN** neither setting is set
+- **THEN** no refresh runs and no plan shows a knowledge section
+
+#### Scenario: A malformed cohort
+- **WHEN** the cohort holds one valid key and one malformed key
+- **THEN** no project is enabled and the malformed setting is reported
+
+#### Scenario: A malformed switch
+- **WHEN** the switch holds a value other than `on` or `off`
+- **THEN** it is treated as `off` and reported
+
+#### Scenario: Kill switch with a cohort
+- **WHEN** a project is in the cohort and the switch is `off`
+- **THEN** no refresh runs, no baseline is read for planning, and the plan's knowledge field is cleared
+
+### Requirement: One transactional, fenced write path
+A refresh SHALL check eligibility before any clone or API call, collect within a total deadline, and commit in one transaction. The commit SHALL take the scope's lock, compare-and-set its claim, re-check enablement, generation and repo, allocate the version from the maximum stored version, insert, compare-and-set the current pointer, and write its receipt. A failed baseline SHALL never be inserted.
+
+#### Scenario: Two refreshes race
+- **WHEN** two refreshes of the same scope commit together
+- **THEN** exactly one version is promoted and the other records `superseded`
+
+#### Scenario: A delayed worker
+- **WHEN** a refresh that collected SHA A commits after a refresh of SHA B was promoted
+- **THEN** the A version is discarded as `superseded` and B stays current
+
+#### Scenario: An unpromoted version exists
+- **WHEN** a stored version is not current after an interrupted earlier refresh
+- **THEN** the next refresh allocates a higher version and succeeds
+
+#### Scenario: The generation changes mid-refresh
+- **WHEN** the project's generation is bumped while a refresh collects
+- **THEN** the commit fails closed and nothing is promoted
+
+#### Scenario: A storage integrity error
+- **WHEN** the insert fails with an integrity or foreign-key error
+- **THEN** the receipt says `failed` with a storage reason, never a lost race
+
+#### Scenario: An exception carries a token
+- **WHEN** a refresh exception message contains a token or a database URL
+- **THEN** no receipt, job outcome, log line or plan stamp stores it
+
+### Requirement: Claims are fenced and sources re-verified
+A refresh SHALL claim its scope with a unique attempt id and an epoch higher than any before it, and SHALL stop reading and never commit once its claim is no longer the highest unexpired one. Just before commit it SHALL re-verify its grant, the remote default head and the roster and direction revisions with one bounded read. No lock SHALL be held across a network call.
+
+#### Scenario: A lease expires and another worker takes over
+- **WHEN** worker A's lease expires, worker B claims with a higher epoch, and A finishes collecting before B promotes anything
+- **THEN** A reads nothing further, its commit is discarded as `superseded` with reason `lease_lost`, and A never promotes
+
+#### Scenario: The grant is revoked during collection
+- **WHEN** the tenant's grant is removed while a refresh collects, with the same repo and generation
+- **THEN** the re-verification fails, nothing is committed, and the receipt says `failed` with reason `no_access`
+
+#### Scenario: The head moves with no newer version
+- **WHEN** the remote default head moves after collection and no newer baseline exists
+- **THEN** the collection is discarded as `superseded` with reason `source_moved` and the project is due again
+
+#### Scenario: The re-read is unavailable
+- **WHEN** the pre-commit re-verification cannot be read
+- **THEN** nothing is published as current and the receipt says `failed` with reason `unverified`
+
+### Requirement: Identity, access and Beta are respected
+Refresh SHALL read only through the tenant's grant, from a working tree scoped to tenant, project and generation, whose remote equals the manifest's repo, with a GitHub client for that repo. It SHALL NOT write a first baseline for an enrolled project before Beta's first commit.
+
+#### Scenario: An enrolled project before its first baseline
+- **WHEN** an enrolled project has no current baseline
+- **THEN** refresh skips it with reason `enrolled_before_beta` and writes nothing
+
+#### Scenario: A client for another repo
+- **WHEN** the GitHub client passed in is for a different repo
+- **THEN** the refresh refuses before any read
+
+#### Scenario: A revoked grant
+- **WHEN** the tenant's grant for a private repo is missing
+- **THEN** the checkout is a `no access` gap and no public or operator fallback is tried
+
+#### Scenario: A legacy project
+- **WHEN** an enabled legacy project gets its first baseline
+- **THEN** its startup mode, enrollment and 0045 snapshot are unchanged
+
+### Requirement: Freshness and catch-up
+Each refresh SHALL write a receipt. Each visit SHALL refresh at most 3 due projects, oldest due first, within a 10-minute deadline, with failure backoff. A new default-head SHA, roster or direction revision SHALL be refreshed at the next visit with room, and other same-SHA changes within 24 hours plus one tick. A project past its due time by more than one tick SHALL be recorded as overdue. No trigger SHALL cause a model call.
+
+#### Scenario: Paused, manual or weekly projects
+- **WHEN** an enabled project is paused or on a manual or weekly cadence
+- **THEN** its refresh due rule is the same, and its sprint cadence is unchanged
+
+#### Scenario: Rotation across projects
+- **WHEN** four projects are due and the first one keeps failing
+- **THEN** each visit takes the oldest due first, the failing one backs off, and no project waits more than its due time plus one tick without an overdue record
+
+#### Scenario: A refresh fails after a merge
+- **WHEN** a refresh attempt fails
+- **THEN** a later tick retries it after the backoff, independent of any other job's watermark
+
+#### Scenario: A project with no merges
+- **WHEN** an enabled project has no merge for two days
+- **THEN** it has a `written` or `unchanged` receipt from each day
+
+#### Scenario: Same SHA, changed issues
+- **WHEN** issue #3 closes and #4 opens at the same SHA
+- **THEN** the next refresh writes a new version
+
+#### Scenario: Same SHA, revised direction
+- **WHEN** the approved direction moves from version 1 to version 2 with the same goal text
+- **THEN** the next refresh writes a new version
+
+#### Scenario: Nothing changed
+- **WHEN** a refresh reads the same evidence content a day later
+- **THEN** it records `unchanged` and writes no version
+
+### Requirement: The catch-up tick is reachable for enabled tenants
+For a tenant with an enabled project, the scheduler SHALL materialize a refresh-only `proposal_check` visit every 6 hours whether or not a proposal is pending. Tenants without an enabled project SHALL be unchanged. A refresh-only visit SHALL do no proposal work, and the refresh branch SHALL never change the proposal branch's outcome.
+
+#### Scenario: An idle tenant with no proposal ever pending
+- **WHEN** a tenant has an enabled project and has never had a pending proposal, and the scheduler materializes twice 24 hours apart
+- **THEN** a refresh-only visit is queued each time and the project is refreshed
+
+#### Scenario: A proposal was pending and is now resolved
+- **WHEN** a proposal was pending, a visit ran, the proposal was resolved, and 24 hours pass
+- **THEN** a refresh-only visit is still queued for the enabled project
+
+#### Scenario: A tenant outside the cohort
+- **WHEN** a tenant has no enabled project and no pending proposal
+- **THEN** no `proposal_check` job is queued, exactly as before
+
+#### Scenario: A refresh-only visit
+- **WHEN** a visit runs with no pending proposal
+- **THEN** no proposal work and no model call happen
+
+### Requirement: Check evidence is exact
+Check-run facts SHALL count only runs whose recorded head SHA equals the analyzed SHA, SHALL treat a missing SHA as unknown, and SHALL NOT count skipped or neutral runs as passes.
+
+#### Scenario: Only a skipped check
+- **WHEN** the only check run on the SHA completed as skipped
+- **THEN** the fact is `skipped_only`, not `passed`
+
+#### Scenario: A run without a SHA
+- **WHEN** a check run has no head SHA
+- **THEN** it is not counted as on the analyzed revision
+
+### Requirement: Planning reads one pinned, scoped baseline in shadow
+For an enabled project, planning SHALL pin the current baseline of the current generation, show at most 20 labelled facts, record the presented ids, and keep only presented ids as citations, in every order including subtasks. The server SHALL stamp the plan's knowledge field on every plan and SHALL drop any model-supplied value. An uncited order SHALL still be planned.
+
+#### Scenario: A citation that was not presented
+- **WHEN** an order cites a valid fact id of the pinned baseline that was not shown
+- **THEN** the citation is rejected and recorded
+
+#### Scenario: A citation in a subtask
+- **WHEN** a subtask cites an id from another project
+- **THEN** it is rejected and recorded as that subtask's citation row
+
+#### Scenario: A context for another project
+- **WHEN** a knowledge context for one project is passed to planning for another
+- **THEN** it is refused and the mismatch recorded
+
+#### Scenario: A stale planning context
+- **WHEN** the project's generation changes between pinning and planning
+- **THEN** the context is refused for its generation and the plan records the mismatch
+
+#### Scenario: An enrolled project with a stored baseline but no Beta receipt
+- **WHEN** a baseline exists but Beta's first baseline receipt for this generation does not
+- **THEN** nothing is pinned for planning
+
+#### Scenario: A forged stamp
+- **WHEN** the model's output carries a knowledge field and the project is disabled
+- **THEN** the stored plan's knowledge field reads disabled and no evidence ids remain
+
+#### Scenario: A stale or contested fact is cited
+- **WHEN** an order cites only stale or contested facts
+- **THEN** it is counted as citing unusable evidence, not as grounded
+
+#### Scenario: A refresh lands mid-plan
+- **WHEN** a newer baseline is promoted while a plan runs
+- **THEN** the plan keeps its pinned version and the drift is recorded at the terminal close
+
+#### Scenario: A generation from before a repo replacement
+- **WHEN** a baseline of an older generation is passed as current
+- **THEN** it is refused for planning
+
+### Requirement: A frozen retro and scoped lessons
+The terminal close receipt SHALL write one retro per sprint window, idempotently, whose every line cites a receipt, and at most five lessons per seat with sources. Late feedback SHALL be appended as an addendum. Lessons SHALL be scoped to tenant, project, generation and seat, and SHALL distinguish presented, cited, applied and verified.
+
+#### Scenario: The terminal visit runs twice
+- **WHEN** the terminal close visit is retried
+- **THEN** one retro exists for the window
+
+#### Scenario: The retro fails
+- **WHEN** the retro write fails at the terminal close
+- **THEN** the close, the release state and the next sprint are unaffected, the retro reads `retro_pending`, and after 3 failed retries it reads `retro_unverified`
+
+#### Scenario: The same feedback arrives twice
+- **WHEN** the same owner answer revision is delivered twice after close
+- **THEN** exactly one addendum exists for it
+
+#### Scenario: The owner answers after close
+- **WHEN** the sprint review answer arrives after the terminal receipt
+- **THEN** an addendum links it and the frozen retro is unchanged
+
+#### Scenario: A presented lesson
+- **WHEN** a lesson is shown in a prompt and no order cites it
+- **THEN** it is presented, not applied
+
+#### Scenario: Same project name in two tenants
+- **WHEN** two tenants each have a project named go-tally
+- **THEN** neither's lessons appear in the other's prompt
+
+### Requirement: The sprint contract is recorded honestly in shadow
+At approval, the decision SHALL record the minimum meaningful units set from capacity and goal, with that basis, never zero, frozen, each unit with an outcome id, and the category answers with evidence-backed N/A kept separate from unresolved answers. Each unit SHALL close as met, missed, held, late or unknown, and a shared outcome SHALL count once. Gaps SHALL be reported and SHALL NOT block approval or change the live floor.
+
+#### Scenario: Two PRs for one outcome
+- **WHEN** two merged PRs share one acceptance criterion
+- **THEN** they count as one unit
+
+#### Scenario: A parent and its subtask serve one outcome
+- **WHEN** a parent order and its subtask both map to one outcome id
+- **THEN** the floor counts that outcome once
+
+#### Scenario: An outcome that cannot be read
+- **WHEN** a unit's outcome evidence is missing at close
+- **THEN** it reads `unknown` and does not count as met
+
+#### Scenario: N/A on a stale fact
+- **WHEN** security is marked N/A citing only a stale fact
+- **THEN** the decision shows a security contract gap
+- **AND** approval works as it does today
+
+#### Scenario: A flagged feature merges
+- **WHEN** a feature behind a default-off flag merges with no flag-state receipt
+- **THEN** it shows as merged and off, not released
+
+### Requirement: Outcome contracts pass only on deterministic receipts
+Behavior, assurance, rollout and finops checks SHALL pass only on deterministic receipts bound to the tested base and candidate. Missing receipts SHALL read unknown or unmeasured, never pass. No model-generated command SHALL run as a check, and no contract SHALL relax an existing review, preflight or security gate.
+
+#### Scenario: The base fails on an import error
+- **WHEN** the named test errors on the base with an import error
+- **THEN** the behavior check does not pass
+
+#### Scenario: Test-only assurance
+- **WHEN** a new test of a named behavior passes on base and candidate with an assurance contract
+- **THEN** the unit counts, and no behavior check is required
+
+#### Scenario: A finops check with one receipt
+- **WHEN** only the candidate's CI duration is measured
+- **THEN** the finops check reads unmeasured
+
+### Requirement: Behavior and assurance checks isolate the intended change
+A behavior check's base run SHALL use the base tree with only the candidate's test files added. An assurance check SHALL confirm from the collected test inventory that the named tests are new or stronger in the candidate and that no existing assertion was weakened or removed.
+
+#### Scenario: A base run with production changes
+- **WHEN** a behavior check's base run includes the candidate's production change
+- **THEN** the check does not pass
+
+#### Scenario: Test-only work that weakens an assertion
+- **WHEN** a test-only change removes an existing assertion while adding a new test
+- **THEN** the assurance check does not pass

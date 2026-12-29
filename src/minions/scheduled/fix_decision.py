@@ -455,6 +455,13 @@ def _escalate(
             )
     if questions_store is not None:
         record.escalated_question_id = str(question.id)
+        # PR-A3b: stamp the hold marker ONLY when this escalation
+        # actually creates an escalation-owned hold — a pre-existing
+        # independent hold (e.g. "merge response lost; outcome
+        # unproven") keeps its own provenance and is never relabeled.
+        from minions.crews.engineer_runs_store import stamp_escalation_hold
+
+        stamp_escalation_hold(record, str(question.id))
     return str(question.id)
 
 
@@ -604,7 +611,19 @@ def queue_tenant_repairs(
             continue
         if record.pr_number is None or record.pr_state not in (None, "open"):
             continue
-        if record.dry_run or record.skipped or record.escalated_question_id is not None:
+        if record.dry_run or record.skipped:
+            continue
+        # Repair B round 4 (Dot #760): the same bounded recovery the founder
+        # owner sweep uses. A denied escalation is cleared once so a fresh,
+        # pinned, scoped question can be asked; past the bound the PR is
+        # handed to the owner instead. A live escalation still waits.
+        if record.escalated_question_id is not None and not dry_run:
+            from minions.crews.engineer_runs_store import recover_denied_escalation
+
+            if recover_denied_escalation(record, now=now) != "none":
+                with suppress(Exception):
+                    engineer_runs_store.update(record)
+        if record.escalated_question_id is not None:
             continue
         manifest = manifests_by_name.get(record.project)
         if manifest is None:
@@ -623,6 +642,30 @@ def queue_tenant_repairs(
                 state = gh_review_state_of(reviews)
                 if state is not None:
                     record.gh_review_state = state
+                if record.owner_action_handoff:
+                    # Round 4 (Dot): an owner-only handoff stands at this
+                    # head; nothing is asked or queued until the PR moves.
+                    from minions.crews.engineer_runs_store import owner_handoff_state
+
+                    handoff = owner_handoff_state(record, head_sha)
+                    if not dry_run:
+                        with suppress(Exception):
+                            engineer_runs_store.update(record)
+                    if handoff == "active":
+                        outcomes.append(
+                            FixDecisionOutcome(
+                                decision_id=record.decision_id,
+                                project=record.project,
+                                pr_number=record.pr_number,
+                                pr_url=record.pr_url,
+                                status="parked",
+                                reason=str(
+                                    record.owner_action_handoff.get("reason") or "left to you"
+                                ),
+                                review_round=record.review_round,
+                            )
+                        )
+                        continue
                 for trigger in repair_triggers(record, reviews, head_sha):
                     answered = _trigger_answered(
                         store, engineer_runs_store, record=record, trigger=trigger

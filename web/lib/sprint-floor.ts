@@ -71,10 +71,13 @@ export async function latestSprintFloor(
   tenantId: string,
   project: string,
 ): Promise<SprintFloorView | null> {
+  // One sweep stamps every record it writes with the same ts, so a closing
+  // sprint and a new in-window sprint can tie on ts — the higher sprint
+  // number wins the tie (a missing sprint_number never beats a present one).
   const rows = (await db`
     SELECT payload, ts FROM activity_log
     WHERE tenant_id = ${tenantId} AND project = ${project} AND event = 'sprint_floor'
-    ORDER BY ts DESC
+    ORDER BY ts DESC, (payload->>'sprint_number')::int DESC NULLS LAST
     LIMIT 1
   `) as Record<string, unknown>[];
   return rows[0] ? toFloorView(rows[0]) : null;

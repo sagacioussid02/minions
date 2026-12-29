@@ -131,6 +131,11 @@ def pr_target(rec: EngineerRunRecord) -> Target:
         return Target(
             "waiting", "owner_answer", f"Owner's answer on {n}", ref=rec.escalated_question_id
         )
+    handoff = getattr(rec, "owner_action_handoff", None)
+    if handoff:
+        # Repair B round 5: shown as the owner's action, never merge-ready.
+        why = str(handoff.get("reason") or "left for you")
+        return Target("waiting", "owner_approval", f"Owner action on {n}: {why}")
     if rec.owner_must_merge or rec.review_status == "merge_blocked":
         why = rec.merge_blocked_reason or "the crew resolved a merge conflict"
         return Target("waiting", "owner_approval", f"Owner merges {n}: {why}")
@@ -163,6 +168,13 @@ def task_target(rec: EngineerRunRecord, pr: Target | None, pr_id: UUID | None) -
             "failed", summary=reason, step="engineer", failure_kind=skip_failure_kind(reason)
         )
     if pr is None:
+        if rec.repair_of_decision_id is not None:
+            # A stripped in-place repair row: mark_in_place_repair removed
+            # its PR identity because the repair pushed and the original
+            # row owns the PR now. That is finished work, not work in
+            # flight — mapping it to "running" resurrects its task run,
+            # which then reads stalled forever (nothing closes it).
+            return Target("succeeded")
         return Target("running")
     if pr.state == "succeeded":
         return Target("succeeded")
