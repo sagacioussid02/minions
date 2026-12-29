@@ -30,7 +30,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -87,9 +87,14 @@ _SECRET_OK = re.compile(r"\.(example|sample|template|dist)$")
 class GitSnapshot:
     """Read-only view of one commit's tree, through Git objects only."""
 
-    def __init__(self, root: Path, sha: str) -> None:
+    def __init__(
+        self, root: Path, sha: str, *, timeout_for: Callable[[float], float] | None = None
+    ) -> None:
+        """``timeout_for(cap)`` (optional) clamps each Git read's timeout to
+        the refresh's time left and may raise to stop the read (K-2 fence)."""
         self.root = root
         self.sha = sha
+        self._timeout_for = timeout_for
         self._files: list[str] | None = None
         self.truncated = False
 
@@ -107,7 +112,7 @@ class GitSnapshot:
                     check=True,
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=self._timeout(30),
                 ).stdout.splitlines()
                 self.truncated = len(out) > MAX_FILES
                 self._files = sorted(out)[:MAX_FILES]
@@ -122,11 +127,14 @@ class GitSnapshot:
                 ["git", "-C", str(self.root), "cat-file", "blob", f"{self.sha}:{path}"],
                 check=True,
                 capture_output=True,
-                timeout=10,
+                timeout=self._timeout(10),
             ).stdout
         except (subprocess.SubprocessError, OSError):
             return None
         return blob[:MAX_READ_BYTES].decode("utf-8", errors="replace")
+
+    def _timeout(self, cap: float) -> float:
+        return self._timeout_for(cap) if self._timeout_for is not None else cap
 
 
 @dataclass(frozen=True)
@@ -341,21 +349,36 @@ def collect_devops(snap: GitSnapshot, gh: GitHubInputs, at: datetime) -> DomainR
         return DomainRead("devops", False, tuple(f.out),
                           gap="check runs for the analyzed commit could not be read",
                           bounds=_bounds(snap))  # fmt: skip
-    on_sha = [c for c in gh.check_runs if c.get("head_sha") in (None, snap.sha)]
+    # Company-knowledge K-2 (Dot): a run counts for this revision only when its
+    # own head SHA is the analyzed SHA; a run without one is unknown and never
+    # matches. "passed" is strict: every run is on this SHA and every one
+    # completed with success. Skipped or neutral runs beside successes, or any
+    # SHA-less run, make the inventory incomplete ("partial" / "unknown"),
+    # never a pass.
+    on_sha = [c for c in gh.check_runs if c.get("head_sha") and c.get("head_sha") == snap.sha]
+    unknown = [c for c in gh.check_runs if not c.get("head_sha")]
     done = [c for c in on_sha if c.get("status", "completed") == "completed"]
     failed = sorted(str(c.get("name")) for c in done
                     if c.get("conclusion") not in ("success", "neutral", "skipped"))  # fmt: skip
-    state: Literal["passed", "failed", "pending", "none"]
-    if not on_sha:
-        state = "none"
-    elif failed:
+    succeeded = [c for c in done if c.get("conclusion") == "success"]
+    state: Literal["passed", "failed", "pending", "partial", "skipped_only", "none", "unknown"]
+    if failed:
         state = "failed"
     elif len(done) < len(on_sha):
         state = "pending"
-    else:
+    elif unknown:
+        state = "unknown"
+    elif not on_sha:
+        state = "none"
+    elif len(succeeded) == len(on_sha):
         state = "passed"
+    elif succeeded:
+        state = "partial"
+    else:
+        state = "skipped_only"
     f.api("checks_on_revision", state, "github_checks", gh.revision,
-          sha=snap.sha, runs=len(on_sha), failed=failed[:20])  # fmt: skip
+          sha=snap.sha, runs=len(on_sha), without_sha=len(unknown),
+          failed=failed[:20])  # fmt: skip
     return DomainRead("devops", True, tuple(f.out), bounds=_bounds(snap, check_runs=len(on_sha)))
 
 

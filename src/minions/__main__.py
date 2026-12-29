@@ -147,6 +147,82 @@ direction_app = typer.Typer(
     help="Project direction: baselines, what changed, and the crew's direction.",
 )
 app.add_typer(direction_app, name="direction")
+intelligence_app = typer.Typer(
+    no_args_is_help=True,
+    help="Company knowledge: refresh a project's knowledge baseline and show its receipts.",
+)
+app.add_typer(intelligence_app, name="intelligence")
+
+
+def _intelligence_manifest(project: str, tenant: str | None) -> Any:
+    if tenant:
+        from minions.config.portfolio_per_tenant import load_tenant_manifests
+
+        m = load_tenant_manifests().get(f"{tenant}:{project}")
+    else:
+        m = load_active_manifests(PROJECTS_DIR).get(project)
+    if m is None:
+        typer.echo(f"No project {project!r} in that workspace.")
+        raise typer.Exit(1)
+    return m
+
+
+@intelligence_app.command("refresh")
+def intelligence_refresh(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    dry_run: bool = typer.Option(True, "--dry-run/--no-dry-run"),
+) -> None:
+    """Refresh one project's knowledge baseline (company-knowledge K-2).
+
+    Dry run by default: it reads and reports what it would write, and writes
+    nothing (no claim, no version, no receipt). Calls no model."""
+    from minions.intelligence.live import refresh_project
+
+    m = _intelligence_manifest(project, tenant)
+    result = refresh_project(m, reason="manual", dry_run=dry_run)
+    prefix = "dry run: " if dry_run else ""
+    typer.echo(f"{prefix}{project}: {result.summary()}")
+
+
+@intelligence_app.command("show")
+def intelligence_show(
+    project: str,
+    tenant: str | None = typer.Option(None, help="Tenant uuid for a tenant project."),
+    limit: int = typer.Option(10, help="How many recent refresh receipts to show."),
+) -> None:
+    """The project's current baseline and its recent refresh receipts."""
+    from minions.db.connection import tenant_scope
+    from minions.intelligence.cohort import enabled
+    from minions.intelligence.live import resolve_ref
+    from minions.intelligence.store_factory import make_intelligence_store
+
+    m = _intelligence_manifest(project, tenant)
+    ref, why = resolve_ref(m)
+    if ref is None:
+        typer.echo(f"{project}: identity unknown ({why}); nothing to show")
+        return
+    on, off_why = enabled(ref.tenant_id, ref.project_id)
+    typer.echo(f"{project}: {'enabled' if on else 'not enabled (' + off_why + ')'}")
+    with tenant_scope(ref.tenant_id):
+        st: Any = make_intelligence_store()
+        cur = st.current(ref.tenant_id, ref.project_id, ref.generation)
+        typer.echo(
+            f"current baseline: v{cur.version} ({cur.baseline_id})"
+            if cur
+            else "no current baseline"
+        )
+        if not hasattr(st, "refresh_receipts"):
+            return
+        try:
+            rows = st.refresh_receipts(ref.tenant_id, ref.project_id, ref.generation)
+        except Exception as e:  # noqa: BLE001 - e.g. the receipts table is not applied yet
+            typer.echo(f"refresh receipts could not be read ({type(e).__name__})")
+            return
+        for r in rows[-limit:]:
+            sha = (r.observed_sha or "")[:12] or "-"
+            code = f" {r.reason_code}" if r.reason_code else ""
+            typer.echo(f"  {r.started_at:%Y-%m-%d %H:%M} {r.reason}: {r.outcome}{code} sha {sha}")
 
 
 @app.callback()
