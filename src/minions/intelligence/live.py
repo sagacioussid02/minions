@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from minions.intelligence.refresh import (
@@ -120,8 +120,10 @@ def refresh_project(
     resolve: Callable[[Any], tuple[Canonical | None, str]] = resolve_canonical,
     source_for: Callable[[ProjectRef, Fence], Any] | None = None,
     due_at: datetime | None = None,
-    deadline_seconds: float | None = None,
+    deadline_at: datetime | None = None,
 ) -> RefreshResult:
+    """``deadline_at`` (the catch-up visit's absolute end) bounds the refresh:
+    its budget is what is left at the moment it starts, at most the default."""
     found, why = resolve(manifest)
     if found is None:
         return RefreshResult("skipped", "no_identity", why)
@@ -148,6 +150,11 @@ def refresh_project(
                 manifest_now=lambda: manifest_now(r.tenant_id, r.name),
             )  # fmt: skip
 
+        budget = float(DEFAULT_DEADLINE_SECONDS)
+        if deadline_at is not None:
+            budget = min(budget, (deadline_at - datetime.now(tz=UTC)).total_seconds())
+            if budget <= 0:
+                return RefreshResult("skipped", "deadline", "the visit had no time left")
         return refresh(
             canonical.ref,
             reason=reason,
@@ -156,9 +163,7 @@ def refresh_project(
             recheck=recheck_for(canonical, lambda: resolve(manifest)),
             dry_run=dry_run,
             due_at=due_at,
-            deadline_seconds=(
-                DEFAULT_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
-            ),
+            deadline_seconds=budget,
         )
 
 
@@ -168,6 +173,7 @@ def enabled_tenant_projects(
     manifests: Mapping[str, Any] | None = None,
     resolve: Callable[[Any], tuple[Canonical | None, str]] = resolve_canonical,
     env: dict[str, str] | None = None,
+    stop: Callable[[], bool] = lambda: False,
 ) -> tuple[list[Any], list[str]]:
     """The tenant's cohort projects, each with its canonical identity, and
     the cohort entries that name no project of this tenant."""
@@ -185,6 +191,8 @@ def enabled_tenant_projects(
     for m in manifests.values():
         if str(getattr(m, "tenant_id", "") or "") != tenant_id:
             continue
+        if stop():
+            break  # the visit's deadline covers discovery too
         canonical, _why = resolve(m)
         if canonical is not None and canonical.ref.project_id in wanted:
             found.append(Project(ref=canonical.ref, manifest=m, repo=canonical.repo))
@@ -193,21 +201,30 @@ def enabled_tenant_projects(
 
 
 def catch_up_tenant(tenant_id: str, *, env: dict[str, str] | None = None) -> str:
-    """One refresh-only catch-up visit for the tenant (K-2 task 2): the due
-    rule, oldest-due first, at most three projects and ten minutes. Writes
-    only for cohort projects, never calls a model, never raises."""
+    """One refresh-only catch-up visit for the tenant (K-2 task 2). One
+    deadline covers discovery, reads, probes, deferrals and refreshes. The
+    cohort and switch are re-read before every probe, deferral and refresh.
+    Writes only for cohort projects, never calls a model, never raises."""
     from minions.db.connection import tenant_scope
-    from minions.intelligence.catchup import Probe, Project, run_visit
+    from minions.intelligence.catchup import VISIT_SECONDS, Probe, Project, run_visit
+    from minions.intelligence.cohort import enabled
     from minions.intelligence.sources import live_source
     from minions.intelligence.store_factory import make_intelligence_store
 
+    deadline = datetime.now(tz=UTC) + timedelta(seconds=VISIT_SECONDS)
     try:
-        projects, missing = enabled_tenant_projects(tenant_id, env=env)
+        projects, missing = enabled_tenant_projects(
+            tenant_id, env=env, stop=lambda: datetime.now(tz=UTC) >= deadline
+        )
     except Exception as e:  # noqa: BLE001 - reported, never raised
         return f"knowledge refresh: the enabled projects could not be read ({type(e).__name__})"
     note = f"; {len(missing)} cohort entries name no project here" if missing else ""
     if not projects:
         return "knowledge refresh: no enabled project" + note
+
+    def eligible(p: Project) -> bool:
+        return enabled(p.ref.tenant_id, p.ref.project_id, env)[0]
+
     with tenant_scope(tenant_id):
         try:
             store: Any = make_intelligence_store()
@@ -222,13 +239,16 @@ def catch_up_tenant(tenant_id: str, *, env: dict[str, str] | None = None) -> str
             head, roster, direction = src.probe(fence)
             return Probe(head, roster, direction)
 
-        def refresh_for(p: Project, due: Any, seconds: float) -> RefreshResult:
+        def refresh_for(p: Project, due: Any, end: datetime) -> RefreshResult:
             return refresh_project(
                 p.manifest, reason="catch_up", dry_run=False, store=store,
-                due_at=due.due_at, deadline_seconds=seconds,
+                due_at=due.due_at, deadline_at=end,
             )  # fmt: skip
 
-        report = run_visit(projects, store=store, probe_for=probe_for, refresh_for=refresh_for)
+        report = run_visit(
+            projects, store=store, probe_for=probe_for, refresh_for=refresh_for,
+            eligible=eligible, deadline=deadline,
+        )  # fmt: skip
     return report.summary() + note
 
 

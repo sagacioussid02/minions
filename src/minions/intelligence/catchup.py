@@ -1,23 +1,34 @@
 """The knowledge catch-up visit (company-knowledge K-2, task 2).
 
 A refresh-only ``proposal_check`` visit (payload ``{"knowledge_refresh":
-true}``) refreshes the tenant's enabled projects that are due, oldest-due
-first: at most :data:`PER_VISIT` of them and :data:`VISIT_SECONDS` in total.
+true}``) refreshes the tenant's enabled projects that are due: at most
+:data:`PER_VISIT` of them, inside one :data:`VISIT_SECONDS` deadline that
+covers discovery, reads, probes, deferrals and refreshes.
 
-Due rule, from cheap reads only (one ``ls-remote``, the stored roster and
-direction revisions, the receipts; never a clone):
+A visit works in this order, and re-checks the cohort and switch before
+every probe, deferral and refresh (a project turned off mid-visit gets no
+further read or receipt):
 
-* no current baseline;
-* the remote default head differs from the current baseline's SHA;
-* the roster hash or direction revision differs from the last success's;
-* the last ``written`` or ``unchanged`` receipt is older than 24 hours;
-* the last attempt failed and its backoff (1, 2, 4, 8, then 24 hours) passed.
-  While a failed project backs off it is not due at all.
+1. **Local state** (no network): the current pointer, its exact baseline
+   (scope and SHA checked), the success receipt that made or confirmed that
+   baseline, failures since it, and the earliest unresolved due time.
+2. **Local due rule**: no baseline; a current that cannot be verified; no
+   success receipt for the current baseline; that success is 24 hours old;
+   or a failure's backoff (1, 2, 4, 8, then 24 hours) has passed. While a
+   project backs off it is not probed, refreshed or deferred.
+3. **Probes** (one ``ls-remote`` and the roster and direction revisions; no
+   clone) only for projects not already due, at most :data:`MAX_PROBES` and
+   a third of the visit, starting at an offset that rotates every tick, so a
+   large cohort is observed across ticks and refresh time stays reserved.
+4. **Deferrals first, then refreshes**: due projects past the per-visit cap
+   get a ``skipped/deferred`` receipt with their owed due time; then the
+   oldest-due (never refreshed first, then the oldest success) are refreshed
+   with the visit's absolute deadline.
 
-A due project that this visit has no room for gets a ``skipped/deferred``
-receipt carrying its due time, so its delay is measured: a later attempt keeps
-the earliest due time, and any receipt that starts more than one tick after it
-is marked ``overdue``. Nothing here makes a model call or raises.
+A project's owed due time is the earliest ``due_at`` on any receipt since its
+last success, so failures and deferrals never reset how late it is, and a
+receipt that starts more than one tick after it is marked ``overdue``.
+Nothing here makes a model call or raises.
 """
 
 from __future__ import annotations
@@ -25,12 +36,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from minions.intelligence.model import RefreshReceipt
 from minions.intelligence.refresh import (
     CATCH_UP_TICK,
-    DEFAULT_DEADLINE_SECONDS,
     Fence,
     Fenced,
     RefreshResult,
@@ -41,6 +51,9 @@ from minions.startup.identity import ProjectRef
 PER_VISIT = 3
 VISIT_SECONDS = 600.0
 PROBE_SECONDS = 30.0
+MAX_PROBES = 12
+#: Probes may use at most this share of the visit; the rest is for refreshes.
+PROBE_SHARE = 1 / 3
 #: A refresh is not started with less time than this left in the visit.
 MIN_REFRESH_SECONDS = 30.0
 DAILY = timedelta(hours=24)
@@ -53,6 +66,10 @@ BACKOFF = (
 )
 SUCCESS = ("written", "unchanged")
 DEFERRED = "deferred"
+#: Skips that are attempts which failed to reach the source, so they back off.
+RETRIABLE_SKIPS = frozenset({"no_access", "no_identity"})
+BackingOff = Literal["backing_off"]
+BACKING_OFF: BackingOff = "backing_off"
 
 
 @dataclass(frozen=True)
@@ -74,19 +91,37 @@ class Project:
 
 
 @dataclass(frozen=True)
+class Local:
+    """A project's state from the store alone (no network)."""
+
+    project: Project
+    has_current: bool
+    current_sha: str | None
+    verified: bool
+    success: RefreshReceipt | None
+    failures: int
+    retry_at: datetime | None
+    owed: datetime | None
+
+
+@dataclass(frozen=True)
 class Due:
     project: Project
     due_at: datetime
     reasons: tuple[str, ...]
     last_success: datetime | None
     overdue: bool
+    failures: int = 0
 
 
 @dataclass
 class VisitReport:
+    read: int = 0
+    unread: int = 0
+    disabled: int = 0
     probed: int = 0
-    due: int = 0
     unprobed: int = 0
+    due: int = 0
     backing_off: int = 0
     results: list[tuple[str, RefreshResult]] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
@@ -99,13 +134,17 @@ class VisitReport:
             counts[r.outcome] = counts.get(r.outcome, 0) + 1
         done = ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"
         line = (
-            f"knowledge refresh: {self.due} due of {self.probed} probed; refreshed: {done}; "
-            f"deferred {len(self.deferred)}; overdue {self.overdue}"
+            f"knowledge refresh: {self.due} due of {self.read} read, {self.probed} probed; "
+            f"refreshed: {done}; deferred {len(self.deferred)}; overdue {self.overdue}"
         )
-        if self.backing_off:
-            line += f"; backing off {self.backing_off}"
-        if self.unprobed:
-            line += f"; not probed (no time left) {self.unprobed}"
+        for label, n in (
+            ("backing off", self.backing_off),
+            ("turned off", self.disabled),
+            ("not probed this visit", self.unprobed),
+            ("not read (no time left)", self.unread),
+        ):
+            if n:
+                line += f"; {label} {n}"
         if self.problems:
             line += "; " + "; ".join(self.problems[:3])
         return line
@@ -120,73 +159,117 @@ def backoff_after(failures: int) -> timedelta:
     return BACKOFF[min(max(failures, 1), len(BACKOFF)) - 1]
 
 
-def due_state(
-    project: Project,
-    receipts: Sequence[RefreshReceipt],
-    current_sha: str | None,
-    has_current: bool,
-    probe: Probe,
-    now: datetime,
-) -> Due | None:
-    """Whether the project is due now, with why and since when; None when
-    it is not due (including while a failed project backs off)."""
-    ordered = sorted(receipts, key=lambda r: (r.started_at, r.epoch))
-    final = [r for r in ordered if r.outcome != "in_flight"]
-    successes = [r for r in final if r.outcome in SUCCESS]
-    last_success = successes[-1] if successes else None
-    after_success = [r for r in final if last_success is None or r.epoch > last_success.epoch]
-    failures = [r for r in after_success if r.outcome == "failed"]
-    attempts = [r for r in after_success if r.reason_code != DEFERRED]
-    last_attempt = attempts[-1] if attempts else None
+def _is_failure(r: RefreshReceipt) -> bool:
+    return r.outcome == "failed" or (r.outcome == "skipped" and r.reason_code in RETRIABLE_SKIPS)
 
+
+def _skip_only(r: RefreshReceipt) -> bool:
+    """A legitimate skip (turned off, enrolled, in flight, deferred) or a
+    superseded attempt: not a failure, and not a success either."""
+    return r.outcome in ("skipped", "superseded") and not _is_failure(r)
+
+
+def local_state(project: Project, store: Any) -> Local:
+    """Read a project's state from the store: the current pointer, the exact
+    baseline it names, the success that made or confirmed it, and what is
+    owed since. A current that does not check out is reported unverified."""
+    ref = project.ref
+    receipts = sorted(
+        store.refresh_receipts(ref.tenant_id, ref.project_id, ref.generation),
+        key=lambda r: (r.epoch, r.started_at),
+    )
+    current = store.current(ref.tenant_id, ref.project_id, ref.generation)
+    sha: str | None = None
+    verified = False
+    success: RefreshReceipt | None = None
+    if current is not None:
+        found = store.get_version(current.baseline_id)
+        baseline = found[0] if found else None
+        if (
+            baseline is not None
+            and baseline.id == current.baseline_id
+            and (baseline.tenant_id, baseline.project_id, baseline.generation)
+            == (ref.tenant_id, ref.project_id, ref.generation)
+            and baseline.repo_sha
+        ):
+            verified, sha = True, baseline.repo_sha
+            matches = [
+                r for r in receipts if r.outcome in SUCCESS and r.baseline_id == current.baseline_id
+            ]
+            success = matches[-1] if matches else None
+    since = [
+        r
+        for r in receipts
+        if r.outcome != "in_flight" and (success is None or r.epoch > success.epoch)
+    ]
+    attempts = [r for r in since if not _skip_only(r)]
+    failures = 0
+    for r in reversed(attempts):
+        if not _is_failure(r):
+            break
+        failures += 1
+    retry_at = _finished(attempts[-1]) + backoff_after(failures) if failures else None
+    owed = min((r.due_at for r in since if r.due_at is not None), default=None)
+    return Local(
+        project=project,
+        has_current=current is not None,
+        current_sha=sha,
+        verified=verified,
+        success=success,
+        failures=failures,
+        retry_at=retry_at,
+        owed=owed,
+    )
+
+
+def due_state(local: Local, probe: Probe | None, now: datetime) -> Due | BackingOff | None:
+    """Whether the project is due now, why and since when. ``probe`` is None
+    for the local rule alone; a backing-off project is never due."""
+    if local.retry_at is not None and now < local.retry_at:
+        return BACKING_OFF
     natural: list[tuple[str, datetime]] = []
-    if last_attempt is not None and last_attempt.outcome == "failed":
-        until = _finished(last_attempt) + backoff_after(len(failures))
-        if now < until:
-            return None  # backing off: never holds the front of the queue
-        natural.append(("retry", until))
-    if not has_current:
+    if local.retry_at is not None:
+        natural.append(("retry", local.retry_at))
+    if not local.has_current:
         natural.append(("no_baseline", now))
+    elif not local.verified:
+        natural.append(("current_unverified", now))
+    elif local.success is None:
+        natural.append(("no_success_receipt", now))
     else:
-        if probe.head is None:
-            natural.append(("head_unknown", now))
-        elif probe.head != current_sha:
-            natural.append(("head_moved", now))
-        if last_success is not None:
-            if probe.roster_hash != last_success.roster_hash:
+        if _finished(local.success) + DAILY <= now:
+            natural.append(("daily", _finished(local.success) + DAILY))
+        if probe is not None:
+            if probe.head is None:
+                natural.append(("head_unknown", now))
+            elif probe.head != local.current_sha:
+                natural.append(("head_moved", now))
+            if probe.roster_hash != local.success.roster_hash:
                 natural.append(("roster_changed", now))
-            if probe.direction_revision != last_success.direction_revision:
+            if probe.direction_revision != local.success.direction_revision:
                 natural.append(("direction_changed", now))
-    if last_success is None:
-        if has_current and not natural:
-            natural.append(("no_success_receipt", now))
-    elif _finished(last_success) + DAILY <= now:
-        natural.append(("daily", _finished(last_success) + DAILY))
     if not natural:
         return None
-    # A deferral since the last real attempt carries its (earlier) due time.
-    since = last_attempt.epoch if last_attempt is not None else 0
-    carried = [
-        r.due_at
-        for r in after_success
-        if r.reason_code == DEFERRED and r.epoch > since and r.due_at is not None
-    ]
-    due_at = min([t for _, t in natural] + carried)
+    due_at = min([t for _, t in natural] + ([local.owed] if local.owed else []))
     return Due(
-        project=project,
+        project=local.project,
         due_at=due_at,
         reasons=tuple(code for code, _ in natural),
-        last_success=_finished(last_success) if last_success is not None else None,
+        last_success=_finished(local.success) if local.success is not None else None,
         overdue=now - due_at > CATCH_UP_TICK,
+        failures=local.failures,
     )
 
 
 def oldest_due_first(dues: Sequence[Due]) -> list[Due]:
-    """Never refreshed first, then the oldest last success."""
+    """Never refreshed first, then the oldest last success; a project that
+    is retrying after a failure goes behind every other due project, so a
+    failing project never holds the front of the queue."""
     floor = datetime.min.replace(tzinfo=UTC)
     return sorted(
         dues,
         key=lambda d: (
+            d.failures > 0,
             d.last_success is not None,
             d.last_success or floor,
             d.due_at,
@@ -195,12 +278,31 @@ def oldest_due_first(dues: Sequence[Due]) -> list[Due]:
     )
 
 
+def probe_order(
+    pool: Sequence[Local], everyone: Sequence[str], at: datetime, limit: int
+) -> list[Local]:
+    """Up to ``limit`` projects to probe. The walk starts at an offset into
+    the tenant's whole enabled list (stable ids, not just this visit's pool)
+    that moves by ``limit`` every tick, and takes pool members from there, so
+    every position is covered at least once per ``ceil(len / limit)`` ticks
+    without a stored cursor, however the pool changes between visits."""
+    ids = sorted(set(everyone))
+    if not pool or not ids:
+        return []
+    by_id = {x.project.ref.project_id: x for x in pool}
+    tick = int(at.timestamp() // CATCH_UP_TICK.total_seconds())
+    start = (tick * limit) % len(ids)
+    walk = ids[start:] + ids[:start]
+    return [by_id[i] for i in walk if i in by_id][:limit]
+
+
 def _defer(store: Any, due: Due, now: datetime) -> bool:
-    """Record that a due project waited (its due time and overdue flag)."""
+    """Record that a due project waited, with its owed due time."""
     ref = due.project.ref
     claim = store.claim_refresh(
         tenant_id=ref.tenant_id, project_id=ref.project_id, generation=ref.generation,
-        reason="catch_up", lease_seconds=60, now=now, due_at=due.due_at, overdue=due.overdue,
+        reason="catch_up", lease_seconds=60, now=now, due_at=due.due_at,
+        overdue=now - due.due_at > CATCH_UP_TICK,
     )  # fmt: skip
     if claim is None:
         return False  # another refresh holds it: that attempt is the record
@@ -216,89 +318,133 @@ def run_visit(
     *,
     store: Any,
     probe_for: Callable[[Project, Fence], Probe],
-    refresh_for: Callable[[Project, Due, float], RefreshResult],
+    refresh_for: Callable[[Project, Due, datetime], RefreshResult],
+    eligible: Callable[[Project], bool],
     now: Callable[[], datetime] = lambda: datetime.now(tz=UTC),
+    deadline: datetime | None = None,
     per_visit: int = PER_VISIT,
-    visit_seconds: float = VISIT_SECONDS,
+    max_probes: int = MAX_PROBES,
 ) -> VisitReport:
-    """One catch-up visit over one tenant's enabled projects. Never raises."""
+    """One catch-up visit over one tenant's enabled projects. Never raises.
+
+    ``deadline`` is the visit's absolute end (the caller starts it before
+    discovery); ``eligible`` re-reads the cohort and switch each time."""
     report = VisitReport()
     start = now()
-    deadline = start + timedelta(seconds=visit_seconds)
+    end = deadline or start + timedelta(seconds=VISIT_SECONDS)
+
+    def left() -> float:
+        return (end - now()).total_seconds()
+
+    # ---- 1-2. local state and the local due rule ----------------------------------
     dues: list[Due] = []
+    pool: list[Local] = []
     for i, p in enumerate(projects):
-        if (deadline - now()).total_seconds() < MIN_REFRESH_SECONDS:
-            report.unprobed = len(projects) - i
+        if left() <= 0:
+            report.unread = len(projects) - i
             break
+        if not eligible(p):
+            report.disabled += 1
+            continue
+        try:
+            local = local_state(p, store)
+        except Exception as e:  # noqa: BLE001 - an unreadable store is reported
+            report.problems.append(safe_message(f"store: {type(e).__name__}: {e}"))
+            continue
+        report.read += 1
+        state = due_state(local, None, now())
+        if state == BACKING_OFF:
+            report.backing_off += 1
+        elif isinstance(state, Due):
+            dues.append(state)
+        else:
+            pool.append(local)
+
+    # ---- 3. probes, rotated, inside their share of the visit -----------------------
+    share = max(0.0, (end - start).total_seconds()) * PROBE_SHARE
+    probe_end = start + timedelta(seconds=share)
+    # Each probe is capped at PROBE_SECONDS, so this many always fit; the
+    # rotation moves by the same count, so the whole pool is covered in turn.
+    limit = max(1, min(max_probes, int(share // PROBE_SECONDS)))
+    chosen = probe_order(pool, [p.ref.project_id for p in projects], start, limit)
+    report.unprobed = len(pool) - len(chosen)
+    for i, local in enumerate(chosen):
+        if (probe_end - now()).total_seconds() <= 0 or left() < MIN_REFRESH_SECONDS:
+            report.unprobed += len(chosen) - i
+            break
+        if not eligible(local.project):
+            report.disabled += 1
+            continue
         fence = Fence(
-            deadline=min(deadline, now() + timedelta(seconds=PROBE_SECONDS)),
+            deadline=min(probe_end, now() + timedelta(seconds=PROBE_SECONDS)),
             now=now,
             holds=lambda: True,
         )
         try:
-            probe = probe_for(p, fence)
+            probe = probe_for(local.project, fence)
         except Fenced:
-            probe = Probe(None, None, None)
+            report.unprobed += 1
+            continue
         except Exception as e:  # noqa: BLE001 - an unreadable probe is unknown
             report.problems.append(safe_message(f"probe: {type(e).__name__}: {e}"))
             probe = Probe(None, None, None)
         report.probed += 1
-        ref = p.ref
-        try:
-            receipts = store.refresh_receipts(ref.tenant_id, ref.project_id, ref.generation)
-            current = store.current(ref.tenant_id, ref.project_id, ref.generation)
-        except Exception as e:  # noqa: BLE001 - an unreadable store is reported
-            report.problems.append(safe_message(f"store: {type(e).__name__}: {e}"))
-            continue
-        sha = getattr(current, "repo_sha", None) if current is not None else None
-        due = due_state(p, receipts, sha, current is not None, probe, now())
-        if due is None:
-            if _backing_off(receipts, now()):
-                report.backing_off += 1
-            continue
-        dues.append(due)
+        state = due_state(local, probe, now())
+        if isinstance(state, Due):
+            dues.append(state)
     report.due = len(dues)
+
+    # ---- 4. deferrals first (durable delay), then refreshes ------------------------
     queue = oldest_due_first(dues)
-    taken = 0
-    for due in queue:
-        left = (deadline - now()).total_seconds()
-        if taken >= per_visit or left < MIN_REFRESH_SECONDS:
-            try:
-                if _defer(store, due, now()):
-                    report.deferred.append(due.project.ref.project_id)
-                    report.overdue += int(due.overdue)
-            except Exception as e:  # noqa: BLE001 - reported, never raised
-                report.problems.append(safe_message(f"defer: {type(e).__name__}: {e}"))
-            continue
-        taken += 1
+    selected, rest = queue[:per_visit], queue[per_visit:]
+
+    def defer(due: Due) -> None:
+        if left() <= 0:
+            return
+        if not eligible(due.project):
+            report.disabled += 1
+            return
         try:
-            result = refresh_for(due.project, due, min(float(DEFAULT_DEADLINE_SECONDS), left))
+            if _defer(store, due, now()):
+                report.deferred.append(due.project.ref.project_id)
+                report.overdue += int(now() - due.due_at > CATCH_UP_TICK)
+        except Exception as e:  # noqa: BLE001 - reported, never raised
+            report.problems.append(safe_message(f"defer: {type(e).__name__}: {e}"))
+
+    for due in rest:
+        defer(due)
+    for due in selected:
+        if left() < MIN_REFRESH_SECONDS:
+            defer(due)
+            continue
+        if not eligible(due.project):
+            report.disabled += 1
+            continue
+        report.overdue += int(now() - due.due_at > CATCH_UP_TICK)
+        try:
+            result = refresh_for(due.project, due, end)
         except Exception as e:  # noqa: BLE001 - one project's failure is its own
             result = RefreshResult("failed", "internal", safe_message(f"{type(e).__name__}: {e}"))
         report.results.append((due.project.ref.project_id, result))
-        report.overdue += int(due.overdue)
     return report
 
 
-def _backing_off(receipts: Sequence[RefreshReceipt], now: datetime) -> bool:
-    final = [r for r in receipts if r.outcome != "in_flight" and r.reason_code != DEFERRED]
-    if not final:
-        return False
-    last = max(final, key=lambda r: (r.started_at, r.epoch))
-    return last.outcome == "failed"
-
-
 __all__ = [
+    "BACKING_OFF",
     "BACKOFF",
     "DAILY",
+    "MAX_PROBES",
     "PER_VISIT",
     "VISIT_SECONDS",
     "Due",
+    "Local",
     "Probe",
     "Project",
     "VisitReport",
     "backoff_after",
     "due_state",
+    "local_state",
     "oldest_due_first",
+    "probe_order",
     "run_visit",
 ]
