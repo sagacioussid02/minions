@@ -44,6 +44,22 @@ Override or reopen are separate typed actions with new revision and validity
 checks; no automatic approval. Preserve original text and history. Recheck
 current authority at consuming effect boundary, not merely command acceptance.
 
+A2a defines the typed episode/acceptance contract in `questions.answer_episode`.
+It uses a locked in-memory reference store only for tests; no live fallback or
+entrypoint. A2b must place authority resolution, persisted binding, exact CAS and
+append + question-row update in one PostgreSQL transaction; clients cannot supply
+an Authority snapshot, and older writers must not overwrite a bound revision.
+A2c wires the actual shared command and proves the current authorized target and
+fresh-question deduplication. The first supported typed choice is unqualified
+planning release (`release_now`) with no free text. Text may be conditional; it
+is recorded as `answer`, not authorization. A subsequent context turn or
+clarification invalidates any prior candidate authorization for future effects;
+only a new explicit answer/reply can be considered. Historical accepted and
+applied receipts remain independent, and the consumer still rechecks the latest
+revision and authorization epoch before actual work. A clarification may be
+asked only when two follow-up slots remain, leaving a slot for the owner's reply.
+No cap/reset, target proof or completed effect is inferred from the episode.
+
 An episode has an immutable root question id and current answer revision, a
 counter for **two total follow-up turns** after the original answer (owner context
 or crew clarification), and a separate max-one crew clarification counter. A
