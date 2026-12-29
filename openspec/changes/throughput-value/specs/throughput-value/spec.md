@@ -36,12 +36,16 @@ A stage SHALL be released only with an authoritative successful deployed-build r
 - **WHEN** a deploy record names an unmerged sibling PR, or a PR with the same number on another repo
 - **THEN** it does not join the order's release
 
-### Requirement: An order with no release completes on its exact merge
-Release SHALL apply only to an order whose project deploys the change. An order whose release is not applicable SHALL earn verified completion from its exact merge, reported apart from release-required orders and never as unknown.
+### Requirement: An order with no release completes on its exact merge and its acceptance
+Release SHALL apply only to an order whose project deploys the change. An order whose release is not applicable SHALL earn verified completion from an evidence-backed non-deployment finding, its exact merge and its applicable behavioural acceptance (for an approved docs-only order, its approved docs criteria), reported apart from release-required orders. A missing evidence contract or an unreadable deploy configuration SHALL read `unknown`, never not-applicable.
 
 #### Scenario: An order with no release
-- **WHEN** a library or docs order merges on a project whose release is not applicable
-- **THEN** it is a verified completion from its exact merge, reported apart from release-required orders and never as unknown
+- **WHEN** a library order merges on a project whose non-deployment is backed by evidence and its acceptance checks pass
+- **THEN** it is a verified completion, reported apart from release-required orders
+
+#### Scenario: Deploy configuration unreadable
+- **WHEN** the project's deploy configuration cannot be read
+- **THEN** the order's release reads `unknown`, not not-applicable, and earns no verified completion from its merge alone
 
 ### Requirement: Stage times come only from authoritative sources
 A stage time SHALL come from an authoritative source timestamp. A time the system only observed SHALL be labelled as observed and SHALL NOT be used as an event time. Events SHALL be read by structured kind, status and reference, never by parsing free text. A repeated observation of the same event SHALL write one receipt, and a new status or retry SHALL write a new one.
@@ -258,3 +262,87 @@ The email SHALL lead with one sentence on what was attempted, why it cannot go o
 #### Scenario: A genuine failure
 - **WHEN** a merged change's verified release health check fails and a rollback decision is needed
 - **THEN** one email is sent that reads in under 15 seconds and ends with the single action
+
+### Requirement: Merged, verified and released are three separate clocks
+An order's merge, its verified delivery and its production release SHALL be recorded and reported separately. A sprint SHALL close on schedule on what is merged and verified at its cutoff, and pending verification SHALL be carried over, never counted as a pass or a crew failure.
+
+#### Scenario: Verification still pending at close
+- **WHEN** a sprint's cutoff arrives with a merged order whose verification is still queued
+- **THEN** the sprint closes on schedule, the order is carried over as pending verification, and the frozen floor counts only verified units
+
+#### Scenario: Verification lands after close
+- **WHEN** that order is verified after its origin sprint closed
+- **THEN** fulfilment is appended to the origin sprint exactly once, its frozen verdict is not rewritten and the next sprint gets no credit
+
+### Requirement: Unfinished verification escalates once after three scheduled windows
+An item still unverified after three subsequent elapsed scheduled sprint windows, counted on the cadence pinned at admission, SHALL produce exactly one owner decision (re-verify now, keep waiting with a reason, propose a rollback, or accept and promote) and SHALL take no automatic action.
+
+#### Scenario: A 1-hour project
+- **WHEN** an item on a project with a 1-hour cadence stays unverified for three scheduled windows
+- **THEN** one owner decision is created after about three hours, not after three worker sweeps
+
+#### Scenario: A failed check
+- **WHEN** a required verification stage fails
+- **THEN** one scoped follow-up is tracked at once and the item does not wait for the threshold
+
+### Requirement: Delivery is proven by a pinned evidence contract for one artifact
+Verified delivery SHALL require every stage in the verification subset (test deploy and required QA) of the owner-confirmed, version-pinned evidence contract to succeed for the same artifact; the production-release subset SHALL be judged separately and SHALL NOT be required for verified delivery. A missing or ambiguous contract SHALL read `unknown`, and a plan-only job, an unrelated workflow or a mutable artifact SHALL prove nothing.
+
+#### Scenario: qxplore's partial deploy
+- **WHEN** the plan and test apply succeed but a required build fails and the later stages are skipped
+- **THEN** the test stage has a failed receipt, one follow-up is opened, production reads skipped rather than waiting on a gate, and no delivered or production credit is given
+
+#### Scenario: A rerun of another artifact
+- **WHEN** a rerun succeeds for a different artifact than the merge
+- **THEN** it does not verify the order
+
+### Requirement: The crew approves only an owner-confirmed test environment
+The crew SHALL approve a deployment only for an owner-confirmed test environment, for the exact run, attempt and artifact, after a fresh permission check. Production and ambiguous gates SHALL remain the owner's, with one waiting action and at most one reminder per release candidate.
+
+#### Scenario: A production gate
+- **WHEN** a verified candidate waits on the production environment's approval
+- **THEN** the crew does not approve it and the owner gets one action and at most one reminder
+
+#### Scenario: Accept and promote
+- **WHEN** the owner explicitly accepts and promotes an unverified candidate
+- **THEN** it is shown as waived, earns no QA or floor credit and no GitHub gate is bypassed
+
+#### Scenario: Test verified, production held
+- **WHEN** the verification subset succeeds for the merged artifact and the production gate waits indefinitely
+- **THEN** the order earns verified delivery credit and its release stays pending
+
+### Requirement: The threshold clock is pinned and paused only by the owner
+The 3-sprint threshold SHALL count only elapsed eligible scheduled windows of the cadence and boundaries pinned at admission. An explicit owner pause SHALL suspend accrual and preserve the windows already accrued; an outage or backlog SHALL NOT. A missing or invalid cadence SHALL make the threshold unknown.
+
+#### Scenario: Pause after two windows
+- **WHEN** an item accrues two windows, the owner pauses the project for longer than three windows and then resumes it
+- **THEN** one remaining window is due after resume, on the originally pinned cadence, and no duplicate notice is sent
+
+#### Scenario: Scheduler outage
+- **WHEN** the scheduler is down for three scheduled windows
+- **THEN** those windows still count toward the threshold
+
+### Requirement: One release candidate, one active incident per stage
+A release candidate SHALL be pinned to canonical tenant, project, generation, repo, exact merge, contract revision, intended environment and artifact, and SHALL map each order it covers explicitly. There SHALL be at most one active incident per candidate and stage; a retry or recovery SHALL append evidence to it.
+
+#### Scenario: Two failed attempts of one stage
+- **WHEN** the same required stage fails twice for one candidate
+- **THEN** there is one incident with both attempts, and no second owner decision or email
+
+#### Scenario: Inaccessible run
+- **WHEN** a required stage's run cannot be read because access is denied
+- **THEN** the stage is `unknown`, not `failed` or `missing`
+
+### Requirement: A direct-to-prod release needs production proof
+For a direct-to-prod project, release and verification SHALL require an owner-confirmed direct-prod contract and production deployment of the exact artifact with smoke and health evidence. A failed or unknown health result SHALL earn no credit.
+
+#### Scenario: Direct-prod merge, failed smoke
+- **WHEN** a direct-prod merge deploys but its smoke check fails
+- **THEN** no release or verification credit is given and one scoped fix-forward or revert proposal is opened
+
+### Requirement: Test-gate approval needs its own permission
+Merge consent alone SHALL NOT authorize approving a deployment. The crew SHALL approve a test gate only with a separately scoped, current test-gate permission for the exact environment, rechecked at the moment of approval against the current run, attempt, artifact and pending state.
+
+#### Scenario: Permission revoked between check and approval
+- **WHEN** the test-gate permission is revoked after the crew checked it and before it approves
+- **THEN** nothing is approved and the gate is left for the owner

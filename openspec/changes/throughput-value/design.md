@@ -57,11 +57,16 @@ The provider's deploy time is the release time. The time we observed it and
 the time health was verified are kept separately and never substituted.
 
 Release applies only to an order whose project deploys the change. An order
-whose release is explicitly `not_applicable` (a CLI, a library, docs, a
-project with `deploy_target: none`) earns verified completion from its exact
-merge alone. An order that requires release needs the deployment proof above.
-The read reports both kinds separately, and `not_applicable` is never mixed
-with `unknown`.
+whose non-deployment is backed by evidence (a CLI, a library, docs, a
+project with `deploy_target: none`, confirmed in its pinned evidence
+contract) earns verified completion from its exact merge plus its applicable
+behavioural acceptance (for an approved docs-only order, its approved docs
+criteria). A deployable order earns verified delivery from the contract's
+verification subset (test deploy and required QA, T-6); production release
+is measured separately with the deployment proof above. A missing contract or
+an unreadable deploy configuration is `unknown`, never `not_applicable`. The
+read reports these separately, and `not_applicable` is never mixed with
+`unknown`.
 
 ### Chronology
 
@@ -304,6 +309,200 @@ repository settings, rotating secrets, inviting people, anything outside the
 repository's tree). A match is `owner_action_required`. The list only grows by
 spec revision. Nothing in the list is ever done automatically.
 
+## T-6. Release chain: delivery, verification and release
+
+Owner refinement (Sidd, Dec 28) with Muse's structuring, and Dot's six
+invariants from the qxplore partial-deploy replay (run 52426359777: plan and
+test apply succeeded, the frontend build failed, the frontend and prod deploy
+were skipped). This section is spec only. It changes no gate, cap, consent,
+cadence, workflow or repository setting.
+
+### Three clocks
+
+An order passes three separate points, and each has its own clock:
+
+1. **Merged** (engineering done): the exact merge of the order's PR (T-1).
+2. **Verified delivery**: QA and DevOps proved the merged change works in the
+   owner-confirmed test environment, or, for a repo that does not deploy, the
+   exact merge plus the applicable behavioural evidence. No deployment is
+   invented for a repo that has none.
+3. **Released**: a successful, healthy production deploy of the same artifact
+   (T-1 Release).
+
+The sprint closes on schedule on what is merged and verified at its cutoff.
+Unfinished verification and a waiting owner gate never hold a sprint open. The
+on-time floor is frozen from the units actually verified at the cutoff.
+Pending verification is honest carry-over, not a pass and not a crew failure.
+A verified test delivery counts even if the owner never promotes it. A late
+verification appends fulfilment to its origin sprint exactly once. It never
+rewrites the origin sprint's frozen verdict and never credits the next sprint.
+Every read shows all three counts.
+
+### In QA & DevOps Check (verification)
+
+A named stage between merged and released.
+
+- An item enters at its merge and leaves the sprint's critical path. It waits
+  in a persistent, project-scoped queue owned by the QA and DevOps seats, one
+  row per release candidate (deduplicated), carrying its origin sprint,
+  decision and order. Credit stays with the origin sprint.
+- Overflow is a normal, visible state. The board shows, per project,
+  "in verification: N, oldest: X sprints". There is no nudge while an item ages
+  inside the threshold.
+- QA and DevOps capacity is shared: verification work takes its own bounded
+  claim and lease, oldest-ready first with project rotation, typed deferral
+  and backoff, and no lock held across a provider call or an owner wait. It
+  never starves engineers and changes no existing cap.
+- The read exposes queued, running and held counts and the oldest age.
+
+### The 3-sprint threshold
+
+The threshold governs **unfinished** verification only: queued, flaky, a test
+environment that is unavailable, or backlog.
+
+- The project's effective cadence is pinned when the item is admitted. The
+  threshold is three subsequent elapsed **scheduled** sprint windows, with an
+  explicit due timestamp (a 1-hour project reaches it after about 3 hours, not
+  after three worker sweeps or three close jobs). A restart or a cadence edit
+  does not reset it. A paused or missing cadence is shown as such; no cycles
+  are invented.
+- At the threshold there is exactly one owner decision with named options:
+  re-verify now (QA priority), keep waiting (with a reason and a new review
+  date), propose a rollback, or accept and promote on the owner's explicit
+  word. The threshold creates a decision, never an automatic action.
+- A **failed** check does not wait. It becomes tracked work at once (one
+  scoped follow-up), even when another job of the same run is green.
+- Waiting for production approval is the release track, not this stage, and
+  never counts toward the threshold.
+
+### Evidence contract
+
+What proves each stage is a versioned contract, not names that contain
+"deploy" or "test".
+
+- The collector proposes the exact workflow ids and paths, the trigger,
+  default branch and path filters, environment ids, the required jobs or
+  stages and their dependencies, the test procedure and required signals, and
+  the expected artifact identity. The owner confirms it, and the confirmed
+  version is pinned at merge. A change re-confirms only the affected stages.
+- A missing, disabled, inaccessible or ambiguous contract is `unknown`, never
+  not-applicable and never approved.
+- Skipped by path filter, skipped after an upstream failure, cancelled,
+  waiting for environment review, genuinely missing and provider unreachable
+  are distinct outcomes.
+- Every required stage must be for the same artifact: the merge SHA (or a
+  build proven to contain it), an immutable digest, the environment and its
+  configuration, with a successful deployment and real QA assertions. A
+  plan-only green job, an unrelated workflow's success, a plain 200 or a
+  mutable `latest` artifact proves nothing. Multiple workflows, rerun attempts,
+  manual dispatches and a concurrent or superseding merge never cross-pair.
+- Source and observed times are recorded separately, as in T-1.
+
+### Bounded reconciliation
+
+- Each stage has an expected-run window from the pinned contract (explicit,
+  owner-configurable; for example 30 minutes for an automatic trigger, none
+  for a manual gate). Past it, and only after a successful scoped
+  enumeration, the stage gets a typed `missing` or `failed` receipt and one
+  durable incident for that candidate and stage. A run that cannot be read
+  (denied, inaccessible or ambiguous) is `unknown`, never `missing`.
+- Reconciliation reads existing events plus a bounded backstop, deduplicated
+  by project, merge, contract, stage and attempt. No noisy dead jobs.
+- A real partial deploy failure is tracked work at once. A recovery appends a
+  new successful attempt; the earlier failed receipt and unaffected work stay.
+- Nothing here assumes permission to rerun, deploy or revert, or starts an
+  unbounded paid repair loop. Waiting for a manual approval is its own clock,
+  never a missing-run timeout.
+
+### Approval scope
+
+- The crew may approve only an owner-confirmed **test** environment, under the
+  project's current authorization, for the exact workflow run and attempt,
+  environment and artifact, with a fresh permission check and an idempotent,
+  audited action. It never changes GitHub protection or prevent-self-review
+  rules and never substitutes a token.
+- Production and any ambiguous gate stay owner-only: one waiting action and
+  at most one reminder per release candidate, never a repeated email.
+  Approving is not a successful deployment.
+- Accept-and-promote is the owner's explicit act on one exact candidate. It is
+  shown as unverified or waived, earns no QA or floor credit and never
+  bypasses a GitHub gate.
+- Stale QA (an expired contract TTL, or a changed artifact, required
+  configuration, dependency or target, or an unproven supersession) needs
+  renewed verification before promotion. A plain advance of main does not
+  invalidate an independently immutable tested artifact. Stale evidence is
+  never promoted automatically.
+
+### Direct-to-prod projects
+
+A project whose approved merge is also its release authorization publishes
+that in an owner-confirmed direct-prod contract, with current release-aware
+merge consent (or the owner merges). Discovery never broadens historic
+consent. There is no test safety net, so the full exact-head pre-merge checks
+apply, and released or verified still needs post-merge production deployment
+plus artifact smoke and health evidence. A failed smoke or deploy opens one
+scoped fix-forward or revert proposal through the existing approvals, never an
+automatic rollback. A revert receipt needs exact reversal proof, not a
+proposed or merged unrelated fix.
+
+### Amendments from Dot's review of #777
+
+**Pause.** Cadence and boundary ids are pinned at admission. Only elapsed
+eligible scheduled windows count, never worker or close visits. An explicit
+owner pause suspends accrual: accrued windows and remaining time are kept,
+pause and resume times are recorded, and the due time is recomputed from the
+remainder without a reset. A missing or invalid cadence makes the threshold
+unknown and invents no deadline. Resume uses the originally pinned cadence
+even if the owner edits it; only an explicit owner-rescheduled review date,
+after the one decision, changes the next review, and it never resets the
+incident. An outage or backlog is not a pause: scheduled windows keep
+elapsing. Failure evidence is still recorded at once during a pause, and no
+paid action or new approval happens while paused.
+
+**Verification subset versus release subset.** The evidence contract names
+which stages prove verified delivery (test deploy and required QA) and which
+prove production release. Verified delivery needs only the first subset; a
+test success with production held earns verification credit while release
+stays pending. A non-deploying order needs an evidence-backed non-deployment
+finding, its exact merge and its applicable behavioural acceptance; a missing
+contract or unreadable deploy configuration is `unknown`, never
+not-applicable (this replaces T-1's "exact merge alone"). Late evidence after
+a cutoff never changes a frozen verdict; a real rollback or regression later
+appends a separate current-state correction.
+
+**Candidate and incident identity.** A release candidate is pinned to
+canonical tenant, project, generation, repo, exact merge, contract revision,
+intended environment and artifact. One candidate may cover several orders,
+mapped explicitly, with per-order proof and no duplicated merge or credit. A
+wrong-repo PR number, a stale generation, one artifact over several merges,
+or a changed contract or artifact is a new version or attempt, never a
+cross-pair. A stage is `missing` only after a successful scoped enumeration
+and an elapsed expected window; inaccessible, denied or ambiguous is
+`unknown`. Receipts are per exact provider run, attempt, job and status. At
+most one incident is active per candidate and stage; retries and recovery
+append to it, and a new incident needs an authoritative resolution first.
+
+**Test-gate fence.** Project merge consent is not authority to approve a
+deployment. Approval needs a separately scoped test-gate permission for the
+exact environment and action, under the current grant, contract and
+generation, rechecked at the moment of approval against the current run,
+attempt, artifact and pending state, with a durable idempotent claim and
+receipt and no blind retry after an uncertain result. If the provider cannot
+target the exact run, the gate is the owner's. An owner waiver is a
+revisioned record for one exact candidate, stays unverified and is separate
+from production authorization. The existing post-deploy probes are
+founder-only and Vercel-shaped; T-6 reuses them only through tenant-safe,
+read-only adapters, and unsupported access reads `unknown`. T-6 stays
+independent of T-4/T-5 paid concurrency.
+
+### Sequence
+
+Spec first (this section), then read-only shadow receipts on the T-1b store
+and the existing deploy verification, close and notice machinery, then the
+verification queue, then the explicit test-gate action behind its own
+authorization and a canary. No new scheduler and no unrelated throughput
+change.
+
 ## Failure behavior
 
 - An unreadable source is `unknown`, never zero.
@@ -320,15 +519,19 @@ Acceptance measures improvement, not only the absence of dead jobs.
    wait, active time, retry wait, owner-held time, rework, owner touches,
    spend per verified unit (from the authoritative cost ledger) and exact
    merged and released outcomes, with every unknown counted.
-2. **Comparison.** Verified completion is an exact merge for an order whose
-   release is `not_applicable`, and a verified release for an order that
-   requires one; both are reported separately. Two consecutive new sprints after T-2, on the same repo with
-   comparable window, capacity, owner authorization and risk, run with no
-   manual recovery. They pass only with higher meaningful completion than the
-   baseline (verified merged and released orders, not PR count), no dead
-   execute job for held or owner-only work, and no repeated owner email for one
-   item. Without a comparable baseline the result is reported as unverified,
-   not as a pass.
+2. **Comparison.** The measure is **verified delivery**, judged by the same
+   frozen evidence contract and criteria on the baseline and on the new
+   sprints: evidence-backed non-deployment plus exact merge plus applicable
+   acceptance for a non-deploying order, and the contract's verification
+   subset for a deployable one. Merged, QA-verified and released are each
+   reported separately, with their unknowns; production promotions and PR
+   counts are not the measure, and no definition changes between cohorts.
+   Two consecutive new sprints after T-2, on the same repo with comparable
+   window, capacity, owner authorization and risk, run with no manual
+   recovery. They pass only with higher verified delivery than the baseline,
+   no dead execute job for held or owner-only work, and no repeated owner
+   email for one item. Without a comparable baseline the result is reported
+   as unverified, not as a pass.
 3. **Twin.** The twin a9cfe4c5 case produces zero emails, one HQ action listing
    both branches, zero paid calls and zero retries, while unrelated approved
    orders continue.
