@@ -149,7 +149,7 @@ def test_clarify_reply_consumes_two_total_turns_and_does_not_start_work(setup):
     assert s.read(b, a).version == 3
 
 
-def test_two_owner_contexts_cap_and_no_stranded_crew_clarification(setup):
+def test_last_slot_keeps_owner_answer_possible_and_no_stranded_crew_clarification(setup):
     s, b, a = setup
     s.accept(command(s, b, a), a, now=NOW)
     crew = authority(b, role="crew", can_clarify=True, principal_id="worker")
@@ -160,7 +160,12 @@ def test_two_owner_contexts_cap_and_no_stranded_crew_clarification(setup):
             crew,
             now=NOW,
         )
-    s.accept(command(s, b, a, kind="context", choice=None, text="2"), a, now=NOW)
+    with pytest.raises(AnswerRefusedError, match="last follow-up"):
+        s.accept(command(s, b, a, kind="context", choice=None, text="2"), a, now=NOW)
+    assert s.read(b, a).version == 2
+    assert s.read(b, a).current_choice is None
+    s.accept(command(s, b, a, choice="release_now", text=""), a, now=NOW)
+    assert s.read(b, a).current_choice == "release_now"
     assert s.read(b, a).at_cap
     assert not s.read(b, a).clarification_pending
 
@@ -265,8 +270,8 @@ def test_concurrent_last_slot_and_identical_replays(setup):
     s, b, a = setup
     s.accept(command(s, b, a), a, now=NOW)
     s.accept(command(s, b, a, kind="context", choice=None, text="first"), a, now=NOW)
-    c1 = command(s, b, a, kind="context", choice=None, text="second A")
-    c2 = command(s, b, a, kind="context", choice=None, text="second B")
+    c1 = command(s, b, a, choice="answer", text="second A")
+    c2 = command(s, b, a, choice="answer", text="second B")
     outcomes = race(s, [c1, c2], [a, a])
     assert sum(o is not None for o in outcomes) == 1
     assert s.read(b, a).followups == 2

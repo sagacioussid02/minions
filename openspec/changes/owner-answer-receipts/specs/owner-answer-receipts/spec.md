@@ -12,16 +12,22 @@ planning release grounds SHALL remain unchanged.
 - **AND** independently verified or drained predecessors still follow their own rules
 
 ### Requirement: Scoped revisioned answer and bounded clarification
-Decisions and Crew Room SHALL share one authorized, atomic, idempotent answer
-command keyed by exact question revision and canonical project scope. An episode
-SHALL allow at most two follow-up turns including at most one crew clarification;
-a fresh linked question SHALL require a still-blocked current work item after cap
-and be deduplicated. The original answer and historic effects SHALL remain immutable.
+Decisions and Crew Room SHALL share an authorized, atomic, idempotent answer
+command using exact question revision and canonical scope. The episode SHALL allow
+two follow-ups at most, with at most one crew clarification and an explicit owner
+answer/reply in the final slot. A fresh linked question SHALL be deduplicated and
+require a still-blocked current work item after cap. Answer and effect history
+SHALL remain immutable.
 
 #### Scenario: Rival tabs and follow-up cap
 - **WHEN** rival owner commands target the same revision or two concurrent follow-ups race for the last turn
 - **THEN** the same logical command returns its first receipt and only one competing mutation succeeds
 - **AND** no more than two follow-ups or one crew clarification are accepted
+
+#### Scenario: Context must not consume the final answer slot
+- **WHEN** the owner answers and adds one contextual follow-up
+- **THEN** a second context-only turn is refused without changing the revision
+- **AND** the last slot remains available for an explicit answer
 
 ### Requirement: Consumer-owned effect receipt
 Every applied answer effect SHALL be recorded by the code path that actually

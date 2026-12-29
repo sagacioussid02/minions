@@ -1,17 +1,20 @@
 # Tasks
 
-- [ ] A1: spec and narrow release-resolver regression fix; tests for exact yes,
+- [x] A1: spec and narrow release-resolver regression fix; tests for exact yes,
   conditional, wrong scope/decision/actor, conflicting, stale and nonregression
   for independent verified/drained paths, every legacy bare affirmative, and
   actionable scheduler blocker for a non-release answer. Claude/Muse independent review.
-- [ ] A2a: dark typed episode/command and acceptance-store contract, tested with
+- [x] A2a: dark typed episode/command and acceptance-store contract, tested with
   a locked in-memory reference implementation. Scope, revision CAS, replay and
   two-total/one-crew cap; no production fallback, migration or entrypoint.
-- [ ] A2b: persistent shared R-2 answer CAS + append-only acceptance ledger;
-  migration uses next available number after other program tracks. Trusted
-  binding and actor resolved/rechecked under row lock and RLS, update existing
-  question row and append acceptance atomically. Task/PR scope requires actual
-  T-2 epoch/revision. Do not invent bindings for legacy rows.
+- [ ] A2b1: dark persistent acceptance ledger and locked transaction; strict
+  RLS, immutable binding and acceptance rows, authority before replay/CAS,
+  bounded-chain integrity, final slot reserved for answer/reply. Test native
+  PostgreSQL races and refusal; coordinate migration number at merge gate.
+- [ ] A2b2: trusted canonical filing and real grant/actor/target resolver
+  rechecked under row lock/RLS; project existing question row and append
+  acceptance atomically, fence legacy writers and readers. Task/PR scope
+  requires actual T-2 epoch/revision. Do not invent bindings for legacy rows.
 - [ ] A2c: wire the actual authorized shared answer/clarification command and
   linked fresh-question lineage; scoped next answer path for conditional text;
   clear stale approval only on authorized revision. No new display or effect
@@ -35,7 +38,7 @@
 - Two tabs/reconnect/retry, differing idempotency token same command: one accepted
   revision and same receipt; conflicting token/answer, withdrawn or wrong scope
   refuse; late override does not inherit previous effect/protection.
-- Owner follow-up x2, third refused; crew clarification x1, second refused;
+- Owner follow-up x2 (final turn explicit answer/reply), third refused; crew clarification x1, second refused;
   concurrent cap attempts at most two, replay no quota; owner reply to clarification
   counts; one linked fresh question after cap only if still blocked; no loops.
 - Answer accepted but not consumed, failed/silent worker, uncertain effect, stale
