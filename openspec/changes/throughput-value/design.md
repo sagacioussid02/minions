@@ -57,11 +57,16 @@ The provider's deploy time is the release time. The time we observed it and
 the time health was verified are kept separately and never substituted.
 
 Release applies only to an order whose project deploys the change. An order
-whose release is explicitly `not_applicable` (a CLI, a library, docs, a
-project with `deploy_target: none`) earns verified completion from its exact
-merge alone. An order that requires release needs the deployment proof above.
-The read reports both kinds separately, and `not_applicable` is never mixed
-with `unknown`.
+whose non-deployment is backed by evidence (a CLI, a library, docs, a
+project with `deploy_target: none`, confirmed in its pinned evidence
+contract) earns verified completion from its exact merge plus its applicable
+behavioural acceptance (for an approved docs-only order, its approved docs
+criteria). A deployable order earns verified delivery from the contract's
+verification subset (test deploy and required QA, T-6); production release
+is measured separately with the deployment proof above. A missing contract or
+an unreadable deploy configuration is `unknown`, never `not_applicable`. The
+read reports these separately, and `not_applicable` is never mixed with
+`unknown`.
 
 ### Chronology
 
@@ -397,8 +402,10 @@ What proves each stage is a versioned contract, not names that contain
 
 - Each stage has an expected-run window from the pinned contract (explicit,
   owner-configurable; for example 30 minutes for an automatic trigger, none
-  for a manual gate). Past it, the stage gets a typed `missing` or `failed`
-  receipt and one durable incident or follow-up for that exact stage.
+  for a manual gate). Past it, and only after a successful scoped
+  enumeration, the stage gets a typed `missing` or `failed` receipt and one
+  durable incident for that candidate and stage. A run that cannot be read
+  (denied, inaccessible or ambiguous) is `unknown`, never `missing`.
 - Reconciliation reads existing events plus a bounded backstop, deduplicated
   by project, merge, contract, stage and attempt. No noisy dead jobs.
 - A real partial deploy failure is tracked work at once. A recovery appends a
@@ -512,15 +519,19 @@ Acceptance measures improvement, not only the absence of dead jobs.
    wait, active time, retry wait, owner-held time, rework, owner touches,
    spend per verified unit (from the authoritative cost ledger) and exact
    merged and released outcomes, with every unknown counted.
-2. **Comparison.** Verified completion is an exact merge for an order whose
-   release is `not_applicable`, and a verified release for an order that
-   requires one; both are reported separately. Two consecutive new sprints after T-2, on the same repo with
-   comparable window, capacity, owner authorization and risk, run with no
-   manual recovery. They pass only with higher meaningful completion than the
-   baseline (verified merged and released orders, not PR count), no dead
-   execute job for held or owner-only work, and no repeated owner email for one
-   item. Without a comparable baseline the result is reported as unverified,
-   not as a pass.
+2. **Comparison.** The measure is **verified delivery**, judged by the same
+   frozen evidence contract and criteria on the baseline and on the new
+   sprints: evidence-backed non-deployment plus exact merge plus applicable
+   acceptance for a non-deploying order, and the contract's verification
+   subset for a deployable one. Merged, QA-verified and released are each
+   reported separately, with their unknowns; production promotions and PR
+   counts are not the measure, and no definition changes between cohorts.
+   Two consecutive new sprints after T-2, on the same repo with comparable
+   window, capacity, owner authorization and risk, run with no manual
+   recovery. They pass only with higher verified delivery than the baseline,
+   no dead execute job for held or owner-only work, and no repeated owner
+   email for one item. Without a comparable baseline the result is reported
+   as unverified, not as a pass.
 3. **Twin.** The twin a9cfe4c5 case produces zero emails, one HQ action listing
    both branches, zero paid calls and zero retries, while unrelated approved
    orders continue.

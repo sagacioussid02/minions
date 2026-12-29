@@ -136,8 +136,19 @@ From Dot on #765 revision 2 (comment 8171121853):
 - a protected branch or a missing permission is one HQ action and no email;
   the email fixture is a verified release health failure needing a rollback
   decision;
-- a library or docs order on a project with no release is a verified
-  completion from its exact merge, reported apart and never as unknown;
+- a library or docs order whose non-deployment is backed by its pinned
+  evidence contract is a verified completion from its exact merge plus its
+  applicable acceptance, reported apart; an unreadable deploy configuration
+  is `unknown` and earns nothing from the merge alone;
+- a test-verified order with production held indefinitely earns verified
+  delivery while its release stays pending;
+- a direct-to-prod merge whose smoke check fails earns no release or
+  verification credit and opens one fix-forward or revert proposal;
+- an owner pause after two windows suspends the threshold, and on resume one
+  window remains; a scheduler outage still counts its windows; no duplicate
+  notice;
+- a required stage whose run cannot be read (denied or ambiguous) is
+  `unknown`, never `missing` after a timeout;
 - a retry with its own later claim keeps the chain valid;
 - an hour of backoff then 20 minutes in the queue is 1 hour `retry_wait` and
   20 minutes `waiting`; with no eligible or enqueue time the stretch is
