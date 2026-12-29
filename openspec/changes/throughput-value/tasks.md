@@ -18,7 +18,8 @@ be rebuilt against this revision.
   (new migration) and idempotent writes from the producers that already know
   each fact. No backfill. Low risk.
 - [ ] **3. Order identity, claim and typed states (T-2).** The frozen order
-  identity; one atomic active claim across execute, repair, corrective,
+  identity with an authorized purpose per attempt (initial open or a bounded
+  repair episode); one atomic active claim across execute, repair, corrective,
   preflight and failover paid paths; durable idempotent state receipts; the
   deterministic pre-model check; bounded retries (3 by default, 1h then 4h);
   `uncertain` reconciliation without a second charge; scoped hold matching;
@@ -111,3 +112,26 @@ From Dot on #765 and the owner on #751 (owner action):
   once and a later real occurrence gets a new identity;
 - a genuine failure sends one email that leads with the action and sends no
   second email for the same failure identity.
+
+From Dot on #765 revision 2 (comment 8171121853):
+
+- changes requested on an opened PR runs one repair episode under the
+  order's claim and never a second initial open; the same episode twice calls
+  the provider once; a moved head or an unreadable approval stops the repair;
+  an independent owner-merge hold is not cleared and earns no sprint credit;
+- an uncertain visit does not take an open PR on a same-named branch for
+  another attempt or head as its own; an unknowable result holds as
+  `machinery` with one operator alert, no new paid attempt, other orders run;
+- a twin owner-only order ends its order visit, and the same tenant job still
+  runs an unrelated order and reports both counts;
+- repair B's handoff revisited with a new run and a re-asked question stays
+  one HQ action; a recurrence after resolution is a new action;
+- a protected branch or a missing permission is one HQ action and no email;
+  the email fixture is a verified release health failure needing a rollback
+  decision;
+- a library or docs order on a project with no release is a verified
+  completion from its exact merge, reported apart and never as unknown;
+- a retry with its own later claim keeps the chain valid;
+- an hour of backoff then 20 minutes in the queue is 1 hour `retry_wait` and
+  20 minutes `waiting`; with no eligible or enqueue time the stretch is
+  `unknown`.

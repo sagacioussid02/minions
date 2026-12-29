@@ -36,6 +36,13 @@ A stage SHALL be released only with an authoritative successful deployed-build r
 - **WHEN** a deploy record names an unmerged sibling PR, or a PR with the same number on another repo
 - **THEN** it does not join the order's release
 
+### Requirement: An order with no release completes on its exact merge
+Release SHALL apply only to an order whose project deploys the change. An order whose release is not applicable SHALL earn verified completion from its exact merge, reported apart from release-required orders and never as unknown.
+
+#### Scenario: An order with no release
+- **WHEN** a library or docs order merges on a project whose release is not applicable
+- **THEN** it is a verified completion from its exact merge, reported apart from release-required orders and never as unknown
+
 ### Requirement: Stage times come only from authoritative sources
 A stage time SHALL come from an authoritative source timestamp. A time the system only observed SHALL be labelled as observed and SHALL NOT be used as an event time. Events SHALL be read by structured kind, status and reference, never by parsing free text. A repeated observation of the same event SHALL write one receipt, and a new status or retry SHALL write a new one.
 
@@ -48,11 +55,15 @@ A stage time SHALL come from an authoritative source timestamp. A time the syste
 - **THEN** the PR is not read as opened
 
 ### Requirement: Chronology is checked across the whole chain
-The read SHALL check approval, queue, claim, preflight, PR opened, review and CI, merge and deploy in order, and SHALL mark an impossible order invalid and leave it out of every statistic. Review and CI SHALL be taken for the merged head.
+The read SHALL check the causal edges among approval, queue, claim, preflight, PR opened, review and CI, merge and deploy, each within its own attempt and reviewed head, and SHALL mark a chain that breaks one invalid and leave it out of every statistic. An earlier attempt's events or a retry's second claim SHALL NOT make a chain invalid. Review and CI SHALL be taken for the merged head.
 
 #### Scenario: Merged before approval
 - **WHEN** a record says a PR merged before its plan was approved
 - **THEN** the chain is invalid
+
+#### Scenario: A retry with its own claim
+- **WHEN** an order's first attempt was claimed and failed, and a second attempt was claimed later and opened the PR
+- **THEN** the chain is valid, and each attempt's edges are checked on their own
 
 #### Scenario: A green check on a moved head
 - **WHEN** CI is green on a head pushed after the reviewed one
@@ -66,15 +77,26 @@ Each stage value SHALL be a measured duration, unknown, not applicable, censored
 - **THEN** its span is unknown and counted as such
 
 ### Requirement: Intervals are disjoint
-Time inside one chain SHALL be split into owner-held, attempt-failed, retry-wait, active, waiting and pending, in that precedence where intervals overlap, and the classes SHALL sum to the chain's measured span with no interval counted twice. A failed attempt's duration SHALL be kept apart from the wait before the next attempt, and SHALL NOT absorb repair or queued work. A wall-clock span SHALL NOT be reported as active model or build time.
+Time inside one chain SHALL be split into owner-held, attempt-failed, retry-wait, active, waiting and pending, in that precedence where intervals overlap, and the classes SHALL sum to the chain's measured span with no interval counted twice. A wall-clock span SHALL NOT be reported as active model or build time.
 
 #### Scenario: An owner hold during a retry
 - **WHEN** an order is held for the owner while a retry is also pending
 - **THEN** the overlapping time is counted once, as owner-held
 
+### Requirement: A failed attempt, its backoff and the queue are kept apart
+A failed attempt's duration SHALL be kept apart from the backoff before the next attempt became eligible, and the queue wait from eligibility to the next claim SHALL be waiting, not retry-wait. Where no source gives that boundary, the stretch SHALL be unknown.
+
 #### Scenario: A failure, then a backoff
 - **WHEN** an attempt fails after 10 minutes and the next attempt starts an hour later
 - **THEN** 10 minutes are attempt-failed and the hour is retry-wait
+
+#### Scenario: A backoff, then a queue
+- **WHEN** an attempt fails, becomes eligible again after an hour, and is claimed 20 minutes after that
+- **THEN** the hour is retry-wait and the 20 minutes are waiting
+
+#### Scenario: No boundary recorded
+- **WHEN** a failure and the next claim are known but no eligible or enqueue time is
+- **THEN** the stretch between them is unknown, not split
 
 ### Requirement: The stage read is scoped and read-only
 The read SHALL be tenant-scoped by default, apply the project filter to every relation, read one snapshot with an explicit as-of time, and change no lock, cadence, concurrency or cap. A cross-tenant aggregate SHALL be a separate operator-only command.
@@ -98,6 +120,28 @@ An order's identity SHALL be its canonical tenant, project, generation, repo, de
 - **WHEN** a stored claim is for an earlier generation of the project
 - **THEN** it does not hold the current order
 
+### Requirement: A repair of an opened PR is a bounded episode of the same order
+Each attempt SHALL carry an authorized purpose, initial open or repair, outside the order identity. A terminal PR opened SHALL prevent another initial open and SHALL NOT prevent a repair episode keyed to the order's exact PR, its reviewed head and the question or ruling, inside the approved scope.
+
+#### Scenario: Changes requested after the PR opened
+- **WHEN** an order's PR is open and its review asks for changes within the approved scope
+- **THEN** one repair episode runs on that PR under the order's claim, and no second initial open starts
+
+#### Scenario: The same repair episode twice
+- **WHEN** two visits try the same repair episode, or one restarts
+- **THEN** the provider is called once and the other ends duplicate
+
+### Requirement: A repair stays inside its episode
+A repair SHALL take the order's one active claim, SHALL run only while the head is the reviewed head and the approval is readable, SHALL NOT clear an independent hold and SHALL earn no new order or sprint credit.
+
+#### Scenario: A moved head
+- **WHEN** the PR's head moved after the review the repair was keyed to
+- **THEN** that repair does not run
+
+#### Scenario: An independent hold
+- **WHEN** another path holds the PR for the owner to merge
+- **THEN** the repair does not clear that hold and gets no sprint credit
+
 ### Requirement: A visit ends in a typed state, with bounded retries
 Every visit SHALL end in pr_opened, retryable, held_owner, owner_action_required, machinery, uncertain or duplicate, each on a durable idempotent receipt. pr_opened SHALL mean a PR exists, not merged, released or fulfilled. One output with no allowed changes SHALL be retryable, with at most 3 attempts per identity by default and 1-hour then 4-hour backoff, then held_owner. machinery SHALL never require the owner and SHALL be requeued when the machinery recovers.
 
@@ -114,7 +158,7 @@ Every visit SHALL end in pr_opened, retryable, held_owner, owner_action_required
 - **THEN** the visit is machinery, no owner question is filed, and the order is requeued when the provider recovers
 
 ### Requirement: Paid work needs a durable claim, and uncertainty is reconciled without paying again
-No paid attempt SHALL start unless the claim and visit receipt were written. A visit whose provider call or PR write may have happened without a record SHALL be uncertain and SHALL be reconciled before any new paid attempt. A failed save of the terminal receipt, question or HQ action SHALL leave the order uncertain, never reported delivered or held. A stored hold SHALL be honored only when its identity matches, and an independent hold SHALL never be overwritten.
+No paid attempt SHALL start unless the claim and visit receipt were written. A failed save of the terminal receipt, question or HQ action SHALL leave the order uncertain, never reported delivered or held. A stored hold SHALL be honored only when its identity matches, and an independent hold SHALL never be overwritten.
 
 #### Scenario: The run store fails
 - **WHEN** the visit receipt cannot be saved
@@ -124,13 +168,24 @@ No paid attempt SHALL start unless the claim and visit receipt were written. A v
 - **WHEN** the run is saved but its owner question is not
 - **THEN** the next visit files the one question without a new paid attempt
 
+#### Scenario: A record for another project
+- **WHEN** a stored run has the same decision id but another tenant, project or repo
+- **THEN** it does not hold this order and is reported as unverified
+
+### Requirement: An uncertain visit is reconciled on exact evidence
+A visit whose provider call or PR write may have happened without a record SHALL be uncertain and SHALL be reconciled before any new paid attempt, against the order, attempt, PR and head together, never only an open PR on a branch of the same name. A result that stays unknowable after bounded reconciliation SHALL be held as machinery with an operator alert, never paid blindly, while independent work continues.
+
 #### Scenario: An ambiguous PR write
 - **WHEN** the visit stopped after asking GitHub to open a PR and before recording the answer
 - **THEN** the next visit finds the existing PR and records it, with no new paid attempt
 
-#### Scenario: A record for another project
-- **WHEN** a stored run has the same decision id but another tenant, project or repo
-- **THEN** it does not hold this order and is reported as unverified
+#### Scenario: A same-named branch
+- **WHEN** an uncertain visit finds an open PR on a branch with the order's branch name but for another attempt or head
+- **THEN** it is not taken as this attempt's PR
+
+#### Scenario: An unknowable result
+- **WHEN** reconciliation reads still cannot tell whether the provider call happened
+- **THEN** the order is held as machinery with one operator alert and no new paid attempt, and other orders run
 
 ### Requirement: Held and owner-only work is neither dead nor delivered
 An execute job whose visits ended held_owner, owner_action_required or duplicate SHALL finish as a recorded terminal visit with those counts, SHALL NOT be dead, SHALL NOT count as delivered and SHALL NOT rerun completed work. Other orders and projects in the same pass SHALL still run. A machinery stop SHALL defer the job with its reason.
@@ -140,15 +195,22 @@ An execute job whose visits ended held_owner, owner_action_required or duplicate
 - **THEN** the job records one pr_opened, one held_owner and one machinery, is not dead, and a rerun does not repeat the opened PR
 
 ### Requirement: Owner-only work is one HQ action, never email
-An order that only the owner can perform SHALL be decided by a deterministic check before any paid call, SHALL end its job at once as a recorded skip with reason owner_action_required, and SHALL become one durable HQ "Waiting on you" action naming the exact items and the one action. It SHALL send no dead-job, routine or recurring digest email, and SHALL make no retry. An existing owner_action_handoff SHALL project into the same action identity. Resolution SHALL close the action once.
+An order that only the owner can perform SHALL be decided by a deterministic check before any paid call, SHALL end its order visit at once as a recorded skip with reason owner_action_required while the tenant job carries on, and SHALL become one durable HQ "Waiting on you" action naming the exact items and the one action. Owner-only and permission work SHALL send no email of any kind and SHALL make no retry.
 
 #### Scenario: The twin branch cleanup
 - **WHEN** approved decision a9cfe4c5 asks to delete two stale branches, and the sweep runs and restarts
 - **THEN** there are zero paid calls, zero retries and zero emails, one HQ action names both branches and the action, and unrelated approved orders still run
 
+### Requirement: An owner action keeps one identity until it is resolved
+An owner action's identity SHALL be a stable scoped incident id (tenant, project, repo, order identity and action class), with run, PR, head and question as mutable provenance, so the same unresolved incident, retried or re-asked, SHALL stay one action. An existing owner_action_handoff SHALL project into that identity with #760's head and withdrawal semantics. Resolution SHALL close the action once, and a genuine new occurrence after it SHALL get a new identity.
+
 #### Scenario: A repair handoff
-- **WHEN** repair B records an owner-only handoff and the sweep revisits the PR
+- **WHEN** repair B records an owner-only handoff and the sweep revisits the PR with a new run and a re-asked question
 - **THEN** it is the same single HQ action, with no new question and no email
+
+#### Scenario: A new occurrence after resolution
+- **WHEN** the owner resolves the action and the same chore later recurs on new work
+- **THEN** a new action is created for the new incident
 
 ### Requirement: Two distinct incidents suggest one prevention rule
 Two distinct verified incidents of the same chore, keyed by tenant, project, repo, action class and the work's own identity, SHALL add one suggested native platform rule to the same HQ action, with its evidence, the setting's current state and scope, and the tradeoff. A retry, restart or repeat of one incident SHALL NOT count as distinct.
@@ -180,12 +242,19 @@ A dismissed or ignored suggestion SHALL NOT create another nudge, changed facts 
 - **THEN** no new nudge is created
 
 ### Requirement: Email is for genuine failures, and reads fast
-Only a failure that needs the owner's attention SHALL be emailed, at most once per failure identity. The email SHALL lead with one sentence on what was attempted, why it cannot go on and the one action that unblocks it, name the project and decision in plain words, link to HQ and drop empty diagnostic lines; the full diagnostics SHALL stay in HQ.
+Only a genuine operational incident that needs the owner's decision SHALL be emailed, at most once per failure identity. Work the owner must unblock because of a protected branch, a missing permission or an owner-only chore SHALL be a nudge, not an email.
 
-#### Scenario: A genuine failure
-- **WHEN** an order fails in a way only the owner can unblock
-- **THEN** one email is sent that reads in under 15 seconds and ends with the single action
+#### Scenario: A protected branch
+- **WHEN** an order cannot proceed because the branch is protected or the crew lacks permission
+- **THEN** it is one HQ action and no email
 
 #### Scenario: The same failure on the next sweep
 - **WHEN** the next sweep finds the same failure identity
 - **THEN** no second email is sent
+
+### Requirement: A failure email reads in under 15 seconds
+The email SHALL lead with one sentence on what was attempted, why it cannot go on and the one action that unblocks it, name the project and decision in plain words, link to HQ and drop empty diagnostic lines; the full diagnostics SHALL stay in HQ.
+
+#### Scenario: A genuine failure
+- **WHEN** a merged change's verified release health check fails and a rollback decision is needed
+- **THEN** one email is sent that reads in under 15 seconds and ends with the single action

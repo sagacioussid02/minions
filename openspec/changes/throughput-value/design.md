@@ -1,6 +1,8 @@
 # Design: Throughput + Value, items 1 and 2 (#751)
 
-Revision 2. Revision 1 folded in Dot's red team of the frozen drafts #755
+Revision 3. Revision 3 folds in Dot's three integration points on revision 2
+(comment 8171121853): repair after a PR opens, the owner action's scope and
+identity, and the release and timing boundaries. Revision 1 folded in Dot's red team of the frozen drafts #755
 (comment 8166566040) and #758 (comment 8166783306). This revision folds in
 Dot's spec hold on #765 (comment 8171027955), the owner's direction on #751
 (comments 8166475107 and 8168091774), and the PREVENT → NUDGE → EMAIL ladder
@@ -54,14 +56,24 @@ ancestry was independently verified (never a claimed descendant). The existing
 The provider's deploy time is the release time. The time we observed it and
 the time health was verified are kept separately and never substituted.
 
+Release applies only to an order whose project deploys the change. An order
+whose release is explicitly `not_applicable` (a CLI, a library, docs, a
+project with `deploy_target: none`) earns verified completion from its exact
+merge alone. An order that requires release needs the deployment proof above.
+The read reports both kinds separately, and `not_applicable` is never mixed
+with `unknown`.
+
 ### Chronology
 
-The full chain is approval → queue → claim → preflight → PR opened →
-review and CI → merge → deploy. A chain whose order is impossible (merged
-before approval, merged before opened, deployed before merge) is `invalid` and
-left out of every statistic. Review and CI are taken for the head that was
-merged: a green check on a later moved head does not stand in for the original
-review.
+The chain is approval → queue → claim → preflight → PR opened → review and
+CI → merge → deploy. Validity is checked on the causal edges that apply, each
+within its own attempt and reviewed head, not as one rigid total order across
+retries: an earlier attempt's early check, or a retry's second claim, does not
+make the chain invalid. A chain that breaks a causal edge (merged before the
+plan was approved, merged before the PR opened, deployed before the merge, an
+attempt's PR opened before that attempt's claim) is `invalid` and left out of
+every statistic. Review and CI are taken for the head that was merged: a green
+check on a later moved head does not stand in for the original review.
 
 ### Receipts and time
 
@@ -84,14 +96,18 @@ in this precedence where intervals overlap:
 1. **owner_held**: waiting on the owner (a question, a hold, an owner action);
 2. **attempt_failed**: the duration of an attempt that ended in failure, from
    its start to its failure;
-3. **retry_wait**: from a failure to the next attempt (backoff or requeue);
+3. **retry_wait**: the backoff after a failure, up to the time the next
+   attempt became eligible (`eligible_at`, or the requeue's enqueue time);
 4. **active**: machine work with a typed start and stop (preflight, a model
    call whose usage record gives both ends, a repair attempt);
-5. **waiting**: queued or between stages, on the machine side;
+5. **waiting**: queued or between stages on the machine side, including the
+   time from eligibility or enqueue to the next claim after a backoff;
 6. **pending**: not finished as of the read.
 
 No interval is counted twice, and the classes of one chain sum to its measured
-span. Repair work and queued work keep their own classes; a failed attempt does
+span. Where a source gives no boundary between backoff and queue (no
+`eligible_at`, enqueue or claim time), that stretch is `unknown`, never split
+by an invented partition. Repair work and queued work keep their own classes; a failed attempt does
 not swallow them. A wall-clock span is never reported as active model or build
 time.
 
@@ -136,19 +152,37 @@ revision. The disposition, its reason and the attempt id are separate fields,
 never part of the identity, so learning a reason after an attempt never changes
 which order it was.
 
+Each attempt also carries an **authorized purpose**, which is not part of the
+identity:
+
+- `initial_open`: the first PR for the order;
+- `repair`: one bounded repair episode on the order's exact canonical PR,
+  keyed by that PR, its reviewed head and the question or ruling being
+  answered, inside the approved scope (the existing #760 owner sweep and the
+  changes-requested repair path).
+
+A terminal `pr_opened` prevents a second `initial_open`. It never prevents a
+legitimate repair of the same order. A repair runs only while the PR's head is
+the reviewed head it was keyed to and the approval is readable, never clears
+an independent hold, and earns no new order and no sprint credit.
+
 Admission takes one **atomic active claim** on that identity: the same
 claim-and-fence pattern as the K-2 refresh receipts (epoch only grows, a lease,
 the current-claim check before each paid step). Only the claim holder may start
 paid work for the order, on every existing paid path: execute, repair, the
-corrective retry, preflight retries and provider failover. A second visit,
-concurrent or after a restart, sees the claim and ends `duplicate` with no paid
+corrective retry, preflight retries and provider failover. There is one
+active claim per order at a time, whatever the purpose, so a repair waits for
+an initial open and the reverse. A second visit for the same identity and
+purpose (or the same repair episode), concurrent or after a restart, sees the
+claim or the episode's terminal receipt and ends `duplicate` with no paid
 call. This adds no concurrency: it is the existing tenant lock plus a per-order
 fence.
 
 ### States
 
 ```
-admitted ─► attempting ─► pr_opened                  (terminal for T-2)
+admitted ─► attempting ─► pr_opened                  (terminal for initial_open;
+                     │                                   a repair episode may follow)
                      ├──► retryable ──(backoff)──► attempting
                      ├──► held_owner                 (terminal until reopened)
                      ├──► owner_action_required      (terminal until resolved)
@@ -172,8 +206,12 @@ admitted ─► attempting ─► pr_opened                  (terminal for T-2)
   It never needs the owner. It is requeued when the machinery recovers.
 - `uncertain`: a provider call or PR write may have happened but its result
   was not recorded. Before any new paid attempt, the order is reconciled
-  against the provider and GitHub (an open PR on the order's branch, the
-  run's recorded call). Reconciliation never pays again.
+  against exact evidence: the order, attempt, PR and head together, and the
+  run's recorded provider call. An open PR on a branch of the same name is not
+  enough. Reconciliation never pays again. If the result stays unknowable
+  after a bounded number of reconciliation reads, the order is held as
+  `machinery` with an operator alert, never paid blindly, and independent work
+  continues.
 
 Every transition is a durable, idempotent receipt. A terminal receipt is
 written once. An independent hold (another path's `owner_must_merge`, a
@@ -200,8 +238,10 @@ handoff) is never overwritten.
   not `dead` and not counted as delivered. Completed work is never rerun, and
   independent orders and projects in the same pass still run.
 - `machinery` defers the job with a reason instead of failing it.
-- An `owner_action_required` order ends its job immediately as a recorded skip
-  with reason `owner_action_required`.
+- An `owner_action_required` order ends its **order visit** at once as a
+  recorded skip with reason `owner_action_required`. The tenant job carries on
+  with its other orders and reports the aggregate typed counts. A `machinery`
+  stop defers only the unfinished work, never work already finished.
 
 ### Owner-only work: PREVENT → NUDGE → EMAIL
 
@@ -215,10 +255,16 @@ regular emails for this." The ladder:
    email for it. The action waits until the owner does it, answers it or
    dismisses it. A permission the crew lacks is one explicit, scoped ask in the
    same form.
-   - The existing `owner_action_handoff` (repair B) projects into this same
-     action identity: run, PR, head and question. Repeated questions or
-     attempts never create a second action. Owner action pending is neither
-     fulfilled nor a failure.
+   - The action's identity is a stable, scoped incident id (tenant, project,
+     repo, order identity and action class). Run, PR, head and question are
+     mutable provenance aliases on it, not its key, so a new run or a
+     re-asked question on the same unresolved incident updates the one action.
+     The existing `owner_action_handoff` (repair B) projects into this
+     identity, keeping #760's head and withdrawal semantics. Owner action
+     pending is neither fulfilled nor a failure.
+   - Owner-only and permission chores never email, even where the old job
+     would have been marked dead. The owner's zero-email rule takes
+     precedence over any other notifier rule.
    - On resolution (done, answered, dismissed) the action's receipt closes
      once. A later genuine occurrence gets a new identity.
 2. **PREVENT (a suggested platform rule).** Two **distinct** verified
@@ -239,8 +285,12 @@ regular emails for this." The ladder:
    - A suggestion counts as delivered only once the owner answers it. A
      dismissed or ignored suggestion never creates another nudge; changed
      facts supersede it in place.
-3. **EMAIL (genuine failures only).** Only a failure that needs the owner's
-   attention gets an email, deduped per failure identity. The email reads in
+3. **EMAIL (genuine failures only).** Only a genuine operational incident that
+   needs the owner's decision gets an email, for example a verified release
+   health failure that needs a rollback decision. Work that only the owner can
+   unblock because of a protected branch, a missing permission or an
+   owner-only chore is a NUDGE, not an email. The email is deduped per
+   failure identity. The email reads in
    under 15 seconds: one sentence on what was attempted, why it cannot go on
    and the one action that unblocks it, the project and decision in plain
    words, and a link to HQ. Empty "unavailable" lines are dropped; the full
@@ -270,7 +320,9 @@ Acceptance measures improvement, not only the absence of dead jobs.
    wait, active time, retry wait, owner-held time, rework, owner touches,
    spend per verified unit (from the authoritative cost ledger) and exact
    merged and released outcomes, with every unknown counted.
-2. **Comparison.** Two consecutive new sprints after T-2, on the same repo with
+2. **Comparison.** Verified completion is an exact merge for an order whose
+   release is `not_applicable`, and a verified release for an order that
+   requires one; both are reported separately. Two consecutive new sprints after T-2, on the same repo with
    comparable window, capacity, owner authorization and risk, run with no
    manual recovery. They pass only with higher meaningful completion than the
    baseline (verified merged and released orders, not PR count), no dead
