@@ -438,6 +438,56 @@ scoped fix-forward or revert proposal through the existing approvals, never an
 automatic rollback. A revert receipt needs exact reversal proof, not a
 proposed or merged unrelated fix.
 
+### Amendments from Dot's review of #777
+
+**Pause.** Cadence and boundary ids are pinned at admission. Only elapsed
+eligible scheduled windows count, never worker or close visits. An explicit
+owner pause suspends accrual: accrued windows and remaining time are kept,
+pause and resume times are recorded, and the due time is recomputed from the
+remainder without a reset. A missing or invalid cadence makes the threshold
+unknown and invents no deadline. Resume uses the originally pinned cadence
+even if the owner edits it; only an explicit owner-rescheduled review date,
+after the one decision, changes the next review, and it never resets the
+incident. An outage or backlog is not a pause: scheduled windows keep
+elapsing. Failure evidence is still recorded at once during a pause, and no
+paid action or new approval happens while paused.
+
+**Verification subset versus release subset.** The evidence contract names
+which stages prove verified delivery (test deploy and required QA) and which
+prove production release. Verified delivery needs only the first subset; a
+test success with production held earns verification credit while release
+stays pending. A non-deploying order needs an evidence-backed non-deployment
+finding, its exact merge and its applicable behavioural acceptance; a missing
+contract or unreadable deploy configuration is `unknown`, never
+not-applicable (this replaces T-1's "exact merge alone"). Late evidence after
+a cutoff never changes a frozen verdict; a real rollback or regression later
+appends a separate current-state correction.
+
+**Candidate and incident identity.** A release candidate is pinned to
+canonical tenant, project, generation, repo, exact merge, contract revision,
+intended environment and artifact. One candidate may cover several orders,
+mapped explicitly, with per-order proof and no duplicated merge or credit. A
+wrong-repo PR number, a stale generation, one artifact over several merges,
+or a changed contract or artifact is a new version or attempt, never a
+cross-pair. A stage is `missing` only after a successful scoped enumeration
+and an elapsed expected window; inaccessible, denied or ambiguous is
+`unknown`. Receipts are per exact provider run, attempt, job and status. At
+most one incident is active per candidate and stage; retries and recovery
+append to it, and a new incident needs an authoritative resolution first.
+
+**Test-gate fence.** Project merge consent is not authority to approve a
+deployment. Approval needs a separately scoped test-gate permission for the
+exact environment and action, under the current grant, contract and
+generation, rechecked at the moment of approval against the current run,
+attempt, artifact and pending state, with a durable idempotent claim and
+receipt and no blind retry after an uncertain result. If the provider cannot
+target the exact run, the gate is the owner's. An owner waiver is a
+revisioned record for one exact candidate, stays unverified and is separate
+from production authorization. The existing post-deploy probes are
+founder-only and Vercel-shaped; T-6 reuses them only through tenant-safe,
+read-only adapters, and unsupported access reads `unknown`. T-6 stays
+independent of T-4/T-5 paid concurrency.
+
 ### Sequence
 
 Spec first (this section), then read-only shadow receipts on the T-1b store
