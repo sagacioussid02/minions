@@ -38,6 +38,7 @@ fallback for that identity, ever, and unrelated work proceeds.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -184,35 +185,74 @@ def may_plan_next(facts: PlanningFacts) -> PlanningVerdict:
     )
 
 
+# A release question is a yes/no authorization, not an instruction parser.
+# Accept only a small, documented grammar for affirmative legacy answers.
+# Arbitrary suffixes (including conditions we do not know how to evaluate)
+# must never become unconditional permission. No LLM or proof lookup here.
 _AFFIRMATIVE = re.compile(
-    r"^\s*(yes|y|release|released|approve|approved|go ahead|proceed|ok|okay)\b",
+    r"(?:(?:yes|y|ok|okay)(?:,? (?:please|(?:please )?release(?: (?:it|planning))?(?: anyway)?|"
+    r"go ahead|proceed))?|(?:please )?(?:release(?: (?:it|planning))?(?: anyway)?|"
+    r"go ahead|proceed|approve)(?: please)?)[.!]?",
     re.IGNORECASE,
 )
-_NEGATIVE = re.compile(r"\b(no|not|don'?t|never|wait|hold)\b", re.IGNORECASE)
 
 
-def owner_answer_releases(questions: Iterable[QuestionRecord], decision_id: object) -> bool:
-    """Whether the owner affirmatively answered PR-D's release
-    question (unverified give-up or legacy backfill) for this sprint.
-    An ambiguous or negative answer releases nothing."""
+def release_questions_by_scope(
+    rows: Iterable[Sequence[Any]],
+) -> dict[tuple[str, str], list[QuestionRecord]]:
+    """Use authoritative question columns, not an unscoped JSON payload.
+
+    The scheduler reads all tenant rows; the worker reads one tenant/project.
+    Both use the same scope and row-consistency checks. A bad row conveys
+    no permission and never blocks an unrelated tenant's independent release.
+    """
+    scoped: dict[tuple[str, str], list[QuestionRecord]] = {}
+    for row in rows:
+        try:
+            tenant, project, question_id, status, payload = row
+            if tenant is None or not isinstance(project, str) or not project:
+                continue
+            data = payload if isinstance(payload, dict) else json.loads(payload)
+            q = QuestionRecord.model_validate(data)
+            if str(q.id) == str(question_id) and q.project == project and q.status == status:
+                scoped.setdefault((str(tenant), project), []).append(q)
+        except (TypeError, ValueError):  # malformed payload/row is not evidence
+            continue
+    return scoped
+
+
+def owner_answer_releases(
+    questions: Iterable[QuestionRecord], decision_id: object, *, project: str
+) -> bool:
+    """Recognize one explicit, current owner release for this predecessor.
+
+    Callers supply questions from the same tenant's authoritative store/row.
+    Unrecognized prose, including an affirmative prefix with a condition,
+    grants nothing. This does not evaluate that condition or write a receipt.
+    A duplicate/conflicting release question is ambiguous, not authority.
+    """
+    candidates = []
     for q in questions:
-        if str(q.related_decision_id) != str(decision_id):
+        if q.project != project or str(q.related_decision_id) != str(decision_id):
             continue
         snap = q.filed_snapshot or {}
         if not isinstance(snap, dict) or not (
-            snap.get(RELEASE_QUESTION_MARKER) or snap.get(LEGACY_QUESTION_MARKER)
+            snap.get(RELEASE_QUESTION_MARKER) is True or snap.get(LEGACY_QUESTION_MARKER) is True
         ):
             continue
-        if str(q.status) != "answered":
-            continue
-        if (q.answered_by or "") not in ("operator", "owner"):
-            continue
-        answer = (q.answer or "").strip()
-        if not answer or _NEGATIVE.search(answer):
-            continue
-        if _AFFIRMATIVE.search(answer):
-            return True
-    return False
+        candidates.append(q)
+    if len(candidates) != 1:
+        return False
+    q = candidates[0]
+    snap = q.filed_snapshot or {}
+    return bool(
+        snap.get("decision_id") == str(decision_id)
+        and q.target_role == "operator"
+        and q.status == "answered"
+        and q.answered_by in ("operator", "owner")
+        and not q.approval_stale_reason
+        and _AFFIRMATIVE.fullmatch((q.answer or "").strip())
+    )
 
 
 def predecessor_of(
@@ -268,7 +308,7 @@ def planning_facts(
         terminal=terminal,
         audit_exists=str(pred.id) in audit_ids,
         lead_receipt_id=lead,
-        owner_released=owner_answer_releases(questions, pred.id),
+        owner_released=owner_answer_releases(questions, pred.id, project=pred.project),
     )
 
 

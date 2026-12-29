@@ -877,7 +877,7 @@ def run_weekly_planning(
                                     terminal=_terminal,
                                     audit_exists=bool(_audit),
                                     lead_receipt_id=_lead_id,
-                                    owner_released=_oar(_qs, _pred.id),
+                                    owner_released=_oar(_qs, _pred.id, project=manifest.name),
                                 )
                             )
                             decision.structured_plan = stamp_prior_close(

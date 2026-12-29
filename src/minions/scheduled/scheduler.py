@@ -1648,25 +1648,23 @@ def load_scheduler_inputs(settings_store: Any = None) -> SchedulerInputs:
                             str(did),
                             known_lead_ids=_gate_lead_ids.get(_key, set()),
                         )
-                cur.execute("SELECT payload FROM questions")
+                cur.execute("SELECT tenant_id, project, id, status, payload FROM questions")
                 qrows = cur.fetchall()
-            from minions.models.question import QuestionRecord
-            from minions.sprint_audit.gate_release import owner_answer_releases
+            from minions.sprint_audit.gate_release import (
+                owner_answer_releases,
+                release_questions_by_scope,
+            )
 
-            questions: list[QuestionRecord] = []
-            for (payload,) in qrows:
-                try:
-                    data = payload if isinstance(payload, dict) else json.loads(payload)
-                    questions.append(QuestionRecord.model_validate(data))
-                except Exception:  # noqa: BLE001 - one bad row releases nothing
-                    continue
+            questions = release_questions_by_scope(qrows)
             for key, did in pred_ids.items():
                 prior_close_verified[key] = close_releases_planning(
                     terminals.get(sprint_key(key[0], key[1], did)),
                     audited=(str(key[0]), did) in audit_ids,
                     lead_satisfied=lead_ok.get(sprint_key(key[0], key[1], did)) is True,
                 )
-                prior_owner_released[key] = owner_answer_releases(questions, did)
+                prior_owner_released[key] = owner_answer_releases(
+                    questions.get((str(key[0]), key[1]), []), did, project=key[1]
+                )
         except Exception:  # noqa: BLE001 - close tables may predate 0058: pre-existing behavior
             prior_close_verified = {}
             prior_owner_released = {}
