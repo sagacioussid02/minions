@@ -287,6 +287,27 @@ def _audit_gave_up(store: DecisionStore, manifest: Manifest) -> bool:
     return gave_up(newest)
 
 
+def _knowledge_for(manifest: Manifest, *, live: bool) -> dict[str, Any]:
+    """The planning keywords for company-knowledge K-3: none for a project
+    outside the knowledge cohort; otherwise the pinned context (after a
+    bounded inline refresh on live runs), its state and an identity
+    re-check run just before the context is shown. Never raises."""
+    try:
+        from minions.intelligence.live import resolve_ref
+        from minions.intelligence.planning import pin_for_planning
+
+        ctx, state = pin_for_planning(manifest, live=live)
+    except Exception:  # noqa: BLE001 - knowledge never blocks planning
+        return {}
+    if state == "disabled":
+        return {}
+    return {
+        "knowledge": ctx,
+        "knowledge_state": state,
+        "knowledge_ref": lambda: resolve_ref(manifest)[0],
+    }
+
+
 def run_weekly_planning(
     *,
     projects_dir: Path,
@@ -708,6 +729,11 @@ def run_weekly_planning(
                     tenant_id=manifest.tenant_id,
                     fulfillments_for=_fulfillments_for,
                 )
+            # company-knowledge K-3 (shadow): a cohort project's plan reads its
+            # pinned baseline; every other project plans exactly as before
+            # (no keyword is passed, so injected planners are unaffected).
+            knowledge_kw = _knowledge_for(manifest, live=not dry_run)
+            first_draft: dict[str, Any] = {"grounded_first_draft": True} if repo_grounded else {}
             try:
                 with activate(plan_run) if plan_run is not None else nullcontext():
                     decision = run_planning_crew(
@@ -721,7 +747,8 @@ def run_weekly_planning(
                         ),
                         ref_lookup=_ref_lookup(gh),
                         max_items=launch.max_plan_items if launch is not None else None,
-                        **({"grounded_first_draft": True} if repo_grounded else {}),
+                        **first_draft,
+                        **knowledge_kw,
                         exempt_small=launch is not None
                         and manifest.stage == "fresh"
                         and not repo_grounded,

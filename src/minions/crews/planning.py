@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Literal
@@ -47,6 +47,12 @@ from minions.direction.planning import (
     enforce_milestones,
     milestone_violations,
 )
+from minions.intelligence.planning import (
+    KnowledgeContext,
+    check_context,
+    knowledge_section,
+    stamp_knowledge,
+)
 from minions.kpis.steering import KpiStatus, kpi_context_block, kpi_violations
 from minions.models.decision import Decision, DecisionType
 from minions.models.roles import Role
@@ -67,6 +73,7 @@ from minions.sprint_audit.value_check import (
     floor_violations,
     stamp_floor,
 )
+from minions.startup.identity import ProjectRef
 from minions.war_room.models import WarRoom
 from minions.war_room.priority import brief_block, enforce_labels, highest, label_violations
 
@@ -232,6 +239,9 @@ def run_planning_crew(
     learning_note: str = "",
     feedback: Sequence[FeedbackItem] | None = None,
     close_evidence: CloseEvidence | None = None,
+    knowledge: KnowledgeContext | None = None,
+    knowledge_state: str = "disabled",
+    knowledge_ref: Callable[[], ProjectRef | None] | None = None,
 ) -> Decision:
     """Run the weekly planning crew for a project.
 
@@ -295,6 +305,18 @@ def run_planning_crew(
         direction_note += _AUDIT_HEADER + note
     direction_note += goal_note(goal)
     direction_note += architecture_note
+    # company-knowledge K-3: the pinned baseline, re-checked against the
+    # project being planned right now, in its own section (cohort only; a
+    # project outside the cohort sees no change). Citations are recorded,
+    # never required.
+    if knowledge is not None:
+        ref_now = knowledge_ref() if knowledge_ref is not None else None
+        refused = check_context(knowledge, manifest, ref_now)
+        if refused is not None:
+            logger.warning("knowledge context refused for %s: %s", manifest.name, refused)
+            knowledge, knowledge_state = None, f"context_refused:{refused}"
+        else:
+            direction_note += knowledge_section(knowledge)
     # delivery-floor-owner-feedback D7: KPI targets steer the plan — the
     # crew sees current vs target, and the plan rule below requires an
     # item naming each off-target KPI.
@@ -368,6 +390,7 @@ def run_planning_crew(
             )
             dry.structured_plan = stamp_feedback(dry.structured_plan, feedback_items)
             dry.structured_plan = stamp_floor(dry.structured_plan, close_evidence)
+            dry.structured_plan = stamp_knowledge(dry.structured_plan, knowledge, knowledge_state)
         return dry
 
     if api_key is None:
@@ -553,6 +576,7 @@ def run_planning_crew(
         structured_plan, goal, direction=direction, sprint_number=sprint_number
     )
     structured_plan = stamp_floor(structured_plan, close_evidence)
+    structured_plan = stamp_knowledge(structured_plan, knowledge, knowledge_state)
     if structured_plan.total_items() == 0:
         raise PlanningNothingGroundedError(project=project, dropped=goal_notes or dropped)
     if milestone_notes:
