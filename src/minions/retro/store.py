@@ -38,6 +38,29 @@ class RetroStoreLike(Protocol):
 
     def addenda_for(self, retro_id: str) -> list[Addendum]: ...
 
+    def for_scope(self, tenant_id: str, project_id: str, generation: int) -> list[Retro]: ...
+
+
+class RetroScopeError(PermissionError):
+    """A scoped read without the tenant scope of the tenant it reads."""
+
+
+def require_scope(tenant_id: str) -> str:
+    """The active tenant scope, which must be exactly ``tenant_id``: a tenant
+    id the caller passes is never authorization by itself (Dot, #788)."""
+    from uuid import UUID
+
+    from minions.db.connection import active_tenant
+
+    active = active_tenant()
+    try:
+        wanted = str(UUID(str(tenant_id)))
+        if active is None or str(UUID(str(active))) != wanted:
+            raise RetroScopeError("a scoped retro read needs that tenant's own scope")
+    except ValueError as exc:
+        raise RetroScopeError("a scoped retro read needs a tenant id") from exc
+    return wanted
+
 
 def pending_after_failure(
     existing: Retro | None,
@@ -136,6 +159,31 @@ class RetroStore:
                 return None
             data["addenda"][addendum.id] = addendum.model_dump(mode="json")
             return addendum
+
+    def for_scope(self, tenant_id: str, project_id: str, generation: int) -> list[Retro]:
+        """Every retro of one tenant, canonical project and generation, any
+        status, oldest window first (company-knowledge K-5 closes). Only
+        inside that tenant's own scope."""
+        tenant_id = require_scope(tenant_id)
+        with self._lock:
+            rows = list(self._load()["retros"].values())
+        out = [Retro.model_validate(r) for r in rows]
+        from uuid import UUID
+
+        def same(a: object, b: object) -> bool:
+            try:
+                return UUID(str(a)) == UUID(str(b))
+            except ValueError:
+                return False
+
+        mine = [
+            r
+            for r in out
+            if same(r.tenant_id, tenant_id)
+            and same(r.project_id, project_id)
+            and r.generation == generation
+        ]
+        return sorted(mine, key=lambda r: (r.window_start, r.id))
 
     def addenda_for(self, retro_id: str) -> list[Addendum]:
         with self._lock:
