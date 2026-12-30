@@ -5,8 +5,10 @@ import { useCallback, useEffect, useState } from "react";
 import {
   blocksWords,
   isMergePrompt,
+  orderWaiting,
   positionWords,
   visible,
+  type WaitingLoad,
   type WaitingQuestion,
 } from "@/lib/question-overlay";
 import type { QuestionsWaiting } from "@/lib/questions-waiting";
@@ -35,10 +37,39 @@ export function QuestionOverlay() {
   const pathname = usePathname();
   const [all, setAll] = useState<WaitingQuestion[]>([]);
   const [counts, setCounts] = useState<QuestionsWaiting | null>(null);
+  const [remaining, setRemaining] = useState(0);
+  const [next, setNext] = useState<{ questions: string | null; merges: string | null }>({ questions: null, merges: null });
+  const [loading, setLoading] = useState(false);
   const [hidden, setHidden] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // #804 (Dot): every load is one server snapshot. The counts are never
+  // decremented here; after an answer the overlay reads again, and when the
+  // rows it holds run out it fetches the next page of each kind.
+  const load = useCallback(async (after: { questions: string | null; merges: string | null } | null) => {
+    setLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (after?.questions) qs.set("after_q", after.questions);
+      if (after?.merges) qs.set("after_m", after.merges);
+      const r = await fetch(`/api/questions/waiting${qs.size ? `?${qs}` : ""}`);
+      const d = (r.ok ? await r.json() : { questions: [] }) as Partial<WaitingLoad>;
+      setAll((prev) => {
+        if (!after) return d.questions ?? [];
+        const seen = new Set(prev.map((x) => x.id));
+        return orderWaiting([...prev, ...(d.questions ?? []).filter((x) => !seen.has(x.id))]);
+      });
+      setCounts(d.counts ?? null);
+      setRemaining((d.remaining?.questions ?? 0) + (d.remaining?.merges ?? 0));
+      setNext(d.next ?? { questions: null, merges: null });
+    } catch {
+      if (!after) setAll([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     try {
@@ -46,14 +77,14 @@ export function QuestionOverlay() {
     } catch {
       setHidden([]);
     }
-    fetch("/api/questions/waiting")
-      .then((r) => (r.ok ? r.json() : { questions: [] }))
-      .then((d: { questions?: WaitingQuestion[]; counts?: QuestionsWaiting | null }) => {
-        setAll(d.questions ?? []);
-        setCounts(d.counts ?? null);
-      })
-      .catch(() => setAll([]));
-  }, []);
+    void load(null);
+  }, [load]);
+
+  const shown = visible(all, hidden);
+  useEffect(() => {
+    // The rows held ran out (all answered or put away) but more wait: fetch the next page.
+    if (!loading && shown.length === 0 && remaining > 0 && (next.questions || next.merges)) void load(next);
+  }, [loading, shown.length, remaining, next, load]);
 
   const hide = useCallback((id: string) => {
     setHidden((h) => {
@@ -79,26 +110,19 @@ export function QuestionOverlay() {
         });
         if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "failed");
         setAll((qs) => qs.filter((x) => x.id !== q.id));
-        // One fewer waiting, in the same count Home shows.
-        setCounts((c) =>
-          c
-            ? isMergePrompt(q)
-              ? { ...c, readyToMerge: Math.max((c.readyToMerge ?? 0) - 1, 0) }
-              : { ...c, total: Math.max(c.total - 1, 0) }
-            : c,
-        );
         setDraft("");
+        // Read the counts and rows again rather than guess them.
+        await load(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : "failed");
       } finally {
         setBusy(false);
       }
     },
-    [],
+    [load],
   );
 
   if (INBOX_PATHS.some((p) => pathname?.startsWith(p))) return null;
-  const shown = visible(all, hidden);
   const q = shown[0];
   if (!q) return null;
   const clock = deadline(q);
@@ -108,7 +132,7 @@ export function QuestionOverlay() {
       className="fixed bottom-4 right-4 z-40 w-[22rem] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4 text-sm shadow-lg"
     >
       <p className="text-xs uppercase tracking-wider text-[var(--text-muted)]">
-        {isMergePrompt(q) ? "A PR ready for you to merge" : "A question for you"} · {q.project}
+        {isMergePrompt(q) ? "A merge request for you" : "A question for you"} · {q.project}
         {positionWords(q, counts) && <span> · {positionWords(q, counts)}</span>}
       </p>
       <p className="mt-2 font-medium text-[var(--text-primary)]">{q.question}</p>

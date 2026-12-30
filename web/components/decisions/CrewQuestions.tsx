@@ -1,41 +1,85 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { AnswerForm } from "@/components/crew/QuestionsInbox";
 import { splitQuestions } from "@/lib/decisions-inbox";
 import { countWords, type QuestionsWaiting } from "@/lib/questions-waiting";
 import type { Question } from "@/lib/schemas";
 
-async function fetchQuestions(): Promise<{ questions: Question[]; waiting?: QuestionsWaiting }> {
-  const r = await fetch("/api/questions", { cache: "no-store" });
+type Remaining = { questions: number; merges: number };
+type QuestionsResponse = { questions: Question[]; waiting?: QuestionsWaiting; remaining?: Remaining };
+
+async function fetchQuestions(params = ""): Promise<QuestionsResponse> {
+  const r = await fetch(`/api/questions${params}`, { cache: "no-store" });
   if (!r.ok) throw new Error("could not load questions");
   return r.json();
 }
 
-/** The crew's escalations and questions, answerable in place (#287, part D). */
+/**
+ * The crew's escalations and questions, answerable in place (#287, part D).
+ * #804 (Dot): the headline count and the first page of each kind are one
+ * server snapshot, both kinds in the one priority every surface uses. When a
+ * kind has more than one page, it says how many more wait and continues
+ * after its last row; any refresh reads page one again rather than guess.
+ */
 export function CrewQuestions() {
-  const q = useQuery({ queryKey: ["questions"], queryFn: fetchQuestions, refetchInterval: 15000 });
+  const [extra, setExtra] = useState<{ rows: Question[]; remaining: Remaining | null }>({ rows: [], remaining: null });
+  const [moreError, setMoreError] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ["questions"],
+    queryFn: () => fetchQuestions(),
+    // While later pages are open, don't swap page one under them.
+    refetchInterval: extra.rows.length ? false : 15000,
+  });
+  const fetchedAt = q.dataUpdatedAt;
+  useEffect(() => {
+    setExtra({ rows: [], remaining: null });
+  }, [fetchedAt]);
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
   if (q.isLoading) return null;
-  const { escalations, questions, merges, settled } = splitQuestions(q.data?.questions ?? []);
+  const seen = new Set((q.data?.questions ?? []).map((x) => x.id));
+  const all = [...(q.data?.questions ?? []), ...extra.rows.filter((x) => !seen.has(x.id))];
+  const { escalations, questions, merges, settled } = splitQuestions(all);
   // #789: the headline is the server's one waiting count, the same number
   // Home and the overlay show; the sections below list the rows.
   const waiting = q.data?.waiting;
-  const listed = escalations.length + questions.length;
+  const remaining: Remaining = extra.remaining ?? q.data?.remaining ?? { questions: 0, merges: 0 };
+  const listedQuestions = escalations.length + questions.length;
+  const more = async (kind: "questions" | "merges") => {
+    const rows = kind === "merges" ? merges : [...escalations, ...questions];
+    const last = rows.filter((x) => x.cursor).map((x) => x.cursor as string).sort().at(-1);
+    if (!last) return;
+    setMoreError(null);
+    try {
+      const d = await fetchQuestions(`?kind=${kind}&after=${encodeURIComponent(last)}`);
+      setExtra((e) => ({
+        rows: [...e.rows, ...d.questions],
+        remaining: { ...(e.remaining ?? remaining), [kind]: d.remaining?.[kind] ?? 0 },
+      }));
+    } catch {
+      setMoreError("Could not load more. Refresh the page to read them again.");
+    }
+  };
   return (
     <>
       {waiting && (
         <p data-waiting-total={waiting.total} className="text-sm text-[var(--text-primary)]">
           {countWords(waiting) ?? "Nothing waiting on you from the crew."}
-          {listed < waiting.total && (
+          {(remaining.questions > 0 || remaining.merges > 0) && (
             <span className="ml-1 text-xs text-[var(--text-muted)]">
-              (showing the first {listed})
+              (showing the first {listedQuestions} question{listedQuestions === 1 ? "" : "s"}
+              {merges.length > 0 || remaining.merges > 0
+                ? ` and ${merges.length} merge request${merges.length === 1 ? "" : "s"}`
+                : ""}
+              )
             </span>
           )}
         </p>
       )}
+      {moreError && <p className="text-xs text-red-400">{moreError}</p>}
       <QuestionSection
         id="escalations"
         title="Escalations"
@@ -51,15 +95,19 @@ export function CrewQuestions() {
         items={questions}
         empty="No questions waiting on you."
         tone="accent"
+        remaining={remaining.questions}
+        onMore={() => void more("questions")}
       />
-      {merges.length > 0 && (
+      {(merges.length > 0 || remaining.merges > 0) && (
         <QuestionSection
-          id="ready-to-merge"
-          title="PRs ready for you to merge"
-          hint="The crew approved these and their checks pass. You merge every PR."
+          id="merge-requests"
+          title="Merge requests waiting on you"
+          hint="The crew asked you to merge these. Check each PR's current checks and review before you merge."
           items={merges}
           empty=""
           tone="accent"
+          remaining={remaining.merges}
+          onMore={() => void more("merges")}
         />
       )}
       {settled.length > 0 && (
@@ -83,6 +131,8 @@ function QuestionSection({
   items,
   empty,
   tone,
+  remaining = 0,
+  onMore,
 }: {
   id: string;
   title: string;
@@ -90,6 +140,8 @@ function QuestionSection({
   items: Question[];
   empty: string;
   tone: "danger" | "accent" | "muted";
+  remaining?: number;
+  onMore?: () => void;
 }) {
   const border =
     items.length === 0 || tone === "muted"
@@ -114,6 +166,16 @@ function QuestionSection({
             </li>
           ))}
         </ul>
+      )}
+      {remaining > 0 && (
+        <p className="mt-3 text-xs text-[var(--text-muted)]" data-remaining={remaining}>
+          {remaining} more waiting.{" "}
+          {onMore && (
+            <button type="button" onClick={onMore} className="text-[var(--accent)] hover:underline">
+              Show more
+            </button>
+          )}
+        </p>
       )}
     </section>
   );

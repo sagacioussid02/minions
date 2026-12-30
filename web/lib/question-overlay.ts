@@ -16,8 +16,10 @@ export type WaitingQuestion = {
   authority: string | null;
   direction_id: string | null;
   blocks: string;
-  /** merge_pr for a PR ready for the owner to merge; counted apart (#789). */
+  /** merge_pr for a merge request waiting on the owner; counted apart (#789). */
   kind?: string | null;
+  /** Its place in the one waiting priority (lib/questions-waiting). */
+  cursor?: string;
 };
 
 type Payload = Record<string, unknown>;
@@ -54,7 +56,13 @@ export function blocksWords(blocks: string): string {
   return "Nothing waits: the crew carries on.";
 }
 
-export function toWaiting(row: { id: string; project: string; status: string; payload: Payload }): WaitingQuestion {
+export function toWaiting(row: {
+  id: string;
+  project: string;
+  status: string;
+  payload: Payload;
+  cursor?: string;
+}): WaitingQuestion {
   const p = row.payload ?? {};
   return {
     id: row.id,
@@ -69,33 +77,45 @@ export function toWaiting(row: { id: string; project: string; status: string; pa
     direction_id: str(p, "direction_id"),
     blocks: blocksOf(p),
     kind: str(p, "kind"),
+    ...(row.cursor ? { cursor: row.cursor } : {}),
   };
 }
 
-/** Nearest deadline first; no deadline last; then oldest first. */
+/**
+ * Nearest deadline first; no deadline last; then oldest first, then id: the
+ * one waiting priority. Rows from the server carry its cursor and are
+ * ordered exactly as the SQL orders them (#804, Dot); rows without one fall
+ * back to their fields.
+ */
 export function orderWaiting(qs: WaitingQuestion[]): WaitingQuestion[] {
+  if (qs.every((q) => q.cursor)) return [...qs].sort((a, b) => byPriority(a as { cursor: string }, b as { cursor: string }));
   const t = (s: string | null) => (s ? Date.parse(s) : Number.POSITIVE_INFINITY);
-  return [...qs].sort((a, b) => t(a.decide_at) - t(b.decide_at) || a.created_at.localeCompare(b.created_at));
+  return [...qs].sort(
+    (a, b) => t(a.decide_at) - t(b.decide_at) || a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id),
+  );
 }
 
-/** A merge prompt: a PR ready for the owner to merge, not a question (#789). */
+/**
+ * A merge prompt: a merge request waiting on the owner, not a question
+ * (#789). A pending prompt alone doesn't prove its PR is still ready.
+ */
 export function isMergePrompt(q: Pick<WaitingQuestion, "kind">): boolean {
   return q.kind === "merge_pr";
 }
 
 /**
  * The overlay's "1 of N" (#789): N is the same count Home shows, questions
- * apart from PRs ready to merge, from the server's count, not the rows the
+ * apart from merge requests, from the server's count, not the rows the
  * overlay happens to hold or the ones put away this session.
  */
 export function positionWords(
   q: Pick<WaitingQuestion, "kind">,
-  counts: { total: number; readyToMerge?: number } | null,
+  counts: { total: number; mergeRequests?: number } | null,
 ): string | null {
   if (!counts) return null;
-  const n = isMergePrompt(q) ? (counts.readyToMerge ?? 0) : counts.total;
+  const n = isMergePrompt(q) ? (counts.mergeRequests ?? 0) : counts.total;
   if (n <= 1) return null;
-  return isMergePrompt(q) ? `1 of ${n} PRs ready to merge` : `1 of ${n} questions`;
+  return isMergePrompt(q) ? `1 of ${n} merge requests` : `1 of ${n} questions`;
 }
 
 /** Questions not put away this session. */
@@ -104,16 +124,36 @@ export function visible(qs: WaitingQuestion[], hidden: string[]): WaitingQuestio
   return qs.filter((q) => !h.has(q.id));
 }
 
-import { waitingQuestionRows } from "./questions-waiting";
+import { byPriority, type QuestionsWaiting, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
-export async function loadWaiting(db: Sql, tenantId: string): Promise<WaitingQuestion[]> {
-  // #789: the same rows every count is taken from (lib/questions-waiting).
-  const rows = await waitingQuestionRows(db, tenantId);
-  return orderWaiting(
-    rows.map((r) =>
-      toWaiting({ ...r, payload: typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload }),
-    ),
+/** What the overlay loads: rows, counts and where each kind continues, from one snapshot. */
+export type WaitingLoad = {
+  questions: WaitingQuestion[];
+  counts: QuestionsWaiting;
+  remaining: { questions: number; merges: number };
+  next: { questions: string | null; merges: string | null };
+};
+
+export async function loadWaiting(
+  db: Sql,
+  tenantId: string,
+  after: { questions?: string | null; merges?: string | null } = {},
+): Promise<WaitingLoad> {
+  // #789 / #804: the counts and both kinds' pages are one statement, so
+  // they can't disagree (lib/questions-waiting).
+  const snap = await waitingSnapshot(db, tenantId, {
+    afterQuestion: after.questions ?? null,
+    afterMerge: after.merges ?? null,
+  });
+  const rows = [...snap.questions.rows, ...snap.merges.rows].map((r) =>
+    toWaiting({ ...r, payload: (typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload) as Payload }),
   );
+  return {
+    questions: orderWaiting(rows),
+    counts: snap.counts,
+    remaining: { questions: snap.questions.remaining, merges: snap.merges.remaining },
+    next: { questions: snap.questions.next, merges: snap.merges.next },
+  };
 }

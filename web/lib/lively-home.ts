@@ -455,7 +455,7 @@ export { WAITING_QUESTION_STATUSES };
  * counts server-side, never a second definition.
  */
 export function waitingQuestionTotal(questions: Array<{ status: string; kind?: string | null }>): number {
-  // #789: merge prompts are PRs ready to merge, counted apart.
+  // #789: merge prompts are merge requests, counted apart.
   return questions.filter((q) => WAITING_QUESTION_STATUSES.has(q.status) && q.kind !== "merge_pr").length;
 }
 

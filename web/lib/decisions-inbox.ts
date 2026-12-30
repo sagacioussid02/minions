@@ -145,7 +145,7 @@ export function splitQuestions(qs: Question[]): {
   merges: Question[];
   settled: Question[];
 } {
-  // #789: a merge prompt waits on the owner but is a PR ready to merge, not
+  // #789: a merge prompt waits on the owner but is a merge request, not
   // a question, so it is listed and counted apart, as Home counts it.
   const merge = (q: Question) => q.kind === "merge_pr";
   return {

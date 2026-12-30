@@ -2,14 +2,22 @@
  * The one definition of "waiting on you" for the crew's questions (#789).
  *
  * Home's "Questions for you" line, the "Needs you" tile, the question
- * overlay's "1 of N" and the Decisions page all count from here. A question
- * waits on the owner when it is open, asked or escalated, has no answer yet,
- * and isn't a Principal Engineer design question the crew settles itself (one
- * the PE escalated, or that the CTO or owner holds, does wait). A merge
- * prompt (kind merge_pr) waits too, but it is a PR ready for the owner to
- * merge, not a question, so every surface counts it apart. Both functions
- * below use exactly the same WHERE, so the count and the rows can't drift; a
- * native test runs both against Postgres.
+ * overlay's "1 of N" and the Decisions page all count and list from here. A
+ * question waits on the owner when it is open, asked or escalated, has no
+ * answer yet, and isn't a Principal Engineer design question the crew
+ * settles itself (one the PE escalated, or that the CTO or owner holds, does
+ * wait). A merge prompt (kind merge_pr) waits too, but it is a merge request
+ * for the owner, not a question, so every surface counts and pages it apart.
+ * A pending prompt alone is no proof its PR is still ready to merge, so the
+ * words are "merge requests waiting on you", never "ready to merge".
+ *
+ * Dot's #804 hold: a count and the list under it must be one read. The
+ * snapshot below is ONE statement, so its counts and both kinds' pages come
+ * from one database snapshot; a question settled mid-read can't make them
+ * disagree. Every surface orders waiting rows by one priority (nearest
+ * decide_at first, none last, then oldest, then id) and pages each kind
+ * apart with an explicit remaining count and a keyset cursor, so no page
+ * cap hides work silently.
  *
  * Imports nothing but types, so a native test can load it on its own
  * (web/scripts/hq-sql-dump.cjs).
@@ -22,11 +30,8 @@ export type QuestionsWaiting = {
   /** High-risk ones only the owner can decide, and when the next is dropped. */
   highRisk: number;
   nextDrop: string | null;
-  /**
-   * Crew-approved, green PRs waiting for the owner to merge (beta design
-   * section 3): merge_pr questions, counted apart from the questions above.
-   */
-  readyToMerge?: number;
+  /** Merge prompts (kind merge_pr) waiting on the owner, counted apart. */
+  mergeRequests?: number;
 };
 
 export const NO_QUESTIONS: QuestionsWaiting = {
@@ -34,82 +39,182 @@ export const NO_QUESTIONS: QuestionsWaiting = {
   nextDecide: null,
   highRisk: 0,
   nextDrop: null,
-  readyToMerge: 0,
+  mergeRequests: 0,
 };
 
-/** A waiting row as the overlay reads it. */
+/** A waiting row as the overlay reads it, with its place in the priority. */
 export type WaitingRow = {
   id: string;
   project: string;
   status: string;
-  created_at: string | Date;
+  created_at: string;
   payload: Record<string, unknown> | string;
+  /** Opaque keyset cursor: continue after this row (see parseCursor). */
+  cursor: string;
+};
+
+/** One kind's first (or next) page: the rows, how many are after them, where to continue. */
+export type WaitingPage = { rows: WaitingRow[]; remaining: number; next: string | null };
+
+export type WaitingSnapshot = {
+  counts: QuestionsWaiting;
+  questions: WaitingPage;
+  merges: WaitingPage;
 };
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
-/** The most rows a surface lists; the counts are never capped. */
+/** The most rows of one kind a surface lists per page; the counts are never capped. */
 export const WAITING_ROW_LIMIT = 200;
 
-/** Every waiting question and merge prompt's counts, from one statement. */
-export async function waitingQuestionCounts(db: Sql, tenantId: string): Promise<QuestionsWaiting> {
-  const rows = (await db`
-    SELECT count(*) FILTER (WHERE COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS total,
-           min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE COALESCE(payload->>'authority', 'po') <> 'owner'
-               AND COALESCE(payload->>'kind', '') <> 'merge_pr') AS next_decide,
-           count(*) FILTER (WHERE payload->>'authority' = 'owner'
-             AND COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS high_risk,
-           min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE payload->>'authority' = 'owner'
-               AND COALESCE(payload->>'kind', '') <> 'merge_pr') AS next_drop,
-           count(*) FILTER (WHERE payload->>'kind' = 'merge_pr')::int AS ready_to_merge
-    FROM questions
-    WHERE tenant_id = ${tenantId}::uuid
-      AND status IN ('open', 'escalated', 'asked')
-      AND payload->>'answer' IS NULL
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-  `) as Array<{
-    total: number;
-    next_decide: Date | string | null;
-    high_risk: number;
-    next_drop: Date | string | null;
-    ready_to_merge: number;
-  }>;
-  const r = rows[0];
-  if (!r) return NO_QUESTIONS;
+/**
+ * A keyset cursor is "sort key|created_at|id": both times in UTC with
+ * microseconds, so it round-trips exactly and compares as text the way the
+ * SQL orders (ids in the C collation). The sort key is decide_at, or
+ * 'infinity' for none, which sorts after every time. Anything else is no
+ * cursor.
+ */
+export type Cursor = { k: string; c: string; id: string };
+
+/** UTC with microseconds, as the SQL prints it: compares as text, casts back exactly. */
+const TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+export function parseCursor(s: string | null | undefined): Cursor | null {
+  if (!s) return null;
+  const parts = s.split("|");
+  if (parts.length !== 3) return null;
+  const [k, c, id] = parts;
+  if (!(k === "infinity" || TS.test(k)) || !TS.test(c) || !/^[0-9A-Za-z_-]{1,64}$/.test(id)) return null;
+  return { k, c, id };
+}
+
+type SnapshotOptions = { limit?: number; afterQuestion?: string | null; afterMerge?: string | null };
+
+type SnapshotRow = {
+  total: number;
+  next_decide: Date | string | null;
+  high_risk: number;
+  next_drop: Date | string | null;
+  merge_requests: number;
+  question_rows: WaitingRow[] | string | null;
+  question_after: number;
+  merge_rows: WaitingRow[] | string | null;
+  merge_after: number;
+};
+
+/**
+ * The counts and each kind's page, in ONE statement (one snapshot). Returns
+ * the query without awaiting it, so a caller can also run it inside a
+ * read-only transaction next to another read (see /api/questions).
+ */
+export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOptions = {}): Promise<unknown> {
+  const limit = Math.max(0, Math.min(opts.limit ?? WAITING_ROW_LIMIT, WAITING_ROW_LIMIT));
+  const q = parseCursor(opts.afterQuestion);
+  const m = parseCursor(opts.afterMerge);
+  return db`
+    WITH w AS (
+      SELECT id::text AS id, project, status, created_at, payload,
+             COALESCE(payload->>'kind', '') = 'merge_pr' AS is_merge,
+             COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k
+      FROM questions
+      WHERE tenant_id = ${tenantId}::uuid
+        AND status IN ('open', 'escalated', 'asked')
+        AND payload->>'answer' IS NULL
+        AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+          AND payload->>'escalated_at' IS NULL
+          AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
+    ),
+    wc AS (
+      SELECT w.*,
+             CASE WHEN sort_k = 'infinity'::timestamptz THEN 'infinity'
+               ELSE to_char(sort_k AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END
+             || '|' || to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+             || '|' || id AS cursor
+      FROM w
+    ),
+    qa AS (
+      SELECT * FROM wc WHERE NOT is_merge
+        AND (${q?.k ?? null}::text IS NULL
+          OR (sort_k, created_at, id COLLATE "C") > (${q?.k ?? null}::timestamptz, ${q?.c ?? null}::timestamptz, ${q?.id ?? null}::text COLLATE "C"))
+    ),
+    ma AS (
+      SELECT * FROM wc WHERE is_merge
+        AND (${m?.k ?? null}::text IS NULL
+          OR (sort_k, created_at, id COLLATE "C") > (${m?.k ?? null}::timestamptz, ${m?.c ?? null}::timestamptz, ${m?.id ?? null}::text COLLATE "C"))
+    ),
+    qp AS (SELECT * FROM qa ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${limit}),
+    mp AS (SELECT * FROM ma ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${limit})
+    SELECT
+      (SELECT count(*) FROM w WHERE NOT is_merge)::int AS total,
+      (SELECT min((payload->>'decide_at')::timestamptz) FROM w
+        WHERE NOT is_merge AND COALESCE(payload->>'authority', 'po') <> 'owner') AS next_decide,
+      (SELECT count(*) FROM w WHERE NOT is_merge AND payload->>'authority' = 'owner')::int AS high_risk,
+      (SELECT min((payload->>'decide_at')::timestamptz) FROM w
+        WHERE NOT is_merge AND payload->>'authority' = 'owner') AS next_drop,
+      (SELECT count(*) FROM w WHERE is_merge)::int AS merge_requests,
+      (SELECT COALESCE(json_agg(json_build_object(
+          'id', id, 'project', project, 'status', status, 'created_at', created_at,
+          'payload', payload, 'cursor', cursor)
+        ORDER BY sort_k, created_at, id COLLATE "C"), '[]'::json) FROM qp) AS question_rows,
+      (SELECT count(*) FROM qa)::int AS question_after,
+      (SELECT COALESCE(json_agg(json_build_object(
+          'id', id, 'project', project, 'status', status, 'created_at', created_at,
+          'payload', payload, 'cursor', cursor)
+        ORDER BY sort_k, created_at, id COLLATE "C"), '[]'::json) FROM mp) AS merge_rows,
+      (SELECT count(*) FROM ma)::int AS merge_after
+  `;
+}
+
+function rowsOf(v: WaitingRow[] | string | null): WaitingRow[] {
+  if (v == null) return [];
+  return typeof v === "string" ? (JSON.parse(v) as WaitingRow[]) : v;
+}
+
+function page(rows: WaitingRow[], after: number): WaitingPage {
+  const remaining = Math.max(Number(after) - rows.length, 0);
+  return { rows, remaining, next: remaining > 0 && rows.length ? rows[rows.length - 1].cursor : null };
+}
+
+/** Fold the snapshot statement's one row. */
+export function foldSnapshot(result: unknown): WaitingSnapshot {
+  const r = (result as SnapshotRow[])[0];
+  if (!r) {
+    return { counts: NO_QUESTIONS, questions: page([], 0), merges: page([], 0) };
+  }
   const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
   return {
-    total: Number(r.total),
-    nextDecide: iso(r.next_decide),
-    highRisk: Number(r.high_risk),
-    nextDrop: iso(r.next_drop),
-    readyToMerge: Number(r.ready_to_merge ?? 0),
+    counts: {
+      total: Number(r.total),
+      nextDecide: iso(r.next_decide),
+      highRisk: Number(r.high_risk),
+      nextDrop: iso(r.next_drop),
+      mergeRequests: Number(r.merge_requests ?? 0),
+    },
+    questions: page(rowsOf(r.question_rows), r.question_after),
+    merges: page(rowsOf(r.merge_rows), r.merge_after),
   };
 }
 
-/** The waiting rows themselves (questions and merge prompts), oldest first. */
-export async function waitingQuestionRows(db: Sql, tenantId: string): Promise<WaitingRow[]> {
-  return (await db`
-    SELECT id::text AS id, project, status, created_at, payload FROM questions
-    WHERE tenant_id = ${tenantId}::uuid
-      AND status IN ('open', 'escalated', 'asked')
-      AND payload->>'answer' IS NULL
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-    ORDER BY created_at, id
-    LIMIT ${WAITING_ROW_LIMIT}
-  `) as WaitingRow[];
+/** Counts and each kind's first (or next) page, from one snapshot. */
+export async function waitingSnapshot(db: Sql, tenantId: string, opts: SnapshotOptions = {}): Promise<WaitingSnapshot> {
+  return foldSnapshot(await waitingSnapshotQuery(db, tenantId, opts));
 }
 
-/** "33 questions" / "6 PRs ready for you to merge", the same words everywhere. */
-export function countWords(q: Pick<QuestionsWaiting, "total" | "readyToMerge">): string | null {
+/** The counts alone: the same statement with empty pages. */
+export async function waitingQuestionCounts(db: Sql, tenantId: string): Promise<QuestionsWaiting> {
+  return (await waitingSnapshot(db, tenantId, { limit: 0 })).counts;
+}
+
+/** Order a mix of both kinds' rows by the one priority: the SQL's, compared as cursor text. */
+export function byPriority<T extends { cursor: string }>(a: T, b: T): number {
+  return a.cursor < b.cursor ? -1 : a.cursor > b.cursor ? 1 : 0;
+}
+
+/** "33 questions waiting on you · 6 merge requests waiting on you", the same words everywhere. */
+export function countWords(q: Pick<QuestionsWaiting, "total" | "mergeRequests">): string | null {
   const parts: string[] = [];
-  const ready = q.readyToMerge ?? 0;
+  const merges = q.mergeRequests ?? 0;
   if (q.total > 0) parts.push(`${q.total} question${q.total === 1 ? "" : "s"} waiting on you`);
-  if (ready > 0) parts.push(`${ready} PR${ready === 1 ? "" : "s"} ready for you to merge`);
+  if (merges > 0) parts.push(`${merges} merge request${merges === 1 ? "" : "s"} waiting on you`);
   return parts.length ? parts.join(" · ") : null;
 }

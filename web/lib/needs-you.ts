@@ -226,10 +226,10 @@ function day(isoDate: string): string {
 
 /** "3 questions · the PO decides the next one Mon, Dec 14 · 1 high-risk drops Tue, Dec 15" */
 export function questionsLine(q: QuestionsWaiting, now: Date = new Date()): string | null {
-  const ready = q.readyToMerge ?? 0;
-  if (q.total === 0 && ready === 0) return null;
+  const merges = q.mergeRequests ?? 0;
+  if (q.total === 0 && merges === 0) return null;
   const parts: string[] = [];
-  if (ready > 0) parts.push(`${ready} PR${ready === 1 ? "" : "s"} ready for you to merge`);
+  if (merges > 0) parts.push(`${merges} merge request${merges === 1 ? "" : "s"} waiting on you`);
   if (q.total === 0) return parts.join(" · ");
   parts.push(`${q.total} question${q.total === 1 ? "" : "s"}`);
   if (q.nextDecide) {

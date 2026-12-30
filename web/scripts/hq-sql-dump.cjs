@@ -9,7 +9,9 @@
 //
 // The file defaults to lib/runs.ts, whose readers call sql() from ./db.
 // With --db the reader takes the query function as its first argument
-// (lib/questions-waiting.ts). The module may import nothing but ./db.
+// (lib/questions-waiting.ts, lib/queries.ts openQuestionsQuery). An argument
+// that starts with { or is null is parsed as JSON. Other relative imports
+// get inert stubs: the reader must build its SQL from its arguments alone.
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -38,7 +40,13 @@ vm.runInNewContext(compiled, {
   Map,
   Set,
   Date,
-  require: (name) => (name === "./db" ? { sql: () => query } : require(name)),
+  require: (name) =>
+    name === "./db"
+      ? { sql: () => query }
+      : name.startsWith("./")
+        ? new Proxy({}, { get: () => () => undefined })
+        : require(name),
 });
-const call = dbArg ? mod[fn](query, ...argv) : mod[fn](...argv);
+const args = argv.map((a) => (a === "null" || a.startsWith("{") ? JSON.parse(a) : a));
+const call = dbArg ? mod[fn](query, ...args) : mod[fn](...args);
 Promise.resolve(call).then(() => process.stdout.write(JSON.stringify(captured)));

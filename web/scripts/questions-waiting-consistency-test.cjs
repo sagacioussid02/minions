@@ -62,7 +62,18 @@ test("the canonical set is exactly the statuses loadNeedsYou counts", () => {
   assert.deepEqual([...inbox.WAITING_QUESTION_STATUSES].sort(), ["asked", "escalated", "open"]);
   // #789: loadNeedsYou counts through lib/questions-waiting, the one definition.
   const one = fs.readFileSync(path.join(__dirname, "../lib/questions-waiting.ts"), "utf8");
-  assert.equal(one.split("status IN ('open', 'escalated', 'asked')").length - 1, 2);
+  // #804: one statement holds the counts and both kinds' pages.
+  assert.equal(one.split("status IN ('open', 'escalated', 'asked')").length - 1, 1);
+  // /api/questions' waiting rows use the same clause, the same priority and
+  // the same page size, and are read in one snapshot with the counts.
+  const queries = fs.readFileSync(path.join(__dirname, "../lib/queries.ts"), "utf8");
+  assert.ok(queries.includes("(status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL)"));
+  assert.match(one, /WAITING_ROW_LIMIT = 200;/);
+  assert.match(queries, /const WAITING_PAGE = 200;/);
+  const route = fs.readFileSync(path.join(__dirname, "../app/api/questions/route.ts"), "utf8");
+  assert.match(route, /readOnly: true, isolationLevel: "RepeatableRead"/);
+  assert.match(route, /waitingSnapshotQuery\(tx/);
+  assert.match(route, /openQuestionsQuery\(tx/);
   const needsYou = fs.readFileSync(path.join(__dirname, "../lib/needs-you.ts"), "utf8");
   assert.match(needsYou, /waitingQuestionCounts\(db, tenantId\)/);
 });

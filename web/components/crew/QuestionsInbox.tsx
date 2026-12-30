@@ -51,13 +51,13 @@ export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = 
     >
       <h2 className="mb-3 flex items-center gap-2 text-xs uppercase tracking-wider text-[var(--text-muted)]">
         Questions for you
-        {/* #789: the server's one waiting count (questions; PRs to merge apart). */}
+        {/* #789: the server's one waiting count (questions; merge requests apart). */}
         <span className="rounded bg-[var(--bg-surface)] px-1.5 font-mono text-[10px]">
           {q.data?.waiting?.total ?? open.filter((item) => item.kind !== "merge_pr").length}
         </span>
-        {(q.data?.waiting?.readyToMerge ?? 0) > 0 && (
+        {(q.data?.waiting?.mergeRequests ?? 0) > 0 && (
           <span className="normal-case tracking-normal">
-            · {q.data?.waiting?.readyToMerge} PR{q.data?.waiting?.readyToMerge === 1 ? "" : "s"} ready to merge
+            · {q.data?.waiting?.mergeRequests} merge request{q.data?.waiting?.mergeRequests === 1 ? "" : "s"}
           </span>
         )}
       </h2>

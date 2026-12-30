@@ -15,6 +15,10 @@ import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnap
 import { verifyPrUrl, type PrVerification } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
+import type { Cursor } from "./questions-waiting";
+
+/** lib/questions-waiting WAITING_ROW_LIMIT (a test pins them equal; type-only import keeps this module's loaders unchanged). */
+const WAITING_PAGE = 200;
 import type { ReviewRow } from "./review-learning";
 import {
   type ActivityEvent,
@@ -865,7 +869,70 @@ export async function costSummaryFor(tid: string): Promise<CostSummary> {
 export async function listOpenQuestions(): Promise<Question[]> {
   const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
+  return mapOpenQuestions(await openQuestionsQuery(s as unknown as QuestionsSql, tid));
+}
+
+type QuestionsSql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+
+/**
+ * Continue one waiting kind after a cursor from lib/questions-waiting
+ * (#804): only that kind's waiting rows after it, in the one priority.
+ */
+export type OpenQuestionsPage = { kind: "questions" | "merges"; after: Cursor };
+
+/**
+ * The /api/questions read, un-awaited so the route can run it in one
+ * read-only snapshot with the waiting counts (#804, Dot). Waiting rows come
+ * in the one priority from lib/questions-waiting (nearest decide_at first,
+ * none last, oldest, id), each kind paged apart (WAITING_PAGE);
+ * recently settled rows follow, newest first, at most 50.
+ */
+export function openQuestionsQuery(s: QuestionsSql, tid: string, page: OpenQuestionsPage | null = null): Promise<unknown> {
+  const pageKind = page?.kind ?? null;
+  return s`
+    WITH base AS (
+      SELECT q.*,
+             (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL) AS waiting,
+             COALESCE(payload->>'kind', '') = 'merge_pr' AS is_merge,
+             COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k
+      FROM questions q
+      WHERE q.tenant_id = ${tid}
+        AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+          AND payload->>'escalated_at' IS NULL
+          AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
+        AND (
+          -- Waiting: the same set lib/questions-waiting counts (#789).
+          (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL)
+          -- Dropped in the last two weeks: answering one reopens it.
+          OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
+          -- Decided by the crew in the last two weeks: answering one overrides it.
+          OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
+        )
+    ),
+    paged AS (
+      SELECT * FROM base
+      WHERE ${pageKind}::text IS NULL
+        OR (waiting AND is_merge = (${pageKind}::text = 'merges')
+          AND (sort_k, created_at, id::text COLLATE "C")
+            > (${page?.after.k ?? null}::timestamptz, ${page?.after.c ?? null}::timestamptz, ${page?.after.id ?? null}::text COLLATE "C"))
+    ),
+    ranked AS (
+      SELECT paged.*,
+             count(*) OVER (PARTITION BY waiting, is_merge)::int AS kind_after,
+             row_number() OVER (
+               PARTITION BY waiting, is_merge
+               ORDER BY CASE WHEN waiting THEN sort_k END,
+                        CASE WHEN waiting THEN created_at END,
+                        CASE WHEN waiting THEN id::text END COLLATE "C",
+                        CASE WHEN NOT waiting THEN created_at END DESC,
+                        CASE WHEN NOT waiting THEN id::text END COLLATE "C" DESC
+             ) AS rn,
+             CASE WHEN sort_k = 'infinity'::timestamptz THEN 'infinity'
+               ELSE to_char(sort_k AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END
+             || '|' || to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+             || '|' || id::text AS cursor
+      FROM paged
+    )
     SELECT
       id,
       project,
@@ -911,26 +978,31 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'recommendation' AS recommendation,
       COALESCE((payload->>'nudges_sent')::int, 0) AS nudges_sent,
       payload->>'meeting_run_id' AS meeting_run_id,
-      payload->>'kind' AS kind
-    FROM questions
-    WHERE tenant_id = ${tid}
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-      AND (
-        -- Waiting: the same set lib/questions-waiting counts (#789).
-        (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL)
-        -- Dropped in the last two weeks: answering one reopens it.
-        OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
-        -- Decided by the crew in the last two weeks: answering one overrides it.
-        OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
-      )
+      payload->>'kind' AS kind,
+      waiting,
+      cursor,
+      kind_after
+    FROM ranked AS questions
+    WHERE rn <= CASE WHEN waiting THEN ${WAITING_PAGE}::int ELSE 50 END
     -- #789: waiting rows first, so recently settled ones can never push a
-    -- waiting question off the list; the counts come from
-    -- lib/questions-waiting and are never capped.
-    ORDER BY (status IN ('open', 'escalated', 'asked')) DESC, created_at DESC, id DESC
-    LIMIT 200
-  `) as Array<{
+    -- waiting question off the list; questions before merge requests, each
+    -- in the one priority.
+    ORDER BY waiting DESC, is_merge, rn
+  `;
+}
+
+/** Waiting rows of one kind after this page, by the same snapshot (#804). */
+export type OpenQuestionsMeta = { questionsAfter: number; mergesAfter: number };
+
+export function openQuestionsMeta(result: unknown): OpenQuestionsMeta {
+  const rows = result as Array<{ waiting: boolean; kind: string | null; kind_after: number }>;
+  const after = (merge: boolean) =>
+    Number(rows.find((r) => r.waiting && (r.kind === "merge_pr") === merge)?.kind_after ?? 0);
+  return { questionsAfter: after(false), mergesAfter: after(true) };
+}
+
+export function mapOpenQuestions(result: unknown): Question[] {
+  const rows = result as Array<{
     id: string;
     project: string;
     asker_role: string;
@@ -962,6 +1034,8 @@ export async function listOpenQuestions(): Promise<Question[]> {
     nudges_sent: number;
     meeting_run_id: string | null;
     kind: string | null;
+    waiting: boolean;
+    cursor: string;
   }>;
 
   return rows.map((r) => ({
@@ -1000,6 +1074,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
     nudges_sent: Number(r.nudges_sent),
     meeting_run_id: r.meeting_run_id,
     kind: r.kind,
+    ...(r.waiting ? { cursor: r.cursor } : {}),
   }));
 }
 
