@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -226,7 +227,7 @@ class FailoverLLM(BaseLLM):
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
-                refusal = self._refuse_fallback(step, messages)
+                refusal = self._refuse_fallback(step, messages, args, kwargs)
                 if refusal:
                     reasons.append(f"{step.label}: {refusal}")
                     continue
@@ -254,7 +255,7 @@ class FailoverLLM(BaseLLM):
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
-                refusal = self._refuse_fallback(step, messages)
+                refusal = self._refuse_fallback(step, messages, args, kwargs)
                 if refusal:
                     reasons.append(f"{step.label}: {refusal}")
                     continue
@@ -304,8 +305,17 @@ class FailoverLLM(BaseLLM):
             except Exception:  # noqa: BLE001 — a provider without stop support still answers
                 pass
 
-    def _refuse_fallback(self, step: FailoverStep, messages: Any) -> str | None:
-        worst = worst_case_cost(step, messages)
+    def _refuse_fallback(
+        self,
+        step: FailoverStep,
+        messages: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> str | None:
+        try:
+            worst = worst_case_cost(step, messages, *args, **(kwargs or {}))
+        except UnboundedRequestError as e:
+            return str(e)
         if worst > self._max_call_usd:
             return f"worst-case ${worst:.2f} exceeds the ${self._max_call_usd:.2f} per-call cap"
         if self._budget_guard is not None:
@@ -316,11 +326,88 @@ class FailoverLLM(BaseLLM):
         return None
 
 
-def worst_case_cost(step: FailoverStep, messages: Any) -> float:
-    """Estimated cost of this call if it uses the whole output budget."""
-    prompt_tokens = len(json.dumps(messages, default=str)) // 4
-    max_out = int(getattr(step.llm, "max_tokens", None) or 4096)
-    return (prompt_tokens * step.input_per_m + max_out * step.output_per_m) / 1_000_000
+class UnboundedRequestError(ValueError):
+    """A request whose billable size or price cannot be bounded."""
+
+
+#: Positional parameters of ``BaseLLM.call`` after ``messages``, in order.
+_CALL_PARAMS = (
+    "tools",
+    "callbacks",
+    "available_functions",
+    "from_task",
+    "from_agent",
+    "response_model",
+)
+#: Parameters that are sent to the provider and billed as input.
+_BILLED = frozenset({"tools", "response_model"})
+#: Parameters that stay local (handlers and context objects), never sent.
+_LOCAL = frozenset({"callbacks", "available_functions", "from_task", "from_agent"})
+
+
+def _billable(value: Any) -> Any:
+    """What a request part sends to the provider, as JSON-able data; an
+    object whose wire form can't be known is refused (Dot, #795 r2)."""
+    from pydantic import BaseModel
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _billable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_billable(v) for v in value]
+    if isinstance(value, type) and issubclass(value, BaseModel):
+        return value.model_json_schema()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    schema = getattr(value, "args_schema", None)
+    if isinstance(schema, type) and issubclass(schema, BaseModel):  # a CrewAI tool
+        return {
+            "name": str(getattr(value, "name", "")),
+            "description": str(getattr(value, "description", "")),
+            "parameters": schema.model_json_schema(),
+        }
+    raise UnboundedRequestError(
+        f"request input of type {type(value).__name__} cannot be bounded; fallback refused"
+    )
+
+
+def _rate(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UnboundedRequestError(f"{what} is not a number; fallback refused")
+    if not math.isfinite(value) or value < 0:
+        raise UnboundedRequestError(f"{what} is not a finite, non-negative price; fallback refused")
+    return float(value)
+
+
+def worst_case_cost(step: FailoverStep, messages: Any, *args: Any, **kwargs: Any) -> float:
+    """Estimated cost of this call if it uses the whole output budget.
+
+    Input is everything the provider bills: the messages and the tools and
+    response schema the call passes, positionally or by keyword. Handlers
+    and context objects that stay local are not counted. Anything else, an
+    unknown argument or an object whose wire form can't be known, raises
+    ``UnboundedRequestError`` rather than being priced as free. So do prices
+    or an output budget that are not finite and non-negative."""
+    if len(args) > len(_CALL_PARAMS):
+        raise UnboundedRequestError("unexpected request arguments; fallback refused")
+    parts: dict[str, Any] = dict(zip(_CALL_PARAMS, args, strict=False))
+    for key, value in kwargs.items():
+        if key in parts:
+            raise UnboundedRequestError(f"request argument {key} given twice; fallback refused")
+        parts[key] = value
+    unknown = sorted(set(parts) - _BILLED - _LOCAL)
+    if unknown:
+        raise UnboundedRequestError(f"unknown request input {', '.join(unknown)}; fallback refused")
+    billed = {"messages": _billable(messages)}
+    billed.update({k: _billable(v) for k, v in parts.items() if k in _BILLED and v is not None})
+    prompt_tokens = len(json.dumps(billed, sort_keys=True)) // 4
+    max_out = getattr(step.llm, "max_tokens", None) or 4096
+    if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out < 0:
+        raise UnboundedRequestError("the step's output budget is not bounded; fallback refused")
+    input_rate = _rate(step.input_per_m, "the step's input price")
+    output_rate = _rate(step.output_per_m, "the step's output price")
+    return (prompt_tokens * input_rate + max_out * output_rate) / 1_000_000
 
 
 def _short(exc: BaseException) -> str:
@@ -534,6 +621,8 @@ def budget_refusal(
     run_project: str | None,
     read: BudgetRead | None,
     amount_usd: float,
+    founder_tenant: str | None = None,
+    founder_projects: frozenset[str] = frozenset(),
 ) -> str | None:
     """Why a paid fallback step is refused for this call, or None (#166).
 
@@ -553,15 +642,25 @@ def budget_refusal(
     to ledger precision) would pass it: the monthly cap against this month,
     the sandbox cap against all time. Arithmetic is exact (``Decimal``).
 
-    A founder call is one with a project attribution and no tenant, outside
-    any tenant scope and any tenant run: the legacy founder path, whose own
-    crons enforce its budget. Absence of attribution alone is not that.
+    A founder call is the trusted legacy founder path, and its own crons
+    enforce its budget: no tenant attribution, no tenant scope, a project
+    attribution naming one of the founder's own projects
+    (``founder_projects``), and either no run or the founder's run
+    (``founder_tenant``, the run recorder's configured founder) for that same
+    project. Absence of attribution alone is not that (Dot, #795 r2).
     """
     if not tenant_id:
-        if scope_tenant or run_tenant:
-            return "unattributed call inside a tenant's scope or run; fallback refused"
+        if scope_tenant:
+            return "unattributed call inside a tenant scope; fallback refused"
         if not project:
             return "call with no attribution; fallback refused"
+        if project not in founder_projects:
+            return "unattributed call for a project that is not the founder's; fallback refused"
+        if run_tenant is not None:
+            if not founder_tenant or not _same_tenant(run_tenant, founder_tenant):
+                return "unattributed call inside a tenant's run; fallback refused"
+            if run_project and run_project != project:
+                return "call attributed to another project than its run; fallback refused"
         return None
     if scope_tenant and not _same_tenant(scope_tenant, tenant_id):
         return "call attributed to another tenant than its scope; fallback refused"
@@ -581,11 +680,12 @@ def budget_refusal(
         monthly = _cap(manifest.get("monthly_budget_usd"), "monthly budget", required=True)
         sandbox = _cap(manifest.get("sandbox_budget_usd"), "sandbox budget", required=False)
         month, lifetime = _usd(read.month_usd), _usd(read.lifetime_usd)
-        worst = _usd(amount_usd).quantize(_MICRO, rounding=ROUND_CEILING)
+        raw = _usd(amount_usd)
     except (InvalidOperation, ValueError) as bad:
         return f"budget unreadable ({bad}); fallback refused"
-    if worst < 0:
+    if raw < 0 or raw.is_signed():
         return "budget unreadable (negative call estimate); fallback refused"
+    worst = raw.quantize(_MICRO, rounding=ROUND_CEILING)
     if monthly is not None and (month >= monthly or month + worst > monthly):
         return (
             f"tenant budget reached (${month:.2f} committed plus up to ${worst:.4f} "
@@ -705,6 +805,8 @@ def tenant_budget_guard(step: FailoverStep, amount_usd: float) -> None:
             raise FallbackBudgetError(
                 f"budget unreadable ({type(e).__name__}); fallback refused"
             ) from e
+    from minions.founder_projects import FOUNDER_PROJECTS
+
     refusal = budget_refusal(
         tenant_id=tenant_id,
         project=project,
@@ -713,6 +815,10 @@ def tenant_budget_guard(step: FailoverStep, amount_usd: float) -> None:
         run_project=run_project,
         read=read,
         amount_usd=amount_usd,
+        founder_tenant=(os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None,
+        founder_projects=frozenset(
+            name for m in FOUNDER_PROJECTS for name in (m.slug, m.display_name)
+        ),
     )
     if refusal:
         raise FallbackBudgetError(refusal)

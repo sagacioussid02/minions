@@ -61,8 +61,10 @@ class FakeLLM:
         return 200_000
 
 
-def _step(label: str, llm: FakeLLM, *, out_per_m: float = 15.0) -> FailoverStep:
-    return FailoverStep(label, "provider", llm, f"x/{label}", 3.0, out_per_m)
+def _step(
+    label: str, llm: FakeLLM, *, out_per_m: float = 15.0, in_per_m: float = 3.0
+) -> FailoverStep:
+    return FailoverStep(label, "provider", llm, f"x/{label}", in_per_m, out_per_m)
 
 
 def _cascade(*steps: FailoverStep, **kw: Any) -> tuple[FailoverLLM, list[tuple[str, str]]]:
@@ -443,6 +445,7 @@ def test_a_broken_unconfigured_hook_never_breaks_the_call() -> None:
 
 _T = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
 _OTHER = "9d24dd7e-0000-4000-8000-000000000001"
+_FOUNDER = "00000000-0000-4000-8000-00000000f0f0"
 
 
 def _read(month: str = "0", lifetime: str = "0", **manifest: Any) -> Any:
@@ -459,6 +462,7 @@ def _refusal(**kw: Any) -> str | None:
     base: dict[str, Any] = {
         "tenant_id": _T, "project": "go-tally", "scope_tenant": None, "run_tenant": None,
         "run_project": None, "read": _read(), "amount_usd": 0.01,
+        "founder_tenant": _FOUNDER, "founder_projects": frozenset({"twin", "AaaG"}),
     }  # fmt: skip
     base.update(kw)
     return llm_failover.budget_refusal(**base)
@@ -466,8 +470,13 @@ def _refusal(**kw: Any) -> str | None:
 
 def test_budget_refusal_allows_a_fitting_call_and_the_explicit_founder_path() -> None:
     assert _refusal(read=_read("3")) is None
-    # Founder legacy path: a project attribution, no tenant, scope or run.
-    assert _refusal(tenant_id="", read=None) is None
+    # The trusted founder path: a founder project, no tenant or scope, and
+    # either no run or the founder's run for that project.
+    assert _refusal(tenant_id="", project="twin", read=None) is None
+    assert (
+        _refusal(tenant_id="", project="twin", read=None, run_tenant=_FOUNDER, run_project="twin")
+        is None
+    )
     # An explicit 0 is no cap (budget.evaluate's policy); sandbox absent is none.
     assert _refusal(read=_read("50", "50", monthly_budget_usd=0, sandbox_budget_usd=None)) is None
     # A run may name its project by key.
@@ -478,7 +487,16 @@ def test_budget_refusal_allows_a_fitting_call_and_the_explicit_founder_path() ->
     ("kw", "why"),
     [
         ({"tenant_id": "", "scope_tenant": _T}, "unattributed call inside a tenant"),
-        ({"tenant_id": "", "run_tenant": _T}, "unattributed call inside a tenant"),
+        ({"tenant_id": "", "project": "twin", "run_tenant": _T}, "inside a tenant's run"),
+        (
+            {"tenant_id": "", "project": "twin", "founder_tenant": None, "run_tenant": _FOUNDER},
+            "inside a tenant's run",
+        ),
+        (
+            {"tenant_id": "", "project": "twin", "run_tenant": _FOUNDER, "run_project": "AaaG"},
+            "another project than its run",
+        ),
+        ({"tenant_id": "", "project": "go-tally"}, "not the founder's"),
         ({"tenant_id": "", "project": ""}, "no attribution"),
         ({"scope_tenant": _OTHER}, "another tenant than its scope"),
         ({"run_tenant": _OTHER}, "another tenant than its run"),
@@ -609,3 +627,127 @@ def test_the_budget_read_is_one_statement() -> None:
     sql = llm_failover.budget_read_sql()
     assert sql.count("SELECT") >= 3 and sql.strip().startswith("WITH")
     assert "to_regclass" not in sql  # a missing table is an error, never zero
+
+
+def test_budget_refusal_checks_the_amount_before_rounding_it() -> None:
+    for bad in (-0.00000001, -0.0, float("nan"), float("inf")):
+        got = _refusal(amount_usd=bad)
+        assert got is not None and "unreadable" in got
+
+
+class _Args(__import__("pydantic").BaseModel):
+    path: str
+    contents: str
+
+
+class _Tool:
+    name = "write_file"
+    description = "Write a file. " * 1000  # a large, valid tool definition
+    args_schema = _Args
+
+
+def test_worst_case_counts_tools_and_response_schema_positionally_or_by_keyword() -> None:
+    step = _step("x", FakeLLM(max_tokens=100), in_per_m=3.0, out_per_m=15.0)
+    small = worst_case_cost(step, "hi")
+    assert small < 0.01
+    with_tools = worst_case_cost(step, "hi", tools=[_Tool()])
+    assert with_tools > 0.01
+    assert worst_case_cost(step, "hi", [_Tool()]) == with_tools
+    assert worst_case_cost(step, "hi", response_model=_Args) > small
+    # Local handlers and context are not billed.
+    assert worst_case_cost(step, "hi", callbacks=[object()], from_agent=object()) == small
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "why"),
+    [
+        ((), {"extra_body": {"x": 1}}, "unknown request input"),
+        ((), {"tools": [object()]}, "cannot be bounded"),
+        (([],), {"tools": []}, "given twice"),
+        ((None,) * 7, {}, "unexpected request arguments"),
+    ],
+)
+def test_an_unbounded_request_is_refused(
+    args: tuple[Any, ...], kwargs: dict[str, Any], why: str
+) -> None:
+    step = _step("x", FakeLLM(max_tokens=100))
+    with pytest.raises(llm_failover.UnboundedRequestError, match=why):
+        worst_case_cost(step, "hi", *args, **kwargs)
+
+
+def test_unbounded_prices_or_output_are_refused() -> None:
+    for kw in ({"in_per_m": -1.0}, {"out_per_m": float("nan")}):
+        with pytest.raises(llm_failover.UnboundedRequestError):
+            worst_case_cost(_step("x", FakeLLM(), **kw), "hi")
+    with pytest.raises(llm_failover.UnboundedRequestError, match="output budget"):
+        worst_case_cost(_step("x", FakeLLM(max_tokens=-5)), "hi")
+
+
+def test_a_tool_heavy_call_cannot_pass_the_remaining_cap_sync_or_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from minions import cost
+
+    monkeypatch.setattr(
+        llm_failover,
+        "read_budget",
+        lambda tenant, project, now: llm_failover.BudgetRead(
+            manifests=[{"monthly_budget_usd": 10}],
+            month_usd=Decimal("9.99"),
+            lifetime_usd=Decimal("9.99"),
+        ),  # fmt: skip
+    )
+    token = cost._attribution.set(
+        {"project": "go-tally", "decision_id": "d", "role": "engineer", "tenant_id": _T}
+    )
+    fallback = FakeLLM("paid", max_tokens=100)
+    llm, _ = _cascade(
+        _step("anthropic", FakeLLM(StatusError(529, "Overloaded"))),
+        _step("openrouter", fallback, in_per_m=3.0, out_per_m=15.0),
+        budget_guard=llm_failover.tenant_budget_guard,
+    )
+    try:
+        with pytest.raises(LLMProvidersExhaustedError, match="tenant budget reached"):
+            llm.call("hi", tools=[_Tool()])
+        with pytest.raises(LLMProvidersExhaustedError, match="tenant budget reached"):
+            asyncio.run(llm.acall("hi", [_Tool()]))
+        with pytest.raises(LLMProvidersExhaustedError, match="cannot be bounded"):
+            llm.call("hi", tools=[object()])
+        assert fallback.calls == 0
+        # A small call that fits still runs.
+        assert llm.call("hi") == "paid"
+    finally:
+        cost._attribution.reset(token)
+
+
+def test_the_founder_run_keeps_its_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dot #795 r2 item 1: a founder planning run records under the
+    configured founder tenant while its cost attribution has no tenant."""
+    from types import SimpleNamespace
+
+    from minions import cost
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", _FOUNDER)
+    run = SimpleNamespace(run=SimpleNamespace(tenant_id=_FOUNDER, project="twin"))
+    monkeypatch.setattr("minions.runs.api.current_run", lambda: run)
+    token = cost._attribution.set(
+        {"project": "twin", "decision_id": "d", "role": "manager", "tenant_id": ""}
+    )
+    fallback = FakeLLM("served")
+    llm, _ = _cascade(
+        _step("anthropic", FakeLLM(StatusError(529, "Overloaded"))),
+        _step("openrouter", fallback),
+        budget_guard=llm_failover.tenant_budget_guard,
+    )
+    try:
+        assert llm.call("hi") == "served"
+        # The same run attributed to a non-founder project is refused.
+        cost._attribution.set(
+            {"project": "go-tally", "decision_id": "d", "role": "", "tenant_id": ""}
+        )
+        with pytest.raises(LLMProvidersExhaustedError, match="not the founder's"):
+            llm.call("hi")
+    finally:
+        cost._attribution.reset(token)
