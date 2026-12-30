@@ -703,61 +703,68 @@ def _scope_reasons(item: PlanItem) -> list[str]:
 # ---- already on main (#807) ----------------------------------------------------
 #
 # Every other check here flags what does NOT exist. ts-tally Sprint 3 proposed
-# src/formatMoney.ts, which was already on main and already exported
-# formatMoney, and passed every check. An order is already done on the default
-# branch when every file it names exists there and every DONE WHEN check that
-# can be read off the branch already holds there (exports: the symbol is on
-# the surface; file_contains: the file has the text), with at least one such
-# check and none that cannot be read (test_passes). Anything unknown is never
-# a violation.
+# src/formatMoney.ts and said it would ADD formatMoney, which was already on
+# main in that very file, and the order passed every check.
+#
+# The check is narrow on purpose (Dot r1): an order is already done on the
+# default branch only when it says it creates something (adds_symbols) and
+# every one of those symbols is already exported by one of the order's own
+# files there (module-scoped: another module exporting the same name is no
+# proof), every file it names exists there, and every DONE WHEN check that can
+# be read off the branch already holds there. A fix, which relies on symbols
+# rather than adding them, is never flagged: a symbol that exists says nothing
+# about whether its behaviour is right. Anything unknown is never a violation.
 
 
-def _already_on_main_reasons(
-    item: PlanItem, facts: PlanFacts | None, symbol_lookup: SymbolLookup | None
-) -> list[str]:
-    if facts is None or not item.files or item.subtasks:
+def _exported_by(path: str, text: str) -> set[str] | None:
+    """The names ``path`` exports, or None when its kind can't be read."""
+    if not is_source_path(path):
+        return None
+    if path.endswith(".py"):
+        found = py_exports(text, package_init=path.endswith("__init__.py"))
+        return set(found) if found is not None else None
+    if path.endswith(".go"):
+        return go_exports(text)
+    if path.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")):
+        return set(ts_exports(text).named)
+    return None
+
+
+def _already_on_main_reasons(item: PlanItem, facts: PlanFacts | None) -> list[str]:
+    if facts is None or not item.files or not item.adds_symbols or item.subtasks:
         return []
-    proof: list[str] = []
-    readable = 0
+    texts: dict[str, str] = {}
+    for path in item.files:
+        text = facts.exact_text(path)
+        if text is None:
+            return []  # a new file, or unknown
+        texts[path] = text
+    exported: set[str] = set()
+    for path, text in texts.items():
+        names = _exported_by(path, text)
+        if names is not None:
+            exported |= names
+    for name in item.adds_symbols:
+        if name not in exported:
+            return []
+    proof: list[str] = [f"exports {n}" for n in item.adds_symbols[:3]]
     for check in item.checks:
         if check.kind == "base_tests_pass":
             continue
         if check.kind == "test_passes":
             return []  # running a test is unknown here
         if check.kind == "exports":
-            if symbol_lookup is None:
+            if check.arg not in exported:
                 return []
-            try:
-                exists = symbol_lookup(check.arg)
-            except Exception:  # noqa: BLE001 - unknown, never a violation
-                return []
-            if exists is not True:
-                return []
-            proof.append(f"exports {check.arg}")
-            readable += 1
         elif check.kind == "file_contains":
-            text = facts.exact_text(check.arg)
+            text = texts.get(check.arg) or facts.exact_text(check.arg)
             if text is None or check.text not in text:
                 return []
             proof.append(f"{check.arg} contains {check.text!r}")
-            readable += 1
-    if readable == 0:
-        return []
-    for name in item.adds_symbols:
-        if symbol_lookup is None:
-            return []
-        try:
-            if symbol_lookup(name) is not True:
-                return []
-        except Exception:  # noqa: BLE001 - unknown, never a violation
-            return []
-    for path in item.files:
-        if facts.exact_text(path) is None:
-            return []
     files = ", ".join(item.files[:3]) + (" …" if len(item.files) > 3 else "")
     return [
-        f"its deliverable is already on the default branch: {files} exist and "
-        f"{'; '.join(proof[:3])} already hold there"
+        f"its deliverable is already on the default branch: {files} already "
+        f"{'; '.join(dict.fromkeys(proof))}"
     ]
 
 
@@ -784,7 +791,7 @@ def grounding_violations(
                 out.append(Violation(section, i, item.title, reason))
             for reason in _scope_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
-            for reason in _already_on_main_reasons(item, facts, symbol_lookup):
+            for reason in _already_on_main_reasons(item, facts):
                 out.append(Violation(section, i, item.title, reason))
     return out
 
