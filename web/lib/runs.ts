@@ -861,21 +861,20 @@ export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
   try {
     const rows = (await s`
       SELECT h.id::text AS id, h.project, h.operation, h.status, h.reason,
-             -- #166: what a hold consumed is read from the ledger rows stamped
-             -- with it (budget_holds.committed.held_sql), never from the
-             -- stored gross amount.
+             -- #166: what a hold consumed is the effective ledger rows it owns,
+             -- settled when each row was written (budget_holds.lineage), and
+             -- never an ambiguous one: the same rule as
+             -- budget_holds.committed.held_sql, which a native test runs
+             -- against this query.
              GREATEST(h.amount_usd - GREATEST(COALESCE((
                SELECT SUM(x.cost_usd) FROM cost_log x
                WHERE x.tenant_id = h.tenant_id AND x.project = h.project
+                 AND x.payload->>'hold_id' = h.id::text
+                 AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous'
                  AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate' AND EXISTS (
                    SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM x.tenant_id
                      AND f.payload->>'supersedes' = x.payload->>'entry_id'
                      AND COALESCE(f.payload->>'kind', 'final') = 'final'))
-                 AND (x.payload->>'hold_id' = h.id::text
-                   OR (x.payload->>'hold_id' IS NULL AND EXISTS (
-                     SELECT 1 FROM cost_log o
-                     WHERE o.tenant_id = x.tenant_id AND o.payload->>'hold_id' = h.id::text
-                       AND o.payload->>'entry_id' IN (x.payload->>'supersedes', x.payload->>'corrects'))))
              ), 0), 0), 0)::float8 AS held_usd,
              h.created_at
       FROM budget_holds h

@@ -45,10 +45,14 @@ class HoldStoreLike(Protocol):
         window that starts at ``since``."""
         ...
 
-    def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
-        """Write the cost row, stamped with the hold it belongs to, in one
-        write. The same entry recorded again identically writes nothing; the
-        same entry id with other content is refused."""
+    def record_spend(
+        self, hold_id: str, entry: CostEntry, *, now: datetime, fresh_id: bool = False
+    ) -> None:
+        """Write the cost row and settle which hold owns it, in one write
+        (``budget_holds.lineage``). The same entry recorded again with the
+        same content writes nothing, whatever the hold's state; the same id
+        with other content, or a parentless row replayed under another hold,
+        is refused. ``fresh_id`` says the writer assigned the entry id."""
         ...
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold: ...
@@ -173,33 +177,20 @@ class HoldStore:
             self._write(holds)
             return hold
 
-    def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
-        from dataclasses import replace
-
-        from minions.cost import read_log
+    def record_spend(
+        self, hold_id: str, entry: CostEntry, *, now: datetime, fresh_id: bool = False
+    ) -> None:
+        from minions.cost import json_write
 
         with self._lock:
             holds = self._read()
             h = holds.get(hold_id)
-            belongs = h is not None and h.live and model.matches(h, entry.tenant_id, entry.project)
-            row = replace(entry, hold_id=hold_id) if belongs else entry
-            p = self._cost_path()
-            if row.entry_id:
-                for old in read_log(p):
-                    if old.entry_id == row.entry_id and str(old.tenant_id or "") == str(
-                        row.tenant_id or ""
-                    ):
-                        if old.to_dict() == row.to_dict():
-                            return  # an identical replay: already recorded once
-                        raise HoldRefusedError(
-                            f"cost entry {row.entry_id} is already recorded with other content"
-                        )
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("a") as f:
-                f.write(json.dumps(row.to_dict()) + "\n")
-            if belongs and h is not None:
+            # The one writer settles the row's owner and lineage, and replays
+            # (budget_holds.lineage).
+            written = json_write(self._cost_path(), entry, requested=h, fresh_id=fresh_id)
+            if h is not None and written is not None and written.hold_id == h.id:
                 # The gross amount observed, for display; headroom reads the
-                # ledger (budget_holds.committed).
+                # ledger rows the hold owns.
                 holds[hold_id] = model.consume(h, entry.cost_usd, now=now)
                 self._write(holds)
 

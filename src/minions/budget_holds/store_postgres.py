@@ -18,13 +18,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from minions.budget_holds import model
-from minions.budget_holds.committed import LIVE_SQL, allocated_sql, effective_cost_sql, held_sql
+from minions.budget_holds.committed import (
+    LIVE_SQL,
+    admission_cost_sql,
+    allocated_sql,
+    effective_cost_sql,
+    held_sql,
+)
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
 from minions.cost import CostEntry, pg_insert
 from minions.db.connection import connect
@@ -63,7 +68,7 @@ def committed_in(cur: Any, *, tenant_id: str, project: str, since: datetime) -> 
     # could see the ledger before a concurrent settlement and the holds
     # after it, and undercount what is committed.
     cur.execute(
-        "SELECT (SELECT COALESCE(SUM(c.cost_usd), 0) FROM cost_log c "
+        f"SELECT (SELECT COALESCE(SUM({admission_cost_sql('c')}), 0) FROM cost_log c "
         "WHERE c.tenant_id = %s AND c.project = %s AND c.ts >= %s AND "
         f"{effective_cost_sql('c')}) + "
         f"(SELECT COALESCE(SUM({held_sql('h')}), 0) FROM budget_holds h "
@@ -116,7 +121,9 @@ class PostgresHoldStore:
             )
             return _hold(cur.fetchone())
 
-    def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
+    def record_spend(
+        self, hold_id: str, entry: CostEntry, *, now: datetime, fresh_id: bool = False
+    ) -> None:
         with connect() as conn, conn.cursor() as cur:
             # The same per-project lock reserve() takes, before the hold's row
             # lock (#166), so a settlement and a reservation for one project
@@ -131,30 +138,13 @@ class PostgresHoldStore:
             cur.execute(f"SELECT {_COLS} FROM budget_holds WHERE id = %s FOR UPDATE", (hold_id,))
             row = cur.fetchone()
             hold = _hold(row) if row is not None else None
-            belongs = (
-                hold is not None
-                and hold.live
-                and model.matches(hold, entry.tenant_id, entry.project)
-            )
-            stamped = replace(entry, hold_id=hold_id) if belongs else entry
-            if stamped.entry_id:
-                cur.execute(
-                    "SELECT payload FROM cost_log WHERE tenant_id IS NOT DISTINCT FROM %s "
-                    "AND payload->>'entry_id' = %s",
-                    (stamped.tenant_id, stamped.entry_id),
-                )
-                prior = [r[0] for r in cur.fetchall()]
-                if prior:
-                    if all(p == stamped.to_dict() for p in prior):
-                        return  # an identical replay: already recorded once
-                    raise HoldRefusedError(
-                        f"cost entry {stamped.entry_id} is already recorded with other content"
-                    )
-            pg_insert(cur, stamped)
-            if hold is None or not belongs:
+            # The one writer settles the row's owner and lineage, and replays
+            # (budget_holds.lineage), under the tenant's per-entry locks.
+            written = pg_insert(cur, entry, requested=hold, fresh_id=fresh_id)
+            if hold is None or written is None or written.hold_id != hold.id:
                 return
             # The gross amount observed, for display; headroom reads the
-            # stamped ledger rows.
+            # ledger rows the hold owns.
             new = model.consume(hold, entry.cost_usd, now=now)
             if new is hold:
                 return
