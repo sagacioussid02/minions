@@ -13,6 +13,16 @@ import {
 } from "@/lib/job-queries";
 import { JOB_STATUS_LABEL } from "@/lib/error-presentation";
 
+/**
+ * #800: the Jobs counts and list leave out routine site checks whose job ran
+ * cleanly (pending, running or finished without a job error), so a passing
+ * check never moves the total. A deploy check and a site check whose job
+ * failed are shown. A site that is down is a health result, not a job
+ * failure, and is reported on the Sentry page.
+ */
+export const ROUTINE_SITE_CHECKS_NOTE =
+  "Routine site checks are counted only when the check job fails; site health is on Sentry.";
+
 const KIND_LABEL: Record<string, string> = {
   weekly_planning: "Sprint planning",
   scrum: "Scrum",
@@ -251,6 +261,10 @@ export function JobsPanel({
         {/* RCA-2 R6: the list below is active jobs plus recent history; the counts in
             the filter header are the whole queue's. Say which is which. */}
         <span className="text-[10px] text-[var(--text-muted)]">active + recent history</span>
+        {/* #800: what the counts and the list leave out, said where they are read. */}
+        <span className="text-[10px] text-[var(--text-muted)]" data-testid="jobs-scope">
+          {ROUTINE_SITE_CHECKS_NOTE}
+        </span>
         <div className="ml-auto flex flex-wrap gap-1" role="group" aria-label="Filter jobs by status">
           {FILTERS.filter((f) => f.key === "all" || (counts[f.key] ?? 0) > 0).map((f) => (
             <button
@@ -270,7 +284,9 @@ export function JobsPanel({
         </div>
       </div>
       {jobs.length === 0 ? (
-        <p className="text-sm text-[var(--text-muted)]">No jobs have run for this workspace yet.</p>
+        <p className="text-sm text-[var(--text-muted)]">
+          No matching jobs yet. Routine site checks are left out unless the check job itself failed.
+        </p>
       ) : (
         <>
           {showBanner && upcoming && (
