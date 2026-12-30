@@ -88,7 +88,16 @@ export function parseCursor(s: string | null | undefined): Cursor | null {
   return { k, c, id };
 }
 
-type SnapshotOptions = { limit?: number; afterQuestion?: string | null; afterMerge?: string | null };
+/** The two waiting kinds, each paged apart. */
+export type WaitingKind = "questions" | "merges";
+
+type SnapshotOptions = {
+  limit?: number;
+  afterQuestion?: string | null;
+  afterMerge?: string | null;
+  /** Page only this kind; the other kind's page is empty (its counts stay). */
+  only?: WaitingKind | null;
+};
 
 type SnapshotRow = {
   total: number;
@@ -109,6 +118,10 @@ type SnapshotRow = {
  */
 export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOptions = {}): Promise<unknown> {
   const limit = Math.max(0, Math.min(opts.limit ?? WAITING_ROW_LIMIT, WAITING_ROW_LIMIT));
+  // #804 r3 (Dot): a continuation asks for one kind only when the other is
+  // done, so a done kind is never read again from its start.
+  const qLimit = opts.only === "merges" ? 0 : limit;
+  const mLimit = opts.only === "questions" ? 0 : limit;
   const q = parseCursor(opts.afterQuestion);
   const m = parseCursor(opts.afterMerge);
   return db`
@@ -142,8 +155,8 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
         AND (${m?.k ?? null}::text IS NULL
           OR (sort_k, created_at, id COLLATE "C") > (${m?.k ?? null}::timestamptz, ${m?.c ?? null}::timestamptz, ${m?.id ?? null}::text COLLATE "C"))
     ),
-    qp AS (SELECT * FROM qa ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${limit}),
-    mp AS (SELECT * FROM ma ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${limit})
+    qp AS (SELECT * FROM qa ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${qLimit}),
+    mp AS (SELECT * FROM ma ORDER BY sort_k, created_at, id COLLATE "C" LIMIT ${mLimit})
     SELECT
       (SELECT count(*) FROM w WHERE NOT is_merge)::int AS total,
       (SELECT min((payload->>'decide_at')::timestamptz) FROM w
@@ -217,4 +230,13 @@ export function countWords(q: Pick<QuestionsWaiting, "total" | "mergeRequests">)
   if (q.total > 0) parts.push(`${q.total} question${q.total === 1 ? "" : "s"} waiting on you`);
   if (merges > 0) parts.push(`${merges} merge request${merges === 1 ? "" : "s"} waiting on you`);
   return parts.length ? parts.join(" · ") : null;
+}
+
+/** Whether a later snapshot's counts differ from an earlier one's (a list read across both may be stale). */
+export function countsMoved(
+  earlier: Pick<QuestionsWaiting, "total" | "mergeRequests"> | null | undefined,
+  later: Pick<QuestionsWaiting, "total" | "mergeRequests"> | null | undefined,
+): boolean {
+  if (!earlier || !later) return false;
+  return earlier.total !== later.total || (earlier.mergeRequests ?? 0) !== (later.mergeRequests ?? 0);
 }

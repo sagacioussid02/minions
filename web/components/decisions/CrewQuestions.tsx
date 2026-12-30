@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { AnswerForm } from "@/components/crew/QuestionsInbox";
 import { splitQuestions } from "@/lib/decisions-inbox";
-import { countWords, type QuestionsWaiting } from "@/lib/questions-waiting";
+import { countsMoved, countWords, type QuestionsWaiting } from "@/lib/questions-waiting";
 import type { Question } from "@/lib/schemas";
 
 type Remaining = { questions: number; merges: number };
@@ -24,7 +24,11 @@ async function fetchQuestions(params = ""): Promise<QuestionsResponse> {
  * after its last row; any refresh reads page one again rather than guess.
  */
 export function CrewQuestions() {
-  const [extra, setExtra] = useState<{ rows: Question[]; remaining: Remaining | null }>({ rows: [], remaining: null });
+  const [extra, setExtra] = useState<{ rows: Question[]; remaining: Remaining | null; waiting: QuestionsWaiting | null }>({
+    rows: [],
+    remaining: null,
+    waiting: null,
+  });
   const [moreError, setMoreError] = useState<string | null>(null);
   const q = useQuery({
     queryKey: ["questions"],
@@ -34,7 +38,7 @@ export function CrewQuestions() {
   });
   const fetchedAt = q.dataUpdatedAt;
   useEffect(() => {
-    setExtra({ rows: [], remaining: null });
+    setExtra({ rows: [], remaining: null, waiting: null });
   }, [fetchedAt]);
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
@@ -45,7 +49,12 @@ export function CrewQuestions() {
   const { escalations, questions, merges, settled } = splitQuestions(all);
   // #789: the headline is the server's one waiting count, the same number
   // Home and the overlay show; the sections below list the rows.
-  const waiting = q.data?.waiting;
+  // #804 r3 (Dot): each Show more is a later snapshot. The headline takes the
+  // newest counts, and says so when they moved since page one, rather than
+  // pair page one's count with later rows.
+  const first = q.data?.waiting;
+  const waiting = extra.waiting ?? first;
+  const moved = countsMoved(first, extra.waiting);
   const remaining: Remaining = extra.remaining ?? q.data?.remaining ?? { questions: 0, merges: 0 };
   const listedQuestions = escalations.length + questions.length;
   const more = async (kind: "questions" | "merges") => {
@@ -55,9 +64,13 @@ export function CrewQuestions() {
     setMoreError(null);
     try {
       const d = await fetchQuestions(`?kind=${kind}&after=${encodeURIComponent(last)}`);
+      const left = d.remaining?.[kind];
+      // A page without its count is no proof nothing is left: say so, never show zero.
+      if (typeof left !== "number" || !d.waiting) throw new Error("no count");
       setExtra((e) => ({
         rows: [...e.rows, ...d.questions],
-        remaining: { ...(e.remaining ?? remaining), [kind]: d.remaining?.[kind] ?? 0 },
+        remaining: { ...(e.remaining ?? remaining), [kind]: left },
+        waiting: d.waiting ?? null,
       }));
     } catch {
       setMoreError("Could not load more. Refresh the page to read them again.");
@@ -77,6 +90,17 @@ export function CrewQuestions() {
               )
             </span>
           )}
+        </p>
+      )}
+      {!waiting && (
+        <p className="text-sm text-[var(--text-muted)]">The count of what waits on you couldn&apos;t be read.</p>
+      )}
+      {moved && (
+        <p className="text-xs text-[var(--text-muted)]" data-counts-moved>
+          The counts changed while you read, so some rows above may already be settled.{" "}
+          <button type="button" onClick={() => void q.refetch()} className="text-[var(--accent)] hover:underline">
+            Read the list again
+          </button>
         </p>
       )}
       {moreError && <p className="text-xs text-red-400">{moreError}</p>}

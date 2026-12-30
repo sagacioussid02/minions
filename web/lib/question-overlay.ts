@@ -124,7 +124,7 @@ export function visible(qs: WaitingQuestion[], hidden: string[]): WaitingQuestio
   return qs.filter((q) => !h.has(q.id));
 }
 
-import { byPriority, type QuestionsWaiting, waitingSnapshot } from "./questions-waiting";
+import { byPriority, type QuestionsWaiting, type WaitingKind, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
@@ -134,18 +134,21 @@ export type WaitingLoad = {
   counts: QuestionsWaiting;
   remaining: { questions: number; merges: number };
   next: { questions: string | null; merges: string | null };
+  /** The kinds this read paged; another kind's remaining and next mean nothing here. */
+  fetched: WaitingKind[];
 };
 
-export async function loadWaiting(
-  db: Sql,
-  tenantId: string,
-  after: { questions?: string | null; merges?: string | null } = {},
-): Promise<WaitingLoad> {
+/** Where to read: from the start (both kinds), or after each kind's cursor, maybe one kind only. */
+export type WaitingRequest = { questions?: string | null; merges?: string | null; only?: WaitingKind | null };
+
+export async function loadWaiting(db: Sql, tenantId: string, after: WaitingRequest = {}): Promise<WaitingLoad> {
   // #789 / #804: the counts and both kinds' pages are one statement, so
   // they can't disagree (lib/questions-waiting).
+  const only = after.only ?? null;
   const snap = await waitingSnapshot(db, tenantId, {
-    afterQuestion: after.questions ?? null,
-    afterMerge: after.merges ?? null,
+    afterQuestion: only === "merges" ? null : (after.questions ?? null),
+    afterMerge: only === "questions" ? null : (after.merges ?? null),
+    only,
   });
   const rows = [...snap.questions.rows, ...snap.merges.rows].map((r) =>
     toWaiting({ ...r, payload: (typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload) as Payload }),
@@ -155,5 +158,119 @@ export async function loadWaiting(
     counts: snap.counts,
     remaining: { questions: snap.questions.remaining, merges: snap.merges.remaining },
     next: { questions: snap.questions.next, merges: snap.merges.next },
+    fetched: only ? [only] : ["questions", "merges"],
   };
+}
+
+/*
+ * #804 r3 (Dot): continuing the overlay's pages.
+ *
+ * Each kind keeps its own place: the cursor of the last row it has read, and
+ * whether it is done (no row after that). A done kind is never asked for
+ * again, so it can't restart from its first page; a cursor only moves
+ * forward. The overlay shows its top row only when no kind that isn't done
+ * could still hold a row that outranks it: if the top row sorts after a
+ * kind's last read row, that kind's next page is read first. A read that
+ * moves no cursor is a stall, and the overlay stops and says so rather than
+ * read again. Every read carries the generation it was started in; a fresh
+ * read (after an answer) starts a new generation, and an older read's
+ * answer is dropped.
+ */
+
+export const WAITING_KINDS: readonly WaitingKind[] = ["questions", "merges"];
+
+export type KindPlace = { after: string | null; done: boolean };
+
+export type OverlayState = {
+  gen: number;
+  rows: WaitingQuestion[];
+  counts: QuestionsWaiting | null;
+  place: Record<WaitingKind, KindPlace>;
+  /** Reads in a row that moved no cursor. */
+  stalls: number;
+};
+
+/** The most reads in a row that may move no cursor before the overlay stops. */
+export const MAX_STALLS = 2;
+
+const kindOf = (q: Pick<WaitingQuestion, "kind">): WaitingKind => (isMergePrompt(q) ? "merges" : "questions");
+
+/** The state a fresh read (page one of both kinds) starts in, one generation on. */
+export function freshState(prev: Pick<OverlayState, "gen"> | null): OverlayState {
+  return {
+    gen: (prev?.gen ?? 0) + 1,
+    rows: [],
+    counts: null,
+    place: { questions: { after: null, done: false }, merges: { after: null, done: false } },
+    stalls: 0,
+  };
+}
+
+/** The read to make for these kinds: page one when nothing is read yet, else after each cursor. */
+export function pageRequest(state: OverlayState, kinds: WaitingKind[]): WaitingRequest {
+  const started = WAITING_KINDS.some((k) => state.place[k].after !== null || state.place[k].done);
+  if (!started) return {};
+  const req: WaitingRequest = kinds.length === 1 ? { only: kinds[0] } : {};
+  if (kinds.includes("questions")) req.questions = state.place.questions.after;
+  if (kinds.includes("merges")) req.merges = state.place.merges.after;
+  return req;
+}
+
+/** The request as the waiting route's query string. */
+export function requestParams(req: WaitingRequest): string {
+  const qs = new URLSearchParams();
+  if (req.only) qs.set("only", req.only);
+  if (req.questions) qs.set("after_q", req.questions);
+  if (req.merges) qs.set("after_m", req.merges);
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
+/**
+ * The kinds to read before the overlay may show its top row: none once every
+ * kind is done or the top row outranks every unread row. Empty after a stall,
+ * because the overlay has stopped reading.
+ */
+export function kindsToRead(state: OverlayState, hidden: string[]): WaitingKind[] {
+  if (state.stalls >= MAX_STALLS) return [];
+  const open = WAITING_KINDS.filter((k) => !state.place[k].done);
+  const top = orderWaiting(visible(state.rows, hidden))[0];
+  if (!top || !top.cursor) return open;
+  return open.filter((k) => {
+    const after = state.place[k].after;
+    return after === null || top.cursor! > after;
+  });
+}
+
+/** The row the overlay may show now, or none while a kind could still outrank it. */
+export function topToShow(state: OverlayState, hidden: string[]): WaitingQuestion | null {
+  if (kindsToRead(state, hidden).length > 0) return null;
+  return orderWaiting(visible(state.rows, hidden))[0] ?? null;
+}
+
+/**
+ * Fold one read's answer in. A read from an older generation changes
+ * nothing. Only the kinds the read paged move, only forward, and a kind is
+ * done when the read says nothing is after its last row.
+ */
+export function absorb(state: OverlayState, gen: number, load: WaitingLoad): OverlayState {
+  if (gen !== state.gen) return state;
+  const seen = new Set(state.rows.map((x) => x.id));
+  const rows = orderWaiting([...state.rows, ...load.questions.filter((x) => !seen.has(x.id))]);
+  const place = { ...state.place };
+  let moved = false;
+  for (const k of load.fetched) {
+    const was = place[k];
+    if (was.done) continue;
+    const next = load.next[k];
+    const last = load.questions.filter((x) => kindOf(x) === k && x.cursor).map((x) => x.cursor as string).sort().at(-1) ?? null;
+    if (next === null) {
+      place[k] = { after: last ?? was.after, done: true };
+      moved = true;
+    } else if (was.after === null || next > was.after) {
+      place[k] = { after: next, done: false };
+      moved = true;
+    }
+  }
+  return { ...state, rows, counts: load.counts, place, stalls: moved ? 0 : state.stalls + 1 };
 }
