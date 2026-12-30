@@ -53,6 +53,10 @@ class CloseRetro:
     inputs_for: InputsFor
     drift_for: DriftFor
     owner_answer_for: AnswerFor
+    #: K-5's first producer: records and binds the written retro's lessons.
+    #: Called on every visit that finds the retro written (idempotent); its
+    #: outcome code joins the visit's, and a failure never touches the close.
+    lessons_for: Callable[[Retro], str] | None = None
 
     def at_close(
         self,
@@ -93,7 +97,14 @@ class CloseRetro:
             return existing.status
         added, failed = self._addenda(store, existing, fulfillments, answer, holds)
         out = f"written+{added}" if added else "written"
-        return f"{out}+addendum_failed" if failed else out
+        out = f"{out}+addendum_failed" if failed else out
+        if self.lessons_for is not None:
+            try:
+                out = f"{out}+{self.lessons_for(existing)}"
+            except Exception:  # noqa: BLE001 - lessons are never part of the close
+                logger.warning("lessons not produced for retro %s", existing.id, exc_info=True)
+                out = f"{out}+lessons_failed"
+        return out
 
     def _write(
         self,
