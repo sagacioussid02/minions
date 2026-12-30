@@ -294,18 +294,60 @@ function words(id: string): string {
 }
 
 /**
- * What the strip shows first: this workspace's project crew, plus anyone who
- * is busy. Idle shared agents and agents that never did anything wait behind
- * "show everyone".
+ * THE crew count (#791): one definition for every surface that reports a
+ * crew total — the Home presence strip, the Roster page and the Floor /
+ * Replay bench used to count three different things (people after
+ * person-grouping, directory rows, and seats) with two different notions
+ * of "active", so the same tenant showed three totals.
+ *
+ * The definition: the population is the agent directory — the
+ * listActiveAgents rows themselves. `total` is the directory count,
+ * `acted` is the rows with recorded work (agentHasActivity), `dormant`
+ * is the rest. Every surface renders its numbers from crewCounts (and
+ * its split from the same predicate), never from a local recount.
  */
-export function splitPresence(entries: PresenceEntry[]): {
-  crew: PresenceEntry[];
-  others: PresenceEntry[];
-} {
+export type CrewCounts = { total: number; acted: number; dormant: number };
+
+export function crewCounts(agents: AgentState[]): CrewCounts {
+  const acted = agents.filter(agentHasActivity).length;
+  return { total: agents.length, acted, dormant: agents.length - acted };
+}
+
+/**
+ * The person key groupPresenceByPerson folds by, recomputed for a raw
+ * directory row: (display name, role) when the row carries a real name,
+ * the agent id when it does not (an unnamed row is never shown to be the
+ * same person as anything else).
+ */
+export function crewPersonKey(agent: AgentState): string {
+  const name = agent.display_name ?? agent.id;
+  return name !== agent.id ? `person:${name}|${agent.role}` : `agent:${agent.id}`;
+}
+
+/**
+ * The presence strip's split, on the #791 definition: a person is crew
+ * when ANY of their directory rows has recorded work — including an idle
+ * shared-bench person whose work is in the past (the Roster counts that
+ * row active, so the strip must not file the person under "everyone
+ * else"). People with no recorded work on any row wait behind the
+ * "show everyone" toggle. The toggle's +N is crewCounts().dormant, the
+ * same dormant-member statistic the Roster prints. The chips fold
+ * members into people: a dormant row belonging to an acted person is
+ * already represented inside that person's crew chip ("+N more"), so
+ * the toggle reveals the remaining, wholly-dormant people.
+ */
+export function splitCrewByRecordedWork(
+  entries: PresenceEntry[],
+  agents: AgentState[],
+): { crew: PresenceEntry[]; others: PresenceEntry[] } {
+  const actedPeople = new Set<string>();
+  for (const a of agents) {
+    if (agentHasActivity(a)) actedPeople.add(crewPersonKey(a));
+  }
   const isCrew = (e: PresenceEntry) =>
-    e.status !== "available" ||
-    e.errored ||
-    (e.project !== null && e.project !== "shared" && e.lastEventAt !== null);
+    actedPeople.has(
+      e.name !== e.agentId ? `person:${e.name}|${e.role}` : `agent:${e.agentId}`,
+    );
   return { crew: entries.filter(isCrew), others: entries.filter((e) => !isCrew(e)) };
 }
 
