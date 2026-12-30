@@ -554,7 +554,9 @@ def decisions_from_records(
     return out
 
 
-def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) -> dict[str, Any]:
+def owner_touches(
+    *, floor: FloorResult, questions: Sequence[QuestionRecord], tasks: Sequence[Task] | None = None
+) -> dict[str, Any]:
     """Owner touches per merged PR, from question records only.
 
     A question record about a merged PR counts once when it is an owner
@@ -566,12 +568,18 @@ def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) ->
 
     per_pr: dict[str, int] = {}
     for pr in floor.merged_prs:
+        # #826 r3 (Dot): the PR is this sprint's own task's PR, repo included.
+        refs = (
+            {r for t in tasks if t.pr_number == pr and (r := _pr_ref_of(t.pr_url)) is not None}
+            if tasks is not None
+            else None
+        )
         count = 0
         for q in questions:
             # #826 r2 (Dot): the canonical PR URL only; /pull/7 never
             # matches /pull/70, and a stamped number must agree with it.
             ref = _pr_ref_of(q.related_pr_url)
-            if ref is None or ref[1] != pr:
+            if ref is None or ref[1] != pr or (refs is not None and ref not in refs):
                 continue
             if q.related_pr_number is not None and q.related_pr_number != pr:
                 continue
@@ -759,7 +767,7 @@ def build_lead_snapshot(
             "closed": closed,
         },
         decisions=tuple(decisions),
-        owner_touches=owner_touches(floor=floor, questions=scoped_questions),
+        owner_touches=owner_touches(floor=floor, questions=scoped_questions, tasks=tasks),
         close_assessment=(
             render_close_assessment(
                 sprint_number=decision.sprint_number, floor=floor, kpi_deltas=deltas

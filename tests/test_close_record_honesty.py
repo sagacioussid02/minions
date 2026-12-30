@@ -201,17 +201,30 @@ def _run(
 CLOSE = datetime(2026, 12, 30, 3, 46, tzinfo=UTC)
 
 
-def test_close_pr_outcomes_reads_the_floor_and_the_pr_sync() -> None:
+def _terminal(d: Any, merged: list[tuple[Task, int]] = (), **over: Any) -> Any:  # type: ignore[assignment]
+    base: dict[str, Any] = {
+        "id": "t", "tenant_id": str(d.tenant_id or ""), "project": d.project,
+        "decision_id": str(d.id), "cutoff": CLOSE,
+        "prs": [{"pr_number": n} for _t, n in merged],
+        "per_order": [{"task_id": str(t.id), "pr_number": n} for t, n in merged],
+    }  # fmt: skip
+    base.update(over)
+    return cp.TerminalReceipt(**base)
+
+
+def test_close_pr_outcomes_reads_the_terminal_receipt_and_the_pr_sync() -> None:
     d = decision(0)
     tasks = [_t(d, 5), _t(d, 6), _t(d, 7), _t(d, 8)]
     runs = [
         _run(d, 5, "closed"),
-        _run(d, 6, "merged"),  # merged after close: the floor decides, not the sync
+        _run(d, 6, "merged"),  # merged after close: the receipt decides, not the sync
         _run(d, 7, "closed", tenant="another"),  # another tenant's PR 7
         _run(d, 8, "closed", project="other"),
     ]
-    out = _close_pr_outcomes(d, [], runs, tasks, CLOSE)
+    out = _close_pr_outcomes(d, _terminal(d), runs, tasks)
     assert out == {str(tasks[0].id): "closed"}
+    # With no frozen receipt nothing is known.
+    assert _close_pr_outcomes(d, None, runs, tasks) == {}
 
 
 def test_826_r2_only_this_orders_own_run_observed_by_the_close_counts() -> None:
@@ -223,28 +236,37 @@ def test_826_r2_only_this_orders_own_run_observed_by_the_close_counts() -> None:
         _run(d, 5, "closed", seen=CLOSE + timedelta(days=7)),  # observed a week later
         _run(d, 5, "closed", task_id="another-task"),
     ]
-    assert _close_pr_outcomes(d, [], runs, [t], CLOSE) == {}
+    assert _close_pr_outcomes(d, _terminal(d), runs, [t]) == {}
     # A done order with no PR gets no outcome, and done is not a merge.
     bare = task(d, None, status="done")
-    assert _close_pr_outcomes(d, [], runs, [bare], CLOSE) == {}
+    assert _close_pr_outcomes(d, _terminal(d), runs, [bare]) == {}
     fact = sprint_close_fact("demo", bare)
     assert "merged" not in fact.replace("merge not recorded", "") and "merge not recorded" in fact
     assert sprint_close_record("demo", bare).confidence == "medium"
 
 
-def test_the_floors_merged_prs_win_and_are_never_downgraded(monkeypatch: Any) -> None:
-    from minions.sprint_audit import lead
-
+def test_826_r3_merged_only_from_the_receipts_own_order_and_number() -> None:
     d = decision(0)
-    monkeypatch.setattr(
-        lead, "floor_result_from_entry", lambda _e: SimpleNamespace(merged_prs=(5, 6))
-    )
-    tasks = [_t(d, 5), _t(d, 6)]
-    entry = SimpleNamespace(decision_id=str(d.id), timestamp=CLOSE)
-    out = _close_pr_outcomes(d, [entry], [_run(d, 5, "closed")], tasks, CLOSE)
-    assert out == {str(tasks[0].id): "merged", str(tasks[1].id): "merged"}
-    # Another sprint's floor record is not this sprint's, nor is a later one.
-    other = SimpleNamespace(decision_id="someone-else", timestamp=CLOSE)
-    assert _close_pr_outcomes(d, [other], [], tasks, CLOSE) == {}
-    later = SimpleNamespace(decision_id=str(d.id), timestamp=CLOSE + timedelta(hours=1))
-    assert _close_pr_outcomes(d, [later], [], tasks, CLOSE) == {}
+    a, b = _t(d, 5), _t(d, 6)
+    out = _close_pr_outcomes(d, _terminal(d, [(a, 5), (b, 6)]), [_run(d, 5, "closed")], [a, b])
+    assert out == {str(a.id): "merged", str(b.id): "merged"}
+    # Another sprint's receipt, or a receipt that ties PR 6 to another order.
+    other = _terminal(d, [(a, 5)], decision_id="someone-else")
+    assert _close_pr_outcomes(d, other, [], [a, b]) == {}
+    stray = _terminal(d, [(a, 6)])  # counts PR 6, but under order a
+    assert _close_pr_outcomes(d, stray, [], [a, b]) == {}
+    # Two orders on acme/demo#7 and acme/other#7: the receipt can't tell them apart.
+    x = _t(d, 7)
+    y = task(d, 7).model_copy(update={"pr_url": "https://github.com/acme/other/pull/7"})
+    both = _terminal(d, [(x, 7), (y, 7)])
+    assert _close_pr_outcomes(d, both, [], [x, y]) == {}
+
+
+def test_826_r3_the_lead_counts_a_pr_only_in_the_tasks_own_repo() -> None:
+    d = decision(0)
+    mine = _t(d, 7)
+    q_other = _q(d, status=QuestionStatus.ASKED, related_pr_number=7,
+                 related_pr_url="https://github.com/acme/other/pull/7")  # fmt: skip
+    q_mine = _q(d, status=QuestionStatus.ASKED, **_at(7))
+    got = owner_touches(floor=floor(merged_prs=(7,)), questions=[q_other, q_mine], tasks=[mine])
+    assert got["per_pr"] == {"7": 1}

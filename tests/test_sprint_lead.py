@@ -174,7 +174,9 @@ def test_owner_touches_count_question_records_per_merged_pr() -> None:
         # Put to the owner but never sent: no owner effort.
         question(d, related_pr_number=7, related_pr_url=u + "7"),
     ]  # fmt: skip
-    snap = build_lead_snapshot(decision=d, floor=floor(), closed=False, tasks=[], questions=qs)
+    snap = build_lead_snapshot(
+        decision=d, floor=floor(), closed=False, tasks=[task(d, 7), task(d, 8)], questions=qs
+    )
     assert snap.owner_touches["per_pr"] == {"7": 2}
     assert snap.owner_touches["total"] == 2
     assert snap.owner_touches["per_merged_pr"] == 2.0
