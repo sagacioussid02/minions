@@ -234,6 +234,9 @@ export const QuestionSchema = z.object({
   related_decision_status: z.string().nullable().optional(),
   related_reference_unavailable: z.boolean().optional(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
+  // #789: merge_pr is a PR ready for the owner to merge, counted apart from
+  // questions. Optional: other readers and old fixtures lack it.
+  kind: z.string().nullable().optional(),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
   // question-deadlines D1: the clock, set once the PO asks the owner.

@@ -77,7 +77,9 @@ test("escalations are split out from ordinary questions", () => {
   assert.deepEqual(questions.map((q) => q.id), ["a", "c"]);
 });
 
-function page(tenant, approvals, planning = []) {
+const waitingLib = load("lib/questions-waiting.ts");
+
+function page(tenant, approvals, planning = [], waiting = waitingLib.NO_QUESTIONS) {
   return load("app/hq/decisions/page.tsx", {
     "next/link": link,
     "@/components/home/LaunchBriefNotice": load("components/home/LaunchBriefNotice.tsx", { "next/link": link }),
@@ -86,6 +88,7 @@ function page(tenant, approvals, planning = []) {
     "@/lib/db": { sql: () => async () => [] },
     "@/lib/decisions-inbox": { ...inbox, listPendingApprovals: async () => approvals },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
+    "@/lib/questions-waiting": { ...waitingLib, waitingQuestionCounts: async () => waiting },
   });
 }
 
@@ -144,6 +147,7 @@ function crewQuestions(data) {
     "@tanstack/react-query": { useQuery: () => ({ data, isError: false, isLoading: false }) },
     "@/components/crew/QuestionsInbox": { AnswerForm: marker("answer-form") },
     "@/lib/decisions-inbox": inbox,
+    "@/lib/questions-waiting": waitingLib,
   });
 }
 
@@ -191,4 +195,29 @@ test("plan items: absent or unparseable plans yield no items, never a guess", ()
   assert.equal(inbox.planItemsOf(null).length, 0);
   assert.equal(inbox.planItemsOf("not json").length, 0);
   assert.equal(inbox.planItemsOf({ nope: true }).length, 0);
+});
+
+
+// #789: one waiting count on Decisions, the same Home and the overlay show.
+test("the founder's Decisions page says how many questions and PRs wait", async () => {
+  const html = renderToStaticMarkup(
+    await page({ tenant_id: TID, founder: true }, [], [], { ...waitingLib.NO_QUESTIONS, total: 33, readyToMerge: 6 }).default(),
+  );
+  assert.match(html, /33 questions waiting on you · 6 PRs ready for you to merge\./);
+});
+
+test("a tenant's Decisions headline is the server count, merge prompts apart", () => {
+  const m = crewQuestions({
+    questions: [
+      question({ id: "a" }),
+      question({ id: "m", kind: "merge_pr" }),
+      question({ id: "b", status: "escalated" }),
+    ],
+    waiting: { ...waitingLib.NO_QUESTIONS, total: 2, readyToMerge: 1 },
+  });
+  const html = renderToStaticMarkup(React.createElement(m.CrewQuestions));
+  assert.match(html, /data-waiting-total="2"/);
+  assert.match(html, /2 questions waiting on you · 1 PR ready for you to merge/);
+  assert.match(html, /id="questions"[^>]*data-count="1"/);
+  assert.match(html, /id="ready-to-merge"[^>]*data-count="1"/);
 });

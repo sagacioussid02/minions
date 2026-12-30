@@ -7,9 +7,10 @@ import { isWaitingQuestion } from "@/lib/decisions-inbox";
 import { formatLocalDate } from "@/lib/time-format";
 import { askerOf } from "@/lib/question-asker";
 import { kickoffProjectOf } from "@/lib/kickoff-question";
+import { type QuestionsWaiting } from "@/lib/questions-waiting";
 import { type Question } from "@/lib/schemas";
 
-async function fetchQuestions(): Promise<{ questions: Question[] }> {
+async function fetchQuestions(): Promise<{ questions: Question[]; waiting?: QuestionsWaiting }> {
   const r = await fetch("/api/questions", { cache: "no-store" });
   if (!r.ok) throw new Error("could not load questions");
   return r.json();
@@ -50,9 +51,15 @@ export function QuestionsInbox({ showEmpty = false }: { showEmpty?: boolean } = 
     >
       <h2 className="mb-3 flex items-center gap-2 text-xs uppercase tracking-wider text-[var(--text-muted)]">
         Questions for you
+        {/* #789: the server's one waiting count (questions; PRs to merge apart). */}
         <span className="rounded bg-[var(--bg-surface)] px-1.5 font-mono text-[10px]">
-          {open.length}
+          {q.data?.waiting?.total ?? open.filter((item) => item.kind !== "merge_pr").length}
         </span>
+        {(q.data?.waiting?.readyToMerge ?? 0) > 0 && (
+          <span className="normal-case tracking-normal">
+            · {q.data?.waiting?.readyToMerge} PR{q.data?.waiting?.readyToMerge === 1 ? "" : "s"} ready to merge
+          </span>
+        )}
       </h2>
       <ul className="flex flex-col gap-4">
         {open.map((item) => (

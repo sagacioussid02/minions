@@ -2,7 +2,14 @@
 
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { blocksWords, visible, type WaitingQuestion } from "@/lib/question-overlay";
+import {
+  blocksWords,
+  isMergePrompt,
+  positionWords,
+  visible,
+  type WaitingQuestion,
+} from "@/lib/question-overlay";
+import type { QuestionsWaiting } from "@/lib/questions-waiting";
 import { formatLocalDate } from "@/lib/time-format";
 
 const HIDDEN_KEY = "minions.overlay.hidden";
@@ -27,6 +34,7 @@ function deadline(q: WaitingQuestion): string | null {
 export function QuestionOverlay() {
   const pathname = usePathname();
   const [all, setAll] = useState<WaitingQuestion[]>([]);
+  const [counts, setCounts] = useState<QuestionsWaiting | null>(null);
   const [hidden, setHidden] = useState<string[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -40,7 +48,10 @@ export function QuestionOverlay() {
     }
     fetch("/api/questions/waiting")
       .then((r) => (r.ok ? r.json() : { questions: [] }))
-      .then((d: { questions?: WaitingQuestion[] }) => setAll(d.questions ?? []))
+      .then((d: { questions?: WaitingQuestion[]; counts?: QuestionsWaiting | null }) => {
+        setAll(d.questions ?? []);
+        setCounts(d.counts ?? null);
+      })
       .catch(() => setAll([]));
   }, []);
 
@@ -68,6 +79,14 @@ export function QuestionOverlay() {
         });
         if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "failed");
         setAll((qs) => qs.filter((x) => x.id !== q.id));
+        // One fewer waiting, in the same count Home shows.
+        setCounts((c) =>
+          c
+            ? isMergePrompt(q)
+              ? { ...c, readyToMerge: Math.max((c.readyToMerge ?? 0) - 1, 0) }
+              : { ...c, total: Math.max(c.total - 1, 0) }
+            : c,
+        );
         setDraft("");
       } catch (e) {
         setError(e instanceof Error ? e.message : "failed");
@@ -89,8 +108,8 @@ export function QuestionOverlay() {
       className="fixed bottom-4 right-4 z-40 w-[22rem] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4 text-sm shadow-lg"
     >
       <p className="text-xs uppercase tracking-wider text-[var(--text-muted)]">
-        A question for you · {q.project}
-        {shown.length > 1 && <span> · 1 of {shown.length}</span>}
+        {isMergePrompt(q) ? "A PR ready for you to merge" : "A question for you"} · {q.project}
+        {positionWords(q, counts) && <span> · {positionWords(q, counts)}</span>}
       </p>
       <p className="mt-2 font-medium text-[var(--text-primary)]">{q.question}</p>
       {q.why && <p className="mt-2 text-xs text-[var(--text-muted)]">Why it matters: {q.why}</p>}

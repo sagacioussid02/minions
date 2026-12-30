@@ -16,6 +16,8 @@ export type WaitingQuestion = {
   authority: string | null;
   direction_id: string | null;
   blocks: string;
+  /** merge_pr for a PR ready for the owner to merge; counted apart (#789). */
+  kind?: string | null;
 };
 
 type Payload = Record<string, unknown>;
@@ -66,6 +68,7 @@ export function toWaiting(row: { id: string; project: string; status: string; pa
     authority: str(p, "authority"),
     direction_id: str(p, "direction_id"),
     blocks: blocksOf(p),
+    kind: str(p, "kind"),
   };
 }
 
@@ -75,26 +78,42 @@ export function orderWaiting(qs: WaitingQuestion[]): WaitingQuestion[] {
   return [...qs].sort((a, b) => t(a.decide_at) - t(b.decide_at) || a.created_at.localeCompare(b.created_at));
 }
 
+/** A merge prompt: a PR ready for the owner to merge, not a question (#789). */
+export function isMergePrompt(q: Pick<WaitingQuestion, "kind">): boolean {
+  return q.kind === "merge_pr";
+}
+
+/**
+ * The overlay's "1 of N" (#789): N is the same count Home shows, questions
+ * apart from PRs ready to merge, from the server's count, not the rows the
+ * overlay happens to hold or the ones put away this session.
+ */
+export function positionWords(
+  q: Pick<WaitingQuestion, "kind">,
+  counts: { total: number; readyToMerge?: number } | null,
+): string | null {
+  if (!counts) return null;
+  const n = isMergePrompt(q) ? (counts.readyToMerge ?? 0) : counts.total;
+  if (n <= 1) return null;
+  return isMergePrompt(q) ? `1 of ${n} PRs ready to merge` : `1 of ${n} questions`;
+}
+
 /** Questions not put away this session. */
 export function visible(qs: WaitingQuestion[], hidden: string[]): WaitingQuestion[] {
   const h = new Set(hidden);
   return qs.filter((q) => !h.has(q.id));
 }
 
+import { waitingQuestionRows } from "./questions-waiting";
+
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
 
 export async function loadWaiting(db: Sql, tenantId: string): Promise<WaitingQuestion[]> {
-  const rows = (await db`
-    SELECT id::text AS id, project, status, payload FROM questions
-    WHERE tenant_id = ${tenantId}::uuid AND status IN ('asked', 'escalated')
-      AND payload->>'answer' IS NULL
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-    ORDER BY created_at
-    LIMIT 50
-  `) as Array<{ id: string; project: string; status: string; payload: Payload | string }>;
+  // #789: the same rows every count is taken from (lib/questions-waiting).
+  const rows = await waitingQuestionRows(db, tenantId);
   return orderWaiting(
-    rows.map((r) => toWaiting({ ...r, payload: typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload })),
+    rows.map((r) =>
+      toWaiting({ ...r, payload: typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload }),
+    ),
   );
 }

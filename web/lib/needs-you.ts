@@ -3,6 +3,7 @@
  * fold. Pending approvals, the latest failure, the next scheduled run, and
  * spend against the weekly cap. Every query is filtered by tenant_id.
  */
+import { NO_QUESTIONS, waitingQuestionCounts, type QuestionsWaiting } from "./questions-waiting";
 import { CRON_SCHEDULES, describeScheduleFor, describeTime } from "./cron-schedule";
 import { formatLocalDate } from "./time-format";
 import { loadPlatformNotes, type PlatformNote } from "./incidents";
@@ -68,28 +69,8 @@ export function questionsInboxHref(isFounder: boolean): string {
   return isFounder ? "/admin#questions" : "/hq/decisions#questions";
 }
 
-export type QuestionsWaiting = {
-  total: number;
-  /** When the PO decides the next one, unless the owner answers (ISO). */
-  nextDecide: string | null;
-  /** High-risk ones only the owner can decide, and when the next is dropped. */
-  highRisk: number;
-  nextDrop: string | null;
-  /**
-   * Crew-approved, green PRs waiting for the owner to merge (beta design
-   * rule 4). Counted apart: they have no deadline and are never dropped, so
-   * they are not "high-risk questions".
-   */
-  readyToMerge?: number;
-};
+export type { QuestionsWaiting };
 
-const NO_QUESTIONS: QuestionsWaiting = {
-  total: 0,
-  nextDecide: null,
-  highRisk: 0,
-  nextDrop: null,
-  readyToMerge: 0,
-};
 
 // Events that mean something went wrong and may need the owner: the one
 // definition every HQ surface shares (first-user test M3, lib/failure-events.ts).
@@ -195,39 +176,10 @@ export async function loadNeedsYou(
   // A missing incidents table (an older database) must not break Home.
   const platform = await loadPlatformNotes(db, tenantId, now).catch(() => [] as PlatformNote[]);
 
-  const questionRows = (await db`
-    SELECT count(*) FILTER (WHERE COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS total,
-           min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE COALESCE(payload->>'authority', 'po') <> 'owner') AS next_decide,
-           count(*) FILTER (WHERE payload->>'authority' = 'owner'
-             AND COALESCE(payload->>'kind', '') <> 'merge_pr')::int AS high_risk,
-           min((payload->>'decide_at')::timestamptz)
-             FILTER (WHERE payload->>'authority' = 'owner'
-               AND COALESCE(payload->>'kind', '') <> 'merge_pr') AS next_drop,
-           count(*) FILTER (WHERE payload->>'kind' = 'merge_pr')::int AS ready_to_merge
-    FROM questions
-    WHERE tenant_id = ${tenantId}::uuid AND status IN ('open', 'escalated', 'asked')
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-  `.catch(() => [])) as Array<{
-    total: number;
-    next_decide: Date | string | null;
-    high_risk: number;
-    next_drop: Date | string | null;
-    ready_to_merge: number;
-  }>;
-  const qr = questionRows[0];
-  const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
-  const questions: QuestionsWaiting = qr
-    ? {
-        total: Number(qr.total),
-        nextDecide: iso(qr.next_decide),
-        highRisk: Number(qr.high_risk),
-        nextDrop: iso(qr.next_drop),
-        readyToMerge: Number(qr.ready_to_merge ?? 0),
-      }
-    : NO_QUESTIONS;
+  // #789: the one definition every surface counts (lib/questions-waiting).
+  const questions: QuestionsWaiting = await waitingQuestionCounts(db, tenantId).catch(
+    () => NO_QUESTIONS,
+  );
 
   // The latest proposal says whether owner email is working right now: its
   // notification_error is set only when its email failed (#226).

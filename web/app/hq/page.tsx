@@ -199,6 +199,7 @@ export default async function Home({
             initialCost={cost}
             initialHeadline={headline}
             initialQuestions={questions}
+            initialWaiting={needsYou.questions}
             initialSite={{ ...siteHealth, targets: sentryTargets }}
             sinceIso={digest.cutoffIso}
             firstVisit={lastVisit === null}

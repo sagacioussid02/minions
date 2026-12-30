@@ -60,8 +60,11 @@ const FIXTURE = [
 
 test("the canonical set is exactly the statuses loadNeedsYou counts", () => {
   assert.deepEqual([...inbox.WAITING_QUESTION_STATUSES].sort(), ["asked", "escalated", "open"]);
+  // #789: loadNeedsYou counts through lib/questions-waiting, the one definition.
+  const one = fs.readFileSync(path.join(__dirname, "../lib/questions-waiting.ts"), "utf8");
+  assert.equal(one.split("status IN ('open', 'escalated', 'asked')").length - 1, 2);
   const needsYou = fs.readFileSync(path.join(__dirname, "../lib/needs-you.ts"), "utf8");
-  assert.match(needsYou, /status IN \('open', 'escalated', 'asked'\)/);
+  assert.match(needsYou, /waitingQuestionCounts\(db, tenantId\)/);
 });
 
 test("lively-home re-exports the same set object (no second definition)", () => {

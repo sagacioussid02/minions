@@ -910,21 +910,26 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'decided_by' AS decided_by,
       payload->>'recommendation' AS recommendation,
       COALESCE((payload->>'nudges_sent')::int, 0) AS nudges_sent,
-      payload->>'meeting_run_id' AS meeting_run_id
+      payload->>'meeting_run_id' AS meeting_run_id,
+      payload->>'kind' AS kind
     FROM questions
     WHERE tenant_id = ${tid}
       AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
         AND payload->>'escalated_at' IS NULL
         AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
       AND (
-        status IN ('open', 'escalated', 'asked')
+        -- Waiting: the same set lib/questions-waiting counts (#789).
+        (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL)
         -- Dropped in the last two weeks: answering one reopens it.
         OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
         -- Decided by the crew in the last two weeks: answering one overrides it.
         OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
       )
-    ORDER BY created_at DESC
-    LIMIT 50
+    -- #789: waiting rows first, so recently settled ones can never push a
+    -- waiting question off the list; the counts come from
+    -- lib/questions-waiting and are never capped.
+    ORDER BY (status IN ('open', 'escalated', 'asked')) DESC, created_at DESC, id DESC
+    LIMIT 200
   `) as Array<{
     id: string;
     project: string;
@@ -956,6 +961,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
     recommendation: string | null;
     nudges_sent: number;
     meeting_run_id: string | null;
+    kind: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -993,6 +999,7 @@ export async function listOpenQuestions(): Promise<Question[]> {
     recommendation: r.recommendation,
     nudges_sent: Number(r.nudges_sent),
     meeting_run_id: r.meeting_run_id,
+    kind: r.kind,
   }));
 }
 

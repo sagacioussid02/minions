@@ -3,9 +3,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { AnswerForm } from "@/components/crew/QuestionsInbox";
 import { splitQuestions } from "@/lib/decisions-inbox";
+import { countWords, type QuestionsWaiting } from "@/lib/questions-waiting";
 import type { Question } from "@/lib/schemas";
 
-async function fetchQuestions(): Promise<{ questions: Question[] }> {
+async function fetchQuestions(): Promise<{ questions: Question[]; waiting?: QuestionsWaiting }> {
   const r = await fetch("/api/questions", { cache: "no-store" });
   if (!r.ok) throw new Error("could not load questions");
   return r.json();
@@ -18,9 +19,23 @@ export function CrewQuestions() {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
   }
   if (q.isLoading) return null;
-  const { escalations, questions, settled } = splitQuestions(q.data?.questions ?? []);
+  const { escalations, questions, merges, settled } = splitQuestions(q.data?.questions ?? []);
+  // #789: the headline is the server's one waiting count, the same number
+  // Home and the overlay show; the sections below list the rows.
+  const waiting = q.data?.waiting;
+  const listed = escalations.length + questions.length;
   return (
     <>
+      {waiting && (
+        <p data-waiting-total={waiting.total} className="text-sm text-[var(--text-primary)]">
+          {countWords(waiting) ?? "Nothing waiting on you from the crew."}
+          {listed < waiting.total && (
+            <span className="ml-1 text-xs text-[var(--text-muted)]">
+              (showing the first {listed})
+            </span>
+          )}
+        </p>
+      )}
       <QuestionSection
         id="escalations"
         title="Escalations"
@@ -37,6 +52,16 @@ export function CrewQuestions() {
         empty="No questions waiting on you."
         tone="accent"
       />
+      {merges.length > 0 && (
+        <QuestionSection
+          id="ready-to-merge"
+          title="PRs ready for you to merge"
+          hint="The crew approved these and their checks pass. You merge every PR."
+          items={merges}
+          empty=""
+          tone="accent"
+        />
+      )}
       {settled.length > 0 && (
         <QuestionSection
           id="settled-questions"

@@ -20,7 +20,7 @@ function load(file, imports = {}) {
   });
   return mod;
 }
-const ov = load("lib/question-overlay.ts");
+const ov = load("lib/question-overlay.ts", { "./questions-waiting": load("lib/questions-waiting.ts") });
 
 test("blocksOf: stored scope first, else derived like Python", () => {
   assert.equal(ov.blocksOf({ blocks: "pr:u", related_pr_url: "v" }), "pr:u");
@@ -51,7 +51,7 @@ test("Not now hides it for the session only", () => {
   assert.equal(ov.visible(all, ["a"]).map((x) => x.id).join(), "b");
 });
 
-test("loads only the tenant's asked or escalated, unanswered questions", async () => {
+test("loads only the tenant's waiting, unanswered questions (the one definition, #789)", async () => {
   let text = "";
   let values = [];
   const db = async (strings, ...v) => {
@@ -60,11 +60,22 @@ test("loads only the tenant's asked or escalated, unanswered questions", async (
     return [{ id: "1", project: "p", status: "escalated", payload: JSON.stringify({ question: "Q", why: "W", default_answer: "D" }) }];
   };
   const out = await ov.loadWaiting(db, "t-1");
-  assert.match(text, /status IN \('asked', 'escalated'\)/);
+  // The same set Home counts: open, asked or escalated (#789).
+  assert.match(text, /status IN \('open', 'escalated', 'asked'\)/);
   assert.match(text, /payload->>'answer' IS NULL/);
   assert.equal(values[0], "t-1");
   assert.equal(out[0].default_answer, "D");
   assert.equal(out[0].blocks, "nothing");
+});
+
+test("the overlay's 1 of N is Home's count, merge prompts apart (#789)", () => {
+  const counts = { total: 33, readyToMerge: 6, nextDecide: null, highRisk: 0, nextDrop: null };
+  assert.equal(ov.positionWords({ kind: null }, counts), "1 of 33 questions");
+  assert.equal(ov.positionWords({ kind: "merge_pr" }, counts), "1 of 6 PRs ready to merge");
+  assert.equal(ov.positionWords({ kind: null }, { ...counts, total: 1 }), null);
+  assert.equal(ov.positionWords({ kind: null }, null), null);
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.doesNotMatch(comp, /1 of \{shown\.length\}/);
 });
 
 test("the overlay is non-modal and mounted on every HQ page", () => {
