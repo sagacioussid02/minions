@@ -160,10 +160,10 @@ def test_native_lapse_reconcile_retry_budget_and_reopen(pg) -> None:  # type: ig
         with pytest.raises(ClaimError):
             store.reopen(last, question_id=str(uuid4()), reason="owner answered", now=NOW + t)
         qid = file_answer(conn, last, asked=t - timedelta(hours=1), answered=t)
-        assert (
-            store.reopen(last, question_id=qid, reason="owner answered", now=NOW + t) == "written"
-        )
-        assert claim(store, a, ident=other, at=t).decision.result == "claim"
+        # #809 r4: an answer's words never reopen it; the budget stays spent.
+        with pytest.raises(ClaimError, match="typed retry release"):
+            store.reopen(last, question_id=qid, reason="owner answered", now=NOW + t)
+        assert claim(store, a, ident=other, at=t).decision.reason == "retry_budget"
     with tenant_scope(OTHER), pytest.raises(TenantScopeError):
         store.history(a.orders[0])
 

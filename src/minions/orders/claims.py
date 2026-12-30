@@ -24,8 +24,10 @@ revision holds nothing.
 **Receipts are append-only and written once.** Each attempt gets at most one
 ``outcome``; an ``uncertain`` outcome gets at most one ``reconciled``
 resolution; a hold gets at most one ``reopened``. A spent retry budget is
-a hold too, derived rather than stored: the owner's answer reopens it on the
-order's last ``retryable`` attempt. An attempt whose lease ran
+a hold too, derived rather than stored. A ``reopened`` receipt gives a hold
+a fresh budget, but no entry point writes one yet: reopening waits for a
+typed retry release (#779), and an answer's free text never reopens (#809
+r4). An attempt whose lease ran
 out with no outcome may have charged: the next visit records it
 ``uncertain`` (``lease_expired``) and must reconcile it before any new paid
 attempt. Reconciling never pays again.
@@ -54,9 +56,10 @@ the order's history, a reconciliation follows the outcome it resolves, a
 lapse is recorded only after the lease ran out, a reopening follows its hold,
 and a later claim follows every receipt of the earlier attempts. A
 ``pr_opened`` names a PR in the order's own repository, and a ``repaired``
-names the episode's own PR and the head it pushed. Only the owner's answer to
-the question bound to that very attempt (``blocks`` = ``order_attempt:<id>``,
-for the same decision, answered after the hold) reopens it.
+names the episode's own PR and the head it pushed. A reopening will need the
+owner's typed release bound to that very attempt (``blocks`` =
+``order_attempt:<id>``, for the same decision, after the hold); until it
+exists, nothing reopens a hold.
 """
 
 from __future__ import annotations
@@ -643,8 +646,9 @@ def outcome_receipt(
 
 
 def owner_answer(question: Any, attempt: Attempt, hold_at: datetime, now: datetime) -> str:
-    """The question id of the owner's answer that may reopen ``attempt``'s
-    hold, or a ClaimError. ``question`` is the stored ``QuestionRecord`` the
+    """Check the owner's answer bound to ``attempt``'s hold, then refuse: a
+    hold is not reopened from an answer's text (#809 r4). Always a ClaimError
+    for now; the binding checks stay so the typed release can reuse them. ``question`` is the stored ``QuestionRecord`` the
     store read under its lock: answered by the owner, bound to this very
     attempt and decision, asked and answered after the hold, by ``now``."""
     if question is None:
@@ -669,27 +673,18 @@ def owner_answer(question: Any, attempt: Attempt, hold_at: datetime, now: dateti
     asked_at = getattr(question, "asked_at", None)
     if answered < asked or (asked_at is not None and answered < _utc(asked_at)):
         raise ClaimError("the answer must follow the question")
-    # #809 r3 (Dot): an answer is not a release. Only an explicit,
-    # unconditional, current retry reopens; a "no, keep it held", a
-    # condition we can't evaluate, a stale answer or a typed answer (which
-    # must go through its own ledger, #779) leaves the hold in place.
-    if getattr(question, "owner_answer_episode", None) is not None:
-        raise ClaimError("a typed answer reopens only through its own ledger")
-    if getattr(question, "approval_stale_reason", None):
-        raise ClaimError("the answer is stale")
-    if not _RETRY_ANSWER.fullmatch(" ".join(str(question.answer).split())):
-        raise ClaimError("only an explicit, unconditional retry reopens a hold")
-    return str(question.id)
+    # #809 r4 (Dot): no free-text answer is retry authority, whatever its
+    # words, because a "Yes" means what the question asked ("Should this
+    # order remain held?" -> "Yes" is a hold). Reopening waits for a typed,
+    # current retry release bound to this attempt (#779's typed answer
+    # episodes, which have no order-retry target yet). Until that is wired,
+    # every reopen fails closed: the hold stands and no new attempt follows.
+    raise ClaimError(NO_TYPED_RELEASE)
 
 
-# The small, documented grammar of an owner's retry (the gate-release rule's
-# shape, sprint_audit/gate_release.py): a yes and/or a retry phrase, nothing
-# after it. A suffix, a condition or a "no" never becomes permission.
-_RETRY_PHRASE = r"(?:retry(?: it)?|try (?:it )?again|go ahead|proceed|reopen(?: it)?)"
-_RETRY_ANSWER = re.compile(
-    rf"(?:(?:yes|y|ok|okay)(?:(?:, ?| [-–—] | )(?:please|(?:please )?{_RETRY_PHRASE}(?: please)?))?|"
-    rf"(?:please )?{_RETRY_PHRASE}(?: please)?)[.!]?",
-    re.IGNORECASE,
+#: Why every reopen is refused for now (#809 r4).
+NO_TYPED_RELEASE = (
+    "reopening waits for a typed retry release (#779); an answer's words never reopen a hold"
 )
 
 
@@ -719,6 +714,7 @@ __all__ = [
     "BACKOFF",
     "HOLDS",
     "MAX_ATTEMPTS",
+    "NO_TYPED_RELEASE",
     "MAX_LEASE",
     "OUTCOMES",
     "PURPOSES",

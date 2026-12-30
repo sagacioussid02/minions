@@ -34,6 +34,9 @@ from minions.orders.claims import (
     ReceiptConflictError,
     blocks_order_attempt,
     canonical_pr,
+    decide,
+    outcome_receipt,
+    views,
 )
 from minions.orders.identity import OrderIdentity
 from tests.test_order_approvals import NOW, OTHER, T, plan, scope
@@ -287,16 +290,12 @@ def test_a_hold_waits_for_the_owners_answer(
     store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=1))
     assert claim(store, approval, ident, at=timedelta(days=3)).decision.reason == "held_owner"
     qid = owner_answered(att, asked=timedelta(minutes=2), answered=timedelta(days=2))
-    assert (
+    # #809 r4: an answer's words never reopen it; the hold stands.
+    with pytest.raises(ClaimError, match="typed retry release"):
         store.reopen(att, question_id=qid, reason="owner answered", now=NOW + timedelta(days=3))
-        == "written"
-    )
-    assert (
-        store.reopen(att, question_id=qid, reason="owner answered", now=NOW + timedelta(days=3))
-        == "duplicate"
-    )
     r = claim(store, approval, ident, at=timedelta(days=3))
-    assert r.decision.result == "claim" and r.attempt is not None
+    assert r.decision.reason == "held_owner" and r.attempt is None
+    assert len(store.history(ident)) == 1
 
 
 def test_owner_only_work_holds_with_zero_retries(
@@ -339,12 +338,19 @@ def test_a_reopened_hold_gets_a_fresh_budget(
             now=NOW + t,
         )
     qid = owner_answered(last, asked=t - timedelta(hours=4), answered=t)
-    assert (
+    with pytest.raises(ClaimError, match="typed retry release"):
         store.reopen(last, question_id=qid, reason="owner corrected the plan", now=NOW + t)
-        == "written"
-    )
-    r = claim(store, approval, ident, at=t)
-    assert r.decision.result == "claim" and r.attempt is not None and r.attempt.attempt_number == 1
+    assert claim(store, approval, ident, at=t).decision.reason == "retry_budget"
+    # The budget rule itself: once a reopened receipt exists (the typed
+    # release's future writer), the order gets a fresh budget.
+    hist = store.history(ident)
+    rec = outcome_receipt(
+        last, "reopened", reason="typed release", now=NOW + t,
+        evidence={"question_id": qid}, kind="reopened",
+    )  # fmt: skip
+    receipts = [r for v in hist for r in (v.outcome, v.reconciled, v.reopened) if r is not None]
+    fresh = views([v.attempt for v in hist], [*receipts, rec])
+    assert decide(fresh, purpose=last.purpose, episode=None, now=NOW + t).result == "claim"
 
 
 # ---------- authorization and scope ----------
@@ -545,17 +551,21 @@ def test_only_the_bound_current_owner_answer_reopens(
         with pytest.raises(ClaimError):
             store.reopen(att, question_id=qid, reason="answered", now=now)
         assert why
+    # #809 r4 (Dot): even a well-bound, well-timed "Yes, retry." is refused.
     good = owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9))
-    assert store.reopen(att, question_id=good, reason="answered", now=now) == "written"
-    # A reopening dated before the hold is refused even with a good answer.
-    att2 = claim(store, approval, ident, at=timedelta(hours=2)).attempt
-    assert att2 is not None
-    store.finish(att2, "held_owner", reason="again", now=NOW + timedelta(hours=3))
-    late_q = owner_answered(att2, asked=timedelta(hours=3), answered=timedelta(hours=3, minutes=1))
-    with pytest.raises(ClaimError):
-        store.reopen(
-            att2, question_id=late_q, reason="answered", now=NOW + timedelta(hours=2, minutes=30)
-        )
+    with pytest.raises(ClaimError, match="typed retry release"):
+        store.reopen(att, question_id=good, reason="answered", now=now)
+    assert claim(store, approval, ident, at=timedelta(hours=1)).decision.reason == "held_owner"
+    # A reopening dated before the hold is refused by the receipt rules
+    # themselves, for the typed release's future writer too.
+    hist = store.history(ident)
+    early = outcome_receipt(
+        att, "reopened", reason="typed release", now=NOW + timedelta(minutes=7, seconds=-30),
+        evidence={"question_id": good}, kind="reopened",
+    )  # fmt: skip
+    receipts = [r for v in hist for r in (v.outcome, v.reconciled, v.reopened) if r is not None]
+    with pytest.raises(ClaimError, match="predate its hold"):
+        views([v.attempt for v in hist], [*receipts, early])
 
 
 def test_an_unreadable_history_is_refused_never_empty(
@@ -573,21 +583,33 @@ def test_an_unreadable_history_is_refused_never_empty(
 
 
 @pytest.mark.parametrize(
-    "answer", ["Yes", "yes, retry", "Retry.", "OK - try again", "go ahead please"]
+    ("question", "answer"),
+    [
+        ("Should this order remain held?", "Yes"),  # Dot r3's probe: a yes to holding
+        ("Retry this order?", "Yes, retry."),
+        ("Which way?", "Retry."),
+        ("Which way?", "OK - try again"),
+        ("Which way?", "go ahead please"),
+        ("Which way?", "No, keep it held."),
+        ("Which way?", "Yes, retry if CI is green"),
+    ],
 )
-def test_809_r3_an_explicit_retry_reopens(
-    store: ClaimStoreLike, approval: ApprovalRecord, answer: str
+def test_809_r4_no_answer_text_reopens_and_no_attempt_follows(
+    store: ClaimStoreLike, approval: ApprovalRecord, question: str, answer: str
 ) -> None:
-    att = claim(store, approval, order(approval)).attempt
+    ident = order(approval)
+    att = claim(store, approval, ident).attempt
     assert att is not None
     store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=7))
     qid = owner_answered(
-        att, asked=timedelta(minutes=8), answered=timedelta(minutes=9), answer=answer
-    )
-    assert (
+        att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+        question=question, answer=answer,
+    )  # fmt: skip
+    with pytest.raises(ClaimError, match="typed retry release"):
         store.reopen(att, question_id=qid, reason="answered", now=NOW + timedelta(hours=1))
-        == "written"
-    )
+    r = claim(store, approval, ident, at=timedelta(hours=2))
+    assert r.decision.reason == "held_owner" and r.attempt is None
+    assert [v.reopened for v in store.history(ident)] == [None]
 
 
 def test_809_r3_the_retry_budget_is_a_ceiling(
