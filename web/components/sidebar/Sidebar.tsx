@@ -222,7 +222,8 @@ function SpendDetailLink() {
 
 export function SandboxLimits({ summary }: { summary: CostSummary }) {
   const loose = summary.unattributed_usd;
-  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose)) return null;
+  const other = summary.other_project_usd ?? 0;
+  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose) && !hasUnattributed(other) && !hasUnattributed(summary.no_run_usd ?? 0)) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -240,10 +241,14 @@ export function SandboxLimits({ summary }: { summary: CostSummary }) {
           )}
         </div>
       ))}
+      {hasUnattributed(other) && <div>Other named projects: {usd(other)} recorded.</div>}
       {hasUnattributed(loose) && (
         <div>
-          {unattributedLabel(loose)}: {unattributedMoney(loose)} recorded.
+          {unattributedLabel(loose, "No project recorded")}: {unattributedMoney(loose)} recorded.
         </div>
+      )}
+      {hasUnattributed(summary.no_run_usd ?? 0) && (
+        <div>Of the above, no run recorded: {usd(summary.no_run_usd)}.</div>
       )}
     </div>
   );
