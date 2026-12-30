@@ -80,6 +80,7 @@ def run_qa_review(
         decision_id=str(decision.id),
         role="qa_engineer",
         tenant_id=decision.tenant_id,
+        founder=decision.tenant_id is None,
     )
     try:
         with crew_run(
