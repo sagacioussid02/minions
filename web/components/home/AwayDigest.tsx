@@ -5,9 +5,9 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import {
   digestSince,
-  waitingQuestionTotal,
   type AwayDigest as Digest,
 } from "@/lib/lively-home";
+import type { QuestionsWaiting } from "@/lib/questions-waiting";
 import type { SiteView } from "@/lib/sentry";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import type {
@@ -18,7 +18,7 @@ import type {
 } from "@/lib/schemas";
 
 type EventsResp = { events: ActivityEvent[] };
-type QuestionsResp = { questions: Question[] };
+type QuestionsResp = { questions: Question[]; waiting?: QuestionsWaiting };
 
 async function fetchAwayEvents(): Promise<EventsResp> {
   const r = await fetch("/api/events?limit=200&window_minutes=1440", {
@@ -69,6 +69,7 @@ export function AwayDigest({
   initialCost,
   initialHeadline,
   initialQuestions,
+  initialWaiting,
   initialSite,
   sinceIso,
   firstVisit,
@@ -79,6 +80,8 @@ export function AwayDigest({
   initialCost: CostSummary;
   initialHeadline: HeadlineCounters;
   initialQuestions: Question[];
+  /** The server's waiting count (lib/questions-waiting), for the first paint. */
+  initialWaiting: QuestionsWaiting;
   initialSite: SiteView;
   /** Resolved server cutoff, including the first-visit fallback. */
   sinceIso: string | null;
@@ -104,7 +107,7 @@ export function AwayDigest({
   const questions = useQuery({
     queryKey: ["questions"],
     queryFn: fetchQuestions,
-    initialData: { questions: initialQuestions },
+    initialData: { questions: initialQuestions, waiting: initialWaiting },
   });
   const site = useQuery({
     queryKey: ["site-view"],
@@ -124,19 +127,17 @@ export function AwayDigest({
         // (status = 'pending', dry runs excluded) — one definition, two
         // readers. Questions are status-filtered to the waiting set.
         pendingTotal: headline.data.pending_approvals,
-        questions: {
-          total: waitingQuestionTotal(questions.data.questions),
-          nextDecide: null,
-          highRisk: 0,
-          nextDrop: null,
-        },
+        // #789: the server's one waiting count, the same number Home's
+        // "Questions for you" line shows, never a count over the list
+        // (which also carries settled rows and merge prompts).
+        questions: questions.data.waiting ?? initialWaiting,
       },
       headline.data.merged_at,
       cost.data,
       site.data,
       sinceIso,
     );
-  }, [events.data, cost.data, headline.data, questions.data, site.data, initialDigest, sinceIso]);
+  }, [events.data, cost.data, headline.data, questions.data, site.data, initialDigest, initialWaiting, sinceIso]);
 
   return <DigestView digest={digest} firstVisit={firstVisit} />;
 }

@@ -112,7 +112,7 @@ export function NeedsYouStrip({
         tone={
           (data.questions?.highRisk ?? 0) > 0
             ? "danger"
-            : (data.questions?.total ?? 0) + (data.questions?.readyToMerge ?? 0) > 0
+            : (data.questions?.total ?? 0) + (data.questions?.mergeRequests ?? 0) > 0
               ? "attention"
               : "muted"
         }
