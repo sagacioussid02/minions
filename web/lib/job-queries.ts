@@ -224,7 +224,9 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
       WHERE j.tenant_id = ${tenantId}::uuid
         -- Keep routine site checks out of the history (#262): a site check
         -- shows only once it has failed (#800, see SITE_CHECK_SHOWN).
-        AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL AND j.status <> 'dead')
+        AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL AND j.status <> 'dead'
+                 AND COALESCE(j.payload->>'sha', '') = ''
+                 AND COALESCE(j.dedupe_key, '') NOT LIKE 'site_sentry_deploy:%')
       -- Batch jobs can share created_at; keep the stable id tiebreak.
       ORDER BY j.created_at DESC, j.id DESC
       LIMIT ${limit}
@@ -249,7 +251,9 @@ export async function recentJobs(db: Sql, tenantId: string, limit = 20): Promise
       -- Active work is always visible; only history is windowed. A clean
       -- site check in flight is not shown, as it is not counted (#800).
       AND ((j.status IN ('pending', 'running')
-            AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL))
+            AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL
+                     AND COALESCE(j.payload->>'sha', '') = ''
+                     AND COALESCE(j.dedupe_key, '') NOT LIKE 'site_sentry_deploy:%'))
         OR j.id IN (SELECT id FROM recent_ids))
     ORDER BY j.created_at DESC, j.id DESC
   `) as Array<Record<string, unknown>>;
@@ -441,12 +445,17 @@ export async function jobQueueCounts(
       ) rec ON j.status = 'dead'
       WHERE j.tenant_id = ${tenantId}::uuid
         -- SITE_CHECK_SHOWN (#800): a routine site check is counted only once
-        -- it has failed (an error, or dead). last_error is kept when a retry
+        -- the job itself has failed (an error, or dead). A deploy check (one
+        -- per deployed commit, carrying its sha) is deploy work and always
+        -- counts. A site that is down is a health result, not a job failure:
+        -- it shows on the Sentry page, not here. last_error is kept when a retry
         -- later succeeds, so a counted row never leaves the count. Before,
         -- only succeeded site checks were left out, so each in-flight check
         -- was counted and then dropped when it passed, and All moved down
         -- and up between loads with no change in the crew's work.
-        AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL AND j.status <> 'dead')
+        AND NOT (j.kind = 'site_sentry' AND j.last_error IS NULL AND j.status <> 'dead'
+                 AND COALESCE(j.payload->>'sha', '') = ''
+                 AND COALESCE(j.dedupe_key, '') NOT LIKE 'site_sentry_deploy:%')
     )
     SELECT key, COUNT(*)::int AS n FROM keyed GROUP BY key
   `) as Array<{ key: string; n: number }>;

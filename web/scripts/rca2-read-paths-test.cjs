@@ -213,7 +213,7 @@ test("#800: Jobs All does not drop when a site check passes (PGlite)", async (t)
   await pg.exec(`CREATE TABLE jobs (
     id uuid PRIMARY KEY, tenant_id uuid, kind text, project text, status text,
     run_at timestamptz, attempts int, max_attempts int, outcome text, last_error text,
-    created_at timestamptz, finished_at timestamptz)`);
+    created_at timestamptz, finished_at timestamptz, payload jsonb DEFAULT '{}', dedupe_key text)`);
   const T = "11111111-1111-1111-1111-111111111111";
   const db = async (strings, ...vals) => {
     let text = strings[0];
@@ -261,11 +261,35 @@ test("#800: Jobs All does not drop when a site check passes (PGlite)", async (t)
   await set(broken, "dead", "site down");
   assert.equal(await all(), start + 2, "a dead site check is counted");
 
+  // A deploy check is deploy work: counted and listed in every state (Dot r1).
+  const deploy = await add("site_sentry", "pending");
+  await pg.query("UPDATE jobs SET payload = $2, dedupe_key = $3 WHERE id = $1", [
+    deploy, JSON.stringify({ sha: "abc123" }), "site_sentry_deploy:t:go-tally:abc123",
+  ]);
+  assert.equal(await all(), start + 3, "a pending deploy check is counted");
+  await set(deploy, "succeeded");
+  assert.equal(await all(), start + 3, "and stays counted when it passes");
+
+  // A routine check whose job ran cleanly but found the site down is a
+  // health result, not a job failure: left out here, as the label says.
+  const down = await add("site_sentry", "pending");
+  await pg.query("UPDATE jobs SET status = 'succeeded', outcome = '1 of 1 checks failing (/health: 503)' WHERE id = $1", [down]);
+  assert.equal(await all(), start + 3);
+
   // The list never shows a row the count leaves out.
   const rows = await q.recentJobs(db, T);
   const ids = new Set(rows.map((r) => r.id));
   assert.equal(ids.has(sentry), false, "the clean site check is not listed");
+  assert.equal(ids.has(down), false);
   assert.equal(ids.has(flaky), true);
   assert.equal(ids.has(broken), true);
+  assert.equal(ids.has(deploy), true, "the deploy check is listed");
   await pg.close();
+});
+
+test("#800: the Jobs panel says what it leaves out, also when empty", () => {
+  const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs: [], counts: { all: 0 } }));
+  assert.match(html, /Routine site checks are counted only when the check job fails; site health is on Sentry\./);
+  assert.match(html, /No matching jobs yet\. Routine site checks are left out unless the check job itself failed\./);
+  assert.doesNotMatch(html, /No jobs have run for this workspace yet/);
 });
