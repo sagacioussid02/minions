@@ -56,7 +56,12 @@ export function Sidebar({
   );
 }
 
-function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean }) {
+/**
+ * The weekly budget is the API's own week_cap_usd, written with the shared
+ * money helper: never rounded to whole dollars apart from the number the
+ * gauge's fraction is computed against (#792: $4.50 read as "$5").
+ */
+export function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean }) {
   const state = costGaugeState(summary);
   if (state === "no_activity" || state === "unverified" || state === "missing") {
     // #772: no ledger rows. Say what is known instead of a plausible $0.00.
@@ -101,7 +106,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
           {summary.week_cap_usd !== null
-            ? `Weekly budget $${summary.week_cap_usd.toFixed(0)}.`
+            ? `Weekly budget ${usd(summary.week_cap_usd)}.`
             : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
@@ -154,7 +159,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
           </div>
           <div className="text-sm text-[var(--text-muted)]">
             {summary.week_cap_usd !== null
-              ? `of $${summary.week_cap_usd.toFixed(0)} weekly budget`
+              ? `of ${usd(summary.week_cap_usd)} weekly budget`
               : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
