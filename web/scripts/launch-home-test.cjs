@@ -14,7 +14,7 @@ function load(file) {
   }).outputText;
   const mod = {};
   vm.runInNewContext(compiled, {
-    exports: mod, Date, console, Promise, Map, Set, JSON, Number, Array, require,
+    exports: mod, Date, console, Promise, Map, Set, JSON, Number, Array, require: name => name === "./pr-verification" ? load("lib/pr-verification.ts") : require(name),
   });
   return mod;
 }
@@ -196,7 +196,7 @@ test("an unreadable table gives null, not an empty list that looks like nothing 
   console.error = () => {};
   try {
     assert.equal(await lh.loadLedger(db, "t1"), null);
-    assert.equal(await lh.loadReviewQueue(db, "t1"), null);
+    assert.equal(await lh.loadReviewQueue(db, "t1", []), null);
     assert.equal(await lh.loadLaunchProgress(db, "t1"), null);
   } finally {
     console.error = log;
@@ -205,7 +205,7 @@ test("an unreadable table gives null, not an empty list that looks like nothing 
 
 test("the queue and progress reads are scoped to the tenant on every table", async () => {
   const q1 = fakeDb([[]]);
-  await lh.loadReviewQueue(q1.db, "t1");
+  await lh.loadReviewQueue(q1.db, "t1", []);
   const text = q1.calls[0].text;
   assert.equal((text.match(/tenant_id = \?/g) ?? []).length, 3); // engineer_runs, decisions, tasks
   const p = fakeDb([[{ project: "p", name: "p", launch_mode: null, extended: null, budget: "20" }], [], []]);
@@ -213,4 +213,16 @@ test("the queue and progress reads are scoped to the tenant on every table", asy
   assert.equal(rows[0].budget_usd, 20);
   assert.equal(rows[0].launch_mode, "auto");
   for (const c of p.calls) assert.match(c.text, /tenant_id = \?/);
+});
+
+
+test("#793 review queue is the distinct confirmed implementation subset", async () => {
+  const run = (pr_url) => ({ project: "p", pr_url, completed_at: null, risk: "low", wave: "1", title: "not GitHub title" });
+  const q = fakeDb([[run("https://github.com/a/r/pull/7"), run("https://github.com/A/R/pull/7"), run("https://github.com/a/r/pull/8"), run("https://github.com/a/r/pull/9")]]);
+  const prs = [{project:"p", prUrl:"https://github.com/a/r/pull/7", kind:"implementation", syncConfirmed:true, title:"Actual PR title"},
+    {project:"p", prUrl:"https://github.com/a/r/pull/8", kind:"dossier", syncConfirmed:true},
+    {project:"p", prUrl:"https://github.com/a/r/pull/9", kind:"implementation", syncConfirmed:false}];
+  const rows = await lh.loadReviewQueue(q.db, "t1", prs);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].title, "Actual PR title");
 });

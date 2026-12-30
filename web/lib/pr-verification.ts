@@ -40,3 +40,11 @@ export function verifyPrUrl(
   }
   return { verified: true };
 }
+
+/** Canonical GitHub identity for a verified PR reference; URL aliases share a key. */
+export function canonicalPrKey(url: string): string | null {
+  const repo = prUrlRepo(url);
+  const match = /\/pull\/(\d+)(?:[/?#]|$)/.exec(url.trim());
+  const number = match ? Number(match[1]) : NaN;
+  return repo && Number.isSafeInteger(number) && number > 0 ? `${repo.toLowerCase()}#${number}` : null;
+}
