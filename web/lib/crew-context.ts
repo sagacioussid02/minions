@@ -288,6 +288,8 @@ export async function loadCrewContext(db: Sql, tenantId: string, input: CrewCont
                created_at
         FROM agent_learning
         WHERE tenant_id = ${tenantId}::uuid AND project = ${project}
+          -- K-5: a retro lesson reaches a prompt only through scoped presentation.
+          AND source_type <> 'retro'
           AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > NOW())
         ORDER BY CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at DESC
         LIMIT 50

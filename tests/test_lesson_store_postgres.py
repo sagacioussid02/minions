@@ -20,7 +20,6 @@ from minions.db.connection import tenant_scope
 from minions.lessons.provenance import UntrustedSourceError, retro_source_id
 from minions.lessons.state import UnboundLessonError
 from minions.lessons.store import (
-    BindingConflictError,
     LessonTenantScopeError,
     NotAdmissibleError,
 )
@@ -108,7 +107,8 @@ def test_native_bind_from_the_stored_retro_events_and_closes(pg) -> None:  # typ
     moved = rec.model_copy(
         update={"source_id": retro_source_id(r2.id, "engineer", "preflight:test"), "fact": "X."}
     )
-    with tenant_scope(T), pytest.raises(BindingConflictError):
+    # #815 r3: refused before the store looks (not that candidate's id).
+    with tenant_scope(T), pytest.raises(UntrustedSourceError, match="deterministic id"):
         store.bind(moved, bound_at=BOUND)
 
 
@@ -117,8 +117,10 @@ def test_native_capitalized_role_round_trips(pg) -> None:  # type: ignore[no-unt
     # casing; the binding must still save (migration 0076's guard compares
     # seats in canonical form) and read back under the canonical seat.
     _, store, retros = pg
+    # #815 strict identity: the record's source id is the canonical one; the
+    # role-cased alias of the same candidate is refused and writes nothing.
     r = retros.write(retro(lessons=[CANDIDATE.model_copy(update={"seat": "Engineer"})]))
-    rec = lesson(r, role="Engineer", source_id=f"{r.id}#Engineer:preflight:test")
+    rec = lesson(r, role="Engineer")
     with tenant_scope(T):
         tb, res = store.bind(rec, bound_at=BOUND)
         assert res == "written" and tb.binding.seat == "engineer"
@@ -126,6 +128,32 @@ def test_native_capitalized_role_round_trips(pg) -> None:  # type: ignore[no-unt
         assert res == "duplicate" and again == tb
         assert store.binding(T, str(rec.id)) == tb
         assert store.scope_of(rec, tenant_id=T) == tb.scope
+        alias = lesson(r, role="Engineer", source_id=f"{r.id}#Engineer:preflight:test")
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            store.bind(alias, bound_at=BOUND)
+        assert store.binding(T, str(alias.id)) is None
+
+
+def test_native_seat_spelling_matches_the_json_store(pg) -> None:  # type: ignore[no-untyped-def]
+    # #815 r5 (Dot): 0076 trims only spaces. A space-padded seat binds in both
+    # stores; a tab-padded one is refused in both, and writes nothing.
+    _, store, retros = pg
+    spaced = retros.write(retro(lessons=[CANDIDATE.model_copy(update={"seat": " Engineer "})]))
+    rec = lesson(spaced, role="Engineer")
+    with tenant_scope(T):
+        tb, res = store.bind(rec, bound_at=BOUND)
+        assert res == "written" and tb.binding.seat == "engineer"
+    tabbed = retros.write(
+        retro(
+            decision="d-tab",
+            lessons=[CANDIDATE.model_copy(update={"seat": "\tEngineer\t"})],
+        )
+    )
+    bad = lesson(tabbed, role="Engineer")
+    with tenant_scope(T):
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            store.bind(bad, bound_at=BOUND)
+        assert store.binding(T, str(bad.id)) is None
 
 
 def test_native_concurrent_appends_store_one_row_each(pg) -> None:  # type: ignore[no-untyped-def]
