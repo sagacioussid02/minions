@@ -161,7 +161,7 @@ export function eventEvidence(e: ActivityEvent): EventEvidence | null {
 export type HealthCheckEvidence = {
   project: string;
   label: string;
-  state: "verified" | "failing" | "unverified";
+  state: "verified" | "failing" | "unverified" | "stale";
   /** The HTTP status the probe recorded, when it recorded one (Phase 4:
    * the site-health card's pills read "Verified · 200" from this). */
   status_code: number | null;
@@ -182,6 +182,9 @@ export function healthCheckEvidence(siteHealth: SiteHealth): HealthCheckEvidence
       let detail: string;
       if (c.state === "unverified") {
         detail = "declared in the manifest, but no probe sample has been recorded yet";
+      } else if (c.state === "stale") {
+        detail =
+          "the last probe passed, but the newest sample is older than the freshness bound — not counted as verified";
       } else if (c.state === "failing") {
         detail =
           c.error ??

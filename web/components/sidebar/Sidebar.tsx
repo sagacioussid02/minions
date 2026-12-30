@@ -16,7 +16,20 @@ import {
 } from "@/lib/unattributed";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
-import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
+import {
+  SITE_HEALTH_STALE_AFTER_MS,
+  siteCounts,
+  siteTile,
+  type SiteView,
+} from "@/lib/sentry";
+
+/** Compact age for the stale-probe note ("5 min", "2 h", "3 d"). */
+function ageText(iso: string): string {
+  const mins = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} d`;
+}
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
@@ -308,6 +321,22 @@ export function SentryTile({ initial }: { initial: SiteView }) {
       (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
       null,
     );
+  // #794: the freshest probe alone misstates the tenant's health when
+  // another check has gone quiet. Once the OLDEST sampled check passes
+  // the staleness bound, the footer names its age instead of letting the
+  // freshest probe speak for every check. (Unverified checks carry the
+  // epoch sentinel for last_check_at; they never ran, so they are not
+  // "oldest" — the panel already counts them unverified.)
+  const oldestChecked = view.projects
+    .flatMap((p) => p.checks)
+    .filter((c) => c.state !== "unverified")
+    .reduce<string | null>(
+      (min, c) => (min === null || c.last_check_at < min ? c.last_check_at : min),
+      null,
+    );
+  const oldestStale =
+    oldestChecked !== null &&
+    Date.now() - new Date(oldestChecked).getTime() > SITE_HEALTH_STALE_AFTER_MS;
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
@@ -349,6 +378,12 @@ export function SentryTile({ initial }: { initial: SiteView }) {
       {total > 0 && lastChecked && (
         <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
           {green} of {total} verified · last checked <LocalTime iso={lastChecked} variant="time" />
+          {oldestStale && oldestChecked && (
+            <span className="text-[var(--state-warning,#b7791f)]">
+              {" "}
+              · oldest check {ageText(oldestChecked)} ago — stale
+            </span>
+          )}
         </p>
       )}
       {q.isError && (

@@ -29,6 +29,32 @@ function iso(v: unknown): string | null {
   return v instanceof Date ? v.toISOString() : String(v);
 }
 
+/**
+ * Sentry probes run every 10 minutes (#262). A check whose newest sample
+ * is older than two probe cadences has stopped reporting: its last pass
+ * is stale evidence, not current health (#794). One bound, shared by the
+ * query that stamps check states (lib/queries listSiteHealth) and every
+ * surface that renders them.
+ */
+export const SENTRY_PROBE_INTERVAL_MS = 10 * 60 * 1000;
+export const SITE_HEALTH_STALE_AFTER_MS = 2 * SENTRY_PROBE_INTERVAL_MS;
+
+/**
+ * The state of one sampled check (#794): a failure is a failure at any
+ * age; a pass counts as verified only while its sample is fresh — older
+ * than the staleness bound it is stale instead.
+ */
+export function siteHealthCheckState(
+  ok: boolean,
+  lastCheckAt: string,
+  now: Date = new Date(),
+): "verified" | "failing" | "stale" {
+  if (!ok) return "failing";
+  return now.getTime() - new Date(lastCheckAt).getTime() > SITE_HEALTH_STALE_AFTER_MS
+    ? "stale"
+    : "verified";
+}
+
 export async function loadSentryTargets(db: Sql, tenantId: string): Promise<SentryTarget[]> {
   const rows = (await db`
     SELECT
@@ -159,16 +185,20 @@ export function siteTile(
 
   // #309: a project whose declared checks have not all run is not "up" —
   // it is partially verified, and the tile says exactly how far it got.
+  // #794: a check whose evidence went stale is not "up" either.
   const partial = health.projects
     .map((p) => ({ p, counts: checkCounts(p) }))
-    .filter(({ counts }) => counts.unverified > 0)
+    .filter(({ counts }) => counts.unverified > 0 || counts.stale > 0)
     .sort((a, b) => a.counts.verified - b.counts.verified);
   if (partial.length > 0) {
     const { p, counts } = partial[0];
     return {
       tone: "attention",
       text: `${p.project}: ${counts.verified} of ${counts.total} checks verified`,
-      detail: "Some checks have not run yet, so Sentry is not counting them as up.",
+      detail:
+        counts.unverified > 0
+          ? "Some checks have not run yet, so Sentry is not counting them as up."
+          : "Some checks have not run recently, so Sentry is not counting them as up.",
     };
   }
 
@@ -284,24 +314,29 @@ export function mergeDeclaredChecks(
 }
 
 /** The one headline every Sentry surface shares (#309): how many of the
- * project's checks are actually verified, with the rest accounted for. */
+ * project's checks are actually verified, with the rest accounted for.
+ * A stale check (#794) is accounted separately: it was probed, unlike an
+ * unverified one, but its evidence is too old to count as verified. */
 export function checkCounts(project: SiteHealthProject): {
   verified: number;
   failing: number;
   unverified: number;
+  stale: number;
   total: number;
 } {
   let verified = 0;
   let failing = 0;
   let unverified = 0;
+  let stale = 0;
   for (const c of project.checks) {
     // Fall back to `ok` for a check built before states existed.
     const state = c.state ?? (c.ok ? "verified" : "failing");
     if (state === "verified") verified += 1;
     else if (state === "failing") failing += 1;
+    else if (state === "stale") stale += 1;
     else unverified += 1;
   }
-  return { verified, failing, unverified, total: project.checks.length };
+  return { verified, failing, unverified, stale, total: project.checks.length };
 }
 
 /** What `/api/site-health` returns: samples plus the targets they belong to,
@@ -312,7 +347,8 @@ export type SiteView = SiteHealth & { targets: SentryTarget[] };
  * samples (the founder's sites have samples without a tenant target).
  * A target with no sample yet is waiting: in the total, never green.
  * Green now means every declared check is verified (#309): a project with
- * an unverified check is waiting, and one with a failing check is neither. */
+ * an unverified check is waiting, one with a failing check is neither,
+ * and one whose checks went stale (#794) is waiting, never green. */
 export function siteCounts(
   health: SiteHealth,
   targets: SentryTarget[],
@@ -324,7 +360,8 @@ export function siteCounts(
   for (const p of health.projects) {
     const counts = checkCounts(p);
     if (counts.total > 0 && counts.verified === counts.total) green += 1;
-    else if (counts.failing === 0 && counts.unverified > 0) waitingProjects += 1;
+    else if (counts.failing === 0 && (counts.unverified > 0 || counts.stale > 0))
+      waitingProjects += 1;
   }
   return { green, total: sampled.size + missing, waiting: waitingProjects + missing };
 }

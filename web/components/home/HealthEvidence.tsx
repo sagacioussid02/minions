@@ -5,12 +5,14 @@ const STATE_WORD = {
   verified: "Verified",
   failing: "Failing",
   unverified: "Unverified",
+  stale: "Stale",
 } as const;
 
 const PILL_CLASS = {
   verified: "bg-[var(--green-bg)] text-[var(--green)]",
   failing: "bg-[var(--red-bg)] text-[var(--red)]",
   unverified: "bg-[var(--amber-bg)] text-[var(--gold)]",
+  stale: "bg-[var(--amber-bg)] text-[var(--gold)]",
 } as const;
 
 /**

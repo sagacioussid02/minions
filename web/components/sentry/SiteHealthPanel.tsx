@@ -67,12 +67,21 @@ export function SiteHealthPanel({
           className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4"
         >
           <header className="mb-3 flex items-center gap-2">
-            <StatusDot state={counts.failing > 0 ? "bad" : counts.unverified > 0 ? "warn" : "ok"} />
+            <StatusDot
+              state={
+                counts.failing > 0
+                  ? "bad"
+                  : counts.unverified > 0 || counts.stale > 0
+                    ? "warn"
+                    : "ok"
+              }
+            />
             <h2 className="font-semibold text-[var(--text-primary)]">{p.project}</h2>
             <span className="text-xs text-[var(--text-muted)]">
               {counts.verified} of {counts.total} verified
               {counts.failing > 0 && <> · {counts.failing} failing</>}
               {counts.unverified > 0 && <> · {counts.unverified} unverified</>}
+              {counts.stale > 0 && <> · {counts.stale} stale</>}
             </span>
             <CertBadge project={p} />
           </header>
@@ -87,6 +96,7 @@ export function SiteHealthPanel({
                   <th className="px-2 py-1.5">p99 (24h)</th>
                   <th className="px-2 py-1.5">Uptime (24h)</th>
                   <th className="px-2 py-1.5">Last OK</th>
+                  <th className="px-2 py-1.5">Last checked</th>
                   <th className="px-2 py-1.5">Last fail</th>
                   <th className="px-2 py-1.5">Error</th>
                 </tr>
@@ -130,6 +140,9 @@ function CheckRow({ check }: { check: SiteHealthCheck }) {
       </td>
       <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
         {check.last_ok_at ? _ago(check.last_ok_at) : "never"}
+      </td>
+      <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
+        {check.state === "unverified" ? "never" : _ago(check.last_check_at)}
       </td>
       <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
         {check.last_failed_at ? _ago(check.last_failed_at) : "never"}
@@ -245,6 +258,13 @@ function StatusPill({ check }: { check: SiteHealthCheck }) {
     return (
       <span className="rounded bg-[var(--state-warning,#b7791f)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-warning,#b7791f)]">
         unverified
+      </span>
+    );
+  }
+  if (check.state === "stale") {
+    return (
+      <span className="rounded bg-[var(--state-warning,#b7791f)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-warning,#b7791f)]">
+        stale · {_ago(check.last_check_at)}
       </span>
     );
   }
