@@ -6,7 +6,7 @@
  * when a new `cost_log` read appears anywhere else.
  *
  * Spend is SUM(cost_usd). Since run-records, each cost row carries the run it
- * was spent in; rows with no run are shown as an "Unattributed" line, which
+ * was spent in; rows with no run are shown as a "No run recorded" line, which
  * should trend to zero. Per-run spend plus unattributed always equals the
  * project total (checked by `scripts/runs-spend-test.cjs`).
  */
@@ -47,13 +47,14 @@ export type SandboxSpend = Array<{
 export type TenantSpendSnapshot = SpendTotals & {
   weekly_budget_usd: number;
   sandbox_limits: SandboxSpend;
-  /**
-   * Spend no sandbox line covers — NULL-project rows and spend under a
-   * name with no sandbox-listed project. Derived as lifetime minus the
-   * per-project lines so the displayed parts always sum to the displayed
-   * lifetime total (RCA-3 S1); rendered as its own "Unattributed" line.
-   */
+  /** Signed spend with no project recorded (NULL or empty). */
   unattributed_usd: number;
+  /** Of all ledger rows, spend with no run ID recorded, including no-project rows. */
+  no_run_usd: number;
+  /** No-run spend on rows with a named project (subset of no_run_usd). */
+  project_no_run_usd: number;
+  /** Named-project spend outside the sandbox-limit lines; not unattributed. */
+  other_project_usd: number;
   /** What the ledger proves for this scope at this cutoff (#772). */
   ledger: LedgerEvidence;
 };
@@ -185,8 +186,8 @@ export type TenantRunSpend = {
 
 /**
  * Fold tenant-wide per-run cost rows into project groups. Rows with no
- * run are the group's Unattributed remainder; rows with no project form
- * the tenant-level Unattributed group, sorted last. Runs sort cost-desc
+ * run are the group's No run recorded subtotal; rows with no project form
+ * the tenant-level No project recorded group, sorted last. Runs sort cost-desc
  * inside a group ("most expensive first").
  */
 export function foldTenantRunSpend(
@@ -208,7 +209,7 @@ export function foldTenantRunSpend(
   for (const r of rows) {
     const cost = num(r.cost_usd);
     total += cost;
-    const key = r.project ?? null;
+    const key = r.project || null;
     let g = byProject.get(key);
     if (!g) {
       g = { project: key, total_usd: 0, unattributed_usd: 0, runs: [] };
@@ -291,7 +292,7 @@ type RunSpendRow = {
 function runSpendQuery(s: Tag, tid: string) {
   return s`
     WITH grouped AS (
-      SELECT c.project, c.run_id, MAX(c.ts) AS last_charge_at,
+      SELECT NULLIF(c.project, '') AS project, c.run_id, MAX(c.ts) AS last_charge_at,
              SUM(c.cost_usd)::float8 AS cost_usd
       FROM cost_log c
       WHERE c.tenant_id = ${tid}
@@ -301,7 +302,7 @@ function runSpendQuery(s: Tag, tid: string) {
             AND f.payload->>'supersedes' = c.payload->>'entry_id'
             AND COALESCE(f.payload->>'kind', 'final') = 'final'
         ))
-      GROUP BY c.project, c.run_id
+      GROUP BY NULLIF(c.project, ''), c.run_id
     )
     SELECT g.project, g.run_id::text AS run_id, r.title, r.kind, r.state,
            COALESCE(r.created_at, g.last_charge_at) AS at, g.cost_usd,
@@ -456,7 +457,8 @@ export async function tenantSpendSnapshot(
   return foldSnapshot(rows);
 }
 
-type SnapshotRow = Omit<TenantSpendSnapshot, "unattributed_usd" | "ledger"> & {
+type SnapshotRow = Omit<TenantSpendSnapshot, "unattributed_usd" | "other_project_usd" | "ledger"> & {
+  no_project_usd: number;
   effective_rows: number;
   raw_rows: number;
   run_count: number;
@@ -484,6 +486,9 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
           WHERE c.ts >= ${weekStart.toISOString()}::timestamptz
         ), 0)::float8 AS week_to_date_usd,
         COALESCE(SUM(c.cost_usd), 0)::float8 AS lifetime_usd,
+        COALESCE(SUM(c.cost_usd) FILTER (WHERE NULLIF(c.project, '') IS NULL), 0)::float8 AS no_project_usd,
+        COALESCE(SUM(c.cost_usd) FILTER (WHERE c.run_id IS NULL), 0)::float8 AS no_run_usd,
+        COALESCE(SUM(c.cost_usd) FILTER (WHERE c.run_id IS NULL AND NULLIF(c.project, '') IS NOT NULL), 0)::float8 AS project_no_run_usd,
         COUNT(*)::int AS effective_rows
       FROM cost_log c
       WHERE c.tenant_id = ${tid}
@@ -544,6 +549,7 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
       LEFT JOIN cost_log c
         ON c.tenant_id = ${tid}
         AND c.project = sp.project
+        AND NULLIF(c.project, '') IS NOT NULL
         AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
         AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (
           SELECT 1 FROM cost_log f
@@ -582,6 +588,9 @@ function snapshotQuery(s: Tag, tid: string, asOf: Date | null) {
       totals.today_usd,
       totals.week_to_date_usd,
       totals.lifetime_usd,
+      totals.no_project_usd,
+      totals.no_run_usd,
+      totals.project_no_run_usd,
       totals.effective_rows,
       ev.raw_rows,
       ev.run_count,
@@ -627,19 +636,20 @@ function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
     weekly_budget_usd: row.weekly_budget_usd,
     sandbox_limits: row.sandbox_limits ?? [],
   };
-  // The remainder the per-project lines don't cover, shown as its own
-  // "Unattributed" line so the displayed parts sum to the displayed
-  // lifetime total (RCA-3 S1): the raw parts sum to the raw total.
-  // SIGNED (#772 follow-up): a correction logged with no project is
-  // negative, and clipping it to zero made the lines add up to more than
-  // the total. Not rounded here; cents are the display's policy.
-  const attributed = snapshot.sandbox_limits.reduce(
-    (sum, line) => sum + num(line.recorded_spend_usd),
-    0,
+  // The projectless amount is a direct ledger subtotal, not an inference
+  // from which projects happen to have sandbox caps. The other-project
+  // remainder is a signed disjoint bucket. No-run totals are a separate
+  // dimension and must never be added to the project buckets.
+  const sandbox = snapshot.sandbox_limits.reduce(
+    (sum, line) => sum + num(line.recorded_spend_usd), 0,
   );
+  const noProject = signed(num(row.no_project_usd));
   return {
     ...snapshot,
-    unattributed_usd: signed(num(snapshot.lifetime_usd) - attributed),
+    unattributed_usd: noProject,
+    no_run_usd: signed(num(row.no_run_usd)),
+    project_no_run_usd: signed(num(row.project_no_run_usd)),
+    other_project_usd: signed(num(snapshot.lifetime_usd) - sandbox - noProject),
     ledger: { status: ledgerStatus(counts), ...counts, source_at: sourceAt },
   };
 }
@@ -649,7 +659,7 @@ function foldSnapshot(rows: SnapshotRow[]): TenantSpendSnapshot {
  * Display aggregation (RCA-3 S1): each project's line counts only its own
  * rows — NULL-project spend is not folded into every line (the Python cap
  * guard keeps the #166 semantics); tenantSpendSnapshot surfaces the
- * remainder as unattributed_usd.
+ * projectless subtotal as unattributed_usd and other named-project spend separately.
  */
 export async function sandboxSpend(tid: string, asOf: Date | null = null): Promise<SandboxSpend> {
   const s = sql();
@@ -682,6 +692,7 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
     LEFT JOIN cost_log c
       ON c.tenant_id = ${tid}
       AND c.project = sp.project
+        AND NULLIF(c.project, '') IS NOT NULL
       AND (${asOf}::timestamptz IS NULL OR c.ts <= ${asOf}::timestamptz)
       -- Canonical ledger (PR 5 task 5): superseded estimates never count.
       AND NOT (COALESCE(c.payload->>'kind', 'final') = 'estimate' AND EXISTS (

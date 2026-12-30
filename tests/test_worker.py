@@ -560,7 +560,10 @@ def test_a_clean_pr_sync_succeeds_with_its_counts() -> None:
     handler = make_pr_sync_handler(
         sync=lambda t: SimpleNamespace(outcomes=[_sync_outcome(changed=True), _sync_outcome(n=2)])
     )
-    assert handler(_job(JobKind.PR_SYNC, project=None)) == "synced 2 PRs: 1 changed"
+    assert (
+        handler(_job(JobKind.PR_SYNC, project=None))
+        == "processed 2 PR sync records (open and closed): 1 changed"
+    )
 
 
 def test_a_pr_sync_with_errors_fails_and_names_them() -> None:

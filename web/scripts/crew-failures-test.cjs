@@ -39,7 +39,7 @@ const roster = load("lib/roster.ts", { "./team": team });
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
-const evidence = load("lib/evidence.ts");
+const evidence = load("lib/evidence.ts", { "./sentry": load("lib/sentry.ts") });
 const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }) };
 const timestamp = new Date("2026-12-05T14:00:00Z");
 const error = "Connection unexpectedly closed while planning.\nRetry details are available here.";

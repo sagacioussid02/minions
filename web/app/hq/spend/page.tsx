@@ -31,7 +31,7 @@ const groupKey = (g: TenantRunSpendGroup): string => g.project ?? UNATTRIBUTED;
  * runs that consumed them — per project, most expensive first, with the
  * PR each run produced when it has one. Same ledger as the card
  * (tenantSpendSnapshot), so the parts below sum to its totals; spend
- * with no run recorded shows as Unattributed.
+ * with no run recorded is distinct from spend with no project.
  */
 export default async function SpendDetailPage({
   searchParams,
@@ -63,8 +63,11 @@ export default async function SpendDetailPage({
               {money(snapshot.lifetime_usd)} recorded all-time ·{" "}
               {money(snapshot.week_to_date_usd)} this week. Every run that
               consumed money, most expensive first — the runs below sum to
-              these totals. Spend with no run recorded is grouped as
-              Unattributed.
+              the lifetime total.
+              {" "}No project recorded: {money(snapshot.unattributed_usd)}.
+              {" "}No run recorded: {money(snapshot.no_run_usd)} of the lifetime total
+              ({money(snapshot.project_no_run_usd)} on named projects; {money(snapshot.no_run_usd - snapshot.project_no_run_usd)} with no project).
+              These are separate, overlapping dimensions, not additional charges. Amounts are rounded to cents; individual displayed amounts may not add up exactly.
             </p>
           ) : (
             <p
