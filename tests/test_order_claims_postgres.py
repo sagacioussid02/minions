@@ -116,7 +116,7 @@ def file_answer(conn: Any, att: Any, *, asked: timedelta, answered: timedelta) -
         project="tally", asker_role="engineer", asker_agent_id="engineer@tally",
         target_role="operator", question="Which way?", related_decision_id=att.identity.decision_id,
         blocks=blocks_order_attempt(att.attempt_id), status=QuestionStatus.ANSWERED,
-        answer="This way.", answered_by="operator", answered_at=NOW + answered,
+        answer="Yes, retry.", answered_by="operator", answered_at=NOW + answered,
         created_at=NOW + asked,
     )  # fmt: skip
     conn.execute(

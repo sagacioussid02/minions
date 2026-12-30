@@ -505,6 +505,10 @@ def decide(
         return Decision("refused", "a repair, and only a repair, names its episode")
     if max_attempts < 1:
         raise ClaimError("the retry budget is at least 1")
+    if max_attempts > MAX_ATTEMPTS:
+        # #809 r3 (Dot): T-2's "at most 3" is a ceiling; a caller may only be
+        # stricter. A fresh budget comes from the owner's recorded reopen.
+        raise ClaimError(f"the retry budget is at most {MAX_ATTEMPTS}")
     states = [(i, v, v.state(now)) for i, v in enumerate(history)]
     if any(s == "attempting" for _, _, s in states):
         return Decision("duplicate", "claimed")
@@ -658,9 +662,35 @@ def owner_answer(question: Any, attempt: Attempt, hold_at: datetime, now: dateti
     if answered is None:
         raise ClaimError("the question is not answered")
     answered = _utc(answered)
-    if _utc(question.created_at) < hold_at or answered < hold_at or answered > _utc(now):
+    asked = _utc(question.created_at)
+    if asked < hold_at or answered < hold_at or answered > _utc(now):
         raise ClaimError("the answer must follow the hold")
+    # #809 r3 (Dot): asked, then answered, then now; never answered first.
+    asked_at = getattr(question, "asked_at", None)
+    if answered < asked or (asked_at is not None and answered < _utc(asked_at)):
+        raise ClaimError("the answer must follow the question")
+    # #809 r3 (Dot): an answer is not a release. Only an explicit,
+    # unconditional, current retry reopens; a "no, keep it held", a
+    # condition we can't evaluate, a stale answer or a typed answer (which
+    # must go through its own ledger, #779) leaves the hold in place.
+    if getattr(question, "owner_answer_episode", None) is not None:
+        raise ClaimError("a typed answer reopens only through its own ledger")
+    if getattr(question, "approval_stale_reason", None):
+        raise ClaimError("the answer is stale")
+    if not _RETRY_ANSWER.fullmatch(" ".join(str(question.answer).split())):
+        raise ClaimError("only an explicit, unconditional retry reopens a hold")
     return str(question.id)
+
+
+# The small, documented grammar of an owner's retry (the gate-release rule's
+# shape, sprint_audit/gate_release.py): a yes and/or a retry phrase, nothing
+# after it. A suffix, a condition or a "no" never becomes permission.
+_RETRY_PHRASE = r"(?:retry(?: it)?|try (?:it )?again|go ahead|proceed|reopen(?: it)?)"
+_RETRY_ANSWER = re.compile(
+    rf"(?:(?:yes|y|ok|okay)(?:(?:, ?| [-–—] | )(?:please|(?:please )?{_RETRY_PHRASE}(?: please)?))?|"
+    rf"(?:please )?{_RETRY_PHRASE}(?: please)?)[.!]?",
+    re.IGNORECASE,
+)
 
 
 FinishResult = Literal["written", "duplicate", "reconciled"]

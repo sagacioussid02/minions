@@ -27,6 +27,7 @@ from minions.orders.approval_store import (
 )
 from minions.orders.claim_store import ClaimStore, ClaimStoreLike
 from minions.orders.claims import (
+    MAX_ATTEMPTS,
     Attempt,
     ClaimError,
     Episode,
@@ -81,7 +82,7 @@ def owner_answered(att: Attempt, *, asked: timedelta, answered: timedelta, **ove
         project="tally", asker_role="engineer", asker_agent_id="engineer@tally",
         target_role="operator", question="Which way?", related_decision_id=att.identity.decision_id,
         blocks=blocks_order_attempt(att.attempt_id), status=QuestionStatus.ANSWERED,
-        answer="This way.", answered_by="operator", answered_at=NOW + answered,
+        answer="Yes, retry.", answered_by="operator", answered_at=NOW + answered,
         created_at=NOW + asked,
     )  # fmt: skip
     q = q.model_copy(update=over)
@@ -524,6 +525,21 @@ def test_only_the_bound_current_owner_answer_reopens(
         "another decision": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
                                            related_decision_id=str(uuid4())),
         "follow the hold ": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(hours=2)),
+        # #809 r3 (Dot): both after the hold, but answered before it was asked.
+        "follow the question": owner_answered(att, asked=timedelta(minutes=20), answered=timedelta(minutes=10)),
+        "follow the ask": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                         asked_at=NOW + timedelta(minutes=12)),
+        # #809 r3 (Dot): an answer is not a release.
+        "keep it held": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                       answer="No, keep it held."),
+        "conditional": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                      answer="Yes, retry if CI is green"),
+        "free text": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                    answer="This way."),
+        "stale": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                approval_stale_reason="the plan changed since"),
+        "typed": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                owner_answer_episode={"version": 1}),
     }  # fmt: skip
     for why, qid in cases.items():
         with pytest.raises(ClaimError):
@@ -554,3 +570,40 @@ def test_an_unreadable_history_is_refused_never_empty(
             claim(st, approval, ident, at=timedelta(hours=1))
         with pytest.raises(ClaimError):
             st.history(ident)
+
+
+@pytest.mark.parametrize(
+    "answer", ["Yes", "yes, retry", "Retry.", "OK - try again", "go ahead please"]
+)
+def test_809_r3_an_explicit_retry_reopens(
+    store: ClaimStoreLike, approval: ApprovalRecord, answer: str
+) -> None:
+    att = claim(store, approval, order(approval)).attempt
+    assert att is not None
+    store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=7))
+    qid = owner_answered(
+        att, asked=timedelta(minutes=8), answered=timedelta(minutes=9), answer=answer
+    )
+    assert (
+        store.reopen(att, question_id=qid, reason="answered", now=NOW + timedelta(hours=1))
+        == "written"
+    )
+
+
+def test_809_r3_the_retry_budget_is_a_ceiling(
+    store: ClaimStoreLike, approval: ApprovalRecord
+) -> None:
+    ident = order(approval)
+    t = timedelta(0)
+    for _ in range(MAX_ATTEMPTS):
+        att = claim(store, approval, ident, at=t).attempt
+        assert att is not None
+        store.finish(att, "retryable", reason="flaky", now=NOW + t)
+        t += timedelta(hours=5)
+    assert claim(store, approval, ident, at=t).decision.reason == "retry_budget"
+    # A caller can be stricter, never looser.
+    with pytest.raises(ClaimError, match="at most 3"):
+        store.claim(
+            ident, purpose="initial_open", now=NOW + t, lease=LEASE, episode=None,
+            max_attempts=MAX_ATTEMPTS + 1,
+        )  # fmt: skip
