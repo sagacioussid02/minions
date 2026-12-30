@@ -152,6 +152,51 @@ test("a late, older answer never overwrites a newer count", () => {
   assert.equal(s.waiting.total, 5, "the newer count stands");
   assert.equal(JSON.stringify(s.rows.map((r) => r.id)), JSON.stringify(["M2", "B"]), "rows once each");
   assert.equal(s.remaining.merges, 0);
-  assert.equal(s.remaining.questions, 2, "the older page's remaining is not applied");
+  // #804 r5 (Dot): a kind's own progress lands from its own page, even when
+  // the other kind answered later.
+  assert.equal(s.remaining.questions, 1, "the questions page's own remaining is applied");
   assert.equal(lib.applyMorePage(s, { ...page(3, "questions", ["Z"], 1, 0), gen: 0 }), s, "another generation is dropped");
 });
+
+// ---- #804 r5 (Dot): concurrent pages of both kinds, either arriving last ----
+
+function bothKinds(order) {
+  return async () => {
+    const { rt, query, fetches, resolvers, C } = setup();
+    const m = (id, cursor) => q(id, cursor, { kind: "merge_pr" });
+    query.data = {
+      questions: [q("A", "c1"), m("M1", "c1")],
+      waiting: { total: 5, questions: 3, mergeRequests: 2, escalations: 0 },
+      remaining: { questions: 2, merges: 1 },
+    };
+    let el = rt.render(C);
+    findOnMore(el, "questions")(); // questions asked first
+    findOnMore(el, "merge-requests")();
+    assert.equal(fetches.length, 2);
+    const answers = {
+      questions: () => resolvers[0]({
+        questions: [q("B", "c2"), q("C", "c3")],
+        waiting: { total: 5, questions: 3, mergeRequests: 2, escalations: 0 },
+        remaining: { questions: 0, merges: 1 },
+      }),
+      merges: () => resolvers[1]({
+        questions: [m("M2", "c2")],
+        waiting: { total: 5, questions: 3, mergeRequests: 2, escalations: 0 },
+        remaining: { questions: 2, merges: 0 },
+      }),
+    };
+    for (const kind of order) {
+      answers[kind]();
+      await flush();
+      el = rt.render(C);
+    }
+    const html = renderToStaticMarkup(el);
+    assert.doesNotMatch(html, /more waiting/, "both kinds are fully listed");
+    assert.doesNotMatch(html, /data-remaining=/, "no Show more for either kind");
+    assert.match(html, /data-count="3"/, "all three questions are listed");
+    assert.equal(fetches.length, 2, "no third fetch");
+  };
+}
+
+test("both kinds at once: the merge page lands first", bothKinds(["merges", "questions"]));
+test("both kinds at once: the questions page lands first", bothKinds(["questions", "merges"]));

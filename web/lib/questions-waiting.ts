@@ -254,12 +254,22 @@ export type MorePages<R extends { id: string }> = {
   rows: R[];
   remaining: { questions: number; merges: number } | null;
   waiting: QuestionsWaiting | null;
-  /** The request sequence whose counts are shown. */
+  /** The request sequence whose global waiting counts are shown. */
   countsSeq: number;
+  /** Per kind, the request sequence its own remaining count came from
+   * (#804 r5): a kind's progress always lands from its own page. */
+  kindSeq: { questions: number; merges: number };
 };
 
 export function freshMorePages<R extends { id: string }>(gen: number): MorePages<R> {
-  return { gen, rows: [], remaining: null, waiting: null, countsSeq: -1 };
+  return {
+    gen,
+    rows: [],
+    remaining: null,
+    waiting: null,
+    countsSeq: -1,
+    kindSeq: { questions: -1, merges: -1 },
+  };
 }
 
 export function applyMorePage<R extends { id: string }>(
@@ -283,13 +293,18 @@ export function applyMorePage<R extends { id: string }>(
     have.add(r.id);
     added.push(r);
   }
+  // #804 r5 (Dot): the global waiting counts take only a newer snapshot,
+  // but a kind's own remaining count always comes from that kind's latest
+  // page, whichever kind answered last.
   const newer = page.seq > prev.countsSeq;
+  const kindNewer = page.seq > prev.kindSeq[page.kind];
   const base = prev.remaining ?? page.fallbackRemaining;
   return {
     gen: prev.gen,
     rows: added.length ? [...prev.rows, ...added] : prev.rows,
-    remaining: newer ? { ...base, [page.kind]: page.left } : base,
+    remaining: kindNewer ? { ...base, [page.kind]: page.left } : base,
     waiting: newer ? page.waiting : prev.waiting,
     countsSeq: newer ? page.seq : prev.countsSeq,
+    kindSeq: kindNewer ? { ...prev.kindSeq, [page.kind]: page.seq } : prev.kindSeq,
   };
 }
