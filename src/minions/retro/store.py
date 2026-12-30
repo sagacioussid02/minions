@@ -137,6 +137,20 @@ class RetroStore:
             data["addenda"][addendum.id] = addendum.model_dump(mode="json")
             return addendum
 
+    def for_scope(self, tenant_id: str, project_id: str, generation: int) -> list[Retro]:
+        """Every retro of one tenant, canonical project and generation, any
+        status, oldest window first (company-knowledge K-5 closes)."""
+        with self._lock:
+            rows = list(self._load()["retros"].values())
+        out = [Retro.model_validate(r) for r in rows]
+        mine = [
+            r
+            for r in out
+            if (str(r.tenant_id), str(r.project_id), r.generation)
+            == (str(tenant_id), str(project_id), generation)
+        ]
+        return sorted(mine, key=lambda r: (r.window_start, r.id))
+
     def addenda_for(self, retro_id: str) -> list[Addendum]:
         with self._lock:
             rows = self._load()["addenda"].values()
