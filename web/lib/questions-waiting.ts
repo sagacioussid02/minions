@@ -240,3 +240,56 @@ export function countsMoved(
   if (!earlier || !later) return false;
   return earlier.total !== later.total || (earlier.mergeRequests ?? 0) !== (later.mergeRequests ?? 0);
 }
+
+/**
+ * #804 r4 (Dot): the Decisions page's later pages, as one pure merge. A
+ * page is applied to the generation it was asked for (a refresh of page one
+ * starts a new generation, and an answer from the old one is dropped); its
+ * rows are added once each by id; and its counts replace the shown counts
+ * only when it was asked after the page whose counts are shown, so an older
+ * answer that arrives late never overwrites a newer count.
+ */
+export type MorePages<R extends { id: string }> = {
+  gen: number;
+  rows: R[];
+  remaining: { questions: number; merges: number } | null;
+  waiting: QuestionsWaiting | null;
+  /** The request sequence whose counts are shown. */
+  countsSeq: number;
+};
+
+export function freshMorePages<R extends { id: string }>(gen: number): MorePages<R> {
+  return { gen, rows: [], remaining: null, waiting: null, countsSeq: -1 };
+}
+
+export function applyMorePage<R extends { id: string }>(
+  prev: MorePages<R>,
+  page: {
+    gen: number;
+    seq: number;
+    kind: WaitingKind;
+    rows: R[];
+    left: number;
+    waiting: QuestionsWaiting;
+    shownIds: ReadonlySet<string>;
+    fallbackRemaining: { questions: number; merges: number };
+  },
+): MorePages<R> {
+  if (page.gen !== prev.gen) return prev;
+  const have = new Set([...page.shownIds, ...prev.rows.map((r) => r.id)]);
+  const added: R[] = [];
+  for (const r of page.rows) {
+    if (have.has(r.id)) continue;
+    have.add(r.id);
+    added.push(r);
+  }
+  const newer = page.seq > prev.countsSeq;
+  const base = prev.remaining ?? page.fallbackRemaining;
+  return {
+    gen: prev.gen,
+    rows: added.length ? [...prev.rows, ...added] : prev.rows,
+    remaining: newer ? { ...base, [page.kind]: page.left } : base,
+    waiting: newer ? page.waiting : prev.waiting,
+    countsSeq: newer ? page.seq : prev.countsSeq,
+  };
+}

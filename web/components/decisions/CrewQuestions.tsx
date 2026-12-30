@@ -1,10 +1,18 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnswerForm } from "@/components/crew/QuestionsInbox";
 import { splitQuestions } from "@/lib/decisions-inbox";
-import { countsMoved, countWords, type QuestionsWaiting } from "@/lib/questions-waiting";
+import {
+  applyMorePage,
+  countsMoved,
+  countWords,
+  freshMorePages,
+  type MorePages,
+  type QuestionsWaiting,
+  type WaitingKind,
+} from "@/lib/questions-waiting";
 import type { Question } from "@/lib/schemas";
 
 type Remaining = { questions: number; merges: number };
@@ -24,11 +32,13 @@ async function fetchQuestions(params = ""): Promise<QuestionsResponse> {
  * after its last row; any refresh reads page one again rather than guess.
  */
 export function CrewQuestions() {
-  const [extra, setExtra] = useState<{ rows: Question[]; remaining: Remaining | null; waiting: QuestionsWaiting | null }>({
-    rows: [],
-    remaining: null,
-    waiting: null,
-  });
+  const [extra, setExtra] = useState<MorePages<Question>>(() => freshMorePages<Question>(0));
+  // #804 r4 (Dot): one request per kind at a time, a generation that a
+  // refresh of page one moves on, and a sequence so a late answer never
+  // overwrites a newer count.
+  const gen = useRef(0);
+  const seq = useRef(0);
+  const inFlight = useRef(new Set<WaitingKind>());
   const [moreError, setMoreError] = useState<string | null>(null);
   const q = useQuery({
     queryKey: ["questions"],
@@ -38,7 +48,9 @@ export function CrewQuestions() {
   });
   const fetchedAt = q.dataUpdatedAt;
   useEffect(() => {
-    setExtra({ rows: [], remaining: null, waiting: null });
+    gen.current += 1;
+    inFlight.current.clear();
+    setExtra(freshMorePages<Question>(gen.current));
   }, [fetchedAt]);
   if (q.isError) {
     return <p className="text-xs text-red-400">Could not load the crew&apos;s questions.</p>;
@@ -57,23 +69,37 @@ export function CrewQuestions() {
   const moved = countsMoved(first, extra.waiting);
   const remaining: Remaining = extra.remaining ?? q.data?.remaining ?? { questions: 0, merges: 0 };
   const listedQuestions = escalations.length + questions.length;
-  const more = async (kind: "questions" | "merges") => {
+  const more = async (kind: WaitingKind) => {
+    if (inFlight.current.has(kind)) return; // a second click waits for the first
     const rows = kind === "merges" ? merges : [...escalations, ...questions];
     const last = rows.filter((x) => x.cursor).map((x) => x.cursor as string).sort().at(-1);
     if (!last) return;
+    const myGen = gen.current;
+    const mySeq = (seq.current += 1);
+    inFlight.current.add(kind);
     setMoreError(null);
     try {
       const d = await fetchQuestions(`?kind=${kind}&after=${encodeURIComponent(last)}`);
       const left = d.remaining?.[kind];
       // A page without its count is no proof nothing is left: say so, never show zero.
       if (typeof left !== "number" || !d.waiting) throw new Error("no count");
-      setExtra((e) => ({
-        rows: [...e.rows, ...d.questions],
-        remaining: { ...(e.remaining ?? remaining), [kind]: left },
-        waiting: d.waiting ?? null,
-      }));
+      const waitingNow = d.waiting;
+      setExtra((e) =>
+        applyMorePage(e, {
+          gen: myGen,
+          seq: mySeq,
+          kind,
+          rows: d.questions,
+          left,
+          waiting: waitingNow,
+          shownIds: seen,
+          fallbackRemaining: remaining,
+        }),
+      );
     } catch {
-      setMoreError("Could not load more. Refresh the page to read them again.");
+      if (myGen === gen.current) setMoreError("Could not load more. Refresh the page to read them again.");
+    } finally {
+      if (myGen === gen.current) inFlight.current.delete(kind);
     }
   };
   return (
