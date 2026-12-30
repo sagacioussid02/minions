@@ -218,6 +218,23 @@ class PostgresDecisionStore:
             row = cur.fetchone()
         return _decision_from_row(*row) if row is not None else None
 
+    def mark_pending(self, decision_id: UUID | str, marks: dict[str, object]) -> Decision | None:
+        """Merge ``marks`` into the payload in one conditional UPDATE, only
+        while the row is still 'pending' (#808 r2). No other column or field
+        is written, so a stale copy can't undo an expiry or an owner's
+        decision. Returns the updated decision, or None."""
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE decisions SET payload = payload || %s
+                WHERE id = %s AND status = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (Jsonb(dict(marks)), str(decision_id), DecisionStatus.PENDING.value),
+            )
+            row = cur.fetchone()
+        return _decision_from_row(*row) if row is not None else None
+
     def update_status(
         self,
         decision_id: UUID | str,

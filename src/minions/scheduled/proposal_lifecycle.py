@@ -67,6 +67,8 @@ class LifecycleResult:
     checked: int = 0
     withdrawn: list[Decision] = field(default_factory=list)
     nudged: list[Decision] = field(default_factory=list)
+    # Delivered, but the proposal was resolved before the stamp was written.
+    stale_nudges: list[Decision] = field(default_factory=list)
     # A proposal the owner resolved during the re-check: left as they set it.
     skipped: list[Decision] = field(default_factory=list)
 
@@ -133,7 +135,8 @@ def run_proposal_lifecycle(
     record: Callable[[str, Decision, dict[str, object]], None],
     now: datetime | None = None,
 ) -> LifecycleResult:
-    """Re-check each pending proposal. ``store`` is a DecisionStore (expire_pending, save)."""
+    """Re-check each pending proposal. ``store`` is a DecisionStore (get,
+    expire_pending, mark_pending); it never saves a whole decision."""
     now = now or datetime.now(tz=UTC)
     result = LifecycleResult()
     for d in proposals:
@@ -183,6 +186,12 @@ def run_proposal_lifecycle(
             continue
         extra = d.__pydantic_extra__ or {}
         if _nudge_due(d.created_at, extra.get("age_nudged_at"), now):
+            # #808 r2 (Dot): read it again just before the reminder, and skip
+            # one that was withdrawn, approved or rejected meanwhile.
+            current = store.get(d.id)  # type: ignore[attr-defined]
+            if current is None or current.status is not DecisionStatus.PENDING:
+                result.skipped.append(d)
+                continue
             hours = int((now - d.created_at).total_seconds() // 3600)
             delivered = _tell(
                 notify,
@@ -191,17 +200,32 @@ def run_proposal_lifecycle(
                 "While it waits, the crew plans nothing new for this project. "
                 "Approve it or reject it in HQ (Decisions).",
             )
-            record("proposal_aged", d, {"age_hours": hours, "delivered": delivered})
-            if delivered:
-                # Beta design rule 4: a reminder counts once it reached the
-                # owner, and it repeats while the proposal waits. One nudge at
-                # 48h, then silence, left ideate waiting since Dec 20.
-                d.__pydantic_extra__ = {
-                    **extra,
+            if not delivered:
+                record("proposal_aged", d, {"age_hours": hours, "delivered": False})
+                continue
+            # Beta design rule 4: a reminder counts once it reached the
+            # owner, and it repeats while the proposal waits. One nudge at
+            # 48h, then silence, left ideate waiting since Dec 20.
+            # The stamp is a metadata-only write, made only while the
+            # proposal is still pending, never a save of the copy read
+            # earlier: that resurrected a withdrawn proposal and undid an
+            # owner's approval.
+            cur_extra = current.__pydantic_extra__ or {}
+            stamped = store.mark_pending(  # type: ignore[attr-defined]
+                d.id,
+                {
                     "age_nudged_at": now.isoformat(),
-                    "age_nudges_sent": int(extra.get("age_nudges_sent") or 0) + 1,
-                }
-                store.save(d)  # type: ignore[attr-defined]
+                    "age_nudges_sent": int(cur_extra.get("age_nudges_sent") or 0) + 1,
+                },
+            )
+            record(
+                "proposal_aged",
+                d,
+                {"age_hours": hours, "delivered": True, "stale": stamped is None},
+            )
+            if stamped is None:
+                result.stale_nudges.append(d)
+            else:
                 result.nudged.append(d)
     return result
 

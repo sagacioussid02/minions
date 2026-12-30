@@ -412,3 +412,101 @@ def test_808_r1_json_store_racing_expiries_close_it_once(tmp_path: Path) -> None
     assert sum(r is not None for r in results) == 1
     after = store.get(d.id)
     assert after is not None and after.status is DecisionStatus.TIMED_OUT
+
+
+# ---- #808 r2 (Dot): a reminder never writes back a stale copy ---------------
+
+
+def _nudge_world(tmp_path: Path) -> tuple[DecisionStore, Decision, _Sent]:
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _proposal(GOOD, age=NUDGE_AFTER + timedelta(hours=1))
+    store.save(d)
+    return store, d, _Sent()
+
+
+def test_808_r2_a_withdrawal_during_the_reminder_send_stands(tmp_path: Path) -> None:
+    store, d, sent = _nudge_world(tmp_path)
+
+    def notify(subject: str, body: str) -> None:
+        # Another visit withdraws it as superseded while the mail goes out.
+        assert store.expire_pending(d.id, "superseded", {"superseded_marker": SUPERSEDED_MARKER})
+        sent.notify(subject, body)
+
+    result = run_proposal_lifecycle(
+        [d],
+        context_for=lambda _d: ProposalContext(profile=_profile()),
+        store=store,
+        notify=notify,
+        record=sent.record,
+        now=NOW,
+    )
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.TIMED_OUT
+    assert (got.__pydantic_extra__ or {})["superseded_marker"] == SUPERSEDED_MARKER
+    assert "age_nudged_at" not in (got.__pydantic_extra__ or {})
+    assert result.nudged == [] and len(result.stale_nudges) == 1
+    assert sent.events == [("proposal_aged", {"age_hours": 49, "delivered": True, "stale": True})]
+    # The next sweep sees nothing pending: no second withdrawal mail.
+    again = run_proposal_lifecycle(
+        store.list_by_status(DecisionStatus.PENDING),
+        context_for=lambda _d: ProposalContext(profile=_profile(), knowledge_on=True),
+        store=store,
+        notify=sent.notify,
+        record=sent.record,
+        now=NOW,
+    )
+    assert again.checked == 0 and len(sent.mail) == 1
+
+
+def test_808_r2_an_owner_approval_during_the_reminder_send_stands(tmp_path: Path) -> None:
+    for status in (DecisionStatus.APPROVED, DecisionStatus.REJECTED):
+        store, d, sent = _nudge_world(tmp_path / status.value)
+
+        def notify(subject: str, body: str, d: Decision = d, store: DecisionStore = store,
+                   status: DecisionStatus = status, sent: _Sent = sent) -> None:  # fmt: skip
+            store.update_status(d.id, status, reason="owner")
+            sent.notify(subject, body)
+
+        run_proposal_lifecycle(
+            [d],
+            context_for=lambda _d: ProposalContext(profile=_profile()),
+            store=store,
+            notify=notify,
+            record=sent.record,
+            now=NOW,
+        )
+        got = store.get(d.id)
+        assert got is not None and got.status is status and got.resolved_reason == "owner"
+
+
+def test_808_r2_a_reminder_is_not_sent_for_a_proposal_resolved_since_the_list(
+    tmp_path: Path,
+) -> None:
+    store, d, sent = _nudge_world(tmp_path)
+    store.update_status(d.id, DecisionStatus.APPROVED, reason="owner")
+    result = run_proposal_lifecycle(
+        [d],  # the list was read while it was still pending
+        context_for=lambda _d: ProposalContext(profile=_profile()),
+        store=store,
+        notify=sent.notify,
+        record=sent.record,
+        now=NOW,
+    )
+    assert sent.mail == [] and result.skipped == [d]
+    assert store.get(d.id).status is DecisionStatus.APPROVED  # type: ignore[union-attr]
+
+
+def test_808_r2_the_stamp_writes_only_its_own_fields(tmp_path: Path) -> None:
+    store, d, sent = _nudge_world(tmp_path)
+    stale = d.model_copy(update={"summary": "stale copy"})
+    run_proposal_lifecycle(
+        [stale],
+        context_for=lambda _d: ProposalContext(profile=_profile()),
+        store=store,
+        notify=sent.notify,
+        record=sent.record,
+        now=NOW,
+    )
+    got = store.get(d.id)
+    assert got is not None and got.summary == d.summary
+    assert (got.__pydantic_extra__ or {})["age_nudges_sent"] == 1

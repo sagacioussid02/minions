@@ -6,37 +6,72 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
 
+from minions.db.connection import tenant_scope
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 
 TEST_DB = os.environ.get("MINIONS_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="set MINIONS_TEST_DATABASE_URL")
 T = "11111111-1111-1111-1111-111111111111"
+OTHER_T = "22222222-2222-2222-2222-222222222222"
+FOUNDER = "22042ccc-806e-4a95-97d8-cc3339d23023"
 
-DDL = """
-DROP TABLE IF EXISTS decisions;
+# #808 r2 (Dot): production's decisions shape, read from its catalog: the
+# tenant column defaults to the scope, and forced row-level security on it.
+DDL = f"""
 CREATE TABLE decisions (
     id UUID PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, type TEXT NOT NULL,
     risk TEXT, created_at TIMESTAMPTZ NOT NULL, resolved_at TIMESTAMPTZ,
-    sprint_number INT, structured_plan JSONB, payload JSONB NOT NULL, tenant_id UUID
+    sprint_number INT, structured_plan JSONB, payload JSONB NOT NULL,
+    tenant_id UUID DEFAULT COALESCE(
+        NULLIF(current_setting('app.tenant_id', true), '')::uuid, '{FOUNDER}'::uuid),
+    writer_db TEXT, writer_fleet TEXT, writer_commit TEXT
 );
+ALTER TABLE decisions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE decisions FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON decisions
+    USING (tenant_id = COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+                                tenant_id))
+    WITH CHECK (tenant_id = COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid,
+                                     tenant_id));
 """
 
 
 @pytest.fixture
-def store(monkeypatch: pytest.MonkeyPatch) -> object:
+def store(monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
+    """A scratch schema of its own (never another suite's decisions table),
+    used through the tenant app role inside a tenant scope, as HQ and the
+    crons use it."""
     import psycopg
+    from psycopg.conninfo import make_conninfo
 
     assert TEST_DB is not None
-    monkeypatch.setenv("MINIONS_DATABASE_URL", TEST_DB)
+    schema = "decisions_" + uuid4().hex
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
-        conn.execute(DDL)
-    from minions.approval.store_postgres import PostgresDecisionStore
+        conn.execute(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='minions_app') "
+            "THEN CREATE ROLE minions_app NOLOGIN NOBYPASSRLS; END IF; END $$"
+        )
+        conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            conn.execute(f"SET search_path TO {schema}")
+            conn.execute(DDL)
+            conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO minions_app")
+            conn.execute("GRANT SELECT, INSERT, UPDATE ON decisions TO minions_app")
+            monkeypatch.setenv(
+                "MINIONS_DATABASE_URL", make_conninfo(TEST_DB, options=f"-c search_path={schema}")
+            )
+            monkeypatch.delenv("MINIONS_DB_APP_ROLE", raising=False)
+            from minions.approval.store_postgres import PostgresDecisionStore
 
-    return PostgresDecisionStore()
+            with tenant_scope(T):
+                yield PostgresDecisionStore()
+        finally:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 def _pending() -> Decision:
@@ -100,3 +135,34 @@ def test_racing_expiries_close_it_once(store: object) -> None:
     for t in threads:
         t.join()
     assert sum(r is not None for r in results) == 1
+
+
+def test_808_r2_mark_pending_writes_marks_only_while_pending(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _pending()
+    s.save(d)  # type: ignore[attr-defined]
+    got = s.mark_pending(d.id, {"age_nudged_at": "2026-12-30T00:00:00+00:00"})  # type: ignore[attr-defined]
+    assert got is not None and got.status is DecisionStatus.PENDING
+    assert (got.__pydantic_extra__ or {})["age_nudged_at"].startswith("2026-12-30")
+    assert s.get(d.id).summary == d.summary  # type: ignore[attr-defined]
+    assert s.expire_pending(d.id, "superseded", {"superseded_marker": "m"})  # type: ignore[attr-defined]
+    # A stamp after the withdrawal changes nothing and never brings it back.
+    assert s.mark_pending(d.id, {"age_nudged_at": "later"}) is None  # type: ignore[attr-defined]
+    after = s.get(d.id)  # type: ignore[attr-defined]
+    assert after.status is DecisionStatus.TIMED_OUT
+    assert (after.__pydantic_extra__ or {})["superseded_marker"] == "m"
+    assert (after.__pydantic_extra__ or {})["age_nudged_at"].startswith("2026-12-30")
+
+
+def test_808_r2_another_tenant_can_neither_expire_nor_stamp_it(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _pending()
+    s.save(d)  # type: ignore[attr-defined]
+    with tenant_scope(OTHER_T):
+        assert s.get(d.id) is None  # type: ignore[attr-defined]
+        assert s.expire_pending(d.id, "x") is None  # type: ignore[attr-defined]
+        assert s.mark_pending(d.id, {"age_nudged_at": "x"}) is None  # type: ignore[attr-defined]
+    got = s.get(d.id)  # type: ignore[attr-defined]
+    assert got.status is DecisionStatus.PENDING and "age_nudged_at" not in (
+        got.__pydantic_extra__ or {}
+    )

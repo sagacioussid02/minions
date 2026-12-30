@@ -141,3 +141,16 @@ class DecisionStore:
                 d.__pydantic_extra__ = {**(d.__pydantic_extra__ or {}), **marks}
             self._save_unlocked(d)
         return d
+
+    def mark_pending(self, decision_id: UUID | str, marks: dict[str, object]) -> Decision | None:
+        """Add ``marks`` (model extras only) to a decision that is still
+        PENDING when the write happens (#808 r2). Never writes back any other
+        field, so a stale copy can't undo an expiry or an owner's decision.
+        Returns the updated decision, or None when it is no longer pending."""
+        with self._locked():
+            d = self.get(decision_id)
+            if d is None or d.status is not DecisionStatus.PENDING:
+                return None
+            d.__pydantic_extra__ = {**(d.__pydantic_extra__ or {}), **marks}
+            self._save_unlocked(d)
+        return d
