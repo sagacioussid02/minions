@@ -217,6 +217,14 @@ test("canonical PR identity and latest successful observation drive both counts"
   assert.equal((await q2.listOpenPrs()).length, 1);
 });
 
+test("#793: a locally settled dossier cannot be confirmed open by its old stamp", async () => {
+  const old = dossierRow("approved", {candidate: false, gh_pr_state: "open",
+    payload: {last_synced_at: "2026-12-19T09:05:00Z", pr_title: "Dossier"}});
+  const q = loadQueries(fakeSql({engineerRows: [], dossierRows: [old]}));
+  assert.equal((await q.listOpenPrs()).length, 0);
+  assert.equal((await q.headlineCounters()).open_prs, 0);
+});
+
 test("#793 actual SQL: two tenants, duplicate URLs, dossier sync and terminal observations", async (t) => {
   let PGlite;
   try { ({PGlite} = require("@electric-sql/pglite")); } catch { t.skip("PGlite unavailable"); return; }
@@ -242,6 +250,16 @@ test("#793 actual SQL: two tenants, duplicate URLs, dossier sync and terminal ob
     assert.equal(rows.find(r=>r.prNumber===2).title,"Verified dossier");
     assert.equal(rows.find(r=>r.prNumber===1).syncConfirmed,false);
     assert.equal((await q.headlineCounters()).open_prs,2);
+    // A local owner merge/decline can settle a draft before the next
+    // reconciliation. The old open stamp is no longer current evidence.
+    for (const settled of ["merged", "kept", "rejected"]) {
+      await db.query("UPDATE dossier_drafts SET status=$1 WHERE id='b'", [settled]);
+      assert.equal((await q.listOpenPrs()).some(r=>r.prNumber===2), false, settled);
+      assert.equal((await q.headlineCounters()).open_prs, 1, settled);
+    }
+    // A subsequent confirmed external reopen is again eligible.
+    await db.exec("UPDATE dossier_drafts SET status='pr_open' WHERE id='b'");
+    assert.equal((await q.headlineCounters()).open_prs, 2);
   } finally { await db.close(); }
 });
 

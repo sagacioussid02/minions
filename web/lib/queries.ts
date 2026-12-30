@@ -2600,6 +2600,11 @@ function syncTime(r: OpenPrRow): number | null {
 
 function observedState(r: OpenPrRow): string | null {
   const state = r.kind === "dossier" ? r.gh_pr_state : r.pr_state;
+  // Owner merge/decline can settle the local draft before the old GitHub
+  // open stamp is refreshed. That stamp no longer proves a live dossier
+  // PR. Do not invent a terminal GitHub observation either: only an
+  // independently confirmed terminal state may supersede another row.
+  if (r.kind === "dossier" && r.candidate === false && state === "open") return null;
   return state && ["open", "merged", "closed", "nonexistent", "abandoned"].includes(state) ? state : null;
 }
 
