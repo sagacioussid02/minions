@@ -2128,7 +2128,9 @@ def _close_pr_outcomes(
     tasks: Sequence[Any] = (),
 ) -> dict[str, str]:
     """What the frozen close record knows of each order's PR, keyed by task
-    id (#826 r3, Dot). ``terminal`` is the sprint's immutable terminal
+    id (#826 r3-r4, Dot). Only a verified (``kind="floor"``) receipt says
+    anything, "merged" needs the receipt's own frozen PR URL for that order to
+    be the task's, and "closed" needs a run bound to this very task. ``terminal`` is the sprint's immutable terminal
     receipt (exact tenant, project, decision and cutoff); with none, nothing
     is known. "merged" only for an order the receipt itself ties to its PR
     (``per_order`` task id and number) and counted merged by the cutoff, and
@@ -2146,11 +2148,14 @@ def _close_pr_outcomes(
     ) != str(d.tenant_id or ""):
         return {}
     cutoff = terminal.cutoff
+    verified = getattr(terminal, "kind", "floor") == "floor"
     counted = {int(p["pr_number"]) for p in terminal.prs if isinstance(p.get("pr_number"), int)}
+    # #826 r4 (Dot): the receipt's own frozen PR identity per order; a
+    # receipt written without it proves nothing about which repo.
     receipt_orders = {
-        (str(o.get("task_id")), o.get("pr_number"))
+        (str(o.get("task_id")), o.get("pr_number"), _pr_ref_of(o.get("pr_url")))
         for o in terminal.per_order
-        if o.get("task_id") is not None
+        if o.get("task_id") is not None and _pr_ref_of(o.get("pr_url")) is not None
     }
     mine = [
         t
@@ -2165,7 +2170,9 @@ def _close_pr_outcomes(
             continue
         if numbers.count(t.pr_number) > 1:
             continue  # the same number in two repos: the receipt can't tell them apart
-        if t.pr_number in counted and (str(t.id), t.pr_number) in receipt_orders:
+        if not verified:
+            continue  # an unverified or legacy receipt: honest unknown
+        if t.pr_number in counted and (str(t.id), t.pr_number, ref) in receipt_orders:
             out[str(t.id)] = "merged"
             continue
         for run in runs:
@@ -2173,7 +2180,7 @@ def _close_pr_outcomes(
                 str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
                 and getattr(run, "project", None) == d.project
                 and str(getattr(run, "decision_id", "")) == str(d.id)
-                and (getattr(run, "task_id", None) in (None, str(t.id)))
+                and str(getattr(run, "task_id", None) or "") == str(t.id)
                 and _pr_ref_of(getattr(run, "pr_url", None)) == ref
                 and getattr(run, "pr_state", None) == "closed"
             ):

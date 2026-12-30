@@ -581,6 +581,9 @@ def owner_touches(
             ref = _pr_ref_of(q.related_pr_url)
             if ref is None or ref[1] != pr or (refs is not None and ref not in refs):
                 continue
+            # #826 r4 (Dot): a stamped repo must agree with the URL's.
+            if q.related_pr_repo and q.related_pr_repo.strip().lower() != ref[0].lower():
+                continue
             if q.related_pr_number is not None and q.related_pr_number != pr:
                 continue
             if not is_owner_touch(q):

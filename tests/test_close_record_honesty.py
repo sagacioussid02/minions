@@ -206,7 +206,9 @@ def _terminal(d: Any, merged: list[tuple[Task, int]] = (), **over: Any) -> Any: 
         "id": "t", "tenant_id": str(d.tenant_id or ""), "project": d.project,
         "decision_id": str(d.id), "cutoff": CLOSE,
         "prs": [{"pr_number": n} for _t, n in merged],
-        "per_order": [{"task_id": str(t.id), "pr_number": n} for t, n in merged],
+        "per_order": [
+            {"task_id": str(t.id), "pr_number": n, "pr_url": t.pr_url} for t, n in merged
+        ],
     }  # fmt: skip
     base.update(over)
     return cp.TerminalReceipt(**base)
@@ -216,7 +218,8 @@ def test_close_pr_outcomes_reads_the_terminal_receipt_and_the_pr_sync() -> None:
     d = decision(0)
     tasks = [_t(d, 5), _t(d, 6), _t(d, 7), _t(d, 8)]
     runs = [
-        _run(d, 5, "closed"),
+        _run(d, 5, "closed", task_id=str(tasks[0].id)),
+        _run(d, 5, "closed"),  # #826 r4: a run with no task binding proves nothing
         _run(d, 6, "merged"),  # merged after close: the receipt decides, not the sync
         _run(d, 7, "closed", tenant="another"),  # another tenant's PR 7
         _run(d, 8, "closed", project="other"),
@@ -270,3 +273,45 @@ def test_826_r3_the_lead_counts_a_pr_only_in_the_tasks_own_repo() -> None:
     q_mine = _q(d, status=QuestionStatus.ASKED, **_at(7))
     got = owner_touches(floor=floor(merged_prs=(7,)), questions=[q_other, q_mine], tasks=[mine])
     assert got["per_pr"] == {"7": 1}
+
+
+def test_826_r4_the_receipts_frozen_pr_identity_and_kind_decide() -> None:
+    d = decision(0)
+    t = _t(d, 7)
+    receipt = _terminal(d, [(t, 7)])
+    assert _close_pr_outcomes(d, receipt, [], [t]) == {str(t.id): "merged"}
+    # The task's projection was corrected to another repo after the close:
+    # the frozen receipt names acme/demo#7, so the order is unknown.
+    moved = t.model_copy(update={"pr_url": "https://github.com/acme/other/pull/7"})
+    assert _close_pr_outcomes(d, receipt, [], [moved]) == {}
+    # A receipt written without the order's PR URL proves no repo.
+    legacy = _terminal(
+        d, per_order=[{"task_id": str(t.id), "pr_number": 7}], prs=[{"pr_number": 7}]
+    )
+    assert _close_pr_outcomes(d, legacy, [], [t]) == {}
+    # An unverified or legacy-backfill receipt says nothing, even with a
+    # closed run bound to the task.
+    run = _run(d, 7, "closed", task_id=str(t.id))
+    for kind in ("unverified", "legacy_backfill"):
+        assert _close_pr_outcomes(d, _terminal(d, kind=kind), [run], [t]) == {}
+    assert _close_pr_outcomes(d, _terminal(d), [run], [t]) == {str(t.id): "closed"}
+
+
+def test_826_r4_a_stamped_repo_must_agree_with_the_url() -> None:
+    d = decision(0)
+    mine = _t(d, 7)
+    liar = _q(d, status=QuestionStatus.ASKED, related_pr_number=7,
+              related_pr_url=URL + "7", related_pr_repo="acme/other")  # fmt: skip
+    got = owner_touches(floor=floor(merged_prs=(7,)), questions=[liar], tasks=[mine])
+    assert got["per_pr"] == {"7": 0}
+
+
+def test_826_r4_per_order_freezes_the_pr_url() -> None:
+    from minions.sprint_audit.rules import SprintPR
+
+    d = decision(0)
+    t = _t(d, 7)
+    rows = cp.per_order_report(
+        decision=d, tasks=[t], prs=[SprintPR(number=7, merged=True, files=(), task_id=str(t.id))]
+    )
+    assert rows[0]["pr_url"] == URL + "7"

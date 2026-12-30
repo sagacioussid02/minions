@@ -974,6 +974,9 @@ def per_order_report(
         entry: dict[str, Any] = {
             "pr_number": pr.number,
             "task_id": pr.task_id,
+            # #826 r4 (Dot): the order's PR identity frozen at close, so a
+            # later correction of the task's projection never rewrites it.
+            "pr_url": task.pr_url if task is not None else None,
             "order_title": task.title if task is not None else None,
             "order_category": task.category if task is not None else None,
             "classes": list(fact.classes),
