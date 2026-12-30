@@ -2446,6 +2446,8 @@ export type OpenPr = {
   approvalState: "waiting" | "approved" | "declined" | null;
   /** #534: the dossier_merge decision the owner answers, if one is linked. */
   decisionId: string | null;
+  /** Matching reviewed/synced head and fresh recorded CI, not merge authority. */
+  freshReviewEvidence: boolean;
 };
 
 type OpenPrRow = {
@@ -2634,6 +2636,7 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
   const s = sql();
   const tid = await getTenantId();
   const rows = await openPrRows(s, tid);
+  const now = Date.now();
   return rows.map((r) => {
     const p = r.payload ?? {};
     const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
@@ -2646,7 +2649,22 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
     const syncConfirmed = confirmedOpen(r);
     const syncStale =
       !syncConfirmed ||
-      (lastSyncedAt !== null && Date.now() - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
+      (lastSyncedAt !== null && now - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
+    // The sync may retain earlier GitHub check/review enrichment when a
+    // refresh fails. Require the crew's own fresh CI stamp as well as the
+    // matching reviewed/synced SHA and recorded green conclusions. This is
+    // only review evidence, not proof that every merge gate still passes.
+    const reviewedHead = str("reviewed_head_sha");
+    const observedHead = str("gh_head_sha");
+    const ciAt = Date.parse(str("ci_last_checked_at") ?? "");
+    const freshReviewEvidence = r.kind === "implementation" &&
+      syncConfirmed && !syncStale && check.verified && str("sync_error") === null &&
+      str("review_status") === "crew_approved" &&
+      reviewedHead !== null && observedHead === reviewedHead &&
+      /^[a-f0-9]{40}$/i.test(reviewedHead) &&
+      str("ci_conclusion") === "success" && str("gh_check_conclusion") === "success" &&
+      ["approved", "commented"].includes(str("gh_review_state") ?? "") &&
+      Number.isFinite(ciAt) && ciAt <= now && now - ciAt <= PR_SYNC_FRESHNESS_MS;
     return {
       project: r.project,
       prUrl: r.pr_url,
@@ -2666,6 +2684,7 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
       lastSyncedAt,
       syncConfirmed,
       syncStale,
+      freshReviewEvidence,
       githubReview: str("gh_review_state"),
       githubChecks: str("gh_check_conclusion"),
       blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason") ?? r.dossier_blocked,
@@ -2684,13 +2703,38 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
   });
 }
 
+/** One read-side projection on the canonical PR list. A merge request is
+ * a question, not an open-PR fact, and even fresh approval/check evidence is
+ * not a guarantee GitHub will accept a merge. Count recorded crew approval
+ * separately so the same open PR cards and the Home summary reconcile. */
+export function isRecordedCrewApproved(pr: OpenPr): boolean {
+  return pr.syncConfirmed && pr.unverifiedReason === null &&
+    pr.kind === "implementation" && pr.reviewStatus === "crew_approved";
+}
+
+export function openPrSummary(prs: readonly OpenPr[]) {
+  const confirmed = prs.filter((pr) => pr.syncConfirmed && pr.unverifiedReason === null);
+  const approved = confirmed.filter(isRecordedCrewApproved);
+  return {
+    confirmedOpen: confirmed.length,
+    unconfirmed: prs.length - confirmed.length,
+    crewApproved: approved.length,
+    freshEvidence: approved.filter((pr) => pr.freshReviewEvidence).length,
+  };
+}
+
+export function openPrApprovalLine(prs: readonly OpenPr[]): string {
+  const { crewApproved, freshEvidence } = openPrSummary(prs);
+  return `${crewApproved} crew-approved PR${crewApproved === 1 ? "" : "s"} (recorded) · ${freshEvidence} with a matching reviewed head and recent recorded green checks`;
+}
+
 // ---------- Headline counters ----------
 
 export async function headlineCounters(prs?: readonly OpenPr[]): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
   // Identical confirmed-open predicate and identity collapse as the list.
-  const openPrs = (prs ?? await listOpenPrs()).filter((pr) => pr.syncConfirmed).length;
+  const openPrs = openPrSummary(prs ?? await listOpenPrs()).confirmedOpen;
   const rows = (await s`
     SELECT
       ${openPrs}::int AS open_prs,
