@@ -71,6 +71,7 @@ def attach_critique(
         decision_id=str(decision.id),
         role="devils_advocate",
         tenant_id=decision.tenant_id,
+        founder=decision.tenant_id is None,
     )
     try:
         with crew_run(

@@ -71,7 +71,12 @@ export function Sidebar({
   );
 }
 
-function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean }) {
+/**
+ * The weekly budget is the API's own week_cap_usd, written with the shared
+ * money helper: never rounded to whole dollars apart from the number the
+ * gauge's fraction is computed against (#792: $4.50 read as "$5").
+ */
+export function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean }) {
   const state = costGaugeState(summary);
   if (state === "no_activity" || state === "unverified" || state === "missing") {
     // #772: no ledger rows. Say what is known instead of a plausible $0.00.
@@ -116,7 +121,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
         )}
         <div className="mt-1 text-xs text-[var(--text-muted)]">
           {summary.week_cap_usd !== null
-            ? `Weekly budget $${summary.week_cap_usd.toFixed(0)}.`
+            ? `Weekly budget ${usd(summary.week_cap_usd)}.`
             : "No weekly budget set."}
         </div>
         <SandboxLimits summary={summary} />
@@ -169,7 +174,7 @@ function CostGauge({ summary, stale }: { summary: CostSummary; stale: boolean })
           </div>
           <div className="text-sm text-[var(--text-muted)]">
             {summary.week_cap_usd !== null
-              ? `of $${summary.week_cap_usd.toFixed(0)} weekly budget`
+              ? `of ${usd(summary.week_cap_usd)} weekly budget`
               : "no weekly budget set"}
           </div>
           <div className="mt-1 text-xs text-[var(--text-muted)]">
@@ -232,7 +237,8 @@ function SpendDetailLink() {
 
 export function SandboxLimits({ summary }: { summary: CostSummary }) {
   const loose = summary.unattributed_usd;
-  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose)) return null;
+  const other = summary.other_project_usd ?? 0;
+  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose) && !hasUnattributed(other) && !hasUnattributed(summary.no_run_usd ?? 0)) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -250,10 +256,14 @@ export function SandboxLimits({ summary }: { summary: CostSummary }) {
           )}
         </div>
       ))}
+      {hasUnattributed(other) && <div>Other named projects: {usd(other)} recorded.</div>}
       {hasUnattributed(loose) && (
         <div>
-          {unattributedLabel(loose)}: {unattributedMoney(loose)} recorded.
+          {unattributedLabel(loose, "No project recorded")}: {unattributedMoney(loose)} recorded.
         </div>
+      )}
+      {hasUnattributed(summary.no_run_usd ?? 0) && (
+        <div>Of the above, no run recorded: {usd(summary.no_run_usd)}.</div>
       )}
     </div>
   );

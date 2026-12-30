@@ -1051,7 +1051,12 @@ def _run_debate_planning_pipeline(
         verbose=False,
     )
 
-    set_attribution(project=project, role="planning", tenant_id=manifest.tenant_id)
+    set_attribution(
+        project=project,
+        role="planning",
+        tenant_id=manifest.tenant_id,
+        founder=manifest.tenant_id is None,
+    )
     try:
         with crew_run(
             crew="planning",
@@ -1198,7 +1203,9 @@ def _run_legacy_planning_pipeline(
         verbose=False,
     )
 
-    set_attribution(project=project, role="planning", tenant_id=tenant_id)
+    set_attribution(
+        project=project, role="planning", tenant_id=tenant_id, founder=tenant_id is None
+    )
     try:
         with crew_run(
             crew="planning",
@@ -1296,7 +1303,9 @@ def _retry_manager_synthesis(
             process=Process.sequential,
             verbose=False,
         )
-        set_attribution(project=project, role="planning", tenant_id=tenant_id)
+        set_attribution(
+            project=project, role="planning", tenant_id=tenant_id, founder=tenant_id is None
+        )
         try:
             with crew_run(
                 crew="planning_retry", project=project, agents=["manager"], tenant_id=tenant_id

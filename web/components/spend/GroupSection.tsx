@@ -31,7 +31,7 @@ const KIND_LABELS: Record<string, string> = {
 // One signed cents policy for every amount (Dot #784 r2).
 const money = usd;
 
-export const groupName = (g: TenantRunSpendGroup): string => g.project ?? "Unattributed";
+export const groupName = (g: TenantRunSpendGroup): string => g.project ?? "No project recorded";
 
 export function GroupSection({
   group,
@@ -64,7 +64,7 @@ export function GroupSection({
           {hasUnattributed(group.unattributed_usd) && (
             <li className="flex flex-wrap items-baseline gap-x-3 py-1.5 text-sm">
               <span className="text-[var(--text-secondary)]">
-                {unattributedLabel(group.unattributed_usd)} (no run recorded)
+                {unattributedLabel(group.unattributed_usd, "No run recorded")}
               </span>
               <span className="ml-auto tabular-nums text-[var(--text-primary)]">
                 {unattributedMoney(group.unattributed_usd)}

@@ -278,6 +278,7 @@ def llm_resolver(*, record: EngineerRunRecord, api_key: str) -> Resolver:
             decision_id=record.decision_id,
             role="conflict_resolution",
             tenant_id=record.tenant_id,
+            founder=record.tenant_id is None,
         )
         try:
             llm = llm_for_role(Role.ENGINEER, api_key=api_key, max_tokens=16_000, temperature=0.0)

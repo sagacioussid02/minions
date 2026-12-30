@@ -118,7 +118,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     const q = strings.join("?");
     // #534: the open-PR set is two projections of GitHub's lifecycle —
     // engineer runs and dossier drafts. This fixture has no dossier PR.
-    if (q.includes("FROM dossier_drafts")) return [];
+    assert.match(q, /FROM dossier_drafts/);
     assert.match(q, /er\.pr_state = 'open'/);
     assert.ok(values.includes("tenant-a"));
     return [{
@@ -127,7 +127,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
       payload: { branch_name: "minions/eng/x", review_status: "changes_requested", ci_conclusion: "failure", merge_blocked_reason: "CI failing", last_synced_at: "2026-12-10T12:05:00Z", pr_title: "Add guided onboarding" },
       decision_summary: "Add guided onboarding",
       project_repo: "acme-labs/demo-site",
-      kind: "implementation", decision_id: null, decision_status: null, dossier_blocked: null,
+      kind: "implementation", pr_state: "open", candidate: true, decision_id: null, decision_status: null, dossier_blocked: null,
     }];
   };
   const queries = load("lib/queries.ts", {
