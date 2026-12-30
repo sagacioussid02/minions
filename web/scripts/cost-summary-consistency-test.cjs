@@ -44,6 +44,7 @@ test("HQ cost summary reads weekly and project spend from one tenant snapshot", 
     today_usd: 0.02,
     week_to_date_usd: 0.02,
     lifetime_usd: 0.05,
+    no_project_usd: 0.03, no_run_usd: 0.04, project_no_run_usd: 0.01,
     weekly_budget_usd: 25,
     sandbox_limits: [
       { project: "demo-site", limit_usd: 100, recorded_spend_usd: 0.02 },

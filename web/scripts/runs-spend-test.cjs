@@ -65,6 +65,7 @@ const SNAPSHOT_ROW = {
   today_usd: 0,
   week_to_date_usd: 0,
   lifetime_usd: 5.05,
+  no_project_usd: 0.14, no_run_usd: 0.21, project_no_run_usd: 0.07,
   weekly_budget_usd: 75,
   sandbox_limits: [
     { project: "hello-minions", limit_usd: 25, recorded_spend_usd: 3.02 },
@@ -101,6 +102,7 @@ test("snapshot with no unattributed spend reports zero, not a remainder", async 
   const row = {
     ...SNAPSHOT_ROW,
     lifetime_usd: 4.91,
+    no_project_usd: 0, no_run_usd: 0.07, project_no_run_usd: 0.07,
   };
   const runs = loadRuns(async () => [row]);
   const snap = await runs.tenantSpendSnapshot("tenant-a");
@@ -241,7 +243,7 @@ test("tenant run spend sums each ledger row before one-row PR enrichment", async
   await runs.tenantRunSpend("tenant-a");
   const [ledger, enrichment] = query.split(/\)\s*SELECT g\.project/);
   assert.match(ledger, /SUM\(c\.cost_usd\)/);
-  assert.match(ledger, /GROUP BY c\.project, c\.run_id/);
+  assert.match(ledger, /GROUP BY NULLIF\(c\.project, ''\), c\.run_id/);
   assert.doesNotMatch(ledger, /\b(?:engineer_runs|JOIN runs)\b/);
   assert.match(enrichment, /er\.tenant_id = \? AND er\.decision_id = r\.subject->>'decision_id'/);
   assert.match(enrichment, /er\.task_key = r\.subject->>'task_id'/);
