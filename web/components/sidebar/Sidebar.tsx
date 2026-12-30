@@ -16,7 +16,22 @@ import {
 } from "@/lib/unattributed";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
-import { siteCounts, siteTile, type SiteView } from "@/lib/sentry";
+import {
+  SITE_HEALTH_STALE_AFTER_MS,
+  effectiveCheckState,
+  parseCheckTime,
+  siteCounts,
+  siteTile,
+  type SiteView,
+} from "@/lib/sentry";
+
+/** Compact age for the stale-probe note ("5 min", "2 h", "3 d"). */
+function ageText(iso: string): string {
+  const mins = Math.max(1, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} d`;
+}
 
 type CostResp = CostSummary;
 type HeadlineResp = HeadlineCounters;
@@ -222,7 +237,8 @@ function SpendDetailLink() {
 
 export function SandboxLimits({ summary }: { summary: CostSummary }) {
   const loose = summary.unattributed_usd;
-  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose)) return null;
+  const other = summary.other_project_usd ?? 0;
+  if (summary.sandbox_limits.length === 0 && !hasUnattributed(loose) && !hasUnattributed(other) && !hasUnattributed(summary.no_run_usd ?? 0)) return null;
   return (
     <div className="mt-2 text-xs text-[var(--text-muted)]">
       {summary.sandbox_limits.map((limit) => (
@@ -240,10 +256,14 @@ export function SandboxLimits({ summary }: { summary: CostSummary }) {
           )}
         </div>
       ))}
+      {hasUnattributed(other) && <div>Other named projects: {usd(other)} recorded.</div>}
       {hasUnattributed(loose) && (
         <div>
-          {unattributedLabel(loose)}: {unattributedMoney(loose)} recorded.
+          {unattributedLabel(loose, "No project recorded")}: {unattributedMoney(loose)} recorded.
         </div>
+      )}
+      {hasUnattributed(summary.no_run_usd ?? 0) && (
+        <div>Of the above, no run recorded: {usd(summary.no_run_usd)}.</div>
       )}
     </div>
   );
@@ -303,16 +323,39 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   });
   const view = q.data;
   const targets = view.targets ?? [];
-  const tile = siteTile(view, targets);
-  const { green, total } = siteCounts(view, targets);
+  // One as-of for the whole tile (#794 re-review): React Query retains
+  // the cached payload when a refetch fails, so tile, counts and footer
+  // all reclassify it against this single instant at render time.
+  const asOf = new Date();
+  const tile = siteTile(view, targets, asOf);
+  const { green, total } = siteCounts(view, targets, asOf);
   // The compact rail footer (#347 Phase 4): when the freshest probe ran,
-  // from the samples themselves — the latest last_check_at across checks.
+  // from the samples themselves — the latest valid last_check_at across
+  // checks (an invalid stamp is not evidence and never wins "freshest").
   const lastChecked = view.projects
     .flatMap((p) => p.checks)
-    .reduce<string | null>(
-      (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
-      null,
-    );
+    .reduce<string | null>((max, c) => {
+      const t = parseCheckTime(c.last_check_at);
+      if (t === null) return max;
+      return max === null || t > parseCheckTime(max)! ? c.last_check_at : max;
+    }, null);
+  // #794: the freshest probe alone misstates the tenant's health when
+  // another check has gone quiet. Once the OLDEST sampled check passes
+  // the staleness bound, the footer names its age instead of letting the
+  // freshest probe speak for every check. (Unverified checks never ran,
+  // so they are not "oldest" — the panel already counts them unverified;
+  // a check whose stamp is invalid has no age to name.)
+  const oldestChecked = view.projects
+    .flatMap((p) => p.checks)
+    .filter((c) => effectiveCheckState(c, asOf) !== "unverified")
+    .reduce<string | null>((min, c) => {
+      const t = parseCheckTime(c.last_check_at);
+      if (t === null) return min;
+      return min === null || t < parseCheckTime(min)! ? c.last_check_at : min;
+    }, null);
+  const oldestStale =
+    oldestChecked !== null &&
+    asOf.getTime() - (parseCheckTime(oldestChecked) ?? 0) > SITE_HEALTH_STALE_AFTER_MS;
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
@@ -354,6 +397,12 @@ export function SentryTile({ initial }: { initial: SiteView }) {
       {total > 0 && lastChecked && (
         <p className="mt-2 border-t border-[var(--line)] pt-2 text-[11px] text-[var(--text-muted)]">
           {green} of {total} verified · last checked <LocalTime iso={lastChecked} variant="time" />
+          {oldestStale && oldestChecked && (
+            <span className="text-[var(--state-warning,#b7791f)]">
+              {" "}
+              · oldest check {ageText(oldestChecked)} ago — stale
+            </span>
+          )}
         </p>
       )}
       {q.isError && (

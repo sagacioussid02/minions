@@ -64,7 +64,7 @@ test("with no known repo the reference stays trusted, but a save-time flag alway
 
 function openRun(project, prUrl, payload = {}) {
   // A real open PR run carries pr_sync's confirmation stamp (PR 5 task 1).
-  return { project, pr_url: prUrl, completed_at: new Date("2026-12-10T12:00:00Z"), payload: { last_synced_at: "2026-12-10T12:05:00Z", ...payload }, decision_summary: "Sprint 1", project_repo: project === "demo-site" ? REPO : null };
+  return { project, kind: "implementation", pr_state: "open", candidate: true, pr_url: prUrl, completed_at: new Date("2026-12-10T12:00:00Z"), payload: { last_synced_at: "2026-12-10T12:05:00Z", ...payload }, decision_summary: "Sprint 1", project_repo: project === "demo-site" ? REPO : null };
 }
 
 function queriesWith(rows) {
@@ -96,7 +96,7 @@ const ROWS = [
 test("the Open PRs counter counts only references that resolve to the project's repo", async () => {
   const { q, seen } = queriesWith(ROWS);
   const counters = await q.headlineCounters();
-  assert.equal(counters.open_prs, 2, "#7 on demo-site, and the no-manifest project's PR");
+  assert.equal(counters.open_prs, 1, "only #7 on demo-site has verified repo and sync proof");
   const rowsSql = seen.find((x) => /FROM engineer_runs er/.test(x.text)).text;
   assert.match(rowsSql, /manifest_json->'source'->>'repo'/);
   assert.match(rowsSql, /t\.tenant_id = \?/, "the repo lookup stays inside the tenant");
@@ -109,18 +109,39 @@ test("the list marks unverified references with why", async () => {
   assert.equal(prs[0].unverifiedReason, null);
   assert.equal(prs[1].unverifiedReason, "points at acme-labs/hello-site, not this project's repo acme-labs/demo-site");
   assert.match(prs[2].unverifiedReason, /^pr_url points at acme-labs\/x/);
-  assert.equal(prs[3].unverifiedReason, null);
+  assert.match(prs[3].unverifiedReason, /no verified project repository/);
 });
 
 test("the Open PRs page counts verified PRs and never links an unverified one", async () => {
   const { q } = queriesWith(ROWS);
   const prs = await q.listOpenPrs();
-  const page = load("app/hq/prs/page.tsx", { "@/lib/queries": { listOpenPrs: async () => prs } });
+  const page = load("app/hq/prs/page.tsx", { "@/lib/queries": { ...q, listOpenPrs: async () => prs } });
   const html = renderToStaticMarkup(await page.default());
-  assert.match(html, /Open PRs \(<!-- -->2<!-- -->\)|Open PRs \(2\)/);
-  assert.match(html, /2 more references don&#x27;t point at the project&#x27;s repo and are not counted\./);
-  assert.equal((html.match(/data-pr-verified="false"/g) ?? []).length, 2);
+  assert.match(html, /Open PRs \(<!-- -->1<!-- -->\)|Open PRs \(1\)/);
+  assert.match(html, /3 more references are not confirmed open and not counted\./);
+  assert.equal((html.match(/data-pr-verified="false"/g) ?? []).length, 3);
   assert.match(html, /Unverified/);
   assert.doesNotMatch(html, /href="https:\/\/github\.com\/acme-labs\/hello-site\/pull\/5"/);
   assert.match(html, /href="https:\/\/github\.com\/acme-labs\/demo-site\/pull\/7"/);
+});
+
+test("#811: the PR page uses the shared recorded crew-approved tally, without claiming merge entitlement", async () => {
+  const stamp = new Date(Date.now() - 60_000).toISOString();
+  const head = "a".repeat(40);
+  const evidence = {
+    review_status: "crew_approved", last_synced_at: stamp,
+    reviewed_head_sha: head, gh_head_sha: head, gh_check_conclusion: "success",
+    ci_conclusion: "success", ci_last_checked_at: stamp, gh_review_state: "approved",
+  };
+  const { q } = queriesWith([
+    openRun("demo-site", `https://github.com/${REPO}/pull/20`, evidence),
+    openRun("demo-site", `https://github.com/${REPO}/pull/21`, {...evidence, reviewed_head_sha: "b".repeat(40)}),
+  ]);
+  const prs = await q.listOpenPrs();
+  const page = load("app/hq/prs/page.tsx", {"@/lib/queries": {...q, listOpenPrs: async () => prs}});
+  const html = renderToStaticMarkup(await page.default());
+  assert.match(html, /2 crew-approved PRs \(recorded\) · 1 with a matching reviewed head and recent recorded green checks/);
+  assert.match(html, /Current readiness unconfirmed/);
+  assert.match(html, /Recheck GitHub before merging/);
+  assert.doesNotMatch(html, /ready for you to merge/);
 });

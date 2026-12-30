@@ -255,3 +255,29 @@ test("a failure settled by the owner's decision is mentioned, not hidden as 'no 
   );
   assert.match(one, /1 owner-email failure was logged/);
 });
+
+test("#811: pending merge requests and the shared PR approval tally are separate on Home", () => {
+  const q = { total: 33, nextDecide: null, highRisk: 0, nextDrop: null, readyToMerge: 6, mergeRequests: 6 };
+  const html = renderToStaticMarkup(React.createElement(strip.NeedsYouStrip, {
+    data: { pending: [], pendingTotal: 0, latestFailure: null, nextRun: null, questions: q },
+    prApprovalLine: "4 crew-approved PRs (recorded) · 1 with a matching reviewed head and recent recorded green checks",
+  }));
+  assert.match(html, /6 merge requests/);
+  assert.match(html, /4 crew-approved PRs \(recorded\) · 1 with a matching reviewed head and recent recorded green checks/);
+  assert.match(html, /href="\/hq\/prs"/);
+  assert.doesNotMatch(html, /6 PRs ready/);
+  const home = fs.readFileSync(path.join(__dirname, "../app/hq/page.tsx"), "utf8");
+  assert.match(home, /openPrApprovalLine\(await openPrs\)/);
+});
+
+test("#811: legacy sync outcomes display as processed records, not open PRs", () => {
+  const event = {
+    id: 1, ts: NOW.toISOString(), event: "job_succeeded", project: null, role: null,
+    decision_id: null, decision_summary: null, crew: "job:pr_sync", run_id: "r",
+    error: null, payload: { kind: "pr_sync", outcome: "synced 13 PRs: 4 changed" },
+  };
+  assert.match(renderer.describe(event), /processed 13 PR sync records \(open and closed\): 4 changed/);
+  assert.doesNotMatch(renderer.describe(event), /synced 13 PRs/);
+  // Only old PR-sync outcomes change; do not rewrite other historical prose.
+  assert.match(renderer.describe({...event, payload: {...event.payload, kind: "scrum"}}), /synced 13 PRs/);
+});

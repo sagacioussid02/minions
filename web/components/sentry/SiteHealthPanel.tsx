@@ -2,7 +2,8 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { Renewal, SiteHealth, SiteHealthCheck, SiteHealthProject } from "@/lib/schemas";
-import { checkCounts } from "@/lib/sentry";
+import { checkCounts, effectiveCheckState, type SiteView } from "@/lib/sentry";
+import { SentryTargets } from "./SentryTargets";
 
 type Severity = "ok" | "amber" | "red" | "overdue";
 
@@ -18,39 +19,82 @@ function _dueLabel(daysUntil: number): string {
   return `in ${daysUntil}d`;
 }
 
-async function fetchSiteHealth(): Promise<SiteHealth> {
+async function fetchSiteHealth(): Promise<SiteView> {
   const r = await fetch("/api/site-health", { cache: "no-store" });
   if (!r.ok) throw new Error("site-health fetch failed");
   return r.json();
 }
 
-export function SiteHealthPanel({
-  initial,
-  quietWhenEmpty = false,
-}: {
-  initial: SiteHealth;
-  /** Render nothing when empty: the page already explains (Sentry targets). */
-  quietWhenEmpty?: boolean;
-}) {
+export function SiteHealthPanel({ initial }: { initial: SiteView }) {
   const q = useQuery({
     queryKey: ["site-health"],
     queryFn: fetchSiteHealth,
     initialData: initial,
     refetchInterval: 30_000,
   });
-  const projects = q.data.projects;
-  const renewals = q.data.renewals ?? [];
+  // The list of targets is the inventory, not just the subset with
+  // health checks. Include sample-only projects (e.g. founder sites) if
+  // they have no matching target. Count the SAME rows rendered below
+  // from the SAME retained/refetched response, even on a failed refresh.
+  const view = q.data;
+  const targets = view.targets ?? [];
+  const targetNames = new Set(targets.map((t) => t.project));
+  const listed = targets.length + view.projects.filter((p) => !targetNames.has(p.project)).length;
+  const projectsWithChecks = view.projects.filter((p) => p.checks.length > 0).length;
+  const asOf = new Date();
+  const counts = view.projects.map((p) => checkCounts(p, asOf));
+  const verified = counts.reduce((n, c) => n + c.verified, 0);
+  const totalChecks = counts.reduce((n, c) => n + c.total, 0);
+
+  return (
+    <div className="relative flex min-h-screen flex-col">
+      <p data-sentry-overview className="px-4 pt-3 text-xs text-[var(--text-muted)]">
+        {listed} {listed === 1 ? "project" : "projects"} listed ·{" "}
+        {projectsWithChecks} {projectsWithChecks === 1 ? "project" : "projects"} with checks ·{" "}
+        {totalChecks > 0 ? `${verified} / ${totalChecks} ${totalChecks === 1 ? "check" : "checks"} verified` : "No checks reported yet"}
+      </p>
+      <main className="flex-1 overflow-y-auto p-4">
+        <div className="mx-auto max-w-6xl space-y-4">
+          <section>
+            <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">Site health</h1>
+            <p className="text-sm text-[var(--text-muted)]">
+              Sentry probes monitored production sites and their health checks every 10 minutes.
+              Projects without a monitored URL wait for deployment discovery.
+            </p>
+          </section>
+          {q.isError && (
+            <p className="text-xs text-[var(--text-muted)]">
+              Couldn&apos;t refresh site health — showing the last known samples, aged as of now.
+            </p>
+          )}
+          <SentryTargets targets={targets} now={asOf} />
+          <SiteHealthDetails health={view} asOf={asOf} hasTargets={targets.length > 0} />
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function SiteHealthDetails({
+  health,
+  asOf,
+  hasTargets,
+}: {
+  health: SiteHealth;
+  asOf: Date;
+  hasTargets: boolean;
+}) {
+  const projects = health.projects;
+  const renewals = health.renewals ?? [];
 
   if (projects.length === 0 && renewals.length === 0) {
-    if (quietWhenEmpty) return null;
+    if (hasTargets) return null;
     return (
       <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
-        <p className="font-medium text-[var(--text-primary)]">Site health isn&apos;t configured yet</p>
+        <p className="font-medium text-[var(--text-primary)]">No site health evidence yet</p>
         <p className="mx-auto mt-1 max-w-md">
-          Sentry probes each project&apos;s production URL and health checks every 10 minutes
-          and shows uptime, latency, and certificate renewals here. No project has declared a
-          production URL yet, so there is nothing to watch — checks appear automatically once
-          one does.
+          No project targets or health checks are reported in this response.
+          Checks appear here once Sentry has a production site to monitor.
         </p>
       </div>
     );
@@ -60,19 +104,29 @@ export function SiteHealthPanel({
     <div className="space-y-6">
       <RenewalRadar renewals={renewals} />
       {projects.map((p) => {
-        const counts = checkCounts(p);
+        const counts = checkCounts(p, asOf);
         return (
         <section
           key={p.project}
+          data-sentry-check-project={p.project}
           className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4"
         >
           <header className="mb-3 flex items-center gap-2">
-            <StatusDot state={counts.failing > 0 ? "bad" : counts.unverified > 0 ? "warn" : "ok"} />
+            <StatusDot
+              state={
+                counts.failing > 0
+                  ? "bad"
+                  : counts.total === 0 || counts.unverified > 0 || counts.stale > 0
+                    ? "warn"
+                    : "ok"
+              }
+            />
             <h2 className="font-semibold text-[var(--text-primary)]">{p.project}</h2>
             <span className="text-xs text-[var(--text-muted)]">
               {counts.verified} of {counts.total} verified
               {counts.failing > 0 && <> · {counts.failing} failing</>}
               {counts.unverified > 0 && <> · {counts.unverified} unverified</>}
+              {counts.stale > 0 && <> · {counts.stale} stale</>}
             </span>
             <CertBadge project={p} />
           </header>
@@ -87,13 +141,14 @@ export function SiteHealthPanel({
                   <th className="px-2 py-1.5">p99 (24h)</th>
                   <th className="px-2 py-1.5">Uptime (24h)</th>
                   <th className="px-2 py-1.5">Last OK</th>
+                  <th className="px-2 py-1.5">Last checked</th>
                   <th className="px-2 py-1.5">Last fail</th>
                   <th className="px-2 py-1.5">Error</th>
                 </tr>
               </thead>
               <tbody>
                 {p.checks.map((c) => (
-                  <CheckRow key={c.check_path} check={c} />
+                  <CheckRow key={c.check_path} check={c} asOf={asOf} />
                 ))}
               </tbody>
             </table>
@@ -105,7 +160,8 @@ export function SiteHealthPanel({
   );
 }
 
-function CheckRow({ check }: { check: SiteHealthCheck }) {
+function CheckRow({ check, asOf }: { check: SiteHealthCheck; asOf: Date }) {
+  const state = effectiveCheckState(check, asOf);
   return (
     <tr className="border-t border-[var(--line)] text-[var(--text-primary)]">
       <td className="px-2 py-1.5 font-mono text-xs">
@@ -113,7 +169,7 @@ function CheckRow({ check }: { check: SiteHealthCheck }) {
         {check.name && <span className="ml-1.5 text-[var(--text-muted)]">{check.check_path}</span>}
       </td>
       <td className="px-2 py-1.5">
-        <StatusPill check={check} />
+        <StatusPill check={check} state={state} asOf={asOf} />
         <IncidentBadge check={check} />
       </td>
       <td className="px-2 py-1.5 font-mono text-xs tabular-nums">
@@ -129,10 +185,13 @@ function CheckRow({ check }: { check: SiteHealthCheck }) {
         {check.samples_24h > 0 ? `${(check.uptime_24h * 100).toFixed(1)}%` : "—"}
       </td>
       <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
-        {check.last_ok_at ? _ago(check.last_ok_at) : "never"}
+        {check.last_ok_at ? _ago(check.last_ok_at, asOf) : "never"}
       </td>
       <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
-        {check.last_failed_at ? _ago(check.last_failed_at) : "never"}
+        {state === "unverified" ? "never" : _ago(check.last_check_at, asOf)}
+      </td>
+      <td className="px-2 py-1.5 text-xs text-[var(--text-muted)]">
+        {check.last_failed_at ? _ago(check.last_failed_at, asOf) : "never"}
       </td>
       <td className="px-2 py-1.5 max-w-[280px] truncate text-xs text-[var(--state-danger)]">
         {check.error || ""}
@@ -240,15 +299,30 @@ function StatusDot({ state }: { state: "ok" | "warn" | "bad" }) {
   );
 }
 
-function StatusPill({ check }: { check: SiteHealthCheck }) {
-  if (check.state === "unverified") {
+function StatusPill({
+  check,
+  state,
+  asOf,
+}: {
+  check: SiteHealthCheck;
+  state: ReturnType<typeof effectiveCheckState>;
+  asOf: Date;
+}) {
+  if (state === "unverified") {
     return (
       <span className="rounded bg-[var(--state-warning,#b7791f)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-warning,#b7791f)]">
         unverified
       </span>
     );
   }
-  const ok = check.state === "verified";
+  if (state === "stale") {
+    return (
+      <span className="rounded bg-[var(--state-warning,#b7791f)]/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--state-warning,#b7791f)]">
+        stale · {_ago(check.last_check_at, asOf)}
+      </span>
+    );
+  }
+  const ok = state === "verified";
   const cls = ok
     ? "bg-[var(--state-success)]/15 text-[var(--state-success)]"
     : "bg-[var(--state-danger)]/15 text-[var(--state-danger)]";
@@ -289,8 +363,10 @@ function IncidentBadge({ check }: { check: SiteHealthCheck }) {
   return null;
 }
 
-function _ago(iso: string): string {
-  const ms = Date.now() - new Date(iso).getTime();
+function _ago(iso: string, asOf: Date = new Date()): string {
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return "unknown";
+  const ms = asOf.getTime() - t;
   if (ms < 0) return "just now";
   const s = Math.floor(ms / 1000);
   if (s < 60) return `${s}s ago`;

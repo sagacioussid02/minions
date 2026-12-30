@@ -143,9 +143,11 @@ export const CostSummarySchema = z.object({
   today_usd: z.number(),
   week_to_date_usd: z.number(),
   lifetime_usd: z.number(),
-  // RCA-3 S1: spend no per-project line covers, shown as its own
-  // "Unattributed" line so the displayed parts sum to lifetime_usd.
+  // #790: no project recorded; separate from the no-run dimension.
   unattributed_usd: z.number(),
+  no_run_usd: z.number(),
+  project_no_run_usd: z.number(),
+  other_project_usd: z.number(),
   // PR 5 task 5: null = no manifest budget set (honest absence; the
   // env/hardcoded weekly-cap fallbacks are gone).
   week_cap_usd: z.number().nullable(),
@@ -749,10 +751,12 @@ export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
   // Display label from the manifest declaration ("Guest auth"); null → path.
   name: z.string().nullable(),
-  // verified: latest sample passed. failing: latest sample failed.
-  // unverified: declared in the manifest but no sample yet (#309) — its own
-  // state, never folded into green and never shown as a failure.
-  state: z.enum(["verified", "failing", "unverified"]),
+  // verified: latest sample passed and is fresh. failing: latest sample
+  // failed. unverified: declared in the manifest but no sample yet (#309)
+  // — its own state, never folded into green and never shown as a failure.
+  // stale: latest sample passed but is older than the freshness bound
+  // (#794) — old evidence, not current health; never counted as verified.
+  state: z.enum(["verified", "failing", "unverified", "stale"]),
   ok: z.boolean(),
   status_code: z.number().nullable(),
   latency_ms: z.number().nullable(),

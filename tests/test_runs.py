@@ -170,3 +170,21 @@ def test_the_founder_tenant_is_used_when_none_is_given(
     with run_scope("job", "j", store=store) as run:
         pass
     assert store.get(T, run.id) is not None
+
+
+def test_a_run_picked_up_by_id_is_never_founder_legacy(
+    store: RunStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#166 (Dot #795 follow-up): the legacy mark belongs only to a run this
+    process opened with no tenant. A run loaded by id, with or without a
+    tenant, takes the tenant budget path."""
+    from minions.runs.api import load_run, start_run
+
+    founder = "00000000-0000-4000-8000-00000000f0f0"
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", founder)
+    opened = start_run("plan", "Plan for twin", tenant_id=None, project="twin", store=store)
+    assert opened.run.tenant_id == founder and opened.founder_legacy
+    for tenant in (None, founder):
+        again = load_run(tenant, opened.id, store=store)
+        assert again is not None and again.run.id == opened.id
+        assert not again.founder_legacy
