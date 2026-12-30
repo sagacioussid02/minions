@@ -3343,6 +3343,9 @@ export async function listSiteHealth(): Promise<SiteHealth> {
       // #794: a pass whose newest sample is older than the staleness
       // bound (lib/sentry SITE_HEALTH_STALE_AFTER_MS) is stale, not
       // verified — a days-old OK must not render as current health.
+      // This stamp is only the query-time claim; every surface
+      // reclassifies it at render time against its own as-of
+      // (lib/sentry effectiveCheckState), so cached payloads age too.
       state: siteHealthCheckState(r.ok, _iso(r.last_check_at)),
       ok: r.ok,
       status_code: r.status_code,

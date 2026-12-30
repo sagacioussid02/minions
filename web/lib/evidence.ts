@@ -11,6 +11,7 @@
  * stats are not recorded on activity events).
  */
 import type { ActivityEvent, SiteHealth } from "./schemas";
+import { effectiveCheckState } from "./sentry";
 
 export type EvidenceItem = { label: string; value: string; href?: string };
 
@@ -166,7 +167,24 @@ export type HealthCheckEvidence = {
    * the site-health card's pills read "Verified · 200" from this). */
   status_code: number | null;
   detail: string;
+  /** When the newest sample was recorded, and when the check last
+   * passed — shown separately from the state so age never hides inside
+   * a green pill (#794 re-review). */
+  last_check_at: string | null;
+  last_ok_at: string | null;
 };
+
+/** Compact age for evidence copy ("5 min", "2 h", "3 d"). Display only —
+ * the freshness decision itself is lib/sentry's effectiveCheckState. */
+function evidenceAge(iso: string, asOf: Date): string | null {
+  const t = new Date(iso).getTime();
+  if (!Number.isFinite(t)) return null;
+  const mins = Math.max(0, Math.round((asOf.getTime() - t) / 60000));
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
+}
 
 /**
  * Per-check evidence behind the digest's health headline, straight from
@@ -174,18 +192,28 @@ export type HealthCheckEvidence = {
  * actually recorded. An unverified check's "evidence" is the honest
  * absence: declared, never probed.
  */
-export function healthCheckEvidence(siteHealth: SiteHealth): HealthCheckEvidence[] {
+export function healthCheckEvidence(
+  siteHealth: SiteHealth,
+  asOf: Date = new Date(),
+): HealthCheckEvidence[] {
   const out: HealthCheckEvidence[] = [];
   for (const p of siteHealth.projects) {
     for (const c of p.checks) {
       const label = c.name ?? c.check_path;
+      // Reclassify against the one as-of (#794 re-review): a cached
+      // payload's stored "verified" is aged here, at render time, with
+      // the same calculation Home and Sentry use — never trusted as-is.
+      const state = effectiveCheckState(c, asOf);
       let detail: string;
-      if (c.state === "unverified") {
+      if (state === "unverified") {
         detail = "declared in the manifest, but no probe sample has been recorded yet";
-      } else if (c.state === "stale") {
+      } else if (state === "stale") {
+        const age = evidenceAge(c.last_check_at, asOf);
+        const lastOk = c.last_ok_at ? evidenceAge(c.last_ok_at, asOf) : null;
         detail =
-          "the last probe passed, but the newest sample is older than the freshness bound — not counted as verified";
-      } else if (c.state === "failing") {
+          `the last probe passed${age ? ` ${age}` : ""}, but the newest sample is older than the freshness bound — not counted as verified` +
+          (lastOk ? `; last OK ${lastOk}` : "; no successful probe on record");
+      } else if (state === "failing") {
         detail =
           c.error ??
           (c.status_code !== null ? `probe returned HTTP ${c.status_code}` : "probe failed");
@@ -195,7 +223,15 @@ export function healthCheckEvidence(siteHealth: SiteHealth): HealthCheckEvidence
         if (c.latency_ms !== null) parts.push(`${Math.round(c.latency_ms)} ms`);
         detail = parts.length > 0 ? parts.join(" · ") : "probe passed";
       }
-      out.push({ project: p.project, label, state: c.state, status_code: c.status_code, detail });
+      out.push({
+        project: p.project,
+        label,
+        state,
+        status_code: c.status_code,
+        detail,
+        last_check_at: c.last_check_at,
+        last_ok_at: c.last_ok_at,
+      });
     }
   }
   return out;

@@ -39,20 +39,68 @@ function iso(v: unknown): string | null {
 export const SENTRY_PROBE_INTERVAL_MS = 10 * 60 * 1000;
 export const SITE_HEALTH_STALE_AFTER_MS = 2 * SENTRY_PROBE_INTERVAL_MS;
 
+/** Parse a check timestamp; null when it is missing or not a real time.
+ * An unparseable stamp is not evidence of anything (#794 re-review). */
+export function parseCheckTime(v: string | null | undefined): number | null {
+  if (!v) return null;
+  const t = new Date(v).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
 /**
  * The state of one sampled check (#794): a failure is a failure at any
  * age; a pass counts as verified only while its sample is fresh — older
- * than the staleness bound it is stale instead.
+ * than the staleness bound it is stale instead. A pass with no valid
+ * timestamp, or one stamped in the future, is never verified: the stamp
+ * cannot be trusted as current evidence, so it reads stale, not green.
  */
 export function siteHealthCheckState(
   ok: boolean,
-  lastCheckAt: string,
+  lastCheckAt: string | null | undefined,
   now: Date = new Date(),
 ): "verified" | "failing" | "stale" {
   if (!ok) return "failing";
-  return now.getTime() - new Date(lastCheckAt).getTime() > SITE_HEALTH_STALE_AFTER_MS
-    ? "stale"
-    : "verified";
+  const t = parseCheckTime(lastCheckAt);
+  if (t === null) return "stale";
+  const age = now.getTime() - t;
+  if (age < 0) return "stale";
+  return age > SITE_HEALTH_STALE_AFTER_MS ? "stale" : "verified";
+}
+
+export type EffectiveCheckState = "verified" | "failing" | "unverified" | "stale";
+
+/**
+ * The ONE as-of freshness calculation every surface renders by (#794
+ * re-review): reclassify a check's stored evidence against an explicit
+ * `asOf`, never trusting a state stamped earlier. The server stamps state
+ * once at query time and clients keep cached payloads across refetch
+ * failures, so a stored "verified" can be arbitrarily old by the time it
+ * is rendered — at render time it is verified only if its newest sample
+ * is fresh as of `asOf`. Rules:
+ * - declared-but-never-sampled (state "unverified", or a state-less row
+ *   carrying only the epoch sentinel with zero samples) stays unverified
+ *   — monitoring set up, no sample yet; distinct from stale evidence.
+ * - a failure is preserved at any age, until a fresh pass replaces it.
+ * - positive evidence (state "verified"/"stale", or a state-less legacy
+ *   row's raw `ok`) is re-derived from its timestamp: invalid, future,
+ *   or older than the bound ⇒ stale, never verified.
+ * Callers pass ONE `asOf` per render so every row ages against the same
+ * instant — no per-row clock drift.
+ */
+export function effectiveCheckState(
+  check: SiteHealthCheck,
+  asOf: Date = new Date(),
+): EffectiveCheckState {
+  if (check.state === "unverified") return "unverified";
+  if (
+    check.state == null &&
+    (check.samples_24h ?? 0) === 0 &&
+    (check.last_check_at == null || check.last_check_at === UNVERIFIED_AT)
+  ) {
+    return "unverified";
+  }
+  if (check.state === "failing" || !check.ok) return "failing";
+  return siteHealthCheckState(true, check.last_check_at, asOf);
 }
 
 export async function loadSentryTargets(db: Sql, tenantId: string): Promise<SentryTarget[]> {
@@ -137,7 +185,7 @@ export function siteTile(
   targets: SentryTarget[],
   now: Date = new Date(),
 ): SiteTile | null {
-  const isFailing = (c: SiteHealthCheck) => (c.state ? c.state === "failing" : !c.ok);
+  const isFailing = (c: SiteHealthCheck) => effectiveCheckState(c, now) === "failing";
   const down = health.projects.filter((p) => p.checks.some(isFailing));
   if (down.length > 0) {
     const p = down[0];
@@ -187,7 +235,7 @@ export function siteTile(
   // it is partially verified, and the tile says exactly how far it got.
   // #794: a check whose evidence went stale is not "up" either.
   const partial = health.projects
-    .map((p) => ({ p, counts: checkCounts(p) }))
+    .map((p) => ({ p, counts: checkCounts(p, now) }))
     .filter(({ counts }) => counts.unverified > 0 || counts.stale > 0)
     .sort((a, b) => a.counts.verified - b.counts.verified);
   if (partial.length > 0) {
@@ -317,7 +365,10 @@ export function mergeDeclaredChecks(
  * project's checks are actually verified, with the rest accounted for.
  * A stale check (#794) is accounted separately: it was probed, unlike an
  * unverified one, but its evidence is too old to count as verified. */
-export function checkCounts(project: SiteHealthProject): {
+export function checkCounts(
+  project: SiteHealthProject,
+  asOf: Date = new Date(),
+): {
   verified: number;
   failing: number;
   unverified: number;
@@ -329,8 +380,9 @@ export function checkCounts(project: SiteHealthProject): {
   let unverified = 0;
   let stale = 0;
   for (const c of project.checks) {
-    // Fall back to `ok` for a check built before states existed.
-    const state = c.state ?? (c.ok ? "verified" : "failing");
+    // Every row is reclassified against the one as-of (#794 re-review):
+    // a stored state is a claim from query time, not render-time truth.
+    const state = effectiveCheckState(c, asOf);
     if (state === "verified") verified += 1;
     else if (state === "failing") failing += 1;
     else if (state === "stale") stale += 1;
@@ -352,13 +404,14 @@ export type SiteView = SiteHealth & { targets: SentryTarget[] };
 export function siteCounts(
   health: SiteHealth,
   targets: SentryTarget[],
+  asOf: Date = new Date(),
 ): { green: number; total: number; waiting: number } {
   const sampled = new Set(health.projects.map((p) => p.project));
   const missing = targets.filter((t) => monitoredUrl(t) && !sampled.has(t.project)).length;
   let green = 0;
   let waitingProjects = 0;
   for (const p of health.projects) {
-    const counts = checkCounts(p);
+    const counts = checkCounts(p, asOf);
     if (counts.total > 0 && counts.verified === counts.total) green += 1;
     else if (counts.failing === 0 && (counts.unverified > 0 || counts.stale > 0))
       waitingProjects += 1;

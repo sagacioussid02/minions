@@ -18,6 +18,8 @@ import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
 import { LocalTime } from "@/components/time/LocalTime";
 import {
   SITE_HEALTH_STALE_AFTER_MS,
+  effectiveCheckState,
+  parseCheckTime,
   siteCounts,
   siteTile,
   type SiteView,
@@ -311,32 +313,39 @@ export function SentryTile({ initial }: { initial: SiteView }) {
   });
   const view = q.data;
   const targets = view.targets ?? [];
-  const tile = siteTile(view, targets);
-  const { green, total } = siteCounts(view, targets);
+  // One as-of for the whole tile (#794 re-review): React Query retains
+  // the cached payload when a refetch fails, so tile, counts and footer
+  // all reclassify it against this single instant at render time.
+  const asOf = new Date();
+  const tile = siteTile(view, targets, asOf);
+  const { green, total } = siteCounts(view, targets, asOf);
   // The compact rail footer (#347 Phase 4): when the freshest probe ran,
-  // from the samples themselves — the latest last_check_at across checks.
+  // from the samples themselves — the latest valid last_check_at across
+  // checks (an invalid stamp is not evidence and never wins "freshest").
   const lastChecked = view.projects
     .flatMap((p) => p.checks)
-    .reduce<string | null>(
-      (max, c) => (max === null || c.last_check_at > max ? c.last_check_at : max),
-      null,
-    );
+    .reduce<string | null>((max, c) => {
+      const t = parseCheckTime(c.last_check_at);
+      if (t === null) return max;
+      return max === null || t > parseCheckTime(max)! ? c.last_check_at : max;
+    }, null);
   // #794: the freshest probe alone misstates the tenant's health when
   // another check has gone quiet. Once the OLDEST sampled check passes
   // the staleness bound, the footer names its age instead of letting the
-  // freshest probe speak for every check. (Unverified checks carry the
-  // epoch sentinel for last_check_at; they never ran, so they are not
-  // "oldest" — the panel already counts them unverified.)
+  // freshest probe speak for every check. (Unverified checks never ran,
+  // so they are not "oldest" — the panel already counts them unverified;
+  // a check whose stamp is invalid has no age to name.)
   const oldestChecked = view.projects
     .flatMap((p) => p.checks)
-    .filter((c) => c.state !== "unverified")
-    .reduce<string | null>(
-      (min, c) => (min === null || c.last_check_at < min ? c.last_check_at : min),
-      null,
-    );
+    .filter((c) => effectiveCheckState(c, asOf) !== "unverified")
+    .reduce<string | null>((min, c) => {
+      const t = parseCheckTime(c.last_check_at);
+      if (t === null) return min;
+      return min === null || t < parseCheckTime(min)! ? c.last_check_at : min;
+    }, null);
   const oldestStale =
     oldestChecked !== null &&
-    Date.now() - new Date(oldestChecked).getTime() > SITE_HEALTH_STALE_AFTER_MS;
+    asOf.getTime() - (parseCheckTime(oldestChecked) ?? 0) > SITE_HEALTH_STALE_AFTER_MS;
   const dot =
     tile?.tone === "danger"
       ? "var(--state-danger)"
