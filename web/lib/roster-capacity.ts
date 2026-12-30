@@ -45,7 +45,19 @@ export function countSeats(agents: ReadonlyArray<{ seats: number }>): number {
   return agents.reduce((total, agent) => total + agent.seats, 0);
 }
 
-export function buildRosterCapacity(agents: RosterSeat[]): RosterCapacity[] {
+/**
+ * The Floor / Replay bench capacity, on the #791 crew definition: count
+ * directory MEMBERS (one per agent row), never seats, and "assigned" is
+ * the shared recorded-work predicate the caller injects (agentHasActivity
+ * from lively-home — injected so this module stays dependency-free).
+ * Bucket totals therefore sum to crewCounts().total and bucket assigned
+ * sums to crewCounts().acted, so the bench agrees with the Home strip
+ * and the Roster instead of reporting a third, seat-based total.
+ */
+export function buildRosterCapacity<T extends RosterSeat>(
+  agents: readonly T[],
+  hasRecordedWork: (agent: T) => boolean,
+): RosterCapacity[] {
   const total = {
     executive: 0,
     specialist: 0,
@@ -61,8 +73,8 @@ export function buildRosterCapacity(agents: RosterSeat[]): RosterCapacity[] {
 
   for (const agent of agents) {
     const bucket = bucketForRole(agent.role);
-    total[bucket] += agent.seats;
-    if (agent.project || agent.in_flight) assigned[bucket] += agent.seats;
+    total[bucket] += 1;
+    if (hasRecordedWork(agent)) assigned[bucket] += 1;
   }
 
   return (Object.keys(total) as Array<keyof typeof total>).map((bucket) => ({

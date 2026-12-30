@@ -7,6 +7,7 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
+import { agentHasActivity } from "@/lib/lively-home";
 import {
   AUDIT_ROLES,
   DELIVERY_POOL_ROLES,
@@ -183,7 +184,7 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildRosterCapacity(agents), [agents]);
+  const capacity = useMemo(() => buildRosterCapacity(agents, agentHasActivity), [agents]);
   const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
   const recommendations = useMemo(
     () => buildAllocationRecommendations(agents, capacity),
@@ -355,13 +356,13 @@ function buildAllocationRecommendations(
   if (delivery && delivery.available > 0) {
     items.push(
       activeProject
-        ? `${delivery.available} delivery seat${delivery.available === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
-        : `${delivery.available} delivery seat${delivery.available === 1 ? "" : "s"} are available for the next approved sprint item.`,
+        ? `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
+        : `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} are available for the next approved sprint item.`,
     );
   }
   if (specialist && specialist.available > 0) {
     items.push(
-      `${specialist.available} senior specialist seat${specialist.available === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
+      `${specialist.available} senior specialist crew member${specialist.available === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
     );
   }
   if (items.length === 0) {
