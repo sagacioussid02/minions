@@ -3144,7 +3144,12 @@ def worker(
             new_run_id,
             run_proposal_lifecycle,
         )
-        from minions.scheduled.weekly_planning import _file_lookup, _ref_lookup, sprint_facts
+        from minions.scheduled.weekly_planning import (
+            _file_lookup,
+            _ref_lookup,
+            _symbol_lookup,
+            sprint_facts,
+        )
 
         tenant = str(tenant_id)
         store = _store()
@@ -3176,7 +3181,22 @@ def worker(
                     sprints=sprint_facts(store, m, runs),  # type: ignore[arg-type]
                     read_file=_file_lookup(gh, m.source.default_branch),
                 ),
+                symbol_lookup=_symbol_lookup(gh, m.source.default_branch),
+                knowledge_on=_knowledge_on(m),
             )
+
+        def _knowledge_on(m: Any) -> bool:
+            """#808: knowledge is on for this project now; unknown is off."""
+            from minions.intelligence.cohort import enabled as cohort_enabled
+            from minions.intelligence.live import resolve_ref
+
+            try:
+                ref, _why = resolve_ref(m)
+                if ref is None:
+                    return False
+                return cohort_enabled(str(ref.tenant_id), str(ref.project_id))[0]
+            except Exception:  # noqa: BLE001 - unknown is never a withdrawal
+                return False
 
         def record(event: str, d: Decision, extra: dict[str, object]) -> None:
             append_activity(

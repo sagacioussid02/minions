@@ -26,6 +26,7 @@ from minions.crews.plan_grounding import (
     PLANNER_VERSION,
     PlanFacts,
     RefLookup,
+    SymbolLookup,
     grounding_violations,
     premise_violations,
 )
@@ -44,6 +45,20 @@ class ProposalContext:
     profile: ProjectProfile | None
     ref_lookup: RefLookup | None = None
     facts: PlanFacts | None = None
+    # #807: the default branch's surface, for the already-on-main check.
+    symbol_lookup: SymbolLookup | None = None
+    # #808: company knowledge is on for this project right now (cohort and
+    # switch, read for this sweep). False when off or unknown.
+    knowledge_on: bool = False
+
+
+# #808: the reason a pre-knowledge proposal is superseded. A pending proposal
+# parks planning, and only a fresh plan pins the knowledge baseline, so one
+# minted before knowledge was on would park the project forever.
+PRE_KNOWLEDGE = (
+    "it was planned before company knowledge was on for this project, so it "
+    "carries no knowledge baseline; a fresh plan pins one and can cite its facts"
+)
 
 
 @dataclass
@@ -59,12 +74,20 @@ class LifecycleResult:
 def revalidation_reasons(d: Decision, ctx: ProposalContext) -> list[str]:
     """Why the proposal no longer holds, [] when it does or cannot be checked."""
     plan = d.structured_plan
-    if plan is None or ctx.profile is None:
+    if plan is None:
         return []
-    reasons = [
+    # #808: superseded, whatever the repo says. Every plan minted since K-3
+    # carries a knowledge stamp (even {"enabled": false}), so this fires at
+    # most once per pre-knowledge proposal and never on its re-mint.
+    reasons = [PRE_KNOWLEDGE] if ctx.knowledge_on and not plan.knowledge else []
+    if ctx.profile is None:
+        return reasons
+    reasons.extend(
         f'"{v.title}": {v.reason}'
-        for v in grounding_violations(plan, ctx.profile, ctx.ref_lookup, ctx.facts)
-    ]
+        for v in grounding_violations(
+            plan, ctx.profile, ctx.ref_lookup, ctx.facts, ctx.symbol_lookup
+        )
+    )
     reasons.extend(premise_violations(plan, ctx.facts))
     return reasons
 
@@ -89,6 +112,13 @@ def withdraw_reason(d: Decision, reasons: list[str]) -> str:
         if stamp != PLANNER_VERSION
         else ""
     )
+    if reasons and reasons[0] == PRE_KNOWLEDGE:
+        rest = reasons[1:]
+        also = ""
+        if rest:
+            shown = "; ".join(rest[:3]) + (f" (+{len(rest) - 3} more)" if len(rest) > 3 else "")
+            also = f" It also no longer holds against the repo: {shown}."
+        return f"{WITHDRAWN_PREFIX}: superseded: {PRE_KNOWLEDGE}.{also}{built}"
     shown = "; ".join(reasons[:3]) + (f" (+{len(reasons) - 3} more)" if len(reasons) > 3 else "")
     return f"{WITHDRAWN_PREFIX}: it no longer holds against the repo: {shown}.{built}"
 
@@ -122,7 +152,13 @@ def run_proposal_lifecycle(
             _tell(
                 notify,
                 f"[minions] {sprint} proposal for {d.project} was withdrawn",
-                f"{sprint} for {d.project} no longer held against the repo, so the crew "
+                f"{sprint} for {d.project} "
+                + (
+                    "was planned before company knowledge was on for it"
+                    if reasons[0] == PRE_KNOWLEDGE
+                    else "no longer held against the repo"
+                )
+                + ", so the crew "
                 f"withdrew it. Nothing was approved or rejected for you.\n\n{reason}\n\n"
                 "The crew will plan a fresh sprint.",
             )

@@ -101,6 +101,7 @@ _LICENSES = (
     "CC-BY", "EPL", "Zlib", "Boost",
 )  # fmt: skip
 MAX_FILE_READS = 5
+MAX_EXISTENCE_READS = 12  # #807: per plan, for the already-on-main check
 
 _STACK_TERMS: dict[str, tuple[str, ...]] = {
     "node": ("npm", "npx", "package.json", "package-lock.json", "node_modules", "yarn",
@@ -312,6 +313,23 @@ class PlanFacts:
     read_file: FileLookup | None = None
     _files: dict[str, str | None] = field(default_factory=dict)
     _reads: int = 0
+    _exists_reads: int = 0
+
+    def exact_text(self, path: str) -> str | None:
+        """The file at exactly ``path`` (no ``.md`` fallback), on its own
+        read budget (#807) so the already-on-main check never starves the
+        file-claim checks. None when absent or unknown."""
+        if path in self._files:
+            return self._files[path]
+        if self.read_file is None or self._exists_reads >= MAX_EXISTENCE_READS:
+            return None
+        self._exists_reads += 1
+        try:
+            text = self.read_file(path)
+        except Exception:  # noqa: BLE001 - unknown, never a violation
+            return None
+        self._files[path] = text
+        return text
 
     def file_text(self, name: str) -> str | None:
         candidates = [name]
@@ -682,6 +700,67 @@ def _scope_reasons(item: PlanItem) -> list[str]:
     return []
 
 
+# ---- already on main (#807) ----------------------------------------------------
+#
+# Every other check here flags what does NOT exist. ts-tally Sprint 3 proposed
+# src/formatMoney.ts, which was already on main and already exported
+# formatMoney, and passed every check. An order is already done on the default
+# branch when every file it names exists there and every DONE WHEN check that
+# can be read off the branch already holds there (exports: the symbol is on
+# the surface; file_contains: the file has the text), with at least one such
+# check and none that cannot be read (test_passes). Anything unknown is never
+# a violation.
+
+
+def _already_on_main_reasons(
+    item: PlanItem, facts: PlanFacts | None, symbol_lookup: SymbolLookup | None
+) -> list[str]:
+    if facts is None or not item.files or item.subtasks:
+        return []
+    proof: list[str] = []
+    readable = 0
+    for check in item.checks:
+        if check.kind == "base_tests_pass":
+            continue
+        if check.kind == "test_passes":
+            return []  # running a test is unknown here
+        if check.kind == "exports":
+            if symbol_lookup is None:
+                return []
+            try:
+                exists = symbol_lookup(check.arg)
+            except Exception:  # noqa: BLE001 - unknown, never a violation
+                return []
+            if exists is not True:
+                return []
+            proof.append(f"exports {check.arg}")
+            readable += 1
+        elif check.kind == "file_contains":
+            text = facts.exact_text(check.arg)
+            if text is None or check.text not in text:
+                return []
+            proof.append(f"{check.arg} contains {check.text!r}")
+            readable += 1
+    if readable == 0:
+        return []
+    for name in item.adds_symbols:
+        if symbol_lookup is None:
+            return []
+        try:
+            if symbol_lookup(name) is not True:
+                return []
+        except Exception:  # noqa: BLE001 - unknown, never a violation
+            return []
+    for path in item.files:
+        if facts.exact_text(path) is None:
+            return []
+    files = ", ".join(item.files[:3]) + (" …" if len(item.files) > 3 else "")
+    return [
+        f"its deliverable is already on the default branch: {files} exist and "
+        f"{'; '.join(proof[:3])} already hold there"
+    ]
+
+
 def grounding_violations(
     plan: StructuredSprintPlan,
     profile: ProjectProfile,
@@ -704,6 +783,8 @@ def grounding_violations(
             for reason in _executability_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
             for reason in _scope_reasons(item):
+                out.append(Violation(section, i, item.title, reason))
+            for reason in _already_on_main_reasons(item, facts, symbol_lookup):
                 out.append(Violation(section, i, item.title, reason))
     return out
 

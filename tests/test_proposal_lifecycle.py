@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from minions.approval.store import DecisionStore
-from minions.crews.plan_grounding import PLANNER_VERSION
+from minions.crews.plan_grounding import PLANNER_VERSION, PlanFacts
 from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.scheduled.proposal_lifecycle import (
     NUDGE_AFTER,
+    PRE_KNOWLEDGE,
     WITHDRAWN_PREFIX,
     ProposalContext,
     run_proposal_lifecycle,
@@ -254,3 +255,100 @@ def test_an_undelivered_reminder_is_tried_again(tmp_path: Path) -> None:
     assert result.nudged == []
     kept = store.get(d.id)
     assert kept is not None and not (kept.__pydantic_extra__ or {}).get("age_nudged_at")
+
+
+# ---- #808: a pre-knowledge proposal parks planning forever --------------------
+
+
+def test_808_a_pre_knowledge_proposal_is_withdrawn_as_superseded(tmp_path: Path) -> None:
+    sent = _Sent()
+    d = _proposal(GOOD)  # holds against the repo; only the stamp is missing
+    assert d.structured_plan is not None and d.structured_plan.knowledge == {}
+    ctx = ProposalContext(profile=_profile(), knowledge_on=True)
+    result, store = _run(tmp_path, d, ctx=ctx, sent=sent)
+    assert [x.id for x in result.withdrawn] == [d.id]
+    after = store.get(d.id)
+    assert after is not None and after.status is DecisionStatus.TIMED_OUT
+    reason = after.resolved_reason or ""
+    assert reason.startswith(f"{WITHDRAWN_PREFIX}: superseded: ")
+    assert "before company knowledge was on" in reason
+    assert "no longer holds against the repo" not in reason
+    assert "planned before company knowledge was on" in sent.mail[0][1]
+    assert sent.events[0][1]["reasons"] == [PRE_KNOWLEDGE]
+
+
+def test_808_even_when_the_repo_is_unreadable(tmp_path: Path) -> None:
+    # Superseded is about the record, not the repo: no profile still withdraws.
+    sent = _Sent()
+    result, _ = _run(
+        tmp_path, _proposal(GOOD), ctx=ProposalContext(profile=None, knowledge_on=True), sent=sent
+    )
+    assert len(result.withdrawn) == 1
+
+
+def test_808_off_or_unknown_knowledge_never_withdraws(tmp_path: Path) -> None:
+    for ctx in (ProposalContext(profile=_profile()), None):
+        sent = _Sent()
+        result, store = _run(tmp_path, _proposal(GOOD), ctx=ctx, sent=sent)
+        assert result.withdrawn == [] and sent.events == []
+
+
+def test_808_fires_once_the_re_mint_carries_a_stamp(tmp_path: Path) -> None:
+    # Every plan minted since K-3 carries a stamp, even with knowledge off
+    # for it at the time, so its re-mint is never withdrawn for this.
+    for stamp in ({"enabled": True, "tenant_id": "t1"}, {"enabled": False}, {"missing": "x"}):
+        d = _proposal(GOOD)
+        assert d.structured_plan is not None
+        d.structured_plan.knowledge = stamp
+        sent = _Sent()
+        result, _ = _run(
+            tmp_path, d, ctx=ProposalContext(profile=_profile(), knowledge_on=True), sent=sent
+        )
+        assert result.withdrawn == [], stamp
+
+
+def test_808_also_lists_what_no_longer_holds(tmp_path: Path) -> None:
+    sent = _Sent()
+    _, store = _run(
+        tmp_path,
+        _proposal(BAD),
+        ctx=ProposalContext(profile=_profile(), knowledge_on=True),
+        sent=sent,
+    )
+    after = store.get(_proposal_id(store))
+    reason = after.resolved_reason or "" if after else ""
+    assert reason.startswith(f"{WITHDRAWN_PREFIX}: superseded: ")
+    assert "It also no longer holds against the repo" in reason
+    assert "assumes CI exists" in reason
+
+
+def _proposal_id(store: DecisionStore) -> Any:
+    return store.list_all()[0].id
+
+
+# ---- #807: the lifecycle re-check withdraws a deliverable already on main ------
+
+
+def test_807_a_pending_proposal_whose_deliverable_is_on_main_is_withdrawn(
+    tmp_path: Path,
+) -> None:
+    item = PlanItem.model_validate(
+        {
+            "title": "Add formatMoney for currency display",
+            "files": ["src/formatMoney.ts"],
+            "adds_symbols": ["formatMoney"],
+            "checks": ["exports formatMoney"],
+        }
+    )
+    on_main = {"src/formatMoney.ts": "export function formatMoney() {}\n"}
+    ctx = ProposalContext(
+        profile=_profile(),
+        facts=PlanFacts(read_file=on_main.get),
+        symbol_lookup=lambda name: name == "formatMoney",
+    )
+    sent = _Sent()
+    result, store = _run(tmp_path, _proposal(item), ctx=ctx, sent=sent)
+    assert len(result.withdrawn) == 1
+    reason = store.list_all()[0].resolved_reason or ""
+    assert "its deliverable is already on the default branch" in reason
+    assert "src/formatMoney.ts" in reason
