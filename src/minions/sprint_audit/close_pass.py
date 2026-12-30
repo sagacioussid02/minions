@@ -1028,16 +1028,18 @@ def owner_touches_for_sprint(
             and q.related_pr_number in pr_numbers
         ):
             mine.append(q)
-    answered = [
-        q
-        for q in mine
-        if (q.answered_by or "") in ("operator", "owner") or str(q.status) == "answered"
-    ]
+    # One definition of an owner touch for both close records (touches.py):
+    # a question the crew put to itself and answered is crew work, and a
+    # withdrawn ask no longer holds.
+    from minions.sprint_audit.touches import answered_by_owner, is_owner_touch
+
+    touches = [q for q in mine if is_owner_touch(q)]
     return {
-        "total": len(mine),
-        "answered": len(answered),
-        "question_ids": [str(q.id) for q in mine],
-        "counted": "sprint_bound_questions",
+        "total": len(touches),
+        "answered": sum(1 for q in touches if answered_by_owner(q)),
+        "question_ids": [str(q.id) for q in touches],
+        "crew_questions": len(mine) - len(touches),
+        "counted": "sprint_bound_owner_questions",
     }
 
 

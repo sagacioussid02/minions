@@ -557,11 +557,13 @@ def decisions_from_records(
 def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) -> dict[str, Any]:
     """Owner touches per merged PR, from question records only.
 
-    Every question record the sprint carries for a merged PR counts
-    once (any kind, any live or settled status except withdrawn /
-    cancelled — a withdrawn ask reported an approval that no longer
-    holds). Holds and labels are not in these records and are not
-    counted (see the module docstring)."""
+    A question record about a merged PR counts once when it is an owner
+    touch (``touches.is_owner_touch``: put to the owner or answered by
+    them, not withdrawn or cancelled, not the sprint review), the same
+    definition the floor receipt uses. Holds and labels are not in these
+    records and are not counted (see the module docstring)."""
+    from minions.sprint_audit.touches import is_owner_touch
+
     per_pr: dict[str, int] = {}
     for pr in floor.merged_prs:
         count = 0
@@ -571,7 +573,7 @@ def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) ->
                     continue
             elif q.related_pr_url is None or f"/pull/{pr}" not in q.related_pr_url:
                 continue
-            if q.status in (QuestionStatus.WITHDRAWN, QuestionStatus.CANCELLED):
+            if not is_owner_touch(q):
                 continue
             count += 1
         per_pr[str(pr)] = count

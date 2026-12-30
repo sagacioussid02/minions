@@ -19,7 +19,10 @@ sprint through the existing learning store:
   blocked: <reason code>"`` for a blocked one — the code from the task
   payload's blocked/skip reason when it is a code in
   ``crews/skip_reasons.py``'s vocabulary, else a plain ``blocked`` —
-  and ``"<project> order '<title>' ended as <status>"`` otherwise.
+  and ``"<project> order '<title>' ended as <status>"`` otherwise. The
+  close record's own PR outcome wins over a stale task status: a PR the
+  floor counted as merged by the close is "merged", and one the PR sync
+  recorded closed without merging is "closed without merging".
 
 Owner thumbs arrive after close. When a ``sprint_review`` question
 (task 4) is answered, :func:`apply_sprint_review_thumbs` supersedes
@@ -103,26 +106,37 @@ def blocked_reason_code(task: Task) -> str:
     return "blocked"
 
 
-def sprint_close_fact(project: str, task: Task) -> str:
-    if task.status == "done":
-        pr = f" (PR #{task.pr_number})" if task.pr_number is not None else ""
+def sprint_close_fact(project: str, task: Task, pr_outcome: str | None = None) -> str:
+    """``pr_outcome`` is what the close record knows of the order's PR, and
+    it wins over a task status the PR sync never caught up with (wordtally
+    Sprint 0: "ended as review" for a PR merged days before close, and for
+    one the Product Owner ruled closed): ``"merged"`` when the floor counted
+    the PR as merged by the close, ``"closed"`` when the PR sync recorded it
+    closed without merging. None leaves the task status as the record."""
+    pr = f" (PR #{task.pr_number})" if task.pr_number is not None else ""
+    if task.status == "done" or pr_outcome == "merged":
         return _compact(f"{project} order '{task.title}' merged{pr}")
+    if pr_outcome == "closed" and task.status != "blocked":
+        return _compact(f"{project} order '{task.title}' closed without merging{pr}")
     if task.status == "blocked":
         return _compact(f"{project} order '{task.title}' blocked: {blocked_reason_code(task)}")
     return _compact(f"{project} order '{task.title}' ended as {task.status}")
 
 
-def sprint_close_record(project: str, task: Task) -> AgentLearningRecord:
+def sprint_close_record(
+    project: str, task: Task, pr_outcome: str | None = None
+) -> AgentLearningRecord:
     role = task_role(task)
+    merged = task.status == "done" or pr_outcome == "merged"
     return AgentLearningRecord(
         agent_id=f"{role}@{project}",
         role=role,
         project=project,
         kind=_CATEGORY_KIND.get(task.category, "process"),
-        fact=sprint_close_fact(project, task),
+        fact=sprint_close_fact(project, task, pr_outcome),
         source_type=SOURCE_TYPE,
         source_id=str(task.id),
-        confidence="high" if task.status == "done" else "medium",
+        confidence="high" if merged else "medium",
     )
 
 
@@ -131,9 +145,21 @@ def write_sprint_close_learnings(
     project: str,
     tasks: Sequence[Task],
     store: AgentLearningStoreLike,
+    pr_outcomes: Mapping[int, str] | None = None,
 ) -> list[AgentLearningRecord]:
-    """One sprint_close row per task; idempotent via save-unique dedupe."""
-    return _save_unique(store, [sprint_close_record(project, t) for t in tasks])
+    """One sprint_close row per task; idempotent via save-unique dedupe.
+    ``pr_outcomes`` maps a PR number to ``"merged"`` / ``"closed"`` (see
+    :func:`sprint_close_fact`)."""
+    outcomes = pr_outcomes or {}
+    return _save_unique(
+        store,
+        [
+            sprint_close_record(
+                project, t, outcomes.get(t.pr_number) if t.pr_number is not None else None
+            )
+            for t in tasks
+        ],
+    )
 
 
 # --- owner thumbs (sprint_review answers) -----------------------------------

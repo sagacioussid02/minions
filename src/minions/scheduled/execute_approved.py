@@ -15,7 +15,7 @@ Design rules mirror the other `scheduled/*.py` modules:
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1686,6 +1686,7 @@ def _audit_sprints(
                 store=close_store,
                 task_store=task_store,
                 audit_store=audit_store,
+                engineer_runs_store=engineer_runs_store,
             )
         with suppress(Exception):
             _evaluate_sprint_leads(
@@ -2119,11 +2120,39 @@ def _steer_in_window_sprints(
     return len(outcomes)
 
 
+def _close_pr_outcomes(
+    d: Decision, floor_records: Sequence[Any], runs: Sequence[Any]
+) -> dict[int, str]:
+    """What the close record knows of each PR of a closed sprint: "merged"
+    for a PR its latest floor record counted as merged (the at-close
+    truth), "closed" for a PR of this tenant's project that the PR sync
+    recorded closed without merging. A merged PR is never downgraded."""
+    from minions.sprint_audit.lead import floor_result_from_entry
+
+    out: dict[int, str] = {}
+    for run in runs:
+        same_tenant = str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
+        if (
+            same_tenant
+            and getattr(run, "project", None) == d.project
+            and getattr(run, "pr_state", None) == "closed"
+            and isinstance(getattr(run, "pr_number", None), int)
+        ):
+            out[run.pr_number] = "closed"
+    mine = [e for e in floor_records if e.decision_id == str(d.id)]
+    if mine:
+        floor = floor_result_from_entry(mine[-1])
+        for pr in floor.merged_prs if floor is not None else ():
+            out[int(pr)] = "merged"
+    return out
+
+
 def _learn_from_closed_sprints(
     *,
     store: DecisionStore,
     task_store: TaskStoreLike,
     audit_store: Any,
+    engineer_runs_store: Any = None,
 ) -> int:
     """Write sprint-close learning rows for closed sprints (delivery-floor
     D8). A sprint counts as closed when its sprint audit is written — the
@@ -2134,6 +2163,7 @@ def _learn_from_closed_sprints(
     how many sprints were written for."""
     from pathlib import Path
 
+    from minions import activity
     from minions.learning.sprint_close import (
         apply_sprint_review_thumbs,
         write_sprint_close_learnings,
@@ -2150,6 +2180,8 @@ def _learn_from_closed_sprints(
         Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
     )
     questions = questions_store.list_all()
+    floor_records = activity.read_events(["sprint_floor"])
+    runs = _list_runs(engineer_runs_store)
     written = 0
     for c in candidates(store.list_all()):
         d = c.decision
@@ -2165,7 +2197,12 @@ def _learn_from_closed_sprints(
 
         learnable = [t for t in tasks if not (t.status == "blocked" and is_machinery_block(t))]
         with suppress(Exception):
-            write_sprint_close_learnings(project=d.project, tasks=learnable, store=learning_store)
+            write_sprint_close_learnings(
+                project=d.project,
+                tasks=learnable,
+                store=learning_store,
+                pr_outcomes=_close_pr_outcomes(d, floor_records, runs),
+            )
             apply_sprint_review_thumbs(
                 project=d.project,
                 questions=[q for q in questions if q.project == d.project],
