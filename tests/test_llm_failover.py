@@ -67,7 +67,7 @@ def _step(label: str, llm: FakeLLM, *, out_per_m: float = 15.0) -> FailoverStep:
 
 def _cascade(*steps: FailoverStep, **kw: Any) -> tuple[FailoverLLM, list[tuple[str, str]]]:
     seen: list[tuple[str, str]] = []
-    kw.setdefault("budget_guard", lambda step: None)
+    kw.setdefault("budget_guard", lambda step, amount_usd: None)
     llm = FailoverLLM.build(
         list(steps), on_fallback=lambda step, reason: seen.append((step.label, reason)), **kw
     )
@@ -192,7 +192,7 @@ def test_a_fallback_over_the_per_call_cap_is_refused() -> None:
 
 
 def test_the_tenant_budget_guard_refuses_every_paid_fallback() -> None:
-    def guard(step: FailoverStep) -> None:
+    def guard(step: FailoverStep, amount_usd: float) -> None:
         raise FallbackBudgetError("tenant budget reached ($100.00 of $100.00/mo)")
 
     fallback = FakeLLM("no")
@@ -333,7 +333,7 @@ def _build_with(primary: FakeLLM, secrets: dict[str, str], **kw: Any) -> Any:
     return build_failover_llm(
         primary, model_id="claude-sonnet-4-6", api_key="anthropic-key", max_tokens=1000,
         temperature_kwargs={}, config=_config(), secret=secrets.get,
-        budget_guard=lambda step: None, on_fallback=lambda step, reason: None, **kw,
+        budget_guard=lambda step, amount_usd: None, on_fallback=lambda step, reason: None, **kw,
     )  # fmt: skip
 
 
@@ -442,93 +442,170 @@ def test_a_broken_unconfigured_hook_never_breaks_the_call() -> None:
 # ---- #166: the fallback budget check fails closed ---------------------------------------
 
 _T = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
-_NOW = __import__("datetime").datetime(2026, 12, 20, tzinfo=__import__("datetime").UTC)
+_OTHER = "9d24dd7e-0000-4000-8000-000000000001"
 
 
-def _entry(cost: float, project: str = "go-tally", days_ago: int = 1) -> Any:
-    from datetime import timedelta
+def _read(month: str = "0", lifetime: str = "0", **manifest: Any) -> Any:
+    from decimal import Decimal
 
-    from minions.cost import CostEntry
-
-    return CostEntry(
-        timestamp=_NOW - timedelta(days=days_ago), project=project, decision_id="d",
-        role="engineer", model="m", input_tokens=1, output_tokens=1, cost_usd=cost,
-        tenant_id=_T,
+    m = {"monthly_budget_usd": 10, "sandbox_budget_usd": 20, **manifest}
+    return llm_failover.BudgetRead(
+        manifests=[m], month_usd=Decimal(month), lifetime_usd=Decimal(lifetime),
+        keys=("go-tally-key",),
     )  # fmt: skip
 
 
 def _refusal(**kw: Any) -> str | None:
     base: dict[str, Any] = {
-        "tenant_id": _T, "project": "go-tally", "scope_tenant": None,
-        "manifests": [{"monthly_budget_usd": 10, "sandbox_budget_usd": 20}],
-        "entries": [], "held_usd": 0.0, "now": _NOW,
+        "tenant_id": _T, "project": "go-tally", "scope_tenant": None, "run_tenant": None,
+        "run_project": None, "read": _read(), "amount_usd": 0.01,
     }  # fmt: skip
     base.update(kw)
     return llm_failover.budget_refusal(**base)
 
 
-def test_budget_refusal_allows_a_project_under_its_caps_and_the_founder() -> None:
-    assert _refusal(entries=[_entry(3.0)]) is None
-    assert _refusal(tenant_id="", project="") is None  # founder, no tenant scope
-    assert _refusal(manifests=[{}]) is None  # no caps set
+def test_budget_refusal_allows_a_fitting_call_and_the_explicit_founder_path() -> None:
+    assert _refusal(read=_read("3")) is None
+    # Founder legacy path: a project attribution, no tenant, scope or run.
+    assert _refusal(tenant_id="", read=None) is None
+    # An explicit 0 is no cap (budget.evaluate's policy); sandbox absent is none.
+    assert _refusal(read=_read("50", "50", monthly_budget_usd=0, sandbox_budget_usd=None)) is None
+    # A run may name its project by key.
+    assert _refusal(run_tenant=_T, run_project="go-tally-key") is None
 
 
 @pytest.mark.parametrize(
     ("kw", "why"),
     [
-        ({"tenant_id": "", "scope_tenant": _T}, "unattributed call inside a tenant scope"),
-        ({"scope_tenant": "9d24dd7e-0000-4000-8000-000000000001"}, "another tenant"),
+        ({"tenant_id": "", "scope_tenant": _T}, "unattributed call inside a tenant"),
+        ({"tenant_id": "", "run_tenant": _T}, "unattributed call inside a tenant"),
+        ({"tenant_id": "", "project": ""}, "no attribution"),
+        ({"scope_tenant": _OTHER}, "another tenant than its scope"),
+        ({"run_tenant": _OTHER}, "another tenant than its run"),
+        ({"run_tenant": _T, "run_project": "ts-tally"}, "another project than its run"),
         ({"project": ""}, "no project attribution"),
-        ({"manifests": []}, "no project row"),
-        ({"manifests": [{}, {}]}, "more than one project row"),
-        ({"manifests": [{"monthly_budget_usd": "NaN"}]}, "finite"),
-        ({"manifests": [{"monthly_budget_usd": float("inf")}]}, "finite"),
-        ({"manifests": [{"sandbox_budget_usd": -1}]}, "non-negative"),
-        ({"manifests": [{"monthly_budget_usd": True}]}, "not a number"),
-        ({"manifests": [{"monthly_budget_usd": "ten"}]}, "unreadable"),
-        ({"held_usd": float("nan")}, "non-finite spend"),
+        ({"read": None}, "unreadable"),
     ],
 )
-def test_budget_refusal_fails_closed_when_the_budget_is_unknowable(
+def test_budget_refusal_checks_attribution_against_scope_and_run(
     kw: dict[str, Any], why: str
 ) -> None:
     got = _refusal(**kw)
     assert got is not None and why in got
 
 
-def test_budget_refusal_counts_unattributed_spend_and_live_holds() -> None:
-    # The project alone is under its $10 month; the tenant's unattributed
-    # spend and the project's live hold take it to the cap.
-    assert _refusal(entries=[_entry(6.0)]) is None
-    assert "tenant budget reached" in str(_refusal(entries=[_entry(6.0), _entry(4.0, project="")]))
-    assert "tenant budget reached" in str(_refusal(entries=[_entry(6.0)], held_usd=4.0))
-    # Another project's spend is not this project's.
-    assert _refusal(entries=[_entry(6.0), _entry(40.0, project="ts-tally")]) is None
-    # Last month counts toward the lifetime sandbox cap, not the month.
-    old = [_entry(9.0, days_ago=40), _entry(9.0, days_ago=45)]
-    assert "sandbox lifetime cap" in str(_refusal(entries=[*old, _entry(2.0)]))
+@pytest.mark.parametrize(
+    ("read", "why"),
+    [
+        ({"manifests": []}, "no project row"),
+        ({"manifests": [{"monthly_budget_usd": 10}, {"monthly_budget_usd": 10}]}, "more than one"),
+        ({"manifests": [{}]}, "monthly budget is missing"),
+        ({"manifests": [{"monthly_budget_usd": None}]}, "monthly budget is missing"),
+        ({"manifests": [{"monthly_budget_usd": ""}]}, "monthly budget is missing"),
+        ({"manifests": [{"monthly_budget_usd": "NaN"}]}, "finite"),
+        ({"manifests": [{"monthly_budget_usd": float("inf")}]}, "finite"),
+        ({"manifests": [{"monthly_budget_usd": 10, "sandbox_budget_usd": -1}]}, "non-negative"),
+        ({"manifests": [{"monthly_budget_usd": True}]}, "not a number"),
+        ({"manifests": [{"monthly_budget_usd": "ten"}]}, "not a number"),
+        ({"manifests": [{"monthly_budget_usd": [10]}]}, "not a number"),
+        ({"month_usd": "NaN"}, "non-finite spend"),
+    ],
+)
+def test_budget_refusal_fails_closed_when_the_budget_is_unknowable(
+    read: dict[str, Any], why: str
+) -> None:
+    from dataclasses import replace
+    from decimal import Decimal
+
+    base = _read()
+    over = {k: (Decimal(v) if k.endswith("_usd") else v) for k, v in read.items()}
+    got = _refusal(read=replace(base, **over))
+    assert got is not None and why in got
 
 
-def test_the_default_guard_refuses_when_the_project_row_cannot_be_read(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_budget_refusal_counts_this_calls_worst_case_exactly() -> None:
+    # At the cap, or past it with this call's worst case: refused.
+    assert "tenant budget reached" in str(_refusal(read=_read("10")))
+    assert "tenant budget reached" in str(_refusal(read=_read("9.99"), amount_usd=0.015))
+    # Exactly fitting is allowed; double precision would have refused this.
+    exact = _read("0.10", monthly_budget_usd="0.80")
+    assert _refusal(read=exact, amount_usd=0.70) is None
+    assert _refusal(read=exact, amount_usd=0.7000001) is not None  # rounded up, not down
+    # The sandbox cap counts all time.
+    assert "sandbox lifetime cap" in str(_refusal(read=_read("1", "19.995"), amount_usd=0.01))
+
+
+def _at_cap_cascade(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, FakeLLM, Any]:
+    """A real cascade with the real default guard, its database read faked at
+    $9.99 of a $10 month."""
+    from decimal import Decimal
+
+    from minions import cost
+
+    monkeypatch.setattr(
+        llm_failover,
+        "read_budget",
+        lambda tenant, project, now: llm_failover.BudgetRead(
+            manifests=[{"monthly_budget_usd": 10}],
+            month_usd=Decimal("9.99"),
+            lifetime_usd=Decimal("9.99"),
+        ),  # fmt: skip
+    )
+    token = cost._attribution.set(
+        {"project": "go-tally", "decision_id": "d", "role": "engineer", "tenant_id": _T}
+    )
+    fallback = FakeLLM("paid", max_tokens=1000)
+    llm, _ = _cascade(
+        _step("anthropic", FakeLLM(StatusError(529, "Overloaded"))),
+        _step("openrouter", fallback, out_per_m=15.0),
+        budget_guard=llm_failover.tenant_budget_guard,
+    )
+    return llm, fallback, token
+
+
+def test_a_single_call_cannot_pass_the_remaining_cap_sync_or_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from minions import cost
+
+    llm, fallback, token = _at_cap_cascade(monkeypatch)
+    try:
+        with pytest.raises(LLMProvidersExhaustedError, match="tenant budget reached"):
+            llm.call("hi")
+        with pytest.raises(LLMProvidersExhaustedError, match="tenant budget reached"):
+            asyncio.run(llm.acall("hi"))
+    finally:
+        cost._attribution.reset(token)
+    assert fallback.calls == 0
+
+
+def test_the_default_guard_refuses_when_the_budget_cannot_be_read(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     from minions import cost
 
     def boom() -> Any:
         raise RuntimeError("db down")
 
-    monkeypatch.setattr("minions.db.connection.connect", boom)
+    monkeypatch.setattr("minions.db.connection.connect", lambda **_kw: boom())
     token = cost._attribution.set(
         {"project": "go-tally", "decision_id": "d", "role": "engineer", "tenant_id": _T}
     )
     try:
         with pytest.raises(FallbackBudgetError, match="unreadable"):
-            llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))
+            llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()), 0.01)
     finally:
         cost._attribution.reset(token)
 
 
-def test_the_default_guard_refuses_an_unattributed_call_in_a_tenant_scope() -> None:
+def test_the_default_guard_refuses_unattributed_calls_in_a_tenant_scope_or_run() -> None:
     from minions.db.connection import tenant_scope
 
     with tenant_scope(_T), pytest.raises(FallbackBudgetError, match="unattributed"):
-        llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))
-    llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))  # founder: allowed
+        llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()), 0.01)
+    with pytest.raises(FallbackBudgetError, match="no attribution"):
+        llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()), 0.01)
+
+
+def test_the_budget_read_is_one_statement() -> None:
+    sql = llm_failover.budget_read_sql()
+    assert sql.count("SELECT") >= 3 and sql.strip().startswith("WITH")
+    assert "to_regclass" not in sql  # a missing table is an error, never zero
