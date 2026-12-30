@@ -661,6 +661,7 @@ def _close_retro(
             retro,
             learning=make_agent_learning_store(data / "agent_learning.json"),
             lessons=make_lesson_store(),
+            retros=make_retro_store(),
             now=_dt.now(UTC),
         ).code()
 

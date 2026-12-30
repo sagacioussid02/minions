@@ -73,6 +73,7 @@ from minions.launch.onboard import (
     MISSING_BRIEF_REASON,
     has_saved_brief,
 )
+from minions.lessons.producer import PRODUCE_FOR
 from minions.models.manifest import Manifest
 from minions.settings.model import CADENCE_MIN_HOURS
 from minions.sprint_delivery.policy import reliable_sprint_delivery_enabled
@@ -121,7 +122,7 @@ RETRO_MISSING_MAX = 6
 #: bound is owed a daily visit for this long after it was written, past the
 #: addenda window too. After it, the unproduced lessons are never presented
 #: (the producer is the only way in) and the retro owes nothing more.
-LESSONS_PRODUCE_FOR = timedelta(days=30)
+LESSONS_PRODUCE_FOR = PRODUCE_FOR  # one window, the producer's own (#815 r3)
 SCHEDULER_SOURCE = "scheduler"
 DEFAULT_CADENCE_HOURS = 168
 # Planning is work, not a ritual: its recurrence follows the manifest
@@ -1236,7 +1237,7 @@ def _retro_owed_keys(
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT tenant_id, project_id, project, decision_id, status, written_at, "
-                "owner_answer_revision, id, jsonb_array_length(lessons) FROM knowledge_retros "
+                "owner_answer_revision, id, lessons FROM knowledge_retros "
                 "WHERE status IN ('pending', 'written')"
             )
             saved = [
@@ -1316,32 +1317,38 @@ def _lessons_owed(saved: Sequence[tuple[Any, ...]], now: datetime) -> set[str]:
     tenant-scoped, so each tenant's are read in its own scope. A tenant whose
     bindings can't be read owes nothing (the scheduler never breaks)."""
     from minions.db.connection import connect, tenant_scope
+    from minions.lessons.provenance import candidate_item
 
-    by_tenant: dict[str, dict[str, tuple[str, int]]] = {}
+    by_tenant: dict[str, dict[str, tuple[str, set[str]]]] = {}
     for r in saved:
-        status, written_at, retro_id, n = r[4], r[5], r[7], r[8]
-        if status != "written" or written_at is None or not n:
+        status, written_at, retro_id, lessons = r[4], r[5], r[7], r[8]
+        if status != "written" or written_at is None:
             continue
         if now - written_at > LESSONS_PRODUCE_FOR:
             continue
+        expected = {candidate_item(c) for c in (lessons or []) if isinstance(c, dict)}
+        expected.discard("")
         tid = _uuid_text(r[0])
-        if tid:
-            by_tenant.setdefault(tid, {})[str(retro_id)] = (str(r[3]), int(n))
+        if tid and expected:
+            by_tenant.setdefault(tid, {})[str(retro_id)] = (str(r[3]), expected)
     owed: set[str] = set()
     for tid, retros in by_tenant.items():
         try:
             with tenant_scope(tid), connect() as conn, conn.cursor() as cur:
                 cur.execute(
-                    "SELECT source_ref::text, count(*) FROM lesson_bindings "
-                    "WHERE tenant_id = %s AND source_kind = 'retro' AND source_ref::text = ANY(%s) "
-                    "GROUP BY source_ref",
+                    "SELECT source_ref::text, source_item FROM lesson_bindings "
+                    "WHERE tenant_id = %s AND source_kind = 'retro' AND source_ref::text = ANY(%s)",
                     (tid, list(retros)),
                 )
-                bound = {str(k): int(v) for k, v in cur.fetchall()}
+                bound: dict[str, set[str]] = {}
+                for ref, item in cur.fetchall():
+                    bound.setdefault(str(ref), set()).add(str(item))
         except Exception:  # noqa: BLE001 - unreadable bindings owe nothing
             continue
-        for retro_id, (did, n) in retros.items():
-            if bound.get(retro_id, 0) < n:
+        # #815 r3 (Dot): owed until every expected candidate is bound, by
+        # identity; two bindings of one candidate never stand in for another.
+        for retro_id, (did, expected) in retros.items():
+            if not expected <= bound.get(retro_id, set()):
                 owed.add(did)
     return owed
 

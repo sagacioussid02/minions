@@ -36,17 +36,23 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
-from uuid import NAMESPACE_URL, UUID, uuid5
+from datetime import datetime, timedelta
+from uuid import UUID
 
 from minions.db.connection import active_tenant
 from minions.learning.store_factory import AgentLearningStoreLike
-from minions.lessons.provenance import RETRO_SOURCE, retro_source_id
+from minions.lessons.provenance import RETRO_SOURCE, lesson_uuid, retro_source_id
 from minions.lessons.store import LessonStoreLike
 from minions.models.learning import AgentLearningRecord, LearningConfidence, LearningKind
 from minions.retro.model import LessonCandidate, Retro
+from minions.retro.store import RetroStoreLike
 
 logger = logging.getLogger(__name__)
+
+#: A written retro's lessons are produced for this long after it was written,
+#: then never (#815 r3): the scheduler stops owing them, and a direct or
+#: late close-path visit is refused here too, with its own disposition.
+PRODUCE_FOR = timedelta(days=30)
 
 #: A retro lesson is about how the crew works.
 KIND: LearningKind = "process"
@@ -59,10 +65,7 @@ def _seat(seat: str) -> str:
 
 def lesson_id(retro: Retro, candidate: LessonCandidate) -> UUID:
     """The one id a candidate's lesson ever has."""
-    return uuid5(
-        NAMESPACE_URL,
-        "minions:lesson:" + retro_source_id(retro.id, candidate.seat, candidate.cause),
-    )
+    return lesson_uuid(retro_source_id(retro.id, candidate.seat, candidate.cause))
 
 
 def record_for(retro: Retro, candidate: LessonCandidate) -> AgentLearningRecord:
@@ -109,9 +112,13 @@ class ProduceReport:
     already_bound: int = 0
     conflicts: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    #: Past ``PRODUCE_FOR``: nothing written, and none is owed any more.
+    expired: bool = False
 
     def code(self) -> str:
         """A short outcome code for the close visit report."""
+        if self.expired:
+            return "lessons:expired"
         parts = [f"lessons:{self.written}w/{self.bound}b"]
         if self.conflicts:
             parts.append(f"{len(self.conflicts)}conflict")
@@ -125,9 +132,11 @@ def produce(
     *,
     learning: AgentLearningStoreLike,
     lessons: LessonStoreLike,
+    retros: RetroStoreLike,
     now: datetime,
 ) -> ProduceReport:
-    """Record and bind every lesson candidate of ``retro``. Never raises."""
+    """Record and bind every lesson candidate of the persisted retro that
+    ``retro`` names. Never raises."""
     report = ProduceReport()
     try:
         if retro.status != "written" or retro.written_at is None:
@@ -137,6 +146,22 @@ def produce(
             # #815 r2 (Dot): the trusted scope is the caller's; a retro object
             # never opens one for itself.
             report.failed.append("scope")
+            return report
+        # #815 r3 (Dot): the candidates come only from the retro as stored,
+        # read here; a supplied copy that differs (stale, or someone else's)
+        # writes nothing, before any record is written.
+        stored = retros.get(retro.id)
+        if stored is None:
+            report.failed.append("retro_unreadable")
+            return report
+        if stored.model_dump(mode="json") != retro.model_dump(mode="json"):
+            report.failed.append("retro_mismatch")
+            return report
+        retro = stored
+        if retro.written_at is None or now - retro.written_at > PRODUCE_FOR:
+            # #815 r3 (Dot): past its window, on every path, not only the
+            # scheduler's query.
+            report.expired = True
             return report
         for c in retro.lessons:
             ref = f"{_seat(c.seat)}:{c.cause}"
@@ -164,4 +189,12 @@ def produce(
     return report
 
 
-__all__ = ["CONFIDENCE", "KIND", "ProduceReport", "lesson_id", "produce", "record_for"]
+__all__ = [
+    "CONFIDENCE",
+    "KIND",
+    "PRODUCE_FOR",
+    "ProduceReport",
+    "lesson_id",
+    "produce",
+    "record_for",
+]

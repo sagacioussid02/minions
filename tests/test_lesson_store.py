@@ -21,12 +21,12 @@ from minions.lessons.provenance import (
     close_pin,
     closes_from,
     decays_trusted,
+    lesson_uuid,
     retro_source_id,
     verify_binding,
 )
 from minions.lessons.state import LessonEvent, LessonScope, UnboundLessonError, status
 from minions.lessons.store import (
-    BindingConflictError,
     InvalidHistoryError,
     LessonStore,
     LessonTenantScopeError,
@@ -76,6 +76,8 @@ def lesson(r: Retro, **kw: object) -> AgentLearningRecord:
         "created_at": T0 + timedelta(days=7),
     }  # fmt: skip
     base.update(kw)
+    # #815 r3: a candidate's lesson has one deterministic id.
+    base.setdefault("id", lesson_uuid(str(base["source_id"])))
     return AgentLearningRecord.model_validate(base)
 
 
@@ -371,7 +373,9 @@ def test_json_bind_is_idempotent_and_never_rebinds(store) -> None:  # type: igno
                 "fact": "Other.",
             }
         )
-        with pytest.raises(BindingConflictError):
+        # #815 r3: refused before the store looks, since the id is not the
+        # other candidate's deterministic id.
+        with pytest.raises(UntrustedSourceError, match="deterministic id"):
             s.bind(moved, bound_at=BOUND)
         # A legacy name-only lesson has no binding and no scope.
         legacy = lesson(r, source_type="engineer_run", source_id="run-1")

@@ -20,7 +20,6 @@ from minions.db.connection import tenant_scope
 from minions.lessons.provenance import UntrustedSourceError, retro_source_id
 from minions.lessons.state import UnboundLessonError
 from minions.lessons.store import (
-    BindingConflictError,
     LessonTenantScopeError,
     NotAdmissibleError,
 )
@@ -107,7 +106,8 @@ def test_native_bind_from_the_stored_retro_events_and_closes(pg) -> None:  # typ
     moved = rec.model_copy(
         update={"source_id": retro_source_id(r2.id, "engineer", "preflight:test"), "fact": "X."}
     )
-    with tenant_scope(T), pytest.raises(BindingConflictError):
+    # #815 r3: refused before the store looks (not that candidate's id).
+    with tenant_scope(T), pytest.raises(UntrustedSourceError, match="deterministic id"):
         store.bind(moved, bound_at=BOUND)
 
 

@@ -25,12 +25,13 @@ from minions.retro.store_postgres import PostgresRetroStore
 from minions.scheduled.scheduler import _lessons_owed
 from tests.test_lesson_producer import NOW
 from tests.test_lesson_producer import SECOND as _SECOND
-from tests.test_lesson_store import CANDIDATE, T, retro
+from tests.test_lesson_store import CANDIDATE, OTHER_T, T, retro
 
 # The live retro builder writes canonical seats ("engineer"); 0074's binding
 # guard compares the stored seat as written, so the native fixture does too.
 SECOND = _SECOND.model_copy(update={"seat": "engineer"})
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
+FOUNDER = "22042ccc-806e-4a95-97d8-cc3339d23023"
 MIGRATIONS = [
     next(Path("src/minions/db/migrations").glob(f"{n}_*.sql")) for n in ("0069", "0071", "0074")
 ]
@@ -65,6 +66,22 @@ def pg(monkeypatch):  # type: ignore[no-untyped-def]
             monkeypatch.delenv("MINIONS_DB_APP_ROLE", raising=False)
             learning = PostgresAgentLearningStore()
             learning._ensure_table()
+            # #815 r3 (Dot): the production shape of agent_learning, read from
+            # production's catalog: a tenant column that defaults to the
+            # scope, and forced row-level security on it.
+            conn.execute(
+                "ALTER TABLE agent_learning ADD COLUMN IF NOT EXISTS tenant_id uuid DEFAULT "
+                "COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, "
+                f"'{FOUNDER}'::uuid)"
+            )
+            conn.execute("ALTER TABLE agent_learning ENABLE ROW LEVEL SECURITY")
+            conn.execute("ALTER TABLE agent_learning FORCE ROW LEVEL SECURITY")
+            conn.execute(
+                "CREATE POLICY tenant_isolation ON agent_learning USING (tenant_id = COALESCE("
+                "NULLIF(current_setting('app.tenant_id', true), '')::uuid, tenant_id)) "
+                "WITH CHECK (tenant_id = COALESCE("
+                "NULLIF(current_setting('app.tenant_id', true), '')::uuid, tenant_id))"
+            )
             yield conn, learning, PostgresLessonStore(), PostgresRetroStore()
         finally:
             conn.execute(f"DROP SCHEMA {schema} CASCADE")
@@ -80,7 +97,7 @@ def test_native_retro_lessons_stay_out_of_legacy_reads_before_the_limit(pg) -> N
     )  # fmt: skip
     learning.save(legacy)
     with tenant_scope(T):
-        rep = produce(r, learning=learning, lessons=lessons, now=NOW)
+        rep = produce(r, learning=learning, lessons=lessons, retros=retros, now=NOW)
     assert (rep.written, rep.bound, rep.failed) == (2, 2, [])
     got = learning.list_relevant(project="go-tally", limit=1, include_global=False)
     assert [x.fact for x in got] == [legacy.fact]
@@ -89,7 +106,9 @@ def test_native_retro_lessons_stay_out_of_legacy_reads_before_the_limit(pg) -> N
     assert learning.get(lesson_id(r, CANDIDATE)) is not None
     # Without the close's scope nothing is written.
     r2 = retros.write(retro(decision="d-2", lessons=[CANDIDATE]))
-    assert produce(r2, learning=learning, lessons=lessons, now=NOW).failed == ["scope"]
+    assert produce(r2, learning=learning, lessons=lessons, retros=retros, now=NOW).failed == [
+        "scope"
+    ]
     assert learning.get(lesson_id(r2, CANDIDATE)) is None
 
 
@@ -109,7 +128,7 @@ def test_native_the_scheduler_sees_which_retros_still_owe_lessons(pg) -> None:  
     done = retros.write(retro(decision="d-done", lessons=[CANDIDATE, SECOND]))
     owing = retros.write(retro(decision="d-owing", lessons=[CANDIDATE, SECOND]))
     with tenant_scope(T):
-        produce(done, learning=learning, lessons=lessons, now=NOW)
+        produce(done, learning=learning, lessons=lessons, retros=retros, now=NOW)
         # Only one of the owing retro's two lessons is bound.
         rec = record_for(owing, CANDIDATE)
         learning.save_if_absent(rec)
@@ -117,9 +136,46 @@ def test_native_the_scheduler_sees_which_retros_still_owe_lessons(pg) -> None:  
 
     def row(r):  # type: ignore[no-untyped-def]
         return (r.tenant_id, r.project_id, r.project, r.decision_id, "written", r.written_at,
-                None, r.id, len(r.lessons))  # fmt: skip
+                None, r.id, [c.model_dump(mode="json") for c in r.lessons])  # fmt: skip
 
     now = NOW + timedelta(days=20)
     assert _lessons_owed([row(done), row(owing)], now) == {"d-owing"}
     # Past LESSONS_PRODUCE_FOR, nothing is owed.
     assert _lessons_owed([row(owing)], NOW + timedelta(days=60)) == set()
+
+
+def test_native_rows_carry_the_scope_tenant_and_rls_hides_another(pg) -> None:  # type: ignore[no-untyped-def]
+    conn, learning, lessons, retros = pg
+    r = retros.write(retro(lessons=[CANDIDATE]))
+    with tenant_scope(T):
+        rep = produce(r, learning=learning, lessons=lessons, retros=retros, now=NOW)
+    assert (rep.written, rep.bound) == (1, 1)
+    rid = str(record_for(r, CANDIDATE).id)
+    tenant = conn.execute(
+        "SELECT tenant_id::text FROM agent_learning WHERE id = %s", (rid,)
+    ).fetchone()
+    assert tenant == (T,)
+    with tenant_scope(OTHER_T):
+        assert learning.get(rid) is None  # RLS: another tenant never reads it
+
+
+def test_native_racing_inserts_write_once(pg) -> None:  # type: ignore[no-untyped-def]
+    import threading
+
+    _, learning, _, retros = pg
+    r = retros.write(retro())
+    want = record_for(r, CANDIDATE)
+    wrote: list[bool] = []
+    barrier = threading.Barrier(4)
+
+    def go() -> None:
+        barrier.wait()
+        with tenant_scope(T):
+            wrote.append(learning.save_if_absent(want)[1])
+
+    threads = [threading.Thread(target=go) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(wrote) == [False, False, False, True]

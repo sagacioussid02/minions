@@ -13,14 +13,15 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from minions.db.connection import tenant_scope
 from minions.learning.sprint_close import RETRO_LESSON_SOURCE, learning_rows_for_project
 from minions.learning.store import AgentLearningStore
-from minions.lessons.producer import lesson_id, produce, record_for
-from minions.lessons.provenance import RETRO_SOURCE
+from minions.lessons.producer import PRODUCE_FOR, lesson_id, produce, record_for
+from minions.lessons.provenance import RETRO_SOURCE, UntrustedSourceError
 from minions.lessons.store import LessonStore
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import LessonCandidate, Retro
@@ -49,7 +50,7 @@ def world(tmp_path: Path) -> tuple[Retro, AgentLearningStore, LessonStore]:
 def run(r: Retro, learning: Any, lessons: Any, now: Any = NOW):  # type: ignore[no-untyped-def]
     """Produce as the close hook does: inside the close's own tenant scope."""
     with tenant_scope(T):
-        return produce(r, learning=learning, lessons=lessons, now=now)
+        return produce(r, learning=learning, lessons=lessons, retros=lessons.retros, now=now)
 
 
 def test_each_candidate_becomes_one_bound_lesson(world) -> None:  # type: ignore[no-untyped-def]
@@ -106,6 +107,7 @@ def test_a_pending_retro_produces_nothing(tmp_path: Path) -> None:
         retro(status="pending"),
         learning=AgentLearningStore(tmp_path / "l.json"),
         lessons=LessonStore(tmp_path / "s.json", retros),
+        retros=retros,
         now=NOW,
     )
     assert rep.written == rep.bound == 0 and not rep.failed
@@ -131,12 +133,15 @@ def test_another_tenants_retro_is_bound_only_in_its_own_scope(tmp_path: Path) ->
     lessons = LessonStore(tmp_path / "s.json", retros)
     # #815 r2 (Dot): another tenant's scope, or none, writes and binds nothing:
     # the retro object never opens a scope for itself.
-    for rep in (run(r, learning, lessons), produce(r, learning=learning, lessons=lessons, now=NOW)):
+    for rep in (
+        run(r, learning, lessons),
+        produce(r, learning=learning, lessons=lessons, retros=lessons.retros, now=NOW),
+    ):
         assert rep.failed == ["scope"] and rep.written == rep.bound == 0
     assert learning.get(lesson_id(r, CANDIDATE)) is None
     # Its own scope binds it.
     with tenant_scope(OTHER_T):
-        rep = produce(r, learning=learning, lessons=lessons, now=NOW)
+        rep = produce(r, learning=learning, lessons=lessons, retros=lessons.retros, now=NOW)
         assert rep.bound == 1
         assert lessons.binding(OTHER_T, str(lesson_id(r, CANDIDATE))) is not None
 
@@ -293,3 +298,62 @@ def test_unproduced_lessons_are_retried_daily_past_the_addenda_window_then_stop(
     # Bounded: after LESSONS_PRODUCE_FOR it owes nothing more.
     end = written + LESSONS_PRODUCE_FOR + timedelta(days=1)
     assert retro_due_keys(rows, {}, jobs, end, lessons_owed=[d]) == set()
+
+
+# ---- #815 r3 (Dot) -------------------------------------------------------------
+
+
+def test_815_r3_a_stale_supplied_retro_writes_nothing(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, lessons = world
+    stale = r.model_copy(
+        update={"lessons": [CANDIDATE.model_copy(update={"text": "Skip preflight."}), SECOND]}
+    )
+    rep = run(stale, learning, lessons)
+    assert rep.failed == ["retro_mismatch"] and rep.written == 0
+    with tenant_scope(T):
+        assert learning.get(lesson_id(r, CANDIDATE)) is None
+    # The real retro still produces normally afterwards.
+    assert run(r, learning, lessons).bound == 2
+
+
+def test_815_r3_an_unstored_retro_writes_nothing(tmp_path: Path) -> None:
+    retros = RetroStore(tmp_path / "r.json")
+    learning = AgentLearningStore(tmp_path / "l.json")
+    rep = run(retro(lessons=[CANDIDATE]), learning, LessonStore(tmp_path / "s.json", retros))
+    assert rep.failed == ["retro_unreadable"] and rep.written == 0
+
+
+def test_815_r3_past_its_window_nothing_is_produced(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, lessons = world
+    assert r.written_at is not None
+    rep = run(r, learning, lessons, r.written_at + PRODUCE_FOR + timedelta(minutes=1))
+    assert rep.expired and rep.code() == "lessons:expired" and rep.written == 0
+
+
+def test_815_r3_one_candidate_binds_one_lesson_id(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, lessons = world
+    run(r, learning, lessons)
+    twin = record_for(r, CANDIDATE).model_copy(update={"id": uuid4()})
+    with tenant_scope(T), pytest.raises(UntrustedSourceError, match="deterministic id"):
+        lessons.bind(twin, bound_at=NOW)
+
+
+def test_815_r3_json_racing_inserts_write_once(tmp_path: Path) -> None:
+    import threading
+
+    learning = AgentLearningStore(tmp_path / "l.json")
+    retros = RetroStore(tmp_path / "r.json")
+    want = record_for(retros.write(retro()), CANDIDATE)
+    wrote: list[bool] = []
+    barrier = threading.Barrier(6)
+
+    def go() -> None:
+        barrier.wait()
+        wrote.append(learning.save_if_absent(want)[1])
+
+    threads = [threading.Thread(target=go) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(wrote) == [False] * 5 + [True]

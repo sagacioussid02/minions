@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,10 +43,24 @@ class AgentLearningStore:
         tmp.write_text(json.dumps(data, indent=2, default=str))
         tmp.replace(self.path)
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """An exclusive lock around a read-modify-write of the file, taken by
+        every writer here, so ``save_if_absent`` is one step against any
+        other writer of this store (#815 r3)."""
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
     def save(self, record: AgentLearningRecord) -> AgentLearningRecord:
-        data = self._load()
-        data["records"][str(record.id)] = record.model_dump(mode="json")
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            data["records"][str(record.id)] = record.model_dump(mode="json")
+            self._save(data)
         return record
 
     def update(self, record: AgentLearningRecord) -> AgentLearningRecord:
@@ -52,12 +69,13 @@ class AgentLearningStore:
     def save_if_absent(self, record: AgentLearningRecord) -> tuple[AgentLearningRecord, bool]:
         """Write ``record`` only if no record has its id. Returns what is
         stored under that id and whether this call wrote it. Never overwrites."""
-        data = self._load()
-        raw = data["records"].get(str(record.id))
-        if raw is not None:
-            return AgentLearningRecord.model_validate(raw), False
-        data["records"][str(record.id)] = record.model_dump(mode="json")
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            raw = data["records"].get(str(record.id))
+            if raw is not None:
+                return AgentLearningRecord.model_validate(raw), False
+            data["records"][str(record.id)] = record.model_dump(mode="json")
+            self._save(data)
         return record, True
 
     def get(self, record_id: UUID | str) -> AgentLearningRecord | None:

@@ -44,7 +44,7 @@ import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -220,6 +220,26 @@ def _fact(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
+def candidate_item(candidate: object) -> str:
+    """A candidate's binding item (``seat:cause``, the seat normalized as a
+    binding stores it), from the candidate or its stored JSON; "" when it
+    names neither (#815 r3: the scheduler's expected set)."""
+    if isinstance(candidate, dict):
+        seat, cause = candidate.get("seat"), candidate.get("cause")
+    else:
+        seat, cause = getattr(candidate, "seat", None), getattr(candidate, "cause", None)
+    if not isinstance(seat, str) or not isinstance(cause, str) or not seat.strip() or not cause:
+        return ""
+    return f"{_seat(seat)}:{cause}"
+
+
+def lesson_uuid(source_id: str) -> UUID:
+    """The one learning-record id a retro candidate's lesson ever has, from
+    its retro source id (#815 r3): two records can never both be bound to
+    the same candidate."""
+    return uuid5(NAMESPACE_URL, "minions:lesson:" + source_id)
+
+
 def bind_from_retro(
     record: AgentLearningRecord, retro: Retro, *, bound_at: datetime
 ) -> TrustedBinding:
@@ -229,6 +249,10 @@ def bind_from_retro(
     if record.source_type.strip() != RETRO_SOURCE:
         raise UntrustedSourceError("only a lesson recorded from a retro has a trusted source yet")
     retro_id, seat, cause = parse_retro_source_id(record.source_id)
+    if str(record.id) != str(lesson_uuid(record.source_id)):
+        # #815 r3 (Dot): one candidate, one lesson id, so a second record
+        # under another id can never be bound to the same candidate.
+        raise UntrustedSourceError("the lesson's id is not its candidate's deterministic id")
     if retro.id != retro.scope.retro_id or _uuid(retro.id) != retro_id:
         raise UntrustedSourceError("the lesson names another retro")
     if retro.status != "written" or retro.written_at is None:
