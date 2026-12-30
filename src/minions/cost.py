@@ -219,6 +219,13 @@ class CostEntry:
     kind: str = "final"
     supersedes: str | None = None
     corrects: str | None = None
+    # #166 settlement: the budget hold this row belongs to, and whether its
+    # lineage can be trusted. Both are stamps the writer settles when the
+    # row is written (budget_holds.lineage); a caller's values are ignored.
+    # The ledger is then the one exact record of which spend each hold
+    # consumed (budget_holds.committed).
+    hold_id: str | None = None
+    lineage: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -242,6 +249,8 @@ class CostEntry:
             **({"kind": self.kind} if self.kind != "final" else {}),
             **({"supersedes": self.supersedes} if self.supersedes else {}),
             **({"corrects": self.corrects} if self.corrects else {}),
+            **({"hold_id": self.hold_id} if self.hold_id else {}),
+            **({"lineage": self.lineage} if self.lineage else {}),
         }
 
 
@@ -259,6 +268,9 @@ def _with_current_run(entry: CostEntry) -> CostEntry:
 
 def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
     entry = _with_current_run(entry)
+    # An id the caller supplied is checked for a duplicate; one assigned
+    # here is fresh and needs no check (budget_holds.lineage).
+    fresh_id = entry.entry_id is None
     if entry.entry_id is None:
         from uuid import uuid4
 
@@ -271,16 +283,87 @@ def append_entry(entry: CostEntry, *, path: Path | None = None) -> None:
     held = active_hold_store()
     if held is not None and path is None:
         hold_id, store = held
-        store.record_spend(hold_id, entry, now=datetime.now(tz=UTC))
+        store.record_spend(hold_id, entry, now=datetime.now(tz=UTC), fresh_id=fresh_id)
         return
     # Explicit path overrides everything → JSONL mode.
     if path is None and _use_postgres():
-        _pg_append(entry)
+        _pg_append(entry, fresh_id=fresh_id)
         return
-    p = path or get_log_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a") as f:
-        f.write(json.dumps(entry.to_dict()) + "\n")
+    json_write(path or get_log_path(), entry, requested=None, fresh_id=fresh_id)
+
+
+def json_write(
+    p: Path, entry: CostEntry, *, requested: Any, fresh_id: bool = False
+) -> CostEntry | None:
+    """Write one cost row to the JSON ledger at ``p``, its hold and lineage
+    settled by the one rule (``budget_holds.lineage``). Returns the row
+    written, or None for an identical replay. ``requested`` is the live hold
+    the row is written under, from the hold store only."""
+    from minions.budget_holds import lineage
+
+    with lineage.JSON_LOCK:
+        ref = lineage.parent_ref(entry)
+        rows = read_log(p) if (not fresh_id or entry.supersedes or entry.corrects) else []
+        tenant = canonical_tenant(entry.tenant_id)
+
+        def mine(e: CostEntry, eid: str | None) -> bool:
+            return bool(eid) and e.entry_id == eid and canonical_tenant(e.tenant_id) == tenant
+
+        out = lineage.resolve(
+            entry,
+            requested=requested,
+            same_id=[] if fresh_id else [e for e in rows if mine(e, entry.entry_id)],
+            parents=[e for e in rows if mine(e, ref)],
+        )
+        if out.row is None:
+            return None
+        if out.collision:
+            logger.warning("cost entry %s collides; recorded as ambiguous", entry.entry_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a") as f:
+            f.write(json.dumps(out.row.to_dict()) + "\n")
+        return out.row
+
+
+def canonical_tenant(tenant_id: object) -> str:
+    """One spelling of a tenant id (#796): a UUID in any form Postgres
+    accepts (upper case, no hyphens, braces) becomes its canonical string;
+    anything else is stripped and lower-cased; none is ""."""
+    if tenant_id is None:
+        return ""
+    raw = str(tenant_id).strip()
+    if not raw:
+        return ""
+    from uuid import UUID
+
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return raw.lower()
+
+
+def entry_from_dict(d: dict[str, Any]) -> CostEntry:
+    """A cost row from its JSON form (a ledger line or a Postgres payload)."""
+    return CostEntry(
+        timestamp=datetime.fromisoformat(d["timestamp"]),
+        project=d.get("project", ""),
+        decision_id=d.get("decision_id", ""),
+        role=d.get("role", ""),
+        model=d.get("model", ""),
+        input_tokens=int(d.get("input_tokens", 0)),
+        output_tokens=int(d.get("output_tokens", 0)),
+        cost_usd=float(d.get("cost_usd", 0.0)),
+        tenant_id=d.get("tenant_id") or None,
+        cache_read_tokens=int(d.get("cache_read_tokens", 0)),
+        cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
+        run_id=d.get("run_id") or None,
+        entry_id=d.get("entry_id") or None,
+        kind=str(d.get("kind") or "final"),
+        supersedes=d.get("supersedes") or None,
+        corrects=d.get("corrects") or None,
+        hold_id=d.get("hold_id") or None,
+        lineage=d.get("lineage") or None,
+    )
 
 
 def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[CostEntry]:
@@ -296,25 +379,10 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
             continue
         try:
             d = json.loads(line)
-            entry = CostEntry(
-                timestamp=datetime.fromisoformat(d["timestamp"]),
-                project=d.get("project", ""),
-                decision_id=d.get("decision_id", ""),
-                role=d.get("role", ""),
-                model=d.get("model", ""),
-                input_tokens=int(d.get("input_tokens", 0)),
-                output_tokens=int(d.get("output_tokens", 0)),
-                cost_usd=float(d.get("cost_usd", 0.0)),
-                tenant_id=d.get("tenant_id") or None,
-                cache_read_tokens=int(d.get("cache_read_tokens", 0)),
-                cache_creation_tokens=int(d.get("cache_creation_tokens", 0)),
-                run_id=d.get("run_id") or None,
-                entry_id=d.get("entry_id") or None,
-                kind=str(d.get("kind") or "final"),
-                supersedes=d.get("supersedes") or None,
-                corrects=d.get("corrects") or None,
-            )
-            if tenant_id is not None and entry.tenant_id != tenant_id:
+            entry = entry_from_dict(d)
+            if tenant_id is not None and canonical_tenant(entry.tenant_id) != canonical_tenant(
+                tenant_id
+            ):
                 continue
             out.append(entry)
         except (ValueError, KeyError):
@@ -322,19 +390,107 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
     return out
 
 
-def _pg_append(entry: CostEntry) -> None:
+def _pg_append(entry: CostEntry, *, fresh_id: bool = False) -> None:
     from minions.db.connection import connect
 
     with connect() as conn, conn.cursor() as cur:
-        pg_insert(cur, entry)
+        pg_insert(cur, entry, fresh_id=fresh_id)
 
 
-def pg_insert(cur: Any, entry: CostEntry) -> None:
-    """Insert one cost-log row through ``cur``, in the caller's transaction.
+def pg_insert(
+    cur: Any, entry: CostEntry, *, requested: Any = None, fresh_id: bool = False
+) -> CostEntry | None:
+    """Write one cost-log row through ``cur``, in the caller's transaction.
 
     The one place a cost row is written to Postgres; a budget hold's
     settlement (:mod:`minions.budget_holds`) calls it inside the same
-    transaction that raises the hold's consumed amount."""
+    transaction that raises the hold's consumed amount, with ``requested``
+    the live hold. The row's hold and lineage are settled by the one rule
+    (``budget_holds.lineage``) under transaction advisory locks on the
+    tenant's entry ids, so two writers of one id serialize. Returns the row
+    written, or None for an identical replay."""
+    from minions.budget_holds import lineage
+
+    # Lock and look up under the tenant the row will be stored with: the
+    # column's own default (the scoped tenant, else the founder's) when the
+    # entry names none, in its canonical spelling (#796).
+    entry = replace(entry, tenant_id=_stored_tenant(cur, entry.tenant_id))
+    for key in lineage.lock_keys(entry, fresh_id=fresh_id):
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+    ref = lineage.parent_ref(entry)
+
+    def recorded(eid: str | None) -> list[CostEntry]:
+        """The rows stored under ``eid`` in the tenant, read from the
+        authoritative columns, with the payload for what only it holds
+        (kind, references, stamps): a legacy row's payload can lack the
+        tenant the column defaulted to (Dot, #796 r3)."""
+        if not eid:
+            return []
+        cur.execute(
+            "SELECT payload, tenant_id::text, project, ts, cost_usd, model, role, "
+            "decision_id, in_tokens, out_tokens, run_id::text FROM cost_log "
+            "WHERE tenant_id IS NOT DISTINCT FROM %s::uuid "
+            "AND payload->>'entry_id' = %s ORDER BY id",
+            (entry.tenant_id, eid),
+        )
+        out: list[CostEntry] = []
+        for r in cur.fetchall():
+            if not isinstance(r[0], dict):
+                continue
+            base = entry_from_dict({"timestamp": r[3].isoformat(), **r[0]})
+            out.append(
+                replace(
+                    base,
+                    tenant_id=canonical_tenant(r[1]) or None,
+                    project=r[2] or "",
+                    timestamp=r[3],
+                    cost_usd=float(r[4]),
+                    model=r[5] or "",
+                    role=r[6] or "",
+                    decision_id=r[7] or "",
+                    input_tokens=int(r[8] or 0),
+                    output_tokens=int(r[9] or 0),
+                    run_id=r[10] or None,
+                )
+            )
+        return out
+
+    out = lineage.resolve(
+        entry,
+        requested=requested,
+        same_id=[] if fresh_id else recorded(entry.entry_id),
+        parents=recorded(ref),
+    )
+    if out.row is None:
+        return None
+    if out.collision:
+        logger.warning("cost entry %s collides; recorded as ambiguous", entry.entry_id)
+    _pg_insert_row(cur, out.row)
+    return out.row
+
+
+def _stored_tenant(cur: Any, tenant_id: str | None) -> str | None:
+    """The tenant a cost row is stored under: the entry's own, else what the
+    column's default gives in this session (the scoped tenant, else the
+    founder's), in canonical spelling; None only if the column has none."""
+    if tenant_id:
+        return canonical_tenant(tenant_id) or None
+    cur.execute(
+        "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d "
+        "JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+        "WHERE d.adrelid = 'cost_log'::regclass AND a.attname = 'tenant_id'"
+    )
+    row = cur.fetchone()
+    if not row or not row[0]:
+        return None
+    # The expression is the table's own column default, read from the catalog.
+    cur.execute(f"SELECT ({row[0]})::text")
+    got = cur.fetchone()
+    return canonical_tenant(got[0]) or None if got and got[0] else None
+
+
+def _pg_insert_row(cur: Any, entry: CostEntry) -> None:
+    """The INSERT itself, for a row already stamped by ``pg_insert``."""
     from minions.db.identity import writer_payload
 
     # PR 5 task 10: billing writes carry the writer stamp (migration 0055).
@@ -424,6 +580,8 @@ def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
             kind=str((row[9] or {}).get("kind") or "final"),
             supersedes=(row[9] or {}).get("supersedes") or None,
             corrects=(row[9] or {}).get("corrects") or None,
+            hold_id=(row[9] or {}).get("hold_id") or None,
+            lineage=(row[9] or {}).get("lineage") or None,
         )
         for row in rows
     ]
@@ -454,12 +612,24 @@ WEEK_BOUNDARY = "Monday 00:00 UTC"
 
 
 def effective_entries(entries: list[CostEntry]) -> list[CostEntry]:
-    """The entries that count toward any total (see the definition above)."""
-    superseded = {e.supersedes for e in entries if e.kind == "final" and e.supersedes}
+    """The entries that count toward any total (see the definition above).
+
+    Supersession is within a tenant, as in the SQL twin
+    (``budget_holds.committed.effective_cost_sql``): another tenant's final
+    naming the same entry id never drops this tenant's estimate (#796)."""
+
+    def tenant(e: CostEntry) -> str:
+        return canonical_tenant(e.tenant_id)
+
+    superseded = {(tenant(e), e.supersedes) for e in entries if e.kind == "final" and e.supersedes}
     return [
         e
         for e in entries
-        if not (e.kind == "estimate" and e.entry_id is not None and e.entry_id in superseded)
+        if not (
+            e.kind == "estimate"
+            and e.entry_id is not None
+            and (tenant(e), e.entry_id) in superseded
+        )
     ]
 
 

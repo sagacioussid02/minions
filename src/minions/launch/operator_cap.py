@@ -187,16 +187,21 @@ def read_day_totals(since: datetime) -> DayTotals:
         "AND COALESCE(p.manifest_json->>'name', p.project) = {t}.project "
         "AND p.manifest_json->>'launch_eligible' = 'true'"
     )
-    from minions.budget_holds.committed import LIVE_SQL, effective_cost_sql, held_sql
+    from minions.budget_holds.committed import (
+        LIVE_SQL,
+        admission_cost_sql,
+        admission_effective_sql,
+        held_sql,
+    )
 
     with unscoped(), connect() as conn, conn.cursor() as cur:
         # The one budget-check rule (budget_holds.committed): effective spend
         # (a superseded estimate never counts, as in budget.evaluate) plus
         # what launch projects' live budget holds keep.
         cur.execute(
-            "SELECT COALESCE(SUM(c.cost_usd), 0) FROM cost_log c "
+            f"SELECT COALESCE(SUM({admission_cost_sql('c')}), 0) FROM cost_log c "
             + launch_projects.format(t="c")
-            + f" WHERE c.ts >= %s AND {effective_cost_sql('c')}",
+            + f" WHERE c.ts >= %s AND {admission_effective_sql('c')}",
             (since,),
         )
         first = cur.fetchone()
