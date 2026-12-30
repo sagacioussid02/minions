@@ -860,12 +860,33 @@ export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
   const s = sql();
   try {
     const rows = (await s`
-      SELECT id::text AS id, project, operation, status, reason,
-             GREATEST(amount_usd - consumed_usd, 0)::float8 AS held_usd,
-             created_at
-      FROM budget_holds
-      WHERE tenant_id = ${tid}::uuid AND status IN ('open', 'unknown')
-      ORDER BY created_at
+      SELECT h.id::text AS id, h.project, h.operation, h.status, h.reason,
+             -- #166: what a hold consumed is the ledger rows it owns, settled
+             -- when each row was written (budget_holds.lineage), as a budget
+             -- check counts them: only a verified final takes its estimate
+             -- out, and only a verified row's negative cost gives headroom
+             -- back. The same rule as budget_holds.committed.held_sql, which
+             -- a native test runs against this query.
+             GREATEST(h.amount_usd - GREATEST(COALESCE((
+               SELECT SUM(CASE WHEN x.cost_usd < 0
+                                 AND x.payload->>'lineage' IS DISTINCT FROM 'verified'
+                               THEN 0 ELSE x.cost_usd END)
+               FROM cost_log x
+               WHERE x.tenant_id = h.tenant_id AND x.project = h.project
+                 AND x.payload->>'hold_id' = h.id::text
+                 AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous'
+                 AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate'
+                   AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous' AND EXISTS (
+                   SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM x.tenant_id
+                     AND f.project IS NOT DISTINCT FROM x.project
+                     AND f.payload->>'supersedes' = x.payload->>'entry_id'
+                     AND COALESCE(f.payload->>'kind', 'final') = 'final'
+                     AND f.payload->>'lineage' = 'verified'))
+             ), 0), 0), 0)::float8 AS held_usd,
+             h.created_at
+      FROM budget_holds h
+      WHERE h.tenant_id = ${tid}::uuid AND h.status IN ('open', 'unknown')
+      ORDER BY h.created_at
     `) as Array<Record<string, unknown>>;
     return {
       holds: rows.map((r) => ({

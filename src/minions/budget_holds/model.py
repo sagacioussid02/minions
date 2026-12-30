@@ -132,7 +132,12 @@ def matches(hold: Hold, tenant_id: str | None, project: str | None) -> bool:
     A row for another project of the same tenant does not consume it: it
     is still spend (the cost log records it as is), it just isn't this
     hold's."""
-    return str(tenant_id or "") == hold.tenant_id and (project or "") == hold.project
+    from minions.cost import canonical_tenant
+
+    return (
+        canonical_tenant(tenant_id) == canonical_tenant(hold.tenant_id)
+        and (project or "") == hold.project
+    )
 
 
 __all__ = [

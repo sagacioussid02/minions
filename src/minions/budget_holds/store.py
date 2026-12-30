@@ -22,9 +22,9 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from minions.budget_holds import model
-from minions.budget_holds.committed import committed_usd
+from minions.budget_holds.committed import committed_usd, with_allocations
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
-from minions.cost import CostEntry
+from minions.cost import CostEntry, canonical_tenant
 
 
 class HoldStoreLike(Protocol):
@@ -45,8 +45,14 @@ class HoldStoreLike(Protocol):
         window that starts at ``since``."""
         ...
 
-    def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
-        """Write the cost row and raise the hold's consumed amount in one write."""
+    def record_spend(
+        self, hold_id: str, entry: CostEntry, *, now: datetime, fresh_id: bool = False
+    ) -> None:
+        """Write the cost row and settle which hold owns it, in one write
+        (``budget_holds.lineage``). The same entry recorded again with the
+        same content writes nothing, whatever the hold's state; the same id
+        with other content, or a parentless row replayed under another hold,
+        is refused. ``fresh_id`` says the writer assigned the entry id."""
         ...
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold: ...
@@ -143,9 +149,9 @@ class HoldStore:
         with self._lock:
             holds = self._read()
             committed = committed_usd(
-                read_log(self._cost_path(), tenant_id=str(tenant_id)),
+                read_log(self._cost_path(), tenant_id=canonical_tenant(tenant_id)),
                 holds.values(),
-                tenant_id=str(tenant_id),
+                tenant_id=canonical_tenant(tenant_id),
                 project=project,
                 since=since,
             )
@@ -159,7 +165,7 @@ class HoldStore:
                 )
             hold = Hold(
                 id=str(uuid4()),
-                tenant_id=str(tenant_id),
+                tenant_id=canonical_tenant(tenant_id),
                 project=project,
                 operation=operation,
                 amount_usd=amount_usd,
@@ -171,17 +177,30 @@ class HoldStore:
             self._write(holds)
             return hold
 
-    def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
+    def record_spend(
+        self, hold_id: str, entry: CostEntry, *, now: datetime, fresh_id: bool = False
+    ) -> None:
+        from minions.cost import json_write
+
         with self._lock:
             holds = self._read()
-            p = self._cost_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("a") as f:
-                f.write(json.dumps(entry.to_dict()) + "\n")
             h = holds.get(hold_id)
-            if h is not None and model.matches(h, entry.tenant_id, entry.project):
+            # The one writer settles the row's owner and lineage, and replays
+            # (budget_holds.lineage).
+            written = json_write(self._cost_path(), entry, requested=h, fresh_id=fresh_id)
+            if h is not None and written is not None and written.hold_id == h.id:
+                # The gross amount observed, for display; headroom reads the
+                # ledger rows the hold owns.
                 holds[hold_id] = model.consume(h, entry.cost_usd, now=now)
                 self._write(holds)
+
+    def _exact(self, holds: list[Hold]) -> list[Hold]:
+        """The holds with their consumption read from the ledger."""
+        from minions.cost import read_log
+
+        if not holds:
+            return []
+        return with_allocations(holds, read_log(self._cost_path()))
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold:
         return self._change(hold_id, lambda h: model.settle(h, now=now))
@@ -193,19 +212,24 @@ class HoldStore:
         return self._change(hold_id, lambda h: model.release(h, reason, now=now))
 
     def get(self, hold_id: str) -> Hold | None:
-        return self._read().get(hold_id)
+        h = self._read().get(hold_id)
+        return None if h is None else self._exact([h])[0]
 
     def live(self, *, tenant_id: str | None = None, project: str | None = None) -> list[Hold]:
-        return sorted(
+        mine = sorted(
             (
                 h
                 for h in self._read().values()
                 if h.live
-                and (tenant_id is None or h.tenant_id == str(tenant_id))
+                and (
+                    tenant_id is None
+                    or canonical_tenant(h.tenant_id) == canonical_tenant(tenant_id)
+                )
                 and (project is None or h.project == project)
             ),
             key=lambda h: h.created_at,
         )
+        return self._exact(mine)
 
 
 __all__ = ["HoldStore", "HoldStoreLike"]
