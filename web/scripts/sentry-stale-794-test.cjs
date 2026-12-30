@@ -101,7 +101,9 @@ test("the Home tile does not call a stale-only project up", () => {
 
 // --- Rendering: the Sentry panel names the stale state and the age. ---
 
+const sentryTargets = load("components/sentry/SentryTargets.tsx", { "@/lib/sentry": sentry });
 const panel = load("components/sentry/SiteHealthPanel.tsx", {
+  "./SentryTargets": sentryTargets,
   "@/lib/sentry": sentry,
   "@tanstack/react-query": { useQuery: ({ initialData }) => ({ data: initialData }) },
 });
@@ -262,6 +264,7 @@ test("mixed fresh/stale plus an old failure: failure preserved, stale not verifi
 // --- Rendering under a failed refetch: the retained cache ages. ---
 
 const panelStaleCache = load("components/sentry/SiteHealthPanel.tsx", {
+  "./SentryTargets": sentryTargets,
   "@/lib/sentry": sentry,
   "@tanstack/react-query": {
     useQuery: ({ initialData }) => ({ data: initialData, isError: true }),
