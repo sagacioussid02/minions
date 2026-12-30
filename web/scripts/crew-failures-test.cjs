@@ -116,7 +116,7 @@ test("a failed role card renders the complete error", () => {
     "@/lib/project-color": { colorFor: () => "red" },
     "@/lib/recency": { vitalityFromAge: () => ({ filter: "", brightness: 1, level: "live", showPulse: false }) },
     "@/lib/pools": {},
-    "@/lib/lively-home": { agentHasActivity: () => false },
+    "@/lib/lively-home": { crewCounts: () => ({ total: 0, acted: 0, dormant: 0 }) },
     "@/lib/roster-capacity": load("lib/roster-capacity.ts"),
     "@/lib/vocabulary": load("lib/vocabulary.ts"),
     "@/lib/agent-work": load("lib/agent-work.ts"),

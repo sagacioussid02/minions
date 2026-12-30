@@ -5,8 +5,8 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import {
-  crewCounts,
   crewStripWindow,
+  dormantRevealCounts,
   groupPresenceByPerson,
   presenceLine,
   presenceStrip,
@@ -92,19 +92,21 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   // busiest one — the chips are people.
   const entries = useMemo(() => groupPresenceByPerson(presenceStrip(agents)), [agents]);
 
-  // The counts, though, are directory counts (#791): crewCounts over the
-  // raw rows is the one crew total every surface shares (Home strip,
-  // Roster, Floor bench), and the split files a person as crew when any
-  // of their rows has recorded work — the same definition the Roster's
-  // active/dormant split uses. The buttons below read these numbers, so
-  // "Show all N crew" and "+N" agree with the Roster's "acted of total"
-  // and "+dormant" instead of counting folded chips.
-  const counts = useMemo(() => crewCounts(agents), [agents]);
+  // The split files a person as crew when any of their rows has
+  // recorded work — the same definition the Roster's active/dormant
+  // split uses (#791). The buttons below count what they actually do,
+  // in the unit they act on (#797 HOLD): "Show all N crew" expands the
+  // chip window, so N is chips (people); "Show everyone" reveals the
+  // wholly-dormant people, so it labels the member rows behind the
+  // click AND the people/chips it reveals — the directory dormant
+  // total (crewCounts) counts dormant rows of acted people too, and
+  // those are already visible inside their person's crew chip.
   const [everyone, setEveryone] = useState(false);
   const { crew, others } = useMemo(
     () => splitCrewByRecordedWork(entries, agents),
     [entries, agents],
   );
+  const reveal = useMemo(() => dormantRevealCounts(entries, agents), [entries, agents]);
   const shown = everyone ? entries : crew;
 
   // Two-row window: collapsed on every fresh load. perRow is measured
@@ -188,7 +190,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
           aria-expanded={expanded}
           className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
         >
-          {expanded ? "Show less" : `Show all ${everyone ? counts.total : counts.acted} crew`}
+          {expanded ? "Show less" : `Show all ${shown.length} crew`}
         </button>
       )}
       {others.length > 0 && (
@@ -198,7 +200,9 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
           aria-expanded={everyone}
           className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
         >
-          {everyone ? "Show just my crew" : `Show everyone (+${counts.dormant})`}
+          {everyone
+            ? "Show just my crew"
+            : `Show everyone (+${reveal.memberRows} member row${reveal.memberRows === 1 ? "" : "s"} · ${reveal.people} ${reveal.people === 1 ? "person" : "people"})`}
         </button>
       )}
     </section>

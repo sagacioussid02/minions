@@ -7,12 +7,13 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
-import { agentHasActivity } from "@/lib/lively-home";
+import { crewCounts } from "@/lib/lively-home";
 import {
   AUDIT_ROLES,
   DELIVERY_POOL_ROLES,
   EXECUTIVE_ROLES,
   SPECIALIST_ROLES,
+  buildAllocationRecommendations,
   buildRosterCapacity,
   countSeats,
 } from "@/lib/roster-capacity";
@@ -184,7 +185,13 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildRosterCapacity(agents, agentHasActivity), [agents]);
+  // Two explicitly separate dimensions (#791 / #797 HOLD): the
+  // directory count (members, acted vs dormant by recorded work) comes
+  // from crewCounts, exactly as the Home strip and Roster render it;
+  // seat capacity below it counts SEATS by CURRENT assignment only —
+  // recorded history never makes a seat "assigned".
+  const directory = useMemo(() => crewCounts(agents), [agents]);
+  const capacity = useMemo(() => buildRosterCapacity(agents), [agents]);
   const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
   const recommendations = useMemo(
     () => buildAllocationRecommendations(agents, capacity),
@@ -237,6 +244,11 @@ export function Floor({
             )}
           </div>
         </div>
+        <p className="mb-3 text-xs text-[var(--text-muted)]">
+          Directory: {directory.total} member{directory.total === 1 ? "" : "s"} ·{" "}
+          {directory.acted} with recorded work · {directory.dormant} haven&apos;t acted yet.
+          Seat capacity below counts current assignment, not recorded work.
+        </p>
         <CapacitySummary capacity={capacity} />
         <PoolCapacitySummary capacity={poolCapacity} />
         <AllocationRecommendations items={recommendations} />
@@ -316,14 +328,14 @@ function CapacitySummary({
       {capacity.map((item) => (
         <div key={item.bucket} className="rounded-xl border border-[var(--line)] bg-white/70 p-3">
           <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            {labels[item.bucket] ?? item.bucket}
+            {labels[item.bucket] ?? item.bucket} · seat capacity
           </div>
           <div className="mt-1 flex items-end justify-between gap-2">
             <div className="text-xl font-semibold text-[var(--text-primary)]">
               {item.assigned}/{item.total}
             </div>
             <div className="text-xs text-[var(--text-muted)]">
-              {item.available} available
+              {item.available} seat{item.available === 1 ? "" : "s"} available now
             </div>
           </div>
           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
@@ -336,39 +348,6 @@ function CapacitySummary({
       ))}
     </div>
   );
-}
-
-function buildAllocationRecommendations(
-  agents: AgentState[],
-  capacity: Array<{ bucket: string; total: number; assigned: number; available: number }>,
-): string[] {
-  const delivery = capacity.find((item) => item.bucket === "delivery");
-  const specialist = capacity.find((item) => item.bucket === "specialist");
-  const projectActivity = new Map<string, number>();
-  for (const agent of agents) {
-    if (!agent.project || !agent.last_event_at) continue;
-    const ts = new Date(agent.last_event_at).getTime();
-    if (Number.isNaN(ts)) continue;
-    projectActivity.set(agent.project, Math.max(projectActivity.get(agent.project) ?? 0, ts));
-  }
-  const activeProject = [...projectActivity.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-  const items: string[] = [];
-  if (delivery && delivery.available > 0) {
-    items.push(
-      activeProject
-        ? `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
-        : `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} are available for the next approved sprint item.`,
-    );
-  }
-  if (specialist && specialist.available > 0) {
-    items.push(
-      `${specialist.available} senior specialist crew member${specialist.available === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
-    );
-  }
-  if (items.length === 0) {
-    items.push("All visible capacity is currently assigned or monitoring active work.");
-  }
-  return items.slice(0, 2);
 }
 
 function AllocationRecommendations({ items }: { items: string[] }) {

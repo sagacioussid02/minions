@@ -2,11 +2,15 @@
 // #791: HQ showed three different crew totals for one tenant — the Home
 // strip counted people after person-grouping (with its own "crew"
 // rule), the Roster counted directory rows, and the Floor / Replay
-// bench counted seats. One definition now: the directory rows are the
-// population, acted = recorded work (agentHasActivity), and every
-// surface renders crewCounts / that predicate. This test pins the three
-// surfaces to the same numbers on one fixture tenant, and pins the
-// component wiring so no surface grows a private recount again.
+// bench counted seats. One DIRECTORY definition now: the directory
+// rows are the population, acted = recorded work (agentHasActivity),
+// and every surface renders its directory numbers from crewCounts /
+// that predicate. #797 HOLD (Dot): seat capacity is a DIFFERENT,
+// explicitly labelled dimension — seats split by CURRENT assignment —
+// and must not be derived from the directory predicate; the first fix
+// conflated them and reported an idle experienced engineer as
+// assigned. This test pins the directory agreement, the capacity
+// separation, and the component wiring.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -84,18 +88,45 @@ test("the Roster split is the same count", () => {
   assert.equal(active.length + dormant.length, counts.total);
 });
 
-test("the bench buckets sum to the same count", () => {
-  const capacity = rosterCapacity.buildRosterCapacity(TENANT, lively.agentHasActivity);
+test("bench seat capacity is a separate dimension from the directory count (#797 HOLD)", () => {
+  const capacity = rosterCapacity.buildRosterCapacity(TENANT);
   const counts = lively.crewCounts(TENANT);
-  assert.equal(
-    capacity.reduce((n, b) => n + b.total, 0),
-    counts.total,
-    "bucket totals must sum to the directory count, not the seat count",
-  );
-  assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), counts.acted);
-  assert.equal(capacity.reduce((n, b) => n + b.available, 0), counts.dormant);
-  // The seat trap, pinned: the fixture holds 8 seats but 6 members.
+  // Seat totals: the fixture holds 8 seats but 6 members — capacity
+  // sums SEATS, the directory sums MEMBERS, and neither is the other.
   assert.equal(rosterCapacity.countSeats(TENANT), 8);
+  assert.equal(capacity.reduce((n, b) => n + b.total, 0), 8);
+  assert.notEqual(capacity.reduce((n, b) => n + b.total, 0), counts.total);
+  // Assigned = CURRENT assignment only: Vera@a is reviewing (1 seat).
+  // Noor and Quinn have recorded work but status "available", so their
+  // seats are available now — history is not assignment.
+  assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), 1);
+  assert.equal(capacity.reduce((n, b) => n + b.available, 0), 7);
+  assert.notEqual(capacity.reduce((n, b) => n + b.assigned, 0), counts.acted);
+  assert.notEqual(capacity.reduce((n, b) => n + b.available, 0), counts.dormant);
+});
+
+test("the 'show everyone' label counts what the click reveals, not dormant rows (#797 HOLD)", () => {
+  // Dot's mixed-person counterexample: Vera has one acted row and
+  // three dormant rows; Lex is wholly dormant. The directory dormant
+  // total is 4, but the click reveals ONE chip (Lex) standing for ONE
+  // member row — Vera's dormant rows already ride inside her chip.
+  const mixed = [
+    row({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", last_event_at: AT, last_event: "pr_opened" }),
+    row({ id: "engineer@b", display_name: "Vera", project: "b" }),
+    row({ id: "engineer@c", display_name: "Vera", project: "c" }),
+    row({ id: "engineer@d", display_name: "Vera", project: "d" }),
+    row({ id: "legal@shared", display_name: "Lex", role: "legal", project: null }),
+  ];
+  assert.equal(lively.crewCounts(mixed).dormant, 4);
+  const entries = lively.groupPresenceByPerson(lively.presenceStrip(mixed));
+  const reveal = lively.dormantRevealCounts(entries, mixed);
+  assert.equal(reveal.people, 1);
+  assert.equal(reveal.memberRows, 1);
+  // A wholly-dormant person with folded rows reveals all of them.
+  const tenantEntries = lively.groupPresenceByPerson(lively.presenceStrip(TENANT));
+  const tenantReveal = lively.dormantRevealCounts(tenantEntries, TENANT);
+  assert.equal(tenantReveal.people, 2); // Lex, Pat
+  assert.equal(tenantReveal.memberRows, 2); // one row each; Vera@b rides in Vera's chip
 });
 
 test("the Home strip split files people by the same definition", () => {
@@ -120,10 +151,11 @@ test("the surfaces render the shared computation, not a private recount", () => 
     path.join(__dirname, "../components/home/PresenceStrip.tsx"),
     "utf8",
   );
-  assert.ok(strip.includes("crewCounts(agents)"), "strip counts come from crewCounts");
   assert.ok(strip.includes("splitCrewByRecordedWork(entries, agents)"));
-  assert.ok(strip.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
-  assert.ok(strip.includes("`Show everyone (+${counts.dormant})`"));
+  assert.ok(strip.includes("dormantRevealCounts(entries, agents)"), "toggle label counts what the click reveals");
+  assert.ok(strip.includes("`Show all ${shown.length} crew`"), "expand label counts the chips it shows");
+  assert.ok(strip.includes("member row"), "the +N is labelled as member rows");
+  assert.ok(!strip.includes("counts.dormant"), "the toggle must not label revealed people with the directory dormant total");
   assert.ok(!strip.includes("splitPresence"), "the old strip split is gone");
 
   const roster = fs.readFileSync(
@@ -139,7 +171,13 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "utf8",
   );
   assert.ok(
-    floor.includes("buildRosterCapacity(agents, agentHasActivity)"),
-    "bench capacity uses the shared recorded-work predicate",
+    floor.includes("buildRosterCapacity(agents)"),
+    "bench capacity is seat capacity by current assignment, no directory predicate",
+  );
+  assert.ok(!floor.includes("agentHasActivity"), "Floor capacity must not derive from recorded work");
+  assert.ok(floor.includes("crewCounts(agents)"), "Floor directory line comes from crewCounts");
+  assert.ok(
+    floor.includes("buildAllocationRecommendations(agents, capacity)"),
+    "allocation readout derives from current seat capacity",
   );
 });

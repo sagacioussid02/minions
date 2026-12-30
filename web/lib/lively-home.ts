@@ -303,8 +303,11 @@ function words(id: string): string {
  * The definition: the population is the agent directory — the
  * listActiveAgents rows themselves. `total` is the directory count,
  * `acted` is the rows with recorded work (agentHasActivity), `dormant`
- * is the rest. Every surface renders its numbers from crewCounts (and
- * its split from the same predicate), never from a local recount.
+ * is the rest. Every surface renders its DIRECTORY numbers from
+ * crewCounts (and its split from the same predicate), never from a
+ * local recount. Seat capacity (roster-capacity.ts) is a different,
+ * explicitly labelled dimension — seats split by CURRENT assignment —
+ * and is never derived from, or summed against, these totals.
  */
 export type CrewCounts = { total: number; acted: number; dormant: number };
 
@@ -330,11 +333,14 @@ export function crewPersonKey(agent: AgentState): string {
  * shared-bench person whose work is in the past (the Roster counts that
  * row active, so the strip must not file the person under "everyone
  * else"). People with no recorded work on any row wait behind the
- * "show everyone" toggle. The toggle's +N is crewCounts().dormant, the
- * same dormant-member statistic the Roster prints. The chips fold
- * members into people: a dormant row belonging to an acted person is
- * already represented inside that person's crew chip ("+N more"), so
- * the toggle reveals the remaining, wholly-dormant people.
+ * "show everyone" toggle. The chips fold members into people: a dormant
+ * row belonging to an acted person is already represented inside that
+ * person's crew chip ("+N more"), so the toggle reveals only the
+ * remaining, wholly-dormant people — which is NOT crewCounts().dormant
+ * in general (that directory statistic also counts the dormant rows of
+ * acted people). The toggle therefore labels itself with what the click
+ * actually reveals — dormantRevealCounts — not with the directory
+ * dormant total.
  */
 export function splitCrewByRecordedWork(
   entries: PresenceEntry[],
@@ -349,6 +355,27 @@ export function splitCrewByRecordedWork(
       e.name !== e.agentId ? `person:${e.name}|${e.role}` : `agent:${e.agentId}`,
     );
   return { crew: entries.filter(isCrew), others: entries.filter((e) => !isCrew(e)) };
+}
+
+/**
+ * What the Home strip's "show everyone" click actually reveals, counted
+ * two ways because the strip renders people but the directory counts
+ * member rows (#797 HOLD): `people` is the number of chips that appear
+ * (the wholly-dormant people), and `memberRows` is the number of
+ * directory member rows those chips stand for (each chip plus its
+ * folded "+N more" rows). A mixed person — one acted row, three
+ * dormant rows — contributes nothing here: they are already in the
+ * crew, and their dormant rows already ride inside their crew chip.
+ */
+export function dormantRevealCounts(
+  entries: PresenceEntry[],
+  agents: AgentState[],
+): { memberRows: number; people: number } {
+  const { others } = splitCrewByRecordedWork(entries, agents);
+  return {
+    memberRows: others.reduce((n, e) => n + 1 + e.alsoCount, 0),
+    people: others.length,
+  };
 }
 
 /** Rows of crew chips the Home strip shows before it offers to expand. */
