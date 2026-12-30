@@ -288,3 +288,49 @@ test("#793 actual Postgres metadata update preserves lifecycle and refuses stale
     assert.equal(row.payload.last_synced_at,"2026-12-20T10:00:00Z");
   } finally {await db.close();}
 });
+
+test("#811 actual SQL: confirmed-open, recorded approval and fresh evidence are different dimensions", async (t) => {
+  let PGlite;
+  try { ({PGlite} = require("@electric-sql/pglite")); } catch { t.skip("PGlite unavailable"); return; }
+  const db = new PGlite();
+  try {
+    await db.exec(`CREATE TABLE engineer_runs(tenant_id text, project text, pr_url text, completed_at timestamptz, payload jsonb, decision_id text, pr_state text);
+      CREATE TABLE decisions(id text, tenant_id text, project text, type text, status text, created_at timestamptz, payload jsonb);
+      CREATE TABLE tenant_projects(tenant_id text, project text, manifest_json jsonb);
+      CREATE TABLE dossier_drafts(id text, tenant_id text, project text, pr_url text, generated_at timestamptz, status text, payload jsonb);
+      CREATE TABLE activity_log(tenant_id text, project text, role text, ts timestamptz);`);
+    await db.query("INSERT INTO tenant_projects VALUES ('tenant-a','demo',$1), ('tenant-b','demo',$2)", [JSON.stringify({source:{repo:"acme/demo"}}), JSON.stringify({source:{repo:"other/demo"}})]);
+    const stamp = new Date(Date.now() - 60_000).toISOString();
+    const staleStamp = new Date(Date.now() - 12 * 3_600_000).toISOString();
+    const head = "a".repeat(40);
+    const evidence = {last_synced_at: stamp, ci_last_checked_at: stamp, review_status: "crew_approved",
+      gh_head_sha: head, reviewed_head_sha: head, ci_conclusion: "success", gh_check_conclusion: "success", gh_review_state:"approved"};
+    const insert = async (num, overrides={}, state="open", tenant="tenant-a", repo="acme/demo") =>
+      db.query("INSERT INTO engineer_runs VALUES ($1,'demo',$2,$3,$4,NULL,$5)",
+        [tenant, `https://github.com/${repo}/pull/${num}`, stamp, JSON.stringify({...evidence,...overrides}), state]);
+    await insert(1); await insert(1, {}, "open", "tenant-a", "ACME/DEMO");
+    await insert(2, {reviewed_head_sha: "b".repeat(40)});
+    await insert(3, {last_synced_at: staleStamp});
+    await insert(4, {sync_error: "read failed"});
+    for (let n=5;n<=8;n++) await insert(n, {review_status:"reviewing"});
+    await insert(9); await insert(9, {last_synced_at: new Date(Date.now()-30_000).toISOString()}, "closed");
+    await insert(10, {last_synced_at: null});
+    await insert(11, {}, "open", "tenant-b", "other/demo");
+    await insert(12, {}, "open", "tenant-a", "wrong/demo");
+    const tag=async(strings,...vals)=>{let query=strings[0];for(let i=1;i<strings.length;i++) query+=`$${i}`+strings[i];return (await db.query(query,vals)).rows;};
+    const q=loadQueries(tag);
+    const prs=await q.listOpenPrs();
+    assert.deepEqual(JSON.parse(JSON.stringify(q.openPrSummary(prs))),
+      {confirmedOpen:8,unconfirmed:2,crewApproved:4,freshEvidence:1});
+    assert.equal((await q.headlineCounters(prs)).open_prs,8);
+    assert.equal(q.openPrApprovalLine(prs),"4 crew-approved PRs (recorded) · 1 with a matching reviewed head and recent recorded green checks");
+    assert.equal(prs.filter(r=>r.freshReviewEvidence).map(r=>r.prNumber).join(","),"1");
+    // Missing CI, future timestamp, unknown SHA, or changes requested must
+    // not count as fresh evidence even if the crew status is still approved.
+    for (const patch of [{gh_check_conclusion:null},{ci_last_checked_at:null},{ci_last_checked_at:staleStamp},
+      {ci_last_checked_at:new Date(Date.now()+60_000).toISOString()},{reviewed_head_sha:null},{gh_review_state:null},{gh_review_state:"changes_requested"}]) {
+      await db.query("UPDATE engineer_runs SET payload=$1 WHERE tenant_id='tenant-a' AND lower(pr_url)='https://github.com/acme/demo/pull/1'",[JSON.stringify({...evidence,...patch})]);
+      assert.equal(q.openPrSummary(await q.listOpenPrs()).freshEvidence,0,JSON.stringify(patch));
+    }
+  } finally { await db.close(); }
+});
