@@ -6,30 +6,32 @@ binding, so the binding's tenant, project and generation come from the
 stored retro, never from the caller. ``bind`` and ``append`` first take a
 transaction-scoped advisory lock on the (tenant, lesson), so binds and events
 of one lesson are serialized and checked against everything already stored.
-Every read checks each row's columns against its stored JSON. When no
-``tenant_scope`` is active the store enters one for the tenant it reads or
-writes; an active scope for another tenant is refused, never replaced.
+Every read checks each row's columns against its stored JSON, re-reads the
+binding's source retro and validates the stored history whole. Every
+operation needs ``tenant_scope`` active for exactly the tenant it touches;
+the store never enters a scope on the caller's word (Dot, #788 hold 2). The
+database enforces the same rules at its own boundary (migration 0074's source
+and citation guards, and its two-state CHECK).
 """
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from minions.db.connection import connect, tenant_scope
-from minions.lessons.provenance import TrustedBinding, UntrustedSourceError, _uuid, verify_binding
+from minions.db.connection import connect
+from minions.lessons.provenance import TrustedBinding, _uuid, check_source, verify_binding
 from minions.lessons.state import LessonEvent, LessonScope, UnboundLessonError
 from minions.lessons.store import (
+    InvalidHistoryError,
     WriteResult,
     check_binding,
     check_event,
-    check_tenant,
+    check_history,
+    require_tenant,
     retro_id_of,
-    scoped_tenant,
 )
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import Retro
@@ -45,16 +47,6 @@ _E_COLS = (
     "tenant_id, lesson_id, lesson_version, project_id, generation, seat, state, decision_id, "
     "run_id, order_id, order_revision, evidence, source_time, observed_at, idempotency_key, event"
 )
-
-
-@contextlib.contextmanager
-def _as_tenant(tenant_id: str) -> Iterator[None]:
-    check_tenant(tenant_id)
-    if scoped_tenant() is None:
-        with tenant_scope(_uuid(tenant_id)):
-            yield
-    else:
-        yield
 
 
 def _lock(cur: Any, tenant: str, lesson: str) -> None:
@@ -126,15 +118,11 @@ class PostgresLessonStore:
         self, record: AgentLearningRecord, *, bound_at: datetime
     ) -> tuple[TrustedBinding, WriteResult]:
         retro_id = retro_id_of(record)
-        tenant = scoped_tenant()
-        if tenant is None:
-            raise UntrustedSourceError("binding a lesson needs the tenant scope of its retro")
+        tenant = require_tenant()
         with connect() as conn, conn.cursor() as cur:
             _lock(cur, tenant, str(record.id))
             retro = _load_retro(cur, retro_id)
-            existing = (
-                None if retro is None else _load_binding(cur, retro.tenant_id, str(record.id))
-            )
+            existing = _load_binding(cur, tenant, str(record.id))
             tb, dup = check_binding(record, retro, existing, bound_at)
             if dup is not None:
                 return tb, dup
@@ -147,11 +135,16 @@ class PostgresLessonStore:
             return tb, "written"
 
     def binding(self, tenant_id: str, lesson_id: str) -> TrustedBinding | None:
-        with _as_tenant(tenant_id), connect(snapshot=True) as conn, conn.cursor() as cur:
-            return _load_binding(cur, tenant_id, lesson_id)
+        require_tenant(tenant_id)
+        with connect(snapshot=True) as conn, conn.cursor() as cur:
+            stored = _load_binding(cur, tenant_id, lesson_id)
+            if stored is not None:
+                check_source(stored, _load_retro(cur, stored.source_ref))
+            return stored
 
     def scope_of(self, record: AgentLearningRecord, *, tenant_id: str) -> LessonScope:
-        with _as_tenant(tenant_id), connect(snapshot=True) as conn, conn.cursor() as cur:
+        require_tenant(tenant_id)
+        with connect(snapshot=True) as conn, conn.cursor() as cur:
             stored = _load_binding(cur, tenant_id, str(record.id))
             if stored is None:
                 raise UnboundLessonError("a lesson with no stored binding has no scope")
@@ -160,10 +153,13 @@ class PostgresLessonStore:
 
     def append(self, event: LessonEvent) -> tuple[LessonEvent, WriteResult]:
         s = event.scope
-        with _as_tenant(s.tenant_id), connect() as conn, conn.cursor() as cur:
+        require_tenant(s.tenant_id)
+        with connect() as conn, conn.cursor() as cur:
             _lock(cur, s.tenant_id, s.lesson_id)
+            stored = _load_binding(cur, s.tenant_id, s.lesson_id)
+            retro = None if stored is None else _load_retro(cur, stored.source_ref)
             prior = _load_events(cur, s.tenant_id, s.lesson_id)
-            dup = check_event(event, _load_binding(cur, s.tenant_id, s.lesson_id), prior)
+            dup = check_event(event, stored, prior, retro)
             if dup is not None:
                 return next(p for p in prior if p.idempotency_key == event.idempotency_key), dup
             cur.execute(
@@ -175,6 +171,16 @@ class PostgresLessonStore:
             return event, "written"
 
     def events(self, scope: LessonScope) -> list[LessonEvent]:
-        with _as_tenant(scope.tenant_id), connect(snapshot=True) as conn, conn.cursor() as cur:
+        require_tenant(scope.tenant_id)
+        with connect(snapshot=True) as conn, conn.cursor() as cur:
+            stored = _load_binding(cur, scope.tenant_id, scope.lesson_id)
             rows = _load_events(cur, scope.tenant_id, scope.lesson_id)
-        return [e for e in rows if e.scope == scope]
+            retro = None if stored is None else _load_retro(cur, stored.source_ref)
+        if stored is None:
+            if rows:
+                raise InvalidHistoryError("stored events of a lesson with no binding")
+            return []
+        check_source(stored, retro)
+        if stored.scope != scope:
+            return []
+        return check_history(scope, rows)

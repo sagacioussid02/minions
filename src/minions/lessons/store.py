@@ -17,8 +17,16 @@ product calls it yet. Rules every backend keeps:
 - **No application or verification yet.** ``applied`` and ``verified`` need
   T-2's authorization epoch and the order's concrete attempt and terminal
   receipt; until those are joined they are refused, never stored.
-- Reads re-validate every stored row; a tenant scope never reaches another
-  tenant's lessons.
+- **Authorization is the active tenant scope**, never a tenant id the
+  caller passes: every operation needs ``tenant_scope`` active for exactly
+  the tenant it touches, and is refused before any data is read otherwise
+  (Dot, #788 hold 2).
+- **Reads and appends re-check the source**: the binding's retro is read
+  again and must still be exactly the receipt it was bound to
+  (``provenance.check_source``). Stored history is validated as a whole: a
+  stored ``applied`` or ``verified`` row, or a step whose prerequisite is
+  missing, is refused as invalid history, never projected as progress
+  (Dot, #788 hold 1).
 """
 
 from __future__ import annotations
@@ -37,10 +45,17 @@ from minions.lessons.provenance import (
     UntrustedSourceError,
     _uuid,
     bind_from_retro,
+    check_source,
     parse_retro_source_id,
     verify_binding,
 )
-from minions.lessons.state import CLOCK_SKEW, LessonEvent, LessonScope, UnboundLessonError
+from minions.lessons.state import (
+    CLOCK_SKEW,
+    LessonEvent,
+    LessonScope,
+    UnboundLessonError,
+    status,
+)
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import Retro
 from minions.retro.store import RetroStoreLike
@@ -57,7 +72,16 @@ class NotAdmissibleError(ValueError):
 
 
 class LessonTenantScopeError(PermissionError):
-    """A tenant scope reaching another tenant's lessons."""
+    """No active tenant scope, or one for another tenant."""
+
+
+class InvalidHistoryError(ValueError):
+    """Stored events that the store would never have written."""
+
+
+#: States the store records today. ``applied`` and ``verified`` wait for
+#: T-2's epoch and the order's attempt and terminal receipt.
+ADMITTED: frozenset[str] = frozenset({"presented", "cited"})
 
 
 def scoped_tenant() -> str | None:
@@ -65,10 +89,32 @@ def scoped_tenant() -> str | None:
     return None if t is None else _uuid(t)
 
 
-def check_tenant(tenant_id: str) -> None:
+def require_tenant(tenant_id: str | None = None) -> str:
+    """The active tenant scope, which must exist and, when ``tenant_id`` is
+    given, be exactly it. A tenant id the caller passes is never
+    authorization by itself."""
     t = scoped_tenant()
-    if t is not None and t != _uuid(tenant_id):
+    if t is None:
+        raise LessonTenantScopeError("lessons are read and written only inside a tenant scope")
+    if tenant_id is not None and t != _uuid(tenant_id):
         raise LessonTenantScopeError("a tenant scope cannot reach another tenant's lessons")
+    return t
+
+
+def check_tenant(tenant_id: str) -> None:
+    require_tenant(tenant_id)
+
+
+def check_history(scope: LessonScope, events: list[LessonEvent]) -> list[LessonEvent]:
+    """The stored events of one lesson, refused whole if any is invalid."""
+    for e in events:
+        if e.state not in ADMITTED:
+            raise InvalidHistoryError(f"a stored {e.state} event has no T-2 evidence")
+    mine = [e for e in events if e.scope == scope]
+    bad = status(scope, mine).invalid
+    if bad:
+        raise InvalidHistoryError("stored lesson history is invalid: " + "; ".join(bad))
+    return mine
 
 
 def retro_id_of(record: AgentLearningRecord) -> str:
@@ -87,7 +133,7 @@ def check_binding(
     """The binding to store (result None) or the stored duplicate."""
     if retro is None:
         raise UntrustedSourceError("the lesson's source retro cannot be read")
-    check_tenant(retro.tenant_id)
+    require_tenant(retro.tenant_id)
     fresh = bind_from_retro(record, retro, bound_at=bound_at)
     if existing is None:
         return fresh, None
@@ -97,11 +143,16 @@ def check_binding(
 
 
 def check_event(
-    event: LessonEvent, stored: TrustedBinding | None, prior: list[LessonEvent]
+    event: LessonEvent,
+    stored: TrustedBinding | None,
+    prior: list[LessonEvent],
+    retro: Retro | None,
 ) -> WriteResult | None:
-    """None when the event may be written, ``duplicate`` when it already is."""
-    check_tenant(event.scope.tenant_id)
-    if event.state in ("applied", "verified"):
+    """None when the event may be written, ``duplicate`` when it already is.
+    ``prior`` is every stored event of the lesson and ``retro`` its source
+    retro as read now."""
+    require_tenant(event.scope.tenant_id)
+    if event.state not in ADMITTED:
         raise NotAdmissibleError(
             f"{event.state} needs the order's authorization epoch, attempt and terminal "
             "receipt; it is not recorded yet"
@@ -110,6 +161,10 @@ def check_event(
         raise UnboundLessonError("a lesson with no stored binding has no events")
     if stored.scope != event.scope:
         raise UnboundLessonError("the event's scope is not the lesson's binding")
+    check_source(stored, retro)
+    check_history(stored.scope, prior)
+    if any(p.scope != stored.scope for p in prior):
+        raise InvalidHistoryError("a stored event is not of the lesson's binding")
     key = event.idempotency_key
     for p in prior:
         if p.idempotency_key == key:
@@ -199,11 +254,12 @@ class LessonStore:
     def bind(
         self, record: AgentLearningRecord, *, bound_at: datetime
     ) -> tuple[TrustedBinding, WriteResult]:
+        tenant = require_tenant()
         retro = self.retros.get(retro_id_of(record))
+        if retro is not None:
+            require_tenant(retro.tenant_id)
         with self._locked(write=True) as data:
-            existing = (
-                None if retro is None else self._binding(data, retro.tenant_id, str(record.id))
-            )
+            existing = self._binding(data, tenant, str(record.id))
             tb, dup = check_binding(record, retro, existing, bound_at)
             if dup is not None:
                 return tb, dup
@@ -213,22 +269,29 @@ class LessonStore:
             return tb, "written"
 
     def binding(self, tenant_id: str, lesson_id: str) -> TrustedBinding | None:
-        check_tenant(tenant_id)
+        require_tenant(tenant_id)
         with self._locked(write=False) as data:
-            return self._binding(data, tenant_id, lesson_id)
+            stored = self._binding(data, tenant_id, lesson_id)
+        if stored is not None:
+            check_source(stored, self.retros.get(stored.source_ref))
+        return stored
 
     def scope_of(self, record: AgentLearningRecord, *, tenant_id: str) -> LessonScope:
-        stored = self.binding(tenant_id, str(record.id))
+        require_tenant(tenant_id)
+        with self._locked(write=False) as data:
+            stored = self._binding(data, tenant_id, str(record.id))
         if stored is None:
             raise UnboundLessonError("a lesson with no stored binding has no scope")
         return verify_binding(record, stored, self.retros.get(stored.source_ref))
 
     def append(self, event: LessonEvent) -> tuple[LessonEvent, WriteResult]:
         s = event.scope
-        check_tenant(s.tenant_id)
+        require_tenant(s.tenant_id)
         with self._locked(write=True) as data:
+            stored = self._binding(data, s.tenant_id, s.lesson_id)
+            retro = None if stored is None else self.retros.get(stored.source_ref)
             prior = self._events(data, s.tenant_id, s.lesson_id)
-            dup = check_event(event, self._binding(data, s.tenant_id, s.lesson_id), prior)
+            dup = check_event(event, stored, prior, retro)
             if dup is not None:
                 return next(p for p in prior if p.idempotency_key == event.idempotency_key), dup
             bucket = data["events"].setdefault(_key(s.tenant_id, s.lesson_id), {})
@@ -236,8 +299,15 @@ class LessonStore:
             return event, "written"
 
     def events(self, scope: LessonScope) -> list[LessonEvent]:
-        check_tenant(scope.tenant_id)
+        require_tenant(scope.tenant_id)
         with self._locked(write=False) as data:
-            return [
-                e for e in self._events(data, scope.tenant_id, scope.lesson_id) if e.scope == scope
-            ]
+            stored = self._binding(data, scope.tenant_id, scope.lesson_id)
+            rows = self._events(data, scope.tenant_id, scope.lesson_id)
+        if stored is None:
+            if rows:
+                raise InvalidHistoryError("stored events of a lesson with no binding")
+            return []
+        check_source(stored, self.retros.get(stored.source_ref))
+        if stored.scope != scope:
+            return []
+        return check_history(scope, rows)

@@ -8,10 +8,23 @@
 --                    row names that retro and the exact candidate revision.
 --                    A retro candidate is the crew's own pattern, so its
 --                    protection is 'standard'.
---   lesson_events:   presented / cited / applied / verified, each bound by a
---                    composite foreign key to exactly its lesson's binding
---                    (tenant, lesson, version, project, generation, seat).
---                    The store records only presented and cited for now.
+--   lesson_events:   presented and cited only, each bound by a composite
+--                    foreign key to exactly its lesson's binding (tenant,
+--                    lesson, version, project, generation, seat). Applied and
+--                    verified need T-2's authorization epoch and the order's
+--                    attempt and terminal receipt; until a later migration
+--                    admits them with that evidence, this table refuses them.
+--
+-- The database enforces what the store promises (Dot, #788 hold 1):
+--   * a binding's source must be a WRITTEN retro of the same tenant, canonical
+--     project, generation, decision and terminal receipt, holding exactly one
+--     candidate of the bound seat and cause (checked against the row, not
+--     just its id: a foreign key alone bypasses RLS and ignores scope). The
+--     candidate's text and revision are checked by the store, which has the
+--     lesson record; the database does not claim to attest them;
+--   * a citation needs a stored presentation of the same lesson version by
+--     the same decision and presenting run, no later than the citation.
+-- Neither guard touches existing rows of knowledge_retros.
 --
 -- Strict RLS as 0072/0073: no tenant set means no rows. The app role keeps
 -- SELECT and INSERT only. Re-running is a no-op.
@@ -65,7 +78,7 @@ CREATE TABLE IF NOT EXISTS lesson_events (
     project_id      UUID NOT NULL,
     generation      INTEGER NOT NULL,
     seat            TEXT NOT NULL,
-    state           TEXT NOT NULL CHECK (state IN ('presented', 'cited', 'applied', 'verified')),
+    state           TEXT NOT NULL CHECK (state IN ('presented', 'cited')),
     decision_id     TEXT NOT NULL CHECK (decision_id <> '' AND length(decision_id) <= 512),
     run_id          TEXT NOT NULL CHECK (run_id <> '' AND length(run_id) <= 512),
     order_id        TEXT CHECK (order_id IS NULL OR (order_id <> '' AND length(order_id) <= 512)),
@@ -81,13 +94,9 @@ CREATE TABLE IF NOT EXISTS lesson_events (
         REFERENCES lesson_bindings (tenant_id, lesson_id, lesson_version, project_id,
                                     generation, seat),
     CONSTRAINT lesson_events_typed CHECK (
-        CASE state
-            WHEN 'presented' THEN order_id IS NULL AND order_revision IS NULL
-                                  AND evidence IS NULL
-            WHEN 'cited' THEN order_id IS NOT NULL AND order_revision IS NOT NULL
-                              AND evidence IS NULL
-            ELSE order_id IS NOT NULL AND order_revision IS NOT NULL AND evidence IS NOT NULL
-        END
+        evidence IS NULL
+        AND ((state = 'presented' AND order_id IS NULL AND order_revision IS NULL)
+             OR (state = 'cited' AND order_id IS NOT NULL AND order_revision IS NOT NULL))
     ),
     CONSTRAINT lesson_events_identity CHECK ((
         jsonb_typeof(event) = 'object'
@@ -109,6 +118,58 @@ CREATE TABLE IF NOT EXISTS lesson_events (
 );
 CREATE INDEX IF NOT EXISTS lesson_events_lesson
     ON lesson_events (tenant_id, lesson_id, source_time);
+
+CREATE OR REPLACE FUNCTION lesson_bindings_source_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM knowledge_retros r
+        WHERE r.id = NEW.source_ref
+          AND r.tenant_id = NEW.tenant_id
+          AND r.project_id = NEW.project_id
+          AND r.generation = NEW.generation
+          AND r.decision_id = NEW.decision_id
+          AND r.terminal_receipt_id = NEW.terminal_receipt_id
+          AND r.status = 'written'
+          AND jsonb_typeof(r.lessons) = 'array'
+          AND (SELECT count(*) FROM jsonb_array_elements(r.lessons) c
+               WHERE c->>'seat' = NEW.seat
+                 AND (c->>'seat') || ':' || (c->>'cause') = NEW.source_item) = 1
+    ) THEN
+        RAISE EXCEPTION 'lesson binding without its written source retro and candidate'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER lesson_bindings_source_guard
+    BEFORE INSERT ON lesson_bindings
+    FOR EACH ROW EXECUTE FUNCTION lesson_bindings_source_guard();
+
+CREATE OR REPLACE FUNCTION lesson_events_citation_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.state = 'cited' AND NOT EXISTS (
+        SELECT 1 FROM lesson_events p
+        WHERE p.tenant_id = NEW.tenant_id
+          AND p.lesson_id = NEW.lesson_id
+          AND p.lesson_version = NEW.lesson_version
+          AND p.state = 'presented'
+          AND p.decision_id = NEW.decision_id
+          AND p.run_id = NEW.run_id
+          AND p.source_time <= NEW.source_time
+    ) THEN
+        RAISE EXCEPTION 'a citation without that run''s presentation of the lesson'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER lesson_events_citation_guard
+    BEFORE INSERT ON lesson_events
+    FOR EACH ROW EXECUTE FUNCTION lesson_events_citation_guard();
 
 DO $$
 DECLARE t text;

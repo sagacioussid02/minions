@@ -21,12 +21,17 @@ is refused, not bound: the label is neither trusted nor silently dropped.
 Owner-stated and safety sources get their bindings in a later step, from their
 own receipts.
 
-**Closes come from K-4's scoped terminal receipts.** A close counts toward
-decay only when a retro of exactly the lesson's tenant, canonical project and
-generation names a terminal receipt, and that receipt (``sprint_close_terminal``)
-exists with the same id, tenant, project and decision. Its own cutoff is the
-close time. A close that cannot be matched is not counted: unknown history is
-never decay. A legacy backfill receipt is not a close of this generation.
+**Closes come from K-4's scoped terminal receipts, pinned by the sprint's
+own decision.** A close counts toward decay only when a retro of exactly the
+lesson's tenant, canonical project and generation names a terminal receipt
+(``sprint_close_terminal``) that exists with the same id, tenant, project
+name and decision, with a cutoff after the window started, *and* the sprint's
+decision itself pins the same tenant, canonical project and generation and the
+same frozen window (``close_pin``). The terminal receipt id is keyed by the
+display name, so a name never proves the close on its own: a sibling project
+or a later generation reusing a name and decision is refused. A close that
+cannot be matched, or that two retros claim, is not counted: unknown history
+is never decay. A legacy backfill receipt is not a close of this generation.
 
 This module only computes. The stores (``store``, ``store_postgres``) persist
 bindings and events, and nothing decays, emits ``applied`` or emits
@@ -38,7 +43,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -87,6 +92,13 @@ def _utc(v: datetime) -> datetime:
     if v.tzinfo is None or v.utcoffset() is None:
         raise ValueError("a time must carry its timezone")
     return v.astimezone(UTC)
+
+
+def _same_uuid(a: object, b: object) -> bool:
+    try:
+        return _uuid(a) == _uuid(b)
+    except ValueError:
+        return False
 
 
 def retro_source_id(retro_id: str, seat: str, cause: str) -> str:
@@ -258,16 +270,41 @@ def bind_from_retro(
     )
 
 
+def check_source(stored: TrustedBinding, retro: Retro | None) -> Retro:
+    """The stored binding's source receipt, checked without the lesson
+    record: the retro still exists, is written, is the one named, has exactly
+    the binding's tenant, canonical project, generation, decision and
+    terminal receipt, and holds exactly one candidate of the bound seat and
+    cause whose revision is the one recorded. Used on every read and append."""
+    if retro is None:
+        raise UnboundLessonError("the lesson's source retro cannot be read")
+    b = stored.binding
+    if (
+        retro.id != retro.scope.retro_id
+        or not _same_uuid(retro.id, stored.source_ref)
+        or retro.status != "written"
+        or not _same_uuid(retro.tenant_id, b.tenant_id)
+        or not _same_uuid(retro.project_id, b.project_id)
+        or retro.generation != b.generation
+        or retro.decision_id != stored.decision_id
+        or retro.terminal_receipt_id != stored.terminal_receipt_id
+    ):
+        raise UnboundLessonError("the binding's source retro is not the one it was bound to")
+    matches = [c for c in retro.lessons if f"{_seat(c.seat)}:{c.cause}" == stored.source_item]
+    if len(matches) != 1 or candidate_revision(retro, matches[0]) != stored.source_revision:
+        raise UnboundLessonError("the binding's source candidate changed or is ambiguous")
+    return retro
+
+
 def verify_binding(
     record: AgentLearningRecord, stored: TrustedBinding, retro: Retro | None
 ) -> LessonScope:
     """The lesson's scope, after checking that its stored binding is still
     exactly what its source receipt supports. A missing or changed retro, a
     reworded lesson or a binding of another lesson is refused."""
-    if retro is None:
-        raise UnboundLessonError("the lesson's source retro cannot be read")
+    source = check_source(stored, retro)
     try:
-        fresh = bind_from_retro(record, retro, bound_at=stored.bound_at)
+        fresh = bind_from_retro(record, source, bound_at=stored.bound_at)
     except UntrustedSourceError as exc:
         raise UnboundLessonError(str(exc)) from exc
     if fresh.identity() != stored.identity():
@@ -281,31 +318,114 @@ def verify_binding(
 TerminalFor = Callable[[str, str, str], TerminalReceipt | None]
 
 
-def _same_uuid(a: object, b: object) -> bool:
+class ClosePin(BaseModel):
+    """What the sprint's own decision says it was: the tenant, canonical
+    project and generation of its plan's knowledge stamp, and the window
+    frozen at approval. Read from the decision, never from a retro."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tenant_id: str
+    project_id: str
+    generation: int
+    decision_id: str
+    window_start: datetime
+    window_end: datetime
+
+    @field_validator("tenant_id", "project_id")
+    @classmethod
+    def _id(cls, v: str) -> str:
+        return _uuid(v)
+
+    @field_validator("window_start", "window_end")
+    @classmethod
+    def _aware(cls, v: datetime) -> datetime:
+        return _utc(v)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> ClosePin:
+        if isinstance(self.generation, bool) or self.generation < 1:
+            raise ValueError("generation starts at 1")
+        if self.window_end <= self.window_start:
+            raise ValueError("a window ends after it starts")
+        return self
+
+
+def close_pin(decision: Any) -> ClosePin | None:
+    """The decision's own pin, or None when it has none: no enabled
+    knowledge stamp, no generation, a stamp for another tenant, or no window
+    frozen at approval."""
+    from minions.retro.live import plan_pin
+    from minions.sprint_audit.close_pass import frozen_window
+
+    pin = plan_pin(decision)
+    window = frozen_window(decision)
+    generation = pin.get("generation")
+    if not pin.get("enabled") or window is None or not isinstance(generation, int):
+        return None
+    if not _same_uuid(pin.get("tenant_id"), getattr(decision, "tenant_id", None)):
+        return None
     try:
-        return _uuid(a) == _uuid(b)
+        return ClosePin(
+            tenant_id=str(pin.get("tenant_id")),
+            project_id=str(pin.get("project_id")),
+            generation=generation,
+            decision_id=str(decision.id),
+            window_start=window.start,
+            window_end=window.end,
+        )
     except ValueError:
-        return False
+        return None
+
+
+PinFor = Callable[[str], ClosePin | None]
 
 
 def closes_from(
-    scope: LessonScope, retros: Iterable[Retro], terminal_for: TerminalFor
+    scope: LessonScope,
+    retros: Iterable[Retro],
+    terminal_for: TerminalFor,
+    pin_for: PinFor,
 ) -> list[TerminalClose]:
     """The terminal closes of the lesson's tenant, canonical project and
-    generation, each matched to its own terminal receipt.
+    generation.
 
-    ``terminal_for(tenant_id, project, decision_id)`` reads one terminal
-    receipt as stored (``TerminalStore.terminal_for``); an unreadable store
-    must raise, not return None, so the caller reports the history as
-    unknown."""
-    out: dict[str, TerminalClose] = {}
+    A close counts only when all of these hold (Dot, #788 hold 3):
+
+    - the retro is of exactly the lesson's scope;
+    - the sprint's own decision, read by ``pin_for(decision_id)``, pins the
+      same tenant, canonical project and generation, and the retro's window
+      is the window frozen at that decision's approval;
+    - the terminal receipt (``terminal_for(tenant_id, project, decision_id)``)
+      is the retro's, of the same tenant, project name and decision, of kind
+      ``floor`` or ``unverified``, with a cutoff after the window started;
+    - no other retro given claims the same receipt.
+
+    A name alone proves nothing: the terminal receipt id is keyed by display
+    name, so a sibling project or a later generation reusing a name and
+    decision is refused by the decision's pin. ``terminal_for`` and
+    ``pin_for`` must raise when they cannot read, so the caller reports the
+    history as unknown; unmatched closes are not counted."""
+    claimed: dict[str, int] = {}
+    found: dict[str, TerminalClose] = {}
     for r in retros:
+        claimed[r.terminal_receipt_id] = claimed.get(r.terminal_receipt_id, 0) + 1
         if r.id != r.scope.retro_id:
             continue
         if not (
             _same_uuid(r.tenant_id, scope.tenant_id)
             and _same_uuid(r.project_id, scope.project_id)
             and r.generation == scope.generation
+        ):
+            continue
+        pin = pin_for(r.decision_id)
+        if (
+            pin is None
+            or pin.decision_id != r.decision_id
+            or not _same_uuid(pin.tenant_id, scope.tenant_id)
+            or not _same_uuid(pin.project_id, scope.project_id)
+            or pin.generation != scope.generation
+            or pin.window_start != _utc(r.window_start)
         ):
             continue
         receipt = terminal_for(r.tenant_id, r.project, r.decision_id)
@@ -316,18 +436,19 @@ def closes_from(
             or not _same_uuid(receipt.tenant_id, r.tenant_id)
             or receipt.project != r.project
             or receipt.decision_id != r.decision_id
+            or receipt.cutoff.tzinfo is None
+            or _utc(receipt.cutoff) <= pin.window_start
         ):
             continue
-        if receipt.cutoff.tzinfo is None:
-            continue
-        out[receipt.id] = TerminalClose(
+        found[receipt.id] = TerminalClose(
             tenant_id=scope.tenant_id,
             project_id=scope.project_id,
             generation=scope.generation,
             close_id=receipt.id,
             closed_at=receipt.cutoff,
         )
-    return sorted(out.values(), key=lambda c: (c.closed_at, c.close_id))
+    kept = [c for cid, c in found.items() if claimed.get(cid, 0) == 1]
+    return sorted(kept, key=lambda c: (c.closed_at, c.close_id))
 
 
 def decays_trusted(

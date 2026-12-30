@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -11,9 +13,11 @@ from pydantic import ValidationError
 
 from minions.db.connection import tenant_scope
 from minions.lessons.provenance import (
+    ClosePin,
     TrustedBinding,
     UntrustedSourceError,
     bind_from_retro,
+    close_pin,
     closes_from,
     decays_trusted,
     retro_source_id,
@@ -22,13 +26,14 @@ from minions.lessons.provenance import (
 from minions.lessons.state import LessonEvent, LessonScope, UnboundLessonError, status
 from minions.lessons.store import (
     BindingConflictError,
+    InvalidHistoryError,
     LessonStore,
     LessonTenantScopeError,
     NotAdmissibleError,
 )
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import LessonCandidate, Retro, retro_id
-from minions.retro.store import RetroStore
+from minions.retro.store import RetroScopeError, RetroStore
 from minions.sprint_audit.close_pass import TerminalReceipt, terminal_receipt_id
 
 T = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
@@ -173,7 +178,17 @@ def receipt(r: Retro, *, cutoff: datetime, kind: str = "floor", **kw: object) ->
     return TerminalReceipt.model_validate(base)
 
 
-def test_closes_are_scoped_terminal_receipts_and_decay_uses_them() -> None:
+def pin(r: Retro, **kw: object) -> ClosePin:
+    base: dict[str, object] = {
+        "tenant_id": r.tenant_id, "project_id": r.project_id, "generation": r.generation,
+        "decision_id": r.decision_id, "window_start": r.window_start,
+        "window_end": r.window_start + timedelta(days=7),
+    }  # fmt: skip
+    base.update(kw)
+    return ClosePin.model_validate(base)
+
+
+def test_closes_are_pinned_scoped_terminal_receipts_and_decay_uses_them() -> None:
     r0 = retro()
     rec = lesson(r0)
     tb = bind_from_retro(rec, r0, bound_at=BOUND)
@@ -185,6 +200,7 @@ def test_closes_are_scoped_terminal_receipts_and_decay_uses_them() -> None:
         )
         for x in retros
     }
+    pins = {x.decision_id: pin(x) for x in retros}
     # Noise that must never count: another project, generation, tenant; a
     # receipt that is not the retro's; a legacy backfill.
     noise = [
@@ -198,6 +214,8 @@ def test_closes_are_scoped_terminal_receipts_and_decay_uses_them() -> None:
     terminals[(T, "go-tally", "n5")] = receipt(
         noise[4], cutoff=T0 + timedelta(days=9), kind="legacy_backfill"
     )
+    for n in noise:
+        pins[n.decision_id] = pin(n)
     for n in noise[:3]:
         terminals[(n.tenant_id, n.project, n.decision_id)] = receipt(
             n, cutoff=T0 + timedelta(days=9)
@@ -206,7 +224,7 @@ def test_closes_are_scoped_terminal_receipts_and_decay_uses_them() -> None:
     def lookup(t: str, proj: str, d: str) -> TerminalReceipt | None:
         return terminals.get((t, proj, d))
 
-    closes = closes_from(scope, [*retros, *noise], lookup)
+    closes = closes_from(scope, [*retros, *noise], lookup, pins.get)
     assert [c.close_id for c in closes] == [x.terminal_receipt_id for x in retros]
     now = T0 + timedelta(days=60)
     st = status(scope, [])
@@ -217,6 +235,75 @@ def test_closes_are_scoped_terminal_receipts_and_decay_uses_them() -> None:
     assert not decays_trusted(rec, tb, r0, status(scope, [late]), closes, now=now)
     with pytest.raises(UnboundLessonError):
         decays_trusted(rec, tb, None, st, closes, now=now)
+    # No decision pin: history unknown for that close, never a name-only proof.
+    assert closes_from(scope, retros, lookup, lambda _d: None) == []
+
+
+def test_name_only_receipts_are_refused_across_siblings_generations_and_windows() -> None:
+    """Dot #788 hold 3: the terminal receipt id is keyed by tenant, display
+    name and decision, so a retro of a sibling project or a later generation
+    with the same name and decision, or a wrong window, must not borrow it."""
+    real = retro(decision="d1", window=T0 + timedelta(days=7))
+    real_receipt = receipt(real, cutoff=T0 + timedelta(days=14))
+    terminals = {(T, "go-tally", "d1"): real_receipt}
+    real_pin = pin(real)
+
+    def lookup(t: str, proj: str, d: str) -> TerminalReceipt | None:
+        return terminals.get((t, proj, d))
+
+    sib = retro(project_id=P2, decision="d1", window=T0 + timedelta(days=21))
+    gen2 = retro(generation=2, decision="d1", window=T0 + timedelta(days=21))
+    sib_scope = bind_from_retro(lesson(sib), sib, bound_at=BOUND + timedelta(days=30)).scope
+    gen2_scope = bind_from_retro(lesson(gen2), gen2, bound_at=BOUND + timedelta(days=30)).scope
+    assert closes_from(sib_scope, [sib], lookup, {"d1": real_pin}.get) == []
+    assert closes_from(gen2_scope, [gen2], lookup, {"d1": real_pin}.get) == []
+    scope = bind_from_retro(lesson(real), real, bound_at=BOUND + timedelta(days=30)).scope
+    # The genuine historical close counts.
+    assert [c.close_id for c in closes_from(scope, [real], lookup, {"d1": real_pin}.get)] == [
+        real_receipt.id
+    ]
+    # Wrong window: the retro's window is not the one frozen at approval.
+    moved = pin(real, window_start=T0, window_end=T0 + timedelta(days=7))
+    assert closes_from(scope, [real], lookup, {"d1": moved}.get) == []
+    # A receipt cut off before its window started.
+    terminals[(T, "go-tally", "d1")] = receipt(real, cutoff=T0 + timedelta(days=6))
+    assert closes_from(scope, [real], lookup, {"d1": real_pin}.get) == []
+    terminals[(T, "go-tally", "d1")] = real_receipt
+    # Two retros of the scope claiming one receipt: ambiguous, neither counts.
+    twin = retro(decision="d1", window=T0 + timedelta(days=7), project="go-tally")
+    twin = twin.model_copy(update={"window_start": T0 + timedelta(days=7)})
+    other = retro(decision="d9", window=T0 + timedelta(days=28)).model_copy(
+        update={"terminal_receipt_id": real_receipt.id}
+    )
+    assert closes_from(scope, [twin, other], lookup, {"d1": real_pin}.get) == []
+
+
+def test_close_pin_comes_from_the_decision() -> None:
+    from types import SimpleNamespace
+
+    from minions.sprint_audit.close_pass import FROZEN_END_KEY, FROZEN_START_KEY
+
+    class Decision(SimpleNamespace):
+        __pydantic_extra__: dict[str, object]
+
+    start, end = T0, T0 + timedelta(days=7)
+    stamp = {"enabled": True, "tenant_id": T, "project_id": P, "generation": 1}
+    d = Decision(
+        id="d1", tenant_id=T, structured_plan=SimpleNamespace(knowledge=stamp),
+        __pydantic_extra__={FROZEN_START_KEY: start.isoformat(), FROZEN_END_KEY: end.isoformat()},
+    )  # fmt: skip
+    got = close_pin(d)
+    assert got is not None and (got.project_id, got.generation, got.window_start) == (P, 1, start)
+    for bad in (
+        {**stamp, "enabled": False},
+        {**stamp, "tenant_id": OTHER_T},
+        {**stamp, "generation": None},
+    ):
+        d.structured_plan = SimpleNamespace(knowledge=bad)
+        assert close_pin(d) is None
+    d.structured_plan = SimpleNamespace(knowledge=stamp)
+    d.__pydantic_extra__ = {}
+    assert close_pin(d) is None
 
 
 # ---- JSON store ----------------------------------------------------------------
@@ -232,87 +319,158 @@ def store(tmp_path: Path) -> tuple[LessonStore, RetroStore, Retro]:
 def test_json_bind_is_idempotent_and_never_rebinds(store) -> None:  # type: ignore[no-untyped-def]
     s, retros, r = store
     rec = lesson(r)
-    tb, res = s.bind(rec, bound_at=BOUND)
-    assert res == "written"
-    again, res = s.bind(rec, bound_at=BOUND + timedelta(hours=1))
-    assert res == "duplicate" and again == tb
-    reworded = rec.model_copy(update={"fact": "Preflight failed at step test!"})
-    with pytest.raises(UntrustedSourceError):
-        s.bind(reworded, bound_at=BOUND)
-    assert s.binding(T, str(rec.id)) == tb
-    assert s.scope_of(rec, tenant_id=T) == tb.scope
-    # The same lesson id taken from another candidate is a conflict.
-    r2 = retros.write(
-        retro(decision="d-2", lessons=[CANDIDATE.model_copy(update={"text": "Other."})])
-    )
-    moved = rec.model_copy(
-        update={"source_id": retro_source_id(r2.id, "engineer", "preflight:test"), "fact": "Other."}
-    )
-    with pytest.raises(BindingConflictError):
-        s.bind(moved, bound_at=BOUND)
-    # A legacy name-only lesson has no binding and no scope.
-    legacy = lesson(r, source_type="engineer_run", source_id="run-1")
-    with pytest.raises(UnboundLessonError):
-        s.scope_of(legacy, tenant_id=T)
-    missing = lesson(r, source_id=retro_source_id(str(uuid4()), "engineer", "preflight:test"))
-    with pytest.raises(UntrustedSourceError, match="cannot be read"):
-        s.bind(missing, bound_at=BOUND)
+    with tenant_scope(T):
+        tb, res = s.bind(rec, bound_at=BOUND)
+        assert res == "written"
+        again, res = s.bind(rec, bound_at=BOUND + timedelta(hours=1))
+        assert res == "duplicate" and again == tb
+        reworded = rec.model_copy(update={"fact": "Preflight failed at step test!"})
+        with pytest.raises(UntrustedSourceError):
+            s.bind(reworded, bound_at=BOUND)
+        assert s.binding(T, str(rec.id)) == tb
+        assert s.scope_of(rec, tenant_id=T) == tb.scope
+        # The same lesson id taken from another candidate is a conflict.
+        r2 = retros.write(
+            retro(decision="d-2", lessons=[CANDIDATE.model_copy(update={"text": "Other."})])
+        )
+        moved = rec.model_copy(
+            update={
+                "source_id": retro_source_id(r2.id, "engineer", "preflight:test"),
+                "fact": "Other.",
+            }
+        )
+        with pytest.raises(BindingConflictError):
+            s.bind(moved, bound_at=BOUND)
+        # A legacy name-only lesson has no binding and no scope.
+        legacy = lesson(r, source_type="engineer_run", source_id="run-1")
+        with pytest.raises(UnboundLessonError):
+            s.scope_of(legacy, tenant_id=T)
+        missing = lesson(r, source_id=retro_source_id(str(uuid4()), "engineer", "preflight:test"))
+        with pytest.raises(UntrustedSourceError, match="cannot be read"):
+            s.bind(missing, bound_at=BOUND)
 
 
 def test_json_events_need_their_binding_presentation_and_wait_for_t2(store) -> None:  # type: ignore[no-untyped-def]
     s, _, r = store
     rec = lesson(r)
-    tb, _ = s.bind(rec, bound_at=BOUND)
-    scope = tb.scope
-    with pytest.raises(NotAdmissibleError, match="presentation"):
-        s.append(ev(scope, "cited", 5))
-    p, res = s.append(ev(scope, "presented", 1))
-    assert res == "written"
-    _, res = s.append(ev(scope, "presented", 1, observed_at=BOUND + timedelta(hours=2)))
-    assert res == "duplicate"
-    with pytest.raises(NotAdmissibleError, match="presentation"):
-        s.append(ev(scope, "cited", 5, run_id="run-b"))
-    with pytest.raises(NotAdmissibleError, match="presentation"):
-        s.append(ev(scope, "cited", 0))  # cited before it was presented
-    _, res = s.append(ev(scope, "cited", 5))
-    assert res == "written"
-    for state in ("applied", "verified"):
-        with pytest.raises(NotAdmissibleError, match="not recorded yet"):
-            s.append(ev(scope, state, 9))
-    with pytest.raises(NotAdmissibleError, match="before it was bound"):
-        s.append(ev(scope, "presented", -60 * 24))
-    # An event for another scope of the same lesson is refused.
-    foreign = scope.model_copy(update={"project_id": P2})
-    with pytest.raises(UnboundLessonError, match="binding"):
-        s.append(ev(foreign, "presented", 2))
-    unbound = scope.model_copy(update={"lesson_id": str(uuid4())})
-    with pytest.raises(UnboundLessonError, match="no stored binding"):
-        s.append(ev(unbound, "presented", 2))
-    got = s.events(scope)
-    assert [e.state for e in got] == ["presented", "cited"]
-    assert status(scope, got).furthest == "cited" and not status(scope, got).invalid
-    assert p in got
+    with tenant_scope(T):
+        tb, _ = s.bind(rec, bound_at=BOUND)
+        scope = tb.scope
+        with pytest.raises(NotAdmissibleError, match="presentation"):
+            s.append(ev(scope, "cited", 5))
+        p, res = s.append(ev(scope, "presented", 1))
+        assert res == "written"
+        _, res = s.append(ev(scope, "presented", 1, observed_at=BOUND + timedelta(hours=2)))
+        assert res == "duplicate"
+        with pytest.raises(NotAdmissibleError, match="presentation"):
+            s.append(ev(scope, "cited", 5, run_id="run-b"))
+        with pytest.raises(NotAdmissibleError, match="presentation"):
+            s.append(ev(scope, "cited", 0))  # cited before it was presented
+        _, res = s.append(ev(scope, "cited", 5))
+        assert res == "written"
+        for state in ("applied", "verified"):
+            with pytest.raises(NotAdmissibleError, match="not recorded yet"):
+                s.append(ev(scope, state, 9))
+        with pytest.raises(NotAdmissibleError, match="before it was bound"):
+            s.append(ev(scope, "presented", -60 * 24))
+        # An event for another scope of the same lesson is refused.
+        foreign = scope.model_copy(update={"project_id": P2})
+        with pytest.raises(UnboundLessonError, match="binding"):
+            s.append(ev(foreign, "presented", 2))
+        unbound = scope.model_copy(update={"lesson_id": str(uuid4())})
+        with pytest.raises(UnboundLessonError, match="no stored binding"):
+            s.append(ev(unbound, "presented", 2))
+        got = s.events(scope)
+        assert [e.state for e in got] == ["presented", "cited"]
+        assert status(scope, got).furthest == "cited" and not status(scope, got).invalid
+        assert p in got
 
 
-def test_json_tenant_scope_never_reaches_another_tenant(store) -> None:  # type: ignore[no-untyped-def]
+def _inject(s: LessonStore, e: LessonEvent) -> None:
+    """Write a row as if someone bypassed the store."""
+    data = json.loads(s.path.read_text())
+    key = f"{e.scope.tenant_id}:{e.scope.lesson_id}"
+    data["events"].setdefault(key, {})[e.idempotency_key] = e.model_dump(mode="json")
+    s.path.write_text(json.dumps(data))
+
+
+def test_json_stored_history_is_validated_not_projected(store) -> None:  # type: ignore[no-untyped-def]
+    """Dot #788 hold 1: valid-looking applied/verified rows, or a citation
+    without its presentation, written around the store, are refused on read
+    and block further appends; they never read as progress."""
     s, _, r = store
     rec = lesson(r)
-    tb, _ = s.bind(rec, bound_at=BOUND)
-    with tenant_scope(OTHER_T):
-        with pytest.raises(LessonTenantScopeError):
-            s.binding(T, str(rec.id))
-        with pytest.raises(LessonTenantScopeError):
-            s.events(tb.scope)
-        with pytest.raises(LessonTenantScopeError):
-            s.append(ev(tb.scope, "presented", 1))
-        with pytest.raises(LessonTenantScopeError):
-            s.bind(rec, bound_at=BOUND)
+    with tenant_scope(T):
+        tb, _ = s.bind(rec, bound_at=BOUND)
+        scope = tb.scope
+        s.append(ev(scope, "presented", 1))
+        s.append(ev(scope, "cited", 2))
+    for state in ("applied", "verified"):
+        before = s.path.read_text()
+        _inject(s, ev(scope, state, 3 if state == "applied" else 4))
+        with tenant_scope(T):
+            with pytest.raises(InvalidHistoryError, match="no T-2 evidence"):
+                s.events(scope)
+            with pytest.raises(InvalidHistoryError):
+                s.append(ev(scope, "presented", 9))
+        s.path.write_text(before)
+    _inject(s, ev(scope, "cited", 5, run_id="run-z"))
+    with tenant_scope(T), pytest.raises(InvalidHistoryError, match="never presented"):
+        s.events(scope)
 
 
-def test_retro_store_for_scope_lists_one_scope(tmp_path: Path) -> None:
+def test_json_source_is_rechecked_on_read_and_append(store) -> None:  # type: ignore[no-untyped-def]
+    s, retros, r = store
+    rec = lesson(r)
+    with tenant_scope(T):
+        tb, _ = s.bind(rec, bound_at=BOUND)
+        s.append(ev(tb.scope, "presented", 1))
+    data = json.loads(retros.path.read_text())
+    data["retros"][r.id]["lessons"][0]["receipt_ids"] = ["forged"]
+    retros.path.write_text(json.dumps(data))
+    with tenant_scope(T):
+        for call in (
+            lambda: s.binding(T, str(rec.id)),
+            lambda: s.events(tb.scope),
+            lambda: s.append(ev(tb.scope, "presented", 2)),
+            lambda: s.scope_of(rec, tenant_id=T),
+        ):
+            with pytest.raises(UnboundLessonError, match="source"):
+                call()
+
+
+def test_json_needs_the_active_tenant_scope(store) -> None:  # type: ignore[no-untyped-def]
+    """Dot #788 hold 2: a tenant id the caller passes is not authorization."""
+    s, retros, r = store
+    rec = lesson(r)
+    with tenant_scope(T):
+        tb, _ = s.bind(rec, bound_at=BOUND)
+    for scope_of in (None, OTHER_T):
+        ctx = tenant_scope(scope_of) if scope_of else contextlib.nullcontext()
+        with ctx:
+            for call in (
+                lambda: s.bind(rec, bound_at=BOUND),
+                lambda: s.binding(T, str(rec.id)),
+                lambda: s.scope_of(rec, tenant_id=T),
+                lambda: s.append(ev(tb.scope, "presented", 1)),
+                lambda: s.events(tb.scope),
+            ):
+                with pytest.raises(LessonTenantScopeError):
+                    call()
+            with pytest.raises(RetroScopeError):
+                retros.for_scope(T, P, 1)
+
+
+def test_retro_store_for_scope_lists_one_scope_in_its_own_scope(tmp_path: Path) -> None:
     retros = RetroStore(tmp_path / "r.json")
     a = retros.write(retro(decision="a", window=T0 + timedelta(days=7)))
     b = retros.write(retro(decision="b"))
     retros.write(retro(project_id=P2, decision="c"))
     retros.write(retro(generation=2, decision="d"))
-    assert [x.id for x in retros.for_scope(T, P, 1)] == [b.id, a.id]
+    retros.write(retro(tenant=OTHER_T, decision="e"))
+    with tenant_scope(T):
+        assert [x.id for x in retros.for_scope(T, P, 1)] == [b.id, a.id]
+        with pytest.raises(RetroScopeError):
+            retros.for_scope(OTHER_T, P, 1)
+    with pytest.raises(RetroScopeError):
+        retros.for_scope(T, P, 1)

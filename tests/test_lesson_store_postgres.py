@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from minions.db.connection import tenant_scope
 from minions.lessons.provenance import UntrustedSourceError, retro_source_id
@@ -23,7 +24,8 @@ from minions.lessons.store import (
     LessonTenantScopeError,
     NotAdmissibleError,
 )
-from minions.lessons.store_postgres import PostgresLessonStore
+from minions.lessons.store_postgres import PostgresLessonStore, _event_cols
+from minions.retro.store import RetroScopeError
 from minions.retro.store_postgres import PostgresRetroStore
 from tests.test_lesson_store import BOUND, CANDIDATE, OTHER_T, P2, P, T, ev, lesson, retro
 
@@ -72,8 +74,10 @@ def test_native_bind_from_the_stored_retro_events_and_closes(pg) -> None:  # typ
     r = retros.write(retro())
     other = retros.write(retro(tenant=OTHER_T, decision="o"))
     rec = lesson(r)
-    with pytest.raises(UntrustedSourceError, match="tenant scope"):
+    with pytest.raises(LessonTenantScopeError):
         store.bind(rec, bound_at=BOUND)
+    with pytest.raises(RetroScopeError):
+        retros.for_scope(T, P, 1)
     with tenant_scope(T):
         tb, res = store.bind(rec, bound_at=BOUND)
         assert res == "written" and tb.binding.project_id == P
@@ -163,8 +167,7 @@ def test_native_rls_append_only_and_schema_backstops(pg) -> None:  # type: ignor
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             as_app(sql)
-    # Backstops as the owner: a retro binding is never protected; an event
-    # needs its exact binding; a typed row; columns equal to the JSON.
+    # Backstops as the owner: a retro binding is never protected.
     with pytest.raises(psycopg.errors.CheckViolation, match="retro_standard"):
         conn.execute(
             "INSERT INTO lesson_bindings SELECT tenant_id, %s, lesson_version, "
@@ -174,37 +177,96 @@ def test_native_rls_append_only_and_schema_backstops(pg) -> None:  # type: ignor
             "'{protection}', '\"owner\"') FROM lesson_bindings",
             (NEW_LESSON, NEW_LESSON),
         )
-    with pytest.raises(psycopg.errors.ForeignKeyViolation):
-        conn.execute(
-            "INSERT INTO lesson_events SELECT tenant_id, lesson_id, lesson_version, %s, "
-            "generation, seat, state, decision_id, run_id, order_id, order_revision, evidence, "
-            "source_time, observed_at, repeat('c', 64), "
-            "jsonb_set(event, '{scope,project_id}', to_jsonb(%s::text)) FROM lesson_events",
-            (P2, P2),
-        )
-    with pytest.raises(psycopg.errors.CheckViolation):
-        conn.execute(
-            "INSERT INTO lesson_events SELECT tenant_id, lesson_id, lesson_version, project_id, "
-            "generation, seat, 'cited', decision_id, run_id, order_id, order_revision, evidence, "
-            "source_time, observed_at, repeat('d', 64), event FROM lesson_events"
-        )
-    with pytest.raises(psycopg.errors.CheckViolation):
+    # Columns must equal their JSON.
+    with pytest.raises(psycopg.errors.CheckViolation, match="identity"):
         conn.execute(
             "INSERT INTO lesson_events SELECT tenant_id, lesson_id, lesson_version, project_id, "
             "generation, seat, state, 'another-decision', run_id, order_id, order_revision, "
             "evidence, source_time, observed_at, repeat('e', 64), event FROM lesson_events"
-        )
-    with pytest.raises(psycopg.errors.ForeignKeyViolation):
-        conn.execute(
-            "INSERT INTO lesson_bindings SELECT tenant_id, %s, lesson_version, "
-            "project_id, generation, seat, source_kind, %s, source_item, source_revision, "
-            "decision_id, terminal_receipt_id, protection, bound_at, "
-            "jsonb_set(jsonb_set(binding, '{binding,lesson_id}', to_jsonb(%s::text)), "
-            "'{source_ref}', to_jsonb(%s::text)) FROM lesson_bindings",
-            (NEW_LESSON, NEW_REF, NEW_LESSON, NEW_REF),
         )
     assert lid
 
 
 NEW_REF = str(uuid4())
 NEW_LESSON = str(uuid4())
+
+
+def _binding_sql(**over: str) -> str:
+    """An INSERT copying the stored binding under a new lesson id, with the
+    given columns (and their JSON) replaced, so only the guard can refuse it."""
+    cols = {
+        "project_id": "project_id", "generation": "generation", "source_ref": "source_ref",
+        "decision_id": "decision_id",
+    }  # fmt: skip
+    cols.update(over)
+    js = "jsonb_set(binding, '{binding,lesson_id}', to_jsonb(%(lesson)s::text))"
+    for k in over:
+        path = "{binding," + k + "}" if k in ("project_id", "generation") else "{" + k + "}"
+        val = f"to_jsonb(({cols[k]})::text)" if k != "generation" else f"to_jsonb({cols[k]})"
+        js = f"jsonb_set({js}, '{path}', {val})"
+    return (
+        "INSERT INTO lesson_bindings SELECT tenant_id, %(lesson)s::uuid, lesson_version, "
+        f"{cols['project_id']}, {cols['generation']}, seat, source_kind, {cols['source_ref']}, "
+        f"source_item, source_revision, {cols['decision_id']}, terminal_receipt_id, protection, "
+        f"bound_at, {js} FROM lesson_bindings"
+    )
+
+
+def test_native_app_role_cannot_write_what_the_store_forbids(pg) -> None:  # type: ignore[no-untyped-def]
+    """Dot #788 hold 1, at the database boundary, as the app role in tenant T."""
+    import psycopg
+
+    conn, store, retros = pg
+    r = retros.write(retro())
+    foreign = retros.write(retro(tenant=OTHER_T, decision="o"))
+    sib = retros.write(retro(project_id=P2, decision="s"))
+    gen2 = retros.write(retro(generation=2, decision="g"))
+    rec = lesson(r)
+    with tenant_scope(T):
+        tb, _ = store.bind(rec, bound_at=BOUND)
+        store.append(ev(tb.scope, "presented", 1))
+
+    def as_app(sql: str, params: dict[str, object] | tuple[object, ...] = ()) -> None:
+        with conn.transaction():
+            conn.execute("SET LOCAL ROLE minions_app")
+            conn.execute("SELECT set_config('app.tenant_id', %s, true)", (T,))
+            conn.execute(sql, params)
+
+    bad_sources = [
+        ({"source_ref": f"'{foreign.id}'::uuid"}, "cross-tenant retro"),
+        ({"source_ref": f"'{sib.id}'::uuid"}, "same-tenant sibling project's retro"),
+        ({"source_ref": f"'{gen2.id}'::uuid"}, "same-tenant other generation's retro"),
+        ({"project_id": f"'{P2}'::uuid"}, "binding claims another project"),
+        ({"generation": "2"}, "binding claims another generation"),
+        ({"decision_id": "'decision-x'"}, "binding claims another decision"),
+    ]
+    for over, why in bad_sources:
+        with pytest.raises(psycopg.errors.CheckViolation, match="source retro"):
+            as_app(_binding_sql(**over), {"lesson": str(uuid4())})
+        assert why
+    # Applied and verified: complete, model-valid rows with correct hashes.
+    for state in ("applied", "verified"):
+        e = ev(tb.scope, state, 5)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            as_app(
+                "INSERT INTO lesson_events VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "%s, %s, %s, %s, %s)",
+                (*_event_cols(e), Jsonb(e.model_dump(mode="json"))),
+            )
+    # A citation without its run's presentation.
+    c = ev(tb.scope, "cited", 6, run_id="run-z")
+    with pytest.raises(psycopg.errors.CheckViolation, match="presentation"):
+        as_app(
+            "INSERT INTO lesson_events VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s)",
+            (*_event_cols(c), Jsonb(c.model_dump(mode="json"))),
+        )
+    # A valid citation by the app role still goes in.
+    ok = ev(tb.scope, "cited", 7)
+    as_app(
+        "INSERT INTO lesson_events VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+        "%s, %s, %s, %s, %s)",
+        (*_event_cols(ok), Jsonb(ok.model_dump(mode="json"))),
+    )
+    with tenant_scope(T):
+        assert [e.state for e in store.events(tb.scope)] == ["presented", "cited"]
