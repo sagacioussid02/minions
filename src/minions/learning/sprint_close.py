@@ -263,6 +263,11 @@ def apply_sprint_review_thumbs(
 # --- planner reads ------------------------------------------------------------
 
 
+#: ``lessons.provenance.RETRO_SOURCE``, spelled here so this module does not
+#: import the lesson stack (a test pins the two equal).
+RETRO_LESSON_SOURCE = "retro"
+
+
 def project_keys(project: str, tenant_id: str | None = None) -> list[str]:
     """The store keys a project's rows may live under: the bare name,
     plus ``<tenant>:<project>`` for the sprint's tenant."""
@@ -285,6 +290,11 @@ def learning_rows_for_project(
     seen: set[str] = set()
     for key in project_keys(project, tenant_id):
         for row in store.list_relevant(project=key, limit=limit, include_global=False):
+            # K-5: a retro lesson reaches a prompt only through the scoped
+            # presentation step (by canonical project id, generation and
+            # seat, with a presented event), never by project name here.
+            if row.source_type == RETRO_LESSON_SOURCE:
+                continue
             if str(row.id) not in seen:
                 seen.add(str(row.id))
                 rows.append(row)

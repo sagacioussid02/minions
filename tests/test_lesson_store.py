@@ -17,17 +17,19 @@ from minions.lessons.provenance import (
     TrustedBinding,
     UntrustedSourceError,
     bind_from_retro,
+    candidate_revision,
+    candidate_seat,
     check_source,
     close_pin,
     closes_from,
     decays_trusted,
+    lesson_uuid,
     parse_retro_source_id,
     retro_source_id,
     verify_binding,
 )
 from minions.lessons.state import LessonEvent, LessonScope, UnboundLessonError, status
 from minions.lessons.store import (
-    BindingConflictError,
     InvalidHistoryError,
     LessonStore,
     LessonTenantScopeError,
@@ -77,6 +79,8 @@ def lesson(r: Retro, **kw: object) -> AgentLearningRecord:
         "created_at": T0 + timedelta(days=7),
     }  # fmt: skip
     base.update(kw)
+    # #815 r3: a candidate's lesson has one deterministic id.
+    base.setdefault("id", lesson_uuid(str(base["source_id"])))
     return AgentLearningRecord.model_validate(base)
 
 
@@ -348,40 +352,90 @@ CAPITAL_CANDIDATE = LessonCandidate(
 
 
 def capital_lesson(r: Retro, **kw: object) -> AgentLearningRecord:
-    """A lesson recorded by a writer that kept the role's own casing, both
-    in the record's role and in the source id it formatted from that role."""
-    base: dict[str, object] = {
-        "role": "Engineer",
-        "source_id": f"{r.id}#Engineer:preflight:test",
-    }
+    """A lesson whose record keeps the role's own casing, taken from a retro
+    candidate recorded as ``Engineer``. Its source id is the canonical one,
+    as the producer writes it (#815 strict identity)."""
+    base: dict[str, object] = {"role": "Engineer"}
     base.update(kw)
     return lesson(r, **base)
 
 
+ALIAS = "#Engineer:preflight:test"  # the role-cased spelling of the source id
+
+
 def test_capitalized_role_binds_under_the_canonical_seat() -> None:
     r = retro(lessons=[CAPITAL_CANDIDATE])
-    # Both spellings of the source id parse to the same canonical seat.
-    assert parse_retro_source_id(f"{r.id}#Engineer:preflight:test") == (
-        r.id,
-        "engineer",
-        "preflight:test",
-    )
-    assert parse_retro_source_id(retro_source_id(r.id, "engineer", "preflight:test")) == (
-        r.id,
-        "engineer",
-        "preflight:test",
-    )
+    canonical = retro_source_id(r.id, "Engineer", "preflight:test")
+    assert canonical == retro_source_id(r.id, "engineer", "preflight:test")
+    assert parse_retro_source_id(canonical) == (r.id, "engineer", "preflight:test")
     rec = capital_lesson(r)
     tb = bind_from_retro(rec, r, bound_at=BOUND)
     assert tb.binding.seat == "engineer"
     assert tb.source_item == "engineer:preflight:test"
-    # The same candidate named by the canonical source id, with the role
-    # still capitalized on the record, is the same binding and revision.
-    canon = bind_from_retro(lesson(r, role="Engineer"), r, bound_at=BOUND)
+    # The same candidate with the role in lowercase on the record is the
+    # same binding and revision: the candidate's casing is data, not identity.
+    canon = bind_from_retro(lesson(r), r, bound_at=BOUND)
     assert canon.binding.seat == tb.binding.seat
     assert canon.source_item == tb.source_item
     assert canon.source_revision == tb.source_revision
     assert verify_binding(rec, tb, r) == tb.scope
+
+
+def test_role_cased_source_id_is_refused_not_aliased() -> None:
+    # #815 x #828: the role-cased spelling of the source id is another
+    # identity, refused at parse and at bind, with its own id or with the
+    # canonical lesson's id.
+    r = retro(lessons=[CAPITAL_CANDIDATE])
+    alias = f"{r.id}{ALIAS}"
+    with pytest.raises(UntrustedSourceError):
+        parse_retro_source_id(alias)
+    canonical_id = lesson_uuid(retro_source_id(r.id, "engineer", "preflight:test"))
+    for rec in (
+        capital_lesson(r, source_id=alias),
+        capital_lesson(r, source_id=alias, id=canonical_id),
+    ):
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            bind_from_retro(rec, r, bound_at=BOUND)
+
+
+def test_candidate_revision_never_depends_on_the_seat_casing() -> None:
+    # #815 r5 (Dot): #828 hashes the candidate's canonical seat; a binding
+    # written under that rule must still verify here, and the other way round.
+    lower = CAPITAL_CANDIDATE.model_copy(update={"seat": "engineer"})
+    r_cap = retro(lessons=[CAPITAL_CANDIDATE])
+    r_low = retro(lessons=[lower])
+    assert r_cap.id == r_low.id
+    assert candidate_revision(r_cap, CAPITAL_CANDIDATE) == candidate_revision(r_low, lower)
+    tb_cap = bind_from_retro(capital_lesson(r_cap), r_cap, bound_at=BOUND)
+    tb_low = bind_from_retro(lesson(r_low), r_low, bound_at=BOUND)
+    assert tb_cap.source_revision == tb_low.source_revision
+    assert verify_binding(lesson(r_low), tb_cap, r_low) == tb_cap.scope
+    assert verify_binding(capital_lesson(r_cap), tb_low, r_cap) == tb_low.scope
+
+
+@pytest.mark.parametrize(
+    ("seat", "readable"),
+    [
+        ("engineer", True),
+        ("Engineer", True),
+        (" Engineer ", True),  # plain spaces: Python strip == Postgres btrim
+        ("\tEngineer\t", False),  # btrim keeps tabs: the stores would disagree
+        ("Engineer\n", False),
+        ("Eng\u00efneer", False),  # non-ASCII folding is collation-dependent
+    ],
+)
+def test_a_candidate_seat_binds_only_where_both_stores_read_it_alike(
+    seat: str, readable: bool
+) -> None:
+    c = CAPITAL_CANDIDATE.model_copy(update={"seat": seat})
+    r = retro(lessons=[c])
+    assert (candidate_seat(seat) == "engineer") is readable
+    rec = capital_lesson(r)
+    if readable:
+        assert bind_from_retro(rec, r, bound_at=BOUND).binding.seat == "engineer"
+    else:
+        with pytest.raises(UntrustedSourceError):
+            bind_from_retro(rec, r, bound_at=BOUND)
 
 
 def test_json_capitalized_role_round_trips(tmp_path: Path) -> None:
@@ -403,6 +457,11 @@ def test_json_capitalized_role_round_trips(tmp_path: Path) -> None:
         got, res = s.append(presented)
         assert res == "written" and got == presented
         assert s.events(scope) == [presented]
+        # The role-cased alias of the same candidate never binds.
+        alias = capital_lesson(r, source_id=f"{r.id}{ALIAS}")
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            s.bind(alias, bound_at=BOUND)
+        assert s.binding(T, str(alias.id)) is None
 
 
 # ---- JSON store ----------------------------------------------------------------
@@ -438,7 +497,9 @@ def test_json_bind_is_idempotent_and_never_rebinds(store) -> None:  # type: igno
                 "fact": "Other.",
             }
         )
-        with pytest.raises(BindingConflictError):
+        # #815 r3: refused before the store looks, since the id is not the
+        # other candidate's deterministic id.
+        with pytest.raises(UntrustedSourceError, match="deterministic id"):
             s.bind(moved, bound_at=BOUND)
         # A legacy name-only lesson has no binding and no scope.
         legacy = lesson(r, source_type="engineer_run", source_id="run-1")

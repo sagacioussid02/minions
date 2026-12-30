@@ -647,6 +647,24 @@ def _close_retro(
         found, _ = resolve_canonical(manifests_by_key.get((d.tenant_id, d.project)))
         return int(found.ref.generation) if found is not None else None
 
+    def lessons_for(retro: Any) -> str:
+        """K-5's first producer: record and bind the retro's lessons. The
+        stores are built here, inside the hook's error boundary."""
+        from datetime import UTC
+        from datetime import datetime as _dt
+
+        from minions.learning.store_factory import make_agent_learning_store
+        from minions.lessons.producer import produce
+        from minions.lessons.store_factory import make_lesson_store
+
+        return produce(
+            retro,
+            learning=make_agent_learning_store(data / "agent_learning.json"),
+            lessons=make_lesson_store(),
+            retros=make_retro_store(),
+            now=_dt.now(UTC),
+        ).code()
+
     return make_close_retro(
         store_for=make_retro_store,
         manifest_for=lambda d: manifests_by_key.get((d.tenant_id, d.project)),
@@ -659,6 +677,7 @@ def _close_retro(
             scope.tenant_id, scope.project_id, scope.generation
         ),
         current_generation_for=current_generation_for,
+        lessons_for=lessons_for,
     )
 
 
