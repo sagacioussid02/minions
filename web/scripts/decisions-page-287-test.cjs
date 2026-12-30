@@ -77,7 +77,9 @@ test("escalations are split out from ordinary questions", () => {
   assert.deepEqual(questions.map((q) => q.id), ["a", "c"]);
 });
 
-function page(tenant, approvals, planning = []) {
+const waitingLib = load("lib/questions-waiting.ts");
+
+function page(tenant, approvals, planning = [], waiting = waitingLib.NO_QUESTIONS) {
   return load("app/hq/decisions/page.tsx", {
     "next/link": link,
     "@/components/home/LaunchBriefNotice": load("components/home/LaunchBriefNotice.tsx", { "next/link": link }),
@@ -86,6 +88,7 @@ function page(tenant, approvals, planning = []) {
     "@/lib/db": { sql: () => async () => [] },
     "@/lib/decisions-inbox": { ...inbox, listPendingApprovals: async () => approvals },
     "@/lib/tenant": { getCurrentTenant: async () => tenant },
+    "@/lib/questions-waiting": { ...waitingLib, waitingQuestionCounts: async () => waiting },
   });
 }
 
@@ -144,6 +147,7 @@ function crewQuestions(data) {
     "@tanstack/react-query": { useQuery: () => ({ data, isError: false, isLoading: false }) },
     "@/components/crew/QuestionsInbox": { AnswerForm: marker("answer-form") },
     "@/lib/decisions-inbox": inbox,
+    "@/lib/questions-waiting": waitingLib,
   });
 }
 
@@ -191,4 +195,49 @@ test("plan items: absent or unparseable plans yield no items, never a guess", ()
   assert.equal(inbox.planItemsOf(null).length, 0);
   assert.equal(inbox.planItemsOf("not json").length, 0);
   assert.equal(inbox.planItemsOf({ nope: true }).length, 0);
+});
+
+
+// #789: one waiting count on Decisions, the same Home and the overlay show.
+test("the founder's Decisions page says how many questions and merge requests wait", async () => {
+  const html = renderToStaticMarkup(
+    await page({ tenant_id: TID, founder: true }, [], [], { ...waitingLib.NO_QUESTIONS, total: 33, mergeRequests: 6 }).default(),
+  );
+  assert.match(html, /33 questions waiting on you · 6 merge requests waiting on you\./);
+  // #804 (Dot): a pending prompt alone isn't proof a PR is ready to merge.
+  assert.doesNotMatch(html, /ready (for you )?to merge/);
+});
+
+test("a tenant's Decisions headline is the server count, merge prompts apart", () => {
+  const m = crewQuestions({
+    questions: [
+      question({ id: "a" }),
+      question({ id: "m", kind: "merge_pr" }),
+      question({ id: "b", status: "escalated" }),
+    ],
+    waiting: { ...waitingLib.NO_QUESTIONS, total: 2, mergeRequests: 1 },
+    remaining: { questions: 0, merges: 0 },
+  });
+  const html = renderToStaticMarkup(React.createElement(m.CrewQuestions));
+  assert.match(html, /data-waiting-total="2"/);
+  assert.match(html, /2 questions waiting on you · 1 merge request waiting on you/);
+  assert.match(html, /id="questions"[^>]*data-count="1"/);
+  assert.match(html, /id="merge-requests"[^>]*data-count="1"/);
+  assert.doesNotMatch(html, /showing the first|more waiting/);
+});
+
+test("Decisions says how many more of each kind wait past the first page and offers them (#804)", () => {
+  const m = crewQuestions({
+    questions: [
+      question({ id: "a", cursor: "2026-12-30T00:00:00.000000Z|2026-12-01T00:00:00.000000Z|a" }),
+      question({ id: "m", kind: "merge_pr", cursor: "infinity|2026-12-02T00:00:00.000000Z|m" }),
+    ],
+    waiting: { ...waitingLib.NO_QUESTIONS, total: 201, mergeRequests: 4 },
+    remaining: { questions: 200, merges: 3 },
+  });
+  const html = renderToStaticMarkup(React.createElement(m.CrewQuestions));
+  assert.match(html, /201 questions waiting on you · 4 merge requests waiting on you/);
+  assert.match(html, /showing the first 1 question and 1 merge request/);
+  assert.match(html, /id="questions"[\s\S]*data-remaining="200"[^>]*>200 more waiting\.[\s\S]*Show more/);
+  assert.match(html, /id="merge-requests"[\s\S]*data-remaining="3"/);
 });

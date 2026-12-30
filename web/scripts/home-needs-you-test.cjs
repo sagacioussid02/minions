@@ -30,7 +30,7 @@ const cron = load("lib/cron-schedule.ts", {
   "../../src/minions/scheduled/workflow_schedules.json": json("../../src/minions/scheduled/workflow_schedules.json"),
 });
 const incidents = load("lib/incidents.ts", { "./time-format": load("lib/time-format.ts") });
-const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts"), "./failure-events": load("lib/failure-events.ts") });
+const needs = load("lib/needs-you.ts", { "./cron-schedule": cron, "./incidents": incidents, "./time-format": load("lib/time-format.ts"), "./failure-events": load("lib/failure-events.ts"), "./questions-waiting": load("lib/questions-waiting.ts") });
 const roles = load("lib/roles.ts");
 const errors = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": errors });

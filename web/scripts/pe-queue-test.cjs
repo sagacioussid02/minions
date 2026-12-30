@@ -12,11 +12,19 @@ const HELD =
   "AND payload->>'escalated_at' IS NULL " +
   "AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))";
 
-for (const file of ["lib/needs-you.ts", "lib/upcoming.ts", "lib/question-overlay.ts", "lib/queries.ts"]) {
+for (const file of ["lib/questions-waiting.ts", "lib/upcoming.ts", "lib/queries.ts"]) {
   test(`${file} leaves the PE's questions out`, () => {
     assert.ok(read(file).includes(HELD));
   });
 }
+
+// #789: Home's count and the overlay's rows come from the one definition.
+test("Home's count and the overlay read the one waiting definition", () => {
+  assert.match(read("lib/needs-you.ts"), /waitingQuestionCounts\(db, tenantId\)/);
+  assert.match(read("lib/question-overlay.ts"), /waitingSnapshot\(db, tenantId,/);
+  const one = read("lib/questions-waiting.ts");
+  assert.equal(one.split(HELD).length - 1, 1); // one statement: the counts and the rows (#804)
+});
 
 test("the project page shows the PE's queue", () => {
   assert.match(read("app/hq/projects/[slug]/page.tsx"), /<PeQueuePanel questions=\{peQueue\}/);

@@ -142,11 +142,16 @@ export function isWaitingQuestion(q: Pick<Question, "status">): boolean {
 export function splitQuestions(qs: Question[]): {
   escalations: Question[];
   questions: Question[];
+  merges: Question[];
   settled: Question[];
 } {
+  // #789: a merge prompt waits on the owner but is a merge request, not
+  // a question, so it is listed and counted apart, as Home counts it.
+  const merge = (q: Question) => q.kind === "merge_pr";
   return {
-    escalations: qs.filter((q) => q.status === "escalated"),
-    questions: qs.filter((q) => q.status !== "escalated" && isWaitingQuestion(q)),
+    escalations: qs.filter((q) => q.status === "escalated" && !merge(q)),
+    questions: qs.filter((q) => q.status !== "escalated" && isWaitingQuestion(q) && !merge(q)),
+    merges: qs.filter((q) => isWaitingQuestion(q) && merge(q)),
     settled: qs.filter((q) => !isWaitingQuestion(q)),
   };
 }
