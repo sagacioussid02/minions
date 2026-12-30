@@ -1,4 +1,6 @@
-"""Postgres lesson state store (migration ``0074_lesson_state.sql``).
+"""Postgres lesson state store (migration ``0074_lesson_state.sql``;
+migration ``0076_lesson_binding_seat_case.sql`` makes its source guard
+compare candidate seats in canonical form, #818).
 
 Append-only, under the tenant's strict RLS. ``bind`` reads the lesson's
 retro from ``knowledge_retros`` in the same transaction that writes the

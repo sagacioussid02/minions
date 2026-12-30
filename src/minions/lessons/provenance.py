@@ -107,7 +107,14 @@ def retro_source_id(retro_id: str, seat: str, cause: str) -> str:
 
 
 def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
-    """``(retro id, seat, cause)``; anything else is refused."""
+    """``(retro id, seat, cause)``; anything else is refused.
+
+    The seat segment may arrive in the role's own spelling (``Engineer``,
+    ``Tech Lead``): a writer that formats the id from the role name directly
+    produces that form, and refusing it made such a lesson unbindable
+    (#818). The seat is normalized here, at the store boundary, so both
+    spellings name the same candidate and the returned seat is always the
+    canonical one. Every other part must still be spelled canonically."""
     head, sep, item = source_id.strip().partition("#")
     seat, sep2, cause = item.partition(":")
     if not sep or not sep2 or not seat or not _CAUSE.fullmatch(cause):
@@ -116,14 +123,16 @@ def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
         retro = _uuid(head)
     except ValueError as exc:
         raise UntrustedSourceError("not a retro lesson source id") from exc
-    if source_id.strip() != retro_source_id(retro, seat, cause):
+    stripped = source_id.strip()
+    if stripped != retro_source_id(retro, seat, cause) and stripped != f"{retro}#{seat}:{cause}":
         raise UntrustedSourceError("not the canonical spelling of a retro lesson source id")
     return retro, _seat(seat), cause
 
 
 def candidate_revision(retro: Retro, candidate: LessonCandidate) -> str:
     """The exact source the lesson was taken from: the retro's scope, its
-    terminal receipt and the candidate as written."""
+    terminal receipt and the candidate (its seat in canonical form, so the
+    revision never depends on the role's casing, #818)."""
     return _sha256(
         {
             "v": 1,
@@ -133,7 +142,7 @@ def candidate_revision(retro: Retro, candidate: LessonCandidate) -> str:
             "project_id": _uuid(retro.project_id),
             "generation": retro.generation,
             "decision_id": retro.decision_id,
-            "seat": candidate.seat,
+            "seat": _seat(candidate.seat),
             "cause": candidate.cause,
             "text": candidate.text,
             "receipt_ids": sorted(candidate.receipt_ids),
