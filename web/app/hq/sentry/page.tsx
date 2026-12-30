@@ -14,7 +14,10 @@ export default async function SentryPage() {
     loadSentryTargets(sql(), tenant.tenant_id),
   ]);
   const totalProjects = siteHealth.projects.length;
-  const counts = siteHealth.projects.map((p) => checkCounts(p));
+  // One as-of for the headline (#794 re-review): the same render-time
+  // reclassification the panel below applies to its rows.
+  const asOf = new Date();
+  const counts = siteHealth.projects.map((p) => checkCounts(p, asOf));
   const verified = counts.reduce((n, c) => n + c.verified, 0);
   const totalChecks = counts.reduce((n, c) => n + c.total, 0);
 

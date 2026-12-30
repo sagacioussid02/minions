@@ -126,13 +126,13 @@ test("the Sentry page lists the URL and its source, or what's missing", () => {
 test("a deployed site with no check yet is waiting, not unconfigured and not green", () => {
   const tile = sentry.siteTile(health(), [target()], NOW);
   assert.equal(tile.text, "Waiting for the first check");
-  assert.deepEqual({ ...sentry.siteCounts(health(), [target()]) }, { green: 0, total: 1, waiting: 1 });
+  assert.deepEqual({ ...sentry.siteCounts(health(), [target()], NOW) }, { green: 0, total: 1, waiting: 1 });
 });
 
 test("site counts: sampled sites count even without a tenant target", () => {
-  assert.deepEqual({ ...sentry.siteCounts(health(project()), [target()]) }, { green: 1, total: 1, waiting: 0 });
-  assert.deepEqual({ ...sentry.siteCounts(health(project()), []) }, { green: 1, total: 1, waiting: 0 });
-  assert.deepEqual({ ...sentry.siteCounts(health(), []) }, { green: 0, total: 0, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), [target()], NOW) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(project()), [], NOW) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(health(), [], NOW) }, { green: 0, total: 0, waiting: 0 });
 });
 
 const Link = ({ href, children, ...rest }) => React.createElement("a", { href, ...rest }, children);
@@ -149,8 +149,14 @@ const sidebar = load("components/sidebar/Sidebar.tsx", {
 });
 
 test("the sidebar's first paint is the server's site state, never an empty 'not configured'", () => {
+  // Fresh relative to the render instant: the tile reclassifies cached
+  // states at render time (#794 re-review), so a fixed old stamp would
+  // now — correctly — paint stale instead of up.
+  const fresh = new Date(Date.now() - 2 * 60 * 1000).toISOString();
   const html = renderToStaticMarkup(
-    React.createElement(sidebar.SentryTile, { initial: { ...health(project()), targets: [target()] } }),
+    React.createElement(sidebar.SentryTile, {
+      initial: { ...health(project({}, [check({ last_check_at: fresh, last_ok_at: fresh })])), targets: [target()] },
+    }),
   );
   assert.match(html, /1 \/ 1/);
   assert.match(html, /demo-site is up/);
@@ -173,8 +179,8 @@ test("a declared check with no sample is unverified, never invisible or green", 
   const auth = p.checks.find((c) => c.check_path === "/api/me");
   assert.equal(auth.state, "unverified");
   assert.equal(auth.name, "Guest auth");
-  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 1, failing: 0, unverified: 1, total: 2 });
-  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 0, total: 1, waiting: 1 });
+  assert.deepEqual({ ...sentry.checkCounts(p, NOW) }, { verified: 1, failing: 0, unverified: 1, stale: 0, total: 2 });
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()], NOW) }, { green: 0, total: 1, waiting: 1 });
   const tile = sentry.siteTile(merged, [target()], NOW);
   assert.equal(tile.tone, "attention");
   assert.equal(tile.text, "demo-site: 1 of 2 checks verified");
@@ -186,8 +192,8 @@ test("a monitored project with no samples at all appears, all unverified", () =>
   ]);
   assert.equal(merged.projects.length, 1);
   assert.deepEqual(
-    { ...sentry.checkCounts(merged.projects[0]) },
-    { verified: 0, failing: 0, unverified: 1, total: 1 },
+    { ...sentry.checkCounts(merged.projects[0], NOW) },
+    { verified: 0, failing: 0, unverified: 1, stale: 0, total: 1 },
   );
 });
 
@@ -236,8 +242,8 @@ test("a sampled check the manifest no longer declares disappears", () => {
   assert.equal(p.checks[0].state, "verified");
   assert.equal(p.checks[1].state, "unverified");
   assert.equal(p.ok, true);
-  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 1, failing: 0, unverified: 1, total: 2 });
-  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 0, total: 1, waiting: 1 });
+  assert.deepEqual({ ...sentry.checkCounts(p, NOW) }, { verified: 1, failing: 0, unverified: 1, stale: 0, total: 2 });
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()], NOW) }, { green: 0, total: 1, waiting: 1 });
   const tile = sentry.siteTile(merged, [target()], NOW);
   assert.equal(tile.text, "demo-site: 1 of 2 checks verified");
 });
@@ -290,7 +296,7 @@ test("a declared check that is still failing keeps the project failing after sub
     ["/api/me"],
   );
   assert.equal(p.ok, false);
-  assert.deepEqual({ ...sentry.checkCounts(p) }, { verified: 0, failing: 1, unverified: 0, total: 1 });
+  assert.deepEqual({ ...sentry.checkCounts(p, NOW) }, { verified: 0, failing: 1, unverified: 0, stale: 0, total: 1 });
 });
 
 test("a declared name lands on the sampled check it belongs to", () => {
@@ -300,5 +306,5 @@ test("a declared name lands on the sampled check it belongs to", () => {
   ]);
   assert.equal(merged.projects[0].checks[0].name, "Guest auth");
   assert.equal(merged.projects[0].checks[0].state, "verified");
-  assert.deepEqual({ ...sentry.siteCounts(merged, [target()]) }, { green: 1, total: 1, waiting: 0 });
+  assert.deepEqual({ ...sentry.siteCounts(merged, [target()], NOW) }, { green: 1, total: 1, waiting: 0 });
 });

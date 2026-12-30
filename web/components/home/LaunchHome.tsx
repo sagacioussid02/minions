@@ -152,7 +152,7 @@ export function ReviewQueueCard({ items, nowMs }: { items: QueueItem[]; nowMs: n
     <section aria-label="Review queue" className={card}>
       <h2 className={title}>Review queue</h2>
       <p className="mt-0.5 mb-3 text-xs text-[var(--text-muted)]">
-        Earlier waves first, then higher risk, then oldest. Low and medium risk can merge on their own once you have
+        Confirmed open implementation PRs only; dossier approvals are separate. Earlier waves first, then higher risk, then oldest. Low and medium risk can merge on their own once you have
         agreed to that.
       </p>
       <ol className="space-y-2">
