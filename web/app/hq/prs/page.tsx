@@ -1,4 +1,4 @@
-import { listOpenPrs, type OpenPr } from "@/lib/queries";
+import { isRecordedCrewApproved, listOpenPrs, openPrApprovalLine, openPrSummary, type OpenPr } from "@/lib/queries";
 
 export const dynamic = "force-dynamic";
 
@@ -11,8 +11,7 @@ export default async function OpenPrsPage() {
   // project's own repo. PR 5 task 1 adds the existence half: rows no
   // sync has confirmed against GitHub don't count either. Unverified
   // references are still listed, marked.
-  const verified = prs.filter((pr) => pr.unverifiedReason === null && pr.syncConfirmed).length;
-  const unverified = prs.length - verified;
+  const { confirmedOpen: verified, unconfirmed: unverified } = openPrSummary(prs);
 
   return (
     <main className="min-h-screen p-4">
@@ -25,6 +24,9 @@ export default async function OpenPrsPage() {
             Pull requests last confirmed open on GitHub; stale observations are marked.
             {unverified > 0 &&
               ` ${unverified} more ${unverified === 1 ? "reference is" : "references are"} not confirmed open and not counted.`}
+          </p>
+          <p className="text-sm text-[var(--text-muted)]">
+            {openPrApprovalLine(prs)}. Recheck GitHub before merging.
           </p>
         </section>
         {prs.length === 0 ? (
@@ -97,7 +99,10 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
         <div className="mt-1 italic text-[var(--text-muted)]">Not synced yet</div>
       )}
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]">
-        {pr.reviewStatus && <span>review: {pr.reviewStatus}</span>}
+        {pr.reviewStatus && <span>review: {pr.reviewStatus === "crew_approved" ? isRecordedCrewApproved(pr) ? "crew-approved (recorded)" : "crew-approved (reference not counted)" : pr.reviewStatus}</span>}
+        {pr.kind === "implementation" && pr.reviewStatus === "crew_approved" && (
+          <span>{pr.freshReviewEvidence ? "Matching reviewed head and recent recorded green checks" : "Current readiness unconfirmed"}</span>
+        )}
         {pr.ci && <span>CI: {pr.ci}</span>}
         {pr.branch && <span className="font-mono">{pr.branch}</span>}
         {/* PR 5 task 1: GitHub's own review/check state, distinct from

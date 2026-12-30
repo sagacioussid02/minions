@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { MeetingDetail, MeetingTurn, Seat } from "@/lib/schemas";
+import { humanize } from "./format";
 
 /**
  * Headless meeting feed — the single source of truth shared by the 2D
@@ -241,6 +242,7 @@ function meetingReducer(state: State, action: Action): State {
       };
     case "turn": {
       const newTurns = [...state.meeting.turns, action.turn];
+      const preview = humanize(action.turn.content_full || action.turn.content_preview).preview;
       const newSeats: Seat[] = state.meeting.seats.map((seat) => {
         if (seat.agent_role !== action.turn.agent_role) {
           return { ...seat, is_speaking_now: false };
@@ -248,8 +250,7 @@ function meetingReducer(state: State, action: Action): State {
         return {
           ...seat,
           is_speaking_now: true,
-          last_turn_preview:
-            action.turn.content_preview || action.turn.content_full || seat.last_turn_preview,
+          last_turn_preview: preview || seat.last_turn_preview,
           last_turn_sequence: action.turn.sequence,
           agent_display_name:
             seat.agent_display_name ?? action.turn.agent_display_name ?? null,
@@ -261,7 +262,7 @@ function meetingReducer(state: State, action: Action): State {
           agent_display_name: action.turn.agent_display_name,
           seat_position: "center",
           is_speaking_now: true,
-          last_turn_preview: action.turn.content_preview || action.turn.content_full,
+          last_turn_preview: preview,
           last_turn_sequence: action.turn.sequence,
         });
       }
