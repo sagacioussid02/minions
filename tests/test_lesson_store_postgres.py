@@ -31,7 +31,8 @@ from tests.test_lesson_store import BOUND, CANDIDATE, OTHER_T, P2, P, T, ev, les
 
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
 MIGRATIONS = [
-    next(Path("src/minions/db/migrations").glob(f"{n}_*.sql")) for n in ("0069", "0071", "0074")
+    next(Path("src/minions/db/migrations").glob(f"{n}_*.sql"))
+    for n in ("0069", "0071", "0074", "0076")
 ]
 pytestmark = pytest.mark.skipif(not PG, reason="requires disposable MINIONS_TEST_DATABASE_URL")
 
@@ -109,6 +110,22 @@ def test_native_bind_from_the_stored_retro_events_and_closes(pg) -> None:  # typ
     )
     with tenant_scope(T), pytest.raises(BindingConflictError):
         store.bind(moved, bound_at=BOUND)
+
+
+def test_native_capitalized_role_round_trips(pg) -> None:  # type: ignore[no-untyped-def]
+    # #818: the candidate seat and the record's role keep the writer's
+    # casing; the binding must still save (migration 0076's guard compares
+    # seats in canonical form) and read back under the canonical seat.
+    _, store, retros = pg
+    r = retros.write(retro(lessons=[CANDIDATE.model_copy(update={"seat": "Engineer"})]))
+    rec = lesson(r, role="Engineer", source_id=f"{r.id}#Engineer:preflight:test")
+    with tenant_scope(T):
+        tb, res = store.bind(rec, bound_at=BOUND)
+        assert res == "written" and tb.binding.seat == "engineer"
+        again, res = store.bind(rec, bound_at=BOUND)
+        assert res == "duplicate" and again == tb
+        assert store.binding(T, str(rec.id)) == tb
+        assert store.scope_of(rec, tenant_id=T) == tb.scope
 
 
 def test_native_concurrent_appends_store_one_row_each(pg) -> None:  # type: ignore[no-untyped-def]
