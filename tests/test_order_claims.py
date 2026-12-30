@@ -18,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 from minions.db.connection import tenant_scope
+from minions.models.question import QuestionRecord, QuestionStatus
 from minions.orders.approval_store import (
     ApprovalRecord,
     ApprovalStore,
@@ -30,6 +31,7 @@ from minions.orders.claims import (
     ClaimError,
     Episode,
     ReceiptConflictError,
+    blocks_order_attempt,
     canonical_pr,
 )
 from minions.orders.identity import OrderIdentity
@@ -41,21 +43,50 @@ LEASE = timedelta(minutes=30)
 D = scope().decision_id
 
 
-def approve(tmp_path: Path, **over: object) -> ApprovalRecord:
-    st = ApprovalStore(tmp_path / f"approvals-{uuid4().hex}.json")
+def approve(
+    st: ApprovalStore, *, at: timedelta = timedelta(hours=-1), **over: object
+) -> ApprovalRecord:
     rec, _ = st.record(scope(**over), plan(), war_room_id=None, approval_event_id=str(uuid4()),
-                       approved_at=NOW - timedelta(hours=1), approved_by="owner")  # fmt: skip
+                       approved_at=NOW + at, approved_by="owner")  # fmt: skip
     return rec
 
 
 @pytest.fixture
-def approval(tmp_path: Path) -> ApprovalRecord:
-    return approve(tmp_path)
+def approvals(tmp_path: Path) -> ApprovalStore:
+    return ApprovalStore(tmp_path / "approvals.json")
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> ClaimStoreLike:
-    return ClaimStore(tmp_path / "claims.json")
+def approval(approvals: ApprovalStore) -> ApprovalRecord:
+    return approve(approvals)
+
+
+#: The owner's questions the store may read (tenant, id) -> record.
+QUESTIONS: dict[tuple[str, str], QuestionRecord] = {}
+
+
+@pytest.fixture
+def store(tmp_path: Path, approvals: ApprovalStore) -> ClaimStoreLike:
+    QUESTIONS.clear()
+    return ClaimStore(
+        tmp_path / "claims.json",
+        approvals=approvals,
+        questions=lambda t, q: QUESTIONS.get((t, q)),
+    )
+
+
+def owner_answered(att: Attempt, *, asked: timedelta, answered: timedelta, **over: object) -> str:
+    """File the owner's answer to the question bound to ``att``; its id."""
+    q = QuestionRecord(
+        project="tally", asker_role="engineer", asker_agent_id="engineer@tally",
+        target_role="operator", question="Which way?", related_decision_id=att.identity.decision_id,
+        blocks=blocks_order_attempt(att.attempt_id), status=QuestionStatus.ANSWERED,
+        answer="This way.", answered_by="operator", answered_at=NOW + answered,
+        created_at=NOW + asked,
+    )  # fmt: skip
+    q = q.model_copy(update=over)
+    QUESTIONS[(att.tenant_id, str(q.id))] = q
+    return str(q.id)
 
 
 def order(a: ApprovalRecord, i: int = 0) -> OrderIdentity:
@@ -71,7 +102,8 @@ def claim(
     purpose: str = "initial_open",
     episode: Episode | None = None,
 ):  # type: ignore[no-untyped-def]
-    return st.claim(ident, purpose=purpose, approval=a, now=NOW + at, lease=LEASE, episode=episode)  # type: ignore[arg-type]
+    # The store reads the current approval itself; ``a`` is never passed (#809 r2).
+    return st.claim(ident, purpose=purpose, now=NOW + at, lease=LEASE, episode=episode)  # type: ignore[arg-type]
 
 
 def opened(st: ClaimStoreLike, att: Attempt, at: timedelta = timedelta(minutes=5)) -> None:
@@ -90,7 +122,7 @@ def test_two_visits_for_one_order_pay_once(store: ClaimStoreLike, approval: Appr
 
     def visit(_: int) -> str:
         r = claim(store, approval, ident)
-        if r.attempt is not None and store.holds(r.attempt, approval, NOW):
+        if r.attempt is not None and store.holds(r.attempt, NOW):
             paid.append(r.attempt.attempt_id)  # the fake provider call
         return r.decision.result
 
@@ -117,7 +149,7 @@ def test_initial_open_is_terminal_but_a_repair_may_follow(
     # One active claim per order, whatever the purpose.
     assert claim(store, approval, ident, at=timedelta(hours=1)).decision.reason == "claimed"
     assert store.finish(rep.attempt, "repaired", reason="pushed", now=NOW + timedelta(hours=1, minutes=5),
-                        evidence={"head_sha": "b" * 40}) == "written"  # fmt: skip
+                        evidence={"head_sha": "b" * 40, "pr_url": PR}) == "written"  # fmt: skip
     # The same episode twice calls the provider once.
     dup = claim(store, approval, ident, at=timedelta(hours=2), purpose="repair", episode=ep)
     assert (dup.decision.result, dup.decision.reason) == ("duplicate", "repaired")
@@ -157,7 +189,7 @@ def test_a_lapsed_claim_is_reconciled_never_paid_again(
     att = claim(store, approval, ident).attempt
     assert att is not None
     late = LEASE + timedelta(minutes=1)
-    assert not store.holds(att, approval, NOW + late)
+    assert not store.holds(att, NOW + late)
     r = claim(store, approval, ident, at=late)
     assert (r.decision.result, r.decision.reason) == ("reconcile", "lease_expired")
     assert r.recorded_uncertain == (att.attempt_id,) and r.attempt is None
@@ -251,15 +283,15 @@ def test_a_hold_waits_for_the_owners_answer(
     ident = order(approval)
     att = claim(store, approval, ident).attempt
     assert att is not None
-    store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=1),
-                 evidence={"question_id": "q-1"})  # fmt: skip
+    store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=1))
     assert claim(store, approval, ident, at=timedelta(days=3)).decision.reason == "held_owner"
+    qid = owner_answered(att, asked=timedelta(minutes=2), answered=timedelta(days=2))
     assert (
-        store.reopen(att, question_id="q-1", reason="owner answered", now=NOW + timedelta(days=3))
+        store.reopen(att, question_id=qid, reason="owner answered", now=NOW + timedelta(days=3))
         == "written"
     )
     assert (
-        store.reopen(att, question_id="q-1", reason="owner answered", now=NOW + timedelta(days=3))
+        store.reopen(att, question_id=qid, reason="owner answered", now=NOW + timedelta(days=3))
         == "duplicate"
     )
     r = claim(store, approval, ident, at=timedelta(days=3))
@@ -299,9 +331,15 @@ def test_a_reopened_hold_gets_a_fresh_budget(
     # earlier attempt, does not.
     first = store.history(ident)[0].attempt
     with pytest.raises(ClaimError, match="only a hold"):
-        store.reopen(first, question_id="q-9", reason="answered", now=NOW + t)
+        store.reopen(
+            first,
+            question_id=owner_answered(first, asked=t, answered=t),
+            reason="answered",
+            now=NOW + t,
+        )
+    qid = owner_answered(last, asked=t - timedelta(hours=4), answered=t)
     assert (
-        store.reopen(last, question_id="q-9", reason="owner corrected the plan", now=NOW + t)
+        store.reopen(last, question_id=qid, reason="owner corrected the plan", now=NOW + t)
         == "written"
     )
     r = claim(store, approval, ident, at=t)
@@ -312,25 +350,26 @@ def test_a_reopened_hold_gets_a_fresh_budget(
 
 
 def test_another_revision_approval_or_generation_holds_nothing(
-    tmp_path: Path, store: ClaimStoreLike
+    approvals: ApprovalStore, store: ClaimStoreLike
 ) -> None:
-    a = approve(tmp_path)
+    a = approve(approvals)
     ident = order(a)
     att = claim(store, a, ident).attempt
-    assert att is not None
+    assert att is not None and store.holds(att, NOW)
     # A re-approval (new epoch) of the same plan: the old claim no longer holds.
-    b = approve(tmp_path)
-    assert b.epoch != a.epoch and not store.holds(att, b, NOW)
-    # No current approval (revoked): nothing holds, nothing is claimed.
-    assert not store.holds(att, None, NOW)
-    assert claim(store, None, ident).decision.result == "refused"
-    # Another generation's approval does not authorize this order.
-    g2 = approve(tmp_path, generation=2)
-    assert claim(store, g2, ident).decision.result == "refused"
-    # An order the approval did not freeze (another revision) is refused.
-    other_rev = ident.model_copy(update={"order_revision": "f" * 64})
-    assert claim(store, a, other_rev).decision.result == "refused"
-    assert Revocation  # imported for the revoked case above
+    b = approve(approvals, at=timedelta(minutes=-30))
+    assert b.epoch != a.epoch and not store.holds(att, NOW)
+    # Revoked (no current approval): nothing holds, nothing is claimed.
+    approvals.revoke(D, Revocation(tenant_id=T, epoch=b.epoch, revoked_at=NOW, revoked_by="owner",
+                                   reason="stop"))  # fmt: skip
+    assert not store.holds(att, NOW)
+    assert claim(store, None, ident, at=timedelta(hours=1)).decision.result == "refused"
+    # Another generation, or an order the approval did not freeze, is refused.
+    c = approve(approvals, at=timedelta(minutes=1))
+    other_gen = order(c).model_copy(update={"generation": 2})
+    assert claim(store, c, other_gen, at=timedelta(hours=1)).decision.result == "refused"
+    other_rev = order(c).model_copy(update={"order_revision": "f" * 64})
+    assert claim(store, c, other_rev, at=timedelta(hours=1)).decision.result == "refused"
 
 
 def test_a_tenant_scope_reaches_only_its_own_orders(
@@ -363,10 +402,12 @@ def test_bad_inputs_are_refused(store: ClaimStoreLike, approval: ApprovalRecord)
     assert canonical_pr("https://github.com/Acme/Tally.git/pull/007/") == PR
 
 
-def test_a_tampered_history_is_refused_on_read(tmp_path: Path, approval: ApprovalRecord) -> None:
+def test_a_tampered_history_is_refused_on_read(
+    tmp_path: Path, approvals: ApprovalStore, approval: ApprovalRecord
+) -> None:
     import json
 
-    st = ClaimStore(tmp_path / "c.json")
+    st = ClaimStore(tmp_path / "c.json", approvals=approvals)
     ident = order(approval)
     att = claim(st, approval, ident).attempt
     assert att is not None
@@ -375,3 +416,141 @@ def test_a_tampered_history_is_refused_on_read(tmp_path: Path, approval: Approva
     (tmp_path / "c.json").write_text(json.dumps(data))
     with pytest.raises(ClaimError, match="contiguous"):
         st.history(ident)
+
+
+# ---------- #809 r2: Dot's counterexamples ----------
+
+
+def test_the_store_reads_authority_itself_never_the_callers(
+    approvals: ApprovalStore, store: ClaimStoreLike
+) -> None:
+    a = approve(approvals)
+    ident = order(a)
+    att = claim(store, a, ident).attempt
+    assert att is not None
+    approvals.revoke(D, Revocation(tenant_id=T, epoch=a.epoch, revoked_at=NOW, revoked_by="owner",
+                                   reason="stop"))  # fmt: skip
+    # The stale record is no argument any more: the store reads none current.
+    assert not store.holds(att, NOW + timedelta(minutes=1))
+    other = order(a, 1) if len(a.orders) > 1 else ident
+    assert claim(store, a, other, at=timedelta(minutes=1)).decision.result == "refused"
+    # A later approval of the same plan authorizes new claims, not the old one.
+    b = approve(approvals, at=timedelta(minutes=2))
+    assert not store.holds(att, NOW + timedelta(minutes=3))
+    if other != ident:
+        assert claim(store, b, other, at=timedelta(minutes=3)).attempt is not None
+
+
+def test_a_missing_approval_store_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        ClaimStore(tmp_path / "c.json")  # type: ignore[call-arg]
+
+
+def test_a_claim_cannot_predate_its_approval(
+    approvals: ApprovalStore, store: ClaimStoreLike
+) -> None:
+    a = approve(approvals, at=timedelta(hours=1))
+    r = claim(store, a, order(a), at=timedelta(minutes=30))
+    assert (r.decision.result, r.decision.reason) == (
+        "refused",
+        "a claim cannot predate its approval",
+    )
+    att = claim(store, a, order(a), at=timedelta(hours=2)).attempt
+    assert att is not None
+    # The fence before the claim's own time holds nothing.
+    assert not store.holds(att, NOW + timedelta(hours=1, minutes=59))
+    assert store.holds(att, NOW + timedelta(hours=2, minutes=1))
+
+
+def test_a_foreign_pr_is_never_the_orders(store: ClaimStoreLike, approval: ApprovalRecord) -> None:
+    ident = order(approval)
+    att = claim(store, approval, ident).attempt
+    assert att is not None
+    with pytest.raises(ClaimError, match="own repository"):
+        store.finish(att, "pr_opened", reason="opened", now=NOW + timedelta(minutes=1),
+                     evidence={"pr_url": "https://github.com/other/foreign/pull/7"})  # fmt: skip
+    opened(store, att)
+    ep = Episode(pr_url=PR, head_sha=HEAD, ruling_id="r")
+    rep = claim(store, approval, ident, at=timedelta(hours=1), purpose="repair", episode=ep).attempt
+    assert rep is not None
+    for evidence in (
+        {"head_sha": "b" * 40},  # names no PR
+        {"head_sha": "b" * 40, "pr_url": "https://github.com/acme/tally/pull/8"},  # another PR
+        {"head_sha": "b" * 40, "pr_url": "https://github.com/other/foreign/pull/7"},
+    ):
+        with pytest.raises(ClaimError, match="episode's own PR"):
+            store.finish(rep, "repaired", reason="pushed", now=NOW + timedelta(hours=1, minutes=1),
+                         evidence=evidence)  # fmt: skip
+
+
+def test_time_only_moves_forward_per_order(store: ClaimStoreLike, approval: ApprovalRecord) -> None:
+    ident = order(approval)
+    att = claim(store, approval, ident).attempt
+    assert att is not None
+    # Lapsed at +31m and recorded uncertain then.
+    late = LEASE + timedelta(minutes=1)
+    assert claim(store, approval, ident, at=late).decision.reason == "lease_expired"
+    # A reconciliation dated +1m (before the lapse it resolves) is refused.
+    with pytest.raises(ClaimError, match="predate"):
+        store.reconcile(att, "retryable", reason="nothing", now=NOW + timedelta(minutes=1))
+    assert store.reconcile(att, "retryable", reason="nothing", now=NOW + late) == "reconciled"
+    # The backoff runs from the reconciliation: +61m is still inside it.
+    r = claim(store, approval, ident, at=timedelta(minutes=61))
+    assert r.decision.result == "backoff" and r.decision.not_before == NOW + late + timedelta(
+        hours=1
+    )
+    # A claim dated before the history is refused.
+    assert claim(store, approval, ident, at=timedelta(minutes=5)).decision.result == "refused"
+
+
+def test_only_the_bound_current_owner_answer_reopens(
+    store: ClaimStoreLike, approval: ApprovalRecord
+) -> None:
+    ident = order(approval)
+    att = claim(store, approval, ident).attempt
+    assert att is not None
+    store.finish(att, "held_owner", reason="needs a ruling", now=NOW + timedelta(minutes=7))
+    now = NOW + timedelta(hours=1)
+    cases = {
+        "no such question": "q-1",
+        "after the hold": owner_answered(att, asked=timedelta(minutes=1), answered=timedelta(minutes=30)),
+        "follow the hold": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=3)),
+        "not answered": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                       status=QuestionStatus.ASKED),
+        "owner's answer": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                         answered_by="product_owner"),
+        "one on this attempt": owner_answered(att, asked=timedelta(minutes=8),
+                                              answered=timedelta(minutes=9), blocks="decision:x"),
+        "another decision": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9),
+                                           related_decision_id=str(uuid4())),
+        "follow the hold ": owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(hours=2)),
+    }  # fmt: skip
+    for why, qid in cases.items():
+        with pytest.raises(ClaimError):
+            store.reopen(att, question_id=qid, reason="answered", now=now)
+        assert why
+    good = owner_answered(att, asked=timedelta(minutes=8), answered=timedelta(minutes=9))
+    assert store.reopen(att, question_id=good, reason="answered", now=now) == "written"
+    # A reopening dated before the hold is refused even with a good answer.
+    att2 = claim(store, approval, ident, at=timedelta(hours=2)).attempt
+    assert att2 is not None
+    store.finish(att2, "held_owner", reason="again", now=NOW + timedelta(hours=3))
+    late_q = owner_answered(att2, asked=timedelta(hours=3), answered=timedelta(hours=3, minutes=1))
+    with pytest.raises(ClaimError):
+        store.reopen(
+            att2, question_id=late_q, reason="answered", now=NOW + timedelta(hours=2, minutes=30)
+        )
+
+
+def test_an_unreadable_history_is_refused_never_empty(
+    tmp_path: Path, approvals: ApprovalStore, approval: ApprovalRecord
+) -> None:
+    st = ClaimStore(tmp_path / "c.json", approvals=approvals)
+    ident = order(approval)
+    assert claim(st, approval, ident).attempt is not None
+    for bad in ("", "{", "[]", '{"attempts": {}}', '{"receipts": []}'):
+        (tmp_path / "c.json").write_text(bad)
+        with pytest.raises(ClaimError, match="refusing to treat it as empty"):
+            claim(st, approval, ident, at=timedelta(hours=1))
+        with pytest.raises(ClaimError):
+            st.history(ident)

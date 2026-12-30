@@ -8,7 +8,13 @@ whole or not at all. The schema backs the rules: one attempt per (order,
 claim epoch), contiguous epochs, a claim only under an approval of the same
 decision, one receipt per attempt and kind, a reconciliation only of an
 uncertain outcome and a reopening only of a hold. Reads load the history in
-one snapshot. When no ``tenant_scope`` is active the store enters one for
+one snapshot.
+
+#809 r2 (Dot): a claim and the fence read the decision's current approval
+themselves, in the same transaction, after taking the approval's advisory
+lock and then the order's (revoke and supersede take the approval lock, so
+they wait, and the lock order is always approval then order). A reopening
+reads the owner's answer from ``questions`` in the same transaction. When no ``tenant_scope`` is active the store enters one for
 the order's tenant; an active scope for another tenant is refused.
 """
 
@@ -18,14 +24,16 @@ import contextlib
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect, tenant_scope
-from minions.orders.approval_store import ApprovalRecord, check_scope, scoped_tenant
+from minions.models.question import QuestionRecord
+from minions.orders import approval_store_postgres as approvals_pg
+from minions.orders.approval_store import ApprovalRecord, check_scope, current_of, scoped_tenant
 from minions.orders.claim_store import (
     ClaimResult,
-    current_epoch,
     plan_claim,
     plan_finish,
     plan_reconcile,
@@ -67,6 +75,28 @@ def _lock(cur: Any, identity: OrderIdentity) -> None:
         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
         (f"order_attempts:{identity.tenant_id}:{identity.digest}",),
     )
+
+
+def _current_approval(cur: Any, identity: OrderIdentity) -> ApprovalRecord | None:
+    """The decision's current approval, read under its lock in this transaction.
+    Takes the approval lock and then the order lock, always in that order."""
+    approvals_pg._lock(cur, identity.tenant_id, identity.decision_id)
+    _lock(cur, identity)
+    chain, revs = approvals_pg._load(cur, identity.tenant_id, identity.decision_id)
+    return current_of(chain, {v.epoch for v in revs})
+
+
+def _question(cur: Any, tenant_id: str, question_id: str) -> QuestionRecord | None:
+    try:
+        qid = str(UUID(str(question_id).strip()))
+    except ValueError:
+        return None
+    cur.execute("SELECT payload FROM questions WHERE tenant_id = %s AND id = %s", (tenant_id, qid))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    q = QuestionRecord.model_validate(row[0])
+    return q if str(q.id) == qid else None
 
 
 def _columns_of(a: Attempt) -> tuple[Any, ...]:
@@ -138,14 +168,13 @@ class PostgresClaimStore:
         identity: OrderIdentity,
         *,
         purpose: Purpose,
-        approval: ApprovalRecord | None,
         now: datetime,
         lease: timedelta,
         episode: Episode | None = None,
         max_attempts: int = MAX_ATTEMPTS,
     ) -> ClaimResult:
         with _as_tenant(identity.tenant_id), connect() as conn, conn.cursor() as cur:
-            _lock(cur, identity)
+            approval = _current_approval(cur, identity)
             result, receipts, att = plan_claim(
                 _load(cur, identity),
                 identity,
@@ -167,14 +196,10 @@ class PostgresClaimStore:
             conn.commit()
             return result
 
-    def holds(self, attempt: Attempt, approval: ApprovalRecord | None, now: datetime) -> bool:
-        with (
-            _as_tenant(attempt.tenant_id),
-            connect(snapshot=True) as conn,
-            conn.cursor() as cur,
-        ):
-            history = _load(cur, attempt.identity)
-            return holds(history, attempt, current_epoch(attempt.identity, approval), now)
+    def holds(self, attempt: Attempt, now: datetime) -> bool:
+        with _as_tenant(attempt.tenant_id), connect() as conn, conn.cursor() as cur:
+            approval = _current_approval(cur, attempt.identity)
+            return holds(_load(cur, attempt.identity), attempt, approval, now)
 
     def _write(
         self,
@@ -220,10 +245,19 @@ class PostgresClaimStore:
     def reopen(
         self, attempt: Attempt, *, question_id: str, reason: str, now: datetime
     ) -> FinishResult:
-        return self._write(
-            attempt,
-            lambda h: plan_reopen(h, attempt, question_id=question_id, reason=reason, now=now),
-        )
+        with _as_tenant(attempt.tenant_id), connect() as conn, conn.cursor() as cur:
+            _lock(cur, attempt.identity)
+            result, rec = plan_reopen(
+                _load(cur, attempt.identity),
+                attempt,
+                question=_question(cur, attempt.tenant_id, question_id),
+                reason=reason,
+                now=now,
+            )
+            if rec is not None:
+                _insert_receipt(cur, rec)
+                conn.commit()
+            return result
 
     def history(self, identity: OrderIdentity) -> list[AttemptView]:
         with _as_tenant(identity.tenant_id), connect(snapshot=True) as conn, conn.cursor() as cur:

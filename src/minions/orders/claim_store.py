@@ -7,7 +7,9 @@ order's whole history in one snapshot and verifying it before it answers:
 - ``claim`` takes the order's one active claim, or says why not
   (``duplicate``, ``reconcile``, ``held``, ``backoff``, ``refused``). It is
   taken only under the decision's current approval, for an order that
-  approval froze. An attempt whose lease lapsed with no outcome is recorded
+  approval froze. The store reads that approval itself, under the approval
+  lock and then the order lock (the same order revoke and supersede take the
+  approval lock in), never from its caller (#809 r2, Dot). An attempt whose lease lapsed with no outcome is recorded
   ``uncertain`` (``lease_expired``) in the same lock, and the visit is told to
   reconcile: no new paid attempt.
 - ``holds`` is the fence before each paid step.
@@ -19,6 +21,12 @@ order's whole history in one snapshot and verifying it before it answers:
   It never starts or pays for anything.
 - ``reopen`` records the owner's answer on a hold, once: an attempt held
   for the owner, or the last attempt of an order whose retry budget is spent.
+  The store reads the question itself: answered by the owner, bound to that
+  attempt (``claims.owner_answer``).
+
+A history that can't be read (an unreadable or malformed file) is refused,
+never taken as empty: an empty history would admit epoch 1 again after a
+possibly paid attempt.
 
 Append-only. Inside ``tenant_scope`` only that tenant is reachable.
 
@@ -31,15 +39,17 @@ import contextlib
 import fcntl
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
-from minions.orders.approval_store import ApprovalRecord, check_scope
+from minions.models.question import QuestionRecord
+from minions.orders.approval_store import ApprovalRecord, ApprovalStore, check_scope
 from minions.orders.claims import (
+    HOLDS,
     MAX_ATTEMPTS,
     Attempt,
     AttemptView,
@@ -52,10 +62,12 @@ from minions.orders.claims import (
     ReceiptConflictError,
     authorized,
     check_finish,
+    check_now,
     decide,
     holds,
     new_attempt,
     outcome_receipt,
+    owner_answer,
     views,
 )
 from minions.orders.identity import OrderIdentity
@@ -77,14 +89,13 @@ class ClaimStoreLike(Protocol):
         identity: OrderIdentity,
         *,
         purpose: Purpose,
-        approval: ApprovalRecord | None,
         now: datetime,
         lease: timedelta,
         episode: Episode | None = None,
         max_attempts: int = MAX_ATTEMPTS,
     ) -> ClaimResult: ...
 
-    def holds(self, attempt: Attempt, approval: ApprovalRecord | None, now: datetime) -> bool: ...
+    def holds(self, attempt: Attempt, now: datetime) -> bool: ...
 
     def finish(
         self,
@@ -113,12 +124,8 @@ class ClaimStoreLike(Protocol):
     def history(self, identity: OrderIdentity) -> list[AttemptView]: ...
 
 
-def current_epoch(identity: OrderIdentity, approval: ApprovalRecord | None) -> str | None:
-    """The authorization epoch ``identity`` may be worked under now, or None."""
-    try:
-        return authorized(identity, approval)
-    except ClaimError:
-        return None
+#: Reads one question for the store, by tenant and id (None when absent).
+QuestionLookup = Callable[[str, str], QuestionRecord | None]
 
 
 def plan_claim(
@@ -135,7 +142,8 @@ def plan_claim(
     """The claim rule for a loaded history: the result, the ``uncertain``
     receipts to write for lapsed attempts, and the attempt to insert."""
     try:
-        epoch = authorized(identity, approval)
+        epoch = authorized(identity, approval, now=now)
+        check_now(history, now)
     except ClaimError as e:
         return ClaimResult(Decision("refused", str(e))), [], None
     d = decide(history, purpose=purpose, episode=episode, now=now, max_attempts=max_attempts)
@@ -172,11 +180,12 @@ def plan_finish(
     view = _view(history, attempt)
     rec = outcome_receipt(attempt, state, reason=reason, now=now, evidence=evidence)
     landed = check_finish(view, rec)
+    if landed is not None and landed != "reconciled":
+        return landed, None
+    check_now(history, now)
     if landed is None:
         return "written", rec
-    if landed == "reconciled":
-        return "reconciled", rec.model_copy(update={"kind": "reconciled"})
-    return landed, None
+    return "reconciled", rec.model_copy(update={"kind": "reconciled"})
 
 
 def plan_reconcile(
@@ -198,11 +207,17 @@ def plan_reconcile(
         if view.reconciled.same_as(rec):
             return "duplicate", None
         raise ReceiptConflictError("this attempt was already reconciled otherwise")
+    check_now(history, now)
     return "reconciled", rec
 
 
 def plan_reopen(
-    history: list[AttemptView], attempt: Attempt, *, question_id: str, reason: str, now: datetime
+    history: list[AttemptView],
+    attempt: Attempt,
+    *,
+    question: QuestionRecord | None,
+    reason: str,
+    now: datetime,
 ) -> tuple[FinishResult, Receipt | None]:
     view = _view(history, attempt)
     state = view.state(now)
@@ -212,8 +227,11 @@ def plan_reopen(
         and decide(history, purpose=attempt.purpose, episode=attempt.episode, now=now).reason
         == "retry_budget"
     )
-    if state not in ("held_owner", "owner_action_required") and not spent:
+    if state not in HOLDS and not spent:
         raise ClaimError("only a hold is reopened")
+    hold = view.reconciled or view.outcome
+    assert hold is not None
+    question_id = owner_answer(question, attempt, hold.at, now)
     rec = outcome_receipt(
         attempt,
         "reopened",
@@ -226,6 +244,7 @@ def plan_reopen(
         if view.reopened.same_as(rec):
             return "duplicate", None
         raise ReceiptConflictError("this hold was already reopened otherwise")
+    check_now(history, now)
     return "written", rec
 
 
@@ -238,11 +257,21 @@ def _view(history: list[AttemptView], attempt: Attempt) -> AttemptView:
 
 class ClaimStore:
     """JSON backend, for local runs without a database. Every operation,
-    reads included, holds one exclusive lock for its whole read."""
+    reads included, holds one exclusive lock for its whole read; a claim and
+    the fence hold the approval store's lock first, so the approval they
+    read is current until they finish."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        approvals: ApprovalStore,
+        questions: QuestionLookup | None = None,
+    ) -> None:
         self.path = path
         self.lock_path = path.with_name(path.name + ".lock")
+        self.approvals = approvals
+        self.questions = questions
 
     @contextlib.contextmanager
     def _exclusive(self) -> Iterator[None]:
@@ -257,9 +286,18 @@ class ClaimStore:
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
             return {"attempts": [], "receipts": []}
-        data: dict[str, Any] = json.loads(self.path.read_text() or "{}")
-        data.setdefault("attempts", [])
-        data.setdefault("receipts", [])
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError) as e:
+            raise ClaimError(
+                "the claim history can't be read; refusing to treat it as empty"
+            ) from e
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("attempts"), list)
+            or not isinstance(data.get("receipts"), list)
+        ):
+            raise ClaimError("the claim history is malformed; refusing to treat it as empty")
         return data
 
     def _replace(self, data: dict[str, Any]) -> None:
@@ -288,14 +326,16 @@ class ClaimStore:
         identity: OrderIdentity,
         *,
         purpose: Purpose,
-        approval: ApprovalRecord | None,
         now: datetime,
         lease: timedelta,
         episode: Episode | None = None,
         max_attempts: int = MAX_ATTEMPTS,
     ) -> ClaimResult:
         check_scope(identity.tenant_id)
-        with self._exclusive():
+        with (
+            self.approvals.holding(identity.tenant_id, identity.decision_id) as approval,
+            self._exclusive(),
+        ):
             data = self._load()
             result, receipts, att = plan_claim(
                 self._order(data, identity),
@@ -314,11 +354,15 @@ class ClaimStore:
                 self._replace(data)
             return result
 
-    def holds(self, attempt: Attempt, approval: ApprovalRecord | None, now: datetime) -> bool:
+    def holds(self, attempt: Attempt, now: datetime) -> bool:
         check_scope(attempt.tenant_id)
-        with self._exclusive():
-            history = self._order(self._load(), attempt.identity)
-            return holds(history, attempt, current_epoch(attempt.identity, approval), now)
+        ident = attempt.identity
+        with (
+            self.approvals.holding(ident.tenant_id, ident.decision_id) as approval,
+            self._exclusive(),
+        ):
+            history = self._order(self._load(), ident)
+            return holds(history, attempt, approval, now)
 
     def _write(self, attempt: Attempt, plan: Any) -> FinishResult:
         check_scope(attempt.tenant_id)
@@ -361,9 +405,18 @@ class ClaimStore:
     def reopen(
         self, attempt: Attempt, *, question_id: str, reason: str, now: datetime
     ) -> FinishResult:
+        if self.questions is None:
+            raise ClaimError("no question store: a hold can't be reopened")
+        lookup = self.questions
         return self._write(
             attempt,
-            lambda h: plan_reopen(h, attempt, question_id=question_id, reason=reason, now=now),
+            lambda h: plan_reopen(
+                h,
+                attempt,
+                question=lookup(attempt.tenant_id, question_id),
+                reason=reason,
+                now=now,
+            ),
         )
 
     def history(self, identity: OrderIdentity) -> list[AttemptView]:
@@ -376,7 +429,7 @@ __all__ = [
     "ClaimResult",
     "ClaimStore",
     "ClaimStoreLike",
-    "current_epoch",
+    "QuestionLookup",
     "plan_claim",
     "plan_finish",
     "plan_reconcile",

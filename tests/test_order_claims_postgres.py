@@ -16,12 +16,14 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from minions.db.connection import tenant_scope
+from minions.models.question import QuestionRecord, QuestionStatus
 from minions.orders.approval_store import ApprovalRecord, Revocation, TenantScopeError
 from minions.orders.approval_store_postgres import PostgresApprovalStore
 from minions.orders.claim_store_postgres import PostgresClaimStore
-from minions.orders.claims import Episode, ReceiptConflictError
+from minions.orders.claims import ClaimError, Episode, ReceiptConflictError, blocks_order_attempt
 from tests.test_order_approvals import NOW, OTHER, T, plan, scope
 
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
@@ -58,6 +60,11 @@ def pg(monkeypatch):  # type: ignore[no-untyped-def]
             for m in MIGRATIONS:
                 conn.execute(m.read_text())
                 conn.execute(m.read_text())  # idempotent
+            # The owner's questions a reopening reads (a stand-in for the real table).
+            conn.execute(
+                "CREATE TABLE questions (tenant_id UUID NOT NULL, id UUID PRIMARY KEY, "
+                "payload JSONB NOT NULL)"
+            )
             monkeypatch.setenv(
                 "MINIONS_DATABASE_URL", make_conninfo(PG, options=f"-c search_path={schema}")
             )
@@ -77,9 +84,9 @@ def claim(
 ):  # type: ignore[no-untyped-def]
     assert a is not None or "ident" in kw
     ident = kw.pop("ident", None) or a.orders[0]  # type: ignore[union-attr]
+    # The store reads the current approval itself (#809 r2); ``a`` only names the order.
     return st.claim(
         ident,
-        approval=a,
         now=NOW + at,
         lease=LEASE,
         purpose=kw.pop("purpose", "initial_open"),
@@ -94,7 +101,7 @@ def test_native_concurrent_visits_pay_once(pg) -> None:  # type: ignore[no-untyp
     def visit(_: int) -> str:
         with tenant_scope(T):
             r = claim(store, a)
-            if r.attempt is not None and store.holds(r.attempt, a, NOW):
+            if r.attempt is not None and store.holds(r.attempt, NOW):
                 paid.append(r.attempt.attempt_id)
             return r.decision.result
 
@@ -104,8 +111,23 @@ def test_native_concurrent_visits_pay_once(pg) -> None:  # type: ignore[no-untyp
     assert conn.execute("SELECT count(*) FROM order_attempts").fetchone() == (1,)
 
 
+def file_answer(conn: Any, att: Any, *, asked: timedelta, answered: timedelta) -> str:
+    q = QuestionRecord(
+        project="tally", asker_role="engineer", asker_agent_id="engineer@tally",
+        target_role="operator", question="Which way?", related_decision_id=att.identity.decision_id,
+        blocks=blocks_order_attempt(att.attempt_id), status=QuestionStatus.ANSWERED,
+        answer="This way.", answered_by="operator", answered_at=NOW + answered,
+        created_at=NOW + asked,
+    )  # fmt: skip
+    conn.execute(
+        "INSERT INTO questions VALUES (%s, %s, %s)",
+        (att.tenant_id, str(q.id), Jsonb(q.model_dump(mode="json"))),
+    )
+    return str(q.id)
+
+
 def test_native_lapse_reconcile_retry_budget_and_reopen(pg) -> None:  # type: ignore[no-untyped-def]
-    _, store, a = pg
+    conn, store, a = pg
     late = LEASE + timedelta(minutes=1)
     with tenant_scope(T):
         att = claim(store, a).attempt
@@ -135,8 +157,11 @@ def test_native_lapse_reconcile_retry_budget_and_reopen(pg) -> None:  # type: ig
             store.finish(o, "retryable", reason="no allowed file changes", now=NOW + t)
             last, t = o, t + timedelta(hours=5)
         assert claim(store, a, ident=other, at=t).decision.reason == "retry_budget"
+        with pytest.raises(ClaimError):
+            store.reopen(last, question_id=str(uuid4()), reason="owner answered", now=NOW + t)
+        qid = file_answer(conn, last, asked=t - timedelta(hours=1), answered=t)
         assert (
-            store.reopen(last, question_id="q-1", reason="owner answered", now=NOW + t) == "written"
+            store.reopen(last, question_id=qid, reason="owner answered", now=NOW + t) == "written"
         )
         assert claim(store, a, ident=other, at=t).decision.result == "claim"
     with tenant_scope(OTHER), pytest.raises(TenantScopeError):
@@ -148,12 +173,17 @@ def test_native_revocation_and_reapproval_hold_nothing(pg) -> None:  # type: ign
     approvals = PostgresApprovalStore()
     with tenant_scope(T):
         att = claim(store, a).attempt
-        assert store.holds(att, approvals.current(T, D), NOW)
+        assert store.holds(att, NOW)
         approvals.revoke(D, Revocation(tenant_id=T, epoch=a.epoch, revoked_at=NOW - timedelta(minutes=30),
                                        revoked_by="owner", reason="replan"))  # fmt: skip
-        current = approvals.current(T, D)
-        assert current is None and not store.holds(att, current, NOW)
-        assert claim(store, current, ident=a.orders[0]).decision.result == "refused"
+        # The caller's copy of the old approval is no argument: the store reads none current.
+        assert approvals.current(T, D) is None and not store.holds(att, NOW)
+        assert claim(store, None, ident=a.orders[1]).decision.result == "refused"
+        # A later approval authorizes new claims, never the old attempt.
+        b, _ = approvals.record(scope(), plan(), war_room_id=None, approval_event_id=str(uuid4()),
+                                approved_at=NOW, approved_by="owner")  # fmt: skip
+        assert not store.holds(att, NOW + timedelta(minutes=1))
+        assert claim(store, b, ident=b.orders[1], at=timedelta(minutes=1)).attempt is not None
 
 
 def test_native_schema_backstops_and_rls(pg) -> None:  # type: ignore[no-untyped-def]
@@ -214,9 +244,39 @@ def test_native_schema_backstops_and_rls(pg) -> None:  # type: ignore[no-untyped
         ("outcome", "machinery", NOW + timedelta(minutes=2), {}),
         ("reconciled", "pr_opened", NOW + timedelta(minutes=2), {"pr_url": PR}),
         ("outcome", "repaired", NOW + timedelta(minutes=2), {}),
+        # #809 r2: a reopening dated before its hold (the outcome at +1m).
+        ("reopened", "reopened", NOW + timedelta(seconds=30), {"question_id": "q"}),
     ):
-        with pytest.raises(psycopg.Error):
+        with pytest.raises(psycopg.Error, match="predate|only|fit|duplicate"):
             as_app(rins, (T, att.attempt_id, kind, state, "x", at, Jsonb(ev)))
+    # #809 r2: a claim before its approval, or before the order's history; a
+    # foreign PR; a repair naming another PR; a lapse before the lease ran out;
+    # a reconciliation before its outcome.
+    second = str(uuid4())
+    for bad in (
+        row(attempt_id=second, claim_epoch=2, claimed_at=NOW - timedelta(hours=2),
+            lease_expires_at=NOW - timedelta(hours=1, minutes=30),
+            record={"attempt_id": second, "claim_epoch": 2, "claimed_at": (NOW - timedelta(hours=2)).isoformat(),
+                    "lease_expires_at": (NOW - timedelta(hours=1, minutes=30)).isoformat()}),
+        row(attempt_id=second, claim_epoch=2, claimed_at=NOW + timedelta(seconds=30),
+            lease_expires_at=NOW + timedelta(minutes=30),
+            record={"attempt_id": second, "claim_epoch": 2,
+                    "claimed_at": (NOW + timedelta(seconds=30)).isoformat(),
+                    "lease_expires_at": (NOW + timedelta(minutes=30)).isoformat()}),
+    ):  # fmt: skip
+        with pytest.raises(psycopg.Error, match="predate"):
+            as_app(ins, bad)
+    with tenant_scope(T):
+        b = claim(store, a, ident=a.orders[1], at=timedelta(minutes=5)).attempt
+        ep = Episode(pr_url=PR, head_sha="a" * 40, ruling_id="r")
+    for kind, state, at, ev, att_id, why in (
+        ("outcome", "pr_opened", NOW + timedelta(minutes=6),
+         {"pr_url": "https://github.com/other/foreign/pull/7"}, b.attempt_id, "own repository"),
+        ("outcome", "uncertain", NOW + timedelta(minutes=6), {}, b.attempt_id, "lapsed only after"),
+    ):  # fmt: skip
+        with pytest.raises(psycopg.Error, match=why):
+            as_app(rins, (T, att_id, kind, state, "lease_expired", at, Jsonb(ev)))
+    assert ep.digest
     # Append-only for the app role; another tenant sees nothing.
     for sql in (
         "UPDATE order_attempts SET attempt_number = 9",

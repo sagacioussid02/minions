@@ -87,39 +87,78 @@ CREATE TABLE IF NOT EXISTS order_attempt_receipts (
 
 -- A reconciliation only of an uncertain outcome; a reopening only of a
 -- hold; never before the claim; a repair never opens an order and an
--- initial open is never a repair.
+-- initial open is never a repair. #809 r2 (Dot): time only moves forward
+-- per order (no receipt before anything already in the order's history; a
+-- reconciliation after its outcome; a lapse only after the lease; a
+-- reopening after its hold); a pr_opened names a PR in the order's own
+-- repository and a repaired names the episode's PR and a full head SHA.
 CREATE OR REPLACE FUNCTION order_attempt_receipts_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
     a_purpose text;
     a_claimed timestamptz;
+    a_lease timestamptz;
+    a_repo text;
+    a_digest text;
+    a_episode_pr text;
     prior text;
+    prior_at timestamptz;
+    order_latest timestamptz;
 BEGIN
-    SELECT purpose, claimed_at INTO a_purpose, a_claimed
+    SELECT purpose, claimed_at, lease_expires_at, repo, identity_digest, record->'episode'->>'pr_url'
+    INTO a_purpose, a_claimed, a_lease, a_repo, a_digest, a_episode_pr
     FROM order_attempts WHERE tenant_id = NEW.tenant_id AND attempt_id = NEW.attempt_id;
     IF NEW.at < a_claimed THEN
         RAISE EXCEPTION 'a receipt cannot predate its claim';
+    END IF;
+    SELECT GREATEST(
+        (SELECT max(claimed_at) FROM order_attempts
+            WHERE tenant_id = NEW.tenant_id AND identity_digest = a_digest),
+        (SELECT max(r.at) FROM order_attempt_receipts r JOIN order_attempts a
+            ON a.tenant_id = r.tenant_id AND a.attempt_id = r.attempt_id
+            WHERE a.tenant_id = NEW.tenant_id AND a.identity_digest = a_digest))
+    INTO order_latest;
+    IF order_latest IS NOT NULL AND NEW.at < order_latest THEN
+        RAISE EXCEPTION 'a receipt cannot predate the order''s history';
     END IF;
     IF (a_purpose = 'repair' AND NEW.state = 'pr_opened')
         OR (a_purpose = 'initial_open' AND NEW.state = 'repaired') THEN
         RAISE EXCEPTION 'the outcome does not fit the attempt''s purpose';
     END IF;
+    IF NEW.state = 'pr_opened'
+        AND lower(substring(NEW.evidence->>'pr_url' from '^https://github\.com/([^/]+/[^/]+)/pull/')) IS DISTINCT FROM a_repo THEN
+        RAISE EXCEPTION 'pr_opened names a PR in the order''s own repository';
+    END IF;
+    IF NEW.state = 'repaired' AND (
+        NEW.evidence->>'pr_url' IS DISTINCT FROM a_episode_pr
+        OR COALESCE(NEW.evidence->>'head_sha', '') !~ '^[0-9a-f]{40}$') THEN
+        RAISE EXCEPTION 'a repair names its episode''s PR and the head it pushed';
+    END IF;
+    IF NEW.kind = 'outcome' AND NEW.state = 'uncertain' AND NEW.reason = 'lease_expired'
+        AND NEW.at < a_lease THEN
+        RAISE EXCEPTION 'a lease is recorded lapsed only after it ran out';
+    END IF;
     IF NEW.kind = 'reconciled' THEN
-        SELECT state INTO prior FROM order_attempt_receipts
+        SELECT state, at INTO prior, prior_at FROM order_attempt_receipts
         WHERE tenant_id = NEW.tenant_id AND attempt_id = NEW.attempt_id AND kind = 'outcome';
         IF prior IS DISTINCT FROM 'uncertain' THEN
             RAISE EXCEPTION 'only an uncertain outcome is reconciled';
         END IF;
+        IF NEW.at < prior_at THEN
+            RAISE EXCEPTION 'a reconciliation cannot predate the outcome it resolves';
+        END IF;
     ELSIF NEW.kind = 'reopened' THEN
-        SELECT COALESCE(
-            (SELECT state FROM order_attempt_receipts WHERE tenant_id = NEW.tenant_id
-                AND attempt_id = NEW.attempt_id AND kind = 'reconciled'),
-            (SELECT state FROM order_attempt_receipts WHERE tenant_id = NEW.tenant_id
-                AND attempt_id = NEW.attempt_id AND kind = 'outcome')) INTO prior;
+        SELECT state, at INTO prior, prior_at FROM order_attempt_receipts
+        WHERE tenant_id = NEW.tenant_id AND attempt_id = NEW.attempt_id
+            AND kind IN ('outcome', 'reconciled')
+        ORDER BY kind = 'reconciled' DESC LIMIT 1;
         -- A spent retry budget is a derived hold, reopened on the order's
         -- last retryable attempt (the store checks it is the last).
         IF prior IS NULL OR prior NOT IN ('held_owner', 'owner_action_required', 'retryable') THEN
             RAISE EXCEPTION 'only a hold is reopened';
+        END IF;
+        IF NEW.at < prior_at THEN
+            RAISE EXCEPTION 'a reopening cannot predate its hold';
         END IF;
     END IF;
     RETURN NEW;
@@ -129,6 +168,37 @@ $$;
 DROP TRIGGER IF EXISTS order_attempt_receipts_guard ON order_attempt_receipts;
 CREATE TRIGGER order_attempt_receipts_guard BEFORE INSERT ON order_attempt_receipts
     FOR EACH ROW EXECUTE FUNCTION order_attempt_receipts_guard();
+
+-- #809 r2 (Dot): a claim never predates the approval it is taken under, nor
+-- anything already in its order's history.
+CREATE OR REPLACE FUNCTION order_attempts_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    approved timestamptz;
+    order_latest timestamptz;
+BEGIN
+    SELECT approved_at INTO approved FROM order_plan_approvals
+    WHERE tenant_id = NEW.tenant_id AND decision_id = NEW.decision_id AND epoch = NEW.authorization_epoch;
+    IF approved IS NULL OR NEW.claimed_at < approved THEN
+        RAISE EXCEPTION 'a claim cannot predate its approval';
+    END IF;
+    SELECT GREATEST(
+        (SELECT max(claimed_at) FROM order_attempts
+            WHERE tenant_id = NEW.tenant_id AND identity_digest = NEW.identity_digest),
+        (SELECT max(r.at) FROM order_attempt_receipts r JOIN order_attempts a
+            ON a.tenant_id = r.tenant_id AND a.attempt_id = r.attempt_id
+            WHERE a.tenant_id = NEW.tenant_id AND a.identity_digest = NEW.identity_digest))
+    INTO order_latest;
+    IF order_latest IS NOT NULL AND NEW.claimed_at < order_latest THEN
+        RAISE EXCEPTION 'a claim cannot predate the order''s history';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS order_attempts_guard ON order_attempts;
+CREATE TRIGGER order_attempts_guard BEFORE INSERT ON order_attempts
+    FOR EACH ROW EXECUTE FUNCTION order_attempts_guard();
 
 DO $$
 DECLARE t text;

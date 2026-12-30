@@ -45,6 +45,18 @@ attempt. Reconciling never pays again.
 - ``machinery`` never counts against the budget and never needs the owner:
   the next visit may claim again;
 - otherwise → ``claim``: a new attempt with the next epoch.
+
+**Causal and bound (#809 r2, Dot).** The authority is never the caller's:
+the stores read the decision's current approval under its lock, in the same
+transaction as the claim, and a claim never predates that approval. Time only
+moves forward per order: a write may not be dated before anything already in
+the order's history, a reconciliation follows the outcome it resolves, a
+lapse is recorded only after the lease ran out, a reopening follows its hold,
+and a later claim follows every receipt of the earlier attempts. A
+``pr_opened`` names a PR in the order's own repository, and a ``repaired``
+names the episode's own PR and the head it pushed. Only the owner's answer to
+the question bound to that very attempt (``blocks`` = ``order_attempt:<id>``,
+for the same decision, answered after the hold) reopens it.
 """
 
 from __future__ import annotations
@@ -125,6 +137,24 @@ def canonical_pr(url: str | None) -> str | None:
     if m is None:
         return None
     return f"https://github.com/{m.group(1).lower()}/{m.group(2).lower()}/pull/{int(m.group(3))}"
+
+
+def pr_repo(url: str | None) -> str | None:
+    """``owner/name`` of a canonical PR URL, or None."""
+    c = canonical_pr(url)
+    if c is None:
+        return None
+    parts = c.split("/")
+    return f"{parts[3]}/{parts[4]}"
+
+
+def blocks_order_attempt(attempt_id: str) -> str:
+    """The ``blocks`` scope of the owner's question on one held attempt."""
+    return f"order_attempt:{_uuid(attempt_id)}"
+
+
+#: Who may answer for the owner (``questions.judgment``).
+OWNER_ANSWERERS: frozenset[str] = frozenset({"operator", "owner"})
 
 
 def identity_digest(identity: OrderIdentity) -> str:
@@ -263,6 +293,16 @@ class Receipt(BaseModel):
         for k, x in v.items():
             if k not in _EVIDENCE_KEYS or not isinstance(x, str) or not x or len(x) > _REASON_MAX:
                 raise ValueError(f"evidence {k!r} is not a bounded known field")
+            if k == "pr_url":
+                # One spelling, so the schema can compare it (#809 r2).
+                c = canonical_pr(x)
+                if c is None:
+                    raise ValueError("evidence pr_url is a GitHub PR URL")
+                x = c
+            if k == "head_sha":
+                x = x.strip().lower()
+                if not _SHA.fullmatch(x):
+                    raise ValueError("evidence head_sha is a full commit SHA")
             out[k] = x
         return out
 
@@ -331,9 +371,12 @@ def views(attempts: Sequence[Attempt], receipts: Sequence[Receipt]) -> list[Atte
             raise ClaimError("one receipt of each kind per attempt")
         by_id[r.attempt_id][r.kind] = r
     out: list[AttemptView] = []
+    before: datetime | None = None  # the latest time of every earlier attempt
     for a in ordered:
         rs = by_id[a.attempt_id]
         o, rc, ro = rs.get("outcome"), rs.get("reconciled"), rs.get("reopened")
+        if before is not None and a.claimed_at < before:
+            raise ClaimError("a claim cannot predate the attempts before it")
         if rc is not None and (o is None or o.state != "uncertain"):
             raise ClaimError("only an uncertain outcome is reconciled")
         last = rc or o
@@ -342,6 +385,21 @@ def views(attempts: Sequence[Attempt], receipts: Sequence[Receipt]) -> list[Atte
         for got in (o, rc, ro):
             if got is not None and got.at < a.claimed_at:
                 raise ClaimError("a receipt cannot predate its claim")
+        if (
+            o is not None
+            and o.state == "uncertain"
+            and o.reason == "lease_expired"
+            and o.at < a.lease_expires_at
+        ):
+            raise ClaimError("a lease is recorded lapsed only after it ran out")
+        if rc is not None and o is not None and rc.at < o.at:
+            raise ClaimError("a reconciliation cannot predate the outcome it resolves")
+        if ro is not None and last is not None and ro.at < last.at:
+            raise ClaimError("a reopening cannot predate its hold")
+        for got in (o, rc):
+            if got is not None:
+                check_lineage(a, got)
+        before = max([a.claimed_at, *(x.at for x in (o, rc, ro) if x is not None)])
         ends = {x.state for x in (o, rc) if x is not None}
         if a.purpose == "repair" and "pr_opened" in ends:
             raise ClaimError("a repair never opens an order")
@@ -351,15 +409,58 @@ def views(attempts: Sequence[Attempt], receipts: Sequence[Receipt]) -> list[Atte
     return out
 
 
-def holds(
-    history: Sequence[AttemptView], attempt: Attempt, current_epoch: str | None, now: datetime
-) -> bool:
+def check_lineage(attempt: Attempt, rec: Receipt) -> None:
+    """An outcome's evidence names this order's own work: a ``pr_opened`` a
+    PR in the order's repository; a ``repaired`` the episode's PR and the
+    head it pushed."""
+    if rec.state == "pr_opened" and pr_repo(rec.evidence.get("pr_url")) != attempt.identity.repo:
+        raise ClaimError("pr_opened names a PR in the order's own repository")
+    if rec.state == "repaired":
+        head = rec.evidence.get("head_sha")
+        if not head or not _SHA.fullmatch(head):
+            raise ClaimError("a repair names the head it pushed")
+        if (
+            attempt.episode is None
+            or canonical_pr(rec.evidence.get("pr_url")) != attempt.episode.pr_url
+        ):
+            raise ClaimError("a repair names its episode's own PR")
+
+
+def latest(history: Sequence[AttemptView]) -> datetime | None:
+    """The latest time already in an order's history: no write may predate it."""
+    times = [
+        t
+        for v in history
+        for t in (
+            v.attempt.claimed_at,
+            *(r.at for r in (v.outcome, v.reconciled, v.reopened) if r is not None),
+        )
+    ]
+    return max(times) if times else None
+
+
+def check_now(history: Sequence[AttemptView], now: datetime) -> None:
+    """Refuse a write dated before what the order's history already holds."""
+    last = latest(history)
+    if last is not None and _utc(now) < last:
+        raise ClaimError("a write cannot predate the order's history")
+
+
+def holds(history: Sequence[AttemptView], attempt: Attempt, approval: Any, now: datetime) -> bool:
     """Whether ``attempt`` still holds its order's claim (the fence before
-    each paid step)."""
+    each paid step). ``approval`` is the decision's current approval, read by
+    the store under its lock, never one a caller supplies."""
+    now = _utc(now)
     mine = next((v for v in history if v.attempt.attempt_id == attempt.attempt_id), None)
     if mine is None or mine.attempt != attempt or mine.state(now) != "attempting":
         return False
-    if current_epoch is None or _uuid(current_epoch) != attempt.authorization_epoch:
+    if now < attempt.claimed_at:
+        return False
+    try:
+        epoch = authorized(attempt.identity, approval, now=attempt.claimed_at)
+    except ClaimError:
+        return False
+    if epoch != attempt.authorization_epoch:
         return False
     return all(v.attempt.claim_epoch <= attempt.claim_epoch for v in history)
 
@@ -477,12 +578,15 @@ def new_attempt(
     )
 
 
-def authorized(identity: OrderIdentity, approval: Any) -> str:
-    """The authorization epoch a claim for ``identity`` is taken under: the
-    decision's current approval, which must have frozen exactly this order.
-    ``approval`` is an ``ApprovalRecord`` or None (no current approval)."""
+def authorized(identity: OrderIdentity, approval: Any, *, now: datetime) -> str:
+    """The authorization epoch a claim for ``identity`` is taken under at
+    ``now``: the decision's current approval, which must have frozen exactly
+    this order and been given by then. ``approval`` is an ``ApprovalRecord``
+    or None (no current approval)."""
     if approval is None:
         raise ClaimError("the decision has no current approval")
+    if _utc(now) < approval.approved_at:
+        raise ClaimError("a claim cannot predate its approval")
     s = approval.scope
     if (s.tenant_id, s.project_id, s.generation, s.repo, s.decision_id) != (
         identity.tenant_id,
@@ -527,9 +631,36 @@ def outcome_receipt(
             raise ClaimError("a repair names the head it pushed")
     if rec.state == "pr_opened" and canonical_pr(rec.evidence.get("pr_url")) is None:
         raise ClaimError("pr_opened names the PR")
+    if rec.kind != "reopened":
+        check_lineage(attempt, rec)
     if rec.at < attempt.claimed_at:
         raise ClaimError("a receipt cannot predate its claim")
     return rec
+
+
+def owner_answer(question: Any, attempt: Attempt, hold_at: datetime, now: datetime) -> str:
+    """The question id of the owner's answer that may reopen ``attempt``'s
+    hold, or a ClaimError. ``question`` is the stored ``QuestionRecord`` the
+    store read under its lock: answered by the owner, bound to this very
+    attempt and decision, asked and answered after the hold, by ``now``."""
+    if question is None:
+        raise ClaimError("no such question")
+    status = str(getattr(question.status, "value", question.status))
+    if status != "answered" or not question.answer:
+        raise ClaimError("the question is not answered")
+    if (question.answered_by or "") not in OWNER_ANSWERERS:
+        raise ClaimError("only the owner's answer reopens a hold")
+    if question.blocks != blocks_order_attempt(attempt.attempt_id):
+        raise ClaimError("the question is not the one on this attempt")
+    if str(question.related_decision_id or "") != attempt.identity.decision_id:
+        raise ClaimError("the question is for another decision")
+    answered = question.answered_at
+    if answered is None:
+        raise ClaimError("the question is not answered")
+    answered = _utc(answered)
+    if _utc(question.created_at) < hold_at or answered < hold_at or answered > _utc(now):
+        raise ClaimError("the answer must follow the hold")
+    return str(question.id)
 
 
 FinishResult = Literal["written", "duplicate", "reconciled"]
@@ -575,9 +706,16 @@ __all__ = [
     "ReceiptConflictError",
     "ReceiptKind",
     "VisitResult",
+    "OWNER_ANSWERERS",
     "authorized",
+    "blocks_order_attempt",
     "canonical_pr",
     "check_finish",
+    "check_lineage",
+    "check_now",
+    "latest",
+    "owner_answer",
+    "pr_repo",
     "decide",
     "holds",
     "identity_digest",
