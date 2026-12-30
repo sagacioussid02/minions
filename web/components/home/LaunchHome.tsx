@@ -245,8 +245,8 @@ function Entry({ r, nowMs }: { r: LedgerRow; nowMs: number }) {
  * undo it. Shadow-mode entries are listed apart and say nothing was done.
  */
 export function DoneWithoutYouCard({ rows, nowMs }: { rows: LedgerRow[]; nowMs: number }) {
-  const { done, shadow } = splitLedger(rows);
-  if (done.length === 0 && shadow.length === 0) return null;
+  const { done, attempts, shadow } = splitLedger(rows);
+  if (done.length === 0 && attempts.length === 0 && shadow.length === 0) return null;
   return (
     <section aria-label="Done without you" className={card}>
       <h2 className={title}>Done without you</h2>
@@ -258,6 +258,21 @@ export function DoneWithoutYouCard({ rows, nowMs }: { rows: LedgerRow[]; nowMs: 
             <Entry key={`${r.at}-${r.pr_url}-${r.action}`} r={r} nowMs={nowMs} />
           ))}
         </ul>
+      )}
+      {attempts.length > 0 && (
+        <details className="mt-3">
+          <summary className="cursor-pointer text-xs font-medium uppercase tracking-wider text-[var(--text-muted)]">
+            Tried, not done ({attempts.length})
+          </summary>
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
+            The crew tried to merge these. The PR records do not show its merge, so they are not counted as done.
+          </p>
+          <ul className="mt-2 space-y-2">
+            {attempts.map((r) => (
+              <Entry key={`${r.at}-${r.pr_url}-${r.action}`} r={r} nowMs={nowMs} />
+            ))}
+          </ul>
+        </details>
       )}
       {shadow.length > 0 && (
         <details className="mt-3">

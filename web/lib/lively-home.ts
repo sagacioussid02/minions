@@ -34,7 +34,7 @@ export type AwayDigest = {
   /** PRs merged since the watermark. */
   prsMerged: number;
   /**
-   * #801: the newest merge in the same records (the last 30 days), so a
+   * #801: the newest merge in the shared merge read model, so a
    * tile reading "none since your last visit" still says when the last
    * merge was, and never reads as "nothing merged" beside a list of merges.
    */

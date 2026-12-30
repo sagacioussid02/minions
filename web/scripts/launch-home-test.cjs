@@ -227,16 +227,80 @@ test("#793 review queue is the distinct confirmed implementation subset", async 
   assert.equal(rows[0].title, "Actual PR title");
 });
 
-// #801: Home's "PRs merged" and "Done without you" read the same merge records.
-test("a merge the PR sync never recorded reads as an attempt, not as merged (#801)", () => {
-  assert.equal(lh.ledgerLine(led({ merged_at: "2026-12-28T07:29:54Z" })), "Merged PR #7");
-  assert.equal(lh.ledgerLine(led({ merged_at: null })), "Tried to merge PR #7; it is not merged");
-  assert.equal(lh.ledgerLine(led({ shadow: true, merged_at: null })), "Would have merged PR #7");
-  assert.equal(lh.lastMergedAt(["2026-12-26T00:00:00Z", "2026-12-28T07:29:54Z", "bad"]), "2026-12-28T07:29:54.000Z");
-  assert.equal(lh.lastMergedAt([]), null);
+// #801: Home's "PRs merged" and "Done without you" read one merge read model.
+const mr = load("lib/pr-verification.ts");
+const NOW801 = Date.parse("2026-12-30T16:00:00Z");
+const REPO = "acme/ts-tally";
+const obs = (n, over = {}) => ({
+  pr_url: `https://github.com/${REPO}/pull/${n}`, pr_state: "merged",
+  merged_at: "2026-12-28T04:34:53Z", last_synced_at: "2026-12-29T00:00:00Z",
+  flag: null, project_repo: REPO, ...over,
+});
+const act = (n, ts, over = {}) => ({
+  ts, project: "ts-tally",
+  payload: { action: "merge", outcome: "merge", shadow: false, pr_number: n,
+    pr_url: `https://github.com/${REPO}/pull/${n}`, ...over },
+});
+const lines = (rows) => JSON.stringify(rows.map((r) => lh.ledgerLine(r)));
+
+test("#801: the model takes the latest trustworthy observation per PR", () => {
+  const m = mr.reconcileMerges([
+    obs(1),
+    // An unstamped crew-merge record is used only when nothing is stamped.
+    obs(2, { last_synced_at: null }),
+    // A newer confirmed open supersedes an older merged record.
+    obs(3), obs(3, { pr_state: "open", merged_at: null, last_synced_at: "2026-12-30T00:00:00Z" }),
+    // A flagged merged row is no proof; a later stamped open is the outcome.
+    obs(4, { flag: "points at another repo" }), obs(4, { pr_state: "open", merged_at: null }),
+    // Only an unverified record: unknown, never "not merged".
+    obs(5, { flag: "points at another repo" }),
+    // Malformed and future merge times are not merges.
+    obs(6, { merged_at: "not a time" }), obs(7, { merged_at: "2027-01-05T00:00:00Z" }),
+    // Three URL aliases of one PR are one PR.
+    obs(8), obs(8, { pr_url: `https://github.com/ACME/ts-tally/pull/8/` }),
+    obs(8, { pr_url: `https://github.com/acme/ts-tally/pull/8/files` }),
+  ], NOW801);
+  const st = (n) => m.get(`${REPO}#${n}`).state;
+  assert.equal(st(1), "merged");
+  assert.equal(st(2), "merged");
+  assert.equal(st(3), "open");
+  assert.equal(st(4), "open");
+  assert.equal(st(5), "unknown");
+  assert.equal(st(6), "unknown");
+  assert.equal(st(7), "unknown");
+  assert.equal(st(8), "merged");
+  assert.equal(mr.mergeTimes(m).length, 3, "1, 2 and 8: one per PR, aliases collapsed");
 });
 
-test("the ledger joins each merge to the PR sync's own merge record, in real SQL (PGlite, #801)", async (t) => {
+test("#801: Done without you credits a merge only to the action that made it", () => {
+  const model = mr.reconcileMerges([
+    obs(9, { merged_at: "2026-12-28T04:34:53Z" }),
+    obs(3, { pr_state: "open", merged_at: null }),
+    obs(4, { pr_state: "closed", merged_at: null }),
+    obs(11, { merged_at: "2026-12-30T15:00:00Z" }), // merged 1h ago by other hands
+  ], NOW801);
+  const rows = lh.ledgerFrom([
+    act(9, "2026-12-28T04:34:55Z"),
+    act(9, "2026-12-28T04:34:56Z", { pr_url: `https://github.com/ACME/ts-tally/pull/9/` }), // alias
+    act(3, "2026-12-25T17:29:02Z"),
+    act(4, "2026-12-25T17:00:00Z"),
+    act(11, "2026-12-28T15:00:00Z"), // 48h before the merge
+    act(12, "2026-12-26T10:00:00Z"), // no sync record at all
+    act(13, "not a time"),            // skipped, never the whole list
+  ], model, NOW801);
+  assert.equal(lines(rows), JSON.stringify([
+    "Merged PR #9",
+    "Tried to merge PR #3; it is still open",
+    "Tried to merge PR #4; it was closed without merging",
+    "Tried to merge PR #11; it was merged later",
+    "Tried to merge PR #12; its merge is not confirmed",
+  ]));
+  const { done, attempts } = lh.splitLedger(rows);
+  assert.equal(done.length, 1);
+  assert.equal(attempts.length, 4, "attempts are listed apart, never under done");
+});
+
+test("#801: the ledger and the tile read the same model in real SQL (PGlite)", async (t) => {
   let PGlite;
   try {
     ({ PGlite } = require("@electric-sql/pglite"));
@@ -247,40 +311,41 @@ test("the ledger joins each merge to the PR sync's own merge record, in real SQL
   const db = new PGlite();
   await db.exec(`
     CREATE TABLE activity_log (tenant_id text, project text, event text, payload jsonb, ts timestamptz);
-    CREATE TABLE engineer_runs (tenant_id text, pr_url text, pr_state text, payload jsonb);
+    CREATE TABLE engineer_runs (tenant_id text, project text, pr_url text, pr_state text, payload jsonb);
+    CREATE TABLE tenant_projects (tenant_id text, project text, manifest_json jsonb);
+    INSERT INTO tenant_projects VALUES ('t1', 'ts-tally', '{"name":"ts-tally","source":{"repo":"acme/ts-tally"}}');
   `);
-  const act = (pr, ts, extra = {}) =>
-    db.query("INSERT INTO activity_log VALUES ('t1', 'ts-tally', 'autonomous_action', $1, $2)", [
-      JSON.stringify({ action: "merge", outcome: "merge", shadow: false, pr_number: pr, pr_url: `https://github.com/o/r/pull/${pr}`, ...extra }),
-      ts,
-    ]);
-  await act(9, "2026-12-28T04:34:53Z");
-  await act(3, "2026-12-25T17:29:02Z"); // the merge GitHub then refused
-  await act(5, "2026-12-25T17:28:25Z");
-  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/9', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-28T04:34:53.097Z" })]);
-  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/3', 'open', '{}')");
-  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/5', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-25T17:28:35.639Z" })]);
-  // Another tenant's merge record for the same URL never counts here.
-  await db.query("INSERT INTO engineer_runs VALUES ('t2', 'https://github.com/o/r/pull/3', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-25T18:00:00Z" })]);
+  const run = (tenant, n, state, payload) =>
+    db.query("INSERT INTO engineer_runs VALUES ($1, 'ts-tally', $2, $3, $4)",
+      [tenant, `https://github.com/${REPO}/pull/${n}`, state, JSON.stringify(payload)]);
+  await run("t1", 9, "merged", { merged_at: "2026-12-28T04:34:53Z" });
+  await run("t1", 3, "open", { last_synced_at: "2026-12-29T00:00:00Z" });
+  await run("t1", 5, "merged", { merged_at: "garbage" }); // no cast error
+  await run("t2", 3, "merged", { merged_at: "2026-12-25T18:00:00Z" }); // another tenant
+  for (const [n, ts] of [[9, "2026-12-28T04:34:55Z"], [3, "2026-12-25T17:29:02Z"]]) {
+    await db.query("INSERT INTO activity_log VALUES ('t1', 'ts-tally', 'autonomous_action', $1, $2)",
+      [JSON.stringify(act(n, ts).payload), ts]);
+  }
   const tagged = async (strings, ...vals) => {
     let text = strings[0];
-    for (let i = 1; i < strings.length; i++) text += `$${i}` + strings[i];
+    for (let i = 1; i < strings.length; i++) text += "$" + i + strings[i];
     return (await db.query(text, vals)).rows;
   };
+  const model = mr.reconcileMerges(await mr.loadMergeObservations(tagged, "t1"), NOW801);
+  assert.equal(JSON.stringify(mr.mergeTimes(model)), JSON.stringify(["2026-12-28T04:34:53.000Z"]));
   const rows = await lh.loadLedger(tagged, "t1");
-  assert.equal(JSON.stringify(rows.map((r) => lh.ledgerLine(r))), JSON.stringify([
-    "Merged PR #9",
-    "Tried to merge PR #3; it is not merged",
-    "Merged PR #5",
-  ]));
-  assert.equal(rows[0].merged_at, "2026-12-28T04:34:53.097Z");
+  assert.ok(rows, "the ledger loads");
+  assert.equal(lines(rows), JSON.stringify(["Merged PR #9", "Tried to merge PR #3; it is still open"]));
   await db.close();
 });
 
-test("the PRs merged tile names its period and the last merge (#801)", () => {
+test("#801: the PRs merged tile names its period and the last merge", () => {
   const comp = fs.readFileSync(path.join(__dirname, "..", "components/home/AwayDigest.tsx"), "utf8");
   assert.doesNotMatch(comp, /empty="No PRs merged"/);
   assert.match(comp, /None since your last visit/);
   assert.match(comp, /None in the last 24 hours/);
   assert.match(comp, /Last merged \$\{formatLocalDate/);
+  const q = fs.readFileSync(path.join(__dirname, "..", "lib/queries.ts"), "utf8");
+  assert.doesNotMatch(q, /merged_at'\)::timestamptz > NOW\(\) - INTERVAL '30 days'/, "no 30-day cap or cast");
+  assert.match(q, /mergeTimes\(reconcileMerges\(head\?\.merge_observations \?\? \[\]\)\)/);
 });

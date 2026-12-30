@@ -13,6 +13,7 @@
 import { sql } from "./db";
 import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnapshot } from "./runs";
 import { canonicalPrKey, verifyPrUrl, type PrVerification } from "./pr-verification";
+import { mergeTimes, reconcileMerges, type MergeObservation } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
 import type { ReviewRow } from "./review-learning";
@@ -2705,24 +2706,39 @@ export async function headlineCounters(prs?: readonly OpenPr[]): Promise<Headlin
           AND status = 'approved'
           AND payload->>'proposer_role' = 'pr_followup'
       ) AS queued_fixes,
-      -- The PR sync's own record of each merge. No activity event is
-      -- written when a PR merges, so the feed cannot be counted instead.
-      ARRAY(
-        SELECT MIN(payload->>'merged_at') FROM engineer_runs
-        WHERE tenant_id = ${tid} AND pr_state = 'merged' AND pr_url IS NOT NULL
-          AND (payload->>'merged_at')::timestamptz > NOW() - INTERVAL '30 days'
-        GROUP BY pr_url
-      ) AS merged_at
-  `) as Array<HeadlineCounters>;
-  return (
-    rows[0] ?? {
-      open_prs: 0,
-      pending_approvals: 0,
-      agents_active_5min: 0,
-      queued_fixes: 0,
-      merged_at: [],
-    }
-  );
+      -- #801: the PR sync's observations, read in this same statement and
+      -- reduced by the shared merge read model (pr-verification.ts) that
+      -- "Done without you" also reads. No cast here: a malformed time is an
+      -- untrustworthy observation, never a failed page.
+      (SELECT COALESCE(json_agg(json_build_object(
+          'pr_url', er.pr_url, 'pr_state', er.pr_state,
+          'merged_at', er.payload->>'merged_at',
+          'last_synced_at', er.payload->>'last_synced_at',
+          'flag', er.payload->>'pr_url_unverified',
+          'project_repo', tp.repo)), '[]'::json)
+        FROM engineer_runs er
+        LEFT JOIN LATERAL (
+          SELECT CASE WHEN COUNT(DISTINCT lower(NULLIF(t.manifest_json->'source'->>'repo', ''))) = 1
+                      THEN MIN(NULLIF(t.manifest_json->'source'->>'repo', '')) END AS repo
+          FROM tenant_projects t
+          WHERE t.tenant_id = ${tid}
+            AND COALESCE(t.manifest_json->>'name', t.project) = er.project
+        ) tp ON TRUE
+        WHERE er.tenant_id = ${tid} AND er.pr_url IS NOT NULL
+      ) AS merge_observations
+  `) as Array<HeadlineCounters & { merge_observations?: MergeObservation[] | null }>;
+  const head = rows[0];
+  // One per GitHub PR across URL aliases, the latest trustworthy
+  // observation, no future or malformed time, and no window here: the
+  // digest asks for its own period.
+  const merged_at = mergeTimes(reconcileMerges(head?.merge_observations ?? []));
+  return {
+    open_prs: head?.open_prs ?? 0,
+    pending_approvals: head?.pending_approvals ?? 0,
+    agents_active_5min: head?.agents_active_5min ?? 0,
+    queued_fixes: head?.queued_fixes ?? 0,
+    merged_at,
+  };
 }
 
 // ---------- Agile cadence ----------
