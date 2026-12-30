@@ -46,6 +46,7 @@ import {
   listMeetings,
   listOpenQuestions,
   listOpenPrs,
+  openPrApprovalLine,
   listRecentEvents,
   listSiteHealth,
 } from "@/lib/queries";
@@ -117,8 +118,9 @@ export default async function Home({
   // Platform and email alerts stay above the feed; otherwise the strip
   // follows it, since the decision is already pinned.
   const alerting = Boolean(needsYou.emailFailing) || (needsYou.platform?.length ?? 0) > 0;
+  const prApprovalLine = openPrApprovalLine(await openPrs);
   const needsStrip = (
-    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} />
+    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} prApprovalLine={prApprovalLine} />
   );
 
   return (

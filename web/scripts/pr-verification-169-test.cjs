@@ -115,7 +115,7 @@ test("the list marks unverified references with why", async () => {
 test("the Open PRs page counts verified PRs and never links an unverified one", async () => {
   const { q } = queriesWith(ROWS);
   const prs = await q.listOpenPrs();
-  const page = load("app/hq/prs/page.tsx", { "@/lib/queries": { listOpenPrs: async () => prs } });
+  const page = load("app/hq/prs/page.tsx", { "@/lib/queries": { ...q, listOpenPrs: async () => prs } });
   const html = renderToStaticMarkup(await page.default());
   assert.match(html, /Open PRs \(<!-- -->1<!-- -->\)|Open PRs \(1\)/);
   assert.match(html, /3 more references are not confirmed open and not counted\./);
@@ -123,4 +123,25 @@ test("the Open PRs page counts verified PRs and never links an unverified one", 
   assert.match(html, /Unverified/);
   assert.doesNotMatch(html, /href="https:\/\/github\.com\/acme-labs\/hello-site\/pull\/5"/);
   assert.match(html, /href="https:\/\/github\.com\/acme-labs\/demo-site\/pull\/7"/);
+});
+
+test("#811: the PR page uses the shared recorded crew-approved tally, without claiming merge entitlement", async () => {
+  const stamp = new Date(Date.now() - 60_000).toISOString();
+  const head = "a".repeat(40);
+  const evidence = {
+    review_status: "crew_approved", last_synced_at: stamp,
+    reviewed_head_sha: head, gh_head_sha: head, gh_check_conclusion: "success",
+    ci_conclusion: "success", ci_last_checked_at: stamp, gh_review_state: "approved",
+  };
+  const { q } = queriesWith([
+    openRun("demo-site", `https://github.com/${REPO}/pull/20`, evidence),
+    openRun("demo-site", `https://github.com/${REPO}/pull/21`, {...evidence, reviewed_head_sha: "b".repeat(40)}),
+  ]);
+  const prs = await q.listOpenPrs();
+  const page = load("app/hq/prs/page.tsx", {"@/lib/queries": {...q, listOpenPrs: async () => prs}});
+  const html = renderToStaticMarkup(await page.default());
+  assert.match(html, /2 crew-approved PRs \(recorded\) · 1 with a matching reviewed head and recent recorded green checks/);
+  assert.match(html, /Current readiness unconfirmed/);
+  assert.match(html, /Recheck GitHub before merging/);
+  assert.doesNotMatch(html, /ready for you to merge/);
 });

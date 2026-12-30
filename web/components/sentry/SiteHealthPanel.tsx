@@ -2,7 +2,8 @@
 
 import { useQuery } from "@tanstack/react-query";
 import type { Renewal, SiteHealth, SiteHealthCheck, SiteHealthProject } from "@/lib/schemas";
-import { checkCounts, effectiveCheckState } from "@/lib/sentry";
+import { checkCounts, effectiveCheckState, type SiteView } from "@/lib/sentry";
+import { SentryTargets } from "./SentryTargets";
 
 type Severity = "ok" | "amber" | "red" | "overdue";
 
@@ -18,44 +19,82 @@ function _dueLabel(daysUntil: number): string {
   return `in ${daysUntil}d`;
 }
 
-async function fetchSiteHealth(): Promise<SiteHealth> {
+async function fetchSiteHealth(): Promise<SiteView> {
   const r = await fetch("/api/site-health", { cache: "no-store" });
   if (!r.ok) throw new Error("site-health fetch failed");
   return r.json();
 }
 
-export function SiteHealthPanel({
-  initial,
-  quietWhenEmpty = false,
-}: {
-  initial: SiteHealth;
-  /** Render nothing when empty: the page already explains (Sentry targets). */
-  quietWhenEmpty?: boolean;
-}) {
+export function SiteHealthPanel({ initial }: { initial: SiteView }) {
   const q = useQuery({
     queryKey: ["site-health"],
     queryFn: fetchSiteHealth,
     initialData: initial,
     refetchInterval: 30_000,
   });
-  const projects = q.data.projects;
-  const renewals = q.data.renewals ?? [];
-  // One as-of for the whole render (#794 re-review): React Query keeps
-  // the last good payload when a refetch fails, so every row is
-  // reclassified against this single instant at render time — a cached
-  // "verified" ages instead of presenting as current health forever.
+  // The list of targets is the inventory, not just the subset with
+  // health checks. Include sample-only projects (e.g. founder sites) if
+  // they have no matching target. Count the SAME rows rendered below
+  // from the SAME retained/refetched response, even on a failed refresh.
+  const view = q.data;
+  const targets = view.targets ?? [];
+  const targetNames = new Set(targets.map((t) => t.project));
+  const listed = targets.length + view.projects.filter((p) => !targetNames.has(p.project)).length;
+  const projectsWithChecks = view.projects.filter((p) => p.checks.length > 0).length;
   const asOf = new Date();
+  const counts = view.projects.map((p) => checkCounts(p, asOf));
+  const verified = counts.reduce((n, c) => n + c.verified, 0);
+  const totalChecks = counts.reduce((n, c) => n + c.total, 0);
+
+  return (
+    <div className="relative flex min-h-screen flex-col">
+      <p data-sentry-overview className="px-4 pt-3 text-xs text-[var(--text-muted)]">
+        {listed} {listed === 1 ? "project" : "projects"} listed ·{" "}
+        {projectsWithChecks} {projectsWithChecks === 1 ? "project" : "projects"} with checks ·{" "}
+        {totalChecks > 0 ? `${verified} / ${totalChecks} ${totalChecks === 1 ? "check" : "checks"} verified` : "No checks reported yet"}
+      </p>
+      <main className="flex-1 overflow-y-auto p-4">
+        <div className="mx-auto max-w-6xl space-y-4">
+          <section>
+            <h1 className="mb-1 text-lg font-semibold text-[var(--text-primary)]">Site health</h1>
+            <p className="text-sm text-[var(--text-muted)]">
+              Sentry probes monitored production sites and their health checks every 10 minutes.
+              Projects without a monitored URL wait for deployment discovery.
+            </p>
+          </section>
+          {q.isError && (
+            <p className="text-xs text-[var(--text-muted)]">
+              Couldn&apos;t refresh site health — showing the last known samples, aged as of now.
+            </p>
+          )}
+          <SentryTargets targets={targets} now={asOf} />
+          <SiteHealthDetails health={view} asOf={asOf} hasTargets={targets.length > 0} />
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function SiteHealthDetails({
+  health,
+  asOf,
+  hasTargets,
+}: {
+  health: SiteHealth;
+  asOf: Date;
+  hasTargets: boolean;
+}) {
+  const projects = health.projects;
+  const renewals = health.renewals ?? [];
 
   if (projects.length === 0 && renewals.length === 0) {
-    if (quietWhenEmpty) return null;
+    if (hasTargets) return null;
     return (
       <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg-surface)] p-6 text-center text-sm text-[var(--text-muted)]">
-        <p className="font-medium text-[var(--text-primary)]">Site health isn&apos;t configured yet</p>
+        <p className="font-medium text-[var(--text-primary)]">No site health evidence yet</p>
         <p className="mx-auto mt-1 max-w-md">
-          Sentry probes each project&apos;s production URL and health checks every 10 minutes
-          and shows uptime, latency, and certificate renewals here. No project has declared a
-          production URL yet, so there is nothing to watch — checks appear automatically once
-          one does.
+          No project targets or health checks are reported in this response.
+          Checks appear here once Sentry has a production site to monitor.
         </p>
       </div>
     );
@@ -64,16 +103,12 @@ export function SiteHealthPanel({
   return (
     <div className="space-y-6">
       <RenewalRadar renewals={renewals} />
-      {q.isError && (
-        <p className="text-xs text-[var(--text-muted)]">
-          Couldn&apos;t refresh site health — showing the last known samples, aged as of now.
-        </p>
-      )}
       {projects.map((p) => {
         const counts = checkCounts(p, asOf);
         return (
         <section
           key={p.project}
+          data-sentry-check-project={p.project}
           className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4"
         >
           <header className="mb-3 flex items-center gap-2">
@@ -81,7 +116,7 @@ export function SiteHealthPanel({
               state={
                 counts.failing > 0
                   ? "bad"
-                  : counts.unverified > 0 || counts.stale > 0
+                  : counts.total === 0 || counts.unverified > 0 || counts.stale > 0
                     ? "warn"
                     : "ok"
               }
