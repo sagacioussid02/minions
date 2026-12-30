@@ -21,6 +21,7 @@ from minions.lessons.provenance import (
     close_pin,
     closes_from,
     decays_trusted,
+    parse_retro_source_id,
     retro_source_id,
     verify_binding,
 )
@@ -336,6 +337,72 @@ def test_close_pin_comes_from_the_decision() -> None:
     d.structured_plan = SimpleNamespace(knowledge=stamp)
     d.__pydantic_extra__ = {}
     assert close_pin(d) is None
+
+
+# ---- role casing (#818) ---------------------------------------------------------
+
+CAPITAL_CANDIDATE = LessonCandidate(
+    seat="Engineer", cause="preflight:test", text="Preflight failed at step test.",
+    count=2, receipt_ids=["r-2", "r-1"],
+)  # fmt: skip
+
+
+def capital_lesson(r: Retro, **kw: object) -> AgentLearningRecord:
+    """A lesson recorded by a writer that kept the role's own casing, both
+    in the record's role and in the source id it formatted from that role."""
+    base: dict[str, object] = {
+        "role": "Engineer",
+        "source_id": f"{r.id}#Engineer:preflight:test",
+    }
+    base.update(kw)
+    return lesson(r, **base)
+
+
+def test_capitalized_role_binds_under_the_canonical_seat() -> None:
+    r = retro(lessons=[CAPITAL_CANDIDATE])
+    # Both spellings of the source id parse to the same canonical seat.
+    assert parse_retro_source_id(f"{r.id}#Engineer:preflight:test") == (
+        r.id,
+        "engineer",
+        "preflight:test",
+    )
+    assert parse_retro_source_id(retro_source_id(r.id, "engineer", "preflight:test")) == (
+        r.id,
+        "engineer",
+        "preflight:test",
+    )
+    rec = capital_lesson(r)
+    tb = bind_from_retro(rec, r, bound_at=BOUND)
+    assert tb.binding.seat == "engineer"
+    assert tb.source_item == "engineer:preflight:test"
+    # The same candidate named by the canonical source id, with the role
+    # still capitalized on the record, is the same binding and revision.
+    canon = bind_from_retro(lesson(r, role="Engineer"), r, bound_at=BOUND)
+    assert canon.binding.seat == tb.binding.seat
+    assert canon.source_item == tb.source_item
+    assert canon.source_revision == tb.source_revision
+    assert verify_binding(rec, tb, r) == tb.scope
+
+
+def test_json_capitalized_role_round_trips(tmp_path: Path) -> None:
+    retros = RetroStore(tmp_path / "retros.json")
+    r = retros.write(retro(lessons=[CAPITAL_CANDIDATE]))
+    s = LessonStore(tmp_path / "lessons.json", retros)
+    rec = capital_lesson(r)
+    with tenant_scope(T):
+        tb, res = s.bind(rec, bound_at=BOUND)
+        assert res == "written" and tb.binding.seat == "engineer"
+        again, res = s.bind(rec, bound_at=BOUND + timedelta(hours=1))
+        assert res == "duplicate" and again == tb
+        assert s.binding(T, str(rec.id)) == tb
+        # A lookup whose record spells the role in another casing finds it.
+        shouting = rec.model_copy(update={"role": "ENGINEER"})
+        assert s.scope_of(shouting, tenant_id=T) == tb.scope
+        scope = s.scope_of(rec, tenant_id=T)
+        presented = ev(scope, "presented", 10)
+        got, res = s.append(presented)
+        assert res == "written" and got == presented
+        assert s.events(scope) == [presented]
 
 
 # ---- JSON store ----------------------------------------------------------------
