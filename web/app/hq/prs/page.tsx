@@ -22,9 +22,9 @@ export default async function OpenPrsPage() {
             Open PRs ({verified})
           </h1>
           <p className="text-sm text-[var(--text-muted)]">
-            Pull requests the crew opened that haven&apos;t merged or closed yet.
+            Pull requests last confirmed open on GitHub; stale observations are marked.
             {unverified > 0 &&
-              ` ${unverified} more ${unverified === 1 ? "reference doesn't" : "references don't"} point at the project's repo and ${unverified === 1 ? "is" : "are"} not counted.`}
+              ` ${unverified} more ${unverified === 1 ? "reference is" : "references are"} not confirmed open and not counted.`}
           </p>
         </section>
         {prs.length === 0 ? (
@@ -88,7 +88,7 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
           </span>
         )}
         <span className={stale ? "text-amber-500" : "text-[var(--text-muted)]"}>
-          open {age(pr.openedAt, now)}
+          {pr.syncConfirmed ? "open " + age(pr.openedAt, now) : "open state unconfirmed"}
         </span>
       </div>
       {pr.title ? (
@@ -103,7 +103,7 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
         {/* PR 5 task 1: GitHub's own review/check state, distinct from
             the crew's local review workflow above. "No review yet" is
             only truthful once a sync has actually read GitHub. */}
-        {pr.syncConfirmed &&
+        {pr.syncConfirmed && pr.kind !== "dossier" &&
           (pr.githubReview ? (
             <span>GitHub review: {pr.githubReview.replace("_", " ")}</span>
           ) : (
