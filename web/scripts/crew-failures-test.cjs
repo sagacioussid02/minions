@@ -76,7 +76,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./card-plan": load("lib/card-plan.ts"), "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
-    "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./meetings/rituals": {}, "./meetings/format": {}, "./sentry": load("lib/sentry.ts"),
     "./settings": load("lib/settings.ts"), "./team": team,
   });
   const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@demo-site");
