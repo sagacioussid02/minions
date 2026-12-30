@@ -19,10 +19,15 @@ The owner rule:
   an estimate is owned by the estimate's hold: the lineage is followed
   transitively, because each parent's owner was settled when it was written,
   and a parent always exists before its child (no cycles).
+- A row whose parent was found exactly once is marked ``lineage:
+  "verified"``. Only a verified final takes its estimate out of a budget
+  check, and only a verified row's negative cost gives headroom back
+  (``budget_holds.committed``); reported totals keep the ledger's own
+  definition.
 - The lineage is **ambiguous**, and the row has no owner, when a row names
   both a superseded and a corrected entry, ``supersedes`` on a row that is
   not a final (or a parent that is not an estimate), ``corrects`` on a row
-  that is not a correction, itself as parent, a parent that is missing,
+  that is not a correction, a correction that names nothing, itself as parent, a parent that is missing,
   duplicated, in another project, or itself ambiguous, or an entry id that
   is already recorded with other content (a collision). An ambiguous row's
   positive cost still counts as spend and reduces no hold. Its negative
@@ -48,9 +53,11 @@ from typing import Any
 
 from minions.budget_holds import model
 from minions.budget_holds.model import Hold, HoldRefusedError
-from minions.cost import CostEntry
+from minions.cost import CostEntry, canonical_tenant
 
 AMBIGUOUS = "ambiguous"
+#: A row whose parent the writer found, once, in its tenant and project.
+VERIFIED = "verified"
 #: Stamps the writer sets; everything else in a row is its content.
 _STAMPS = ("hold_id", "lineage")
 
@@ -68,8 +75,9 @@ class Outcome:
 
 
 def content(entry: CostEntry) -> dict[str, Any]:
-    """The row's content, without the writer's stamps."""
-    d = entry.to_dict()
+    """The row's content, without the writer's stamps, its tenant in one
+    spelling."""
+    d = replace(entry, tenant_id=canonical_tenant(entry.tenant_id) or None).to_dict()
     for k in _STAMPS:
         d.pop(k, None)
     return d
@@ -84,7 +92,7 @@ def parent_ref(entry: CostEntry) -> str | None:
 
 def lock_keys(entry: CostEntry, *, fresh_id: bool) -> list[str]:
     """The per-tenant entry ids a writer locks, in a fixed order."""
-    tenant = str(entry.tenant_id or "").lower()
+    tenant = canonical_tenant(entry.tenant_id)
     ids = set() if fresh_id or not entry.entry_id else {entry.entry_id}
     for ref in (entry.supersedes, entry.corrects):
         if ref:
@@ -104,6 +112,8 @@ def _owner(entry: CostEntry, requested: Hold | None, parents: Sequence[CostEntry
         if entry.kind != "correction":
             raise _AmbiguousError
         ref, parent_kind = entry.corrects, None
+    elif entry.kind == "correction":
+        raise _AmbiguousError  # a correction names what it corrects
     else:
         if (
             requested is not None
@@ -139,7 +149,9 @@ def resolve(
     entry id (empty for a fresh id); ``parents`` those under the id it names
     as its parent. Raises ``HoldRefusedError`` on the hold path
     (``requested`` given) for a replay under another hold or a collision."""
-    clean = replace(entry, hold_id=None, lineage=None)
+    clean = replace(
+        entry, tenant_id=canonical_tenant(entry.tenant_id) or None, hold_id=None, lineage=None
+    )
     key = content(clean)
     for old in same_id:
         if content(old) != key:
@@ -160,7 +172,17 @@ def resolve(
         owner = _owner(clean, requested, parents)
     except _AmbiguousError:
         return Outcome(row=replace(clean, lineage=AMBIGUOUS))
-    return Outcome(row=replace(clean, hold_id=owner))
+    verified = VERIFIED if (clean.supersedes or clean.corrects) else None
+    return Outcome(row=replace(clean, hold_id=owner, lineage=verified))
 
 
-__all__ = ["AMBIGUOUS", "JSON_LOCK", "Outcome", "content", "lock_keys", "parent_ref", "resolve"]
+__all__ = [
+    "AMBIGUOUS",
+    "VERIFIED",
+    "JSON_LOCK",
+    "Outcome",
+    "content",
+    "lock_keys",
+    "parent_ref",
+    "resolve",
+]

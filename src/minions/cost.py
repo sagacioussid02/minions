@@ -304,10 +304,10 @@ def json_write(
     with lineage.JSON_LOCK:
         ref = lineage.parent_ref(entry)
         rows = read_log(p) if (not fresh_id or entry.supersedes or entry.corrects) else []
-        tenant = str(entry.tenant_id or "").lower()
+        tenant = canonical_tenant(entry.tenant_id)
 
         def mine(e: CostEntry, eid: str | None) -> bool:
-            return bool(eid) and e.entry_id == eid and str(e.tenant_id or "").lower() == tenant
+            return bool(eid) and e.entry_id == eid and canonical_tenant(e.tenant_id) == tenant
 
         out = lineage.resolve(
             entry,
@@ -323,6 +323,23 @@ def json_write(
         with p.open("a") as f:
             f.write(json.dumps(out.row.to_dict()) + "\n")
         return out.row
+
+
+def canonical_tenant(tenant_id: object) -> str:
+    """One spelling of a tenant id (#796): a UUID in any form Postgres
+    accepts (upper case, no hyphens, braces) becomes its canonical string;
+    anything else is stripped and lower-cased; none is ""."""
+    if tenant_id is None:
+        return ""
+    raw = str(tenant_id).strip()
+    if not raw:
+        return ""
+    from uuid import UUID
+
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return raw.lower()
 
 
 def entry_from_dict(d: dict[str, Any]) -> CostEntry:
@@ -363,7 +380,9 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
         try:
             d = json.loads(line)
             entry = entry_from_dict(d)
-            if tenant_id is not None and entry.tenant_id != tenant_id:
+            if tenant_id is not None and canonical_tenant(entry.tenant_id) != canonical_tenant(
+                tenant_id
+            ):
                 continue
             out.append(entry)
         except (ValueError, KeyError):
@@ -392,6 +411,10 @@ def pg_insert(
     written, or None for an identical replay."""
     from minions.budget_holds import lineage
 
+    # Lock and look up under the tenant the row will be stored with: the
+    # column's own default (the scoped tenant, else the founder's) when the
+    # entry names none, in its canonical spelling (#796).
+    entry = replace(entry, tenant_id=_stored_tenant(cur, entry.tenant_id))
     for key in lineage.lock_keys(entry, fresh_id=fresh_id):
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
     ref = lineage.parent_ref(entry)
@@ -418,6 +441,26 @@ def pg_insert(
         logger.warning("cost entry %s collides; recorded as ambiguous", entry.entry_id)
     _pg_insert_row(cur, out.row)
     return out.row
+
+
+def _stored_tenant(cur: Any, tenant_id: str | None) -> str | None:
+    """The tenant a cost row is stored under: the entry's own, else what the
+    column's default gives in this session (the scoped tenant, else the
+    founder's), in canonical spelling; None only if the column has none."""
+    if tenant_id:
+        return canonical_tenant(tenant_id) or None
+    cur.execute(
+        "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d "
+        "JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+        "WHERE d.adrelid = 'cost_log'::regclass AND a.attname = 'tenant_id'"
+    )
+    row = cur.fetchone()
+    if not row or not row[0]:
+        return None
+    # The expression is the table's own column default, read from the catalog.
+    cur.execute(f"SELECT ({row[0]})::text")
+    got = cur.fetchone()
+    return canonical_tenant(got[0]) or None if got and got[0] else None
 
 
 def _pg_insert_row(cur: Any, entry: CostEntry) -> None:
@@ -550,7 +593,7 @@ def effective_entries(entries: list[CostEntry]) -> list[CostEntry]:
     naming the same entry id never drops this tenant's estimate (#796)."""
 
     def tenant(e: CostEntry) -> str:
-        return str(e.tenant_id or "").lower()
+        return canonical_tenant(e.tenant_id)
 
     superseded = {(tenant(e), e.supersedes) for e in entries if e.kind == "final" and e.supersedes}
     return [

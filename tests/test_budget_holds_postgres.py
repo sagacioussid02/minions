@@ -163,3 +163,73 @@ def test_the_lock_key_is_per_tenant_and_entry() -> None:
     assert lock_keys(entry(1.0, entry_id="k"), fresh_id=True) == []
     upper = lock_keys(entry(1.0, tenant=T.upper(), entry_id="k"), fresh_id=False)
     assert upper == [f"cost_entry:{T}:k"]
+
+
+L = "abcdefab-1234-4abc-8abc-abcdefabcdef"
+L_BARE = L.replace("-", "").upper()
+
+
+@pytest.mark.usefixtures("pg_schema")
+def test_two_spellings_of_one_tenant_take_one_entry_lock() -> None:
+    """Dot #796 r2 item 2: letter UUID variants of one tenant serialize."""
+    import psycopg
+
+    a = entry(2.0, tenant=L, entry_id="v")
+    b = entry(2.0, tenant=L_BARE, entry_id="v")
+    assert lock_keys(a, fresh_id=False) == lock_keys(b, fresh_id=False)
+    errors: list[BaseException] = []
+
+    def write(e: Any) -> None:
+        try:
+            cost.append_entry(e)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    (key,) = lock_keys(a, fresh_id=False)
+    with psycopg.connect(str(TEST_DB), autocommit=True) as watcher:
+        with psycopg.connect(str(TEST_DB)) as holder:
+            holder.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+            threads = [threading.Thread(target=write, args=(e,)) for e in (a, b)]
+            for t in threads:
+                t.start()
+            _wait_for_waiters(watcher, 2)
+            holder.commit()
+        for t in threads:
+            t.join(timeout=10)
+    assert not errors
+    assert [r.entry_id for r in cost.read_log(tenant_id=L)] == ["v"]
+
+
+@pytest.mark.usefixtures("pg_schema")
+def test_a_held_and_a_plain_writer_in_two_projects_share_the_entry_rule() -> None:
+    store = _store()
+    hold = reserve(_Backend(store, None), 8.0)
+    store.record_spend(hold.id, entry(3.0, entry_id="xp"), now=NOW)
+    cost.append_entry(entry(3.0, project="ts-tally", entry_id="xp"))
+    rows = [r for r in cost.read_log(tenant_id=T) if r.entry_id == "xp"]
+    assert [(r.project, r.hold_id, r.lineage) for r in rows] == [
+        ("go-tally", hold.id, None),
+        ("ts-tally", None, "ambiguous"),
+    ]
+
+
+def test_a_row_with_no_tenant_is_locked_and_matched_under_the_stored_one(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Dot #796 r2 item 2: when the entry names no tenant, the writer uses the
+    column's default (the scoped tenant, else the founder's) for its locks,
+    its lookups and the row itself."""
+    from minions.db.connection import connect, tenant_scope
+
+    request.getfixturevalue("pg_schema").execute(
+        "ALTER TABLE cost_log ALTER COLUMN tenant_id SET DEFAULT "
+        f"COALESCE(NULLIF(current_setting('app.tenant_id', true), '')::uuid, '{OTHER_T}'::uuid)"
+    )
+    cost.append_entry(entry(1.0, tenant=None, entry_id="n1"))
+    cost.append_entry(entry(1.0, tenant=None, entry_id="n1"))  # a replay
+    with tenant_scope(T):
+        cost.append_entry(entry(2.0, tenant=None, entry_id="n2"))
+    with connect() as c, c.cursor() as cur:
+        cur.execute("SELECT tenant_id::text, payload->>'entry_id' FROM cost_log ORDER BY id")
+        stored = cur.fetchall()
+    assert stored == [(OTHER_T, "n1"), (T, "n2")]

@@ -26,8 +26,8 @@ from minions.budget_holds import model
 from minions.budget_holds.committed import (
     LIVE_SQL,
     admission_cost_sql,
+    admission_effective_sql,
     allocated_sql,
-    effective_cost_sql,
     held_sql,
 )
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
@@ -70,7 +70,7 @@ def committed_in(cur: Any, *, tenant_id: str, project: str, since: datetime) -> 
     cur.execute(
         f"SELECT (SELECT COALESCE(SUM({admission_cost_sql('c')}), 0) FROM cost_log c "
         "WHERE c.tenant_id = %s AND c.project = %s AND c.ts >= %s AND "
-        f"{effective_cost_sql('c')}) + "
+        f"{admission_effective_sql('c')}) + "
         f"(SELECT COALESCE(SUM({held_sql('h')}), 0) FROM budget_holds h "
         f"WHERE h.tenant_id = %s AND h.project = %s AND h.{LIVE_SQL})",
         (tenant_id, project, since, tenant_id, project),

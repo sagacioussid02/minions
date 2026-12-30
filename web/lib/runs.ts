@@ -861,20 +861,26 @@ export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
   try {
     const rows = (await s`
       SELECT h.id::text AS id, h.project, h.operation, h.status, h.reason,
-             -- #166: what a hold consumed is the effective ledger rows it owns,
-             -- settled when each row was written (budget_holds.lineage), and
-             -- never an ambiguous one: the same rule as
-             -- budget_holds.committed.held_sql, which a native test runs
-             -- against this query.
+             -- #166: what a hold consumed is the ledger rows it owns, settled
+             -- when each row was written (budget_holds.lineage), as a budget
+             -- check counts them: only a verified final takes its estimate
+             -- out, and only a verified row's negative cost gives headroom
+             -- back. The same rule as budget_holds.committed.held_sql, which
+             -- a native test runs against this query.
              GREATEST(h.amount_usd - GREATEST(COALESCE((
-               SELECT SUM(x.cost_usd) FROM cost_log x
+               SELECT SUM(CASE WHEN x.cost_usd < 0
+                                 AND x.payload->>'lineage' IS DISTINCT FROM 'verified'
+                               THEN 0 ELSE x.cost_usd END)
+               FROM cost_log x
                WHERE x.tenant_id = h.tenant_id AND x.project = h.project
                  AND x.payload->>'hold_id' = h.id::text
                  AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous'
                  AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate' AND EXISTS (
                    SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM x.tenant_id
+                     AND f.project IS NOT DISTINCT FROM x.project
                      AND f.payload->>'supersedes' = x.payload->>'entry_id'
-                     AND COALESCE(f.payload->>'kind', 'final') = 'final'))
+                     AND COALESCE(f.payload->>'kind', 'final') = 'final'
+                     AND f.payload->>'lineage' = 'verified'))
              ), 0), 0), 0)::float8 AS held_usd,
              h.created_at
       FROM budget_holds h

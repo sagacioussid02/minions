@@ -24,7 +24,7 @@ from uuid import uuid4
 from minions.budget_holds import model
 from minions.budget_holds.committed import committed_usd, with_allocations
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
-from minions.cost import CostEntry
+from minions.cost import CostEntry, canonical_tenant
 
 
 class HoldStoreLike(Protocol):
@@ -149,9 +149,9 @@ class HoldStore:
         with self._lock:
             holds = self._read()
             committed = committed_usd(
-                read_log(self._cost_path(), tenant_id=str(tenant_id)),
+                read_log(self._cost_path(), tenant_id=canonical_tenant(tenant_id)),
                 holds.values(),
-                tenant_id=str(tenant_id),
+                tenant_id=canonical_tenant(tenant_id),
                 project=project,
                 since=since,
             )
@@ -165,7 +165,7 @@ class HoldStore:
                 )
             hold = Hold(
                 id=str(uuid4()),
-                tenant_id=str(tenant_id),
+                tenant_id=canonical_tenant(tenant_id),
                 project=project,
                 operation=operation,
                 amount_usd=amount_usd,
@@ -221,7 +221,10 @@ class HoldStore:
                 h
                 for h in self._read().values()
                 if h.live
-                and (tenant_id is None or h.tenant_id == str(tenant_id))
+                and (
+                    tenant_id is None
+                    or canonical_tenant(h.tenant_id) == canonical_tenant(tenant_id)
+                )
                 and (project is None or h.project == project)
             ),
             key=lambda h: h.created_at,

@@ -9,6 +9,7 @@ operator releases it. Each test runs on the JSON and the Postgres store.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from collections.abc import Iterator
@@ -74,9 +75,22 @@ def pg_schema(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 
     schema = "holds_" + uuid4().hex
     with psycopg.connect(TEST_DB, autocommit=True) as conn:
+        conn.execute(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='minions_app') "
+            "THEN CREATE ROLE minions_app NOLOGIN NOBYPASSRLS; END IF; END $$"
+        )
         conn.execute(f"CREATE SCHEMA {schema}")
         try:
             conn.execute(f"SET search_path TO {schema}")
+            conn.execute(f"GRANT USAGE ON SCHEMA {schema} TO minions_app")
+            conn.execute(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO minions_app"
+            )
+            conn.execute(
+                f"ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} "
+                "GRANT USAGE, SELECT ON SEQUENCES TO minions_app"
+            )
             _pg_tables(conn)
             monkeypatch.setenv(
                 "MINIONS_DATABASE_URL", make_conninfo(TEST_DB, options=f"-c search_path={schema}")
@@ -765,3 +779,112 @@ def test_a_late_unmatched_row_is_still_spend_with_no_invented_hold(backend: _Bac
     (row,) = _rows(backend)
     assert row.hold_id is None and row.lineage is None
     assert _committed(backend) == pytest.approx(2.0)
+
+
+# ---- #796 r2 (Dot): a budget check trusts only verified lineage; one tenant spelling ----
+
+
+def _report(b: _Backend, project: str = "go-tally") -> float:
+    """The honest reported total, the ledger's own definition."""
+    return sum(e.cost_usd for e in cost.effective_entries(_rows(b)) if e.project == project)
+
+
+def test_an_ambiguous_final_in_another_project_never_takes_out_an_estimate(
+    backend: _Backend,
+) -> None:
+    _plain(backend, entry(9.0, entry_id="e9", kind="estimate"))
+    _plain(backend, entry(0.0, project="ts-tally", entry_id="x0", supersedes="e9"))
+    assert _committed(backend) == pytest.approx(9.0)
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 2.0)
+
+
+def test_a_contradictory_negative_final_keeps_its_estimate_and_counts_zero(
+    backend: _Backend,
+) -> None:
+    _plain(backend, entry(3.0, entry_id="e3", kind="estimate"))
+    _plain(backend, entry(-3.0, entry_id="x3", supersedes="e3", corrects="e3"))
+    assert _committed(backend) == pytest.approx(3.0)
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 8.0)
+
+
+def test_an_overrun_estimate_stays_committed_under_an_ambiguous_final(
+    backend: _Backend,
+) -> None:
+    hold = reserve(backend, 8.0)
+    backend.store.record_spend(hold.id, entry(10.0, entry_id="big", kind="estimate"), now=NOW)
+    _plain(backend, entry(1.0, project="ts-tally", entry_id="xb", supersedes="big"))
+    assert _committed(backend) == pytest.approx(10.0)  # $10 spent, the hold keeps $0
+
+
+def test_a_correction_naming_nothing_is_reported_but_releases_no_headroom(
+    backend: _Backend,
+) -> None:
+    _plain(backend, entry(9.0, entry_id="f9"))
+    _plain(backend, entry(-8.0, entry_id="c8", kind="correction"))
+    c8 = next(r for r in _rows(backend) if r.entry_id == "c8")
+    assert c8.lineage == "ambiguous"
+    assert _report(backend) == pytest.approx(1.0)  # the ledger still reports it
+    assert _committed(backend) == pytest.approx(9.0)  # a budget check doesn't trust it
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 2.0)
+
+
+def test_a_verified_replacement_and_correction_still_count_exactly(backend: _Backend) -> None:
+    _plain(backend, entry(4.0, entry_id="ev", kind="estimate"))
+    _plain(backend, entry(3.0, entry_id="fv", supersedes="ev"))
+    _plain(backend, entry(-1.0, entry_id="cv", kind="correction", corrects="fv"))
+    assert {r.entry_id: r.lineage for r in _rows(backend)} == {
+        "ev": None,
+        "fv": "verified",
+        "cv": "verified",
+    }
+    assert _committed(backend) == pytest.approx(2.0) == pytest.approx(_report(backend))
+
+
+def test_an_unverified_legacy_negative_counts_zero_for_a_budget_check(
+    backend: _Backend,
+) -> None:
+    """A row the writer never checked (written before #796, or raw)."""
+    _plain(backend, entry(5.0, entry_id="f5"))
+    legacy = entry(-4.0, entry_id="c4", kind="correction", corrects="f5")
+    if isinstance(backend.store, HoldStore):
+        with backend.store._cost_path().open("a") as f:
+            f.write(json.dumps(legacy.to_dict()) + "\n")
+    else:
+        from minions.db.connection import connect
+
+        with connect() as c, c.cursor() as cur:
+            cost._pg_insert_row(cur, legacy)
+    assert _report(backend) == pytest.approx(1.0)
+    assert _committed(backend) == pytest.approx(5.0)
+
+
+L = "abcdefab-1234-4abc-8abc-abcdefabcdef"
+L_BARE = L.replace("-", "").upper()
+
+
+def test_one_tenant_has_one_spelling_for_budgets_and_replays(backend: _Backend) -> None:
+    """Dot #796 r2 item 2: a hyphenless, upper-case spelling is the same tenant."""
+    _plain(backend, entry(9.0, tenant=L, entry_id="s9"))
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 10.0, tenant_id=L_BARE)
+    hold = reserve(backend, 1.0, tenant_id=L_BARE)
+    backend.store.record_spend(hold.id, entry(0.5, tenant=L_BARE, entry_id="h1"), now=NOW)
+    _plain(backend, entry(0.5, tenant=L, entry_id="h1"))  # the same row, other spelling
+    rows = _rows(backend, L)
+    assert sorted(r.entry_id or "" for r in rows) == ["h1", "s9"]
+    assert {cost.canonical_tenant(r.tenant_id) for r in rows} == {L}
+    got = backend.store.get(hold.id)
+    assert got is not None and got.consumed_usd == pytest.approx(0.5)
+
+
+def test_the_entry_lock_key_has_one_tenant_spelling() -> None:
+    from minions.budget_holds.lineage import lock_keys
+
+    assert lock_keys(entry(1.0, tenant=L_BARE, entry_id="k"), fresh_id=False) == [
+        f"cost_entry:{L}:k"
+    ]
+    assert cost.canonical_tenant("{" + L.upper() + "}") == L
+    assert cost.canonical_tenant(None) == cost.canonical_tenant("  ") == ""

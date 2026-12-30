@@ -24,9 +24,21 @@ observed at write time, kept for display; no headroom decision uses it. A
 live hold that owns no rows (one written before ownership was recorded)
 keeps its whole amount, conservatively.
 
-**Ambiguous rows only overstate.** A row whose lineage can't be trusted has
-no owner, so it reduces no hold; its positive cost counts as spend, and its
-negative cost counts as zero for these budget checks (``admission_cost``).
+**Budget checks only trust what the writer verified** (Dot, #796 r2). Two
+rules separate a budget check from a reported total:
+
+- an estimate leaves a budget check only when a *verified* final of its
+  own tenant and project supersedes it (``admission_entries`` /
+  ``admission_effective_sql``); an ambiguous, foreign or unverified final
+  doesn't take it out, so its cost keeps counting until it is reconciled;
+- a negative row gives headroom back only when it is verified: a correction
+  or final whose parent the writer found exactly once (``admission_cost``).
+  An ambiguous row, a correction naming nothing, and a legacy row the writer
+  never checked count zero when negative.
+
+Reported totals (``cost.effective_entries``) keep the ledger's own
+definition, so no historical charge or correction disappears from a report.
+Every rule here can only overstate what is committed, never understate it.
 
 The rule exists in Python (:func:`committed_usd`, over entries and holds
 already read) and in SQL (:func:`effective_cost_sql`, :func:`admission_cost_sql`,
@@ -45,7 +57,7 @@ from dataclasses import replace
 from datetime import datetime
 
 from minions.budget_holds.model import Hold
-from minions.cost import CostEntry, effective_entries
+from minions.cost import CostEntry, canonical_tenant, effective_entries
 
 
 def owns(hold: Hold, e: CostEntry) -> bool:
@@ -56,24 +68,46 @@ def owns(hold: Hold, e: CostEntry) -> bool:
     return (
         e.hold_id == hold.id
         and e.lineage != AMBIGUOUS
-        and str(e.tenant_id or "").lower() == hold.tenant_id.lower()
+        and canonical_tenant(e.tenant_id) == canonical_tenant(hold.tenant_id)
         and e.project == hold.project
     )
 
 
-def admission_cost(e: CostEntry) -> float:
-    """What row ``e`` counts for a budget check: its cost, except that an
-    ambiguous row's negative cost counts as zero."""
-    from minions.budget_holds.lineage import AMBIGUOUS
+def admission_entries(entries: Iterable[CostEntry]) -> list[CostEntry]:
+    """The rows a budget check counts: all of them, except an estimate that a
+    verified final of its own tenant and project supersedes."""
+    from minions.budget_holds.lineage import VERIFIED
 
-    return 0.0 if e.lineage == AMBIGUOUS and e.cost_usd < 0 else e.cost_usd
+    rows = list(entries)
+    replaced = {
+        (canonical_tenant(e.tenant_id), e.project, e.supersedes)
+        for e in rows
+        if e.kind == "final" and e.supersedes and e.lineage == VERIFIED
+    }
+    return [
+        e
+        for e in rows
+        if not (
+            e.kind == "estimate"
+            and e.entry_id is not None
+            and (canonical_tenant(e.tenant_id), e.project, e.entry_id) in replaced
+        )
+    ]
+
+
+def admission_cost(e: CostEntry) -> float:
+    """What row ``e`` counts for a budget check: its cost, except that a
+    negative cost counts only when the writer verified the row's lineage."""
+    from minions.budget_holds.lineage import VERIFIED
+
+    return 0.0 if e.cost_usd < 0 and e.lineage != VERIFIED else e.cost_usd
 
 
 def allocated_usd(hold: Hold, entries: Iterable[CostEntry]) -> float:
-    """What ``hold`` has consumed: the effective ledger rows it owns (see the
-    module docstring), never below zero. ``entries`` must be the hold's
-    tenant's whole ledger, so supersession is read across it."""
-    total = sum(e.cost_usd for e in effective_entries(list(entries)) if owns(hold, e))
+    """What ``hold`` has consumed: the rows it owns that a budget check
+    counts (see the module docstring), never below zero. ``entries`` must be
+    the hold's tenant's whole ledger, so supersession is read across it."""
+    total = sum(admission_cost(e) for e in admission_entries(entries) if owns(hold, e))
     return max(total, 0.0)
 
 
@@ -91,7 +125,7 @@ def held_usd(
     store's ``live()``, which reads it from the ledger)."""
     total = 0.0
     for h in holds:
-        if tenant_id is not None and h.tenant_id != str(tenant_id):
+        if tenant_id is not None and canonical_tenant(h.tenant_id) != canonical_tenant(tenant_id):
             continue
         if project is not None and h.project != project:
             continue
@@ -110,8 +144,9 @@ def spent_usd(
     """Effective spend, optionally for one scope and window; with
     ``admission``, as a budget check counts it (``admission_cost``)."""
     total = 0.0
-    for e in effective_entries(list(entries)):
-        if tenant_id is not None and str(e.tenant_id or "") != str(tenant_id):
+    rows = admission_entries(entries) if admission else effective_entries(list(entries))
+    for e in rows:
+        if tenant_id is not None and canonical_tenant(e.tenant_id) != canonical_tenant(tenant_id):
             continue
         if project is not None and e.project != project:
             continue
@@ -157,8 +192,22 @@ def admission_cost_sql(alias: str = "c") -> str:
     """The SQL twin of :func:`admission_cost` for cost-log row ``alias``."""
     a = alias
     return (
-        f"CASE WHEN {a}.payload->>'lineage' = 'ambiguous' AND {a}.cost_usd < 0 "
+        f"CASE WHEN {a}.cost_usd < 0 AND {a}.payload->>'lineage' IS DISTINCT FROM 'verified' "
         f"THEN 0 ELSE {a}.cost_usd END"
+    )
+
+
+def admission_effective_sql(alias: str = "c") -> str:
+    """The SQL twin of :func:`admission_entries`: a WHERE fragment, row
+    ``alias`` counts toward a budget check."""
+    a = alias
+    return (
+        f"NOT (COALESCE({a}.payload->>'kind', 'final') = 'estimate' AND EXISTS ("
+        f"SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM {a}.tenant_id "
+        f"AND f.project IS NOT DISTINCT FROM {a}.project "
+        f"AND f.payload->>'supersedes' = {a}.payload->>'entry_id' "
+        "AND COALESCE(f.payload->>'kind', 'final') = 'final' "
+        "AND f.payload->>'lineage' = 'verified'))"
     )
 
 
@@ -175,8 +224,8 @@ def allocated_sql(alias: str = "h") -> str:
     """What hold ``alias`` has consumed, read from the ledger: the SQL twin
     of :func:`allocated_usd`."""
     return (
-        "GREATEST(COALESCE((SELECT SUM(x.cost_usd) FROM cost_log x "
-        f"WHERE {owns_sql(alias, 'x')} AND {effective_cost_sql('x')}), 0), 0)"
+        f"GREATEST(COALESCE((SELECT SUM({admission_cost_sql('x')}) FROM cost_log x "
+        f"WHERE {owns_sql(alias, 'x')} AND {admission_effective_sql('x')}), 0), 0)"
     )
 
 
@@ -193,6 +242,8 @@ __all__ = [
     "LIVE_SQL",
     "admission_cost",
     "admission_cost_sql",
+    "admission_effective_sql",
+    "admission_entries",
     "owns",
     "owns_sql",
     "allocated_sql",

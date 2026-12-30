@@ -323,6 +323,7 @@ test("live holds are read for the tenant, open and unknown only", async () => {
   // from the stored gross consumed_usd.
   assert.match(calls[0].text, /payload->>'hold_id' = h\.id::text/);
   assert.match(calls[0].text, /payload->>'lineage' IS DISTINCT FROM 'ambiguous'/);
+  assert.match(calls[0].text, /f\.payload->>'lineage' = 'verified'/);
   assert.doesNotMatch(calls[0].text, /consumed_usd/);
   assert.doesNotMatch(calls[0].text, /'corrects'/);
   assert.deepEqual([...calls[0].values], ["tenant-a"]);

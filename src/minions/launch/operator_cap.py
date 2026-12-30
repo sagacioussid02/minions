@@ -190,7 +190,7 @@ def read_day_totals(since: datetime) -> DayTotals:
     from minions.budget_holds.committed import (
         LIVE_SQL,
         admission_cost_sql,
-        effective_cost_sql,
+        admission_effective_sql,
         held_sql,
     )
 
@@ -201,7 +201,7 @@ def read_day_totals(since: datetime) -> DayTotals:
         cur.execute(
             f"SELECT COALESCE(SUM({admission_cost_sql('c')}), 0) FROM cost_log c "
             + launch_projects.format(t="c")
-            + f" WHERE c.ts >= %s AND {effective_cost_sql('c')}",
+            + f" WHERE c.ts >= %s AND {admission_effective_sql('c')}",
             (since,),
         )
         first = cur.fetchone()
