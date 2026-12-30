@@ -20,6 +20,7 @@ import re
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from minions.crews.engineer_runs_store import EngineerRunStore
@@ -328,11 +329,9 @@ def sync_dossier_prs_with_github(
             continue
         if pr_url_mismatch(draft.pr_url, manifest.source.repo) is not None:
             continue
-        number = draft.pr_number
-        if number is None:
-            m = _PR_NUMBER_RE.search(draft.pr_url)
-            number = int(m.group(1)) if m else None
-        if number is None:
+        m = _PR_NUMBER_RE.search(draft.pr_url)
+        number = int(m.group(1)) if m else None
+        if number is None or (draft.pr_number is not None and draft.pr_number != number):
             continue
         if draft.project not in clients:
             try:
@@ -342,11 +341,13 @@ def sync_dossier_prs_with_github(
         gh = clients[draft.project]
         if gh is None:
             continue
+        observed_at = datetime.now(UTC)
         try:
             pr = gh.get_pull_request(number)
         except GitHubError as e:
             if e.status_code == 404:
                 draft.gh_pr_state = "nonexistent"
+                draft.last_synced_at = observed_at
                 transitions.append(
                     _transition(
                         draft,
@@ -367,6 +368,12 @@ def sync_dossier_prs_with_github(
             )
             continue
 
+        # A GitHub response is evidence for this exact repo/number only.
+        # Do not turn a mismatched response into a confirmed HQ row.
+        if pr.number != number or pr.state not in ("open", "closed"):
+            continue
+        draft.last_synced_at = observed_at
+        draft.pr_title = pr.title
         if pr.merged:
             draft.gh_pr_state = "merged"
             if draft.status is not DossierStatus.MERGED:
@@ -407,9 +414,10 @@ def sync_dossier_prs_with_github(
                         dossier_store=dossier_store,
                     )
                 )
-            elif draft.status is DossierStatus.PR_OPEN and was != "open":
+            elif draft.status is DossierStatus.PR_OPEN:
+                # New recurring evidence is metadata-only and compare-and-set.
                 with suppress(Exception):
-                    dossier_store.save(draft)
+                    dossier_store.record_open_observation(draft)
     return SyncReport(transitions=transitions)
 
 

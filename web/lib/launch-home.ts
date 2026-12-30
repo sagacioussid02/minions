@@ -9,6 +9,8 @@
  */
 
 import type { sql as SqlFn } from "./db";
+import type { OpenPr } from "./queries";
+import { canonicalPrKey } from "./pr-verification";
 
 export const LAUNCH_SPRINTS = 3;
 
@@ -239,7 +241,7 @@ export function queueNote(item: QueueItem, held: Map<string, number>): string {
   return "";
 }
 
-export async function loadReviewQueue(db: Sql, tenantId: string): Promise<QueueItem[] | null> {
+export async function loadReviewQueue(db: Sql, tenantId: string, prs: readonly OpenPr[]): Promise<QueueItem[] | null> {
   try {
     const rows = (await db`
       SELECT e.project, e.pr_url, e.completed_at,
@@ -265,14 +267,24 @@ export async function loadReviewQueue(db: Sql, tenantId: string): Promise<QueueI
       title: string | null;
       wave: string | null;
     }[];
-    return rows.map((r) => {
+    const verified = new Map(prs.filter(pr => pr.kind === "implementation" && pr.syncConfirmed)
+      .map(pr => [canonicalPrKey(pr.prUrl), pr]));
+    // Queue is only the verified implementation subset of the same set
+    // Home counts. An unsynced or duplicated row never becomes another PR.
+    const seen = new Set<string>();
+    return rows.filter(r => {
+      const key = canonicalPrKey(r.pr_url);
+      if (!key || verified.get(key)?.project !== r.project || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).map((r) => {
       const wave = r.wave === null ? NaN : Number(r.wave);
       const m = /\/pull\/(\d+)/.exec(r.pr_url);
       return {
         project: r.project,
         pr_url: r.pr_url,
         pr_number: m ? Number(m[1]) : r.pr_number ? Number(r.pr_number) : null,
-        title: r.title,
+        title: verified.get(canonicalPrKey(r.pr_url))?.title ?? null,
         wave: Number.isInteger(wave) && wave >= 1 ? wave : null,
         risk: r.risk,
         opened_at: r.completed_at ? new Date(String(r.completed_at)).toISOString() : null,

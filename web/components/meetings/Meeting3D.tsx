@@ -369,7 +369,7 @@ function drawTranscript(
   for (let i = turns.length - 1; i >= 0 && i >= turns.length - 20; i -= 1) {
     const t = turns[i];
     ctx.font = `400 25px ${FONT}`;
-    const { preview } = humanize(t.content_preview || t.content_full);
+    const { preview } = humanize(t.content_full || t.content_preview);
     const lines = wrapCanvasText(ctx, preview, innerW, 5);
     const height = cardPadY * 2 + nameH + lines.length * bodyLineH;
     if (used + height + gap > budget && blocks.length > 0) break;

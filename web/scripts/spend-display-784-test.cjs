@@ -98,11 +98,11 @@ test("one raw amount reads the same in header, line and project numbers (SSR, Do
       group: group({ project: null, total_usd: raw, unattributed_usd: raw }), limit: undefined,
     }));
     assert.ok(sec.includes(`${shown} recorded`), `header for ${raw}: ${sec}`);
-    if (unattributed.hasUnattributed(raw)) assert.ok(sec.includes(`(no run recorded)${shown}`), `line for ${raw}: ${sec}`);
+    if (unattributed.hasUnattributed(raw)) assert.ok(sec.includes(`No run recorded${raw < 0 ? " corrections" : ""}${shown}`), `line for ${raw}: ${sec}`);
     const line = wc.numbersLine({ sprints_proposed: 0, sprints_approved: 0, sprints_held: 0, prs_merged: 0,
       questions: 0, spend_usd: raw, unattributed_usd: raw });
     assert.ok(line.includes(`${shown} spent`), `numbers line for ${raw}: ${line}`);
-    if (unattributed.hasUnattributed(raw)) assert.ok(line.includes(`(${shown} unattributed`), line);
+    if (unattributed.hasUnattributed(raw)) assert.ok(line.includes(`(${shown} with no run recorded`), line);
   }
   // A shown -$0.00 never appears.
   assert.equal(unattributed.usd(-0.001), "$0.00");
@@ -162,4 +162,15 @@ test("the project page for each same-name slug says shared, never its own spend 
   assert.equal(solo.numbers.shared_projects, 1);
   assert.match(wc.numbersLine(solo.numbers), /\$2\.00 spent/);
   await h.db.close();
+});
+
+test("#790 founder Home distinguishes projectless, named and no-run spend (SSR)", () => {
+  const html = text(React.createElement(sidebar.SandboxLimits, {summary: {
+    sandbox_limits: [], unattributed_usd: 1.75, other_project_usd: 9,
+    no_run_usd: 7.25, project_no_run_usd: 7,
+  }}));
+  assert.match(html, /Other named projects: \$9\.00 recorded/);
+  assert.match(html, /No project recorded: \$1\.75 recorded/);
+  assert.match(html, /Of the above, no run recorded: \$7\.25/);
+  assert.doesNotMatch(html, /Unattributed/);
 });

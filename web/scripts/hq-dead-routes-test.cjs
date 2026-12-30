@@ -61,7 +61,7 @@ test("MEETINGS renders formatted entries, not raw JSON (#235)", () => {
   const list = read("components/meetings/MeetingsList.tsx");
   // Latest turn goes through the JSON-aware humanizer, and the list never
   // dumps a payload with JSON.stringify.
-  assert.match(list, /humanize\(meeting\.latest_turn\.content_preview\)/);
+  assert.match(list, /humanize\(meeting\.latest_turn\.content_full \|\| meeting\.latest_turn\.content_preview\)/);
   assert.doesNotMatch(list, /JSON\.stringify/);
   const page = read("app/hq/meetings/page.tsx");
   assert.match(page, /<MeetingsList/);

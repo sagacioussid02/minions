@@ -1,4 +1,4 @@
-import { listOpenPrs, type OpenPr } from "@/lib/queries";
+import { isRecordedCrewApproved, listOpenPrs, openPrApprovalLine, openPrSummary, type OpenPr } from "@/lib/queries";
 
 export const dynamic = "force-dynamic";
 
@@ -11,8 +11,7 @@ export default async function OpenPrsPage() {
   // project's own repo. PR 5 task 1 adds the existence half: rows no
   // sync has confirmed against GitHub don't count either. Unverified
   // references are still listed, marked.
-  const verified = prs.filter((pr) => pr.unverifiedReason === null && pr.syncConfirmed).length;
-  const unverified = prs.length - verified;
+  const { confirmedOpen: verified, unconfirmed: unverified } = openPrSummary(prs);
 
   return (
     <main className="min-h-screen p-4">
@@ -22,9 +21,12 @@ export default async function OpenPrsPage() {
             Open PRs ({verified})
           </h1>
           <p className="text-sm text-[var(--text-muted)]">
-            Pull requests the crew opened that haven&apos;t merged or closed yet.
+            Pull requests last confirmed open on GitHub; stale observations are marked.
             {unverified > 0 &&
-              ` ${unverified} more ${unverified === 1 ? "reference doesn't" : "references don't"} point at the project's repo and ${unverified === 1 ? "is" : "are"} not counted.`}
+              ` ${unverified} more ${unverified === 1 ? "reference is" : "references are"} not confirmed open and not counted.`}
+          </p>
+          <p className="text-sm text-[var(--text-muted)]">
+            {openPrApprovalLine(prs)}. Recheck GitHub before merging.
           </p>
         </section>
         {prs.length === 0 ? (
@@ -88,7 +90,7 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
           </span>
         )}
         <span className={stale ? "text-amber-500" : "text-[var(--text-muted)]"}>
-          open {age(pr.openedAt, now)}
+          {pr.syncConfirmed ? "open " + age(pr.openedAt, now) : "open state unconfirmed"}
         </span>
       </div>
       {pr.title ? (
@@ -97,13 +99,16 @@ function PrRow({ pr, now }: { pr: OpenPr; now: number }) {
         <div className="mt-1 italic text-[var(--text-muted)]">Not synced yet</div>
       )}
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--text-muted)]">
-        {pr.reviewStatus && <span>review: {pr.reviewStatus}</span>}
+        {pr.reviewStatus && <span>review: {pr.reviewStatus === "crew_approved" ? isRecordedCrewApproved(pr) ? "crew-approved (recorded)" : "crew-approved (reference not counted)" : pr.reviewStatus}</span>}
+        {pr.kind === "implementation" && pr.reviewStatus === "crew_approved" && (
+          <span>{pr.freshReviewEvidence ? "Matching reviewed head and recent recorded green checks" : "Current readiness unconfirmed"}</span>
+        )}
         {pr.ci && <span>CI: {pr.ci}</span>}
         {pr.branch && <span className="font-mono">{pr.branch}</span>}
         {/* PR 5 task 1: GitHub's own review/check state, distinct from
             the crew's local review workflow above. "No review yet" is
             only truthful once a sync has actually read GitHub. */}
-        {pr.syncConfirmed &&
+        {pr.syncConfirmed && pr.kind !== "dossier" &&
           (pr.githubReview ? (
             <span>GitHub review: {pr.githubReview.replace("_", " ")}</span>
           ) : (

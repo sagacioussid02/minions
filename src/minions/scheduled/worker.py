@@ -630,7 +630,7 @@ def make_pr_sync_handler(*, sync: Callable[[UUID], Any]) -> Handler:
                 f"{len(errored)} of {len(outcomes)} PRs could not be synced: {shown}{more}"
             )
         changed = sum(1 for o in outcomes if getattr(o, "changed", False))
-        return f"synced {len(outcomes)} PRs: {changed} changed"
+        return f"processed {len(outcomes)} PR sync records (open and closed): {changed} changed"
 
     return handle
 

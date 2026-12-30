@@ -19,7 +19,7 @@ function sourceLabel(url: string): string {
 export function SentryTargets({ targets, now = new Date() }: { targets: SentryTarget[]; now?: Date }) {
   if (targets.length === 0) return null;
   return (
-    <section aria-label="Monitored sites" className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
+    <section aria-label="Project monitoring setup" className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
       <ul className="divide-y divide-[var(--line)]">
         {targets.map((t) => {
           const url = monitoredUrl(t);
