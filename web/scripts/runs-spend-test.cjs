@@ -317,8 +317,12 @@ test("live holds are read for the tenant, open and unknown only", async () => {
   assert.equal(out.holds.length, 2);
   assert.equal(out.holds[0].held_usd, 0.4);
   assert.equal(out.holds[1].status, "unknown");
-  assert.match(calls[0].text, /FROM budget_holds/);
-  assert.match(calls[0].text, /tenant_id = \?::uuid AND status IN \('open', 'unknown'\)/);
+  assert.match(calls[0].text, /FROM budget_holds h/);
+  assert.match(calls[0].text, /h\.tenant_id = \?::uuid AND h\.status IN \('open', 'unknown'\)/);
+  // #166: held is read from the ledger rows stamped with the hold, never
+  // from the stored gross consumed_usd.
+  assert.match(calls[0].text, /payload->>'hold_id' = h\.id::text/);
+  assert.doesNotMatch(calls[0].text, /consumed_usd/);
   assert.deepEqual([...calls[0].values], ["tenant-a"]);
 });
 

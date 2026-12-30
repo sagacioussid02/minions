@@ -5,9 +5,12 @@
   shared rule, and writes the hold only if the headroom covers it. Two
   reservations for one project can't both take the same headroom.
 - **record_spend** is one transaction: the cost row (through
-  :func:`minions.cost.pg_insert`, the one cost-row writer) and the hold's
-  consumed amount change together, so a call is never counted twice or
-  missed.
+  :func:`minions.cost.pg_insert`, the one cost-row writer), stamped with the
+  hold it belongs to, and the hold's observed gross amount change together.
+  An identical replay of an entry writes nothing; the same entry id with
+  other content is refused. What a hold has *consumed* for headroom is read
+  from the stamped ledger rows (``committed.allocated_sql``), never from the
+  stored gross amount (#166).
 - settle, mark_unknown and release lock the row (``FOR UPDATE``) and apply
   the rule from :mod:`minions.budget_holds.model`.
 """
@@ -15,12 +18,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from minions.budget_holds import model
-from minions.budget_holds.committed import LIVE_SQL, effective_cost_sql, held_sql
+from minions.budget_holds.committed import LIVE_SQL, allocated_sql, effective_cost_sql, held_sql
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
 from minions.cost import CostEntry, pg_insert
 from minions.db.connection import connect
@@ -29,6 +33,10 @@ _COLS = (
     "id, tenant_id, project, operation, amount_usd, consumed_usd, status, reason, "
     "run_id, created_at, updated_at, closed_at"
 )
+
+
+#: The same columns with consumption read from the ledger, for reads.
+_EXACT_COLS = _COLS.replace("consumed_usd", f"{allocated_sql('budget_holds')} AS consumed_usd")
 
 
 def _hold(r: Any) -> Hold:
@@ -122,12 +130,31 @@ class PostgresHoldStore:
                 )
             cur.execute(f"SELECT {_COLS} FROM budget_holds WHERE id = %s FOR UPDATE", (hold_id,))
             row = cur.fetchone()
-            pg_insert(cur, entry)
-            if row is None:
+            hold = _hold(row) if row is not None else None
+            belongs = (
+                hold is not None
+                and hold.live
+                and model.matches(hold, entry.tenant_id, entry.project)
+            )
+            stamped = replace(entry, hold_id=hold_id) if belongs else entry
+            if stamped.entry_id:
+                cur.execute(
+                    "SELECT payload FROM cost_log WHERE tenant_id IS NOT DISTINCT FROM %s "
+                    "AND payload->>'entry_id' = %s",
+                    (stamped.tenant_id, stamped.entry_id),
+                )
+                prior = [r[0] for r in cur.fetchall()]
+                if prior:
+                    if all(p == stamped.to_dict() for p in prior):
+                        return  # an identical replay: already recorded once
+                    raise HoldRefusedError(
+                        f"cost entry {stamped.entry_id} is already recorded with other content"
+                    )
+            pg_insert(cur, stamped)
+            if hold is None or not belongs:
                 return
-            hold = _hold(row)
-            if not model.matches(hold, entry.tenant_id, entry.project):
-                return
+            # The gross amount observed, for display; headroom reads the
+            # stamped ledger rows.
             new = model.consume(hold, entry.cost_usd, now=now)
             if new is hold:
                 return
@@ -164,7 +191,7 @@ class PostgresHoldStore:
 
     def get(self, hold_id: str) -> Hold | None:
         with connect() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT {_COLS} FROM budget_holds WHERE id = %s", (hold_id,))
+            cur.execute(f"SELECT {_EXACT_COLS} FROM budget_holds WHERE id = %s", (hold_id,))
             row = cur.fetchone()
         return _hold(row) if row is not None else None
 
@@ -185,7 +212,8 @@ class PostgresHoldStore:
             if not (present and present[0]):
                 return []
             cur.execute(
-                f"SELECT {_COLS} FROM budget_holds WHERE {' AND '.join(where)} ORDER BY created_at",
+                f"SELECT {_EXACT_COLS} FROM budget_holds WHERE {' AND '.join(where)} "
+                "ORDER BY created_at",
                 tuple(params),
             )
             return [_hold(r) for r in cur.fetchall()]

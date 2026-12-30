@@ -22,7 +22,7 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from minions.budget_holds import model
-from minions.budget_holds.committed import committed_usd
+from minions.budget_holds.committed import committed_usd, with_allocations
 from minions.budget_holds.model import BudgetExhaustedError, Hold, HoldRefusedError
 from minions.cost import CostEntry
 
@@ -46,7 +46,9 @@ class HoldStoreLike(Protocol):
         ...
 
     def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
-        """Write the cost row and raise the hold's consumed amount in one write."""
+        """Write the cost row, stamped with the hold it belongs to, in one
+        write. The same entry recorded again identically writes nothing; the
+        same entry id with other content is refused."""
         ...
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold: ...
@@ -172,16 +174,42 @@ class HoldStore:
             return hold
 
     def record_spend(self, hold_id: str, entry: CostEntry, *, now: datetime) -> None:
+        from dataclasses import replace
+
+        from minions.cost import read_log
+
         with self._lock:
             holds = self._read()
+            h = holds.get(hold_id)
+            belongs = h is not None and h.live and model.matches(h, entry.tenant_id, entry.project)
+            row = replace(entry, hold_id=hold_id) if belongs else entry
             p = self._cost_path()
+            if row.entry_id:
+                for old in read_log(p):
+                    if old.entry_id == row.entry_id and str(old.tenant_id or "") == str(
+                        row.tenant_id or ""
+                    ):
+                        if old.to_dict() == row.to_dict():
+                            return  # an identical replay: already recorded once
+                        raise HoldRefusedError(
+                            f"cost entry {row.entry_id} is already recorded with other content"
+                        )
             p.parent.mkdir(parents=True, exist_ok=True)
             with p.open("a") as f:
-                f.write(json.dumps(entry.to_dict()) + "\n")
-            h = holds.get(hold_id)
-            if h is not None and model.matches(h, entry.tenant_id, entry.project):
+                f.write(json.dumps(row.to_dict()) + "\n")
+            if belongs and h is not None:
+                # The gross amount observed, for display; headroom reads the
+                # ledger (budget_holds.committed).
                 holds[hold_id] = model.consume(h, entry.cost_usd, now=now)
                 self._write(holds)
+
+    def _exact(self, holds: list[Hold]) -> list[Hold]:
+        """The holds with their consumption read from the ledger."""
+        from minions.cost import read_log
+
+        if not holds:
+            return []
+        return with_allocations(holds, read_log(self._cost_path()))
 
     def settle(self, hold_id: str, *, now: datetime) -> Hold:
         return self._change(hold_id, lambda h: model.settle(h, now=now))
@@ -193,10 +221,11 @@ class HoldStore:
         return self._change(hold_id, lambda h: model.release(h, reason, now=now))
 
     def get(self, hold_id: str) -> Hold | None:
-        return self._read().get(hold_id)
+        h = self._read().get(hold_id)
+        return None if h is None else self._exact([h])[0]
 
     def live(self, *, tenant_id: str | None = None, project: str | None = None) -> list[Hold]:
-        return sorted(
+        mine = sorted(
             (
                 h
                 for h in self._read().values()
@@ -206,6 +235,7 @@ class HoldStore:
             ),
             key=lambda h: h.created_at,
         )
+        return self._exact(mine)
 
 
 __all__ = ["HoldStore", "HoldStoreLike"]

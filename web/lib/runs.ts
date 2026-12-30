@@ -860,12 +860,27 @@ export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
   const s = sql();
   try {
     const rows = (await s`
-      SELECT id::text AS id, project, operation, status, reason,
-             GREATEST(amount_usd - consumed_usd, 0)::float8 AS held_usd,
-             created_at
-      FROM budget_holds
-      WHERE tenant_id = ${tid}::uuid AND status IN ('open', 'unknown')
-      ORDER BY created_at
+      SELECT h.id::text AS id, h.project, h.operation, h.status, h.reason,
+             -- #166: what a hold consumed is read from the ledger rows stamped
+             -- with it (budget_holds.committed.held_sql), never from the
+             -- stored gross amount.
+             GREATEST(h.amount_usd - GREATEST(COALESCE((
+               SELECT SUM(x.cost_usd) FROM cost_log x
+               WHERE x.tenant_id = h.tenant_id AND x.project = h.project
+                 AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+                   SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM x.tenant_id
+                     AND f.payload->>'supersedes' = x.payload->>'entry_id'
+                     AND COALESCE(f.payload->>'kind', 'final') = 'final'))
+                 AND (x.payload->>'hold_id' = h.id::text
+                   OR (x.payload->>'hold_id' IS NULL AND EXISTS (
+                     SELECT 1 FROM cost_log o
+                     WHERE o.tenant_id = x.tenant_id AND o.payload->>'hold_id' = h.id::text
+                       AND o.payload->>'entry_id' IN (x.payload->>'supersedes', x.payload->>'corrects'))))
+             ), 0), 0), 0)::float8 AS held_usd,
+             h.created_at
+      FROM budget_holds h
+      WHERE h.tenant_id = ${tid}::uuid AND h.status IN ('open', 'unknown')
+      ORDER BY h.created_at
     `) as Array<Record<string, unknown>>;
     return {
       holds: rows.map((r) => ({

@@ -219,6 +219,10 @@ class CostEntry:
     kind: str = "final"
     supersedes: str | None = None
     corrects: str | None = None
+    # #166 settlement: the budget hold this row was written under, stamped
+    # by the hold store at write time. The ledger is then the one exact
+    # record of which spend each hold consumed (budget_holds.committed).
+    hold_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -242,6 +246,7 @@ class CostEntry:
             **({"kind": self.kind} if self.kind != "final" else {}),
             **({"supersedes": self.supersedes} if self.supersedes else {}),
             **({"corrects": self.corrects} if self.corrects else {}),
+            **({"hold_id": self.hold_id} if self.hold_id else {}),
         }
 
 
@@ -313,6 +318,7 @@ def read_log(path: Path | None = None, *, tenant_id: str | None = None) -> list[
                 kind=str(d.get("kind") or "final"),
                 supersedes=d.get("supersedes") or None,
                 corrects=d.get("corrects") or None,
+                hold_id=d.get("hold_id") or None,
             )
             if tenant_id is not None and entry.tenant_id != tenant_id:
                 continue
@@ -424,6 +430,7 @@ def _pg_read_log(*, tenant_id: str | None = None) -> list[CostEntry]:
             kind=str((row[9] or {}).get("kind") or "final"),
             supersedes=(row[9] or {}).get("supersedes") or None,
             corrects=(row[9] or {}).get("corrects") or None,
+            hold_id=(row[9] or {}).get("hold_id") or None,
         )
         for row in rows
     ]

@@ -366,8 +366,13 @@ def test_the_python_and_sql_rules_agree() -> None:
         reserve(_Backend(store, None), 0.4)
         with connect() as c, c.cursor() as cur:
             sql_total = committed_in(cur, tenant_id=T, project="go-tally", since=MONTH)
+        # The row recorded under the hold carries its hold id (#166).
         py_total = committed_usd(
-            [*rows, entry(0.2)], store.live(), tenant_id=T, project="go-tally", since=MONTH
+            [*rows, replace(entry(0.2), hold_id=h.id)],
+            store.live(),
+            tenant_id=T,
+            project="go-tally",
+            since=MONTH,
         )
         assert sql_total == pytest.approx(py_total)
         assert py_total == pytest.approx(1.0 + 2.5 + 0.3 + 0.2 + 0.3 + 0.4)
@@ -522,3 +527,94 @@ def test_the_lock_key_has_one_spelling_for_a_tenant() -> None:
     assert _lock_key(T, "go-tally") != _lock_key(T, "ts-tally")
     with pytest.raises(ValueError):
         _lock_key("not-a-uuid", "go-tally")
+
+
+# ---- #166: what a hold consumed is read from the ledger, exactly ----------------------
+
+
+def _committed(b: _Backend, project: str = "go-tally") -> float:
+    """Headroom as the store sees it: what a $10 reserve may still take."""
+    from minions.budget_holds.committed import held_usd
+
+    if isinstance(b.store, HoldStore):
+        rows = cost.read_log(b.store._cost_path(), tenant_id=T)
+    else:
+        rows = cost.read_log(tenant_id=T)
+    spent = sum(
+        e.cost_usd
+        for e in cost.effective_entries(rows)
+        if e.project == project and e.timestamp >= MONTH
+    )
+    return spent + held_usd(b.store.live(tenant_id=T, project=project))
+
+
+@pytest.mark.parametrize("variant", ["no_run", "other_run", "backdated"])
+def test_an_estimate_then_its_final_under_one_hold_count_once(
+    backend: _Backend, variant: str
+) -> None:
+    """Dot #776 P1: reserve 8, estimate 4 and its final 4 under the hold; the
+    estimate drops out of the ledger and out of the hold together."""
+    hold = reserve(backend, 8.0)
+    kw: dict[str, Any] = {}
+    if variant == "other_run":
+        kw["run_id"] = "11111111-1111-4111-8111-111111111111"
+    if variant == "backdated":
+        kw["at"] = NOW - timedelta(days=1)
+    backend.store.record_spend(hold.id, entry(4.0, entry_id="e1", kind="estimate", **kw), now=NOW)
+    backend.store.record_spend(hold.id, entry(4.0, supersedes="e1"), now=NOW)
+    assert _committed(backend) == pytest.approx(8.0)  # 4 spent + 4 still held
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 6.0)
+    reserve(backend, 2.0)
+
+
+def test_a_final_under_another_hold_never_releases_the_first(backend: _Backend) -> None:
+    """Dot #776 P2: estimate 4 under A, final 0 under B superseding it."""
+    a = reserve(backend, 8.0, cap=16.0)
+    b = reserve(backend, 8.0, cap=16.0)
+    backend.store.record_spend(a.id, entry(4.0, entry_id="ea", kind="estimate"), now=NOW)
+    backend.store.record_spend(b.id, entry(0.0, supersedes="ea"), now=NOW)
+    assert _committed(backend) == pytest.approx(16.0)
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 0.5, cap=16.0)
+
+
+def test_a_negative_correction_gives_back_only_to_the_hold_it_corrects(backend: _Backend) -> None:
+    """Dot #776 P2: reserve 8, final 4, correction -3 written outside the hold."""
+    hold = reserve(backend, 8.0)
+    backend.store.record_spend(hold.id, entry(4.0, entry_id="f1"), now=NOW)
+    backend.add(entry(-3.0, kind="correction", corrects="f1"))
+    assert _committed(backend) == pytest.approx(8.0)  # 1 spent + 7 held
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 3.0)
+    reserve(backend, 2.0)
+
+
+def test_a_replay_is_recorded_once_and_a_conflicting_one_is_refused(backend: _Backend) -> None:
+    hold = reserve(backend, 8.0)
+    row = entry(3.0, entry_id="r1")
+    backend.store.record_spend(hold.id, row, now=NOW)
+    backend.store.record_spend(hold.id, row, now=NOW)  # identical: nothing more
+    assert _committed(backend) == pytest.approx(8.0)  # 3 spent + 5 held, once
+    with pytest.raises(HoldRefusedError, match="other content"):
+        backend.store.record_spend(hold.id, entry(9.0, entry_id="r1"), now=NOW)
+    assert _committed(backend) == pytest.approx(8.0)
+
+
+def test_a_previous_windows_charge_consumes_its_hold_only(backend: _Backend) -> None:
+    """A charge from before the window still consumes its live hold, and
+    only the hold's remaining amount counts in the new window."""
+    hold = reserve(backend, 5.0)
+    backend.store.record_spend(hold.id, entry(2.0, at=MONTH - timedelta(hours=1)), now=NOW)
+    assert _committed(backend) == pytest.approx(3.0)  # 0 this window + 3 held
+    reserve(backend, 7.0)
+
+
+def test_a_live_hold_with_no_stamped_rows_keeps_its_whole_amount(backend: _Backend) -> None:
+    """A hold whose consumption was never stamped (written before #166)
+    keeps its whole reservation: nothing is inferred from the gross amount."""
+    hold = reserve(backend, 6.0)
+    backend.add(entry(2.0))  # spend this hold never stamped
+    got = backend.store.get(hold.id)
+    assert got is not None and got.consumed_usd == 0.0 and got.remaining_usd == 6.0
+    assert _committed(backend) == pytest.approx(8.0)
