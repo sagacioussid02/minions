@@ -462,7 +462,7 @@ def _refusal(**kw: Any) -> str | None:
     base: dict[str, Any] = {
         "tenant_id": _T, "project": "go-tally", "scope_tenant": None, "run_tenant": None,
         "run_project": None, "read": _read(), "amount_usd": 0.01,
-        "founder_tenant": _FOUNDER, "founder_projects": frozenset({"twin", "AaaG"}),
+        "founder_tenant": _FOUNDER, "founder": False, "run_legacy": False,
     }  # fmt: skip
     base.update(kw)
     return llm_failover.budget_refusal(**base)
@@ -470,11 +470,19 @@ def _refusal(**kw: Any) -> str | None:
 
 def test_budget_refusal_allows_a_fitting_call_and_the_explicit_founder_path() -> None:
     assert _refusal(read=_read("3")) is None
-    # The trusted founder path: a founder project, no tenant or scope, and
-    # either no run or the founder's run for that project.
-    assert _refusal(tenant_id="", project="twin", read=None) is None
+    # The trusted founder path: marked by its entrypoint, no tenant or scope,
+    # and either no run or the founder's legacy run for exactly that project.
+    assert _refusal(tenant_id="", project="twin", read=None, founder=True) is None
     assert (
-        _refusal(tenant_id="", project="twin", read=None, run_tenant=_FOUNDER, run_project="twin")
+        _refusal(
+            tenant_id="",
+            project="twin",
+            read=None,
+            founder=True,
+            run_tenant=_FOUNDER,
+            run_project="twin",
+            run_legacy=True,
+        )  # fmt: skip
         is None
     )
     # An explicit 0 is no cap (budget.evaluate's policy); sandbox absent is none.
@@ -486,17 +494,61 @@ def test_budget_refusal_allows_a_fitting_call_and_the_explicit_founder_path() ->
 @pytest.mark.parametrize(
     ("kw", "why"),
     [
-        ({"tenant_id": "", "scope_tenant": _T}, "unattributed call inside a tenant"),
-        ({"tenant_id": "", "project": "twin", "run_tenant": _T}, "inside a tenant's run"),
+        ({"tenant_id": "", "scope_tenant": _T, "founder": True}, "inside a tenant scope"),
+        # A founder project name alone is not the founder's mark (Dot #795 r3).
+        ({"tenant_id": "", "project": "twin"}, "not marked as the founder's"),
+        ({"tenant_id": "", "project": "go-tally"}, "not marked as the founder's"),
         (
-            {"tenant_id": "", "project": "twin", "founder_tenant": None, "run_tenant": _FOUNDER},
+            {"tenant_id": "", "project": "twin", "founder": True, "run_tenant": _T},
             "inside a tenant's run",
         ),
         (
-            {"tenant_id": "", "project": "twin", "run_tenant": _FOUNDER, "run_project": "AaaG"},
+            {
+                "tenant_id": "",
+                "project": "twin",
+                "founder": True,
+                "founder_tenant": None,
+                "run_tenant": _FOUNDER,
+                "run_legacy": True,
+                "run_project": "twin",
+            },
+            "inside a tenant's run",
+        ),
+        # An explicit job under the founder's tenant is a tenant job.
+        (
+            {
+                "tenant_id": "",
+                "project": "twin",
+                "founder": True,
+                "run_tenant": _FOUNDER,
+                "run_project": "twin",
+            },
+            "explicit tenant job",
+        ),
+        (
+            {
+                "tenant_id": "",
+                "project": "twin",
+                "founder": True,
+                "run_tenant": _FOUNDER,
+                "run_legacy": True,
+                "run_project": "AaaG",
+            },
             "another project than its run",
         ),
-        ({"tenant_id": "", "project": "go-tally"}, "not the founder's"),
+        # A founder run with no project doesn't vouch for this project.
+        (
+            {
+                "tenant_id": "",
+                "project": "twin",
+                "founder": True,
+                "run_tenant": _FOUNDER,
+                "run_legacy": True,
+                "run_project": None,
+            },
+            "another project than its run",
+        ),
+        ({"founder": True}, "tenant call marked as the founder's"),
         ({"tenant_id": "", "project": ""}, "no attribution"),
         ({"scope_tenant": _OTHER}, "another tenant than its scope"),
         ({"run_tenant": _OTHER}, "another tenant than its run"),
@@ -679,8 +731,11 @@ def test_unbounded_prices_or_output_are_refused() -> None:
     for kw in ({"in_per_m": -1.0}, {"out_per_m": float("nan")}):
         with pytest.raises(llm_failover.UnboundedRequestError):
             worst_case_cost(_step("x", FakeLLM(), **kw), "hi")
-    with pytest.raises(llm_failover.UnboundedRequestError, match="output budget"):
-        worst_case_cost(_step("x", FakeLLM(max_tokens=-5)), "hi")
+    for bad in (-5, 0, None, False, True, 1.5):
+        llm = FakeLLM()
+        llm.max_tokens = bad  # type: ignore[assignment]
+        with pytest.raises(llm_failover.UnboundedRequestError, match="positive explicit output"):
+            worst_case_cost(_step("x", llm), "hi")
 
 
 def test_a_tool_heavy_call_cannot_pass_the_remaining_cap_sync_or_async(
@@ -730,11 +785,12 @@ def test_the_founder_run_keeps_its_fallback(monkeypatch: pytest.MonkeyPatch) -> 
     from minions import cost
 
     monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", _FOUNDER)
-    run = SimpleNamespace(run=SimpleNamespace(tenant_id=_FOUNDER, project="twin"))
-    monkeypatch.setattr("minions.runs.api.current_run", lambda: run)
-    token = cost._attribution.set(
-        {"project": "twin", "decision_id": "d", "role": "manager", "tenant_id": ""}
+    run = SimpleNamespace(
+        run=SimpleNamespace(tenant_id=_FOUNDER, project="twin"), founder_legacy=True
     )
+    monkeypatch.setattr("minions.runs.api.current_run", lambda: run)
+    cost.set_attribution(project="twin", decision_id="d", role="manager", founder=True)
+    token = cost._attribution.set(cost.get_attribution())
     fallback = FakeLLM("served")
     llm, _ = _cascade(
         _step("anthropic", FakeLLM(StatusError(529, "Overloaded"))),
@@ -743,11 +799,141 @@ def test_the_founder_run_keeps_its_fallback(monkeypatch: pytest.MonkeyPatch) -> 
     )
     try:
         assert llm.call("hi") == "served"
-        # The same run attributed to a non-founder project is refused.
-        cost._attribution.set(
-            {"project": "go-tally", "decision_id": "d", "role": "", "tenant_id": ""}
-        )
-        with pytest.raises(LLMProvidersExhaustedError, match="not the founder's"):
+        # The same run attributed to another project is refused.
+        cost.set_attribution(project="go-tally", decision_id="d", founder=True)
+        with pytest.raises(LLMProvidersExhaustedError, match="another project than its run"):
+            llm.call("hi")
+        # Lost attribution (a name only, no mark) is refused.
+        cost.set_attribution(project="twin", decision_id="d")
+        with pytest.raises(LLMProvidersExhaustedError, match="not marked as the founder's"):
             llm.call("hi")
     finally:
         cost._attribution.reset(token)
+
+
+# ---- Dot #795 r3: the founder's own work, marked at its trusted entrypoints ----
+
+
+class _NoStore:
+    """A run store that records nothing (run persistence never raises)."""
+
+
+def _guarded_cascade(monkeypatch: pytest.MonkeyPatch) -> tuple[FailoverLLM, FakeLLM]:
+    def unreadable(tenant: str, project: str, now: Any) -> Any:
+        raise RuntimeError("no tenant budget in this test")
+
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", _FOUNDER)
+    monkeypatch.setattr(llm_failover, "read_budget", unreadable)
+    fallback = FakeLLM("served")
+    llm, _ = _cascade(
+        _step("anthropic", FakeLLM(StatusError(529, "Overloaded"))),
+        _step("openrouter", fallback),
+        budget_guard=llm_failover.tenant_budget_guard,
+    )
+    return llm, fallback
+
+
+def test_a_real_legacy_founder_run_keeps_its_fallback_and_an_explicit_one_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from minions import cost
+    from minions.runs.api import run_scope
+
+    llm, _ = _guarded_cascade(monkeypatch)
+    store: Any = _NoStore()
+    try:
+        # The legacy YAML plan: run opened with no tenant, recorded under the
+        # founder; the planning entrypoint marks its own attribution.
+        with run_scope("plan", "Plan for twin", tenant_id=None, project="twin", store=store) as r:
+            assert r.run.tenant_id == _FOUNDER and r.founder_legacy
+            cost.set_attribution(project="twin", role="planning", founder=True)
+            assert llm.call("hi") == "served"
+            # Lost attribution: a name only, no mark.
+            cost.set_attribution(project="twin", role="planning")
+            with pytest.raises(LLMProvidersExhaustedError, match="not marked as the founder's"):
+                llm.call("hi")
+        # An explicit job naming the founder's tenant takes the tenant path,
+        # with or without the mark.
+        with run_scope("job", "twin job", tenant_id=_FOUNDER, project="twin", store=store) as r:
+            assert r.run.tenant_id == _FOUNDER and not r.founder_legacy
+            cost.set_attribution(project="twin", role="planning", founder=True)
+            with pytest.raises(LLMProvidersExhaustedError, match="explicit tenant job"):
+                llm.call("hi")
+            cost.set_attribution(project="twin", role="planning", tenant_id=_FOUNDER)
+            with pytest.raises(LLMProvidersExhaustedError, match="budget unreadable"):
+                llm.call("hi")
+        # A legacy run with no project doesn't vouch for one.
+        with run_scope("plan", "Plan", tenant_id=None, project=None, store=store):
+            cost.set_attribution(project="twin", role="planning", founder=True)
+            with pytest.raises(LLMProvidersExhaustedError, match="another project than its run"):
+                llm.call("hi")
+    finally:
+        cost.clear_attribution()
+
+
+def test_a_tenant_call_cannot_carry_the_founder_mark() -> None:
+    from minions import cost
+
+    with pytest.raises(ValueError, match="not the founder's own work"):
+        cost.set_attribution(project="go-tally", tenant_id=_T, founder=True)
+
+
+def test_the_portfolio_review_keeps_its_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    from minions.crews import portfolio_review
+
+    llm, _ = _guarded_cascade(monkeypatch)
+    served: list[str] = []
+
+    class _Stop(Exception):
+        pass
+
+    def produce(**kw: Any) -> Any:
+        served.append(llm.call("hi"))
+        raise _Stop
+
+    monkeypatch.setattr(portfolio_review, "_produce_review", produce)
+    monkeypatch.setattr(portfolio_review, "crew_run", lambda **kw: contextlib.nullcontext())
+    with pytest.raises(_Stop):
+        portfolio_review.run_portfolio_review(inputs=portfolio_review.PortfolioReviewInputs())
+    assert served == ["served"]
+
+
+@pytest.mark.parametrize("which", ["fix", "diagnosis"])
+def test_founder_platform_repair_keeps_its_fallback(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    import minions.llm
+    import minions.secrets
+
+    llm, _ = _guarded_cascade(monkeypatch)
+    monkeypatch.setattr(minions.llm, "llm_for_role", lambda *a, **kw: llm)
+    monkeypatch.setattr(minions.secrets, "get_anthropic_api_key", lambda: "k")
+    if which == "fix":
+        from minions.incidents.fix import engineer_call
+
+        call, _ = engineer_call()
+    else:
+        from minions.incidents.diagnosis import principal_call
+
+        call, _ = principal_call()
+    assert call([{"role": "user", "content": "hi"}], "inc-1") == "served"
+
+
+def test_the_input_bound_never_undercounts_and_small_calls_still_fit() -> None:
+    # Dot's illustration: 10,000 alphanumeric characters, which a reference
+    # tokenizer reads as 7,155 tokens; the old len // 4 said 2,504.
+    import random
+
+    text = "".join(random.Random(7).choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10_000))
+    bound = llm_failover.input_token_bound({"messages": text})
+    assert bound >= 10_000 > 7_155
+    # Non-ASCII text counts its UTF-8 bytes, at least one per byte.
+    assert llm_failover.input_token_bound({"messages": "é" * 1000}) >= 2000
+    # Tools add the provider's tool-use prompt on top of their own bytes.
+    plain = llm_failover.input_token_bound({"messages": "hi"})
+    assert llm_failover.input_token_bound({"messages": "hi", "tools": [{"n": 1}]}) > plain + 1000
+    # An ordinary small call is still well inside the per-call cap.
+    step = _step("x", FakeLLM(max_tokens=4096), in_per_m=3.0, out_per_m=15.0)
+    assert worst_case_cost(step, [{"role": "user", "content": "x" * 2000}]) < 0.75

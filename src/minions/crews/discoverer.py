@@ -515,6 +515,7 @@ def _produce(
         decision_id=None,
         role="team_architect",  # primary author; cost shows up under architect
         tenant_id=manifest.tenant_id,
+        founder=manifest.tenant_id is None,
     )
     try:
         with crew_run(

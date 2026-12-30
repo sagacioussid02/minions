@@ -28,7 +28,7 @@ Trigger discipline:
   a call a later step could serve.
 
 Price caps: before a fallback step runs, its worst-case cost for this call
-(estimated prompt plus ``max_tokens``) must fit ``max_call_usd``, and the
+(an upper bound on the prompt plus ``max_tokens``) must fit ``max_call_usd``, and the
 tenant must still be within its budget across all providers (the cost log
 records every provider; see ``cost.register_model_pricing``). A fallback is
 never a way past the cap.
@@ -380,8 +380,37 @@ def _rate(value: object, what: str) -> float:
     return float(value)
 
 
+#: Provider wrapper tokens around the billed content, bounded generously for
+#: the configured models (Anthropic direct and via OpenRouter, and an
+#: OpenAI-compatible free tier): the request frame, each message's role
+#: framing, and the tool-use system prompt a provider adds when tools are
+#: sent (Anthropic documents about 350 tokens for it).
+_REQUEST_OVERHEAD_TOKENS = 64
+_PER_MESSAGE_OVERHEAD_TOKENS = 16
+_TOOLS_OVERHEAD_TOKENS = 1024
+
+
+def input_token_bound(billed: dict[str, Any]) -> int:
+    """An upper bound on the input tokens of a request (Dot, #795 r3).
+
+    Byte-level tokenizers emit at most one token per byte of text, so the
+    UTF-8 size of the serialized request (which also counts JSON quoting and
+    punctuation the provider doesn't bill as text) bounds the content, and
+    the wrapper overheads above bound the rest. Conservative by design: it
+    can overstate a call several times, never understate it. It is a bound
+    for this check, not a guarantee of what a provider's retries bill."""
+    text = json.dumps(billed, sort_keys=True, ensure_ascii=False)
+    messages = billed.get("messages")
+    count = len(messages) if isinstance(messages, list) else 1
+    tokens = len(text.encode("utf-8")) + _REQUEST_OVERHEAD_TOKENS
+    tokens += count * _PER_MESSAGE_OVERHEAD_TOKENS
+    if billed.get("tools") or billed.get("response_model"):
+        tokens += _TOOLS_OVERHEAD_TOKENS
+    return tokens
+
+
 def worst_case_cost(step: FailoverStep, messages: Any, *args: Any, **kwargs: Any) -> float:
-    """Estimated cost of this call if it uses the whole output budget.
+    """Upper bound on this call's cost if it uses the whole output budget.
 
     Input is everything the provider bills: the messages and the tools and
     response schema the call passes, positionally or by keyword. Handlers
@@ -401,10 +430,12 @@ def worst_case_cost(step: FailoverStep, messages: Any, *args: Any, **kwargs: Any
         raise UnboundedRequestError(f"unknown request input {', '.join(unknown)}; fallback refused")
     billed = {"messages": _billable(messages)}
     billed.update({k: _billable(v) for k, v in parts.items() if k in _BILLED and v is not None})
-    prompt_tokens = len(json.dumps(billed, sort_keys=True)) // 4
-    max_out = getattr(step.llm, "max_tokens", None) or 4096
-    if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out < 0:
-        raise UnboundedRequestError("the step's output budget is not bounded; fallback refused")
+    prompt_tokens = input_token_bound(billed)
+    max_out = getattr(step.llm, "max_tokens", None)
+    if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0:
+        raise UnboundedRequestError(
+            "the step has no positive explicit output cap (max_tokens); fallback refused"
+        )
     input_rate = _rate(step.input_per_m, "the step's input price")
     output_rate = _rate(step.output_per_m, "the step's output price")
     return (prompt_tokens * input_rate + max_out * output_rate) / 1_000_000
@@ -622,7 +653,8 @@ def budget_refusal(
     read: BudgetRead | None,
     amount_usd: float,
     founder_tenant: str | None = None,
-    founder_projects: frozenset[str] = frozenset(),
+    founder: bool = False,
+    run_legacy: bool = False,
 ) -> str | None:
     """Why a paid fallback step is refused for this call, or None (#166).
 
@@ -642,26 +674,32 @@ def budget_refusal(
     to ledger precision) would pass it: the monthly cap against this month,
     the sandbox cap against all time. Arithmetic is exact (``Decimal``).
 
-    A founder call is the trusted legacy founder path, and its own crons
-    enforce its budget: no tenant attribution, no tenant scope, a project
-    attribution naming one of the founder's own projects
-    (``founder_projects``), and either no run or the founder's run
-    (``founder_tenant``, the run recorder's configured founder) for that same
-    project. Absence of attribution alone is not that (Dot, #795 r2).
+    A founder call is the founder's own legacy work, whose own crons enforce
+    its budget. It is never inferred from a project name, a role or a missing
+    tenant (Dot, #795 r2 and r3): the trusted entrypoint marks it explicitly
+    (``founder``: ``set_attribution(founder=True)``, which a tenant call can't
+    carry), there is no tenant scope, and when a run is current it is the
+    founder's legacy run (``run_legacy``: opened with no tenant and recorded
+    under ``founder_tenant``) for exactly this project. An explicit tenant job,
+    the founder's tenant included, always takes the tenant budget path.
     """
     if not tenant_id:
         if scope_tenant:
             return "unattributed call inside a tenant scope; fallback refused"
         if not project:
             return "call with no attribution; fallback refused"
-        if project not in founder_projects:
-            return "unattributed call for a project that is not the founder's; fallback refused"
+        if not founder:
+            return "unattributed call not marked as the founder's own work; fallback refused"
         if run_tenant is not None:
             if not founder_tenant or not _same_tenant(run_tenant, founder_tenant):
                 return "unattributed call inside a tenant's run; fallback refused"
-            if run_project and run_project != project:
+            if not run_legacy:
+                return "unattributed call inside an explicit tenant job; fallback refused"
+            if run_project != project:
                 return "call attributed to another project than its run; fallback refused"
         return None
+    if founder:
+        return "a tenant call marked as the founder's own work; fallback refused"
     if scope_tenant and not _same_tenant(scope_tenant, tenant_id):
         return "call attributed to another tenant than its scope; fallback refused"
     if run_tenant and not _same_tenant(run_tenant, tenant_id):
@@ -805,8 +843,6 @@ def tenant_budget_guard(step: FailoverStep, amount_usd: float) -> None:
             raise FallbackBudgetError(
                 f"budget unreadable ({type(e).__name__}); fallback refused"
             ) from e
-    from minions.founder_projects import FOUNDER_PROJECTS
-
     refusal = budget_refusal(
         tenant_id=tenant_id,
         project=project,
@@ -816,9 +852,8 @@ def tenant_budget_guard(step: FailoverStep, amount_usd: float) -> None:
         read=read,
         amount_usd=amount_usd,
         founder_tenant=(os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None,
-        founder_projects=frozenset(
-            name for m in FOUNDER_PROJECTS for name in (m.slug, m.display_name)
-        ),
+        founder=bool(project) and attr.get("founder") == project,
+        run_legacy=run is not None and run.founder_legacy,
     )
     if refusal:
         raise FallbackBudgetError(refusal)
