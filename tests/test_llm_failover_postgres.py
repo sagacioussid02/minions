@@ -92,22 +92,23 @@ def test_native_one_snapshot_counts_ledger_shared_pool_and_live_holds(pg) -> Non
     _cost(conn, 0.5, "")  # also unattributed
     _cost(conn, 40.0, "ts-tally")  # another project: never counted
     _cost(conn, 2.0, days=40)  # last month: lifetime only
-    _cost(conn, 5.0, kind="estimate", entry_id="e1")  # superseded below
-    _cost(conn, 1.25, supersedes="e1")
-    _hold(conn, 2.0, 0.5)  # keeps 1.5
+    _cost(conn, 5.0, kind="estimate", entry_id="e1")  # replaced below
+    _cost(conn, 1.25, supersedes="e1", lineage="verified")
+    hid = _hold(conn, 2.0, 0.5)  # owns $0.5 of the ledger: keeps 1.5
+    _cost(conn, 0.5, entry_id="h1", hold_id=hid)
     _hold(conn, 9.0, status="settled")  # not live
     read = llm_failover.read_budget(T, "go-tally", now=NOW)
     assert read.keys == ("go-tally-key",)
-    assert read.month_usd == Decimal("7.250000")  # 3 + 1 + 0.5 + 1.25 + 1.5
-    assert read.lifetime_usd == Decimal("9.250000")
+    assert read.month_usd == Decimal("7.750000")  # 3 + 1 + 0.5 + 1.25 + 0.5 + 1.5
+    assert read.lifetime_usd == Decimal("9.750000")
     refusal = llm_failover.budget_refusal(
         tenant_id=T, project="go-tally", scope_tenant=None, run_tenant=T,
-        run_project="go-tally-key", read=read, amount_usd=2.75,
+        run_project="go-tally-key", read=read, amount_usd=2.25,
     )  # fmt: skip
-    assert refusal is None  # 7.25 + 2.75 == 10: fits exactly
+    assert refusal is None  # 7.75 + 2.25 == 10: fits exactly
     refusal = llm_failover.budget_refusal(
         tenant_id=T, project="go-tally", scope_tenant=None, run_tenant=None, run_project=None,
-        read=read, amount_usd=2.750001,
+        read=read, amount_usd=2.250001,
     )  # fmt: skip
     assert refusal is not None and "tenant budget reached" in refusal
 
@@ -169,3 +170,21 @@ def test_native_rows_of_another_tenant_never_count(pg) -> None:  # type: ignore[
     )
     read = llm_failover.read_budget(T, "go-tally", now=NOW)
     assert len(read.manifests) == 1 and read.month_usd == Decimal("0")
+
+
+def test_native_the_budget_read_trusts_only_verified_lineage(pg) -> None:  # type: ignore[no-untyped-def]
+    """#796's admission rule (Dot, #795 retarget): an unverified or ambiguous
+    replacement leaves its estimate counted, an unverified negative counts
+    zero, and a hold's gross consumed_usd is never read."""
+    conn, _ = pg
+    _cost(conn, 4.0, kind="estimate", entry_id="e2")
+    _cost(conn, 0.0, supersedes="e2")  # legacy, unverified
+    _cost(conn, 3.0, kind="estimate", entry_id="e3")
+    _cost(conn, 0.0, supersedes="e3", lineage="ambiguous")
+    _cost(conn, 2.0, entry_id="f2")
+    _cost(conn, -2.0, kind="correction", corrects="f2")  # unverified: counts 0
+    _hold(conn, 1.0, 1.0)  # gross says spent; it owns no rows, so keeps $1
+    read = llm_failover.read_budget(T, "go-tally", now=NOW)
+    assert read.month_usd == Decimal("10")  # 4 + 3 + 2 + 1
+    _cost(conn, -1.0, kind="correction", corrects="f2", lineage="verified")
+    assert llm_failover.read_budget(T, "go-tally", now=NOW).month_usd == Decimal("9")

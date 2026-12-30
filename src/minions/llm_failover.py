@@ -748,11 +748,17 @@ def _same_tenant(a: str, b: str) -> bool:
 
 def budget_read_sql() -> str:
     """One statement, so one snapshot: the project rows, and the project's
-    committed spend (effective project plus tenant-unattributed ledger, and
-    live holds) this month and all time. The ledger and hold rules are the
-    shared ones (``budget_holds.committed``); a missing table is an error,
-    never zero."""
-    from minions.budget_holds.committed import LIVE_SQL, effective_cost_sql, held_sql
+    committed spend (project plus tenant-unattributed ledger as a budget
+    check counts it, and live holds) this month and all time. The admission
+    and hold rules are the shared ones (``budget_holds.committed``:
+    ``admission_effective_sql``, ``admission_cost_sql``, ``held_sql``); a
+    missing table is an error, never zero."""
+    from minions.budget_holds.committed import (
+        LIVE_SQL,
+        admission_cost_sql,
+        admission_effective_sql,
+        held_sql,
+    )
 
     return f"""
         WITH rows AS (
@@ -762,13 +768,13 @@ def budget_read_sql() -> str:
         ),
         spend AS (
             SELECT
-                COALESCE(SUM(round(c.cost_usd::numeric, 6))
+                COALESCE(SUM(round(({admission_cost_sql("c")})::numeric, 6))
                          FILTER (WHERE c.ts >= %(month)s), 0) AS month,
-                COALESCE(SUM(round(c.cost_usd::numeric, 6)), 0) AS lifetime
+                COALESCE(SUM(round(({admission_cost_sql("c")})::numeric, 6)), 0) AS lifetime
             FROM cost_log c
             WHERE c.tenant_id = %(tenant)s::uuid
               AND (c.project = %(project)s OR c.project IS NULL OR c.project = '')
-              AND {effective_cost_sql("c")}
+              AND {admission_effective_sql("c")}
         ),
         held AS (
             SELECT COALESCE(SUM(round(({held_sql("h")})::numeric, 6)), 0) AS held
