@@ -554,24 +554,39 @@ def decisions_from_records(
     return out
 
 
-def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) -> dict[str, Any]:
+def owner_touches(
+    *, floor: FloorResult, questions: Sequence[QuestionRecord], tasks: Sequence[Task] | None = None
+) -> dict[str, Any]:
     """Owner touches per merged PR, from question records only.
 
-    Every question record the sprint carries for a merged PR counts
-    once (any kind, any live or settled status except withdrawn /
-    cancelled — a withdrawn ask reported an approval that no longer
-    holds). Holds and labels are not in these records and are not
-    counted (see the module docstring)."""
+    A question record about a merged PR counts once when it is an owner
+    touch (``touches.is_owner_touch``: put to the owner or answered by
+    them, not withdrawn or cancelled, not the sprint review), the same
+    definition the floor receipt uses. Holds and labels are not in these
+    records and are not counted (see the module docstring)."""
+    from minions.sprint_audit.touches import is_owner_touch
+
     per_pr: dict[str, int] = {}
     for pr in floor.merged_prs:
+        # #826 r3 (Dot): the PR is this sprint's own task's PR, repo included.
+        refs = (
+            {r for t in tasks if t.pr_number == pr and (r := _pr_ref_of(t.pr_url)) is not None}
+            if tasks is not None
+            else None
+        )
         count = 0
         for q in questions:
-            if q.related_pr_number is not None:
-                if q.related_pr_number != pr:
-                    continue
-            elif q.related_pr_url is None or f"/pull/{pr}" not in q.related_pr_url:
+            # #826 r2 (Dot): the canonical PR URL only; /pull/7 never
+            # matches /pull/70, and a stamped number must agree with it.
+            ref = _pr_ref_of(q.related_pr_url)
+            if ref is None or ref[1] != pr or (refs is not None and ref not in refs):
                 continue
-            if q.status in (QuestionStatus.WITHDRAWN, QuestionStatus.CANCELLED):
+            # #826 r4 (Dot): a stamped repo must agree with the URL's.
+            if q.related_pr_repo and q.related_pr_repo.strip().lower() != ref[0].lower():
+                continue
+            if q.related_pr_number is not None and q.related_pr_number != pr:
+                continue
+            if not is_owner_touch(q):
                 continue
             count += 1
         per_pr[str(pr)] = count
@@ -585,13 +600,21 @@ def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) ->
 
 
 def sprint_review_state(*, decision: Decision, questions: Sequence[QuestionRecord]) -> str | None:
-    """The sprint's ``sprint_review`` state from its question record:
-    ``answered`` once the owner answered it, ``open`` while it stands,
-    None when no review ask exists for the sprint."""
+    """The sprint's ``sprint_review`` state from its question record
+    (#826 r2): ``answered`` only when the owner answered it; ``open`` while
+    it waits (open, asked or escalated); otherwise its terminal reality,
+    ``withdrawn``, ``cancelled``, ``decided``, ``dropped``, or
+    ``answered_not_by_owner``. None when no review ask exists."""
     for q in questions:
         if q.kind != "sprint_review" or str(q.related_decision_id) != str(decision.id):
             continue
-        return "answered" if q.status is QuestionStatus.ANSWERED else "open"
+        if q.status is QuestionStatus.ANSWERED:
+            from minions.sprint_audit.touches import answered_by_owner
+
+            return "answered" if answered_by_owner(q) else "answered_not_by_owner"
+        if q.status in (QuestionStatus.OPEN, QuestionStatus.ASKED, QuestionStatus.ESCALATED):
+            return "open"
+        return str(q.status.value)
     return None
 
 
@@ -747,7 +770,7 @@ def build_lead_snapshot(
             "closed": closed,
         },
         decisions=tuple(decisions),
-        owner_touches=owner_touches(floor=floor, questions=scoped_questions),
+        owner_touches=owner_touches(floor=floor, questions=scoped_questions, tasks=tasks),
         close_assessment=(
             render_close_assessment(
                 sprint_number=decision.sprint_number, floor=floor, kpi_deltas=deltas
