@@ -106,9 +106,11 @@ export function digestSince(
 
   // The #309 headline, aggregated over projects: the same checkCounts()
   // the Sentry page renders per project, summed — never a second logic.
+  // The digest's own `now` is the as-of (#794 re-review): stored states
+  // are reclassified against it, so a cached payload ages here too.
   const health = { verified: 0, failing: 0, unverified: 0, total: 0 };
   for (const p of siteHealth.projects) {
-    const c = checkCounts(p);
+    const c = checkCounts(p, now);
     health.verified += c.verified;
     health.failing += c.failing;
     health.unverified += c.unverified;

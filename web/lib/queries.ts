@@ -1156,6 +1156,7 @@ import {
 } from "./schemas";
 import {
   mergeDeclaredChecks,
+  siteHealthCheckState,
   type DeclaredCheck,
   type DeclaredProjectChecks,
 } from "./sentry";
@@ -3400,7 +3401,13 @@ export async function listSiteHealth(): Promise<SiteHealth> {
     bucket.checks.push({
       check_path: r.check_path,
       name: null,
-      state: r.ok ? "verified" : "failing",
+      // #794: a pass whose newest sample is older than the staleness
+      // bound (lib/sentry SITE_HEALTH_STALE_AFTER_MS) is stale, not
+      // verified — a days-old OK must not render as current health.
+      // This stamp is only the query-time claim; every surface
+      // reclassifies it at render time against its own as-of
+      // (lib/sentry effectiveCheckState), so cached payloads age too.
+      state: siteHealthCheckState(r.ok, _iso(r.last_check_at)),
       ok: r.ok,
       status_code: r.status_code,
       latency_ms: r.latency_ms,
