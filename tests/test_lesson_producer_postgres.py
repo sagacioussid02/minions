@@ -19,6 +19,7 @@ import pytest
 from minions.db.connection import tenant_scope
 from minions.learning.store_postgres import PostgresAgentLearningStore
 from minions.lessons.producer import lesson_id, produce, record_for
+from minions.lessons.state import UnboundLessonError
 from minions.lessons.store_postgres import PostgresLessonStore
 from minions.models.learning import AgentLearningRecord
 from minions.retro.store_postgres import PostgresRetroStore
@@ -179,3 +180,18 @@ def test_native_racing_inserts_write_once(pg) -> None:  # type: ignore[no-untype
     for t in threads:
         t.join()
     assert sorted(wrote) == [False, False, False, True]
+
+
+def test_native_a_whitespace_alias_of_the_source_id_never_binds(pg) -> None:  # type: ignore[no-untyped-def]
+    from minions.lessons.provenance import UntrustedSourceError, lesson_uuid
+
+    _, learning, lessons, retros = pg
+    r = retros.write(retro(lessons=[CANDIDATE]))
+    with tenant_scope(T):
+        assert produce(r, learning=learning, lessons=lessons, retros=retros, now=NOW).bound == 1
+        real = record_for(r, CANDIDATE)
+        alias = f" {real.source_id} "
+        twin = real.model_copy(update={"source_id": alias, "id": lesson_uuid(alias)})
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            lessons.bind(twin, bound_at=NOW)
+        assert lessons.bind(real, bound_at=NOW)[1] == "duplicate"

@@ -108,7 +108,9 @@ def retro_source_id(retro_id: str, seat: str, cause: str) -> str:
 
 def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
     """``(retro id, seat, cause)``; anything else is refused."""
-    head, sep, item = source_id.strip().partition("#")
+    # #815 r4 (Dot): the exact canonical spelling only; surrounding
+    # whitespace is another spelling, so another identity.
+    head, sep, item = source_id.partition("#")
     seat, sep2, cause = item.partition(":")
     if not sep or not sep2 or not seat or not _CAUSE.fullmatch(cause):
         raise UntrustedSourceError("not a retro lesson source id")
@@ -116,7 +118,7 @@ def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
         retro = _uuid(head)
     except ValueError as exc:
         raise UntrustedSourceError("not a retro lesson source id") from exc
-    if source_id.strip() != retro_source_id(retro, seat, cause):
+    if source_id != retro_source_id(retro, seat, cause):
         raise UntrustedSourceError("not the canonical spelling of a retro lesson source id")
     return retro, _seat(seat), cause
 
@@ -249,7 +251,8 @@ def bind_from_retro(
     if record.source_type.strip() != RETRO_SOURCE:
         raise UntrustedSourceError("only a lesson recorded from a retro has a trusted source yet")
     retro_id, seat, cause = parse_retro_source_id(record.source_id)
-    if str(record.id) != str(lesson_uuid(record.source_id)):
+    canonical = retro_source_id(retro_id, seat, cause)
+    if record.source_id != canonical or str(record.id) != str(lesson_uuid(canonical)):
         # #815 r3 (Dot): one candidate, one lesson id, so a second record
         # under another id can never be bound to the same candidate.
         raise UntrustedSourceError("the lesson's id is not its candidate's deterministic id")

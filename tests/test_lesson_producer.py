@@ -21,7 +21,8 @@ from minions.db.connection import tenant_scope
 from minions.learning.sprint_close import RETRO_LESSON_SOURCE, learning_rows_for_project
 from minions.learning.store import AgentLearningStore
 from minions.lessons.producer import PRODUCE_FOR, lesson_id, produce, record_for
-from minions.lessons.provenance import RETRO_SOURCE, UntrustedSourceError
+from minions.lessons.provenance import RETRO_SOURCE, UntrustedSourceError, lesson_uuid
+from minions.lessons.state import UnboundLessonError
 from minions.lessons.store import LessonStore
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import LessonCandidate, Retro
@@ -357,3 +358,16 @@ def test_815_r3_json_racing_inserts_write_once(tmp_path: Path) -> None:
     for t in threads:
         t.join()
     assert sorted(wrote) == [False] * 5 + [True]
+
+
+def test_815_r4_a_whitespace_alias_of_the_source_id_never_binds(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, lessons = world
+    assert run(r, learning, lessons).bound == 2
+    real = record_for(r, CANDIDATE)
+    for alias in (f" {real.source_id}", f"{real.source_id} ", f"\t{real.source_id}\n"):
+        twin = real.model_copy(update={"source_id": alias, "id": lesson_uuid(alias)})
+        with tenant_scope(T), pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            lessons.bind(twin, bound_at=NOW)
+    # The canonical record stays idempotent.
+    with tenant_scope(T):
+        assert lessons.bind(real, bound_at=NOW)[1] == "duplicate"
