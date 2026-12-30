@@ -186,6 +186,64 @@ For an enabled project, planning SHALL pin the current baseline of the current g
 - **WHEN** a baseline of an older generation is passed as current
 - **THEN** it is refused for planning
 
+### Requirement: The code inventory records paths and exported symbols (amendment, #813)
+The code collector SHALL record, per baseline, every source path at the analyzed SHA and the symbols each file exports, as versioned `observed` facts with the analyzed SHA as their revision. It SHALL NOT list vendored, generated, forbidden or secret paths. A file whose symbols cannot be read SHALL be marked unread, never "exports nothing". A truncated or unread inventory SHALL answer `unknown` for what it does not list.
+
+#### Scenario: A file exists on the analyzed SHA
+- **WHEN** `src/formatMoney.ts` exports `formatMoney` at the analyzed SHA
+- **THEN** `has_path("src/formatMoney.ts")` and `has_symbol("formatMoney")` answer true with the inventory fact's id
+
+#### Scenario: A path past the bound
+- **WHEN** the repo has more than 5,000 source paths and a path is not listed
+- **THEN** `has_path` answers unknown for it, never false
+
+#### Scenario: A secret file
+- **WHEN** the checkout holds `.env.production`
+- **THEN** no inventory fact lists it
+
+#### Scenario: An unparsable file
+- **WHEN** a source file cannot be parsed for exports
+- **THEN** it is listed with `symbols_unread` and `has_symbol` answers unknown for names it might export
+
+#### Scenario: A rename
+- **WHEN** a file is renamed and nothing else changes
+- **THEN** the fingerprint changes and a new version is written
+
+### Requirement: Existence claims need evidence at mint (amendment, #814)
+A plan item, subtasks included, whose premise claims that a file, symbol or prior work exists, or that something it adds does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline (not stale, contested, inferred, unknown or unverified), or the equivalent live-repo check. After the one corrective retry, an item lacking evidence SHALL be dropped at mint, with the claim and the reason (`contradicted`, `would_duplicate` or `unproven`) recorded. Every other citation SHALL stay recorded, not required.
+
+#### Scenario: A relied-on symbol that does not exist
+- **WHEN** an item's `symbols` names `formatMoney` and the inventory answers false
+- **THEN** after the retry the item is dropped as `contradicted` with the inventory fact id
+
+#### Scenario: Adding what already exists
+- **WHEN** an item's `adds_files` names `src/formatMoney.ts` and the inventory answers true
+- **THEN** after the retry the item is dropped as `would_duplicate`
+
+#### Scenario: A stale fact is the only evidence
+- **WHEN** the only fact that answers a claim is stale and the live check cannot tell
+- **THEN** the claim is `unproven` and the item is dropped after the retry
+
+#### Scenario: The live check is down
+- **WHEN** no baseline answers a claim and the live check raises
+- **THEN** the claim is `unproven`, the plan records `live_check: unavailable`, and no claim passes by default
+
+#### Scenario: A subtask's claim
+- **WHEN** a subtask relies on a symbol that does not exist
+- **THEN** its top-level item is dropped and the drop names the subtask's claim
+
+#### Scenario: A project outside the cohort
+- **WHEN** the project has no pinned baseline
+- **THEN** the live-repo check alone decides each claim, with the same drop rule
+
+#### Scenario: Every item drops
+- **WHEN** every item of a plan lacks evidence after the retry
+- **THEN** no empty sprint is minted and the plan takes today's "nothing grounded" path
+
+#### Scenario: A claim with evidence
+- **WHEN** every claim of an item has evidence
+- **THEN** the item is planned and each claim's evidence id is recorded, cited or not
+
 ### Requirement: A frozen retro and scoped lessons
 The terminal close receipt SHALL write one retro per sprint window, idempotently, whose every line cites a receipt, and at most five lessons per seat with sources. Late feedback SHALL be appended as an addendum. Lessons SHALL be scoped to tenant, project, generation and seat, and SHALL distinguish presented, cited, applied and verified.
 
