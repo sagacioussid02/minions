@@ -8,7 +8,10 @@ to advance their workflows.
 
 from __future__ import annotations
 
+import fcntl
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -65,7 +68,20 @@ class DecisionStore:
         tmp.write_text(json.dumps(data, indent=2, default=str))
         tmp.replace(self.path)
 
-    def save(self, decision: Decision) -> None:
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """An exclusive lock around a read-modify-write of the file, shared by
+        every writer in this class, so a state change cannot be lost between
+        its read and its write (#808)."""
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _save_unlocked(self, decision: Decision) -> None:
         data = self._load_all()
         incoming = decision.model_dump(mode="json")
         existing = data.get(str(decision.id))
@@ -73,6 +89,10 @@ class DecisionStore:
             keep_proposal_content(existing, incoming) if existing is not None else incoming
         )
         self._save_all(data)
+
+    def save(self, decision: Decision) -> None:
+        with self._locked():
+            self._save_unlocked(decision)
 
     def get(self, decision_id: UUID | str) -> Decision | None:
         raw = self._load_all().get(str(decision_id))
@@ -92,11 +112,32 @@ class DecisionStore:
         status: DecisionStatus,
         reason: str | None = None,
     ) -> Decision:
-        d = self.get(decision_id)
-        if d is None:
-            raise KeyError(decision_id)
-        d.status = status
-        d.resolved_at = datetime.now(UTC)
-        d.resolved_reason = reason
-        self.save(d)
+        with self._locked():
+            d = self.get(decision_id)
+            if d is None:
+                raise KeyError(decision_id)
+            d.status = status
+            d.resolved_at = datetime.now(UTC)
+            d.resolved_reason = reason
+            self._save_unlocked(d)
+        return d
+
+    def expire_pending(
+        self, decision_id: UUID | str, reason: str, marks: dict[str, object] | None = None
+    ) -> Decision | None:
+        """Close a PENDING decision as timed out, only if it is still pending
+        when the write happens (#808). Returns the closed decision, or None
+        when it was already resolved (an owner's approval or rejection that
+        landed during the system's re-check always wins) or is missing.
+        ``marks`` are model extras written with the transition."""
+        with self._locked():
+            d = self.get(decision_id)
+            if d is None or d.status is not DecisionStatus.PENDING:
+                return None
+            d.status = DecisionStatus.TIMED_OUT
+            d.resolved_at = datetime.now(UTC)
+            d.resolved_reason = reason
+            if marks:
+                d.__pydantic_extra__ = {**(d.__pydantic_extra__ or {}), **marks}
+            self._save_unlocked(d)
         return d

@@ -44,6 +44,22 @@ class ProposalContext:
     profile: ProjectProfile | None
     ref_lookup: RefLookup | None = None
     facts: PlanFacts | None = None
+    # #808: company knowledge is on for this project right now (cohort and
+    # switch, read for this sweep). False when off or unknown.
+    knowledge_on: bool = False
+
+
+# #808: the reason a pre-knowledge proposal is superseded. A pending proposal
+# parks planning, and only a fresh plan pins the knowledge baseline, so one
+# minted before knowledge was on would park the project forever.
+# The versioned mark a superseded proposal carries (record and activity), so
+# a later reader can tell this supersession from any other withdrawal.
+SUPERSEDED_MARKER = "pre-knowledge/k3-v1"
+
+PRE_KNOWLEDGE = (
+    "it was planned before company knowledge was on for this project, so it "
+    "carries no knowledge baseline; a fresh plan pins one and can cite its facts"
+)
 
 
 @dataclass
@@ -51,6 +67,8 @@ class LifecycleResult:
     checked: int = 0
     withdrawn: list[Decision] = field(default_factory=list)
     nudged: list[Decision] = field(default_factory=list)
+    # A proposal the owner resolved during the re-check: left as they set it.
+    skipped: list[Decision] = field(default_factory=list)
 
     def line(self) -> str:
         return f"checked {self.checked}, withdrew {len(self.withdrawn)}, nudged {len(self.nudged)}"
@@ -59,12 +77,18 @@ class LifecycleResult:
 def revalidation_reasons(d: Decision, ctx: ProposalContext) -> list[str]:
     """Why the proposal no longer holds, [] when it does or cannot be checked."""
     plan = d.structured_plan
-    if plan is None or ctx.profile is None:
+    if plan is None:
         return []
-    reasons = [
+    # #808: superseded, whatever the repo says. Every plan minted since K-3
+    # carries a knowledge stamp (even {"enabled": false}), so this fires at
+    # most once per pre-knowledge proposal and never on its re-mint.
+    reasons = [PRE_KNOWLEDGE] if ctx.knowledge_on and not plan.knowledge else []
+    if ctx.profile is None:
+        return reasons
+    reasons.extend(
         f'"{v.title}": {v.reason}'
         for v in grounding_violations(plan, ctx.profile, ctx.ref_lookup, ctx.facts)
-    ]
+    )
     reasons.extend(premise_violations(plan, ctx.facts))
     return reasons
 
@@ -89,6 +113,13 @@ def withdraw_reason(d: Decision, reasons: list[str]) -> str:
         if stamp != PLANNER_VERSION
         else ""
     )
+    if reasons and reasons[0] == PRE_KNOWLEDGE:
+        rest = reasons[1:]
+        also = ""
+        if rest:
+            shown = "; ".join(rest[:3]) + (f" (+{len(rest) - 3} more)" if len(rest) > 3 else "")
+            also = f" It also no longer holds against the repo: {shown}."
+        return f"{WITHDRAWN_PREFIX}: superseded: {PRE_KNOWLEDGE}.{also}{built}"
     shown = "; ".join(reasons[:3]) + (f" (+{len(reasons) - 3} more)" if len(reasons) > 3 else "")
     return f"{WITHDRAWN_PREFIX}: it no longer holds against the repo: {shown}.{built}"
 
@@ -102,7 +133,7 @@ def run_proposal_lifecycle(
     record: Callable[[str, Decision, dict[str, object]], None],
     now: datetime | None = None,
 ) -> LifecycleResult:
-    """Re-check each pending proposal. ``store`` is a DecisionStore (update_status, save)."""
+    """Re-check each pending proposal. ``store`` is a DecisionStore (expire_pending, save)."""
     now = now or datetime.now(tz=UTC)
     result = LifecycleResult()
     for d in proposals:
@@ -114,17 +145,40 @@ def run_proposal_lifecycle(
         sprint = f"Sprint {d.sprint_number}" if d.sprint_number is not None else "A proposal"
         if reasons:
             reason = withdraw_reason(d, reasons)
-            store.update_status(d.id, DecisionStatus.TIMED_OUT, reason=reason)  # type: ignore[attr-defined]
+            superseded = reasons[0] == PRE_KNOWLEDGE
+            marks: dict[str, object] = (
+                {"superseded_marker": SUPERSEDED_MARKER} if superseded else {}
+            )
+            # Pending-only (#808, Dot r1): if the owner approved or rejected
+            # it while this sweep read the repo, their decision stands and
+            # nothing is recorded or sent.
+            closed = store.expire_pending(d.id, reason, marks)  # type: ignore[attr-defined]
+            if closed is None:
+                result.skipped.append(d)
+                continue
             result.withdrawn.append(d)
             record(
-                "proposal_withdrawn", d, {"reasons": reasons[:5], "planner_version": stamp_of(d)}
+                "proposal_withdrawn",
+                d,
+                {
+                    "reasons": reasons[:5],
+                    "planner_version": stamp_of(d),
+                    **({"superseded_marker": SUPERSEDED_MARKER} if superseded else {}),
+                },
             )
             _tell(
                 notify,
                 f"[minions] {sprint} proposal for {d.project} was withdrawn",
-                f"{sprint} for {d.project} no longer held against the repo, so the crew "
+                f"{sprint} for {d.project} "
+                + (
+                    "was planned before company knowledge was on for it"
+                    if superseded
+                    else "no longer held against the repo"
+                )
+                + ", so the crew "
                 f"withdrew it. Nothing was approved or rejected for you.\n\n{reason}\n\n"
-                "The crew will plan a fresh sprint.",
+                "It no longer holds planning for this project, so the next planning run "
+                "can propose a new sprint.",
             )
             continue
         extra = d.__pydantic_extra__ or {}

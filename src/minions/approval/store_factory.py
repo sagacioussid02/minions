@@ -29,6 +29,9 @@ class DecisionStoreLike(Protocol):
         status: DecisionStatus,
         reason: str | None = None,
     ) -> Decision: ...
+    def expire_pending(
+        self, decision_id: UUID | str, reason: str, marks: dict[str, object] | None = None
+    ) -> Decision | None: ...
 
 
 def make_decision_store(json_path: Path) -> DecisionStoreLike:

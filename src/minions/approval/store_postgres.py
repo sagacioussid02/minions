@@ -185,6 +185,39 @@ class PostgresDecisionStore:
             rows = cur.fetchall()
         return parse_rows("decisions", rows, lambda r: _decision_from_row(*r))
 
+    def expire_pending(
+        self, decision_id: UUID | str, reason: str, marks: dict[str, object] | None = None
+    ) -> Decision | None:
+        """Close a PENDING decision as timed out in one conditional UPDATE
+        (#808): the row changes only while its status is still 'pending', so
+        an owner's approval or rejection that landed during the system's
+        re-check always wins. Returns the closed decision, or None."""
+        now = datetime.now(UTC)
+        patch: dict[str, object] = {
+            **(marks or {}),
+            "status": DecisionStatus.TIMED_OUT.value,
+            "resolved_at": now.isoformat(),
+            "resolved_reason": reason,
+        }
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE decisions
+                SET status = %s, resolved_at = %s, payload = payload || %s
+                WHERE id = %s AND status = %s
+                RETURNING payload, tenant_id, resolved_at
+                """,
+                (
+                    DecisionStatus.TIMED_OUT.value,
+                    now,
+                    Jsonb(patch),
+                    str(decision_id),
+                    DecisionStatus.PENDING.value,
+                ),
+            )
+            row = cur.fetchone()
+        return _decision_from_row(*row) if row is not None else None
+
     def update_status(
         self,
         decision_id: UUID | str,

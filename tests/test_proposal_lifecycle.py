@@ -13,6 +13,8 @@ from minions.models.decision import Decision, DecisionStatus, DecisionType
 from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
 from minions.scheduled.proposal_lifecycle import (
     NUDGE_AFTER,
+    PRE_KNOWLEDGE,
+    SUPERSEDED_MARKER,
     WITHDRAWN_PREFIX,
     ProposalContext,
     run_proposal_lifecycle,
@@ -254,3 +256,159 @@ def test_an_undelivered_reminder_is_tried_again(tmp_path: Path) -> None:
     assert result.nudged == []
     kept = store.get(d.id)
     assert kept is not None and not (kept.__pydantic_extra__ or {}).get("age_nudged_at")
+
+
+# ---- #808: a pre-knowledge proposal parks planning forever --------------------
+
+
+def test_808_a_pre_knowledge_proposal_is_withdrawn_as_superseded(tmp_path: Path) -> None:
+    sent = _Sent()
+    d = _proposal(GOOD)  # holds against the repo; only the stamp is missing
+    assert d.structured_plan is not None and d.structured_plan.knowledge == {}
+    ctx = ProposalContext(profile=_profile(), knowledge_on=True)
+    result, store = _run(tmp_path, d, ctx=ctx, sent=sent)
+    assert [x.id for x in result.withdrawn] == [d.id]
+    after = store.get(d.id)
+    assert after is not None and after.status is DecisionStatus.TIMED_OUT
+    reason = after.resolved_reason or ""
+    assert reason.startswith(f"{WITHDRAWN_PREFIX}: superseded: ")
+    assert "before company knowledge was on" in reason
+    assert "no longer holds against the repo" not in reason
+    assert "planned before company knowledge was on" in sent.mail[0][1]
+    assert sent.events[0][1]["reasons"] == [PRE_KNOWLEDGE]
+
+
+def test_808_even_when_the_repo_is_unreadable(tmp_path: Path) -> None:
+    # Superseded is about the record, not the repo: no profile still withdraws.
+    sent = _Sent()
+    result, _ = _run(
+        tmp_path, _proposal(GOOD), ctx=ProposalContext(profile=None, knowledge_on=True), sent=sent
+    )
+    assert len(result.withdrawn) == 1
+
+
+def test_808_off_or_unknown_knowledge_never_withdraws(tmp_path: Path) -> None:
+    for ctx in (ProposalContext(profile=_profile()), None):
+        sent = _Sent()
+        result, store = _run(tmp_path, _proposal(GOOD), ctx=ctx, sent=sent)
+        assert result.withdrawn == [] and sent.events == []
+
+
+def test_808_fires_once_the_re_mint_carries_a_stamp(tmp_path: Path) -> None:
+    # Every plan minted since K-3 carries a stamp, even with knowledge off
+    # for it at the time, so its re-mint is never withdrawn for this.
+    for stamp in ({"enabled": True, "tenant_id": "t1"}, {"enabled": False}, {"missing": "x"}):
+        d = _proposal(GOOD)
+        assert d.structured_plan is not None
+        d.structured_plan.knowledge = stamp
+        sent = _Sent()
+        result, _ = _run(
+            tmp_path, d, ctx=ProposalContext(profile=_profile(), knowledge_on=True), sent=sent
+        )
+        assert result.withdrawn == [], stamp
+
+
+def test_808_also_lists_what_no_longer_holds(tmp_path: Path) -> None:
+    sent = _Sent()
+    _, store = _run(
+        tmp_path,
+        _proposal(BAD),
+        ctx=ProposalContext(profile=_profile(), knowledge_on=True),
+        sent=sent,
+    )
+    after = store.get(_proposal_id(store))
+    reason = after.resolved_reason or "" if after else ""
+    assert reason.startswith(f"{WITHDRAWN_PREFIX}: superseded: ")
+    assert "It also no longer holds against the repo" in reason
+    assert "assumes CI exists" in reason
+
+
+def _proposal_id(store: DecisionStore) -> Any:
+    return store.list_all()[0].id
+
+
+# ---- #808 r1 (Dot): a withdrawal never overwrites the owner's decision -------
+
+
+class _OwnerActsDuringRead:
+    """A context reader that approves (or rejects) the proposal in the store
+    while the sweep is reading the repo, as an owner clicking in HQ would."""
+
+    def __init__(self, store: DecisionStore, status: DecisionStatus, ctx: ProposalContext):
+        self.store, self.status, self.ctx = store, status, ctx
+
+    def __call__(self, d: Decision) -> ProposalContext:
+        self.store.update_status(d.id, self.status, reason="owner")
+        return self.ctx
+
+
+def test_808_r1_an_owner_decision_during_the_read_stands(tmp_path: Path) -> None:
+    for status in (DecisionStatus.APPROVED, DecisionStatus.REJECTED):
+        store = DecisionStore(tmp_path / f"{status.value}.json")
+        d = _proposal(BAD)
+        store.save(d)
+        sent = _Sent()
+        ctx = ProposalContext(profile=_profile(), knowledge_on=True)
+        result = run_proposal_lifecycle(
+            [d],
+            context_for=_OwnerActsDuringRead(store, status, ctx),
+            store=store,
+            notify=sent.notify,
+            record=sent.record,
+            now=NOW,
+        )
+        after = store.get(d.id)
+        assert after is not None and after.status is status
+        assert after.resolved_reason == "owner"
+        assert result.withdrawn == [] and [x.id for x in result.skipped] == [d.id]
+        assert sent.mail == [] and sent.events == []
+
+
+def test_808_r1_the_record_carries_a_versioned_marker_and_a_second_sweep_is_quiet(
+    tmp_path: Path,
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _proposal(GOOD)
+    store.save(d)
+    sent = _Sent()
+    kwargs: dict[str, Any] = {
+        "context_for": lambda _d: ProposalContext(profile=_profile(), knowledge_on=True),
+        "store": store,
+        "notify": sent.notify,
+        "record": sent.record,
+        "now": NOW,
+    }
+    run_proposal_lifecycle([d], **kwargs)
+    # A stale caller still holding the pending copy changes nothing.
+    again = run_proposal_lifecycle([d], **kwargs)
+    after = store.get(d.id)
+    assert after is not None
+    assert (after.__pydantic_extra__ or {}).get("superseded_marker") == SUPERSEDED_MARKER
+    assert sent.events[0][1]["superseded_marker"] == SUPERSEDED_MARKER
+    assert again.withdrawn == [] and len(sent.mail) == 1
+    # The owner is told what is true: nothing claims a new plan exists.
+    assert "can propose a new sprint" in sent.mail[0][1]
+    assert "will plan a fresh sprint" not in sent.mail[0][1]
+
+
+def test_808_r1_json_store_racing_expiries_close_it_once(tmp_path: Path) -> None:
+    import threading
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _proposal(GOOD)
+    store.save(d)
+    results: list[object] = []
+    barrier = threading.Barrier(6)
+
+    def go(n: int) -> None:
+        barrier.wait()
+        results.append(store.expire_pending(d.id, f"withdrawn {n}"))
+
+    threads = [threading.Thread(target=go, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(r is not None for r in results) == 1
+    after = store.get(d.id)
+    assert after is not None and after.status is DecisionStatus.TIMED_OUT
