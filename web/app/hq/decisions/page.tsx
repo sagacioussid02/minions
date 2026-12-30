@@ -4,6 +4,7 @@ import Link from "next/link";
 import { CrewQuestions } from "@/components/decisions/CrewQuestions";
 import { sql } from "@/lib/db";
 import { approvalHref, listPendingApprovals, type ApprovalItem } from "@/lib/decisions-inbox";
+import { countWords, waitingQuestionCounts } from "@/lib/questions-waiting";
 import { getCurrentTenant } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
@@ -17,9 +18,11 @@ export const metadata = { title: "Decisions" };
 export default async function DecisionsPage() {
   const tenant = await getCurrentTenant();
   const db = sql();
-  const [approvals, planning] = await Promise.all([
+  const [approvals, planning, waiting] = await Promise.all([
     listPendingApprovals(db, tenant.tenant_id),
     tenant.founder ? [] : tenantRitualStates(db, tenant.tenant_id, "weekly_planning").catch(() => []),
+    // #789: the same waiting count Home and the overlay show.
+    waitingQuestionCounts(db, tenant.tenant_id).catch(() => null),
   ]);
   const briefProjects = planning.filter((s) => s.state === "launch_brief").map((s) => s.project);
 
@@ -38,6 +41,7 @@ export default async function DecisionsPage() {
 
         {tenant.founder ? (
           <p className="rounded-xl border border-[var(--line)] p-4 text-sm text-[var(--text-muted)]">
+            {waiting && countWords(waiting) ? `${countWords(waiting)}. ` : ""}
             Your crew&apos;s escalations and questions are on the{" "}
             <Link href="/admin#questions" className="text-[var(--accent)] hover:underline">
               Operator page
