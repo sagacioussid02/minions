@@ -5,11 +5,12 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import {
+  crewCounts,
   crewStripWindow,
   groupPresenceByPerson,
   presenceLine,
   presenceStrip,
-  splitPresence,
+  splitCrewByRecordedWork,
   type PresenceEntry,
 } from "@/lib/lively-home";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
@@ -52,8 +53,8 @@ function elapsed(startedAt: string, nowMs: number): string {
  * presence answer, it does not keep a second copy of it. A running agent's
  * elapsed time ticks locally; the underlying status is the server's.
  *
- * Idle shared and never-active agents are behind "show everyone", so a new
- * owner sees their own crew.
+ * Agents with no recorded work are behind "show everyone", so a new
+ * owner sees the crew that has actually worked (#791 split).
  *
  * The strip itself is capped at two rows of chips (owner direction,
  * Dec 16): how many chips a row holds depends on the viewport, so the
@@ -86,15 +87,24 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   }, [data.agents, presence.byId]);
   // One chip per person, not per seat instance (#520): presenceStrip is
   // per (project, role), so the same named person serving two projects
-  // would render as two chips with their state split across them — and
-  // "Show all N crew" / "+N" below would count instances, not people.
+  // would render as two chips with their state split across them.
   // groupPresenceByPerson folds each person's instances into their
-  // busiest one; every count downstream of `entries` is then a count of
-  // people.
+  // busiest one — the chips are people.
   const entries = useMemo(() => groupPresenceByPerson(presenceStrip(agents)), [agents]);
 
+  // The counts, though, are directory counts (#791): crewCounts over the
+  // raw rows is the one crew total every surface shares (Home strip,
+  // Roster, Floor bench), and the split files a person as crew when any
+  // of their rows has recorded work — the same definition the Roster's
+  // active/dormant split uses. The buttons below read these numbers, so
+  // "Show all N crew" and "+N" agree with the Roster's "acted of total"
+  // and "+dormant" instead of counting folded chips.
+  const counts = useMemo(() => crewCounts(agents), [agents]);
   const [everyone, setEveryone] = useState(false);
-  const { crew, others } = splitPresence(entries);
+  const { crew, others } = useMemo(
+    () => splitCrewByRecordedWork(entries, agents),
+    [entries, agents],
+  );
   const shown = everyone ? entries : crew;
 
   // Two-row window: collapsed on every fresh load. perRow is measured
@@ -178,7 +188,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
           aria-expanded={expanded}
           className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
         >
-          {expanded ? "Show less" : `Show all ${shown.length} crew`}
+          {expanded ? "Show less" : `Show all ${everyone ? counts.total : counts.acted} crew`}
         </button>
       )}
       {others.length > 0 && (
@@ -188,7 +198,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
           aria-expanded={everyone}
           className="self-center rounded-full border border-dashed border-[var(--line)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:border-[var(--accent)]/60 hover:text-[var(--text-primary)]"
         >
-          {everyone ? "Show just my crew" : `Show everyone (+${others.length})`}
+          {everyone ? "Show just my crew" : `Show everyone (+${counts.dormant})`}
         </button>
       )}
     </section>

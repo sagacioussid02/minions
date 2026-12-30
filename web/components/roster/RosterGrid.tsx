@@ -9,6 +9,7 @@ import { AgentLabel } from "@/components/AgentLabel";
 import { Avatar } from "@/components/Avatar";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import {
+  crewCounts,
   presenceLine,
   presenceStrip,
   splitRoster,
@@ -119,8 +120,13 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // Default view (#347 Phase 3): the crew that has actually worked.
   // Never-active seats wait behind "Show everyone" — unless the owner is
   // explicitly looking (a search or a filter is set), when hiding a match
-  // would read as a bug.
+  // would read as a bug. The headline counts come from crewCounts (#791)
+  // — the same computation the Home strip and the Floor bench render —
+  // and splitRoster partitions by that same predicate, so the numbers
+  // and the rows shown never disagree.
   const { active, dormant } = useMemo(() => splitRoster(filtered), [filtered]);
+  const allCounts = useMemo(() => crewCounts(data), [data]);
+  const filteredCounts = useMemo(() => crewCounts(filtered), [filtered]);
   const looking =
     search.trim().length > 0 || tierFilter !== "all" || projectFilter !== "all";
   const shown = looking || showEveryone ? [...active, ...dormant] : active;
@@ -160,7 +166,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           ))}
         </select>
         <span className="text-[var(--text-muted)]">
-          {shown.length} of {data.length}
+          {shown.length} of {allCounts.total}
         </span>
         {dormant.length > 0 && !looking && (
           <button
@@ -171,7 +177,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           >
             {showEveryone
               ? "Show active crew only"
-              : `Show everyone (+${dormant.length} who haven't acted yet)`}
+              : `Show everyone (+${filteredCounts.dormant} who haven't acted yet)`}
           </button>
         )}
       </div>
