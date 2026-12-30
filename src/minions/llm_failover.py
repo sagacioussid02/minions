@@ -28,7 +28,7 @@ Trigger discipline:
   a call a later step could serve.
 
 Price caps: before a fallback step runs, its worst-case cost for this call
-(estimated prompt plus ``max_tokens``) must fit ``max_call_usd``, and the
+(an upper bound on the prompt plus ``max_tokens``) must fit ``max_call_usd``, and the
 tenant must still be within its budget across all providers (the cost log
 records every provider; see ``cost.register_model_pricing``). A fallback is
 never a way past the cap.
@@ -51,10 +51,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -134,7 +136,7 @@ class FailoverLLM(BaseLLM):
 
     _steps: list[FailoverStep] = PrivateAttr(default_factory=list)
     _max_call_usd: float = PrivateAttr(default=DEFAULT_MAX_CALL_USD)
-    _budget_guard: Callable[[FailoverStep], None] | None = PrivateAttr(default=None)
+    _budget_guard: Callable[[FailoverStep, float], None] | None = PrivateAttr(default=None)
     _on_fallback: Callable[[FailoverStep, str], None] | None = PrivateAttr(default=None)
     _served_by: str | None = PrivateAttr(default=None)
     # #284: configured steps that never made it into the cascade, as
@@ -151,7 +153,7 @@ class FailoverLLM(BaseLLM):
         steps: list[FailoverStep],
         *,
         max_call_usd: float = DEFAULT_MAX_CALL_USD,
-        budget_guard: Callable[[FailoverStep], None] | None = None,
+        budget_guard: Callable[[FailoverStep, float], None] | None = None,
         on_fallback: Callable[[FailoverStep, str], None] | None = None,
         skipped: list[tuple[int, str]] | None = None,
         unconfigured: list[str] | None = None,
@@ -225,7 +227,7 @@ class FailoverLLM(BaseLLM):
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
-                refusal = self._refuse_fallback(step, messages)
+                refusal = self._refuse_fallback(step, messages, args, kwargs)
                 if refusal:
                     reasons.append(f"{step.label}: {refusal}")
                     continue
@@ -253,7 +255,7 @@ class FailoverLLM(BaseLLM):
         reasons: list[str] = []
         for index, step in enumerate(self._steps):
             if index > 0:
-                refusal = self._refuse_fallback(step, messages)
+                refusal = self._refuse_fallback(step, messages, args, kwargs)
                 if refusal:
                     reasons.append(f"{step.label}: {refusal}")
                     continue
@@ -303,23 +305,140 @@ class FailoverLLM(BaseLLM):
             except Exception:  # noqa: BLE001 — a provider without stop support still answers
                 pass
 
-    def _refuse_fallback(self, step: FailoverStep, messages: Any) -> str | None:
-        worst = worst_case_cost(step, messages)
+    def _refuse_fallback(
+        self,
+        step: FailoverStep,
+        messages: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> str | None:
+        try:
+            worst = worst_case_cost(step, messages, *args, **(kwargs or {}))
+        except UnboundedRequestError as e:
+            return str(e)
         if worst > self._max_call_usd:
             return f"worst-case ${worst:.2f} exceeds the ${self._max_call_usd:.2f} per-call cap"
         if self._budget_guard is not None:
             try:
-                self._budget_guard(step)
+                self._budget_guard(step, worst)
             except FallbackBudgetError as e:
                 return str(e)
         return None
 
 
-def worst_case_cost(step: FailoverStep, messages: Any) -> float:
-    """Estimated cost of this call if it uses the whole output budget."""
-    prompt_tokens = len(json.dumps(messages, default=str)) // 4
-    max_out = int(getattr(step.llm, "max_tokens", None) or 4096)
-    return (prompt_tokens * step.input_per_m + max_out * step.output_per_m) / 1_000_000
+class UnboundedRequestError(ValueError):
+    """A request whose billable size or price cannot be bounded."""
+
+
+#: Positional parameters of ``BaseLLM.call`` after ``messages``, in order.
+_CALL_PARAMS = (
+    "tools",
+    "callbacks",
+    "available_functions",
+    "from_task",
+    "from_agent",
+    "response_model",
+)
+#: Parameters that are sent to the provider and billed as input.
+_BILLED = frozenset({"tools", "response_model"})
+#: Parameters that stay local (handlers and context objects), never sent.
+_LOCAL = frozenset({"callbacks", "available_functions", "from_task", "from_agent"})
+
+
+def _billable(value: Any) -> Any:
+    """What a request part sends to the provider, as JSON-able data; an
+    object whose wire form can't be known is refused (Dot, #795 r2)."""
+    from pydantic import BaseModel
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _billable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_billable(v) for v in value]
+    if isinstance(value, type) and issubclass(value, BaseModel):
+        return value.model_json_schema()
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    schema = getattr(value, "args_schema", None)
+    if isinstance(schema, type) and issubclass(schema, BaseModel):  # a CrewAI tool
+        return {
+            "name": str(getattr(value, "name", "")),
+            "description": str(getattr(value, "description", "")),
+            "parameters": schema.model_json_schema(),
+        }
+    raise UnboundedRequestError(
+        f"request input of type {type(value).__name__} cannot be bounded; fallback refused"
+    )
+
+
+def _rate(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UnboundedRequestError(f"{what} is not a number; fallback refused")
+    if not math.isfinite(value) or value < 0:
+        raise UnboundedRequestError(f"{what} is not a finite, non-negative price; fallback refused")
+    return float(value)
+
+
+#: Provider wrapper tokens around the billed content, bounded generously for
+#: the configured models (Anthropic direct and via OpenRouter, and an
+#: OpenAI-compatible free tier): the request frame, each message's role
+#: framing, and the tool-use system prompt a provider adds when tools are
+#: sent (Anthropic documents about 350 tokens for it).
+_REQUEST_OVERHEAD_TOKENS = 64
+_PER_MESSAGE_OVERHEAD_TOKENS = 16
+_TOOLS_OVERHEAD_TOKENS = 1024
+
+
+def input_token_bound(billed: dict[str, Any]) -> int:
+    """An upper bound on the input tokens of a request (Dot, #795 r3).
+
+    Byte-level tokenizers emit at most one token per byte of text, so the
+    UTF-8 size of the serialized request (which also counts JSON quoting and
+    punctuation the provider doesn't bill as text) bounds the content, and
+    the wrapper overheads above bound the rest. Conservative by design: it
+    can overstate a call several times, never understate it. It is a bound
+    for this check, not a guarantee of what a provider's retries bill."""
+    text = json.dumps(billed, sort_keys=True, ensure_ascii=False)
+    messages = billed.get("messages")
+    count = len(messages) if isinstance(messages, list) else 1
+    tokens = len(text.encode("utf-8")) + _REQUEST_OVERHEAD_TOKENS
+    tokens += count * _PER_MESSAGE_OVERHEAD_TOKENS
+    if billed.get("tools") or billed.get("response_model"):
+        tokens += _TOOLS_OVERHEAD_TOKENS
+    return tokens
+
+
+def worst_case_cost(step: FailoverStep, messages: Any, *args: Any, **kwargs: Any) -> float:
+    """Upper bound on this call's cost if it uses the whole output budget.
+
+    Input is everything the provider bills: the messages and the tools and
+    response schema the call passes, positionally or by keyword. Handlers
+    and context objects that stay local are not counted. Anything else, an
+    unknown argument or an object whose wire form can't be known, raises
+    ``UnboundedRequestError`` rather than being priced as free. So do prices
+    or an output budget that are not finite and non-negative."""
+    if len(args) > len(_CALL_PARAMS):
+        raise UnboundedRequestError("unexpected request arguments; fallback refused")
+    parts: dict[str, Any] = dict(zip(_CALL_PARAMS, args, strict=False))
+    for key, value in kwargs.items():
+        if key in parts:
+            raise UnboundedRequestError(f"request argument {key} given twice; fallback refused")
+        parts[key] = value
+    unknown = sorted(set(parts) - _BILLED - _LOCAL)
+    if unknown:
+        raise UnboundedRequestError(f"unknown request input {', '.join(unknown)}; fallback refused")
+    billed = {"messages": _billable(messages)}
+    billed.update({k: _billable(v) for k, v in parts.items() if k in _BILLED and v is not None})
+    prompt_tokens = input_token_bound(billed)
+    max_out = getattr(step.llm, "max_tokens", None)
+    if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0:
+        raise UnboundedRequestError(
+            "the step has no positive explicit output cap (max_tokens); fallback refused"
+        )
+    input_rate = _rate(step.input_per_m, "the step's input price")
+    output_rate = _rate(step.output_per_m, "the step's output price")
+    return (prompt_tokens * input_rate + max_out * output_rate) / 1_000_000
 
 
 def _short(exc: BaseException) -> str:
@@ -386,7 +505,7 @@ def build_failover_llm(
     temperature_kwargs: dict[str, Any],
     config: FailoverConfig | None = None,
     secret: Callable[[str], str | None] | None = None,
-    budget_guard: Callable[[FailoverStep], None] | None = None,
+    budget_guard: Callable[[FailoverStep, float], None] | None = None,
     on_fallback: Callable[[FailoverStep, str], None] | None = None,
     on_unconfigured: Callable[[list[str]], None] | None = None,
 ) -> BaseLLM:
@@ -475,52 +594,275 @@ def _secret(name: str) -> str | None:
 # ---- the default guard and visibility hooks ----------------------------------------------
 
 
-def tenant_budget_guard(step: FailoverStep) -> None:
-    """Refuse a fallback step once the tenant's project is at its budget cap.
+#: Ledger precision: the cost log stores six decimals (``cost.pg_insert``).
+_MICRO = Decimal("0.000001")
 
-    Spend is read from the cost log, which records every provider, so the cap
-    covers all providers combined. Fails closed: if the budget can't be read,
-    the fallback is refused rather than risk spending past the cap.
+
+def _cap(value: object, what: str, *, required: bool) -> Decimal | None:
+    """A cap from a manifest as an exact decimal, or None for no cap.
+
+    An explicit 0 is no cap, the policy ``budget.evaluate`` applies. A
+    required cap that is missing, null or empty is unreadable, never "no
+    cap" (``Manifest.monthly_budget_usd`` is required); an optional one that
+    is absent is none. Anything that is not a finite, non-negative number is
+    unreadable."""
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{what} is missing")
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{what} is not a number")
+    try:
+        cap = Decimal(str(value))
+    except InvalidOperation as e:
+        raise ValueError(f"{what} is not a number") from e
+    if not cap.is_finite() or cap < 0:
+        raise ValueError(f"{what} is not a finite, non-negative number")
+    return cap or None
+
+
+def _usd(value: object) -> Decimal:
+    """A dollar amount as an exact decimal at ledger precision."""
+    out = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not out.is_finite():
+        raise ValueError("non-finite spend")
+    return out
+
+
+@dataclass(frozen=True)
+class BudgetRead:
+    """What one snapshot of the database says about a project's budget: every
+    project row for the tenant and name, and its committed spend (effective
+    project and tenant-unattributed spend plus live holds), this month and
+    all time."""
+
+    manifests: list[dict[str, Any]]
+    month_usd: Decimal
+    lifetime_usd: Decimal
+    #: The project keys of those rows (a run may name its project by key).
+    keys: tuple[str, ...] = ()
+
+
+def budget_refusal(
+    *,
+    tenant_id: str,
+    project: str,
+    scope_tenant: str | None,
+    run_tenant: str | None,
+    run_project: str | None,
+    read: BudgetRead | None,
+    amount_usd: float,
+    founder_tenant: str | None = None,
+    founder: bool = False,
+    run_legacy: bool = False,
+) -> str | None:
+    """Why a paid fallback step is refused for this call, or None (#166).
+
+    Fails closed on everything that makes the budget unknowable rather than
+    reading it as "no cap" (Dot, #776 item 2 and #795):
+
+    - a call with no tenant attribution inside a tenant scope or a tenant's
+      run, or with no attribution at all; a call attributed to another tenant
+      or project than its scope or run; a tenant call with no project;
+    - no project row for the tenant and name, or more than one;
+    - a monthly cap that is missing, or any cap that is not a finite,
+      non-negative number;
+    - non-finite spend.
+
+    The call is refused when committed spend is already at a cap, or when
+    committed spend plus this call's worst case (``amount_usd``, rounded up
+    to ledger precision) would pass it: the monthly cap against this month,
+    the sandbox cap against all time. Arithmetic is exact (``Decimal``).
+
+    A founder call is the founder's own legacy work, whose own crons enforce
+    its budget. It is never inferred from a project name, a role or a missing
+    tenant (Dot, #795 r2 and r3): the trusted entrypoint marks it explicitly
+    (``founder``: ``set_attribution(founder=True)``, which a tenant call can't
+    carry), there is no tenant scope, and when a run is current it is the
+    founder's legacy run (``run_legacy``: opened with no tenant and recorded
+    under ``founder_tenant``) for exactly this project. An explicit tenant job,
+    the founder's tenant included, always takes the tenant budget path.
     """
-    from minions.cost import cost_by_project, get_attribution, month_to_date_cost
+    if not tenant_id:
+        if scope_tenant:
+            return "unattributed call inside a tenant scope; fallback refused"
+        if not project:
+            return "call with no attribution; fallback refused"
+        if not founder:
+            return "unattributed call not marked as the founder's own work; fallback refused"
+        if run_tenant is not None:
+            if not founder_tenant or not _same_tenant(run_tenant, founder_tenant):
+                return "unattributed call inside a tenant's run; fallback refused"
+            if not run_legacy:
+                return "unattributed call inside an explicit tenant job; fallback refused"
+            if run_project != project:
+                return "call attributed to another project than its run; fallback refused"
+        return None
+    if founder:
+        return "a tenant call marked as the founder's own work; fallback refused"
+    if scope_tenant and not _same_tenant(scope_tenant, tenant_id):
+        return "call attributed to another tenant than its scope; fallback refused"
+    if run_tenant and not _same_tenant(run_tenant, tenant_id):
+        return "call attributed to another tenant than its run; fallback refused"
+    if not project:
+        return "tenant call with no project attribution; fallback refused"
+    if read is None:
+        return "budget unreadable; fallback refused"
+    if run_project and run_project != project and run_project not in read.keys:
+        return "call attributed to another project than its run; fallback refused"
+    if len(read.manifests) != 1:
+        what = "no project row" if not read.manifests else "more than one project row"
+        return f"budget unreadable ({what} for {project}); fallback refused"
+    manifest = read.manifests[0]
+    try:
+        monthly = _cap(manifest.get("monthly_budget_usd"), "monthly budget", required=True)
+        sandbox = _cap(manifest.get("sandbox_budget_usd"), "sandbox budget", required=False)
+        month, lifetime = _usd(read.month_usd), _usd(read.lifetime_usd)
+        raw = _usd(amount_usd)
+    except (InvalidOperation, ValueError) as bad:
+        return f"budget unreadable ({bad}); fallback refused"
+    if raw < 0 or raw.is_signed():
+        return "budget unreadable (negative call estimate); fallback refused"
+    worst = raw.quantize(_MICRO, rounding=ROUND_CEILING)
+    if monthly is not None and (month >= monthly or month + worst > monthly):
+        return (
+            f"tenant budget reached (${month:.2f} committed plus up to ${worst:.4f} "
+            f"for this call, of ${monthly:.2f}/mo)"
+        )
+    if sandbox is not None and (lifetime >= sandbox or lifetime + worst > sandbox):
+        return (
+            f"sandbox lifetime cap reached (${lifetime:.2f} committed plus up to "
+            f"${worst:.4f} for this call, of ${sandbox:.2f})"
+        )
+    return None
+
+
+def _same_tenant(a: str, b: str) -> bool:
+    from uuid import UUID
+
+    try:
+        return UUID(str(a)) == UUID(str(b))
+    except ValueError:
+        return str(a) == str(b)
+
+
+def budget_read_sql() -> str:
+    """One statement, so one snapshot: the project rows, and the project's
+    committed spend (project plus tenant-unattributed ledger as a budget
+    check counts it, and live holds) this month and all time. The admission
+    and hold rules are the shared ones (``budget_holds.committed``:
+    ``admission_effective_sql``, ``admission_cost_sql``, ``held_sql``); a
+    missing table is an error, never zero."""
+    from minions.budget_holds.committed import (
+        LIVE_SQL,
+        admission_cost_sql,
+        admission_effective_sql,
+        held_sql,
+    )
+
+    return f"""
+        WITH rows AS (
+            SELECT project, manifest_json FROM tenant_projects
+            WHERE tenant_id = %(tenant)s::uuid
+              AND COALESCE(manifest_json->>'name', project) = %(project)s
+        ),
+        spend AS (
+            SELECT
+                COALESCE(SUM(round(({admission_cost_sql("c")})::numeric, 6))
+                         FILTER (WHERE c.ts >= %(month)s), 0) AS month,
+                COALESCE(SUM(round(({admission_cost_sql("c")})::numeric, 6)), 0) AS lifetime
+            FROM cost_log c
+            WHERE c.tenant_id = %(tenant)s::uuid
+              AND (c.project = %(project)s OR c.project IS NULL OR c.project = '')
+              AND {admission_effective_sql("c")}
+        ),
+        held AS (
+            SELECT COALESCE(SUM(round(({held_sql("h")})::numeric, 6)), 0) AS held
+            FROM budget_holds h
+            WHERE h.tenant_id = %(tenant)s::uuid AND h.project = %(project)s
+              AND h.{LIVE_SQL}
+        )
+        SELECT COALESCE((SELECT jsonb_agg(manifest_json) FROM rows), '[]'::jsonb),
+               spend.month + held.held, spend.lifetime + held.held,
+               COALESCE((SELECT array_agg(project) FROM rows), ARRAY[]::text[])
+        FROM spend, held
+    """
+
+
+def read_budget(tenant_id: str, project: str, *, now: datetime) -> BudgetRead:
+    """The project's budget from one database snapshot. Raises when it
+    cannot be read, including when a table it needs is missing."""
+    from minions.db.connection import connect
+
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    # tenant_projects has no RLS and minions_app may read it, so this works
+    # inside a tenant scope too.
+    with connect(snapshot=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            budget_read_sql(), {"tenant": tenant_id, "project": project, "month": month_start}
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise ValueError("no budget row")
+    raw = row[0]
+    rows = json.loads(raw) if isinstance(raw, str) else raw
+    manifests: list[dict[str, Any]] = []
+    for item in rows or []:
+        parsed = json.loads(item) if isinstance(item, str) else item
+        if not isinstance(parsed, dict):
+            raise ValueError("a project manifest is not an object")
+        manifests.append(parsed)
+    return BudgetRead(
+        manifests=manifests,
+        month_usd=_usd(row[1]),
+        lifetime_usd=_usd(row[2]),
+        keys=tuple(str(k) for k in (row[3] or [])),
+    )
+
+
+def tenant_budget_guard(step: FailoverStep, amount_usd: float) -> None:
+    """Refuse a fallback step that would take the tenant's project past a cap.
+
+    ``amount_usd`` is the step's worst case for this call. Spend is read from
+    the cost log, which records every provider, so the cap covers all
+    providers combined. Fails closed: if attribution, the project row, a cap
+    or the spend can't be read, the fallback is refused rather than risk
+    spending past the cap (``budget_refusal``).
+    """
+    from minions.cost import get_attribution
+    from minions.db.connection import active_tenant
+    from minions.runs.api import current_run
 
     attr = get_attribution()
-    tenant_id = attr.get("tenant_id") or None
+    tenant_id = attr.get("tenant_id") or ""
     project = attr.get("project") or ""
-    if not tenant_id or not project:
-        return  # founder or unattributed: the founder's own crons enforce its budget
-    try:
-        from minions.db.connection import connect
-
-        # tenant_projects has no RLS and minions_app may read it, so this works
-        # inside a tenant scope too.
-        with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT manifest_json FROM tenant_projects
-                WHERE tenant_id = %s
-                  AND COALESCE(manifest_json->>'name', project) = %s
-                """,
-                (tenant_id, project),
-            )
-            row = cur.fetchone()
-        manifest = (row[0] if row else None) or {}
-        if isinstance(manifest, str):
-            manifest = json.loads(manifest)
-        monthly = float(manifest.get("monthly_budget_usd") or 0)
-        sandbox = manifest.get("sandbox_budget_usd")
-        spent = month_to_date_cost(project, tenant_id=tenant_id)
-        lifetime = cost_by_project(tenant_id=tenant_id).get(project, 0.0)
-    except Exception as e:  # noqa: BLE001 — fail closed
-        raise FallbackBudgetError(
-            f"budget unreadable ({type(e).__name__}); fallback refused"
-        ) from e
-    if monthly and spent >= monthly:
-        raise FallbackBudgetError(f"tenant budget reached (${spent:.2f} of ${monthly:.2f}/mo)")
-    if sandbox and lifetime >= float(sandbox):
-        raise FallbackBudgetError(
-            f"sandbox lifetime cap reached (${lifetime:.2f} of ${float(sandbox):.2f})"
-        )
+    scope_tenant = active_tenant()
+    run = current_run()
+    run_tenant = run_project = None
+    if run is not None and run.run.tenant_id not in ("", "unrecorded"):
+        run_tenant, run_project = run.run.tenant_id, run.run.project
+    read: BudgetRead | None = None
+    if tenant_id and project:
+        try:
+            read = read_budget(tenant_id, project, now=datetime.now(tz=UTC))
+        except Exception as e:  # noqa: BLE001 — fail closed
+            raise FallbackBudgetError(
+                f"budget unreadable ({type(e).__name__}); fallback refused"
+            ) from e
+    refusal = budget_refusal(
+        tenant_id=tenant_id,
+        project=project,
+        scope_tenant=scope_tenant,
+        run_tenant=run_tenant,
+        run_project=run_project,
+        read=read,
+        amount_usd=amount_usd,
+        founder_tenant=(os.environ.get("MINIONS_FOUNDER_TENANT_ID") or "").strip() or None,
+        founder=bool(project) and attr.get("founder") == project,
+        run_legacy=run is not None and run.founder_legacy,
+    )
+    if refusal:
+        raise FallbackBudgetError(refusal)
 
 
 _recorded: set[tuple[str, str]] = set()

@@ -527,7 +527,12 @@ def engineer_call() -> tuple[Call, str]:
     )
 
     def _call(messages: list[dict[str, str]], incident_id: str) -> str:
-        set_attribution(project=PLATFORM_PROJECT, decision_id=incident_id, role=Role.ENGINEER.value)
+        set_attribution(
+            project=PLATFORM_PROJECT,
+            decision_id=incident_id,
+            role=Role.ENGINEER.value,
+            founder=True,
+        )
         try:
             payload: Any = messages
             return str(llm.call(payload))
