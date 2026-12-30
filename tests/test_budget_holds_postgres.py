@@ -233,3 +233,22 @@ def test_a_row_with_no_tenant_is_locked_and_matched_under_the_stored_one(
         cur.execute("SELECT tenant_id::text, payload->>'entry_id' FROM cost_log ORDER BY id")
         stored = cur.fetchall()
     assert stored == [(OTHER_T, "n1"), (T, "n2")]
+
+
+def test_a_legacy_row_whose_payload_lacks_its_tenant_replays_as_itself(
+    request: pytest.FixtureRequest,
+) -> None:
+    """Dot #796 r3: an older insert left the tenant to the column default, so
+    its payload has none. A replay is matched on the stored columns."""
+    conn = request.getfixturevalue("pg_schema")
+    conn.execute(f"ALTER TABLE cost_log ALTER COLUMN tenant_id SET DEFAULT '{T}'::uuid")
+    old = entry(2.0, tenant=None, entry_id="legacy")
+    conn.execute(
+        "INSERT INTO cost_log (ts, project, role, model, in_tokens, out_tokens, cost_usd, payload) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)",
+        (old.timestamp, old.project, old.role, old.model, 10, 10, 2.0, json.dumps(old.to_dict())),
+    )
+    cost.append_entry(entry(2.0, entry_id="legacy"))  # explicit tenant
+    cost.append_entry(entry(2.0, tenant=None, entry_id="legacy"))  # defaulted tenant
+    rows = [r for r in cost.read_log(tenant_id=T) if r.entry_id == "legacy"]
+    assert len(rows) == 1 and rows[0].lineage is None

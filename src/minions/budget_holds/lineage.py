@@ -26,7 +26,8 @@ The owner rule:
   definition.
 - The lineage is **ambiguous**, and the row has no owner, when a row names
   both a superseded and a corrected entry, ``supersedes`` on a row that is
-  not a final (or a parent that is not an estimate), ``corrects`` on a row
+  not a final, on a negative final (only a correction is signed), or on a
+  parent that is not an estimate, ``corrects`` on a row
   that is not a correction, a correction that names nothing, itself as parent, a parent that is missing,
   duplicated, in another project, or itself ambiguous, or an entry id that
   is already recorded with other content (a collision). An ambiguous row's
@@ -49,6 +50,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC
 from typing import Any
 
 from minions.budget_holds import model
@@ -77,7 +79,11 @@ class Outcome:
 def content(entry: CostEntry) -> dict[str, Any]:
     """The row's content, without the writer's stamps, its tenant in one
     spelling."""
-    d = replace(entry, tenant_id=canonical_tenant(entry.tenant_id) or None).to_dict()
+    d = replace(
+        entry,
+        tenant_id=canonical_tenant(entry.tenant_id) or None,
+        timestamp=entry.timestamp.astimezone(UTC),
+    ).to_dict()
     for k in _STAMPS:
         d.pop(k, None)
     return d
@@ -105,7 +111,8 @@ def _owner(entry: CostEntry, requested: Hold | None, parents: Sequence[CostEntry
     if entry.supersedes and entry.corrects:
         raise _AmbiguousError
     if entry.supersedes:
-        if entry.kind != "final":
+        if entry.kind != "final" or entry.cost_usd < 0:
+            # A negative final is not a signed correction (Dot, #796 r3).
             raise _AmbiguousError
         ref, parent_kind = entry.supersedes, "estimate"
     elif entry.corrects:

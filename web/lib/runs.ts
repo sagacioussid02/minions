@@ -875,7 +875,8 @@ export async function tenantLiveHolds(tid: string): Promise<LiveHolds> {
                WHERE x.tenant_id = h.tenant_id AND x.project = h.project
                  AND x.payload->>'hold_id' = h.id::text
                  AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous'
-                 AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate' AND EXISTS (
+                 AND NOT (COALESCE(x.payload->>'kind', 'final') = 'estimate'
+                   AND x.payload->>'lineage' IS DISTINCT FROM 'ambiguous' AND EXISTS (
                    SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM x.tenant_id
                      AND f.project IS NOT DISTINCT FROM x.project
                      AND f.payload->>'supersedes' = x.payload->>'entry_id'

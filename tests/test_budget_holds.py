@@ -888,3 +888,44 @@ def test_the_entry_lock_key_has_one_tenant_spelling() -> None:
     ]
     assert cost.canonical_tenant("{" + L.upper() + "}") == L
     assert cost.canonical_tenant(None) == cost.canonical_tenant("  ") == ""
+
+
+# ---- #796 r3 (Dot): replacements never hide a duplicate; a negative final is no correction ----
+
+
+def test_a_verified_replacement_never_hides_a_later_colliding_estimate(backend: _Backend) -> None:
+    _plain(backend, entry(4.0, entry_id="e", kind="estimate"))
+    _plain(backend, entry(0.0, entry_id="f", supersedes="e"))
+    _plain(backend, entry(9.0, entry_id="e", kind="estimate"))  # same id, other content
+    assert _committed(backend) == pytest.approx(9.0)
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 10.0)
+
+
+def test_a_replacement_after_a_collision_names_no_single_parent(backend: _Backend) -> None:
+    _plain(backend, entry(4.0, entry_id="e", kind="estimate"))
+    _plain(backend, entry(9.0, entry_id="e", kind="estimate"))
+    _plain(backend, entry(0.0, entry_id="f", supersedes="e"))
+    f = next(r for r in _rows(backend) if r.entry_id == "f")
+    assert f.lineage == "ambiguous"
+    assert _committed(backend) == pytest.approx(13.0)
+
+
+def test_an_ordinary_zero_final_still_replaces_its_estimate(backend: _Backend) -> None:
+    _plain(backend, entry(4.0, entry_id="e", kind="estimate"))
+    _plain(backend, entry(0.0, entry_id="f", supersedes="e"))
+    assert _committed(backend) == pytest.approx(0.0) == pytest.approx(_report(backend))
+
+
+def test_a_negative_final_is_not_a_correction(backend: _Backend) -> None:
+    _plain(backend, entry(9.0, entry_id="big"))
+    _plain(backend, entry(1.0, entry_id="e", kind="estimate"))
+    _plain(backend, entry(-9.0, entry_id="neg", supersedes="e"))
+    neg = next(r for r in _rows(backend) if r.entry_id == "neg")
+    assert neg.lineage == "ambiguous"
+    assert _committed(backend) == pytest.approx(10.0)
+    with pytest.raises(BudgetExhaustedError):
+        reserve(backend, 1.0)
+    # The same amount as a referenced, signed correction is trusted.
+    _plain(backend, entry(-9.0, entry_id="cor", kind="correction", corrects="big"))
+    assert _committed(backend) == pytest.approx(1.0)

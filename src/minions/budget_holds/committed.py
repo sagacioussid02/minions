@@ -76,7 +76,7 @@ def owns(hold: Hold, e: CostEntry) -> bool:
 def admission_entries(entries: Iterable[CostEntry]) -> list[CostEntry]:
     """The rows a budget check counts: all of them, except an estimate that a
     verified final of its own tenant and project supersedes."""
-    from minions.budget_holds.lineage import VERIFIED
+    from minions.budget_holds.lineage import AMBIGUOUS, VERIFIED
 
     rows = list(entries)
     replaced = {
@@ -84,12 +84,15 @@ def admission_entries(entries: Iterable[CostEntry]) -> list[CostEntry]:
         for e in rows
         if e.kind == "final" and e.supersedes and e.lineage == VERIFIED
     }
+    # An ambiguous estimate (a colliding duplicate of a replaced one, say)
+    # is never taken out by its namesake's replacement (Dot, #796 r3).
     return [
         e
         for e in rows
         if not (
             e.kind == "estimate"
             and e.entry_id is not None
+            and e.lineage != AMBIGUOUS
             and (canonical_tenant(e.tenant_id), e.project, e.entry_id) in replaced
         )
     ]
@@ -202,7 +205,8 @@ def admission_effective_sql(alias: str = "c") -> str:
     ``alias`` counts toward a budget check."""
     a = alias
     return (
-        f"NOT (COALESCE({a}.payload->>'kind', 'final') = 'estimate' AND EXISTS ("
+        f"NOT (COALESCE({a}.payload->>'kind', 'final') = 'estimate' "
+        f"AND {a}.payload->>'lineage' IS DISTINCT FROM 'ambiguous' AND EXISTS ("
         f"SELECT 1 FROM cost_log f WHERE f.tenant_id IS NOT DISTINCT FROM {a}.tenant_id "
         f"AND f.project IS NOT DISTINCT FROM {a}.project "
         f"AND f.payload->>'supersedes' = {a}.payload->>'entry_id' "

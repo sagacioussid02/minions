@@ -420,14 +420,40 @@ def pg_insert(
     ref = lineage.parent_ref(entry)
 
     def recorded(eid: str | None) -> list[CostEntry]:
+        """The rows stored under ``eid`` in the tenant, read from the
+        authoritative columns, with the payload for what only it holds
+        (kind, references, stamps): a legacy row's payload can lack the
+        tenant the column defaulted to (Dot, #796 r3)."""
         if not eid:
             return []
         cur.execute(
-            "SELECT payload FROM cost_log WHERE tenant_id IS NOT DISTINCT FROM %s::uuid "
+            "SELECT payload, tenant_id::text, project, ts, cost_usd, model, role, "
+            "decision_id, in_tokens, out_tokens, run_id::text FROM cost_log "
+            "WHERE tenant_id IS NOT DISTINCT FROM %s::uuid "
             "AND payload->>'entry_id' = %s ORDER BY id",
             (entry.tenant_id, eid),
         )
-        return [entry_from_dict(r[0]) for r in cur.fetchall() if isinstance(r[0], dict)]
+        out: list[CostEntry] = []
+        for r in cur.fetchall():
+            if not isinstance(r[0], dict):
+                continue
+            base = entry_from_dict({"timestamp": r[3].isoformat(), **r[0]})
+            out.append(
+                replace(
+                    base,
+                    tenant_id=canonical_tenant(r[1]) or None,
+                    project=r[2] or "",
+                    timestamp=r[3],
+                    cost_usd=float(r[4]),
+                    model=r[5] or "",
+                    role=r[6] or "",
+                    decision_id=r[7] or "",
+                    input_tokens=int(r[8] or 0),
+                    output_tokens=int(r[9] or 0),
+                    run_id=r[10] or None,
+                )
+            )
+        return out
 
     out = lineage.resolve(
         entry,
