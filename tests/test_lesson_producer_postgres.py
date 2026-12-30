@@ -28,13 +28,16 @@ from tests.test_lesson_producer import NOW
 from tests.test_lesson_producer import SECOND as _SECOND
 from tests.test_lesson_store import CANDIDATE, OTHER_T, T, retro
 
-# The live retro builder writes canonical seats ("engineer"); 0074's binding
-# guard compares the stored seat as written, so the native fixture does too.
-SECOND = _SECOND.model_copy(update={"seat": "engineer"})
+# #815 x #828: the second candidate keeps its role-cased seat ("Engineer")
+# exactly as the JSON producer test has it; migration 0076's guard compares
+# candidate seats in canonical form, so native and JSON produce the same lesson
+# under the same canonical source id.
+SECOND = _SECOND
 PG = os.getenv("MINIONS_TEST_DATABASE_URL")
 FOUNDER = "22042ccc-806e-4a95-97d8-cc3339d23023"
 MIGRATIONS = [
-    next(Path("src/minions/db/migrations").glob(f"{n}_*.sql")) for n in ("0069", "0071", "0074")
+    next(Path("src/minions/db/migrations").glob(f"{n}_*.sql"))
+    for n in ("0069", "0071", "0074", "0076")
 ]
 pytestmark = pytest.mark.skipif(not PG, reason="requires disposable MINIONS_TEST_DATABASE_URL")
 

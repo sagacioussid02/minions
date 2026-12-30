@@ -107,9 +107,16 @@ def retro_source_id(retro_id: str, seat: str, cause: str) -> str:
 
 
 def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
-    """``(retro id, seat, cause)``; anything else is refused."""
-    # #815 r4 (Dot): the exact canonical spelling only; surrounding
-    # whitespace is another spelling, so another identity.
+    """``(retro id, seat, cause)``; anything else is refused.
+
+    Only the exact canonical spelling parses (#815 r4): surrounding
+    whitespace or a seat kept in the role's own casing (``Engineer``) is
+    another spelling, so another identity, and is refused. A capitalized
+    role is still supported where it is data, not identity (#818/#828): a
+    retro candidate recorded as ``Engineer`` binds under the canonical seat
+    (``bind_from_retro`` and ``candidate_revision`` normalize the
+    candidate's seat, and migration 0076's guard compares it in canonical
+    form), provided the lesson's own source id is the canonical one."""
     head, sep, item = source_id.partition("#")
     seat, sep2, cause = item.partition(":")
     if not sep or not sep2 or not seat or not _CAUSE.fullmatch(cause):

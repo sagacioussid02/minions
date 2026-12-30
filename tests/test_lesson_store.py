@@ -22,6 +22,7 @@ from minions.lessons.provenance import (
     closes_from,
     decays_trusted,
     lesson_uuid,
+    parse_retro_source_id,
     retro_source_id,
     verify_binding,
 )
@@ -338,6 +339,87 @@ def test_close_pin_comes_from_the_decision() -> None:
     d.structured_plan = SimpleNamespace(knowledge=stamp)
     d.__pydantic_extra__ = {}
     assert close_pin(d) is None
+
+
+# ---- role casing (#818) ---------------------------------------------------------
+
+CAPITAL_CANDIDATE = LessonCandidate(
+    seat="Engineer", cause="preflight:test", text="Preflight failed at step test.",
+    count=2, receipt_ids=["r-2", "r-1"],
+)  # fmt: skip
+
+
+def capital_lesson(r: Retro, **kw: object) -> AgentLearningRecord:
+    """A lesson whose record keeps the role's own casing, taken from a retro
+    candidate recorded as ``Engineer``. Its source id is the canonical one,
+    as the producer writes it (#815 strict identity)."""
+    base: dict[str, object] = {"role": "Engineer"}
+    base.update(kw)
+    return lesson(r, **base)
+
+
+ALIAS = "#Engineer:preflight:test"  # the role-cased spelling of the source id
+
+
+def test_capitalized_role_binds_under_the_canonical_seat() -> None:
+    r = retro(lessons=[CAPITAL_CANDIDATE])
+    canonical = retro_source_id(r.id, "Engineer", "preflight:test")
+    assert canonical == retro_source_id(r.id, "engineer", "preflight:test")
+    assert parse_retro_source_id(canonical) == (r.id, "engineer", "preflight:test")
+    rec = capital_lesson(r)
+    tb = bind_from_retro(rec, r, bound_at=BOUND)
+    assert tb.binding.seat == "engineer"
+    assert tb.source_item == "engineer:preflight:test"
+    # The same candidate with the role in lowercase on the record is the
+    # same binding and revision: the candidate's casing is data, not identity.
+    canon = bind_from_retro(lesson(r), r, bound_at=BOUND)
+    assert canon.binding.seat == tb.binding.seat
+    assert canon.source_item == tb.source_item
+    assert canon.source_revision == tb.source_revision
+    assert verify_binding(rec, tb, r) == tb.scope
+
+
+def test_role_cased_source_id_is_refused_not_aliased() -> None:
+    # #815 x #828: the role-cased spelling of the source id is another
+    # identity, refused at parse and at bind, with its own id or with the
+    # canonical lesson's id.
+    r = retro(lessons=[CAPITAL_CANDIDATE])
+    alias = f"{r.id}{ALIAS}"
+    with pytest.raises(UntrustedSourceError):
+        parse_retro_source_id(alias)
+    canonical_id = lesson_uuid(retro_source_id(r.id, "engineer", "preflight:test"))
+    for rec in (
+        capital_lesson(r, source_id=alias),
+        capital_lesson(r, source_id=alias, id=canonical_id),
+    ):
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            bind_from_retro(rec, r, bound_at=BOUND)
+
+
+def test_json_capitalized_role_round_trips(tmp_path: Path) -> None:
+    retros = RetroStore(tmp_path / "retros.json")
+    r = retros.write(retro(lessons=[CAPITAL_CANDIDATE]))
+    s = LessonStore(tmp_path / "lessons.json", retros)
+    rec = capital_lesson(r)
+    with tenant_scope(T):
+        tb, res = s.bind(rec, bound_at=BOUND)
+        assert res == "written" and tb.binding.seat == "engineer"
+        again, res = s.bind(rec, bound_at=BOUND + timedelta(hours=1))
+        assert res == "duplicate" and again == tb
+        assert s.binding(T, str(rec.id)) == tb
+        # A lookup whose record spells the role in another casing finds it.
+        shouting = rec.model_copy(update={"role": "ENGINEER"})
+        assert s.scope_of(shouting, tenant_id=T) == tb.scope
+        scope = s.scope_of(rec, tenant_id=T)
+        presented = ev(scope, "presented", 10)
+        got, res = s.append(presented)
+        assert res == "written" and got == presented
+        assert s.events(scope) == [presented]
+        # The role-cased alias of the same candidate never binds.
+        alias = capital_lesson(r, source_id=f"{r.id}{ALIAS}")
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            s.bind(alias, bound_at=BOUND)
+        assert s.binding(T, str(alias.id)) is None
 
 
 # ---- JSON store ----------------------------------------------------------------
