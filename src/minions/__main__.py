@@ -3164,11 +3164,15 @@ def worker(
             m = mine.get((tenant, d.project))
             if m is None:
                 return None
+            # #808 (Dot r1): supersession reads the project's canonical
+            # identity and the cohort, never the repo, so it is decided
+            # before (and independently of) the repo read below.
+            knowledge_on = _knowledge_on(m)
             gh = _open_github_client(m, required=False)
             try:
                 profile = build_profile(m, github_client=gh)
             except Exception:  # noqa: BLE001 - unreadable is unknown, never a withdrawal
-                return None
+                return ProposalContext(profile=None, knowledge_on=knowledge_on)
             return ProposalContext(
                 profile=profile,
                 ref_lookup=_ref_lookup(gh),
@@ -3176,7 +3180,21 @@ def worker(
                     sprints=sprint_facts(store, m, runs),  # type: ignore[arg-type]
                     read_file=_file_lookup(gh, m.source.default_branch),
                 ),
+                knowledge_on=knowledge_on,
             )
+
+        def _knowledge_on(m: Any) -> bool:
+            """#808: knowledge is on for this project now; unknown is off."""
+            from minions.intelligence.cohort import enabled as cohort_enabled
+            from minions.intelligence.live import resolve_ref
+
+            try:
+                ref, _why = resolve_ref(m)
+                if ref is None:
+                    return False
+                return cohort_enabled(str(ref.tenant_id), str(ref.project_id))[0]
+            except Exception:  # noqa: BLE001 - unknown is never a withdrawal
+                return False
 
         def record(event: str, d: Decision, extra: dict[str, object]) -> None:
             append_activity(
