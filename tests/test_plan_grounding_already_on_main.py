@@ -22,7 +22,7 @@ ON_MAIN = {
     "src/ledger.ts": "export function netBalances() {}\n",
     "README.md": "# ts-tally\nRun npm test.\n",
 }
-ALREADY = "its deliverable is already on the default branch"
+ALREADY = "it says it adds what"
 
 
 def _facts(files: dict[str, str] | None = None) -> PlanFacts:
@@ -45,26 +45,64 @@ def _already(item: PlanItem, facts: PlanFacts | None) -> list[str]:
     return [
         v.reason
         for v in grounding_violations(_plan(item), _profile(), None, facts)
-        if v.reason.startswith(ALREADY)
+        if v.reason.startswith(ALREADY) and v.advisory
     ]
 
 
 def test_ts_tally_sprint_3_format_money_is_already_on_main() -> None:
     assert _already(_item(), _facts()) == [
-        f"{ALREADY}: src/formatMoney.ts already exports formatMoney"
+        f"{ALREADY} src/formatMoney.ts may already declare (exports formatMoney): make it "
+        "a change to the existing code, or pin a check that fails on the default branch today"
     ]
 
 
-def test_at_mint_drop_ungrounded_drops_it() -> None:
+def test_807_r2_it_is_advice_for_the_retry_never_a_drop() -> None:
     plan = _plan(_item(), PlanItem(title="Add a changelog", files=["CHANGELOG.md"]))
     violations = [
         v
         for v in grounding_violations(plan, _profile(), None, _facts())
         if v.reason.startswith(ALREADY)
     ]
+    assert violations and all(v.advisory for v in violations)
     kept, dropped = drop_ungrounded(plan, violations)
-    assert [i.title for i in kept.features] == ["Add a changelog"]
-    assert len(dropped) == 1 and ALREADY in dropped[0]
+    assert [i.title for i in kept.features] == [_item().title, "Add a changelog"]
+    assert dropped == []
+
+
+def test_807_r2_a_placeholder_is_not_the_feature() -> None:
+    # Dot r2: formatMoney exists but returns ''. The order's acceptance is
+    # behavior; the declaration proves only that a name exists. The Manager
+    # hears it in the retry; the item is never dropped for it.
+    item = _item(acceptance_criteria="formatMoney(-125) returns -$1.25")
+    plan = _plan(item)
+    vs = grounding_violations(plan, _profile(), None, _facts())
+    kept, dropped = drop_ungrounded(plan, vs)
+    assert [i.title for i in kept.features] == [item.title] and dropped == []
+
+
+def test_807_r2_a_comment_or_a_re_export_is_not_an_export() -> None:
+    commented = {"src/formatMoney.ts": "// export function formatMoney() {}\nexport const X = 1\n"}
+    assert _already(_item(checks=[]), _facts(commented)) == []
+    block = {"src/formatMoney.ts": "/* export function formatMoney() {} */\n"}
+    assert _already(_item(checks=[]), _facts(block)) == []
+    reexport = {"src/formatMoney.ts": "export { formatMoney } from './missing'\n"}
+    assert _already(_item(checks=[]), _facts(reexport)) == []
+    py = {"tally/money.py": "# def format_money(cents): ...\n"}
+    item = _item(files=["tally/money.py"], adds_symbols=["format_money"], checks=[])
+    assert _already(item, _facts(py)) == []
+
+
+def test_807_r2_advice_never_withdraws_a_proposal() -> None:
+    from minions.models.decision import Decision, DecisionType
+    from minions.scheduled.proposal_lifecycle import ProposalContext, revalidation_reasons
+
+    d = Decision(
+        project="ts-tally", type=DecisionType.FEATURE, summary="Sprint 3 proposal",
+        rationale="r", diff_or_plan="plan", proposer_role="manager",
+        proposer_agent_id="manager@ts-tally", proposer_display_name="m", sprint_number=3,
+        structured_plan=_plan(_item()),
+    )  # fmt: skip
+    assert revalidation_reasons(d, ProposalContext(profile=_profile(), facts=_facts())) == []
 
 
 def test_dot_r1_a_fix_to_an_existing_function_is_never_dropped() -> None:

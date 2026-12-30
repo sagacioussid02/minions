@@ -416,9 +416,13 @@ def attempt_replan(
         _record_attempt(task, outcome="failed", reason=reason, save_task=save_task, now=now)
         return ReplanOutcome(status="failed", reason=reason, **base)  # type: ignore[arg-type]
 
-    violations = grounding_violations(
-        replacement_plan(task, item), profile, ref_lookup, facts, symbol_lookup
-    )
+    violations = [
+        v
+        for v in grounding_violations(
+            replacement_plan(task, item), profile, ref_lookup, facts, symbol_lookup
+        )
+        if not v.advisory  # #807 r2: advice never fails a replan
+    ]
     if violations:
         reason = "the narrowed replacement did not pass the plan-time gates: " + "; ".join(
             str(v) for v in violations

@@ -136,6 +136,10 @@ class Violation:
     index: int
     title: str
     reason: str
+    # #807 r2 (Dot): an advisory finding goes into the one corrective retry
+    # (the Manager can switch create to modify, or pin real evidence), but
+    # never drops an item, withdraws a proposal or fails a replan by itself.
+    advisory: bool = False
 
     def __str__(self) -> str:
         return f'item "{self.title}": {self.reason}'
@@ -730,6 +734,19 @@ def _exported_by(path: str, text: str) -> set[str] | None:
     return None
 
 
+# #807 r2 (Dot): a commented-out declaration is not an export, and a
+# re-export (`export { x } from "./y"`, `export * from`) is not resolved here.
+_REEXPORT = re.compile(r"^\s*export\s+(?:\*|\{[^}]*\}|type\s+\{[^}]*\})\s+from\b", re.MULTILINE)
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_LINE_COMMENT = re.compile(r"(?m)^\s*(?://|#).*$")
+
+
+def _strip_comments(path: str, text: str) -> str:
+    if not path.endswith(".py"):
+        text = _BLOCK_COMMENT.sub("", text)
+    return _LINE_COMMENT.sub("", text)
+
+
 def _already_on_main_reasons(item: PlanItem, facts: PlanFacts | None) -> list[str]:
     if facts is None or not item.files or not item.adds_symbols or item.subtasks:
         return []
@@ -741,7 +758,9 @@ def _already_on_main_reasons(item: PlanItem, facts: PlanFacts | None) -> list[st
         texts[path] = text
     exported: set[str] = set()
     for path, text in texts.items():
-        names = _exported_by(path, text)
+        if _REEXPORT.search(text):
+            return []  # a re-export's target is unresolved here: unknown
+        names = _exported_by(path, _strip_comments(path, text))
         if names is not None:
             exported |= names
     for name in item.adds_symbols:
@@ -763,8 +782,9 @@ def _already_on_main_reasons(item: PlanItem, facts: PlanFacts | None) -> list[st
             proof.append(f"{check.arg} contains {check.text!r}")
     files = ", ".join(item.files[:3]) + (" …" if len(item.files) > 3 else "")
     return [
-        f"its deliverable is already on the default branch: {files} already "
-        f"{'; '.join(dict.fromkeys(proof))}"
+        f"it says it adds what {files} may already declare ("
+        f"{'; '.join(dict.fromkeys(proof))}): make it a change to the existing code, "
+        "or pin a check that fails on the default branch today"
     ]
 
 
@@ -792,7 +812,7 @@ def grounding_violations(
             for reason in _scope_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
             for reason in _already_on_main_reasons(item, facts):
-                out.append(Violation(section, i, item.title, reason))
+                out.append(Violation(section, i, item.title, reason, advisory=True))
     return out
 
 
@@ -854,6 +874,8 @@ def drop_ungrounded(
     """The plan without the violating items, and a line per dropped item."""
     bad: dict[tuple[str, int], list[str]] = {}
     for v in violations:
+        if v.advisory:
+            continue  # #807 r2: advice for the retry, never a drop
         bad.setdefault((v.section, v.index), []).append(v.reason)
     if not bad:
         return plan, []
