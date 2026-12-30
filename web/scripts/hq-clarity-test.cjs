@@ -149,7 +149,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     // PR 5 task 1: sync evidence rides along — confirmed by the sync
     // stamp, stale against the freshness bound, no GitHub review/check
     // state captured on this row.
-    syncError: null, lastSyncedAt: "2026-12-10T12:05:00Z", syncConfirmed: true, syncStale: true,
+    syncError: null, lastSyncedAt: "2026-12-10T12:05:00Z", syncConfirmed: true, syncStale: true, freshReviewEvidence: false,
     githubReview: null, githubChecks: null,
     // #534: an engineer PR is an implementation PR with no owner-approval fact.
     kind: "implementation", approvalState: null, decisionId: null,
