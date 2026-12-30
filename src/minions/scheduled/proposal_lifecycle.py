@@ -64,6 +64,7 @@ def revalidation_reasons(d: Decision, ctx: ProposalContext) -> list[str]:
     reasons = [
         f'"{v.title}": {v.reason}'
         for v in grounding_violations(plan, ctx.profile, ctx.ref_lookup, ctx.facts)
+        if not v.advisory  # #807 r2: advice never withdraws a proposal
     ]
     reasons.extend(premise_violations(plan, ctx.facts))
     return reasons
