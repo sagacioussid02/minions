@@ -180,17 +180,24 @@ test("only a live run record makes an agent look busy", () => {
   assert.doesNotMatch(lineFor({ last_event: "crew_started", in_flight: true }), /Working/);
 });
 
-test("the strip starts with this workspace's crew; idle shared agents wait behind the toggle", () => {
-  const { crew, others } = lively.splitPresence(
-    lively.presenceStrip([
-      agent({ id: "mine", status: "available" }),
-      agent({ id: "shared-idle", project: null, status: "available" }),
-      agent({ id: "shared-busy", project: null, status: "running" }),
-      agent({ id: "never", status: "available", last_event_at: null, last_event: null }),
-    ]),
-  );
-  assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine"]);
-  assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
+test("the strip starts with the crew that has recorded work; the never-active wait behind the toggle (#791)", () => {
+  // One definition everywhere: a person is crew when any of their rows
+  // has recorded work — an idle shared agent WITH a past event is crew
+  // (the Roster counts that row active), not an "other". Only the
+  // never-active wait behind the toggle.
+  const rows = [
+    agent({ id: "mine", display_name: "Mine", status: "available" }),
+    agent({ id: "shared-idle", display_name: "Idle Shared", project: null, status: "available" }),
+    agent({ id: "shared-busy", display_name: "Busy Shared", project: null, status: "running" }),
+    agent({ id: "never", display_name: "Never", status: "available", last_event_at: null, last_event: null, recent_events: [] }),
+  ];
+  const { crew, others } = lively.splitCrewByRecordedWork(lively.presenceStrip(rows), rows);
+  assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine", "shared-idle"]);
+  assert.deepEqual(others.map((e) => e.agentId), ["never"]);
+  const counts = lively.crewCounts(rows);
+  assert.equal(counts.total, 4);
+  assert.equal(counts.acted, 3);
+  assert.equal(counts.dormant, 1);
 });
 
 test("crew strip groups by person: one card per person across projects (#520)", () => {
@@ -274,22 +281,29 @@ test("person grouping never merges distinct people (#520)", () => {
   assert.ok(grouped.every((e) => e.alsoCount === 0));
 });
 
-test("crew counts count people after grouping (#520)", () => {
-  const { crew, others } = lively.splitPresence(
-    lively.groupPresenceByPerson(
-      lively.presenceStrip([
-        agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", detail: "PR #79" }),
-        agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x" }),
-        agent({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", status: "available" }),
-        agent({ id: "legal@shared", display_name: "Lex", role: "legal", project: null, status: "available", last_event_at: null, last_event: null }),
-      ]),
-    ),
-  );
-  // 4 seat instances, 3 people total: 2 in crew (Vera counted once)
-  // + 1 idle shared person behind the toggle — the strip's
-  // "Show all N crew" and "+N" read these lengths.
+test("crew counts are directory counts after grouping (#520 + #791)", () => {
+  const rows = [
+    agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", detail: "PR #79" }),
+    agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x" }),
+    agent({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", status: "available" }),
+    agent({ id: "legal@shared", display_name: "Lex", role: "legal", project: null, status: "available", last_event_at: null, last_event: null, recent_events: [] }),
+  ];
+  const entries = lively.groupPresenceByPerson(lively.presenceStrip(rows));
+  const { crew, others } = lively.splitCrewByRecordedWork(entries, rows);
+  // 4 directory rows, 3 people: 2 people in crew (Vera counted once)
+  // + 1 never-active person behind the toggle.
   assert.equal(crew.length, 2);
   assert.equal(others.length, 1);
+  // The numbers the strip's buttons print are crewCounts over the rows —
+  // the same totals the Roster and the bench render (#791): Vera's two
+  // acted rows count twice in the directory even though she is one chip,
+  // and the dormant count is exactly the rows behind the toggle.
+  const counts = lively.crewCounts(rows);
+  assert.equal(counts.total, 4);
+  assert.equal(counts.acted, 3);
+  assert.equal(counts.dormant, 1);
+  const membersBehindToggle = others.reduce((n, e) => n + 1 + e.alsoCount, 0);
+  assert.equal(membersBehindToggle, counts.dormant);
 });
 
 test("roster split: never-active seats are dormant, anyone with a record is active (Phase 3)", () => {

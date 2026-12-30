@@ -1,0 +1,145 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// #791: HQ showed three different crew totals for one tenant — the Home
+// strip counted people after person-grouping (with its own "crew"
+// rule), the Roster counted directory rows, and the Floor / Replay
+// bench counted seats. One definition now: the directory rows are the
+// population, acted = recorded work (agentHasActivity), and every
+// surface renders crewCounts / that predicate. This test pins the three
+// surfaces to the same numbers on one fixture tenant, and pins the
+// component wiring so no surface grows a private recount again.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+function load(file, imports = {}) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+
+const sentry = load("lib/sentry.ts");
+const schemas = load("lib/schemas.ts");
+const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+const lively = load("lib/lively-home.ts", {
+  "./failure-events": load("lib/failure-events.ts"),
+  "./sentry": sentry,
+  "./schemas": schemas,
+  "./decisions-inbox": decisionsInbox,
+});
+const rosterCapacity = load("lib/roster-capacity.ts");
+
+const AT = "2026-12-29T16:00:00.000Z";
+const row = (over) => ({
+  id: "agent@x",
+  display_name: "Agent",
+  role: "engineer",
+  project: "a",
+  seats: 1,
+  status: "available",
+  in_flight: false,
+  live_run: null,
+  errored: false,
+  last_event_at: null,
+  last_event: null,
+  recent_events: [],
+  ...over,
+});
+
+// One fixture tenant exercising every divergence the sweep found:
+// a person with rows in two projects (one acted, one dormant), an idle
+// shared-bench member WITH recorded work (the old strip filed them
+// under "others" while the Roster counted the row active), a
+// never-active placeholder, and a multi-seat row (seats are not people).
+const TENANT = [
+  row({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", last_event_at: AT, last_event: "pr_opened" }),
+  row({ id: "engineer@b", display_name: "Vera", project: "b" }),
+  row({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", last_event_at: AT, last_event: "scrum_created" }),
+  row({ id: "legal@shared", display_name: "Lex", role: "legal", project: null }),
+  row({ id: "engineer@shared", display_name: "Pat", project: null, seats: 3 }),
+  row({ id: "qa_engineer@shared", display_name: "Quinn", role: "qa_engineer", project: null, last_event_at: AT, last_event: "crew_checkin" }),
+];
+
+test("the one crew count: directory rows, acted = recorded work", () => {
+  const counts = lively.crewCounts(TENANT);
+  assert.equal(counts.total, 6); // rows — Pat's 3 seats are one member
+  assert.equal(counts.acted, 3); // Vera@a, Noor, Quinn
+  assert.equal(counts.dormant, 3); // Vera@b, Lex, Pat
+});
+
+test("the Roster split is the same count", () => {
+  const { active, dormant } = lively.splitRoster(TENANT);
+  const counts = lively.crewCounts(TENANT);
+  assert.equal(active.length, counts.acted);
+  assert.equal(dormant.length, counts.dormant);
+  assert.equal(active.length + dormant.length, counts.total);
+});
+
+test("the bench buckets sum to the same count", () => {
+  const capacity = rosterCapacity.buildRosterCapacity(TENANT, lively.agentHasActivity);
+  const counts = lively.crewCounts(TENANT);
+  assert.equal(
+    capacity.reduce((n, b) => n + b.total, 0),
+    counts.total,
+    "bucket totals must sum to the directory count, not the seat count",
+  );
+  assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), counts.acted);
+  assert.equal(capacity.reduce((n, b) => n + b.available, 0), counts.dormant);
+  // The seat trap, pinned: the fixture holds 8 seats but 6 members.
+  assert.equal(rosterCapacity.countSeats(TENANT), 8);
+});
+
+test("the Home strip split files people by the same definition", () => {
+  const entries = lively.groupPresenceByPerson(lively.presenceStrip(TENANT));
+  const { crew, others } = lively.splitCrewByRecordedWork(entries, TENANT);
+  // People, folded: Vera is one chip even though only one of her rows
+  // acted; Quinn — idle, shared, but with recorded work — is crew, the
+  // case the old split disagreed with the Roster about.
+  // Joined strings: the entries are built inside the vm realm, so
+  // deepEqual would trip on the foreign Array prototype.
+  assert.equal(crew.map((e) => e.name).sort().join(","), "Noor,Quinn,Vera");
+  assert.equal(others.map((e) => e.name).sort().join(","), "Lex,Pat");
+  // Every directory member is represented exactly once across the
+  // chips (each folded instance rides as alsoCount), so the directory
+  // total the buttons print is the members the chips stand for.
+  const represented = entries.reduce((n, e) => n + 1 + e.alsoCount, 0);
+  assert.equal(represented, lively.crewCounts(TENANT).total);
+});
+
+test("the surfaces render the shared computation, not a private recount", () => {
+  const strip = fs.readFileSync(
+    path.join(__dirname, "../components/home/PresenceStrip.tsx"),
+    "utf8",
+  );
+  assert.ok(strip.includes("crewCounts(agents)"), "strip counts come from crewCounts");
+  assert.ok(strip.includes("splitCrewByRecordedWork(entries, agents)"));
+  assert.ok(strip.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
+  assert.ok(strip.includes("`Show everyone (+${counts.dormant})`"));
+  assert.ok(!strip.includes("splitPresence"), "the old strip split is gone");
+
+  const roster = fs.readFileSync(
+    path.join(__dirname, "../components/roster/RosterGrid.tsx"),
+    "utf8",
+  );
+  assert.ok(roster.includes("crewCounts(data)"), "roster total comes from crewCounts");
+  assert.ok(roster.includes("crewCounts(filtered)"), "roster dormant comes from crewCounts");
+  assert.ok(!roster.includes("of {data.length}"), "no raw row-length headline");
+
+  const floor = fs.readFileSync(
+    path.join(__dirname, "../components/floor/Floor.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    floor.includes("buildRosterCapacity(agents, agentHasActivity)"),
+    "bench capacity uses the shared recorded-work predicate",
+  );
+});

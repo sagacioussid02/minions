@@ -59,6 +59,7 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
     "@/lib/project-color": { registerProjects: () => {} },
     "@/lib/recency": {},
     "@/lib/pools": { computePoolCapacity: () => [] },
+    "@/lib/lively-home": { agentHasActivity: () => false },
     "@/lib/roster-capacity": { buildRosterCapacity: () => [] },
     "@/lib/vocabulary": {},
     "@/components/agents/WorkList": {},

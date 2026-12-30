@@ -88,7 +88,7 @@ test("the strip wires the window: collapsed default, toggle only on overflow", (
   // The control renders only when the window overflows, in the site's
   // voice, and mirrors its state to aria-expanded.
   assert.ok(stripSource.includes("win.overflows &&"));
-  assert.ok(stripSource.includes("`Show all ${shown.length} crew`"));
+  assert.ok(stripSource.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
   assert.ok(stripSource.includes('"Show less"'));
   assert.ok(stripSource.includes("aria-expanded={expanded}"));
   // Chips keep their identity and destination: same roster link per agent.
