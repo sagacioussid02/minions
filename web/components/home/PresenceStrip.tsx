@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { Avatar } from "@/components/Avatar";
 import {
+  applyPresenceOverlay,
   crewCounts,
   crewStripWindow,
   groupPresenceByPerson,
@@ -78,13 +79,10 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
     refetchInterval: 30_000,
   });
   const presence = usePresenceFeed(true);
-  const agents = useMemo(() => {
-    if (presence.byId.size === 0) return data.agents;
-    return data.agents.map((agent) => {
-      const patch = presence.byId.get(agent.id);
-      return patch ? { ...agent, ...patch } : agent;
-    });
-  }, [data.agents, presence.byId]);
+  const agents = useMemo(
+    () => applyPresenceOverlay(data.agents, presence.byId),
+    [data.agents, presence.byId],
+  );
   // One chip per person, not per seat instance (#520): presenceStrip is
   // per (project, role), so the same named person serving two projects
   // would render as two chips with their state split across them.

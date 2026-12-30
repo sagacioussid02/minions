@@ -180,6 +180,44 @@ test("only a live run record makes an agent look busy", () => {
   assert.doesNotMatch(lineFor({ last_event: "crew_started", in_flight: true }), /Working/);
 });
 
+test("presence overlay: the live patch wins over the polled rows (#797 r3)", () => {
+  const run = {
+    run_id: "r1",
+    crew: "engineer",
+    project: "p",
+    decision_id: null,
+    decision_summary: "Implement feature",
+    started_at: "2026-12-14T17:30:00.000Z",
+  };
+  const polled = [
+    agent({ id: "eng@p", status: "available", in_flight: false, live_run: null, recent_events: [] }),
+    agent({ id: "done@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+    agent({ id: "busy@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+  ];
+  const patches = new Map([
+    // First assignment arrives by SSE before the next poll: the
+    // overlaid row is assigned/in-flight, so counts and splits derived
+    // from it (Roster, Floor, strip) agree with the strip's dot.
+    ["eng@p", { status: "assigned", detail: "Task waiting", in_flight: true }],
+    // Completion arrives by SSE: not in flight, resting status — the
+    // polled live_run is stale and must be cleared, or the card says
+    // "available · working on: Implement feature".
+    ["done@p", { status: "available", detail: null, in_flight: false }],
+    // A still-running patch keeps its live_run record.
+    ["busy@p", { status: "running", detail: null, in_flight: true }],
+  ]);
+  const live = lively.applyPresenceOverlay(polled, patches);
+  assert.equal(live[0].status, "assigned");
+  assert.equal(live[0].in_flight, true);
+  assert.equal(lively.agentHasActivity(live[0]), true);
+  assert.equal(live[1].status, "available");
+  assert.equal(live[1].in_flight, false);
+  assert.equal(live[1].live_run, null);
+  assert.equal(live[2].live_run.decision_summary, "Implement feature");
+  // No patches: the polled rows pass through untouched.
+  assert.equal(lively.applyPresenceOverlay(polled, new Map()), polled);
+});
+
 test("the strip starts with the crew that has recorded work; the never-active wait behind the toggle (#791)", () => {
   // One definition everywhere: a person is crew when any of their rows
   // has recorded work — an idle shared agent WITH a past event is crew

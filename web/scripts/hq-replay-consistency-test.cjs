@@ -59,7 +59,13 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
     "@/lib/project-color": { registerProjects: () => {} },
     "@/lib/recency": {},
     "@/lib/pools": { computePoolCapacity: () => [] },
-    "@/lib/lively-home": { crewCounts: () => ({ total: 0, acted: 0, dormant: 0 }) },
+    "@/lib/lively-home": {
+      crewCounts: () => ({ total: 0, acted: 0, dormant: 0 }),
+      // Floor now merges its rows through the shared overlay helper
+      // (#797 r3); with no SSE in Replay the merge is the identity.
+      applyPresenceOverlay: (agents) => agents,
+      agentHasActivity: () => false,
+    },
     "@/lib/roster-capacity": {
       buildRosterCapacity: () => [],
       buildAllocationRecommendations: () => [],

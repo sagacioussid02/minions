@@ -64,11 +64,18 @@ test("bench capacity counts directory members by the shared recorded-work predic
   // blocked QA engineer — acted, but no project and nothing in flight —
   // is available too, where round 1 counted her assigned.
   const delivery = capacity.find((bucket) => bucket.bucket === "delivery");
-  assert.equal(delivery.total, 3);
-  assert.equal(delivery.acted, 2);
+  assert.equal(delivery.total, 2);
+  assert.equal(delivery.acted, 1);
   assert.equal(delivery.dormant, 1);
-  assert.equal(delivery.assigned, 2);
+  assert.equal(delivery.assigned, 1);
   assert.equal(delivery.available, 1);
+  // The manager is in no known pool: she lands in the neutral unknown
+  // bucket (#797 r3), not delivery — acted and project-assigned there.
+  const unknown = capacity.find((bucket) => bucket.bucket === "unknown");
+  assert.equal(unknown.total, 1);
+  assert.equal(unknown.acted, 1);
+  assert.equal(unknown.assigned, 1);
+  assert.equal(unknown.available, 0);
   const specialist = capacity.find((bucket) => bucket.bucket === "specialist");
   assert.equal(specialist.total, 1);
   assert.equal(specialist.acted, 1);
@@ -147,11 +154,20 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   assert.equal(capActive.available, 0);
 
   // Never-acted placeholder with multiple seats: one member on the
-  // directory dimension (seats are not members), dormant, and free.
+  // directory dimension (seats are not members), dormant, and free —
+  // in the neutral unknown bucket, NOT delivery (#797 r3, Dot r2: a
+  // legal placeholder must not read as "delivery crew members
+  // available" when the engineering pool is empty).
   const placeholder = [{ ...idle, role: "legal", seats: 4 }];
-  const capPlaceholder = bucketOf(
+  const capPlaceholderDelivery = bucketOf(
     rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasActivity),
     "delivery",
+  );
+  assert.equal(capPlaceholderDelivery.total, 0);
+  assert.equal(capPlaceholderDelivery.available, 0);
+  const capPlaceholder = bucketOf(
+    rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasActivity),
+    "unknown",
   );
   assert.equal(capPlaceholder.total, 1);
   assert.equal(capPlaceholder.acted, 0);

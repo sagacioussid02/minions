@@ -381,6 +381,41 @@ export function crewStripWindow(
   return { visible, hidden: total - visible, overflows };
 }
 
+/** The per-agent patch the presence SSE feed carries (use-presence-feed). */
+export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight">;
+
+/**
+ * THE way a surface combines its polled rows with the presence SSE
+ * overlay (#797, Dot r2 / Claude HOLD): the live patch wins over the
+ * polled snapshot for every derivation — counts, splits, capacity and
+ * cards alike — never just for the status dot. Home, Roster and Floor
+ * all route through this one merge so they cannot drift onto different
+ * row sets again.
+ *
+ * One reconciliation on top of the plain spread: the poll also carries
+ * `live_run` (the "working on: …" record), which the patch does not.
+ * When the patch says the run has ended — nothing in flight and a
+ * resting status (available / assigned) — a polled live_run is stale
+ * and is cleared, or the card keeps saying "available · working on: X"
+ * beside a bench that counts the member free. A running / blocked /
+ * reviewing patch keeps the run record: those states can still be
+ * inside the session the record describes.
+ */
+export function applyPresenceOverlay(
+  agents: AgentState[],
+  patches: ReadonlyMap<string, PresencePatch>,
+): AgentState[] {
+  if (patches.size === 0) return agents;
+  return agents.map((agent) => {
+    const patch = patches.get(agent.id);
+    if (!patch) return agent;
+    const runEnded =
+      !patch.in_flight &&
+      (patch.status === "available" || patch.status === "assigned");
+    return { ...agent, ...patch, live_run: runEnded ? null : agent.live_run };
+  });
+}
+
 /**
  * Whether an agent has ever done anything HQ can point at: a run in
  * flight, a live assignment, an error, or any recorded event. Derived

@@ -7,7 +7,7 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
-import { agentHasActivity } from "@/lib/lively-home";
+import { agentHasActivity, applyPresenceOverlay } from "@/lib/lively-home";
 import {
   AUDIT_ROLES,
   DELIVERY_POOL_ROLES,
@@ -145,13 +145,10 @@ export function Floor({
   // Presence deltas patch status/detail/in_flight between the 3s polls above
   // — replay mode (referenceNow set) has no live SSE signal to overlay.
   const presence = usePresenceFeed(!referenceNow);
-  const agents = useMemo(() => {
-    if (presence.byId.size === 0) return data.agents;
-    return data.agents.map((agent) => {
-      const patch = presence.byId.get(agent.id);
-      return patch ? { ...agent, ...patch } : agent;
-    });
-  }, [data.agents, presence.byId]);
+  const agents = useMemo(
+    () => applyPresenceOverlay(data.agents, presence.byId),
+    [data.agents, presence.byId],
+  );
   const refMs = referenceNow ? new Date(referenceNow).getTime() : null;
 
   useEffect(() => {
@@ -307,6 +304,8 @@ function CapacitySummary({ capacity }: { capacity: RosterCapacity[] }) {
     specialist: "Specialists",
     delivery: "Engineering pool",
     audit: "Audit guardrails",
+    // Roles in no known pool: counted honestly, never as delivery.
+    unknown: "Other roles",
   };
   return (
     <div className="mb-4 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
@@ -504,7 +503,14 @@ function ProjectTile({
     .map((agent) => (agent.last_event_at ? new Date(agent.last_event_at).getTime() : null))
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
-  const active = countSeats(members.filter((agent) => agent.in_flight));
+  // Seats against the shared assignment definition (Claude/Dot HOLD on
+  // #797): buildRosterCapacity counts a member assigned when they have
+  // a project assignment OR work in flight — the tile must use the same
+  // predicate, or it says "ready" for a project-assigned member the
+  // bench counts as assigned.
+  const active = countSeats(
+    members.filter((agent) => agent.project || agent.in_flight),
+  );
   const failure = members
     .filter((agent) => agent.last_error)
     .sort((a, b) => (b.last_event_at ?? "").localeCompare(a.last_event_at ?? ""))[0];

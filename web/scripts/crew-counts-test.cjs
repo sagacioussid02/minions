@@ -101,11 +101,21 @@ test("the bench buckets sum to the same count", () => {
   assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), 3);
   assert.equal(capacity.reduce((n, b) => n + b.available, 0), 3);
   const delivery = capacity.find((b) => b.bucket === "delivery");
-  assert.equal(delivery.total, 5);
-  assert.equal(delivery.acted, 2); // Vera@a, Noor
-  assert.equal(delivery.dormant, 3); // Vera@b, Lex, Pat
-  assert.equal(delivery.assigned, 3); // Vera@a, Vera@b, Noor — project rows
-  assert.equal(delivery.available, 2); // Lex, Pat
+  assert.equal(delivery.total, 3);
+  assert.equal(delivery.acted, 1); // Vera@a
+  assert.equal(delivery.dormant, 2); // Vera@b, Pat
+  assert.equal(delivery.assigned, 2); // Vera@a, Vera@b — project rows
+  assert.equal(delivery.available, 1); // Pat
+  // Roles in no known pool (Noor the manager, Lex the legal
+  // placeholder) land in the neutral unknown bucket, NOT delivery
+  // (#797 r3): their counts still sum into the shared totals above,
+  // but they are never delivery capacity.
+  const unknown = capacity.find((b) => b.bucket === "unknown");
+  assert.equal(unknown.total, 2);
+  assert.equal(unknown.acted, 1); // Noor
+  assert.equal(unknown.dormant, 1); // Lex
+  assert.equal(unknown.assigned, 1); // Noor — project row
+  assert.equal(unknown.available, 1); // Lex
   const specialist = capacity.find((b) => b.bucket === "specialist");
   assert.equal(specialist.total, 1);
   assert.equal(specialist.acted, 1); // Quinn
@@ -161,6 +171,7 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "utf8",
   );
   assert.ok(strip.includes("crewCounts(agents)"), "strip counts come from crewCounts");
+  assert.ok(strip.includes("applyPresenceOverlay(data.agents, presence.byId)"), "strip rows come from the shared overlay merge");
   assert.ok(strip.includes("splitCrewByRecordedWork(entries, agents)"));
   assert.ok(strip.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
   assert.ok(
@@ -173,8 +184,12 @@ test("the surfaces render the shared computation, not a private recount", () => 
     path.join(__dirname, "../components/roster/RosterGrid.tsx"),
     "utf8",
   );
-  assert.ok(roster.includes("crewCounts(data)"), "roster total comes from crewCounts");
+  // Roster counts read the SSE-overlaid rows (liveData), not the
+  // polled snapshot (#797 r3): Home/Floor overlay, so the Roster's
+  // split and totals must overlay too or the surfaces disagree.
+  assert.ok(roster.includes("crewCounts(liveData)"), "roster total comes from crewCounts over the overlaid rows");
   assert.ok(roster.includes("crewCounts(filtered)"), "roster dormant comes from crewCounts");
+  assert.ok(roster.includes("applyPresenceOverlay(data, presence.byId)"), "roster rows come from the shared overlay merge");
   assert.ok(!roster.includes("of {data.length}"), "no raw row-length headline");
 
   const floor = fs.readFileSync(
@@ -184,6 +199,14 @@ test("the surfaces render the shared computation, not a private recount", () => 
   assert.ok(
     floor.includes("buildRosterCapacity(agents, agentHasActivity)"),
     "bench capacity uses the shared recorded-work predicate",
+  );
+  assert.ok(
+    floor.includes("applyPresenceOverlay(data.agents, presence.byId)"),
+    "floor rows come from the shared overlay merge",
+  );
+  assert.ok(
+    floor.includes("members.filter((agent) => agent.project || agent.in_flight)"),
+    "project tile seats use the shared assignment predicate (project or in-flight)",
   );
   assert.ok(floor.includes("available now"), "bench labels the live dimension as now");
   assert.ok(

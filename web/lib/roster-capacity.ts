@@ -5,7 +5,7 @@ type RosterSeat = {
   in_flight: boolean;
 };
 
-type RosterBucket = "executive" | "specialist" | "delivery" | "audit";
+type RosterBucket = "executive" | "specialist" | "delivery" | "audit" | "unknown";
 
 export type RosterCapacity = {
   bucket: RosterBucket;
@@ -80,6 +80,10 @@ export function countSeats(agents: ReadonlyArray<{ seats: number }>): number {
  *
  * Pure over the rows as given — no clock — so a Replay snapshot yields
  * the capacity of the moment it captured.
+ *
+ * Roles in no known pool land in the `unknown` bucket, never in
+ * `delivery` (see bucketForRole), so the allocation readout's delivery
+ * numbers only ever count the delivery pool.
  */
 export function buildRosterCapacity<T extends RosterSeat>(
   agents: readonly T[],
@@ -90,18 +94,21 @@ export function buildRosterCapacity<T extends RosterSeat>(
     specialist: 0,
     delivery: 0,
     audit: 0,
+    unknown: 0,
   };
   const acted = {
     executive: 0,
     specialist: 0,
     delivery: 0,
     audit: 0,
+    unknown: 0,
   };
   const assigned = {
     executive: 0,
     specialist: 0,
     delivery: 0,
     audit: 0,
+    unknown: 0,
   };
 
   for (const agent of agents) {
@@ -126,5 +133,12 @@ function bucketForRole(role: string): RosterBucket {
   if (SPECIALIST_ROLES.has(role)) return "specialist";
   if (DELIVERY_POOL_ROLES.has(role)) return "delivery";
   if (AUDIT_ROLES.has(role)) return "audit";
-  return "delivery";
+  // Neutral handling for roles in no known pool (Dot r2 HOLD on #797):
+  // a placeholder (legal / marketing / HR) or pod role must NOT fall
+  // back to "delivery" — that made the allocation readout claim
+  // "N delivery crew members are available" for people who cannot do
+  // delivery work. Unknown roles keep their directory/live counts in
+  // their own bucket (bucket totals still sum to crewCounts().total),
+  // but they are never delivery capacity.
+  return "unknown";
 }

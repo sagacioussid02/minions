@@ -9,6 +9,7 @@ import { AgentLabel } from "@/components/AgentLabel";
 import { Avatar } from "@/components/Avatar";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import {
+  applyPresenceOverlay,
   crewCounts,
   presenceLine,
   presenceStrip,
@@ -65,14 +66,17 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // the polled snapshot, so the roster does too. Without the overlay the
   // card dots lag the strip and sit on "available" gray while the strip
   // already shows the agent running.
+  // The overlay wins for EVERY derivation below, not just the card dots
+  // (Dot r2 HOLD on #797): projects, filters, the acted/dormant split
+  // and both crewCounts all read liveData. Counting the polled rows
+  // while Home/Floor read the overlaid rows made the Roster report a
+  // different crew ("0 of 1", "+1 who haven't acted yet") for the same
+  // moment the strip showed as assigned.
   const presence = usePresenceFeed(true);
-  const liveData = useMemo(() => {
-    if (presence.byId.size === 0) return data;
-    return data.map((agent) => {
-      const patch = presence.byId.get(agent.id);
-      return patch ? { ...agent, ...patch } : agent;
-    });
-  }, [data, presence.byId]);
+  const liveData = useMemo(
+    () => applyPresenceOverlay(data, presence.byId),
+    [data, presence.byId],
+  );
   const entriesById = useMemo(
     () => new Map(presenceStrip(liveData).map((e) => [e.agentId, e])),
     [liveData]
@@ -82,17 +86,17 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
     () =>
       Array.from(
         new Set(
-          data
+          liveData
             .map((a) => a.project)
             .filter((p): p is string => Boolean(p))
         )
       ).sort(),
-    [data]
+    [liveData]
   );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return data
+    return liveData
       .filter((a) => tierFilter === "all" || a.role_tier === tierFilter)
       .filter((a) =>
         projectFilter === "all"
@@ -115,7 +119,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
         const bn = b.display_name ?? b.role;
         return an.localeCompare(bn);
       });
-  }, [data, search, tierFilter, projectFilter]);
+  }, [liveData, search, tierFilter, projectFilter]);
 
   // Default view (#347 Phase 3): the crew that has actually worked.
   // Never-active seats wait behind "Show everyone" — unless the owner is
@@ -125,7 +129,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // and splitRoster partitions by that same predicate, so the numbers
   // and the rows shown never disagree.
   const { active, dormant } = useMemo(() => splitRoster(filtered), [filtered]);
-  const allCounts = useMemo(() => crewCounts(data), [data]);
+  const allCounts = useMemo(() => crewCounts(liveData), [liveData]);
   const filteredCounts = useMemo(() => crewCounts(filtered), [filtered]);
   const looking =
     search.trim().length > 0 || tierFilter !== "all" || projectFilter !== "all";
