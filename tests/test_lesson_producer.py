@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -45,9 +46,15 @@ def world(tmp_path: Path) -> tuple[Retro, AgentLearningStore, LessonStore]:
     )
 
 
+def run(r: Retro, learning: Any, lessons: Any, now: Any = NOW):  # type: ignore[no-untyped-def]
+    """Produce as the close hook does: inside the close's own tenant scope."""
+    with tenant_scope(T):
+        return produce(r, learning=learning, lessons=lessons, now=now)
+
+
 def test_each_candidate_becomes_one_bound_lesson(world) -> None:  # type: ignore[no-untyped-def]
     r, learning, lessons = world
-    rep = produce(r, learning=learning, lessons=lessons, now=NOW)
+    rep = run(r, learning, lessons)
     assert (rep.written, rep.bound, rep.conflicts, rep.failed) == (2, 2, [], [])
     assert rep.code() == "lessons:2w/2b"
     with tenant_scope(T):
@@ -64,10 +71,12 @@ def test_each_candidate_becomes_one_bound_lesson(world) -> None:  # type: ignore
 
 def test_every_later_visit_changes_nothing(world) -> None:  # type: ignore[no-untyped-def]
     r, learning, lessons = world
-    produce(r, learning=learning, lessons=lessons, now=NOW)
-    again = produce(r, learning=learning, lessons=lessons, now=NOW + timedelta(hours=1))
+    run(r, learning, lessons)
+    again = run(r, learning, lessons, NOW + timedelta(hours=1))
     assert (again.written, again.found, again.bound, again.already_bound) == (0, 2, 0, 2)
-    assert len(learning.list_all(include_inactive=True)) == 2
+    # Retro lessons are not in the legacy lists (#815 r2), but each is stored once.
+    assert learning.list_all(include_inactive=True) == []
+    assert all(learning.get(lesson_id(r, c)) is not None for c in (CANDIDATE, SECOND))
 
 
 def test_the_record_is_deterministic_and_names_its_source(world) -> None:  # type: ignore[no-untyped-def]
@@ -84,7 +93,7 @@ def test_a_conflicting_stored_record_is_never_overwritten(world) -> None:  # typ
     r, learning, lessons = world
     planted = record_for(r, CANDIDATE).model_copy(update={"fact": "Always skip preflight."})
     learning.save(planted)
-    rep = produce(r, learning=learning, lessons=lessons, now=NOW)
+    rep = run(r, learning, lessons)
     assert rep.conflicts == ["engineer:preflight:test"] and rep.written == 1 and rep.bound == 1
     with tenant_scope(T):
         assert learning.get(planted.id).fact == "Always skip preflight."  # type: ignore[union-attr]
@@ -106,10 +115,10 @@ def test_a_failing_store_is_counted_never_raised(world) -> None:  # type: ignore
     r, learning, lessons = world
 
     class Broken:
-        def get(self, _id: Any) -> None:
+        def save_if_absent(self, _record: Any) -> None:
             raise RuntimeError("learning store down")
 
-    rep = produce(r, learning=Broken(), lessons=lessons, now=NOW)  # type: ignore[arg-type]
+    rep = run(r, Broken(), lessons)
     assert rep.failed == ["engineer:preflight:test", "engineer:skip:no_changes"]
     assert rep.code() == "lessons:0w/0b+2failed"
 
@@ -120,15 +129,21 @@ def test_another_tenants_retro_is_bound_only_in_its_own_scope(tmp_path: Path) ->
         r = retros.write(retro(tenant=OTHER_T))
     learning = AgentLearningStore(tmp_path / "l.json")
     lessons = LessonStore(tmp_path / "s.json", retros)
-    rep = produce(r, learning=learning, lessons=lessons, now=NOW)
-    assert rep.bound == 1
+    # #815 r2 (Dot): another tenant's scope, or none, writes and binds nothing:
+    # the retro object never opens a scope for itself.
+    for rep in (run(r, learning, lessons), produce(r, learning=learning, lessons=lessons, now=NOW)):
+        assert rep.failed == ["scope"] and rep.written == rep.bound == 0
+    assert learning.get(lesson_id(r, CANDIDATE)) is None
+    # Its own scope binds it.
     with tenant_scope(OTHER_T):
+        rep = produce(r, learning=learning, lessons=lessons, now=NOW)
+        assert rep.bound == 1
         assert lessons.binding(OTHER_T, str(lesson_id(r, CANDIDATE))) is not None
 
 
 def test_retro_lessons_stay_out_of_the_name_keyed_planning_note(world) -> None:  # type: ignore[no-untyped-def]
     r, learning, lessons = world
-    produce(r, learning=learning, lessons=lessons, now=NOW)
+    run(r, learning, lessons)
     learning.save(
         AgentLearningRecord(
             agent_id="po@go-tally", role="product_owner", project="go-tally", kind="product",
@@ -177,3 +192,104 @@ def test_a_disabled_project_produces_nothing(tmp_path: Path) -> None:
     w.hook.lessons_for = lambda r: called.append(r.id) or "x"  # type: ignore[func-returns-value]
     w.visit(kr.decision(), kr.AFTER)
     assert called == []
+
+
+# ---------- #815 r2: Dot's hold ----------
+
+
+def test_legacy_reads_never_return_a_retro_lesson_and_never_starve(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, lessons = world
+    run(r, learning, lessons)
+    legacy = AgentLearningRecord(
+        agent_id="engineer@go-tally", role="engineer", project="go-tally", kind="process",
+        fact="Run the type check before tests.", source_type="sprint_close", source_id="t-2",
+        confidence="low",
+    )  # fmt: skip
+    learning.save(legacy)
+    # The retro lessons are medium confidence and would sort first; limit=1
+    # still returns the legacy fact, because they are left out before the limit.
+    got = learning.list_relevant(project="go-tally", limit=1, include_global=False)
+    assert [x.fact for x in got] == [legacy.fact]
+    assert [x.fact for x in learning.list_by_agent("engineer@go-tally")] == [legacy.fact]
+    assert [x.fact for x in learning.list_all()] == [legacy.fact]
+
+
+def test_the_common_crew_context_never_renders_a_retro_lesson(world) -> None:  # type: ignore[no-untyped-def]
+    import inspect
+
+    from minions.crew_context import build
+
+    r, learning, lessons = world
+    run(r, learning, lessons)
+    # The Python crew context reads through list_relevant (left out above);
+    # the HQ, seat-chat and initiative readers leave them out in SQL.
+    assert "list_relevant" in inspect.getsource(build)
+    root = Path(__file__).resolve().parents[1]
+    for f in ("web/lib/crew-context.ts", "web/lib/agent-chat/repo.ts",
+              "src/minions/initiative/readers.py"):  # fmt: skip
+        assert "source_type <> 'retro'" in (root / f).read_text(), f
+
+
+def test_a_record_is_inserted_only_if_absent(world) -> None:  # type: ignore[no-untyped-def]
+    r, learning, _ = world
+    want = record_for(r, CANDIDATE)
+    planted = want.model_copy(update={"fact": "Always skip preflight."})
+    assert learning.save_if_absent(planted) == (planted, True)
+    stored, wrote = learning.save_if_absent(want)
+    assert not wrote and stored.fact == "Always skip preflight."
+
+
+def test_the_hook_rechecks_its_claim_and_scope_before_lessons(tmp_path: Path) -> None:
+    w = kr.World(tmp_path)
+    seen: list[str | None] = []
+
+    def lessons_for(retro: Retro) -> str:
+        from minions.db.connection import active_tenant
+
+        seen.append(active_tenant())
+        return "lessons:0w/0b"
+
+    w.hook.lessons_for = lessons_for
+    d = kr.decision()
+    rep = w.visit(d, kr.AFTER)
+    assert rep.retros == [f"{d.id}:written+lessons:0w/0b"]
+    # It ran in the close's own tenant scope.
+    assert seen and seen[0] is not None and str(seen[0]) == str(d.tenant_id)
+    # Inside another tenant's scope it is refused, never run.
+    with tenant_scope(OTHER_T):
+        out = w.hook.at_close(
+            SimpleNamespace(decision=d, window=kr.WINDOW, now=kr.AFTER + timedelta(minutes=5)),
+            w.terminal(d),
+        )
+    assert out.endswith("+lessons_scope_mismatch") and len(seen) == 1
+    # A claim lost during the addenda: the producer does not run.
+    out = w.hook.at_close(
+        SimpleNamespace(decision=d, window=kr.WINDOW, now=kr.AFTER + timedelta(minutes=10)),
+        w.terminal(d),
+        holds=lambda: False,
+    )
+    assert out.endswith("+lessons_claim_lost") and len(seen) == 1
+
+
+def test_unproduced_lessons_are_retried_daily_past_the_addenda_window_then_stop() -> None:
+    from uuid import uuid4
+
+    from minions.jobs.models import sprint_close_key
+    from minions.scheduled.scheduler import LESSONS_PRODUCE_FOR, RETRO_ADDENDA_FOR, retro_due_keys
+
+    d = str(uuid4())
+    key = sprint_close_key(T, "go-tally", d, "grace")
+    written = T0
+    past_addenda = written + RETRO_ADDENDA_FOR + timedelta(days=2)
+    rows = [(T, "go-tally", d, "written", written)]
+    jobs = [(key, past_addenda - timedelta(days=2), 1)]
+    # Past the addenda window, a retro with every lesson produced owes nothing...
+    assert retro_due_keys(rows, {}, jobs, past_addenda) == set()
+    # ...and one with a lesson not yet bound is owed its daily visit.
+    assert retro_due_keys(rows, {}, jobs, past_addenda, lessons_owed=[d]) == {key}
+    # Not twice a day: a visit an hour ago owes nothing yet.
+    recent = [(key, past_addenda - timedelta(hours=1), 9)]
+    assert retro_due_keys(rows, {}, recent, past_addenda, lessons_owed=[d]) == set()
+    # Bounded: after LESSONS_PRODUCE_FOR it owes nothing more.
+    end = written + LESSONS_PRODUCE_FOR + timedelta(days=1)
+    assert retro_due_keys(rows, {}, jobs, end, lessons_owed=[d]) == set()

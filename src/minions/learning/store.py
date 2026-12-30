@@ -12,6 +12,11 @@ from minions.models.learning import AgentLearningRecord, LearningKind
 
 _CONFIDENCE_RANK = {"high": 0, "medium": 1, "low": 2}
 
+#: Sources the legacy, name-keyed reads never return (K-5, #815 r2, Dot): a
+#: retro lesson reaches a prompt only through the scoped presentation step.
+#: ``get`` by id still returns them.
+LEGACY_HIDDEN_SOURCES: frozenset[str] = frozenset({"retro"})
+
 
 class AgentLearningStore:
     def __init__(self, path: Path) -> None:
@@ -44,6 +49,17 @@ class AgentLearningStore:
     def update(self, record: AgentLearningRecord) -> AgentLearningRecord:
         return self.save(record)
 
+    def save_if_absent(self, record: AgentLearningRecord) -> tuple[AgentLearningRecord, bool]:
+        """Write ``record`` only if no record has its id. Returns what is
+        stored under that id and whether this call wrote it. Never overwrites."""
+        data = self._load()
+        raw = data["records"].get(str(record.id))
+        if raw is not None:
+            return AgentLearningRecord.model_validate(raw), False
+        data["records"][str(record.id)] = record.model_dump(mode="json")
+        self._save(data)
+        return record, True
+
     def get(self, record_id: UUID | str) -> AgentLearningRecord | None:
         raw = self._load()["records"].get(str(record_id))
         return AgentLearningRecord.model_validate(raw) if raw is not None else None
@@ -52,6 +68,7 @@ class AgentLearningStore:
         records = [
             AgentLearningRecord.model_validate(raw) for raw in self._load()["records"].values()
         ]
+        records = [r for r in records if r.source_type not in LEGACY_HIDDEN_SOURCES]
         if not include_inactive:
             records = [record for record in records if _is_active(record)]
         return sorted(records, key=_sort_key)

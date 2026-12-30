@@ -18,10 +18,18 @@ version) before anything presents or cites it.
 - **Never part of the close.** ``produce`` never raises; a failure is a count
   in its report and the next close-path visit tries again. It runs only on
   the K-4 hook, which is active only for projects in the knowledge cohort.
-- **Presents nothing.** Retro lessons are left out of the legacy planning
-  learning note (``learning.sprint_close.learning_rows_for_project``), which
-  matches by project name. They reach a prompt only through the scoped
+- **Presents nothing.** The learning store's legacy reads (``list_all``,
+  ``list_by_agent``, ``list_relevant``) and the HQ, seat-chat and initiative
+  readers leave retro lessons out in SQL, before any limit
+  (``learning.store.LEGACY_HIDDEN_SOURCES``), so no name-keyed read returns
+  one and none starves another. They reach a prompt only through the scoped
   presentation step, which records a ``presented`` event.
+- **The caller's scope, never the retro's.** ``produce`` runs only inside the
+  tenant scope of the retro it is given: no scope, or another tenant's, and
+  nothing is written. A retro object never opens a scope for itself.
+- **Insert if absent.** A record is written only when its id is free, in one
+  step (``save_if_absent``), so a racing visit can never overwrite a record
+  that says something else; a conflict is reported and left unbound.
 """
 
 from __future__ import annotations
@@ -31,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from minions.db.connection import tenant_scope
+from minions.db.connection import active_tenant
 from minions.learning.store_factory import AgentLearningStoreLike
 from minions.lessons.provenance import RETRO_SOURCE, retro_source_id
 from minions.lessons.store import LessonStoreLike
@@ -124,30 +132,32 @@ def produce(
     try:
         if retro.status != "written" or retro.written_at is None:
             return report
-        with tenant_scope(retro.tenant_id):
-            for c in retro.lessons:
-                ref = f"{_seat(c.seat)}:{c.cause}"
-                try:
-                    want = record_for(retro, c)
-                    have = learning.get(want.id)
-                    if have is None:
-                        learning.save(want)
-                        report.written += 1
-                    elif not _same(have, want):
-                        report.conflicts.append(ref)
-                        continue
-                    else:
-                        report.found += 1
-                    _, result = lessons.bind(have or want, bound_at=now)
-                    if result == "written":
-                        report.bound += 1
-                    else:
-                        report.already_bound += 1
-                except Exception:  # noqa: BLE001 - one lesson never stops the others
-                    logger.warning(
-                        "lesson %s of retro %s not produced", ref, retro.id, exc_info=True
-                    )
-                    report.failed.append(ref)
+        scope = active_tenant()
+        if scope is None or str(UUID(str(scope))) != str(UUID(str(retro.tenant_id))):
+            # #815 r2 (Dot): the trusted scope is the caller's; a retro object
+            # never opens one for itself.
+            report.failed.append("scope")
+            return report
+        for c in retro.lessons:
+            ref = f"{_seat(c.seat)}:{c.cause}"
+            try:
+                want = record_for(retro, c)
+                have, wrote = learning.save_if_absent(want)
+                if not _same(have, want):
+                    report.conflicts.append(ref)
+                    continue
+                if wrote:
+                    report.written += 1
+                else:
+                    report.found += 1
+                _, result = lessons.bind(have, bound_at=now)
+                if result == "written":
+                    report.bound += 1
+                else:
+                    report.already_bound += 1
+            except Exception:  # noqa: BLE001 - one lesson never stops the others
+                logger.warning("lesson %s of retro %s not produced", ref, retro.id, exc_info=True)
+                report.failed.append(ref)
     except Exception:  # noqa: BLE001 - never part of the close
         logger.warning("lessons of retro %s not produced", retro.id, exc_info=True)
         report.failed.append("*")

@@ -9,11 +9,14 @@ cohort, or the switch off) get nothing.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+from uuid import UUID
 
+from minions.db.connection import active_tenant, tenant_scope
 from minions.retro.build import (
     OwnerAnswer,
     RetroInputs,
@@ -41,6 +44,13 @@ def _included(answer: OwnerAnswer | None, receipt: Any) -> OwnerAnswer | None:
     if cutoff is not None and answer.answered_at > cutoff:
         return None
     return answer
+
+
+def _same_id(a: object, b: object) -> bool:
+    try:
+        return UUID(str(a)) == UUID(str(b))
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -99,8 +109,23 @@ class CloseRetro:
         out = f"written+{added}" if added else "written"
         out = f"{out}+addendum_failed" if failed else out
         if self.lessons_for is not None:
+            if not holds():
+                # #815 r2 (Dot): the claim may have moved on during the addenda.
+                return f"{out}+lessons_claim_lost"
+            if not _same_id(existing.id, scope.retro_id) or not _same_id(
+                existing.tenant_id, scope.tenant_id
+            ):
+                return f"{out}+lessons_scope_mismatch"
             try:
-                out = f"{out}+{self.lessons_for(existing)}"
+                # The trusted scope is the close's own (its decision's tenant),
+                # never the retro object's (#815 r2, Dot).
+                active = active_tenant()
+                if active is not None and not _same_id(active, scope.tenant_id):
+                    return f"{out}+lessons_scope_mismatch"
+                with contextlib.ExitStack() as stack:
+                    if active is None:
+                        stack.enter_context(tenant_scope(scope.tenant_id))
+                    out = f"{out}+{self.lessons_for(existing)}"
             except Exception:  # noqa: BLE001 - lessons are never part of the close
                 logger.warning("lessons not produced for retro %s", existing.id, exc_info=True)
                 out = f"{out}+lessons_failed"
