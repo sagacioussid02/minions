@@ -134,6 +134,28 @@ def test_native_capitalized_role_round_trips(pg) -> None:  # type: ignore[no-unt
         assert store.binding(T, str(alias.id)) is None
 
 
+def test_native_seat_spelling_matches_the_json_store(pg) -> None:  # type: ignore[no-untyped-def]
+    # #815 r5 (Dot): 0076 trims only spaces. A space-padded seat binds in both
+    # stores; a tab-padded one is refused in both, and writes nothing.
+    _, store, retros = pg
+    spaced = retros.write(retro(lessons=[CANDIDATE.model_copy(update={"seat": " Engineer "})]))
+    rec = lesson(spaced, role="Engineer")
+    with tenant_scope(T):
+        tb, res = store.bind(rec, bound_at=BOUND)
+        assert res == "written" and tb.binding.seat == "engineer"
+    tabbed = retros.write(
+        retro(
+            decision="d-tab",
+            lessons=[CANDIDATE.model_copy(update={"seat": "\tEngineer\t"})],
+        )
+    )
+    bad = lesson(tabbed, role="Engineer")
+    with tenant_scope(T):
+        with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            store.bind(bad, bound_at=BOUND)
+        assert store.binding(T, str(bad.id)) is None
+
+
 def test_native_concurrent_appends_store_one_row_each(pg) -> None:  # type: ignore[no-untyped-def]
     _, store, retros = pg
     r = retros.write(retro())

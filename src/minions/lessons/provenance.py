@@ -130,6 +130,22 @@ def parse_retro_source_id(source_id: str) -> tuple[str, str, str]:
     return retro, _seat(seat), cause
 
 
+def candidate_seat(raw: str) -> str | None:
+    """The canonical seat of a retro candidate, or None when its spelling is
+    one the Postgres guard (migration 0076) would canonicalize differently.
+
+    0076 canonicalizes with ``lower(replace(replace(btrim(seat), '-', '_'),
+    ' ', '_'))``: ``btrim`` trims only spaces and ``lower`` follows the
+    database collation. Python's ``strip``/``lower`` also trim tabs and
+    newlines and fold non-ASCII letters, so a seat like ``"\tEngineer\t"``
+    would bind in the JSON store and be refused natively. Such a candidate
+    is unbindable in both stores instead (#815 r5): only an ASCII seat with
+    no whitespace other than plain spaces is read."""
+    if not raw.isascii() or any(ch.isspace() and ch != " " for ch in raw):
+        return None
+    return _seat(raw)
+
+
 def candidate_revision(retro: Retro, candidate: LessonCandidate) -> str:
     """The exact source the lesson was taken from: the retro's scope, its
     terminal receipt and the candidate as written."""
@@ -142,7 +158,10 @@ def candidate_revision(retro: Retro, candidate: LessonCandidate) -> str:
             "project_id": _uuid(retro.project_id),
             "generation": retro.generation,
             "decision_id": retro.decision_id,
-            "seat": candidate.seat,
+            # #828: the candidate's seat in canonical form, so a source
+            # revision never depends on the role's casing (#815 r5 restores
+            # this after a merge dropped it).
+            "seat": _seat(candidate.seat),
             "cause": candidate.cause,
             "text": candidate.text,
             "receipt_ids": sorted(candidate.receipt_ids),
@@ -267,11 +286,11 @@ def bind_from_retro(
         raise UntrustedSourceError("the lesson names another retro")
     if retro.status != "written" or retro.written_at is None:
         raise UntrustedSourceError("only a written retro is a source receipt")
-    matches = [c for c in retro.lessons if (_seat(c.seat), c.cause) == (seat, cause)]
+    matches = [c for c in retro.lessons if (candidate_seat(c.seat), c.cause) == (seat, cause)]
     if len(matches) != 1:
         raise UntrustedSourceError("the retro has no single candidate for this seat and cause")
     candidate = matches[0]
-    if _seat(record.role) != seat or _seat(candidate.seat) != seat:
+    if _seat(record.role) != seat or candidate_seat(candidate.seat) != seat:
         raise UntrustedSourceError("the lesson's seat is not the candidate's")
     if _fact(record.fact) != _fact(candidate.text):
         raise UntrustedSourceError("the lesson does not say what the candidate says")
@@ -326,7 +345,9 @@ def check_source(stored: TrustedBinding, retro: Retro | None) -> Retro:
         raise UnboundLessonError("the binding's source retro is not the one it was bound to")
     if retro.written_at is None or stored.bound_at < _utc(retro.written_at):
         raise UnboundLessonError("the binding's source retro was written after it was bound")
-    matches = [c for c in retro.lessons if f"{_seat(c.seat)}:{c.cause}" == stored.source_item]
+    matches = [
+        c for c in retro.lessons if f"{candidate_seat(c.seat)}:{c.cause}" == stored.source_item
+    ]
     if len(matches) != 1 or candidate_revision(retro, matches[0]) != stored.source_revision:
         raise UnboundLessonError("the binding's source candidate changed or is ambiguous")
     return retro

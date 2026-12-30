@@ -17,6 +17,8 @@ from minions.lessons.provenance import (
     TrustedBinding,
     UntrustedSourceError,
     bind_from_retro,
+    candidate_revision,
+    candidate_seat,
     check_source,
     close_pin,
     closes_from,
@@ -393,6 +395,46 @@ def test_role_cased_source_id_is_refused_not_aliased() -> None:
         capital_lesson(r, source_id=alias, id=canonical_id),
     ):
         with pytest.raises((UntrustedSourceError, UnboundLessonError)):
+            bind_from_retro(rec, r, bound_at=BOUND)
+
+
+def test_candidate_revision_never_depends_on_the_seat_casing() -> None:
+    # #815 r5 (Dot): #828 hashes the candidate's canonical seat; a binding
+    # written under that rule must still verify here, and the other way round.
+    lower = CAPITAL_CANDIDATE.model_copy(update={"seat": "engineer"})
+    r_cap = retro(lessons=[CAPITAL_CANDIDATE])
+    r_low = retro(lessons=[lower])
+    assert r_cap.id == r_low.id
+    assert candidate_revision(r_cap, CAPITAL_CANDIDATE) == candidate_revision(r_low, lower)
+    tb_cap = bind_from_retro(capital_lesson(r_cap), r_cap, bound_at=BOUND)
+    tb_low = bind_from_retro(lesson(r_low), r_low, bound_at=BOUND)
+    assert tb_cap.source_revision == tb_low.source_revision
+    assert verify_binding(lesson(r_low), tb_cap, r_low) == tb_cap.scope
+    assert verify_binding(capital_lesson(r_cap), tb_low, r_cap) == tb_low.scope
+
+
+@pytest.mark.parametrize(
+    ("seat", "readable"),
+    [
+        ("engineer", True),
+        ("Engineer", True),
+        (" Engineer ", True),  # plain spaces: Python strip == Postgres btrim
+        ("\tEngineer\t", False),  # btrim keeps tabs: the stores would disagree
+        ("Engineer\n", False),
+        ("Eng\u00efneer", False),  # non-ASCII folding is collation-dependent
+    ],
+)
+def test_a_candidate_seat_binds_only_where_both_stores_read_it_alike(
+    seat: str, readable: bool
+) -> None:
+    c = CAPITAL_CANDIDATE.model_copy(update={"seat": seat})
+    r = retro(lessons=[c])
+    assert (candidate_seat(seat) == "engineer") is readable
+    rec = capital_lesson(r)
+    if readable:
+        assert bind_from_retro(rec, r, bound_at=BOUND).binding.seat == "engineer"
+    else:
+        with pytest.raises(UntrustedSourceError):
             bind_from_retro(rec, r, bound_at=BOUND)
 
 

@@ -41,7 +41,12 @@ from uuid import UUID
 
 from minions.db.connection import active_tenant
 from minions.learning.store_factory import AgentLearningStoreLike
-from minions.lessons.provenance import RETRO_SOURCE, lesson_uuid, retro_source_id
+from minions.lessons.provenance import (
+    RETRO_SOURCE,
+    candidate_seat,
+    lesson_uuid,
+    retro_source_id,
+)
 from minions.lessons.store import LessonStoreLike
 from minions.models.learning import AgentLearningRecord, LearningConfidence, LearningKind
 from minions.retro.model import LessonCandidate, Retro
@@ -72,7 +77,11 @@ def record_for(retro: Retro, candidate: LessonCandidate) -> AgentLearningRecord:
     """The learning record for one candidate of a written retro."""
     if retro.status != "written" or retro.written_at is None:
         raise ValueError("only a written retro has lessons")
-    seat = _seat(candidate.seat)
+    seat = candidate_seat(candidate.seat)
+    if seat is None:
+        # #815 r5: a seat the two stores would canonicalize differently is
+        # unbindable, so no record is written for it (no orphan lesson).
+        raise ValueError("the candidate's seat is not one both stores read alike")
     return AgentLearningRecord(
         id=lesson_id(retro, candidate),
         agent_id=f"{seat}@{retro.project}",

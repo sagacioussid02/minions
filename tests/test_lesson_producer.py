@@ -71,6 +71,21 @@ def test_each_candidate_becomes_one_bound_lesson(world) -> None:  # type: ignore
             assert lessons.scope_of(rec, tenant_id=T).seat == "engineer"
 
 
+def test_a_seat_the_stores_read_differently_writes_no_lesson(tmp_path: Path) -> None:
+    # #815 r5: the tab-padded candidate is reported failed and leaves no
+    # learning record behind; the plain candidate is still produced.
+    tab = SECOND.model_copy(update={"seat": "\tEngineer\t"})
+    retros = RetroStore(tmp_path / "retros.json")
+    r = retros.write(retro(lessons=[CANDIDATE, tab]))
+    learning = AgentLearningStore(tmp_path / "learning.json")
+    lessons = LessonStore(tmp_path / "lessons.json", retros)
+    rep = run(r, learning, lessons)
+    assert (rep.written, rep.bound) == (1, 1) and len(rep.failed) == 1
+    with tenant_scope(T):
+        assert learning.get(lesson_id(r, tab)) is None
+        assert learning.get(lesson_id(r, CANDIDATE)) is not None
+
+
 def test_every_later_visit_changes_nothing(world) -> None:  # type: ignore[no-untyped-def]
     r, learning, lessons = world
     run(r, learning, lessons)
