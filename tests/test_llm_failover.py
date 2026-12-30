@@ -437,3 +437,98 @@ def test_a_broken_unconfigured_hook_never_breaks_the_call() -> None:
         raise RuntimeError("activity log down")
 
     assert _build_with(_primary(), {}, on_unconfigured=boom).call("hi") == "ok"
+
+
+# ---- #166: the fallback budget check fails closed ---------------------------------------
+
+_T = "fc6c42ab-119b-4dd2-96f1-ad379983cb71"
+_NOW = __import__("datetime").datetime(2026, 12, 20, tzinfo=__import__("datetime").UTC)
+
+
+def _entry(cost: float, project: str = "go-tally", days_ago: int = 1) -> Any:
+    from datetime import timedelta
+
+    from minions.cost import CostEntry
+
+    return CostEntry(
+        timestamp=_NOW - timedelta(days=days_ago), project=project, decision_id="d",
+        role="engineer", model="m", input_tokens=1, output_tokens=1, cost_usd=cost,
+        tenant_id=_T,
+    )  # fmt: skip
+
+
+def _refusal(**kw: Any) -> str | None:
+    base: dict[str, Any] = {
+        "tenant_id": _T, "project": "go-tally", "scope_tenant": None,
+        "manifests": [{"monthly_budget_usd": 10, "sandbox_budget_usd": 20}],
+        "entries": [], "held_usd": 0.0, "now": _NOW,
+    }  # fmt: skip
+    base.update(kw)
+    return llm_failover.budget_refusal(**base)
+
+
+def test_budget_refusal_allows_a_project_under_its_caps_and_the_founder() -> None:
+    assert _refusal(entries=[_entry(3.0)]) is None
+    assert _refusal(tenant_id="", project="") is None  # founder, no tenant scope
+    assert _refusal(manifests=[{}]) is None  # no caps set
+
+
+@pytest.mark.parametrize(
+    ("kw", "why"),
+    [
+        ({"tenant_id": "", "scope_tenant": _T}, "unattributed call inside a tenant scope"),
+        ({"scope_tenant": "9d24dd7e-0000-4000-8000-000000000001"}, "another tenant"),
+        ({"project": ""}, "no project attribution"),
+        ({"manifests": []}, "no project row"),
+        ({"manifests": [{}, {}]}, "more than one project row"),
+        ({"manifests": [{"monthly_budget_usd": "NaN"}]}, "finite"),
+        ({"manifests": [{"monthly_budget_usd": float("inf")}]}, "finite"),
+        ({"manifests": [{"sandbox_budget_usd": -1}]}, "non-negative"),
+        ({"manifests": [{"monthly_budget_usd": True}]}, "not a number"),
+        ({"manifests": [{"monthly_budget_usd": "ten"}]}, "unreadable"),
+        ({"held_usd": float("nan")}, "non-finite spend"),
+    ],
+)
+def test_budget_refusal_fails_closed_when_the_budget_is_unknowable(
+    kw: dict[str, Any], why: str
+) -> None:
+    got = _refusal(**kw)
+    assert got is not None and why in got
+
+
+def test_budget_refusal_counts_unattributed_spend_and_live_holds() -> None:
+    # The project alone is under its $10 month; the tenant's unattributed
+    # spend and the project's live hold take it to the cap.
+    assert _refusal(entries=[_entry(6.0)]) is None
+    assert "tenant budget reached" in str(_refusal(entries=[_entry(6.0), _entry(4.0, project="")]))
+    assert "tenant budget reached" in str(_refusal(entries=[_entry(6.0)], held_usd=4.0))
+    # Another project's spend is not this project's.
+    assert _refusal(entries=[_entry(6.0), _entry(40.0, project="ts-tally")]) is None
+    # Last month counts toward the lifetime sandbox cap, not the month.
+    old = [_entry(9.0, days_ago=40), _entry(9.0, days_ago=45)]
+    assert "sandbox lifetime cap" in str(_refusal(entries=[*old, _entry(2.0)]))
+
+
+def test_the_default_guard_refuses_when_the_project_row_cannot_be_read(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from minions import cost
+
+    def boom() -> Any:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("minions.db.connection.connect", boom)
+    token = cost._attribution.set(
+        {"project": "go-tally", "decision_id": "d", "role": "engineer", "tenant_id": _T}
+    )
+    try:
+        with pytest.raises(FallbackBudgetError, match="unreadable"):
+            llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))
+    finally:
+        cost._attribution.reset(token)
+
+
+def test_the_default_guard_refuses_an_unattributed_call_in_a_tenant_scope() -> None:
+    from minions.db.connection import tenant_scope
+
+    with tenant_scope(_T), pytest.raises(FallbackBudgetError, match="unattributed"):
+        llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))
+    llm_failover.tenant_budget_guard(_step("openrouter", FakeLLM()))  # founder: allowed

@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -475,52 +476,151 @@ def _secret(name: str) -> str | None:
 # ---- the default guard and visibility hooks ----------------------------------------------
 
 
+def _cap(value: object, what: str) -> float | None:
+    """A cap from a manifest: absent or 0 means none; anything that is not a
+    finite, non-negative number is unreadable."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{what} is not a number")
+    cap = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(cap) or cap < 0:
+        raise ValueError(f"{what} is not a finite, non-negative number")
+    return cap or None
+
+
+def budget_refusal(
+    *,
+    tenant_id: str,
+    project: str,
+    scope_tenant: str | None,
+    manifests: list[dict[str, Any]],
+    entries: list[Any],
+    held_usd: float,
+    now: datetime,
+) -> str | None:
+    """Why a paid fallback step is refused for this call, or None (#166).
+
+    Fails closed on everything that makes the budget unknowable rather than
+    reading it as "no cap" (Dot, #776 sequence item 2):
+
+    - an unattributed call inside a tenant scope, a call attributed to
+      another tenant than its scope, or a tenant call with no project;
+    - no project row for the tenant and name, or more than one;
+    - a cap that is not a finite, non-negative number;
+    - non-finite spend.
+
+    Spend is what the cap is checked against everywhere else: the project's
+    effective cost-log spend, plus the tenant's unattributed spend (which
+    sandbox limits already count against every project, #166), plus what the
+    project's live budget holds keep. The monthly cap counts this month; the
+    sandbox cap counts all time. Founder calls (no tenant and no tenant
+    scope) are not guarded here: the founder's own crons enforce its budget.
+    """
+    if not tenant_id:
+        if scope_tenant:
+            return "unattributed call inside a tenant scope; fallback refused"
+        return None
+    if scope_tenant and not _same_tenant(scope_tenant, tenant_id):
+        return "call attributed to another tenant than its scope; fallback refused"
+    if not project:
+        return "tenant call with no project attribution; fallback refused"
+    if len(manifests) != 1:
+        what = "no project row" if not manifests else "more than one project row"
+        return f"budget unreadable ({what} for {project}); fallback refused"
+    manifest = manifests[0]
+    try:
+        monthly = _cap(manifest.get("monthly_budget_usd"), "monthly budget")
+        sandbox = _cap(manifest.get("sandbox_budget_usd"), "sandbox budget")
+    except (TypeError, ValueError) as bad:
+        return f"budget unreadable ({bad}); fallback refused"
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    month = lifetime = 0.0
+    for entry in entries:
+        if entry.project and entry.project != project:
+            continue
+        lifetime += entry.cost_usd
+        if entry.timestamp >= month_start:
+            month += entry.cost_usd
+    month += held_usd
+    lifetime += held_usd
+    if not (math.isfinite(month) and math.isfinite(lifetime)):
+        return "budget unreadable (non-finite spend); fallback refused"
+    if monthly is not None and month >= monthly:
+        return f"tenant budget reached (${month:.2f} of ${monthly:.2f}/mo)"
+    if sandbox is not None and lifetime >= sandbox:
+        return f"sandbox lifetime cap reached (${lifetime:.2f} of ${sandbox:.2f})"
+    return None
+
+
+def _same_tenant(a: str, b: str) -> bool:
+    from uuid import UUID
+
+    try:
+        return UUID(str(a)) == UUID(str(b))
+    except ValueError:
+        return str(a) == str(b)
+
+
 def tenant_budget_guard(step: FailoverStep) -> None:
     """Refuse a fallback step once the tenant's project is at its budget cap.
 
     Spend is read from the cost log, which records every provider, so the cap
-    covers all providers combined. Fails closed: if the budget can't be read,
-    the fallback is refused rather than risk spending past the cap.
+    covers all providers combined. Fails closed: if attribution, the project
+    row, a cap or the spend can't be read, the fallback is refused rather
+    than risk spending past the cap (``budget_refusal``).
     """
-    from minions.cost import cost_by_project, get_attribution, month_to_date_cost
+    from minions.cost import effective_entries, get_attribution, read_log
+    from minions.db.connection import active_tenant
 
     attr = get_attribution()
-    tenant_id = attr.get("tenant_id") or None
+    tenant_id = attr.get("tenant_id") or ""
     project = attr.get("project") or ""
-    if not tenant_id or not project:
-        return  # founder or unattributed: the founder's own crons enforce its budget
-    try:
-        from minions.db.connection import connect
+    scope_tenant = active_tenant()
+    manifests: list[dict[str, Any]] = []
+    entries: list[Any] = []
+    held = 0.0
+    if tenant_id and project and (not scope_tenant or _same_tenant(scope_tenant, tenant_id)):
+        try:
+            from minions.budget_holds.committed import held_usd
+            from minions.budget_holds.store_factory import make_hold_store
+            from minions.db.connection import connect
 
-        # tenant_projects has no RLS and minions_app may read it, so this works
-        # inside a tenant scope too.
-        with connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT manifest_json FROM tenant_projects
-                WHERE tenant_id = %s
-                  AND COALESCE(manifest_json->>'name', project) = %s
-                """,
-                (tenant_id, project),
-            )
-            row = cur.fetchone()
-        manifest = (row[0] if row else None) or {}
-        if isinstance(manifest, str):
-            manifest = json.loads(manifest)
-        monthly = float(manifest.get("monthly_budget_usd") or 0)
-        sandbox = manifest.get("sandbox_budget_usd")
-        spent = month_to_date_cost(project, tenant_id=tenant_id)
-        lifetime = cost_by_project(tenant_id=tenant_id).get(project, 0.0)
-    except Exception as e:  # noqa: BLE001 — fail closed
-        raise FallbackBudgetError(
-            f"budget unreadable ({type(e).__name__}); fallback refused"
-        ) from e
-    if monthly and spent >= monthly:
-        raise FallbackBudgetError(f"tenant budget reached (${spent:.2f} of ${monthly:.2f}/mo)")
-    if sandbox and lifetime >= float(sandbox):
-        raise FallbackBudgetError(
-            f"sandbox lifetime cap reached (${lifetime:.2f} of ${float(sandbox):.2f})"
-        )
+            # tenant_projects has no RLS and minions_app may read it, so this
+            # works inside a tenant scope too.
+            with connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT manifest_json FROM tenant_projects
+                    WHERE tenant_id = %s
+                      AND COALESCE(manifest_json->>'name', project) = %s
+                    """,
+                    (tenant_id, project),
+                )
+                rows = cur.fetchall()
+            for row in rows:
+                raw = row[0]
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(parsed, dict):
+                    raise ValueError("a project manifest is not an object")
+                manifests.append(parsed)
+            entries = effective_entries(read_log(tenant_id=tenant_id))
+            held = float(held_usd(make_hold_store().live(tenant_id=tenant_id, project=project)))
+        except Exception as e:  # noqa: BLE001 — fail closed
+            raise FallbackBudgetError(
+                f"budget unreadable ({type(e).__name__}); fallback refused"
+            ) from e
+    refusal = budget_refusal(
+        tenant_id=tenant_id,
+        project=project,
+        scope_tenant=scope_tenant,
+        manifests=manifests,
+        entries=entries,
+        held_usd=held,
+        now=datetime.now(tz=UTC),
+    )
+    if refusal:
+        raise FallbackBudgetError(refusal)
 
 
 _recorded: set[tuple[str, str]] = set()
