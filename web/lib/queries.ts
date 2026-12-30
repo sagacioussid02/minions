@@ -2880,6 +2880,7 @@ export async function listTranscriptsForProject(
 // ---------- Meeting room (living-org-spaces Surface A) ----------
 
 import type { MeetingDetail, MeetingSummary, MeetingTurn, Seat } from "./schemas";
+import { humanize } from "./meetings/format";
 import {
   FALLBACK_SEAT_POSITIONS,
   ritualFor,
@@ -2902,9 +2903,6 @@ const MEETINGS_WINDOW_MINUTES_DEFAULT = 48 * 60;
  * and back-end "live crew" detection don't disagree.
  */
 const SPEAKING_NOW_WINDOW_MS = 10 * 60 * 1000;
-
-/** Char budget for the truncated `content_preview` in the summary panel. */
-const PREVIEW_CHARS = 280;
 
 /**
  * Aggregate a list of crew_transcript payloads (one per turn) into the
@@ -3002,15 +3000,6 @@ function _aggregateMeeting(args: {
   };
 }
 
-/** Truncate to PREVIEW_CHARS on a clean word boundary; keep newlines visible. */
-function _preview(content: string): string {
-  const compact = content.trim();
-  if (compact.length <= PREVIEW_CHARS) return compact;
-  const cut = compact.slice(0, PREVIEW_CHARS);
-  const lastSpace = cut.lastIndexOf(" ");
-  return (lastSpace > PREVIEW_CHARS * 0.6 ? cut.slice(0, lastSpace) : cut) + "…";
-}
-
 function _mapTurnRow(payload: Record<string, unknown>): MeetingTurn {
   const full = String(payload.content ?? "");
   return {
@@ -3028,7 +3017,7 @@ function _mapTurnRow(payload: Record<string, unknown>): MeetingTurn {
       | "review"
       | "task_output"
       | "other"),
-    content_preview: _preview(full),
+    content_preview: humanize(full).preview,
     content_full: full,
     created_at: String(payload.created_at ?? new Date().toISOString()),
   };

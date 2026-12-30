@@ -48,7 +48,7 @@ function loadQueries(fakeSql) {
     "./agent-work": loadModule("lib/agent-work.ts"),
     "./settings": { normalizeTeam: () => null },
     "./team": { rowsOnSeats: (rows) => rows, seatKey: (role, project) => `${role}@${project ?? "shared"}` },
-    "./meetings/rituals": {},
+    "./meetings/rituals": {}, "./meetings/format": {},
     "./sentry": loadModule("lib/sentry.ts"),
   });
 }
