@@ -8,7 +8,7 @@ from typing import Any
 
 from minions.db.connection import connect
 from minions.retro.model import MAX_RETRIES, Addendum, Retro, RetroScope
-from minions.retro.store import check_scope
+from minions.retro.store import check_scope, require_scope
 
 _COLS = (
     "id, tenant_id, project_id, project, generation, decision_id, window_start, "
@@ -130,6 +130,19 @@ class PostgresRetroStore:
             row = cur.fetchone()
             conn.commit()
         return addendum if row is not None else None
+
+    def for_scope(self, tenant_id: str, project_id: str, generation: int) -> list[Retro]:
+        """Every retro of one tenant, canonical project and generation, any
+        status, oldest window first (company-knowledge K-5 closes). Only
+        inside that tenant's own scope, so the tenant's RLS applies too."""
+        tenant_id = require_scope(tenant_id)
+        with connect(snapshot=True) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_COLS} FROM knowledge_retros WHERE tenant_id = %s AND project_id = %s "
+                "AND generation = %s ORDER BY window_start, id",
+                (tenant_id, project_id, generation),
+            )
+            return [_retro(r) for r in cur.fetchall()]
 
     def addenda_for(self, retro_id: str) -> list[Addendum]:
         with connect() as conn, conn.cursor() as cur:

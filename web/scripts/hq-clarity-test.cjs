@@ -118,7 +118,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     const q = strings.join("?");
     // #534: the open-PR set is two projections of GitHub's lifecycle —
     // engineer runs and dossier drafts. This fixture has no dossier PR.
-    if (q.includes("FROM dossier_drafts")) return [];
+    assert.match(q, /FROM dossier_drafts/);
     assert.match(q, /er\.pr_state = 'open'/);
     assert.ok(values.includes("tenant-a"));
     return [{
@@ -127,14 +127,14 @@ test("the open-PR list is the same set the counter counts, with what blocks each
       payload: { branch_name: "minions/eng/x", review_status: "changes_requested", ci_conclusion: "failure", merge_blocked_reason: "CI failing", last_synced_at: "2026-12-10T12:05:00Z", pr_title: "Add guided onboarding" },
       decision_summary: "Add guided onboarding",
       project_repo: "acme-labs/demo-site",
-      kind: "implementation", decision_id: null, decision_status: null, dossier_blocked: null,
+      kind: "implementation", pr_state: "open", candidate: true, decision_id: null, decision_status: null, dossier_blocked: null,
     }];
   };
   const queries = load("lib/queries.ts", {
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./activity-renderer": renderer, "./error-presentation": ep, "./card-plan": load("lib/card-plan.ts"), "./roster": load("lib/roster.ts", { "./team": team }), "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"),
-    "./schemas": {}, "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./schemas": {}, "./meetings/rituals": {}, "./meetings/format": {}, "./sentry": load("lib/sentry.ts"),
     "./settings": load("lib/settings.ts"), "./team": team,
   });
   const [pr] = JSON.parse(JSON.stringify(await queries.listOpenPrs()));
@@ -149,7 +149,7 @@ test("the open-PR list is the same set the counter counts, with what blocks each
     // PR 5 task 1: sync evidence rides along — confirmed by the sync
     // stamp, stale against the freshness bound, no GitHub review/check
     // state captured on this row.
-    syncError: null, lastSyncedAt: "2026-12-10T12:05:00Z", syncConfirmed: true, syncStale: true,
+    syncError: null, lastSyncedAt: "2026-12-10T12:05:00Z", syncConfirmed: true, syncStale: true, freshReviewEvidence: false,
     githubReview: null, githubChecks: null,
     // #534: an engineer PR is an implementation PR with no owner-approval fact.
     kind: "implementation", approvalState: null, decisionId: null,

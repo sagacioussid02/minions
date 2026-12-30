@@ -114,6 +114,8 @@ def audit_pr(
         project=record.project,
         decision_id=record.decision_id,
         role="code_auditor",
+        tenant_id=record.tenant_id,
+        founder=record.tenant_id is None,
     )
     try:
         with crew_run(

@@ -104,7 +104,7 @@ export function numbersLine(n: ProjectNumbers): string {
     // Signed (#772 follow-up), cents by the same policy as
     // lib/unattributed.ts (a test pins the two equal).
     roundCents(loose) !== 0
-      ? `${usd(n.spend_usd)} spent (${usd(loose)} unattributed${roundCents(loose) < 0 ? " corrections" : ""})`
+      ? `${usd(n.spend_usd)} spent (${usd(loose)} with no run recorded${roundCents(loose) < 0 ? " (corrections)" : ""})`
       : `${usd(n.spend_usd)} spent`,
   );
   return parts.join(" · ");

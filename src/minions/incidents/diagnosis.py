@@ -435,7 +435,10 @@ def principal_call() -> tuple[Call, str]:
 
     def _call(messages: list[dict[str, str]], incident_id: str) -> str:
         set_attribution(
-            project=PLATFORM_PROJECT, decision_id=incident_id, role=Role.PRINCIPAL.value
+            project=PLATFORM_PROJECT,
+            decision_id=incident_id,
+            role=Role.PRINCIPAL.value,
+            founder=True,
         )
         try:
             payload: Any = messages  # CrewAI's LLMMessage is this dict shape

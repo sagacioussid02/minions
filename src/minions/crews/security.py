@@ -53,6 +53,7 @@ def attach_review(
         decision_id=str(decision.id),
         role="security_champion",
         tenant_id=decision.tenant_id,
+        founder=decision.tenant_id is None,
     )
     try:
         with crew_run(

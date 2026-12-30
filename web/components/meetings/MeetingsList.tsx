@@ -155,7 +155,7 @@ function MeetingCard({ meeting, live }: { meeting: MeetingSummary; live: boolean
                 · {meeting.latest_turn.role_in_conversation}
               </div>
               <p className="mt-1 text-xs leading-snug text-[var(--text-primary)]">
-                {humanize(meeting.latest_turn.content_preview).preview}
+                {humanize(meeting.latest_turn.content_full || meeting.latest_turn.content_preview).preview}
               </p>
             </div>
           )}

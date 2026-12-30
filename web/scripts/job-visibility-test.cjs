@@ -143,7 +143,8 @@ test("the Jobs panel shows a dead job, pinned, with its error, without SQL", () 
 
 test("an empty history says so", () => {
   const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs: [], now: NOW }));
-  assert.match(html, /No jobs have run/);
+  // #800: "no matching jobs", since routine site checks are left out.
+  assert.match(html, /No matching jobs yet/);
 });
 
 // ---- activity feed ------------------------------------------------------------------

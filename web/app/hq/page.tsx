@@ -45,6 +45,8 @@ import {
   listCrewHellos,
   listMeetings,
   listOpenQuestions,
+  listOpenPrs,
+  openPrApprovalLine,
   listRecentEvents,
   listSiteHealth,
 } from "@/lib/queries";
@@ -65,13 +67,14 @@ export default async function Home({
   const lastVisit = visitCookie && Number.isFinite(Date.parse(visitCookie)) ? visitCookie : null;
   // Initial paint server-rendered from a single snapshot. Client takes over
   // with TanStack Query 3-second polling after hydration.
+  const openPrs = listOpenPrs();
   const [tenant, agents, profiles, cost, headline, questions, hero, meetings] = await Promise.all([
     getCurrentTenant(),
     listActiveAgents(),
     listAgentProfiles().catch(() => []),
     // #772: one scope for the read and its provenance.
     getCurrentTenant().then(async (t) => withProvenance(await costSummaryFor(t.tenant_id), t.tenant_id)),
-    headlineCounters(),
+    openPrs.then((prs) => headlineCounters(prs)),
     listOpenQuestions(),
     getHeroEvent(),
     listMeetings({ windowMinutes: 7 * 24 * 60 }),
@@ -94,7 +97,7 @@ export default async function Home({
     loadLaunchSetup(sql(), tenant.tenant_id),
     loadAutonomy(sql(), tenant.tenant_id),
     loadLaunchProgress(sql(), tenant.tenant_id),
-    loadReviewQueue(sql(), tenant.tenant_id),
+    openPrs.then((prs) => loadReviewQueue(sql(), tenant.tenant_id, prs)),
     loadLedger(sql(), tenant.tenant_id),
   ]);
   // One loader feeds the Coming up card and the meetings panel's "Next" line, so
@@ -115,8 +118,9 @@ export default async function Home({
   // Platform and email alerts stay above the feed; otherwise the strip
   // follows it, since the decision is already pinned.
   const alerting = Boolean(needsYou.emailFailing) || (needsYou.platform?.length ?? 0) > 0;
+  const prApprovalLine = openPrApprovalLine(await openPrs);
   const needsStrip = (
-    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} />
+    <NeedsYouStrip data={needsYou} questionsHref={questionsInboxHref(tenant.founder)} prApprovalLine={prApprovalLine} />
   );
 
   return (
