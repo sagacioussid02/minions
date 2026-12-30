@@ -160,12 +160,20 @@ def test_auto_approval_is_a_decision_with_the_approver_as_actor() -> None:
 
 def test_owner_touches_count_question_records_per_merged_pr() -> None:
     d = decision(2)
+    u = "https://github.com/o/r/pull/"
+    asked = {"status": QuestionStatus.ASKED}
     qs = [
-        question(d, related_pr_number=7),
-        question(d, related_pr_number=7, kind="architecture"),
-        question(d, related_pr_number=8),  # ready but not merged: not counted
-        question(d, related_pr_number=7, status=QuestionStatus.WITHDRAWN),  # withdrawn: no
-    ]
+        question(d, related_pr_number=7, related_pr_url=u + "7", **asked),
+        question(d, related_pr_number=7, related_pr_url=u + "7", kind="architecture", **asked),
+        question(d, related_pr_number=8, related_pr_url=u + "8", **asked),  # not merged: no
+        question(d, related_pr_number=7, related_pr_url=u + "7",
+                 status=QuestionStatus.WITHDRAWN),  # withdrawn: no
+        # #826 r2 (Dot): /pull/70 is not PR 7, and a bare number is no identity.
+        question(d, related_pr_url=u + "70", **asked),
+        question(d, related_pr_number=7, **asked),
+        # Put to the owner but never sent: no owner effort.
+        question(d, related_pr_number=7, related_pr_url=u + "7"),
+    ]  # fmt: skip
     snap = build_lead_snapshot(decision=d, floor=floor(), closed=False, tasks=[], questions=qs)
     assert snap.owner_touches["per_pr"] == {"7": 2}
     assert snap.owner_touches["total"] == 2

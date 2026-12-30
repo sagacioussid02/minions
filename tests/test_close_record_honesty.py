@@ -14,6 +14,7 @@ wordtally Sprint 0 (closed Dec 30 03:46Z) showed two gaps:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,7 +31,7 @@ from tests.test_sprint_lead import floor
 
 def _q(d: Any, **kw: Any) -> QuestionRecord:
     fields: dict[str, Any] = {
-        "project": "wordtally",
+        "project": d.project,
         "asker_role": "engineer",
         "asker_agent_id": "engineer@wordtally",
         "target_role": "operator",
@@ -55,12 +56,29 @@ def _wordtally_s0(d: Any) -> list[QuestionRecord]:
     ]  # fmt: skip
 
 
+URL = "https://github.com/acme/demo/pull/"
+
+
+def _t(d: Any, pr: int, **over: Any) -> Task:
+    return task(d, pr, **over).model_copy(update={"pr_url": URL + str(pr)})
+
+
+def _at(pr: int) -> dict[str, Any]:
+    """An exact PR identity on a question."""
+    return {
+        "related_pr_number": pr,
+        "related_pr_url": URL + str(pr),
+        "related_pr_repo": "acme/demo",
+    }
+
+
 def test_wordtally_s0_floor_and_lead_agree_on_zero_owner_touches() -> None:
     d = decision(0)
     qs = _wordtally_s0(d)
-    receipt = cp.owner_touches_for_sprint(decision=d, tasks=[task(d, 5), task(d, 6)], questions=qs)
+    receipt = cp.owner_touches_for_sprint(decision=d, tasks=[_t(d, 5), _t(d, 6)], questions=qs)
     assert receipt["total"] == 0 and receipt["answered"] == 0
-    assert receipt["crew_questions"] == 5
+    # #826 r2 (Dot): each kind counted apart, never by subtraction.
+    assert (receipt["crew_questions"], receipt["withdrawn"], receipt["sprint_review"]) == (2, 2, 1)
     assert receipt["counted"] == "sprint_bound_owner_questions"
     lead = owner_touches(floor=floor(merged_prs=(5, 6)), questions=qs)
     assert lead["total"] == 0
@@ -68,25 +86,72 @@ def test_wordtally_s0_floor_and_lead_agree_on_zero_owner_touches() -> None:
 
 def test_a_question_to_the_owner_counts_the_same_on_both_records() -> None:
     d = decision(0)
-    asked = _q(d, kind="merge_pr", related_pr_number=6, status=QuestionStatus.ASKED)
-    answered = _q(d, related_pr_number=6, status=QuestionStatus.ANSWERED, answered_by="operator")
-    qs = [*_wordtally_s0(d), asked, answered]
-    receipt = cp.owner_touches_for_sprint(decision=d, tasks=[task(d, 6)], questions=qs)
-    assert receipt["total"] == 2 and receipt["answered"] == 1
+    asked = _q(d, kind="merge_pr", status=QuestionStatus.ASKED, **_at(6))
+    answered = _q(d, status=QuestionStatus.ANSWERED, answered_by="operator", **_at(6))
+    unsent = _q(d, **_at(6))  # put to the owner, never delivered
+    qs = [*_wordtally_s0(d), asked, answered, unsent]
+    receipt = cp.owner_touches_for_sprint(decision=d, tasks=[_t(d, 6)], questions=qs)
+    assert (receipt["total"], receipt["answered"], receipt["asked"]) == (2, 1, 1)
+    assert receipt["unsent_owner_asks"] == 1
     lead = owner_touches(floor=floor(merged_prs=(6,)), questions=qs)
     assert lead["total"] == 2 and lead["per_pr"] == {"6": 2}
 
 
+def test_826_r2_binding_is_the_exact_identity_chain() -> None:
+    d = decision(0)
+    other = decision(1)
+    mine = _t(d, 7)
+    qs = [
+        # Another project's PR #7, no stamp: never this sprint's.
+        _q(d, project="go-tally", related_decision_id=None, status=QuestionStatus.ASKED,
+           related_pr_number=7, related_pr_url="https://github.com/acme/go-tally/pull/7",
+           related_pr_repo="acme/go-tally"),
+        # Stamped with another sprint's decision: never rebound by PR number.
+        _q(other, status=QuestionStatus.ASKED, **_at(7)),
+        # A bare number with no stamp: no identity.
+        _q(d, related_decision_id=None, related_pr_number=7, status=QuestionStatus.ASKED),
+        # Exact identity, no stamp: binds.
+        _q(d, related_decision_id=None, status=QuestionStatus.ASKED, **_at(7)),
+    ]  # fmt: skip
+    receipt = cp.owner_touches_for_sprint(decision=d, tasks=[mine], questions=qs)
+    assert receipt["total"] == 1
+    # The lead matches a PR by its canonical URL: /pull/70 is not PR 7.
+    seventy = _q(d, status=QuestionStatus.ASKED, related_pr_url=URL + "70")
+    assert owner_touches(floor=floor(merged_prs=(7,)), questions=[seventy])["total"] == 0
+
+
 def test_owner_touch_definition() -> None:
     d = decision(0)
-    assert is_owner_touch(_q(d))
-    assert is_owner_touch(_q(d, target_role="owner"))
+    sent = {"status": QuestionStatus.ASKED}
+    assert is_owner_touch(_q(d, **sent))
+    assert is_owner_touch(_q(d, target_role="owner", **sent))
+    assert is_owner_touch(_q(d, status=QuestionStatus.ESCALATED))
     # The owner answered a question routed elsewhere: still the owner's touch.
-    assert is_owner_touch(_q(d, target_role="manager", answered_by="operator"))
-    assert not is_owner_touch(_q(d, target_role="principal_engineer"))
-    assert not is_owner_touch(_q(d, status=QuestionStatus.WITHDRAWN))
-    assert not is_owner_touch(_q(d, status=QuestionStatus.CANCELLED))
-    assert not is_owner_touch(_q(d, kind="sprint_review"))
+    assert is_owner_touch(
+        _q(d, target_role="manager", status=QuestionStatus.ANSWERED, answered_by="operator")
+    )
+    assert not is_owner_touch(_q(d))  # never delivered
+    assert not is_owner_touch(_q(d, target_role="principal_engineer", **sent))
+    for st in (QuestionStatus.WITHDRAWN, QuestionStatus.CANCELLED, QuestionStatus.DROPPED):
+        assert not is_owner_touch(_q(d, status=st))
+    assert not is_owner_touch(_q(d, kind="sprint_review", **sent))
+
+
+def test_826_r2_sprint_review_state_reports_terminal_reality() -> None:
+    from minions.sprint_audit.lead import sprint_review_state
+
+    d = decision(0)
+
+    def state(**kw: Any) -> str | None:
+        return sprint_review_state(decision=d, questions=[_q(d, kind="sprint_review", **kw)])
+
+    assert state(status=QuestionStatus.ASKED) == "open"
+    assert state(status=QuestionStatus.ANSWERED, answered_by="operator") == "answered"
+    assert state(status=QuestionStatus.ANSWERED, answered_by="product_owner") == (
+        "answered_not_by_owner"
+    )
+    for st in ("withdrawn", "cancelled", "decided", "dropped"):
+        assert state(status=QuestionStatus(st)) == st
 
 
 # ---- order states ----------------------------------------------------------------
@@ -114,20 +179,57 @@ def test_an_order_whose_pr_was_closed_reads_closed_without_merging() -> None:
     assert "blocked" in sprint_close_fact("wordtally", _task("blocked", 5), "closed")
 
 
-def _run(pr: int, state: str, *, tenant: str = "t1", project: str = "demo") -> Any:
-    return SimpleNamespace(tenant_id=tenant, project=project, pr_number=pr, pr_state=state)
+def _run(
+    d: Any,
+    pr: int,
+    state: str,
+    *,
+    tenant: str | None = None,
+    project: str = "demo",
+    url: str | None = None,
+    task_id: str | None = None,
+    seen: Any = None,
+    decision_id: str | None = None,
+) -> Any:
+    return SimpleNamespace(
+        tenant_id=str(d.tenant_id) if tenant is None else tenant, project=project,
+        decision_id=decision_id or str(d.id), task_id=task_id, pr_number=pr,
+        pr_url=url or URL + str(pr), pr_state=state, last_synced_at=seen or CLOSE,
+    )  # fmt: skip
+
+
+CLOSE = datetime(2026, 12, 30, 3, 46, tzinfo=UTC)
 
 
 def test_close_pr_outcomes_reads_the_floor_and_the_pr_sync() -> None:
     d = decision(0)
-    t = str(d.tenant_id)
+    tasks = [_t(d, 5), _t(d, 6), _t(d, 7), _t(d, 8)]
     runs = [
-        _run(5, "closed", tenant=t),
-        _run(6, "merged", tenant=t),  # merged after close: the floor decides, not the sync
-        _run(7, "closed", tenant="another"),  # another tenant's PR 7
-        _run(8, "closed", tenant=t, project="other"),
+        _run(d, 5, "closed"),
+        _run(d, 6, "merged"),  # merged after close: the floor decides, not the sync
+        _run(d, 7, "closed", tenant="another"),  # another tenant's PR 7
+        _run(d, 8, "closed", project="other"),
     ]
-    assert _close_pr_outcomes(d, [], runs) == {5: "closed"}
+    out = _close_pr_outcomes(d, [], runs, tasks, CLOSE)
+    assert out == {str(tasks[0].id): "closed"}
+
+
+def test_826_r2_only_this_orders_own_run_observed_by_the_close_counts() -> None:
+    d = decision(0)
+    t = _t(d, 5)
+    runs = [
+        _run(d, 5, "closed", decision_id="another-sprint"),  # another sprint's run
+        _run(d, 5, "closed", url="https://github.com/acme/elsewhere/pull/5"),  # wrong repo
+        _run(d, 5, "closed", seen=CLOSE + timedelta(days=7)),  # observed a week later
+        _run(d, 5, "closed", task_id="another-task"),
+    ]
+    assert _close_pr_outcomes(d, [], runs, [t], CLOSE) == {}
+    # A done order with no PR gets no outcome, and done is not a merge.
+    bare = task(d, None, status="done")
+    assert _close_pr_outcomes(d, [], runs, [bare], CLOSE) == {}
+    fact = sprint_close_fact("demo", bare)
+    assert "merged" not in fact.replace("merge not recorded", "") and "merge not recorded" in fact
+    assert sprint_close_record("demo", bare).confidence == "medium"
 
 
 def test_the_floors_merged_prs_win_and_are_never_downgraded(monkeypatch: Any) -> None:
@@ -137,9 +239,12 @@ def test_the_floors_merged_prs_win_and_are_never_downgraded(monkeypatch: Any) ->
     monkeypatch.setattr(
         lead, "floor_result_from_entry", lambda _e: SimpleNamespace(merged_prs=(5, 6))
     )
-    entry = SimpleNamespace(decision_id=str(d.id))
-    out = _close_pr_outcomes(d, [entry], [_run(5, "closed", tenant=str(d.tenant_id))])
-    assert out == {5: "merged", 6: "merged"}
-    # Another sprint's floor record is not this sprint's.
-    other = SimpleNamespace(decision_id="someone-else")
-    assert _close_pr_outcomes(d, [other], []) == {}
+    tasks = [_t(d, 5), _t(d, 6)]
+    entry = SimpleNamespace(decision_id=str(d.id), timestamp=CLOSE)
+    out = _close_pr_outcomes(d, [entry], [_run(d, 5, "closed")], tasks, CLOSE)
+    assert out == {str(tasks[0].id): "merged", str(tasks[1].id): "merged"}
+    # Another sprint's floor record is not this sprint's, nor is a later one.
+    other = SimpleNamespace(decision_id="someone-else", timestamp=CLOSE)
+    assert _close_pr_outcomes(d, [other], [], tasks, CLOSE) == {}
+    later = SimpleNamespace(decision_id=str(d.id), timestamp=CLOSE + timedelta(hours=1))
+    assert _close_pr_outcomes(d, [later], [], tasks, CLOSE) == {}

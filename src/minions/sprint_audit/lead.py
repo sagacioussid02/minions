@@ -568,10 +568,12 @@ def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) ->
     for pr in floor.merged_prs:
         count = 0
         for q in questions:
-            if q.related_pr_number is not None:
-                if q.related_pr_number != pr:
-                    continue
-            elif q.related_pr_url is None or f"/pull/{pr}" not in q.related_pr_url:
+            # #826 r2 (Dot): the canonical PR URL only; /pull/7 never
+            # matches /pull/70, and a stamped number must agree with it.
+            ref = _pr_ref_of(q.related_pr_url)
+            if ref is None or ref[1] != pr:
+                continue
+            if q.related_pr_number is not None and q.related_pr_number != pr:
                 continue
             if not is_owner_touch(q):
                 continue
@@ -587,13 +589,21 @@ def owner_touches(*, floor: FloorResult, questions: Sequence[QuestionRecord]) ->
 
 
 def sprint_review_state(*, decision: Decision, questions: Sequence[QuestionRecord]) -> str | None:
-    """The sprint's ``sprint_review`` state from its question record:
-    ``answered`` once the owner answered it, ``open`` while it stands,
-    None when no review ask exists for the sprint."""
+    """The sprint's ``sprint_review`` state from its question record
+    (#826 r2): ``answered`` only when the owner answered it; ``open`` while
+    it waits (open, asked or escalated); otherwise its terminal reality,
+    ``withdrawn``, ``cancelled``, ``decided``, ``dropped``, or
+    ``answered_not_by_owner``. None when no review ask exists."""
     for q in questions:
         if q.kind != "sprint_review" or str(q.related_decision_id) != str(decision.id):
             continue
-        return "answered" if q.status is QuestionStatus.ANSWERED else "open"
+        if q.status is QuestionStatus.ANSWERED:
+            from minions.sprint_audit.touches import answered_by_owner
+
+            return "answered" if answered_by_owner(q) else "answered_not_by_owner"
+        if q.status in (QuestionStatus.OPEN, QuestionStatus.ASKED, QuestionStatus.ESCALATED):
+            return "open"
+        return str(q.status.value)
     return None
 
 

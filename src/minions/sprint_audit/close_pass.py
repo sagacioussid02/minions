@@ -1015,30 +1015,28 @@ def machinery_blocked_orders(tasks: Sequence[Task]) -> list[dict[str, Any]]:
 def owner_touches_for_sprint(
     *, decision: Decision, tasks: Sequence[Task], questions: Sequence[QuestionRecord]
 ) -> dict[str, Any]:
-    """Owner touches recorded on the sprint they BELONG to (D-D5): a
-    question belongs to this sprint when it names this decision, or when
-    it is about one of this sprint's PRs — even when the owner's answer
-    lands during a later sprint."""
-    pr_numbers = {t.pr_number for t in tasks if t.pr_number is not None}
-    mine: list[QuestionRecord] = []
-    for q in questions:
-        if (
-            str(q.related_decision_id) == str(decision.id)
-            or q.related_pr_number is not None
-            and q.related_pr_number in pr_numbers
-        ):
-            mine.append(q)
-    # One definition of an owner touch for both close records (touches.py):
-    # a question the crew put to itself and answered is crew work, and a
-    # withdrawn ask no longer holds.
-    from minions.sprint_audit.touches import answered_by_owner, is_owner_touch
+    """Owner touches recorded on the sprint they BELONG to (D-D5), bound by
+    the lead record's exact identity chain (#826 r2): this project, and
+    either a stamp of THIS decision or an exact PR identity (repo, number
+    and URL) of one of this sprint's own tasks. A bare PR number, or a
+    question stamped with another decision, never binds. Delivered asks
+    and the owner's answers are counted apart from withdrawn asks, the
+    sprint review, unsent asks and the crew's own questions."""
+    from minions.sprint_audit.lead import _question_scoped_to_sprint
+    from minions.sprint_audit.touches import classify, is_owner_touch, touch_counts
 
+    mine = [q for q in questions if _question_scoped_to_sprint(q, decision=decision, tasks=tasks)]
     touches = [q for q in mine if is_owner_touch(q)]
+    counts = touch_counts(mine)
     return {
         "total": len(touches),
-        "answered": sum(1 for q in touches if answered_by_owner(q)),
+        "answered": sum(1 for q in touches if classify(q) == "owner_answered"),
+        "asked": counts["owner_asked"],
         "question_ids": [str(q.id) for q in touches],
-        "crew_questions": len(mine) - len(touches),
+        "unsent_owner_asks": counts["owner_undelivered"],
+        "withdrawn": counts["withdrawn"],
+        "sprint_review": counts["sprint_review"],
+        "crew_questions": counts["crew"],
         "counted": "sprint_bound_owner_questions",
     }
 

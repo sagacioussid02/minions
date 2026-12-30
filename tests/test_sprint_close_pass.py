@@ -604,6 +604,12 @@ def test_owner_touch_on_late_answer_counts_on_its_own_sprint() -> None:
         answered_by="operator",
         answer="yes",
     )
+    # #826 r2 (Dot): a bare PR number never binds (another project's PR #7
+    # would count here); the exact identity of this sprint's task does.
+    assert cp.owner_touches_for_sprint(decision=d, tasks=[t], questions=[q])["total"] == 0
+    url = "https://github.com/acme/demo/pull/7"
+    t = t.model_copy(update={"pr_url": url})
+    q = q.model_copy(update={"related_pr_repo": "acme/demo", "related_pr_url": url})
     touches = cp.owner_touches_for_sprint(decision=d, tasks=[t], questions=[q])
     assert touches["total"] == 1 and touches["answered"] == 1
 

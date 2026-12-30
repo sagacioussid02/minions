@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -2121,29 +2122,56 @@ def _steer_in_window_sprints(
 
 
 def _close_pr_outcomes(
-    d: Decision, floor_records: Sequence[Any], runs: Sequence[Any]
-) -> dict[int, str]:
-    """What the close record knows of each PR of a closed sprint: "merged"
-    for a PR its latest floor record counted as merged (the at-close
-    truth), "closed" for a PR of this tenant's project that the PR sync
-    recorded closed without merging. A merged PR is never downgraded."""
-    from minions.sprint_audit.lead import floor_result_from_entry
+    d: Decision,
+    floor_records: Sequence[Any],
+    runs: Sequence[Any],
+    tasks: Sequence[Any] = (),
+    cutoff: datetime | None = None,
+) -> dict[str, str]:
+    """What the close record knows of each order's PR, keyed by task id
+    (#826 r2, Dot): "merged" for an order of this decision whose PR the
+    floor record written by the close (at or before ``cutoff``) counted as
+    merged; "closed" for an order whose own run (this decision, this task,
+    the same PR URL) the PR sync observed closed by the cutoff. Another
+    sprint's run, another repo's PR with the same number, and a later
+    observation never rewrite the frozen record. A merged PR is never
+    downgraded; an order with no PR gets no outcome."""
+    from minions.sprint_audit.lead import _pr_ref_of, floor_result_from_entry
 
-    out: dict[int, str] = {}
-    for run in runs:
-        same_tenant = str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
-        if (
-            same_tenant
-            and getattr(run, "project", None) == d.project
-            and getattr(run, "pr_state", None) == "closed"
-            and isinstance(getattr(run, "pr_number", None), int)
-        ):
-            out[run.pr_number] = "closed"
-    mine = [e for e in floor_records if e.decision_id == str(d.id)]
+    mine = [
+        e
+        for e in floor_records
+        if e.decision_id == str(d.id)
+        and (cutoff is None or getattr(e, "timestamp", None) is None or e.timestamp <= cutoff)
+    ]
+    merged_prs: set[int] = set()
     if mine:
         floor = floor_result_from_entry(mine[-1])
-        for pr in floor.merged_prs if floor is not None else ():
-            out[int(pr)] = "merged"
+        merged_prs = {int(p) for p in (floor.merged_prs if floor is not None else ())}
+    out: dict[str, str] = {}
+    for t in tasks:
+        if str(getattr(t, "decision_id", "")) != str(d.id) or t.pr_number is None:
+            continue
+        ref = _pr_ref_of(t.pr_url)
+        if ref is None or ref[1] != t.pr_number:
+            continue
+        if t.pr_number in merged_prs:
+            out[str(t.id)] = "merged"
+            continue
+        for run in runs:
+            if (
+                str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
+                and getattr(run, "project", None) == d.project
+                and str(getattr(run, "decision_id", "")) == str(d.id)
+                and (getattr(run, "task_id", None) in (None, str(t.id)))
+                and _pr_ref_of(getattr(run, "pr_url", None)) == ref
+                and getattr(run, "pr_state", None) == "closed"
+            ):
+                seen = getattr(run, "last_synced_at", None)
+                if cutoff is not None and (seen is None or seen > cutoff):
+                    continue  # observed after the close: an addendum, not the record
+                out[str(t.id)] = "closed"
+                break
     return out
 
 
@@ -2186,7 +2214,8 @@ def _learn_from_closed_sprints(
     for c in candidates(store.list_all()):
         d = c.decision
         tenant = resolve_tenant(d.tenant_id)
-        if tenant is None or audit_store.for_decision(tenant, str(d.id)) is None:
+        audit = audit_store.for_decision(tenant, str(d.id)) if tenant is not None else None
+        if audit is None:
             continue
         tasks = list(task_store.list_by_decision(d.id))
         if not tasks:
@@ -2201,7 +2230,9 @@ def _learn_from_closed_sprints(
                 project=d.project,
                 tasks=learnable,
                 store=learning_store,
-                pr_outcomes=_close_pr_outcomes(d, floor_records, runs),
+                pr_outcomes=_close_pr_outcomes(
+                    d, floor_records, runs, tasks, getattr(audit, "created_at", None)
+                ),
             )
             apply_sprint_review_thumbs(
                 project=d.project,

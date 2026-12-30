@@ -96,11 +96,19 @@ def test_merged_and_blocked_fact_lines(tmp_path: Path) -> None:
         d, "Docs", status="blocked", payload={"last_dispatch_skip": {"code": "open_pr_cap"}}
     )
     store = _store(tmp_path)
+    unrecorded = _task(d, "Add import", pr_number=43)
     write_sprint_close_learnings(
-        project="go-tally", tasks=[merged, blocked, prose, stamped], store=store
+        project="go-tally",
+        tasks=[merged, blocked, prose, stamped, unrecorded],
+        store=store,
+        pr_outcomes={str(merged.id): "merged"},
     )
     facts = {r.source_id: r.fact for r in store.list_all()}
     assert facts[str(merged.id)] == "go-tally order 'Add export' merged (PR #42)"
+    # #826 r2: done is not a merge when the close record holds none.
+    assert facts[str(unrecorded.id)] == (
+        "go-tally order 'Add import' done, merge not recorded (PR #43)"
+    )
     assert facts[str(blocked.id)] == "go-tally order 'Fix totals' blocked: preflight_failed"
     # prose is not a reason code: plain fallback
     assert facts[str(prose.id)] == "go-tally order 'Spike' blocked: blocked"
