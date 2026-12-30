@@ -2175,6 +2175,11 @@ def _close_pr_outcomes(
         if t.pr_number in counted and (str(t.id), t.pr_number, ref) in receipt_orders:
             out[str(t.id)] = "merged"
             continue
+        # #826 r5 (Dot): the latest trustworthy observation of this order's
+        # own PR at or before the cutoff decides; a closed PR that was
+        # reopened before the close is not "closed", and two observations at
+        # the same time that disagree are unknown.
+        seen: list[tuple[Any, str]] = []
         for run in runs:
             if (
                 str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
@@ -2182,13 +2187,16 @@ def _close_pr_outcomes(
                 and str(getattr(run, "decision_id", "")) == str(d.id)
                 and str(getattr(run, "task_id", None) or "") == str(t.id)
                 and _pr_ref_of(getattr(run, "pr_url", None)) == ref
-                and getattr(run, "pr_state", None) == "closed"
             ):
-                seen = getattr(run, "last_synced_at", None)
-                if seen is None or seen > cutoff:
-                    continue  # observed after the close: an addendum, not the record
+                at = getattr(run, "last_synced_at", None)
+                state = getattr(run, "pr_state", None)
+                if at is not None and at <= cutoff and state in ("open", "closed", "merged"):
+                    seen.append((at, str(state)))
+        if seen:
+            latest = max(at for at, _ in seen)
+            states = {st for at, st in seen if at == latest}
+            if states == {"closed"}:
                 out[str(t.id)] = "closed"
-                break
     return out
 
 

@@ -315,3 +315,20 @@ def test_826_r4_per_order_freezes_the_pr_url() -> None:
         decision=d, tasks=[t], prs=[SprintPR(number=7, merged=True, files=(), task_id=str(t.id))]
     )
     assert rows[0]["pr_url"] == URL + "7"
+
+
+def test_826_r5_the_latest_observation_by_the_cutoff_decides() -> None:
+    d = decision(0)
+    t = _t(d, 5)
+    tid = str(t.id)
+    closed_early = _run(d, 5, "closed", task_id=tid, seen=CLOSE - timedelta(hours=2))
+    reopened = _run(d, 5, "open", task_id=tid, seen=CLOSE - timedelta(minutes=5))
+    # Closed, then reopened before the close: not "closed".
+    assert _close_pr_outcomes(d, _terminal(d), [closed_early, reopened], [t]) == {}
+    assert _close_pr_outcomes(d, _terminal(d), [reopened, closed_early], [t]) == {}
+    # Two observations at the same time that disagree: unknown.
+    tie = _run(d, 5, "open", task_id=tid, seen=CLOSE - timedelta(hours=2))
+    assert _close_pr_outcomes(d, _terminal(d), [closed_early, tie], [t]) == {}
+    # Reopened, then closed again before the close: "closed".
+    closed_late = _run(d, 5, "closed", task_id=tid, seen=CLOSE - timedelta(minutes=1))
+    assert _close_pr_outcomes(d, _terminal(d), [reopened, closed_late], [t]) == {tid: "closed"}
