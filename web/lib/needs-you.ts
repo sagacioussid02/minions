@@ -76,9 +76,8 @@ export type QuestionsWaiting = {
   highRisk: number;
   nextDrop: string | null;
   /**
-   * Crew-approved, green PRs waiting for the owner to merge (beta design
-   * rule 4). Counted apart: they have no deadline and are never dropped, so
-   * they are not "high-risk questions".
+   * Pending merge requests (questions, not a verified PR readiness count).
+   * Counted apart: they have no deadline and are never dropped.
    */
   readyToMerge?: number;
 };
@@ -277,7 +276,7 @@ export function questionsLine(q: QuestionsWaiting, now: Date = new Date()): stri
   const ready = q.readyToMerge ?? 0;
   if (q.total === 0 && ready === 0) return null;
   const parts: string[] = [];
-  if (ready > 0) parts.push(`${ready} PR${ready === 1 ? "" : "s"} ready for you to merge`);
+  if (ready > 0) parts.push(`${ready} merge request${ready === 1 ? "" : "s"} waiting on you`);
   if (q.total === 0) return parts.join(" · ");
   parts.push(`${q.total} question${q.total === 1 ? "" : "s"}`);
   if (q.nextDecide) {
