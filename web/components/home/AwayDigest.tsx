@@ -10,6 +10,7 @@ import {
 } from "@/lib/lively-home";
 import type { SiteView } from "@/lib/sentry";
 import { costQueryKey, costScope, fetchCostFor } from "@/lib/cost-client";
+import { formatLocalDate } from "@/lib/time-format";
 import type {
   ActivityEvent,
   CostSummary,
@@ -174,7 +175,10 @@ function DigestView({
           href="/hq/prs"
           label="PRs merged"
           value={digest.prsMerged}
-          empty="No PRs merged"
+          // #801: the tile counts this period only; say so, and when the last
+          // merge was, so it never contradicts "Done without you".
+          empty={firstVisit ? "None in the last 24 hours" : "None since your last visit"}
+          note={digest.lastMergedAt ? `Last merged ${formatLocalDate(new Date(digest.lastMergedAt))}` : undefined}
         />
         <DigestTile
           href="/hq#activity"
@@ -206,6 +210,7 @@ function DigestTile({
   label,
   value,
   empty,
+  note,
   urgent = false,
   danger = false,
 }: {
@@ -213,6 +218,8 @@ function DigestTile({
   label: string;
   value: number;
   empty: string;
+  /** A muted line under an empty tile (#801). */
+  note?: string;
   urgent?: boolean;
   danger?: boolean;
 }) {
@@ -240,6 +247,7 @@ function DigestTile({
       ) : (
         <div className="text-sm text-[var(--text-muted)]">{empty}</div>
       )}
+      {value === 0 && note && <div className="text-xs text-[var(--text-muted)]">{note}</div>}
     </Link>
   );
 }

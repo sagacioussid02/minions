@@ -315,6 +315,12 @@ export type LedgerRow = {
   gates: LedgerGate[];
   undo: string | null;
   error: string | null;
+  /**
+   * #801: when the PR sync recorded this PR merged (engineer_runs, the same
+   * records Home's "PRs merged" counts), else null. A merge action whose PR
+   * never merged is an attempt, not something done.
+   */
+  merged_at?: string | null;
 };
 
 /** Actions the crew took (or, in shadow, would have) on its own. */
@@ -328,7 +334,26 @@ export function ledgerLine(r: LedgerRow): string {
   if (r.action === "conflict_resolution") {
     return r.shadow ? `Would have resolved the conflict on ${pr}` : `Resolved the conflict on ${pr}`;
   }
-  return r.shadow ? `Would have merged ${pr}` : `Merged ${pr}`;
+  if (r.shadow) return `Would have merged ${pr}`;
+  // #801: "Merged" only when the PR sync recorded the merge; an attempt that
+  // GitHub refused (or that is not confirmed yet) says so. A row read
+  // without the merge record (merged_at undefined) keeps the old wording.
+  if (r.merged_at === null) return `Tried to merge ${pr}; it is not merged`;
+  return `Merged ${pr}`;
+}
+
+/**
+ * #801: the PRs Home counts as merged, from the same records: one per PR
+ * the sync recorded merged. "Done without you" lists the crew's own merges
+ * among these; the "PRs merged" tile counts these since the last visit.
+ */
+export function lastMergedAt(mergedAt: readonly string[]): string | null {
+  let best: number | null = null;
+  for (const t of mergedAt) {
+    const ms = new Date(t).getTime();
+    if (Number.isFinite(ms) && (best === null || ms > best)) best = ms;
+  }
+  return best === null ? null : new Date(best).toISOString();
 }
 
 /** Done by the crew vs. recorded in shadow mode, which did nothing. */
@@ -350,14 +375,28 @@ function gatesOf(raw: unknown): LedgerGate[] {
 
 export async function loadLedger(db: Sql, tenantId: string, limit = 30): Promise<LedgerRow[] | null> {
   try {
+    // #801: each merge row carries the PR sync's own merge record for its
+    // PR (engineer_runs, the records the "PRs merged" tile counts), so the
+    // list never says "Merged" for a PR that is still open.
     const rows = (await db`
-      SELECT ts, project, payload
-      FROM activity_log
-      WHERE tenant_id = ${tenantId} AND event = 'autonomous_action'
-        AND payload->>'action' IN ('merge', 'conflict_resolution')
-      ORDER BY ts DESC
+      SELECT a.ts, a.project, a.payload, m.merged_at
+      FROM activity_log a
+      LEFT JOIN LATERAL (
+        SELECT MIN(e.payload->>'merged_at') AS merged_at
+        FROM engineer_runs e
+        WHERE e.tenant_id = a.tenant_id AND e.pr_state = 'merged'
+          AND e.pr_url = a.payload->>'pr_url'
+      ) m ON true
+      WHERE a.tenant_id = ${tenantId} AND a.event = 'autonomous_action'
+        AND a.payload->>'action' IN ('merge', 'conflict_resolution')
+      ORDER BY a.ts DESC
       LIMIT ${limit}
-    `) as { ts: unknown; project: string; payload: Record<string, unknown> | null }[];
+    `) as {
+      ts: unknown;
+      project: string;
+      payload: Record<string, unknown> | null;
+      merged_at?: unknown;
+    }[];
     const out: LedgerRow[] = [];
     for (const r of rows) {
       const p = r.payload ?? {};
@@ -378,6 +417,12 @@ export async function loadLedger(db: Sql, tenantId: string, limit = 30): Promise
         gates: gatesOf(p.gates),
         undo: typeof p.undo === "string" && p.undo ? p.undo : null,
         error: typeof p.error === "string" && p.error ? p.error : null,
+        merged_at:
+          action === "merge" && !(p.shadow === true)
+            ? r.merged_at
+              ? new Date(String(r.merged_at)).toISOString()
+              : null
+            : undefined,
       });
     }
     return out;

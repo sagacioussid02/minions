@@ -226,3 +226,61 @@ test("#793 review queue is the distinct confirmed implementation subset", async 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].title, "Actual PR title");
 });
+
+// #801: Home's "PRs merged" and "Done without you" read the same merge records.
+test("a merge the PR sync never recorded reads as an attempt, not as merged (#801)", () => {
+  assert.equal(lh.ledgerLine(led({ merged_at: "2026-12-28T07:29:54Z" })), "Merged PR #7");
+  assert.equal(lh.ledgerLine(led({ merged_at: null })), "Tried to merge PR #7; it is not merged");
+  assert.equal(lh.ledgerLine(led({ shadow: true, merged_at: null })), "Would have merged PR #7");
+  assert.equal(lh.lastMergedAt(["2026-12-26T00:00:00Z", "2026-12-28T07:29:54Z", "bad"]), "2026-12-28T07:29:54.000Z");
+  assert.equal(lh.lastMergedAt([]), null);
+});
+
+test("the ledger joins each merge to the PR sync's own merge record, in real SQL (PGlite, #801)", async (t) => {
+  let PGlite;
+  try {
+    ({ PGlite } = require("@electric-sql/pglite"));
+  } catch {
+    t.skip("PGlite not installed");
+    return;
+  }
+  const db = new PGlite();
+  await db.exec(`
+    CREATE TABLE activity_log (tenant_id text, project text, event text, payload jsonb, ts timestamptz);
+    CREATE TABLE engineer_runs (tenant_id text, pr_url text, pr_state text, payload jsonb);
+  `);
+  const act = (pr, ts, extra = {}) =>
+    db.query("INSERT INTO activity_log VALUES ('t1', 'ts-tally', 'autonomous_action', $1, $2)", [
+      JSON.stringify({ action: "merge", outcome: "merge", shadow: false, pr_number: pr, pr_url: `https://github.com/o/r/pull/${pr}`, ...extra }),
+      ts,
+    ]);
+  await act(9, "2026-12-28T04:34:53Z");
+  await act(3, "2026-12-25T17:29:02Z"); // the merge GitHub then refused
+  await act(5, "2026-12-25T17:28:25Z");
+  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/9', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-28T04:34:53.097Z" })]);
+  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/3', 'open', '{}')");
+  await db.query("INSERT INTO engineer_runs VALUES ('t1', 'https://github.com/o/r/pull/5', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-25T17:28:35.639Z" })]);
+  // Another tenant's merge record for the same URL never counts here.
+  await db.query("INSERT INTO engineer_runs VALUES ('t2', 'https://github.com/o/r/pull/3', 'merged', $1)", [JSON.stringify({ merged_at: "2026-12-25T18:00:00Z" })]);
+  const tagged = async (strings, ...vals) => {
+    let text = strings[0];
+    for (let i = 1; i < strings.length; i++) text += `$${i}` + strings[i];
+    return (await db.query(text, vals)).rows;
+  };
+  const rows = await lh.loadLedger(tagged, "t1");
+  assert.equal(JSON.stringify(rows.map((r) => lh.ledgerLine(r))), JSON.stringify([
+    "Merged PR #9",
+    "Tried to merge PR #3; it is not merged",
+    "Merged PR #5",
+  ]));
+  assert.equal(rows[0].merged_at, "2026-12-28T04:34:53.097Z");
+  await db.close();
+});
+
+test("the PRs merged tile names its period and the last merge (#801)", () => {
+  const comp = fs.readFileSync(path.join(__dirname, "..", "components/home/AwayDigest.tsx"), "utf8");
+  assert.doesNotMatch(comp, /empty="No PRs merged"/);
+  assert.match(comp, /None since your last visit/);
+  assert.match(comp, /None in the last 24 hours/);
+  assert.match(comp, /Last merged \$\{formatLocalDate/);
+});
