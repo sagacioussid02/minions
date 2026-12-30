@@ -89,11 +89,23 @@ def current_run() -> RunHandle | None:
 class RunHandle:
     """One run and the calls that move it through its states."""
 
-    def __init__(self, run: Run, store: RunStoreLike | None, *, clock: Clock = _utcnow) -> None:
+    def __init__(
+        self,
+        run: Run,
+        store: RunStoreLike | None,
+        *,
+        clock: Clock = _utcnow,
+        founder_legacy: bool = False,
+    ) -> None:
         self._run = run
         self._store = store
         self._clock = clock
         self._last_step = "run"
+        #: Opened with no tenant, so recorded under the founder: the founder's
+        #: own legacy work, not an explicit tenant job that names the founder's
+        #: tenant (#166, Dot #795). Not persisted; a run picked up by id with
+        #: an explicit tenant is never legacy.
+        self.founder_legacy = founder_legacy
 
     @property
     def run(self) -> Run:
@@ -243,7 +255,12 @@ def start_run(
         parent_id=_parent_id(parent, inherit_parent), subject=subject or {},
         title=title[:200] or kind, actor=actor, created_at=clock(), updated_at=clock(),
     )  # fmt: skip
-    handle = RunHandle(run, (store or _default_store()) if tenant else None, clock=clock)
+    handle = RunHandle(
+        run,
+        (store or _default_store()) if tenant else None,
+        clock=clock,
+        founder_legacy=not tenant_id and tenant is not None,
+    )
     handle._safe("create", lambda: handle._store.save(run))  # type: ignore[union-attr]
     return handle.start()
 
@@ -261,7 +278,7 @@ def load_run(
     except Exception:  # noqa: BLE001
         logger.warning("could not load run %s", run_id, exc_info=True)
         return None
-    return RunHandle(run, st) if run is not None else None
+    return RunHandle(run, st, founder_legacy=not tenant_id) if run is not None else None
 
 
 @contextmanager
