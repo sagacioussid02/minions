@@ -105,16 +105,23 @@ def check_tenant(tenant_id: str) -> None:
     require_tenant(tenant_id)
 
 
-def check_history(scope: LessonScope, events: list[LessonEvent]) -> list[LessonEvent]:
-    """The stored events of one lesson, refused whole if any is invalid."""
+def check_history(stored: TrustedBinding, events: list[LessonEvent]) -> list[LessonEvent]:
+    """Every stored event of one bound lesson, refused whole if any is one
+    the store would never have written: another scope, a state without T-2
+    evidence, a use before the lesson was bound, or a step without its
+    prerequisite (Dot, #788)."""
+    scope = stored.scope
     for e in events:
+        if e.scope != scope:
+            raise InvalidHistoryError("a stored event is not of the lesson's binding")
         if e.state not in ADMITTED:
             raise InvalidHistoryError(f"a stored {e.state} event has no T-2 evidence")
-    mine = [e for e in events if e.scope == scope]
-    bad = status(scope, mine).invalid
+        if e.source_time < stored.bound_at - CLOCK_SKEW:
+            raise InvalidHistoryError("a stored event predates the lesson's binding")
+    bad = status(scope, events).invalid
     if bad:
         raise InvalidHistoryError("stored lesson history is invalid: " + "; ".join(bad))
-    return mine
+    return events
 
 
 def retro_id_of(record: AgentLearningRecord) -> str:
@@ -162,9 +169,7 @@ def check_event(
     if stored.scope != event.scope:
         raise UnboundLessonError("the event's scope is not the lesson's binding")
     check_source(stored, retro)
-    check_history(stored.scope, prior)
-    if any(p.scope != stored.scope for p in prior):
-        raise InvalidHistoryError("a stored event is not of the lesson's binding")
+    check_history(stored, prior)
     key = event.idempotency_key
     for p in prior:
         if p.idempotency_key == key:
@@ -309,5 +314,5 @@ class LessonStore:
             return []
         check_source(stored, self.retros.get(stored.source_ref))
         if stored.scope != scope:
-            return []
-        return check_history(scope, rows)
+            raise UnboundLessonError("the scope is not the lesson's binding")
+        return check_history(stored, rows)

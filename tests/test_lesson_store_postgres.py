@@ -196,7 +196,7 @@ def _binding_sql(**over: str) -> str:
     given columns (and their JSON) replaced, so only the guard can refuse it."""
     cols = {
         "project_id": "project_id", "generation": "generation", "source_ref": "source_ref",
-        "decision_id": "decision_id",
+        "decision_id": "decision_id", "bound_at": "bound_at",
     }  # fmt: skip
     cols.update(over)
     js = "jsonb_set(binding, '{binding,lesson_id}', to_jsonb(%(lesson)s::text))"
@@ -208,7 +208,7 @@ def _binding_sql(**over: str) -> str:
         "INSERT INTO lesson_bindings SELECT tenant_id, %(lesson)s::uuid, lesson_version, "
         f"{cols['project_id']}, {cols['generation']}, seat, source_kind, {cols['source_ref']}, "
         f"source_item, source_revision, {cols['decision_id']}, terminal_receipt_id, protection, "
-        f"bound_at, {js} FROM lesson_bindings"
+        f"{cols['bound_at']}, {js} FROM lesson_bindings"
     )
 
 
@@ -244,6 +244,32 @@ def test_native_app_role_cannot_write_what_the_store_forbids(pg) -> None:  # typ
         with pytest.raises(psycopg.errors.CheckViolation, match="source retro"):
             as_app(_binding_sql(**over), {"lesson": str(uuid4())})
         assert why
+    # A binding made before its retro was written (Dot #788 r2 item 2).
+    with pytest.raises(psycopg.errors.CheckViolation, match="source retro"):
+        as_app(
+            _binding_sql(
+                bound_at=f"'{(r.written_at - timedelta(days=1)).isoformat()}'::timestamptz"
+            ),
+            {"lesson": str(uuid4())},
+        )
+    # A use a day before the binding, and an event seen before it happened.
+    early = ev(tb.scope, "presented", -60 * 24, run_id="run-early")
+    with pytest.raises(psycopg.errors.CheckViolation, match="predates"):
+        as_app(
+            "INSERT INTO lesson_events VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s)",
+            (*_event_cols(early), Jsonb(early.model_dump(mode="json"))),
+        )
+    seen = ev(tb.scope, "presented", 30, run_id="run-seen")
+    unseen = seen.model_construct(
+        **{**dict(seen), "observed_at": seen.source_time - timedelta(hours=1)}
+    )
+    with pytest.raises(psycopg.errors.CheckViolation, match="observed"):
+        as_app(
+            "INSERT INTO lesson_events VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s)",
+            (*_event_cols(unseen), Jsonb(unseen.model_dump(mode="json"))),
+        )
     # Applied and verified: complete, model-valid rows with correct hashes.
     for state in ("applied", "verified"):
         e = ev(tb.scope, state, 5)

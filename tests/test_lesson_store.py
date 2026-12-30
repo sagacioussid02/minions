@@ -17,6 +17,7 @@ from minions.lessons.provenance import (
     TrustedBinding,
     UntrustedSourceError,
     bind_from_retro,
+    check_source,
     close_pin,
     closes_from,
     decays_trusted,
@@ -180,8 +181,8 @@ def receipt(r: Retro, *, cutoff: datetime, kind: str = "floor", **kw: object) ->
 
 def pin(r: Retro, **kw: object) -> ClosePin:
     base: dict[str, object] = {
-        "tenant_id": r.tenant_id, "project_id": r.project_id, "generation": r.generation,
-        "decision_id": r.decision_id, "window_start": r.window_start,
+        "tenant_id": r.tenant_id, "project_id": r.project_id, "project": r.project,
+        "generation": r.generation, "decision_id": r.decision_id, "window_start": r.window_start,
         "window_end": r.window_start + timedelta(days=7),
     }  # fmt: skip
     base.update(kw)
@@ -278,6 +279,33 @@ def test_name_only_receipts_are_refused_across_siblings_generations_and_windows(
     assert closes_from(scope, [twin, other], lookup, {"d1": real_pin}.get) == []
 
 
+def test_close_needs_the_exact_window_end_name_and_receipt_id() -> None:
+    """Dot #788 r2 item 1: the close pass sets cutoff to the frozen window's
+    end and keys the receipt by the decision's own project name."""
+    real = retro(decision="d1", window=T0 + timedelta(days=7))
+    p = pin(real)
+    scope = bind_from_retro(lesson(real), real, bound_at=BOUND + timedelta(days=30)).scope
+    terminals: dict[tuple[str, str, str], TerminalReceipt] = {}
+
+    def lookup(t: str, proj: str, d: str) -> TerminalReceipt | None:
+        return terminals.get((t, proj, d))
+
+    for cutoff in (real.window_start + timedelta(hours=1), p.window_end + timedelta(days=20)):
+        terminals[(T, "go-tally", "d1")] = receipt(real, cutoff=cutoff)
+        assert closes_from(scope, [real], lookup, {"d1": p}.get) == []
+    terminals[(T, "go-tally", "d1")] = receipt(real, cutoff=p.window_end)
+    assert len(closes_from(scope, [real], lookup, {"d1": p}.get)) == 1
+    # An alternate display name with its own receipt, under the same canonical
+    # pin: the decision's own name is go-tally, so neither counts.
+    alt = retro(decision="d1", window=T0 + timedelta(days=7), project="go-tally-old")
+    terminals[(T, "go-tally-old", "d1")] = receipt(alt, cutoff=p.window_end)
+    assert closes_from(scope, [alt], lookup, {"d1": p}.get) == []
+    # A receipt whose id is not the one the close pass gives.
+    terminals[(T, "go-tally", "d1")] = receipt(real, cutoff=p.window_end, id="other-id")
+    forged = real.model_copy(update={"terminal_receipt_id": "other-id"})
+    assert closes_from(scope, [forged], lookup, {"d1": p}.get) == []
+
+
 def test_close_pin_comes_from_the_decision() -> None:
     from types import SimpleNamespace
 
@@ -289,15 +317,19 @@ def test_close_pin_comes_from_the_decision() -> None:
     start, end = T0, T0 + timedelta(days=7)
     stamp = {"enabled": True, "tenant_id": T, "project_id": P, "generation": 1}
     d = Decision(
-        id="d1", tenant_id=T, structured_plan=SimpleNamespace(knowledge=stamp),
+        id="d1", tenant_id=T, project="go-tally", structured_plan=SimpleNamespace(knowledge=stamp),
         __pydantic_extra__={FROZEN_START_KEY: start.isoformat(), FROZEN_END_KEY: end.isoformat()},
     )  # fmt: skip
     got = close_pin(d)
-    assert got is not None and (got.project_id, got.generation, got.window_start) == (P, 1, start)
+    assert got is not None
+    assert (got.project_id, got.project, got.generation, got.window_end) == (P, "go-tally", 1, end)
     for bad in (
         {**stamp, "enabled": False},
+        {**stamp, "enabled": "false"},
+        {**stamp, "enabled": 1},
         {**stamp, "tenant_id": OTHER_T},
         {**stamp, "generation": None},
+        {**stamp, "generation": True},
     ):
         d.structured_plan = SimpleNamespace(knowledge=bad)
         assert close_pin(d) is None
@@ -417,6 +449,34 @@ def test_json_stored_history_is_validated_not_projected(store) -> None:  # type:
     _inject(s, ev(scope, "cited", 5, run_id="run-z"))
     with tenant_scope(T), pytest.raises(InvalidHistoryError, match="never presented"):
         s.events(scope)
+
+
+def test_json_persisted_chronology_matches_the_append_rule(store) -> None:  # type: ignore[no-untyped-def]
+    """Dot #788 r2 item 2: a use before the binding, injected around the
+    store, is refused on read and blocks appends, as append would."""
+    s, _, r = store
+    rec = lesson(r)
+    with tenant_scope(T):
+        tb, _ = s.bind(rec, bound_at=BOUND)
+        s.append(ev(tb.scope, "presented", 1))
+    _inject(s, ev(tb.scope, "presented", -60 * 24))
+    with tenant_scope(T):
+        with pytest.raises(InvalidHistoryError, match="predates"):
+            s.events(tb.scope)
+        with pytest.raises(InvalidHistoryError, match="predates"):
+            s.append(ev(tb.scope, "presented", 2))
+        # Asking with another scope of the lesson is refused, not filtered.
+        with pytest.raises(UnboundLessonError):
+            s.events(tb.scope.model_copy(update={"seat": "reviewer"}))
+
+
+def test_a_binding_made_before_its_retro_was_written_is_refused() -> None:
+    r = retro()
+    tb = bind_from_retro(lesson(r), r, bound_at=BOUND)
+    early = tb.model_copy(update={"bound_at": r.written_at - timedelta(minutes=1)})  # type: ignore[operator]
+    with pytest.raises(UnboundLessonError, match="written after"):
+        check_source(early, r)
+    assert check_source(tb, r) == r
 
 
 def test_json_source_is_rechecked_on_read_and_append(store) -> None:  # type: ignore[no-untyped-def]

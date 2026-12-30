@@ -182,5 +182,5 @@ class PostgresLessonStore:
             return []
         check_source(stored, retro)
         if stored.scope != scope:
-            return []
-        return check_history(scope, rows)
+            raise UnboundLessonError("the scope is not the lesson's binding")
+        return check_history(stored, rows)

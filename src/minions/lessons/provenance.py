@@ -65,7 +65,7 @@ from minions.lessons.state import (
 )
 from minions.models.learning import AgentLearningRecord
 from minions.retro.model import LessonCandidate, Retro
-from minions.sprint_audit.close_pass import TerminalReceipt
+from minions.sprint_audit.close_pass import TerminalReceipt, terminal_receipt_id
 
 SourceKind = Literal["retro"]
 Protection = Literal["standard", "owner", "safety"]
@@ -290,6 +290,8 @@ def check_source(stored: TrustedBinding, retro: Retro | None) -> Retro:
         or retro.terminal_receipt_id != stored.terminal_receipt_id
     ):
         raise UnboundLessonError("the binding's source retro is not the one it was bound to")
+    if retro.written_at is None or stored.bound_at < _utc(retro.written_at):
+        raise UnboundLessonError("the binding's source retro was written after it was bound")
     matches = [c for c in retro.lessons if f"{_seat(c.seat)}:{c.cause}" == stored.source_item]
     if len(matches) != 1 or candidate_revision(retro, matches[0]) != stored.source_revision:
         raise UnboundLessonError("the binding's source candidate changed or is ambiguous")
@@ -327,6 +329,9 @@ class ClosePin(BaseModel):
 
     tenant_id: str
     project_id: str
+    #: The decision's own project display name, which keys its terminal
+    #: receipt (``close_pass.terminal_receipt_id``).
+    project: str
     generation: int
     decision_id: str
     window_start: datetime
@@ -337,6 +342,20 @@ class ClosePin(BaseModel):
     def _id(cls, v: str) -> str:
         return _uuid(v)
 
+    @field_validator("project", "decision_id")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        if not v or v != v.strip():
+            raise ValueError("required")
+        return v
+
+    @field_validator("generation", mode="before")
+    @classmethod
+    def _generation(cls, v: object) -> int:
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError("generation must be an integer from 1")
+        return v
+
     @field_validator("window_start", "window_end")
     @classmethod
     def _aware(cls, v: datetime) -> datetime:
@@ -344,8 +363,6 @@ class ClosePin(BaseModel):
 
     @model_validator(mode="after")
     def _ordered(self) -> ClosePin:
-        if isinstance(self.generation, bool) or self.generation < 1:
-            raise ValueError("generation starts at 1")
         if self.window_end <= self.window_start:
             raise ValueError("a window ends after it starts")
         return self
@@ -361,7 +378,14 @@ def close_pin(decision: Any) -> ClosePin | None:
     pin = plan_pin(decision)
     window = frozen_window(decision)
     generation = pin.get("generation")
-    if not pin.get("enabled") or window is None or not isinstance(generation, int):
+    project = getattr(decision, "project", None)
+    if (
+        pin.get("enabled") is not True
+        or window is None
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or not isinstance(project, str)
+    ):
         return None
     if not _same_uuid(pin.get("tenant_id"), getattr(decision, "tenant_id", None)):
         return None
@@ -369,6 +393,7 @@ def close_pin(decision: Any) -> ClosePin | None:
         return ClosePin(
             tenant_id=str(pin.get("tenant_id")),
             project_id=str(pin.get("project_id")),
+            project=project,
             generation=generation,
             decision_id=str(decision.id),
             window_start=window.start,
@@ -394,11 +419,14 @@ def closes_from(
 
     - the retro is of exactly the lesson's scope;
     - the sprint's own decision, read by ``pin_for(decision_id)``, pins the
-      same tenant, canonical project and generation, and the retro's window
-      is the window frozen at that decision's approval;
+      same tenant, canonical project and generation, the retro's window is
+      the window frozen at that decision's approval, and the retro carries
+      the decision's own project display name;
     - the terminal receipt (``terminal_for(tenant_id, project, decision_id)``)
-      is the retro's, of the same tenant, project name and decision, of kind
-      ``floor`` or ``unverified``, with a cutoff after the window started;
+      is the retro's, has exactly the id the close pass gives that tenant,
+      decision project name and decision, is of kind ``floor`` or
+      ``unverified``, and its cutoff is exactly the frozen window's end (the
+      close pass sets cutoff to the window's end, Dot #788 r2);
     - no other retro given claims the same receipt.
 
     A name alone proves nothing: the terminal receipt id is keyed by display
@@ -426,6 +454,7 @@ def closes_from(
             or not _same_uuid(pin.project_id, scope.project_id)
             or pin.generation != scope.generation
             or pin.window_start != _utc(r.window_start)
+            or pin.project != r.project
         ):
             continue
         receipt = terminal_for(r.tenant_id, r.project, r.decision_id)
@@ -436,8 +465,9 @@ def closes_from(
             or not _same_uuid(receipt.tenant_id, r.tenant_id)
             or receipt.project != r.project
             or receipt.decision_id != r.decision_id
+            or receipt.id != terminal_receipt_id(receipt.tenant_id, pin.project, pin.decision_id)
             or receipt.cutoff.tzinfo is None
-            or _utc(receipt.cutoff) <= pin.window_start
+            or _utc(receipt.cutoff) != pin.window_end
         ):
             continue
         found[receipt.id] = TerminalClose(

@@ -22,6 +22,9 @@
 --     just its id: a foreign key alone bypasses RLS and ignores scope). The
 --     candidate's text and revision are checked by the store, which has the
 --     lesson record; the database does not claim to attest them;
+--   * a binding is not made before its retro was written;
+--   * an event is not used more than 5 minutes before its lesson was bound,
+--     nor seen before it happened (the model's own 5-minute skew);
 --   * a citation needs a stored presentation of the same lesson version by
 --     the same decision and presenting run, no later than the citation.
 -- Neither guard touches existing rows of knowledge_retros.
@@ -98,6 +101,8 @@ CREATE TABLE IF NOT EXISTS lesson_events (
         AND ((state = 'presented' AND order_id IS NULL AND order_revision IS NULL)
              OR (state = 'cited' AND order_id IS NOT NULL AND order_revision IS NOT NULL))
     ),
+    -- The model's own rule: an event is not seen before it happens (5 min skew).
+    CONSTRAINT lesson_events_observed CHECK (source_time <= observed_at + interval '5 minutes'),
     CONSTRAINT lesson_events_identity CHECK ((
         jsonb_typeof(event) = 'object'
         AND event->'scope'->>'tenant_id' = tenant_id::text
@@ -131,6 +136,8 @@ BEGIN
           AND r.decision_id = NEW.decision_id
           AND r.terminal_receipt_id = NEW.terminal_receipt_id
           AND r.status = 'written'
+          AND r.written_at IS NOT NULL
+          AND NEW.bound_at >= r.written_at
           AND jsonb_typeof(r.lessons) = 'array'
           AND (SELECT count(*) FROM jsonb_array_elements(r.lessons) c
                WHERE c->>'seat' = NEW.seat
@@ -150,6 +157,15 @@ CREATE OR REPLACE TRIGGER lesson_bindings_source_guard
 CREATE OR REPLACE FUNCTION lesson_events_citation_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM lesson_bindings b
+        WHERE b.tenant_id = NEW.tenant_id
+          AND b.lesson_id = NEW.lesson_id
+          AND NEW.source_time >= b.bound_at - interval '5 minutes'
+    ) THEN
+        RAISE EXCEPTION 'a lesson event that predates the lesson''s binding'
+            USING ERRCODE = 'check_violation';
+    END IF;
     IF NEW.state = 'cited' AND NOT EXISTS (
         SELECT 1 FROM lesson_events p
         WHERE p.tenant_id = NEW.tenant_id
