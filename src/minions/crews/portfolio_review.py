@@ -234,7 +234,7 @@ def run_portfolio_review(
     # The portfolio review is cross-cutting — use a sentinel project name so
     # the activity / cost stores still get a stable key (NULL would lose us
     # per-row attribution).
-    set_attribution(project="portfolio", decision_id="", role="ceo")
+    set_attribution(project="portfolio", decision_id="", role="ceo", founder=True)
     try:
         with crew_run(
             crew="portfolio_review",

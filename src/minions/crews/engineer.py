@@ -2608,6 +2608,7 @@ def run_engineer_crew(
         decision_id=str(decision.id),
         role="engineer",
         tenant_id=manifest.tenant_id,
+        founder=manifest.tenant_id is None,
     )
     _READ_WHOLE.set(())
 
@@ -4659,6 +4660,7 @@ def _run_ttl_review(
         decision_id=str(decision.id),
         role="tech_team_lead",
         tenant_id=manifest.tenant_id,
+        founder=manifest.tenant_id is None,
     )
     try:
         return str(crew.kickoff())
