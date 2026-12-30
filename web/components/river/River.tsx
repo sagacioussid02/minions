@@ -68,11 +68,21 @@ export function River({
 
   return (
     <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-surface)]">
-      <div className="flex items-center justify-between border-b border-[var(--line)] px-4 py-2">
-        <h2 className="text-base font-medium tracking-tight">Activity</h2>
+      {/* #802: these feeds deliberately read different windows. Neither
+          count is a tenant lifetime total; feed items are grouped records. */}
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[var(--line)] px-4 py-2">
+        <div>
+          <h2 className="text-base font-medium tracking-tight">Activity</h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            {referenceNow
+              ? "Replay · 60 minutes ending at the selected replay time"
+              : "Live · last 24 hours at the most recent read"}
+            {" · Up to 200 event records"}
+          </p>
+        </div>
         <span className="text-sm text-[var(--text-muted)]">
-          {data.events.length} event{data.events.length === 1 ? "" : "s"} ·{" "}
-          {feed.length} item{feed.length === 1 ? "" : "s"}
+          Showing {data.events.length} event record{data.events.length === 1 ? "" : "s"} ·{" "}
+          {feed.length} feed item{feed.length === 1 ? "" : "s"} after grouping
         </span>
       </div>
 

@@ -43,10 +43,13 @@ function Tile({
 export function NeedsYouStrip({
   data,
   questionsHref = "/hq/decisions#questions",
+  prApprovalLine,
 }: {
   data: NeedsYou;
   /** Where the questions inbox is for this viewer (#287). */
   questionsHref?: string;
+  /** Shared summary from the same confirmed-open PR set as the PRs page. */
+  prApprovalLine?: string;
 }) {
   const failure = data.latestFailure;
   const platform = data.platform ?? [];
@@ -109,7 +112,7 @@ export function NeedsYouStrip({
         tone={
           (data.questions?.highRisk ?? 0) > 0
             ? "danger"
-            : (data.questions?.total ?? 0) + (data.questions?.readyToMerge ?? 0) > 0
+            : (data.questions?.total ?? 0) + (data.questions?.mergeRequests ?? 0) > 0
               ? "attention"
               : "muted"
         }
@@ -120,6 +123,11 @@ export function NeedsYouStrip({
           </Link>
         ) : (
           <span className="text-[var(--text-muted)]">No questions waiting on you.</span>
+        )}
+        {prApprovalLine !== undefined && (
+          <Link href="/hq/prs" className="mt-1 block text-xs text-[var(--text-muted)] hover:text-[var(--accent)]">
+            {prApprovalLine}. Recheck GitHub before merging.
+          </Link>
         )}
       </Tile>
 

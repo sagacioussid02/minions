@@ -122,7 +122,9 @@ test("recent job query includes all queued and running work beyond the history w
   }, "tenant-a", 20);
   const query = calls[0].text;
   assert.match(query, /WITH recent_ids AS \([\s\S]+?j\.tenant_id = \?::uuid[\s\S]+?ORDER BY j\.created_at DESC, j\.id DESC\s+LIMIT \?\s+\)/);
-  assert.match(query, /FROM jobs j\s+WHERE j\.tenant_id = \?::uuid[\s\S]+?j\.status IN \('pending', 'running'\)\s+OR j\.id IN \(SELECT id FROM recent_ids\)/);
+  // #800: active work still bypasses the history window; only a clean
+  // site check in flight is left out, as the counts leave it out.
+  assert.match(query, /FROM jobs j\s+WHERE j\.tenant_id = \?::uuid[\s\S]+?j\.status IN \('pending', 'running'\)\s+AND NOT \(j\.kind = 'site_sentry' AND j\.last_error IS NULL[\s\S]+?site_sentry_deploy:%'\)\)\s+OR j\.id IN \(SELECT id FROM recent_ids\)/);
   assert.deepEqual(calls[0].values, ["tenant-a", 20, "tenant-a"]);
   assert.equal(q.nextRun(jobs).id, "older-plan");
   const html = renderToStaticMarkup(React.createElement(panel.JobsPanel, { jobs, now: NOW }));

@@ -322,6 +322,7 @@ def make_close_retro(
     task_ids_for: Callable[[Any], set[str]],
     current_for: Callable[[RetroScope], Any],
     current_generation_for: Callable[[Any], int | None],
+    lessons_for: Callable[[Any], str] | None = None,
 ) -> CloseRetro:
     def scope_for(decision: Any, window: Any) -> tuple[RetroScope | None, str]:
         return scope_for_manifest(manifest_for(decision), decision, window)
@@ -358,4 +359,5 @@ def make_close_retro(
         inputs_for=inputs_for,
         drift_for=drift_for,
         owner_answer_for=lambda d: owner_answer_from(questions, d, task_ids_for(d)),
+        lessons_for=lessons_for,
     )

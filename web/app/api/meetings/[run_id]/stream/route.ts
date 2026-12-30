@@ -2,6 +2,7 @@ import { sql } from "@/lib/db";
 import { getMeeting } from "@/lib/queries";
 import { getTenantId } from "@/lib/tenant";
 import { MeetingDetailSchema, MeetingTurnSchema } from "@/lib/schemas";
+import { humanize } from "@/lib/meetings/format";
 
 export const runtime = "edge";
 export const dynamic = "force-dynamic";
@@ -62,7 +63,7 @@ function mapTurnPayload(payload: Record<string, unknown>) {
     agent_display_name:
       payload.agent_display_name == null ? null : String(payload.agent_display_name),
     role_in_conversation: String(payload.role_in_conversation ?? "other"),
-    content_preview: full.length > 280 ? full.slice(0, 279) + "…" : full,
+    content_preview: humanize(full).preview,
     content_full: full,
     created_at: String(payload.created_at ?? new Date().toISOString()),
   };

@@ -236,6 +236,11 @@ export const QuestionSchema = z.object({
   related_decision_status: z.string().nullable().optional(),
   related_reference_unavailable: z.boolean().optional(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
+  // #789: merge_pr is a merge request waiting on the owner, counted apart from
+  // questions. Optional: other readers and old fixtures lack it.
+  kind: z.string().nullable().optional(),
+  /** A waiting row's place in the one priority; continue after it (#804). */
+  cursor: z.string().optional(),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
   // question-deadlines D1: the clock, set once the PO asks the owner.

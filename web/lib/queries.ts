@@ -13,8 +13,13 @@
 import { sql } from "./db";
 import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnapshot } from "./runs";
 import { canonicalPrKey, verifyPrUrl, type PrVerification } from "./pr-verification";
+import { mergeTimes, reconcileMerges, type MergeObservation } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
+import type { Cursor } from "./questions-waiting";
+
+/** lib/questions-waiting WAITING_ROW_LIMIT (a test pins them equal; type-only import keeps this module's loaders unchanged). */
+const WAITING_PAGE = 200;
 import type { ReviewRow } from "./review-learning";
 import {
   type ActivityEvent,
@@ -868,7 +873,70 @@ export async function costSummaryFor(tid: string): Promise<CostSummary> {
 export async function listOpenQuestions(): Promise<Question[]> {
   const s = sql();
   const tid = await getTenantId();
-  const rows = (await s`
+  return mapOpenQuestions(await openQuestionsQuery(s as unknown as QuestionsSql, tid));
+}
+
+type QuestionsSql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;
+
+/**
+ * Continue one waiting kind after a cursor from lib/questions-waiting
+ * (#804): only that kind's waiting rows after it, in the one priority.
+ */
+export type OpenQuestionsPage = { kind: "questions" | "merges"; after: Cursor };
+
+/**
+ * The /api/questions read, un-awaited so the route can run it in one
+ * read-only snapshot with the waiting counts (#804, Dot). Waiting rows come
+ * in the one priority from lib/questions-waiting (nearest decide_at first,
+ * none last, oldest, id), each kind paged apart (WAITING_PAGE);
+ * recently settled rows follow, newest first, at most 50.
+ */
+export function openQuestionsQuery(s: QuestionsSql, tid: string, page: OpenQuestionsPage | null = null): Promise<unknown> {
+  const pageKind = page?.kind ?? null;
+  return s`
+    WITH base AS (
+      SELECT q.*,
+             (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL) AS waiting,
+             COALESCE(payload->>'kind', '') = 'merge_pr' AS is_merge,
+             COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k
+      FROM questions q
+      WHERE q.tenant_id = ${tid}
+        AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
+          AND payload->>'escalated_at' IS NULL
+          AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
+        AND (
+          -- Waiting: the same set lib/questions-waiting counts (#789).
+          (status IN ('open', 'escalated', 'asked') AND payload->>'answer' IS NULL)
+          -- Dropped in the last two weeks: answering one reopens it.
+          OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
+          -- Decided by the crew in the last two weeks: answering one overrides it.
+          OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
+        )
+    ),
+    paged AS (
+      SELECT * FROM base
+      WHERE ${pageKind}::text IS NULL
+        OR (waiting AND is_merge = (${pageKind}::text = 'merges')
+          AND (sort_k, created_at, id::text COLLATE "C")
+            > (${page?.after.k ?? null}::timestamptz, ${page?.after.c ?? null}::timestamptz, ${page?.after.id ?? null}::text COLLATE "C"))
+    ),
+    ranked AS (
+      SELECT paged.*,
+             count(*) OVER (PARTITION BY waiting, is_merge)::int AS kind_after,
+             row_number() OVER (
+               PARTITION BY waiting, is_merge
+               ORDER BY CASE WHEN waiting THEN sort_k END,
+                        CASE WHEN waiting THEN created_at END,
+                        CASE WHEN waiting THEN id::text END COLLATE "C",
+                        CASE WHEN NOT waiting THEN created_at END DESC,
+                        CASE WHEN NOT waiting THEN id::text END COLLATE "C" DESC
+             ) AS rn,
+             CASE WHEN sort_k = 'infinity'::timestamptz THEN 'infinity'
+               ELSE to_char(sort_k AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END
+             || '|' || to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+             || '|' || id::text AS cursor
+      FROM paged
+    )
     SELECT
       id,
       project,
@@ -913,22 +981,32 @@ export async function listOpenQuestions(): Promise<Question[]> {
       payload->>'decided_by' AS decided_by,
       payload->>'recommendation' AS recommendation,
       COALESCE((payload->>'nudges_sent')::int, 0) AS nudges_sent,
-      payload->>'meeting_run_id' AS meeting_run_id
-    FROM questions
-    WHERE tenant_id = ${tid}
-      AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
-        AND payload->>'escalated_at' IS NULL
-        AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
-      AND (
-        status IN ('open', 'escalated', 'asked')
-        -- Dropped in the last two weeks: answering one reopens it.
-        OR (status = 'dropped' AND (payload->>'decide_at')::timestamptz > now() - interval '14 days')
-        -- Decided by the crew in the last two weeks: answering one overrides it.
-        OR (status = 'decided' AND (payload->>'meeting_at')::timestamptz > now() - interval '14 days')
-      )
-    ORDER BY created_at DESC
-    LIMIT 50
-  `) as Array<{
+      payload->>'meeting_run_id' AS meeting_run_id,
+      payload->>'kind' AS kind,
+      waiting,
+      cursor,
+      kind_after
+    FROM ranked AS questions
+    WHERE rn <= CASE WHEN waiting THEN ${WAITING_PAGE}::int ELSE 50 END
+    -- #789: waiting rows first, so recently settled ones can never push a
+    -- waiting question off the list; questions before merge requests, each
+    -- in the one priority.
+    ORDER BY waiting DESC, is_merge, rn
+  `;
+}
+
+/** Waiting rows of one kind after this page, by the same snapshot (#804). */
+export type OpenQuestionsMeta = { questionsAfter: number; mergesAfter: number };
+
+export function openQuestionsMeta(result: unknown): OpenQuestionsMeta {
+  const rows = result as Array<{ waiting: boolean; kind: string | null; kind_after: number }>;
+  const after = (merge: boolean) =>
+    Number(rows.find((r) => r.waiting && (r.kind === "merge_pr") === merge)?.kind_after ?? 0);
+  return { questionsAfter: after(false), mergesAfter: after(true) };
+}
+
+export function mapOpenQuestions(result: unknown): Question[] {
+  const rows = result as Array<{
     id: string;
     project: string;
     asker_role: string;
@@ -959,6 +1037,9 @@ export async function listOpenQuestions(): Promise<Question[]> {
     recommendation: string | null;
     nudges_sent: number;
     meeting_run_id: string | null;
+    kind: string | null;
+    waiting: boolean;
+    cursor: string;
   }>;
 
   return rows.map((r) => ({
@@ -996,6 +1077,8 @@ export async function listOpenQuestions(): Promise<Question[]> {
     recommendation: r.recommendation,
     nudges_sent: Number(r.nudges_sent),
     meeting_run_id: r.meeting_run_id,
+    kind: r.kind,
+    ...(r.waiting ? { cursor: r.cursor } : {}),
   }));
 }
 
@@ -2446,6 +2529,8 @@ export type OpenPr = {
   approvalState: "waiting" | "approved" | "declined" | null;
   /** #534: the dossier_merge decision the owner answers, if one is linked. */
   decisionId: string | null;
+  /** Matching reviewed/synced head and fresh recorded CI, not merge authority. */
+  freshReviewEvidence: boolean;
 };
 
 type OpenPrRow = {
@@ -2634,6 +2719,7 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
   const s = sql();
   const tid = await getTenantId();
   const rows = await openPrRows(s, tid);
+  const now = Date.now();
   return rows.map((r) => {
     const p = r.payload ?? {};
     const str = (k: string) => (typeof p[k] === "string" && p[k] ? (p[k] as string) : null);
@@ -2646,7 +2732,22 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
     const syncConfirmed = confirmedOpen(r);
     const syncStale =
       !syncConfirmed ||
-      (lastSyncedAt !== null && Date.now() - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
+      (lastSyncedAt !== null && now - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
+    // The sync may retain earlier GitHub check/review enrichment when a
+    // refresh fails. Require the crew's own fresh CI stamp as well as the
+    // matching reviewed/synced SHA and recorded green conclusions. This is
+    // only review evidence, not proof that every merge gate still passes.
+    const reviewedHead = str("reviewed_head_sha");
+    const observedHead = str("gh_head_sha");
+    const ciAt = Date.parse(str("ci_last_checked_at") ?? "");
+    const freshReviewEvidence = r.kind === "implementation" &&
+      syncConfirmed && !syncStale && check.verified && str("sync_error") === null &&
+      str("review_status") === "crew_approved" &&
+      reviewedHead !== null && observedHead === reviewedHead &&
+      /^[a-f0-9]{40}$/i.test(reviewedHead) &&
+      str("ci_conclusion") === "success" && str("gh_check_conclusion") === "success" &&
+      ["approved", "commented"].includes(str("gh_review_state") ?? "") &&
+      Number.isFinite(ciAt) && ciAt <= now && now - ciAt <= PR_SYNC_FRESHNESS_MS;
     return {
       project: r.project,
       prUrl: r.pr_url,
@@ -2666,6 +2767,7 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
       lastSyncedAt,
       syncConfirmed,
       syncStale,
+      freshReviewEvidence,
       githubReview: str("gh_review_state"),
       githubChecks: str("gh_check_conclusion"),
       blockedReason: str("merge_blocked_reason") ?? str("merge_gate_reason") ?? r.dossier_blocked,
@@ -2684,13 +2786,38 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
   });
 }
 
+/** One read-side projection on the canonical PR list. A merge request is
+ * a question, not an open-PR fact, and even fresh approval/check evidence is
+ * not a guarantee GitHub will accept a merge. Count recorded crew approval
+ * separately so the same open PR cards and the Home summary reconcile. */
+export function isRecordedCrewApproved(pr: OpenPr): boolean {
+  return pr.syncConfirmed && pr.unverifiedReason === null &&
+    pr.kind === "implementation" && pr.reviewStatus === "crew_approved";
+}
+
+export function openPrSummary(prs: readonly OpenPr[]) {
+  const confirmed = prs.filter((pr) => pr.syncConfirmed && pr.unverifiedReason === null);
+  const approved = confirmed.filter(isRecordedCrewApproved);
+  return {
+    confirmedOpen: confirmed.length,
+    unconfirmed: prs.length - confirmed.length,
+    crewApproved: approved.length,
+    freshEvidence: approved.filter((pr) => pr.freshReviewEvidence).length,
+  };
+}
+
+export function openPrApprovalLine(prs: readonly OpenPr[]): string {
+  const { crewApproved, freshEvidence } = openPrSummary(prs);
+  return `${crewApproved} crew-approved PR${crewApproved === 1 ? "" : "s"} (recorded) · ${freshEvidence} with a matching reviewed head and recent recorded green checks`;
+}
+
 // ---------- Headline counters ----------
 
 export async function headlineCounters(prs?: readonly OpenPr[]): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
   // Identical confirmed-open predicate and identity collapse as the list.
-  const openPrs = (prs ?? await listOpenPrs()).filter((pr) => pr.syncConfirmed).length;
+  const openPrs = openPrSummary(prs ?? await listOpenPrs()).confirmedOpen;
   const rows = (await s`
     SELECT
       ${openPrs}::int AS open_prs,
@@ -2705,24 +2832,39 @@ export async function headlineCounters(prs?: readonly OpenPr[]): Promise<Headlin
           AND status = 'approved'
           AND payload->>'proposer_role' = 'pr_followup'
       ) AS queued_fixes,
-      -- The PR sync's own record of each merge. No activity event is
-      -- written when a PR merges, so the feed cannot be counted instead.
-      ARRAY(
-        SELECT MIN(payload->>'merged_at') FROM engineer_runs
-        WHERE tenant_id = ${tid} AND pr_state = 'merged' AND pr_url IS NOT NULL
-          AND (payload->>'merged_at')::timestamptz > NOW() - INTERVAL '30 days'
-        GROUP BY pr_url
-      ) AS merged_at
-  `) as Array<HeadlineCounters>;
-  return (
-    rows[0] ?? {
-      open_prs: 0,
-      pending_approvals: 0,
-      agents_active_5min: 0,
-      queued_fixes: 0,
-      merged_at: [],
-    }
-  );
+      -- #801: the PR sync's observations, read in this same statement and
+      -- reduced by the shared merge read model (pr-verification.ts) that
+      -- "Done without you" also reads. No cast here: a malformed time is an
+      -- untrustworthy observation, never a failed page.
+      (SELECT COALESCE(json_agg(json_build_object(
+          'pr_url', er.pr_url, 'pr_state', er.pr_state,
+          'merged_at', er.payload->>'merged_at',
+          'last_synced_at', er.payload->>'last_synced_at',
+          'flag', er.payload->>'pr_url_unverified',
+          'project_repo', tp.repo)), '[]'::json)
+        FROM engineer_runs er
+        LEFT JOIN LATERAL (
+          SELECT CASE WHEN COUNT(DISTINCT lower(NULLIF(t.manifest_json->'source'->>'repo', ''))) = 1
+                      THEN MIN(NULLIF(t.manifest_json->'source'->>'repo', '')) END AS repo
+          FROM tenant_projects t
+          WHERE t.tenant_id = ${tid}
+            AND COALESCE(t.manifest_json->>'name', t.project) = er.project
+        ) tp ON TRUE
+        WHERE er.tenant_id = ${tid} AND er.pr_url IS NOT NULL
+      ) AS merge_observations
+  `) as Array<HeadlineCounters & { merge_observations?: MergeObservation[] | null }>;
+  const head = rows[0];
+  // One per GitHub PR across URL aliases, the latest trustworthy
+  // observation, no future or malformed time, and no window here: the
+  // digest asks for its own period.
+  const merged_at = mergeTimes(reconcileMerges(head?.merge_observations ?? []));
+  return {
+    open_prs: head?.open_prs ?? 0,
+    pending_approvals: head?.pending_approvals ?? 0,
+    agents_active_5min: head?.agents_active_5min ?? 0,
+    queued_fixes: head?.queued_fixes ?? 0,
+    merged_at,
+  };
 }
 
 // ---------- Agile cadence ----------
@@ -2880,6 +3022,7 @@ export async function listTranscriptsForProject(
 // ---------- Meeting room (living-org-spaces Surface A) ----------
 
 import type { MeetingDetail, MeetingSummary, MeetingTurn, Seat } from "./schemas";
+import { humanize } from "./meetings/format";
 import {
   FALLBACK_SEAT_POSITIONS,
   ritualFor,
@@ -2902,9 +3045,6 @@ const MEETINGS_WINDOW_MINUTES_DEFAULT = 48 * 60;
  * and back-end "live crew" detection don't disagree.
  */
 const SPEAKING_NOW_WINDOW_MS = 10 * 60 * 1000;
-
-/** Char budget for the truncated `content_preview` in the summary panel. */
-const PREVIEW_CHARS = 280;
 
 /**
  * Aggregate a list of crew_transcript payloads (one per turn) into the
@@ -3002,15 +3142,6 @@ function _aggregateMeeting(args: {
   };
 }
 
-/** Truncate to PREVIEW_CHARS on a clean word boundary; keep newlines visible. */
-function _preview(content: string): string {
-  const compact = content.trim();
-  if (compact.length <= PREVIEW_CHARS) return compact;
-  const cut = compact.slice(0, PREVIEW_CHARS);
-  const lastSpace = cut.lastIndexOf(" ");
-  return (lastSpace > PREVIEW_CHARS * 0.6 ? cut.slice(0, lastSpace) : cut) + "…";
-}
-
 function _mapTurnRow(payload: Record<string, unknown>): MeetingTurn {
   const full = String(payload.content ?? "");
   return {
@@ -3028,7 +3159,7 @@ function _mapTurnRow(payload: Record<string, unknown>): MeetingTurn {
       | "review"
       | "task_output"
       | "other"),
-    content_preview: _preview(full),
+    content_preview: humanize(full).preview,
     content_full: full,
     created_at: String(payload.created_at ?? new Date().toISOString()),
   };

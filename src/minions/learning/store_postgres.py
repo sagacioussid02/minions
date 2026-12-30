@@ -10,7 +10,12 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from minions.db.connection import connect, unscoped
+from minions.learning.store import LEGACY_HIDDEN_SOURCES
 from minions.models.learning import AgentLearningRecord, LearningKind
+
+# Legacy reads leave these sources out in SQL, before any LIMIT (#815 r2).
+_VISIBLE = "source_type <> ALL(%s)"
+_HIDDEN = sorted(LEGACY_HIDDEN_SOURCES)
 
 
 class PostgresAgentLearningStore:
@@ -99,6 +104,46 @@ class PostgresAgentLearningStore:
     def update(self, record: AgentLearningRecord) -> AgentLearningRecord:
         return self.save(record)
 
+    def save_if_absent(self, record: AgentLearningRecord) -> tuple[AgentLearningRecord, bool]:
+        """Insert ``record`` only if its id is free, in one statement. Returns
+        what is stored under that id and whether this call wrote it. Never
+        overwrites."""
+        self._ensure_table()
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO agent_learning (
+                    id, agent_id, role, project, kind, source_type, source_id,
+                    confidence, created_at, last_used_at, superseded_by, expires_at, payload
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    str(record.id),
+                    record.agent_id,
+                    record.role,
+                    record.project,
+                    record.kind,
+                    record.source_type,
+                    record.source_id,
+                    record.confidence,
+                    record.created_at,
+                    record.last_used_at,
+                    str(record.superseded_by) if record.superseded_by else None,
+                    record.expires_at,
+                    Jsonb(record.model_dump(mode="json")),
+                ),
+            )
+            wrote = cur.fetchone() is not None
+            cur.execute("SELECT payload FROM agent_learning WHERE id = %s", (str(record.id),))
+            row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("the learning record was neither written nor found")
+        return _decode(row[0]), wrote
+
     def get(self, record_id: UUID | str) -> AgentLearningRecord | None:
         self._ensure_table()
         with connect() as conn, conn.cursor() as cur:
@@ -110,10 +155,10 @@ class PostgresAgentLearningStore:
 
     def list_all(self, include_inactive: bool = False) -> list[AgentLearningRecord]:
         self._ensure_table()
-        query = "SELECT payload FROM agent_learning"
-        params: tuple[object, ...] = ()
+        query = f"SELECT payload FROM agent_learning WHERE {_VISIBLE}"
+        params: tuple[object, ...] = (_HIDDEN,)
         if not include_inactive:
-            query += " WHERE superseded_by IS NULL AND (expires_at IS NULL OR expires_at > NOW())"
+            query += " AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > NOW())"
         query += (
             " ORDER BY CASE confidence "
             "WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, created_at DESC"
@@ -129,8 +174,8 @@ class PostgresAgentLearningStore:
         include_inactive: bool = False,
     ) -> list[AgentLearningRecord]:
         self._ensure_table()
-        query = "SELECT payload FROM agent_learning WHERE agent_id = %s"
-        params: list[object] = [agent_id]
+        query = f"SELECT payload FROM agent_learning WHERE agent_id = %s AND {_VISIBLE}"
+        params: list[object] = [agent_id, _HIDDEN]
         if not include_inactive:
             query += " AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > NOW())"
         query += (
@@ -152,8 +197,8 @@ class PostgresAgentLearningStore:
         include_global: bool = True,
     ) -> list[AgentLearningRecord]:
         self._ensure_table()
-        filters = ["superseded_by IS NULL", "(expires_at IS NULL OR expires_at > NOW())"]
-        params: list[object] = []
+        filters = [_VISIBLE, "superseded_by IS NULL", "(expires_at IS NULL OR expires_at > NOW())"]
+        params: list[object] = [_HIDDEN]
         if role is not None:
             filters.append("role = %s")
             params.append(role)

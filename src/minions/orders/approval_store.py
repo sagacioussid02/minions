@@ -448,3 +448,13 @@ class ApprovalStore:
         with self._exclusive():
             chain, revs = self._decision(self._load(), _uuid(tenant_id), _uuid(decision_id))
             return current_of(chain, {v.epoch for v in revs})
+
+    @contextlib.contextmanager
+    def holding(self, tenant_id: str, decision_id: str) -> Iterator[ApprovalRecord | None]:
+        """The current approval, with the store's lock held until the block
+        ends, so no record or revocation lands meanwhile (the order claim
+        store reads authority this way, #809 r2)."""
+        check_scope(tenant_id)
+        with self._exclusive():
+            chain, revs = self._decision(self._load(), _uuid(tenant_id), _uuid(decision_id))
+            yield current_of(chain, {v.epoch for v in revs})

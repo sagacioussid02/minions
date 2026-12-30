@@ -235,7 +235,14 @@ export function describe(e: ActivityEvent): string {
     case "job_succeeded": {
       const p = e.payload ?? {};
       const label = JOB_LABEL[String(p["kind"] ?? "")] ?? "Job";
-      const outcome = typeof p["outcome"] === "string" ? `: ${p["outcome"]}` : "";
+      // #793 changed the producer's wording; historical job records still
+      // carry the old text. These are sync records (including closed PRs),
+      // not the live open-PR count.
+      const raw = typeof p["outcome"] === "string" ? p["outcome"] : "";
+      const legacy = p["kind"] === "pr_sync" ? /^synced (\d+) PRs: (\d+) changed$/.exec(raw) : null;
+      const outcome = legacy
+        ? `: processed ${legacy[1]} PR sync records (open and closed): ${legacy[2]} changed`
+        : raw ? `: ${raw}` : "";
       return `${label}${e.project ? ` for ${e.project}` : ""} done${outcome}`;
     }
     case "monthly_demo_ready":
