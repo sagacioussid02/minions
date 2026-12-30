@@ -351,6 +351,8 @@ export function ledgerLine(r: LedgerRow): string {
   switch (r.merge_outcome) {
     case "attribution_unverified":
       return `${pr} was merged; the crew's part in it is not confirmed`;
+    case "pending_sync":
+      return `Merged ${pr}; waiting for the PR sync to confirm it`;
     case "unverified":
       return `Tried to merge ${pr}; GitHub accepted it but the merge is not confirmed`;
     case "already_merged":
@@ -463,6 +465,9 @@ export function ledgerFrom(
     if (action === "merge" && !shadow) {
       const key = prUrl ? canonicalPrKey(prUrl) : null;
       const m = key ? model.get(key) : undefined;
+      // #801 r3: the row's number, when present, must be its URL's number.
+      const urlNumber = key ? Number(key.slice(key.lastIndexOf("#") + 1)) : null;
+      const numberMatches = typeof p.pr_number !== "number" || p.pr_number === urlNumber;
       mergeOutcome = mergeAttemptOutcome(
         atMs,
         m,
@@ -473,6 +478,7 @@ export function ledgerFrom(
           verified_via: p.verified_via,
         },
         nowMs,
+        { key, numberMatches },
       );
       mergedAt = m?.merged_at ?? null;
       if (mergeOutcome === "merged" && key) {

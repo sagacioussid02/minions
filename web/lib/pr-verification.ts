@@ -166,6 +166,7 @@ export const MERGE_CLOCK_SKEW_MS = 2 * 60_000;
 
 export type MergeAttemptOutcome =
   | "merged"
+  | "pending_sync"
   | "attribution_unverified"
   | "unverified"
   | "already_merged"
@@ -194,25 +195,32 @@ export function hasMergeReceipt(r: MergeReceipt, actionAtMs: number, nowMs: numb
 }
 
 /**
- * What became of one crew merge action. Credit ("merged") needs the crew's
- * own merge receipt; time near the PR's merge only corroborates it. A merge
- * with no receipt is "attribution_unverified", an action after the PR's
- * merge time is never the merge, and GitHub's unconfirmed acceptance is
- * "unverified".
+ * What became of one crew merge action (#801 r3, Dot). The only path to
+ * "merged" is both: the shared model (the one the tile counts) confirms the
+ * PR merged, and the crew's own receipt for that exact PR says GitHub
+ * confirmed it, with the merge no later than the receipt (plus clock skew).
+ * A receipt the model has not confirmed yet is "pending_sync"; a receipt the
+ * model contradicts (open, closed, or contradictory observations) is
+ * "unknown"; a row with no canonical PR identity is "unknown".
  */
 export function mergeAttemptOutcome(
   actionAtMs: number,
   outcome: MergeOutcome | undefined,
   receipt: MergeReceipt,
   nowMs: number = Date.now(),
+  identity: { key: string | null; numberMatches: boolean },
 ): MergeAttemptOutcome {
   if (receipt.outcome === "merge_unverified") return "unverified";
+  if (!identity.key || !identity.numberMatches) return "unknown";
   const mergedMs = outcome?.state === "merged" && outcome.merged_at ? new Date(outcome.merged_at).getTime() : null;
   if (mergedMs !== null && actionAtMs > mergedMs + MERGE_CLOCK_SKEW_MS) return "already_merged";
   if (hasMergeReceipt(receipt, actionAtMs, nowMs)) {
-    // The model must not contradict the receipt.
-    if (!outcome || outcome.state === "unknown" || outcome.state === "merged") return "merged";
-    return "unknown";
+    if (outcome === undefined) return "pending_sync";
+    if (outcome.state !== "merged" || mergedMs === null) return "unknown";
+    const verifiedMs = pastTime(receipt.verified_at, nowMs) as number;
+    // The merge cannot be later than the re-read that confirmed it.
+    if (mergedMs > verifiedMs + MERGE_CLOCK_SKEW_MS) return "unknown";
+    return "merged";
   }
   if (!outcome || outcome.state === "unknown") return "unknown";
   if (outcome.state !== "merged") return outcome.state;

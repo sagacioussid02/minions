@@ -410,3 +410,41 @@ test("#801: the PRs merged tile names its period and the last merge", () => {
   assert.doesNotMatch(q, /merged_at'\)::timestamptz > NOW\(\) - INTERVAL '30 days'/, "no 30-day cap or cast");
   assert.match(q, /mergeTimes\(reconcileMerges\(head\?\.merge_observations \?\? \[\]\)\)/);
 });
+
+// ---- #801 r3 (Dot) ----------------------------------------------------------
+
+test("#801 r3: Done needs the shared model's merge and the crew's exact receipt", () => {
+  const T0 = "2026-12-29T12:00:00Z";
+  const model = mr.reconcileMerges([
+    // Equal-stamp merged and closed: the model says unknown (the tile counts 0).
+    obs(41, { merged_at: "2026-12-29T10:00:00Z", last_synced_at: T0 }),
+    obs(41, { pr_state: "closed", merged_at: null, last_synced_at: T0 }),
+    // Merged at 10:45, but the receipt was verified at 10:00:01.
+    obs(42, { merged_at: "2026-12-29T10:45:00Z", last_synced_at: T0 }),
+    obs(44, { merged_at: "2026-12-29T10:00:00Z", last_synced_at: T0 }),
+  ], NOW801);
+  const rows = lh.ledgerFrom([
+    act(41, "2026-12-29T10:00:00Z", RECEIPT("2026-12-29T10:00:01Z")),
+    act(42, "2026-12-29T10:00:00Z", RECEIPT("2026-12-29T10:00:01Z")),
+    // No canonical identity at all.
+    act(43, "2026-12-29T10:00:00Z", { pr_url: null, ...RECEIPT("2026-12-29T10:00:01Z") }),
+    // The row's number is not its URL's number.
+    act(44, "2026-12-29T09:59:58Z", { pr_number: 45, ...RECEIPT("2026-12-29T10:00:01Z") }),
+    // A receipt the sync has not seen yet: pending, never Done.
+    act(46, "2026-12-29T10:00:00Z", RECEIPT("2026-12-29T10:00:01Z")),
+    // The one real merge: model merged, exact receipt, coherent times.
+    act(44, "2026-12-29T09:59:59Z", RECEIPT("2026-12-29T10:00:01Z")),
+  ], model, NOW801);
+  assert.equal(lines(rows), JSON.stringify([
+    "Tried to merge PR #41; its merge is not confirmed",
+    "Tried to merge PR #42; its merge is not confirmed",
+    "Tried to merge PR #43; its merge is not confirmed",
+    "Tried to merge PR #45; its merge is not confirmed",
+    "Merged PR #46; waiting for the PR sync to confirm it",
+    "Merged PR #44",
+  ]));
+  const { done, attempts } = lh.splitLedger(rows);
+  assert.equal(JSON.stringify(done.map((r) => r.pr_number)), JSON.stringify([44]));
+  assert.equal(attempts.length, 5, "pending and contradicted receipts are listed apart");
+  assert.equal(JSON.stringify(mr.mergeTimes(model)), JSON.stringify(["2026-12-29T10:00:00.000Z", "2026-12-29T10:45:00.000Z"]));
+});
