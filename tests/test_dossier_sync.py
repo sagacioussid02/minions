@@ -360,3 +360,57 @@ def test_dossier_github_404_is_terminal_nonexistent(tmp_path: Path) -> None:
     after = store.list_all()[0]
     assert after.status is DossierStatus.REJECTED
     assert after.gh_pr_state == "nonexistent"
+
+
+def test_dossier_github_open_observation_refreshes_title_and_time(tmp_path: Path) -> None:
+    from minions.dossiers.sync import sync_dossier_prs_with_github
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    store.save(_pr_open_draft())
+    titles = iter(["Initial dossier", "Edited dossier"])
+
+    def handler(req):
+        import httpx
+
+        return httpx.Response(
+            200,
+            json={
+                "number": 7,
+                "title": next(titles),
+                "body": "",
+                "state": "open",
+                "head": {"ref": "x"},
+                "base": {"ref": "main"},
+                "draft": False,
+                "html_url": "https://github.com/o/r/pull/7",
+                "merged": False,
+            },
+        )
+
+    for title in ("Initial dossier", "Edited dossier"):
+        sync_dossier_prs_with_github(
+            dossier_store=store,
+            manifests={"p": _gh_manifest()},
+            open_github_client=lambda m: _gh_client(handler),
+        )
+        saved = store.list_all()[0]
+        assert saved.gh_pr_state == "open"
+        assert saved.last_synced_at is not None
+        assert saved.pr_title == title
+        assert saved.status is DossierStatus.PR_OPEN
+
+
+def test_open_observation_does_not_revert_concurrent_owner_decline(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    original = store.save(_pr_open_draft())
+    stale = original.model_copy(
+        update={"last_synced_at": datetime.now(UTC), "pr_title": "old read"}
+    )
+    original.status = DossierStatus.REJECTED
+    store.save(original)
+    assert not store.record_open_observation(stale)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.status is DossierStatus.REJECTED
+    assert saved.last_synced_at is None

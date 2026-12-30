@@ -12,7 +12,7 @@
 
 import { sql } from "./db";
 import { roleKey, roleSpendToday, sandboxSpend, spendByDecision, tenantSpendSnapshot } from "./runs";
-import { verifyPrUrl, type PrVerification } from "./pr-verification";
+import { canonicalPrKey, verifyPrUrl, type PrVerification } from "./pr-verification";
 import { incidentBrief, type IncidentBrief } from "./incident-brief";
 import { getCurrentTenant, getTenantId } from "./tenant";
 import type { ReviewRow } from "./review-learning";
@@ -2411,9 +2411,8 @@ export type OpenPr = {
   /**
    * PR 5 task 1: whether a sync has ever confirmed this row exists on
    * GitHub. Unconfirmed rows render explicitly unverified and are
-   * excluded from the open-PR count. Dossier rows are confirmed by
-   * construction — the flow records the PR from GitHub's own creation
-   * response.
+   * excluded from the open-PR count. Dossiers use the reconciliation
+   * pass’s GitHub state and timestamp, never local creation status.
    */
   syncConfirmed: boolean;
   /** PR 5 task 1: last sync is older than PR_SYNC_FRESHNESS_BOUND. */
@@ -2458,6 +2457,8 @@ type OpenPrRow = {
   dossier_blocked: string | null;
   /** PR 5 task 1: dossier rows carry GitHub's reconciled state here. */
   gh_pr_state?: string | null;
+  pr_state?: string | null;
+  candidate?: boolean;
 };
 
 /**
@@ -2480,45 +2481,49 @@ export const PR_SYNC_FRESHNESS_MS = 3 * 3_600_000;
  * `status` on dossier drafts. The dossier PR is opened by the dossier
  * flow itself, so it has no engineer run — reading engineer runs alone
  * defined it out of the set and HQ reported zero open PRs while it sat
- * open on GitHub awaiting the owner. A draft at `pr_open` with a PR URL
- * is an open PR; its linked dossier_merge decision rides along as the
- * approval fact, never as a filter on GitHub's state.
+ * open on GitHub awaiting the owner. A draft at `pr_open` is a pending
+ * reference until GitHub confirms it open. The linked dossier_merge
+ * decision is a separate approval fact.
  */
 async function openPrRows(
   s: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>,
   tid: string,
 ): Promise<OpenPrRow[]> {
-  const engineerRows = (await s`
+  const observations = (await s`
     SELECT er.project, er.pr_url, er.completed_at, er.payload,
            d.payload->>'summary' AS decision_summary,
            tp.repo AS project_repo,
            'implementation' AS kind,
            NULL::text AS decision_id,
            NULL::text AS decision_status,
-           NULL::text AS dossier_blocked
+           NULL::text AS dossier_blocked,
+           er.pr_state, NULL::text AS gh_pr_state, (er.pr_state = 'open') AS candidate
     FROM engineer_runs er
     LEFT JOIN decisions d ON d.id::text = er.decision_id::text AND d.tenant_id = ${tid}
     LEFT JOIN LATERAL (
-      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      SELECT CASE WHEN COUNT(DISTINCT lower(NULLIF(t.manifest_json->'source'->>'repo', ''))) = 1
+                  THEN MIN(NULLIF(t.manifest_json->'source'->>'repo', '')) END AS repo
       FROM tenant_projects t
       WHERE t.tenant_id = ${tid}
         AND COALESCE(t.manifest_json->>'name', t.project) = er.project
-      LIMIT 1
     ) tp ON TRUE
-    WHERE er.tenant_id = ${tid} AND er.pr_state = 'open'
-    ORDER BY er.completed_at DESC NULLS LAST
-  `) as OpenPrRow[];
-  const dossierRows = (await s`
+    WHERE er.tenant_id = ${tid} AND er.pr_url IS NOT NULL
+      AND (er.pr_state = 'open' OR er.payload->>'last_synced_at' IS NOT NULL)
+    UNION ALL
     SELECT dd.project, dd.pr_url,
            COALESCE(dec.created_at, dd.generated_at) AS completed_at,
-           NULL::jsonb AS payload,
+           jsonb_build_object(
+             'last_synced_at', dd.payload->>'last_synced_at',
+             'pr_title', dd.payload->>'pr_title'
+           ) AS payload,
            NULL::text AS decision_summary,
            tp.repo AS project_repo,
            'dossier' AS kind,
            dec.id::text AS decision_id,
            dec.status AS decision_status,
            dec.payload->>'dossier_merge_blocked' AS dossier_blocked,
-           dd.payload->>'gh_pr_state' AS gh_pr_state
+           NULL::text AS pr_state, dd.payload->>'gh_pr_state' AS gh_pr_state,
+           (dd.status = 'pr_open') AS candidate
     FROM dossier_drafts dd
     LEFT JOIN LATERAL (
       SELECT d.id, d.status, d.created_at, d.payload
@@ -2531,28 +2536,85 @@ async function openPrRows(
       LIMIT 1
     ) dec ON TRUE
     LEFT JOIN LATERAL (
-      SELECT NULLIF(t.manifest_json->'source'->>'repo', '') AS repo
+      SELECT CASE WHEN COUNT(DISTINCT lower(NULLIF(t.manifest_json->'source'->>'repo', ''))) = 1
+                  THEN MIN(NULLIF(t.manifest_json->'source'->>'repo', '')) END AS repo
       FROM tenant_projects t
       WHERE t.tenant_id = ${tid}
         AND COALESCE(t.manifest_json->>'name', t.project) = dd.project
-      LIMIT 1
     ) tp ON TRUE
-    WHERE dd.tenant_id = ${tid} AND dd.status = 'pr_open' AND dd.pr_url IS NOT NULL
+    WHERE dd.tenant_id = ${tid} AND dd.pr_url IS NOT NULL
+      AND (dd.status = 'pr_open' OR dd.payload->>'gh_pr_state' IS NOT NULL)
       AND COALESCE(dd.payload->>'crew_version', 'discoverer/v1') <> 'onboarding-qa/v1'
-      -- PR 5 task 1: GitHub reconciliation marked this PR nonexistent.
-      AND COALESCE(dd.payload->>'gh_pr_state', 'open') <> 'nonexistent'
+      -- Non-open observations are needed to suppress stale duplicate rows.
     ORDER BY completed_at DESC NULLS LAST
   `) as OpenPrRow[];
   const time = (r: OpenPrRow) => {
     const t = r.completed_at ? new Date(r.completed_at).getTime() : NaN;
     return Number.isNaN(t) ? 0 : t;
   };
-  return [...engineerRows, ...dossierRows].sort((a, b) => time(b) - time(a));
+  // One GitHub PR is one count even across retry/dossier records and URL
+  // aliases. Only a verified, timestamped observation may supersede an
+  // older observation. On a contradictory equal-time observation, prefer
+  // the non-open state conservatively. Unknown rows never erase proof.
+  const latest = new Map<string, OpenPrRow>();
+  const unresolved: OpenPrRow[] = [];
+  for (const r of observations) {
+    const key = prIdentity(r);
+    const stamp = syncTime(r);
+    if (!key || stamp === null || !prVerificationOf(r).verified || !observedState(r)) {
+      if (r.candidate !== false) unresolved.push(r);
+      continue;
+    }
+    const prior = latest.get(key);
+    const priorStamp = prior ? syncTime(prior) : null;
+    if (!prior || priorStamp === null || stamp > priorStamp ||
+      (stamp === priorStamp && observedState(prior) === "open" && observedState(r) !== "open")) {
+      latest.set(key, r);
+    }
+  }
+  const selected = [...latest.values()].filter((r) => observedState(r) === "open");
+  const seen = new Set(latest.keys());
+  for (const r of unresolved) {
+    const key = prIdentity(r);
+    // Keep invalid references visible for diagnosis, but don't duplicate a
+    // confirmed PR or another pending reference to the same valid identity.
+    if (key && prVerificationOf(r).verified) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    selected.push(r);
+  }
+  return selected.sort((a, b) => time(b) - time(a));
+}
+
+function prIdentity(r: OpenPrRow): string | null {
+  return canonicalPrKey(r.pr_url);
+}
+
+function syncTime(r: OpenPrRow): number | null {
+  const stamp = r.payload?.last_synced_at;
+  if (typeof stamp !== "string" || !stamp) return null;
+  const time = new Date(stamp).getTime();
+  return Number.isFinite(time) && time <= Date.now() ? time : null;
+}
+
+function observedState(r: OpenPrRow): string | null {
+  const state = r.kind === "dossier" ? r.gh_pr_state : r.pr_state;
+  return state && ["open", "merged", "closed", "nonexistent", "abandoned"].includes(state) ? state : null;
+}
+
+function confirmedOpen(r: OpenPrRow): boolean {
+  return prIdentity(r) !== null && prVerificationOf(r).verified &&
+    syncTime(r) !== null && observedState(r) === "open";
 }
 
 function prVerificationOf(r: OpenPrRow): PrVerification {
   const flag = r.payload?.["pr_url_unverified"];
-  return verifyPrUrl(r.pr_url, r.project_repo, typeof flag === "string" ? flag : null);
+  const check = verifyPrUrl(r.pr_url, r.project_repo, typeof flag === "string" ? flag : null);
+  if (!check.verified) return check;
+  if (!prIdentity(r)) return { verified: false, reason: "is not a valid GitHub PR URL" };
+  if (!r.project_repo) return { verified: false, reason: "has no verified project repository" };
+  return check;
 }
 
 /**
@@ -2571,8 +2633,8 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
     // PR 5 task 1: sync evidence. The decision record's summary is the
     // decision's own fact — the sync demoted the stored copy to a cache,
     // and it is never a PR title (see below).
-    const lastSyncedAt = str("last_synced_at");
-    const syncConfirmed = r.kind === "dossier" ? true : lastSyncedAt !== null;
+    const lastSyncedAt = syncTime(r) !== null ? str("last_synced_at") : null;
+    const syncConfirmed = confirmedOpen(r);
     const syncStale =
       !syncConfirmed ||
       (lastSyncedAt !== null && Date.now() - new Date(lastSyncedAt).getTime() > PR_SYNC_FRESHNESS_MS);
@@ -2615,20 +2677,11 @@ export async function listOpenPrs(): Promise<OpenPr[]> {
 
 // ---------- Headline counters ----------
 
-export async function headlineCounters(): Promise<HeadlineCounters> {
+export async function headlineCounters(prs?: readonly OpenPr[]): Promise<HeadlineCounters> {
   const s = sql();
   const tid = await getTenantId();
-  // #169: only PRs that resolve to the project's own repo count as open
-  // PRs. PR 5 task 1 adds the existence half: a row no sync has ever
-  // confirmed against GitHub is not counted either — it renders in the
-  // list explicitly unverified instead. (Dossier rows are confirmed by
-  // construction; see listOpenPrs.)
-  const openPrs = (await openPrRows(s, tid)).filter((r) => {
-    if (!prVerificationOf(r).verified) return false;
-    if (r.kind === "dossier") return true;
-    const synced = r.payload?.["last_synced_at"];
-    return typeof synced === "string" && synced.length > 0;
-  }).length;
+  // Identical confirmed-open predicate and identity collapse as the list.
+  const openPrs = (prs ?? await listOpenPrs()).filter((pr) => pr.syncConfirmed).length;
   const rows = (await s`
     SELECT
       ${openPrs}::int AS open_prs,
