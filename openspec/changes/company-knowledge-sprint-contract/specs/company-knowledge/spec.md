@@ -187,57 +187,73 @@ For an enabled project, planning SHALL pin the current baseline of the current g
 - **THEN** it is refused for planning
 
 ### Requirement: The code inventory records paths and exported symbols (amendment, #813)
-The code collector SHALL record, per baseline, every source path at the analyzed SHA and the symbols each file exports, as versioned `observed` facts with the analyzed SHA as their revision. It SHALL NOT list vendored, generated, forbidden or secret paths. A file whose symbols cannot be read SHALL be marked unread, never "exports nothing". A truncated or unread inventory SHALL answer `unknown` for what it does not list.
+The code collector SHALL record, per baseline, the source paths its readers cover at the analyzed SHA and the module-qualified symbols each file exports, as versioned facts with `classification: observed`, `kind: corroborated` and the analyzed SHA as their revision. Every path SHALL be `listed`, `not_listed` (covered and absent) or `not_covered` (unknown); only `not_listed` SHALL answer absent. It SHALL NOT list vendored, generated, forbidden or secret paths, and every question about forbidden or secret paths SHALL answer unknown, from the inventory and from any live check. A file whose symbols cannot be read, including one with an unresolved re-export, SHALL be marked unread, never "exports nothing". Each fact SHALL stay within 64 KB serialized and the inventory within 1 MB, and the planner SHALL receive only the index, never the inventory wholesale.
 
 #### Scenario: A file exists on the analyzed SHA
 - **WHEN** `src/formatMoney.ts` exports `formatMoney` at the analyzed SHA
-- **THEN** `has_path("src/formatMoney.ts")` and `has_symbol("formatMoney")` answer true with the inventory fact's id
+- **THEN** `has_path("src/formatMoney.ts")` and `has_symbol("formatMoney", path="src/formatMoney.ts")` answer true with the inventory fact's id
+
+#### Scenario: The same name in two modules
+- **WHEN** two listed files both export `formatMoney`
+- **THEN** `has_symbol("formatMoney")` without a path answers unknown
+
+#### Scenario: A file the inventory does not cover
+- **WHEN** a plan asks about `README.md`, `.github/workflows/ci.yml`, a Java file or a test
+- **THEN** `has_path` answers unknown, never false
 
 #### Scenario: A path past the bound
-- **WHEN** the repo has more than 5,000 source paths and a path is not listed
+- **WHEN** the inventory is truncated and a path is not listed
 - **THEN** `has_path` answers unknown for it, never false
 
-#### Scenario: A secret file
-- **WHEN** the checkout holds `.env.production`
-- **THEN** no inventory fact lists it
+#### Scenario: A secret or forbidden file
+- **WHEN** the checkout holds `.env.production` or a forbidden path
+- **THEN** no inventory fact lists it and every lookup about it answers unknown
 
-#### Scenario: An unparsable file
-- **WHEN** a source file cannot be parsed for exports
-- **THEN** it is listed with `symbols_unread` and `has_symbol` answers unknown for names it might export
+#### Scenario: A comment, a wildcard or an unparsable file
+- **WHEN** a file declares `formatMoney` only in a comment, re-exports with `export * from`, or cannot be parsed
+- **THEN** `has_symbol` answers unknown for names it might export, never true or false
 
 #### Scenario: A rename
 - **WHEN** a file is renamed and nothing else changes
 - **THEN** the fingerprint changes and a new version is written
 
 ### Requirement: Existence claims need evidence at mint (amendment, #814)
-A plan item, subtasks included, whose premise claims that a file, symbol or prior work exists, or that something it adds does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline (not stale, contested, inferred, unknown or unverified), or the equivalent live-repo check. After the one corrective retry, an item lacking evidence SHALL be dropped at mint, with the claim and the reason (`contradicted`, `would_duplicate` or `unproven`) recorded. Every other citation SHALL stay recorded, not required.
+A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL drop items: after the one corrective retry, an item whose claim is `contradicted` or `would_duplicate` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A plan whose claims are `unproven` because the live check is unavailable or the stack is unsupported SHALL be deferred and re-checked without a new paid planning run, never trimmed. Every other citation SHALL stay recorded, not required.
+
+#### Scenario: Shadow by default
+- **WHEN** a project's `existence_claims` is unset
+- **THEN** every claim and its evidence is recorded and the minted plan is the one minted today
 
 #### Scenario: A relied-on symbol that does not exist
-- **WHEN** an item's `symbols` names `formatMoney` and the inventory answers false
+- **WHEN** an enforce project's item relies on `formatMoney` in `src/money.ts` and the inventory answers false
 - **THEN** after the retry the item is dropped as `contradicted` with the inventory fact id
 
-#### Scenario: Adding what already exists
-- **WHEN** an item's `adds_files` names `src/formatMoney.ts` and the inventory answers true
+#### Scenario: Creating what already exists
+- **WHEN** an enforce project's item creates `src/formatMoney.ts` and the inventory answers true
 - **THEN** after the retry the item is dropped as `would_duplicate`
 
-#### Scenario: A stale fact is the only evidence
-- **WHEN** the only fact that answers a claim is stale and the live check cannot tell
-- **THEN** the claim is `unproven` and the item is dropped after the retry
+#### Scenario: An ordered producer
+- **WHEN** item 1 creates `src/api.ts` exporting `fetchTotals` and item 2 relies on it
+- **THEN** item 2's claim is grounded by item 1; if item 1 drops, item 2 drops as `producer_dropped`; a later item never grounds an earlier one
+
+#### Scenario: Old-shape new files
+- **WHEN** an older plan lists new docs, test or CI files in `files` with no intent
+- **THEN** those paths are not claims and nothing drops for them
+
+#### Scenario: A stale baseline
+- **WHEN** the pinned SHA is behind the observed head and a claim's path changed in between
+- **THEN** that claim goes to the live check at the observed head; untouched paths use the baseline
 
 #### Scenario: The live check is down
-- **WHEN** no baseline answers a claim and the live check raises
-- **THEN** the claim is `unproven`, the plan records `live_check: unavailable`, and no claim passes by default
+- **WHEN** no baseline answers a claim and the live check is unavailable
+- **THEN** the claim is `unproven`, the plan records `live_check: unavailable`, nothing drops for it, and the proposal is re-checked later without new paid planning
 
 #### Scenario: A subtask's claim
-- **WHEN** a subtask relies on a symbol that does not exist
+- **WHEN** a subtask in an enforce project relies on a symbol that does not exist
 - **THEN** its top-level item is dropped and the drop names the subtask's claim
 
-#### Scenario: A project outside the cohort
-- **WHEN** the project has no pinned baseline
-- **THEN** the live-repo check alone decides each claim, with the same drop rule
-
 #### Scenario: Every item drops
-- **WHEN** every item of a plan lacks evidence after the retry
+- **WHEN** every item of an enforce project's plan drops after the retry
 - **THEN** no empty sprint is minted and the plan takes today's "nothing grounded" path
 
 #### Scenario: A claim with evidence

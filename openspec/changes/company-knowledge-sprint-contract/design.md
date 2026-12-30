@@ -219,42 +219,67 @@ project:
 - The fact's name says what it is: checks observed on this revision, not a
   verification of the project.
 
-### Source inventory (amendment, #813, Dec 30)
+### Source inventory (amendment, #813, Dec 30; r2 for Dot's spec review)
 
 Owner decision (Sidd, Dec 29 22:56 MST, relayed by Muse): build it. Today the
 code domain records only counts (`source_files` = 3, no paths), so no fact can
 say that `src/formatMoney.ts` exists, and no baseline can contradict a plan
 item that assumes it.
 
-The code collector also records the project's **source inventory**: every
-source path at the analyzed SHA and the symbols each file exports. Same write
-path, fence, fingerprint and versioning as every other fact (K-2).
+The code collector also records the project's **source inventory** at the
+analyzed SHA. Same write path, fence, fingerprint and versioning as every
+other fact (K-2).
 
-- **What counts.** A path counts when `crews.api_surface.is_source_path` says
-  it is source. Vendored and generated trees (`node_modules/`, `vendor/`,
-  `dist/`, `build/`, `.git/`) are never listed. A path that the engineer's
-  forbidden-path rule covers, or that names a secret (`.env*`, key or
-  credential files), is never listed, so the inventory never says such a
-  file exists.
-- **Symbols.** Exports come from the existing deterministic readers
-  (`py_exports`, `ts_exports`, `go_exports`). A file over 256 KB, or one the
-  reader can't parse, is listed with `symbols_unread: true` and no symbols.
-  It never reads as "exports nothing".
-- **Shape.** One fact per top-level directory, `code/source_inventory:<dir>`
-  (`.` for root files). Each fact's value is a sorted list of
-  `{path, symbols, symbols_unread}`. One index fact,
-  `code/source_inventory_index`, carries the directory list, the counts and
-  whether anything was truncated. Every fact is `observed`, kind `observed`,
-  evidence `checkout`, with the analyzed SHA as `source_revision` and a digest
-  of its value.
-- **Bounds.** At most 5,000 paths and 200 symbols per file. Past a bound the
-  index says `truncated: true` with the counts left out, and an unlisted path
-  is `unknown`, never "absent".
-- **Lookup.** `intelligence.query` gains `has_path(path)` and
-  `has_symbol(name)`. Each returns `(answer, fact_id)`. The answer is `True`,
-  `False`, or `None` when the inventory is missing, truncated past that path,
-  stale, contested, or marks that file's symbols unread. Only `True` and
-  `False` from a usable fact are evidence.
+- **Fact types (r2).** Inventory facts use the existing types:
+  `classification: observed`, `kind: corroborated` (there is no `observed`
+  kind), evidence `checkout`, the analyzed SHA as `source_revision`, and the
+  exact scoped baseline (tenant, project, generation) of the run. No new
+  type, no migration.
+- **Coverage is explicit (r2).** The inventory covers only what its readers
+  can read: source files that `crews.api_surface.is_source_path` accepts
+  (TS/JS, Go and Python, tests excluded). Every path has one of three
+  states, and the index records which classes are covered:
+  - `listed`: a covered path at the SHA;
+  - `not_listed`: a covered path class, fully enumerated, and the path is
+    not in it, so absent at that SHA;
+  - `not_covered`: everything else, which always answers `unknown`. That
+    includes docs, config and CI files (README, YAML), other languages
+    (Java, Swift), tests, submodules, and paths past a bound.
+  Vendored and generated trees (`node_modules/`, `vendor/`, `dist/`,
+  `build/`, `.git/`) are never listed. Forbidden paths (the engineer's
+  forbidden-path rule) and secret-shaped paths (`.env*`, key and credential
+  files) are never listed, and every question about them answers `unknown`,
+  from the inventory and from any live check, so neither can confirm that
+  such a file exists.
+- **Symbols are qualified (r2).** A symbol entry is
+  `{path, name, kind, visibility}`: `kind` is function, class, type,
+  constant or unknown; `visibility` is `exported`, `default` or
+  `re_export`. A wildcard re-export (`export * from`) or a named re-export
+  is recorded as unresolved, never as the target's names. Comments are
+  stripped before reading. A file over 256 KB, one the reader can't parse,
+  or one with an unresolved re-export is marked `symbols_unread` for the
+  names it might export; it never reads as "exports nothing".
+- **Shape and bounds (r2).** One fact per top-level directory,
+  `code/source_inventory:<dir>` (`.` for root files), plus one index fact,
+  `code/source_inventory_index`, with the covered classes, the directory
+  list, counts and truncation. The serialized value of each fact is at most
+  64 KB and the whole inventory at most 1 MB; reading and parsing stop at a
+  per-run budget of 2,000 files or 60 seconds, whichever comes first. Past
+  any bound the index says `truncated: true`, and what is not listed reads
+  `not_covered`, never absent. The inventory is never fed wholesale into the
+  planner's context: the planner gets the index line only, and lookups go
+  through `query`.
+- **Lookup (r2).** `intelligence.query` gains `has_path(path)` and
+  `has_symbol(name, *, path=None, module=None, kind=None)`. Each returns
+  `(answer, fact_id)`, where `answer` is `True`, `False` or `None`:
+  - `has_path` answers `False` only for a `not_listed` path;
+  - `has_symbol` without a `path` or `module` answers `True` only when exactly
+    one listed file exports that name (two modules with the same name give
+    `None`), and `False` only when every covered file was read and none
+    exports it;
+  - `None` when the inventory is missing, truncated past that path, stale,
+    contested, not covering it, or marks that file `symbols_unread`.
+  Only `True` and `False` from a usable fact are evidence.
 - **Fingerprint.** The inventory digests are part of the content fingerprint,
   so adding, removing or renaming a source file, or changing its exports,
   makes a new version. A change to file contents that keeps the same exports
@@ -305,64 +330,96 @@ After planning, `stamp_knowledge` runs on every plan, enabled or not:
 Citations are recorded, not required. An uncited order is planned and approval
 is unchanged. **The one exception is an existence claim** (amendment below).
 
-### Existence claims need evidence (amendment, #814, Dec 30)
+### Existence claims need evidence (amendment, #814, Dec 30; r2 for Dot's spec review)
 
 Owner decision (Sidd, Dec 29 22:56 MST, relayed by Muse): build it. This
-reverses the shadow posture above **for existence claims only**. Every other
-citation stays recorded, not required.
+reverses the shadow posture above **for existence claims only**, and only
+where the rollout flag below turns it on. Every other citation stays
+recorded, not required.
 
 An **existence claim** is a premise of a plan item, its subtasks included,
 that something already exists, or doesn't yet. The planner finds these claims
-deterministically, with no model call:
+deterministically, with no model call, with an explicit intent per claim:
 
-- a symbol in the item's `symbols` (it relies on the symbol existing);
-- a path in the item's `files` that the item does not list in a new optional
-  `adds_files` field (it changes a file it says exists). Older plans parse
-  with an empty `adds_files`, so every path in `files` reads as "exists";
-- a symbol in `adds_symbols` or a path in `adds_files` (it says the thing
-  doesn't exist yet, so it would duplicate it if it does);
-- the premise prose that `plan_grounding` already reads: "builds on",
-  "extends", "uses the existing", "README says", a named `#N` or sprint. It
-  reads the item's text and the plan's goal, risks and discussion
-  (`premise_violations`).
+- **relies** (`exists`): a symbol in the item's `symbols`, or a path in its
+  `files` that the item marks `modify`;
+- **creates** (`absent`): a symbol in `adds_symbols`, or a path the item
+  marks `create`;
+- **unknown intent**: a path in `files` with no mark. A new optional
+  per-path intent (`files_intent: {path: create|modify}`) carries the mark.
+  Older plans parse with no marks, so their paths are `unknown` intent and
+  are **not** existence claims at all (r2: backward compatible; a new docs,
+  test or DevOps file on the old shape is never rejected).
+- **premise prose**, only when it maps to the item: "builds on", "extends",
+  "uses the existing", "README says", a named `#N` or sprint, in the item's
+  own text. A plan-level goal, risk or discussion line is a claim only when
+  it names an item's file or symbol; otherwise it stays with
+  `premise_violations` as today. A reference to an issue or PR claims only
+  that it exists in the pinned repo (owner/repo and number), never that it
+  shipped.
+
+**Ordered producers (r2).** A claim that relies on a symbol or path that an
+**earlier** item of the same plan creates is grounded by that item, as
+`plan_grounding._plan_adds` already allows, but only when that earlier item
+is itself grounded and is earlier in the plan's order. A later item never
+grounds an earlier one, a cycle grounds nothing, and when the producer
+drops, every item that relied on it drops with it (named in its record).
 
 **Evidence.** Each claim needs one of these:
 
 1. **A usable fact from the pinned baseline.** A fact of the plan's pinned
    baseline (K-3 step 2) that was presented or that the server looked up for
    this check, is not stale, contested, inferred, unknown or unverified, and
-   answers the claim. `has_path` and `has_symbol` give `True` for "exists",
-   or `False` for "doesn't exist yet". The fact id is recorded as the claim's
-   evidence, whether or not the model cited it.
-2. **The live-repo check.** The equivalent check in `plan_grounding` against
-   the default branch: `SymbolLookup`, `FileLookup` or `RefLookup`. It runs
-   only when the baseline has no usable answer: the project isn't enabled,
-   nothing is pinned, or the inventory answers `None`. Its `True` or `False`
-   is evidence. Its `None` (can't tell) is not.
+   answers the claim (`has_path`, `has_symbol` above). The fact id is
+   recorded as the claim's evidence, whether or not the model cited it.
+2. **The live-repo check.** The equivalent check against the default branch
+   (`SymbolLookup`, `FileLookup`, `RefLookup`), run only when the baseline has
+   no usable answer. Every live answer in one plan is tied to **one observed
+   SHA** of the default branch, read once at the start; a lookup that sees
+   another head is `unknown`. `FileLookup` today returns text or `None`; the
+   check needs a tri-state (`present`, `absent`, `unreadable`) so that a read
+   failure is never "absent". Each live answer is recorded with the repo, the
+   SHA and the lookup that gave it. The budget is the existing
+   `MAX_SYMBOL_FILE_READS` (25 file reads per plan) plus at most 50 existence
+   lookups per plan; past it, the rest are `unknown`.
+3. **A stale baseline (r2).** A pinned baseline whose SHA is behind the
+   observed head is used only for paths and symbols the commits in between
+   did not touch (read from the compare between the two SHAs). Anything they
+   touched goes to the live check. Observations from two heads are never
+   mixed.
 
-**At mint.** An item with a claim that lacks evidence goes into the planning
-crew's one corrective Manager retry, as today's grounding violations do. If
-the claim still lacks evidence after the retry, the item is dropped. A parent
-falls with its subtask's claim, the same rule `drop_ungrounded` keys on. The
-Decision records each drop under `knowledge.existence`, as
-`{item, claim, kind, reason, evidence}`. `reason` is one of:
+**Rollout (r2).** A new per-project setting, `existence_claims`, takes
+`shadow` (default, everywhere), `enforce` or `off`. In `shadow` every claim and
+its evidence is recorded under `knowledge.existence` and nothing is dropped,
+so the plan minted is today's. `enforce` is turned on by the owner, one canary
+project at a time, and is the only mode that drops. Turning it on is a
+settings change for the owner, never a migration or a code default.
+
+**At mint, in `enforce`.** An item with a claim that lacks evidence goes into
+the planning crew's one corrective Manager retry, as today's grounding
+violations do. If the claim still lacks evidence after the retry, the item is
+dropped. A parent falls with its subtask's claim, the same rule
+`drop_ungrounded` keys on. The Decision records each claim under
+`knowledge.existence`, as `{item, claim, intent, kind, reason, evidence}`.
+`reason` is one of:
 
 - `contradicted`: the evidence says the opposite, for example a relied-on
   symbol that doesn't exist;
-- `would_duplicate`: something it adds already exists;
-- `unproven`: no usable answer either way.
+- `would_duplicate`: something it creates already exists (as a module-
+  qualified export, never a same-name declaration elsewhere);
+- `unproven`: no usable answer either way;
+- `producer_dropped`: the earlier item it relied on dropped.
 
-An item whose claims all have evidence is planned, and each claim's evidence
-id is recorded. A plan whose every item drops follows today's "nothing
-grounded" path. It never mints an empty sprint. Approval is unchanged for what
-remains.
-
-**Narrow failure.** Each drop is recorded and shown. A drop removes only that
-item. A live check that is unavailable (GitHub down) counts as `unproven` for
-that claim, never as a pass. The plan records `live_check: unavailable`, so a
-run of `unproven` drops shows up as an outage, not as bad plans. No other
-citation rule, approval rule, cap or cadence changes.
-
+**Outage and unsupported stacks (r2).** When the live check is unavailable
+(GitHub down) or the stack is not covered (no supported language), claims are
+`unproven`, but the plan is **deferred, not trimmed**: no item drops for
+`unproven` alone, the plan records `live_check: unavailable` or
+`unsupported_stack`, and the next planning visit tries again without a new
+paid planning run (the minted proposal is kept and re-checked, as the
+proposal lifecycle already does). `contradicted` and `would_duplicate` still
+drop. A plan whose every item drops follows today's "nothing grounded" path
+and never mints an empty sprint. Approval, caps and cadence are unchanged for
+what remains.
 
 **Drift** (a newer version promoted after the pin) is recorded at the terminal
 close receipt (K-4), not at an earlier visit.

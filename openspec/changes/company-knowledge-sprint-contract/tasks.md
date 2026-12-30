@@ -28,21 +28,30 @@ will be rebuilt against this revision.
   pin, labelled section with quoted values, presented ids, recursive citation
   check, server stamp on every plan, refresh status in the stamp. Medium risk.
 - [ ] **3a. Source inventory (amendment, #813).** The code collector records
-  `code/source_inventory:<dir>` and `code/source_inventory_index` facts:
-  source paths and exported symbols, bounded, with secret, vendored and
-  forbidden paths left out and unread symbols marked. It adds
-  `query.has_path` and `query.has_symbol`, and the inventory joins the
-  fingerprint. No migration (facts reuse the intelligence tables). Medium
-  risk.
-- [ ] **3b. Existence claims need evidence (amendment, #814).** Claims are
-  found deterministically: `symbols`, `files` minus a new optional
-  `adds_files`, `adds_symbols`/`adds_files`, and premise prose. Evidence
-  comes from a usable pinned fact, or else the live check, where `None` is
-  never evidence. The one corrective retry runs, then the item drops at mint
-  as `contradicted`, `would_duplicate` or `unproven`, recorded under
-  `knowledge.existence`. A plan whose every item drops takes the "nothing
-  grounded" path. It changes what sprint planning mints, so it is owner-gated
-  and was cleared by Sidd on Dec 29. Medium risk. It depends on 3a for the
+  `code/source_inventory:<dir>` and `code/source_inventory_index` facts
+  (`observed` / `corroborated`, the analyzed SHA): covered source paths in
+  three states (listed, not listed, not covered) and module-qualified
+  symbols with kind and visibility, comments stripped and re-exports
+  unresolved. Secret, vendored and forbidden paths are left out and answer
+  unknown. Bounded at 64 KB a fact, 1 MB total, 2,000 files or 60 seconds a
+  run; the planner gets the index only. It adds `query.has_path` and
+  `query.has_symbol(name, path=, module=, kind=)`, and the inventory joins
+  the fingerprint. No migration (facts reuse the intelligence tables).
+  Medium risk.
+- [ ] **3b. Existence claims need evidence (amendment, #814).** Claims carry
+  an explicit intent (`symbols`, `adds_symbols`, and a new optional
+  `files_intent` of create or modify); paths with no intent are not claims,
+  so older plans are unchanged. Evidence: a usable pinned fact, an earlier
+  grounded producer in the same plan (no cycles; a dropped producer drops
+  its dependents), or the live check tied to one observed SHA with a
+  tri-state file lookup and a budget of 25 file reads and 50 lookups a plan.
+  A per-project `existence_claims` setting is `shadow` by default (record,
+  never drop); only `enforce`, set by the owner one canary at a time, drops
+  `contradicted`, `would_duplicate` and `producer_dropped` items after the
+  one retry. An outage or unsupported stack defers the plan without new paid
+  planning, never trims it. It changes what sprint planning mints, so it is
+  owner-gated: Sidd cleared it on Dec 29, and turning `enforce` on for a
+  project is his setting change. Medium risk. It depends on 3a for the
   baseline path; the live-check path can land first.
 - [ ] **4. Drift and retro at the terminal close receipt.** K-4. First check
   the ritual-kind and source-type constraints; an `ALTER` on an existing table
@@ -81,11 +90,17 @@ revision; late owner answer; same project name in two tenants; two PRs one
 outcome; parent and subtask one outcome; unreadable outcome is unknown; N/A on
 a stale fact; flagged merge not released; import-error base; base run with a
 production change; test-only change weakening an assertion; single finops
-receipt; (amendment) inventory path past the bound reads unknown; secret
-and vendored paths never listed; unparsable file is symbols-unread; rename
-changes the fingerprint; relied-on symbol absent; added file already exists;
-stale fact as the only evidence; live check down never passes; subtask claim
-drops its parent; project outside the cohort uses the live check; every item
-dropped mints nothing; evidence recorded for an uncited claim. Every fixture
+receipt; (amendment) inventory path past the bound reads unknown; secret,
+forbidden and vendored paths never listed and unknown to every lookup;
+README, CI YAML, Java and test paths read unknown, never absent; the same
+name in two modules reads unknown without a path; a commented or wildcard
+export and an unparsable file read unknown; rename changes the fingerprint;
+shadow by default mints today's plan; relied-on symbol absent; created file
+already exists; a multi-file plan with new files and an ordered producer
+(and the producer dropped); old-shape new docs, test and CI files are not
+claims; a stale baseline sends changed paths to the live check; a transient
+outage defers without new paid planning; a partially supported language;
+a role, project or generation collision; subtask claim drops its parent;
+every item dropped mints nothing; evidence recorded for an uncited claim. Every fixture
 is shown failing on the
 parent before it passes on the PR where that is possible.
