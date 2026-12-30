@@ -151,7 +151,7 @@ export function setupHint(t: SentryTarget): { text: string; tone: "muted" | "att
   }
   if (t.lastOutcome?.includes("no successful production deployment")) {
     return {
-      text: "No deployment yet. Publish the repo (GitHub Pages works) and Sentry picks it up.",
+      text: "No successful production deployment discovered yet. Publish the repo (GitHub Pages works) and Sentry picks it up.",
       tone: "muted",
     };
   }
