@@ -83,7 +83,11 @@ def run_backlog_proposer(
         raise ValueError("api_key required when dry_run=False and no override")
 
     set_attribution(
-        project=manifest.name, decision_id=None, role="product_owner", tenant_id=manifest.tenant_id
+        project=manifest.name,
+        decision_id=None,
+        role="product_owner",
+        tenant_id=manifest.tenant_id,
+        founder=manifest.tenant_id is None,
     )
     try:
         with crew_run(

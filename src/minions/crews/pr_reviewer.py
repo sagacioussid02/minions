@@ -148,6 +148,7 @@ def run_pr_review(
             decision_id=record.decision_id,
             role=f"pr_reviewer:{role}",
             tenant_id=record.tenant_id,
+            founder=record.tenant_id is None,
         )
         try:
             result = crew.kickoff()
