@@ -95,17 +95,24 @@ test("the bench buckets sum to the same count", () => {
   // Directory dimension: the history split sums to the shared count.
   assert.equal(capacity.reduce((n, b) => n + b.acted, 0), counts.acted);
   assert.equal(capacity.reduce((n, b) => n + b.dormant, 0), counts.dormant);
-  // Live dimension: assigned/available are a DIFFERENT split of the
-  // same totals (Dot HOLD on #797) — Vera's dormant b row is still
-  // project-assigned, and Quinn acted but is free right now.
-  assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), 3);
-  assert.equal(capacity.reduce((n, b) => n + b.available, 0), 3);
+  // Live dimension (#797 r4): assigned = busy per the authoritative
+  // status plus active evidence — a DIFFERENT split of the same
+  // totals. Only Vera@a (reviewing) is busy. The dormant project rows
+  // (Vera@b, Noor) are available but RESERVED to their pods; the free
+  // shared members of the loanable pools (Pat, Quinn) are loanable;
+  // Lex is free and shared but unpooled — never loanable.
+  assert.equal(capacity.reduce((n, b) => n + b.assigned, 0), 1);
+  assert.equal(capacity.reduce((n, b) => n + b.available, 0), 5);
+  assert.equal(capacity.reduce((n, b) => n + b.reserved, 0), 3);
+  assert.equal(capacity.reduce((n, b) => n + b.loanable, 0), 2);
   const delivery = capacity.find((b) => b.bucket === "delivery");
   assert.equal(delivery.total, 3);
   assert.equal(delivery.acted, 1); // Vera@a
   assert.equal(delivery.dormant, 2); // Vera@b, Pat
-  assert.equal(delivery.assigned, 2); // Vera@a, Vera@b — project rows
-  assert.equal(delivery.available, 1); // Pat
+  assert.equal(delivery.assigned, 1); // Vera@a — reviewing right now
+  assert.equal(delivery.available, 2); // Vera@b, Pat
+  assert.equal(delivery.reserved, 2); // Vera@a, Vera@b — pod seats
+  assert.equal(delivery.loanable, 1); // Pat
   // Roles in no known pool (Noor the manager, Lex the legal
   // placeholder) land in the neutral unknown bucket, NOT delivery
   // (#797 r3): their counts still sum into the shared totals above,
@@ -114,13 +121,16 @@ test("the bench buckets sum to the same count", () => {
   assert.equal(unknown.total, 2);
   assert.equal(unknown.acted, 1); // Noor
   assert.equal(unknown.dormant, 1); // Lex
-  assert.equal(unknown.assigned, 1); // Noor — project row
-  assert.equal(unknown.available, 1); // Lex
+  assert.equal(unknown.assigned, 0);
+  assert.equal(unknown.available, 2); // Noor, Lex
+  assert.equal(unknown.reserved, 1); // Noor — pod seat
+  assert.equal(unknown.loanable, 0); // unpooled roles are never loanable
   const specialist = capacity.find((b) => b.bucket === "specialist");
   assert.equal(specialist.total, 1);
   assert.equal(specialist.acted, 1); // Quinn
   assert.equal(specialist.assigned, 0);
   assert.equal(specialist.available, 1); // acted, but free right now
+  assert.equal(specialist.loanable, 1); // free, shared, loanable pool
   // The seat trap, pinned: the fixture holds 8 seats but 6 members.
   assert.equal(rosterCapacity.countSeats(TENANT), 8);
 });
@@ -171,7 +181,7 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "utf8",
   );
   assert.ok(strip.includes("crewCounts(agents)"), "strip counts come from crewCounts");
-  assert.ok(strip.includes("applyPresenceOverlay(data.agents, presence.byId)"), "strip rows come from the shared overlay merge");
+  assert.ok(strip.includes("applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt)"), "strip rows come from the shared overlay merge, fenced by the poll's fetch time");
   assert.ok(strip.includes("splitCrewByRecordedWork(entries, agents)"));
   assert.ok(strip.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
   assert.ok(
@@ -189,7 +199,7 @@ test("the surfaces render the shared computation, not a private recount", () => 
   // split and totals must overlay too or the surfaces disagree.
   assert.ok(roster.includes("crewCounts(liveData)"), "roster total comes from crewCounts over the overlaid rows");
   assert.ok(roster.includes("crewCounts(filtered)"), "roster dormant comes from crewCounts");
-  assert.ok(roster.includes("applyPresenceOverlay(data, presence.byId)"), "roster rows come from the shared overlay merge");
+  assert.ok(roster.includes("applyPresenceOverlay(data, presence.byId, dataUpdatedAt)"), "roster rows come from the shared overlay merge, fenced by the poll's fetch time");
   assert.ok(!roster.includes("of {data.length}"), "no raw row-length headline");
 
   const floor = fs.readFileSync(
@@ -201,14 +211,22 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "bench capacity uses the shared recorded-work predicate",
   );
   assert.ok(
-    floor.includes("applyPresenceOverlay(data.agents, presence.byId)"),
-    "floor rows come from the shared overlay merge",
+    floor.includes("applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt)"),
+    "floor rows come from the shared overlay merge, fenced by the poll's fetch time",
   );
   assert.ok(
     floor.includes("members.filter((agent) => agent.project || agent.in_flight)"),
-    "project tile seats use the shared assignment predicate (project or in-flight)",
+    "project tile seats use the pod occupancy predicate (project or in-flight)",
   );
   assert.ok(floor.includes("available now"), "bench labels the live dimension as now");
+  assert.ok(
+    floor.includes("loanable") && floor.includes("pod-reserved"),
+    "bench labels loanable seats apart from pod-reserved seats (#797 r4)",
+  );
+  assert.ok(
+    floor.includes("reserved to their project pods"),
+    "the readout never offers a pod-reserved member as a loan",
+  );
   assert.ok(
     floor.includes("with recorded work"),
     "bench labels the directory dimension as history",

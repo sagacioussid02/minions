@@ -72,7 +72,7 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
     return () => clearInterval(t);
   }, []);
 
-  const { data } = useQuery({
+  const { data, dataUpdatedAt } = useQuery({
     queryKey: ["agents", "live"],
     queryFn: fetchAgents,
     initialData: { agents: initialAgents },
@@ -80,8 +80,8 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   });
   const presence = usePresenceFeed(true);
   const agents = useMemo(
-    () => applyPresenceOverlay(data.agents, presence.byId),
-    [data.agents, presence.byId],
+    () => applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt),
+    [data.agents, presence.byId, dataUpdatedAt],
   );
   // One chip per person, not per seat instance (#520): presenceStrip is
   // per (project, role), so the same named person serving two projects

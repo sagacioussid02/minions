@@ -218,6 +218,52 @@ test("presence overlay: the live patch wins over the polled rows (#797 r3)", () 
   assert.equal(lively.applyPresenceOverlay(polled, new Map()), polled);
 });
 
+test("presence overlay freshness fence: a stale patch never overwrites a newer polled row (#797 r4)", () => {
+  const run = {
+    run_id: "r1",
+    crew: "engineer",
+    project: "p",
+    decision_id: null,
+    decision_summary: "Implement feature",
+    started_at: "2026-12-14T17:30:00.000Z",
+  };
+  const T0 = Date.parse("2026-12-14T17:31:00.000Z");
+  // The poll has since seen the member running, live run attached.
+  const polled = [
+    agent({ id: "eng@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+  ];
+  // Dot's r3 scenario: a lingering "available" patch from before the
+  // run — held across an SSE reconnect — is OLDER than the poll that
+  // saw the run. The polled row stands, run record included, so the
+  // bench never counts the working member free or offers the loan.
+  const stale = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false, observedAt: T0 }],
+  ]);
+  const fenced = lively.applyPresenceOverlay(polled, stale, T0 + 60_000);
+  assert.equal(fenced[0].status, "running");
+  assert.equal(fenced[0].in_flight, true);
+  assert.equal(fenced[0].live_run.decision_summary, "Implement feature");
+  // A patch received after the poll was fetched is fresher than the
+  // snapshot and still wins — including the run-ended reconciliation.
+  const fresh = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false, observedAt: T0 + 120_000 }],
+  ]);
+  const merged = lively.applyPresenceOverlay(polled, fresh, T0 + 60_000);
+  assert.equal(merged[0].status, "available");
+  assert.equal(merged[0].live_run, null);
+  // A patch with no receipt stamp cannot be proven stale: it applies.
+  const unstamped = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false }],
+  ]);
+  assert.equal(
+    lively.applyPresenceOverlay(polled, unstamped, T0 + 60_000)[0].status,
+    "available",
+  );
+  // Without a poll time the fence is off (older callers, replay).
+  assert.equal(lively.applyPresenceOverlay(polled, stale)[0].status, "available");
+  assert.equal(lively.applyPresenceOverlay(polled, stale)[0].live_run, null);
+});
+
 test("the strip starts with the crew that has recorded work; the never-active wait behind the toggle (#791)", () => {
   // One definition everywhere: a person is crew when any of their rows
   // has recorded work — an idle shared agent WITH a past event is crew

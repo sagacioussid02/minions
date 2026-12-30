@@ -134,7 +134,7 @@ export function Floor({
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [showShared, setShowShared] = useState(false);
-  const { data } = useQuery({
+  const { data, dataUpdatedAt } = useQuery({
     queryKey: ["agents", referenceNow ?? "live"],
     queryFn: fetchAgents,
     initialData: { agents: initial },
@@ -144,10 +144,13 @@ export function Floor({
 
   // Presence deltas patch status/detail/in_flight between the 3s polls above
   // — replay mode (referenceNow set) has no live SSE signal to overlay.
+  // dataUpdatedAt fences the overlay (#797 r4): a patch received before
+  // the latest poll was fetched is already in that snapshot and must
+  // not overwrite it.
   const presence = usePresenceFeed(!referenceNow);
   const agents = useMemo(
-    () => applyPresenceOverlay(data.agents, presence.byId),
-    [data.agents, presence.byId],
+    () => applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt),
+    [data.agents, presence.byId, dataUpdatedAt],
   );
   const refMs = referenceNow ? new Date(referenceNow).getTime() : null;
 
@@ -314,13 +317,21 @@ function CapacitySummary({ capacity }: { capacity: RosterCapacity[] }) {
           <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             {labels[item.bucket] ?? item.bucket}
           </div>
-          {/* Live dimension: assigned right now, of the bucket's members. */}
+          {/* Live dimension: busy right now (authoritative status plus
+              active evidence), of the bucket's members. */}
           <div className="mt-1 flex items-end justify-between gap-2">
             <div className="text-xl font-semibold text-[var(--text-primary)]">
               {item.assigned}/{item.total}
             </div>
-            <div className="text-xs text-[var(--text-muted)]">
-              {item.available} available now
+            <div className="text-right text-xs text-[var(--text-muted)]">
+              <div>{item.available} available now</div>
+              {/* Reservation split (#797 r4): available is not the same
+                  as loanable — a free member holding a pod seat is
+                  reserved to that project, so the two are labelled
+                  apart and only the loanable count feeds the readout. */}
+              <div>
+                {item.loanable} loanable · {item.reserved} pod-reserved
+              </div>
             </div>
           </div>
           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
@@ -354,16 +365,28 @@ function buildAllocationRecommendations(
   }
   const activeProject = [...projectActivity.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
   const items: string[] = [];
-  if (delivery && delivery.available > 0) {
+  // Loans are offered only from the loanable count (#797 r4): a member
+  // who is free but holds a pod seat is reserved to that project, and a
+  // member whose authoritative status is busy is not free at all — the
+  // old readout counted both as loanable and contradicted the bench.
+  if (delivery && delivery.loanable > 0) {
     items.push(
       activeProject
-        ? `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
-        : `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} are available for the next approved sprint item.`,
+        ? `${delivery.loanable} delivery crew member${delivery.loanable === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
+        : `${delivery.loanable} delivery crew member${delivery.loanable === 1 ? "" : "s"} are available for the next approved sprint item.`,
+    );
+  } else if (delivery && delivery.available > 0) {
+    items.push(
+      `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} are free right now but reserved to their project pods — not loanable.`,
     );
   }
-  if (specialist && specialist.available > 0) {
+  if (specialist && specialist.loanable > 0) {
     items.push(
-      `${specialist.available} senior specialist crew member${specialist.available === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
+      `${specialist.loanable} senior specialist crew member${specialist.loanable === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
+    );
+  } else if (specialist && specialist.available > 0 && items.length === 0) {
+    items.push(
+      `${specialist.available} senior specialist crew member${specialist.available === 1 ? "" : "s"} are free right now but reserved to their project pods — not loanable.`,
     );
   }
   if (items.length === 0) {
@@ -503,11 +526,14 @@ function ProjectTile({
     .map((agent) => (agent.last_event_at ? new Date(agent.last_event_at).getTime() : null))
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
-  // Seats against the shared assignment definition (Claude/Dot HOLD on
-  // #797): buildRosterCapacity counts a member assigned when they have
-  // a project assignment OR work in flight — the tile must use the same
-  // predicate, or it says "ready" for a project-assigned member the
-  // bench counts as assigned.
+  // Pod seats against the pod's own occupancy predicate (Claude/Dot
+  // HOLD on #797): a member of this pod — a project row — or work in
+  // flight counts toward the tile's "assigned now", so the tile never
+  // says "ready" for a pod whose members the bench shows as holding
+  // seats. This is pod occupancy, a different question from bench
+  // availability: buildRosterCapacity derives available/loanable from
+  // the authoritative status (a status-busy shared member is not
+  // loanable), while the tile only ever sees this pod's own rows.
   const active = countSeats(
     members.filter((agent) => agent.project || agent.in_flight),
   );

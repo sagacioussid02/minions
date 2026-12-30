@@ -58,31 +58,42 @@ test("bench capacity counts directory members by the shared recorded-work predic
   assert.equal(totalActed, lively.crewCounts(agents).acted);
   assert.equal(totalActed, 3);
   assert.equal(capacity.reduce((total, bucket) => total + bucket.dormant, 0), 1);
-  // Live dimension: assigned = project assignment or work in flight,
-  // NOT history. The manager (project) and the intern (in flight) are
-  // assigned; the never-acted shared engineer is available; and the
-  // blocked QA engineer — acted, but no project and nothing in flight —
-  // is available too, where round 1 counted her assigned.
+  // Live dimension (#797 r4): assigned = busy per the authoritative
+  // status plus active evidence — NOT history, NOT project membership.
+  // The intern (in flight, running) and the blocked QA engineer (her
+  // status says busy; the pool rollup below counts her blocked too)
+  // are assigned. The manager holds a pod seat — reserved — but her
+  // status is resting, so she is available and NOT loanable. The
+  // never-acted shared engineer is available and loanable.
   const delivery = capacity.find((bucket) => bucket.bucket === "delivery");
   assert.equal(delivery.total, 2);
   assert.equal(delivery.acted, 1);
   assert.equal(delivery.dormant, 1);
   assert.equal(delivery.assigned, 1);
   assert.equal(delivery.available, 1);
+  assert.equal(delivery.reserved, 0);
+  assert.equal(delivery.loanable, 1);
   // The manager is in no known pool: she lands in the neutral unknown
-  // bucket (#797 r3), not delivery — acted and project-assigned there.
+  // bucket (#797 r3), not delivery — acted and pod-reserved there, but
+  // resting, so available; the unknown bucket is never loanable.
   const unknown = capacity.find((bucket) => bucket.bucket === "unknown");
   assert.equal(unknown.total, 1);
   assert.equal(unknown.acted, 1);
-  assert.equal(unknown.assigned, 1);
-  assert.equal(unknown.available, 0);
+  assert.equal(unknown.assigned, 0);
+  assert.equal(unknown.available, 1);
+  assert.equal(unknown.reserved, 1);
+  assert.equal(unknown.loanable, 0);
   const specialist = capacity.find((bucket) => bucket.bucket === "specialist");
   assert.equal(specialist.total, 1);
   assert.equal(specialist.acted, 1);
-  assert.equal(specialist.assigned, 0);
-  assert.equal(specialist.available, 1);
+  assert.equal(specialist.assigned, 1);
+  assert.equal(specialist.available, 0);
+  assert.equal(specialist.reserved, 0);
+  assert.equal(specialist.loanable, 0);
   assert.equal(capacity.reduce((total, bucket) => total + bucket.assigned, 0), 2);
   assert.equal(capacity.reduce((total, bucket) => total + bucket.available, 0), 2);
+  assert.equal(capacity.reduce((total, bucket) => total + bucket.reserved, 0), 1);
+  assert.equal(capacity.reduce((total, bucket) => total + bucket.loanable, 0), 1);
 
   const poolCapacity = pools.computePoolCapacity(agents);
   const engineering = poolCapacity.find((pool) => pool.pool === "engineering");
@@ -133,6 +144,8 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   assert.equal(capExp.dormant, 0);
   assert.equal(capExp.assigned, 0);
   assert.equal(capExp.available, 1);
+  assert.equal(capExp.reserved, 0);
+  assert.equal(capExp.loanable, 1);
 
   // Active historic: the same history, but work in flight right now —
   // assigned on the live dimension as well.
@@ -152,6 +165,7 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   assert.equal(capActive.acted, 1);
   assert.equal(capActive.assigned, 1);
   assert.equal(capActive.available, 0);
+  assert.equal(capActive.loanable, 0);
 
   // Never-acted placeholder with multiple seats: one member on the
   // directory dimension (seats are not members), dormant, and free —
@@ -174,11 +188,18 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   assert.equal(capPlaceholder.dormant, 1);
   assert.equal(capPlaceholder.assigned, 0);
   assert.equal(capPlaceholder.available, 1);
+  // Free and shared, but the unknown bucket is not a loanable pool:
+  // the readout must never offer the placeholder as a loan either.
+  assert.equal(capPlaceholder.loanable, 0);
   assert.equal(rosterCapacity.countSeats(placeholder), 4);
 
-  // Shared vs project: assignment is a live fact, independent of
-  // history in both directions — a project member with no history is
-  // assigned but dormant; a shared member with no history is neither.
+  // Shared vs project (#797 r4): project membership is a RESERVATION,
+  // not current assignment — availability follows the authoritative
+  // status in both directions. A project member with no history and a
+  // resting status is available but reserved (never loanable) and
+  // dormant; a shared member with the same status is available and
+  // loanable. (Rounds 1–3 counted the project row itself as assigned,
+  // which is what let the bench disagree with the status pool rollup.)
   const sharedVsProject = [
     { ...idle, role: "engineer", project: "a" },
     { ...idle, role: "engineer", project: null },
@@ -190,8 +211,10 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   assert.equal(capSvp.total, 2);
   assert.equal(capSvp.acted, 0);
   assert.equal(capSvp.dormant, 2);
-  assert.equal(capSvp.assigned, 1);
-  assert.equal(capSvp.available, 1);
+  assert.equal(capSvp.assigned, 0);
+  assert.equal(capSvp.available, 2);
+  assert.equal(capSvp.reserved, 1);
+  assert.equal(capSvp.loanable, 1);
 
   // Replay: capacity is a pure read of the rows as given — no clock —
   // so a snapshot rendered later yields the captured moment's numbers,
@@ -201,4 +224,94 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
     JSON.stringify(again),
     JSON.stringify(rosterCapacity.buildRosterCapacity(experienced, lively.agentHasActivity)),
   );
+});
+
+test("bench availability agrees with the status pool rollup, member by member (Dot r3 HOLD on #797)", () => {
+  const rosterCapacity = load("lib/roster-capacity.ts");
+  const pools = load("lib/pools.ts");
+  const sentry = load("lib/sentry.ts");
+  const schemas = load("lib/schemas.ts");
+  const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+  const lively = load("lib/lively-home.ts", {
+    "./failure-events": load("lib/failure-events.ts"),
+    "./sentry": sentry,
+    "./schemas": schemas,
+    "./decisions-inbox": decisionsInbox,
+  });
+  const idle = {
+    seats: 1,
+    project: null,
+    in_flight: false,
+    status: "available",
+    live_run: null,
+    errored: false,
+    last_event_at: null,
+    recent_events: [],
+  };
+  const bucketOf = (capacity, bucket) => capacity.find((b) => b.bucket === bucket);
+  const poolOf = (rows, pool) => pools.computePoolCapacity(rows).find((p) => p.pool === pool);
+
+  // Dot's probe, verbatim shape: a valid shared engineer whose
+  // authoritative status is assigned / reviewing / blocked — derived
+  // server-side from standup / PR / question evidence — with
+  // project=null and in_flight=false. The bench used to render her
+  // "0/1 assigned, 1 available" and recommend a loan while the
+  // engineering pool said "0/1 available, 1 <status>". Both surfaces
+  // now read the same status: busy everywhere, loanable nowhere.
+  for (const status of ["assigned", "reviewing", "blocked", "running"]) {
+    const rows = [{ ...idle, role: "engineer", status }];
+    const delivery = bucketOf(
+      rosterCapacity.buildRosterCapacity(rows, lively.agentHasActivity),
+      "delivery",
+    );
+    assert.equal(delivery.assigned, 1, status);
+    assert.equal(delivery.available, 0, status);
+    assert.equal(delivery.loanable, 0, status);
+    const engineering = poolOf(rows, "engineering");
+    assert.equal(engineering.available, 0, status);
+    assert.equal(engineering[status], 1, status);
+  }
+
+  // Active evidence agrees too: a live run record makes the member
+  // busy even before the status catches up.
+  const running = [
+    {
+      ...idle,
+      role: "engineer",
+      live_run: { started_at: "2026-12-20T09:00:00.000Z" },
+    },
+  ];
+  const capRun = bucketOf(
+    rosterCapacity.buildRosterCapacity(running, lively.agentHasActivity),
+    "delivery",
+  );
+  assert.equal(capRun.assigned, 1);
+  assert.equal(capRun.available, 0);
+  assert.equal(capRun.loanable, 0);
+
+  // The mirror image: a pod member whose status is resting. The pool
+  // counts her available and so does the bench — but she holds a pod
+  // seat, so she is RESERVED and the readout may not loan her. The
+  // distinction lives in the labels, not in a second availability
+  // answer.
+  const pod = [{ ...idle, role: "engineer", project: "a" }];
+  const capPod = bucketOf(
+    rosterCapacity.buildRosterCapacity(pod, lively.agentHasActivity),
+    "delivery",
+  );
+  assert.equal(capPod.assigned, 0);
+  assert.equal(capPod.available, 1);
+  assert.equal(capPod.reserved, 1);
+  assert.equal(capPod.loanable, 0);
+  assert.equal(poolOf(pod, "engineering").available, 1);
+
+  // The only loanable shape: free, shared, in a loanable pool.
+  const shared = [{ ...idle, role: "engineer", project: null }];
+  const capShared = bucketOf(
+    rosterCapacity.buildRosterCapacity(shared, lively.agentHasActivity),
+    "delivery",
+  );
+  assert.equal(capShared.available, 1);
+  assert.equal(capShared.reserved, 0);
+  assert.equal(capShared.loanable, 1);
 });

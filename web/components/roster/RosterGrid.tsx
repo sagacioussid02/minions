@@ -40,7 +40,7 @@ const TIER_BADGE: Record<string, string> = {
 };
 
 export function RosterGrid({ initial }: { initial: AgentState[] }) {
-  const { data } = useQuery({
+  const { data, dataUpdatedAt } = useQuery({
     queryKey: ["roster"],
     queryFn: fetchAgents,
     initialData: initial,
@@ -74,8 +74,8 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // moment the strip showed as assigned.
   const presence = usePresenceFeed(true);
   const liveData = useMemo(
-    () => applyPresenceOverlay(data, presence.byId),
-    [data, presence.byId],
+    () => applyPresenceOverlay(data, presence.byId, dataUpdatedAt),
+    [data, presence.byId, dataUpdatedAt],
   );
   const entriesById = useMemo(
     () => new Map(presenceStrip(liveData).map((e) => [e.agentId, e])),

@@ -382,7 +382,17 @@ export function crewStripWindow(
 }
 
 /** The per-agent patch the presence SSE feed carries (use-presence-feed). */
-export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight">;
+export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight"> & {
+  /**
+   * When the feed received the frame this patch came from (client
+   * clock, ms epoch), stamped by use-presence-feed at receipt. The
+   * freshness fence in applyPresenceOverlay compares it against the
+   * polled snapshot's fetch time. Optional only so hand-built patches
+   * (tests, replay stubs) stay valid — a patch with no stamp cannot be
+   * proven stale and always applies.
+   */
+  observedAt?: number;
+};
 
 /**
  * THE way a surface combines its polled rows with the presence SSE
@@ -400,15 +410,38 @@ export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight">;
  * beside a bench that counts the member free. A running / blocked /
  * reviewing patch keeps the run record: those states can still be
  * inside the session the record describes.
+ *
+ * Freshness fence (#797 r4, Dot r3 HOLD): a patch only wins over a
+ * polled row when it is not provably older than that row's snapshot.
+ * Callers pass `polledAtMs` — when their polled data was fetched (the
+ * query's dataUpdatedAt). A patch the feed received BEFORE that fetch
+ * (observedAt < polledAtMs) is already reflected in — or superseded
+ * by — the snapshot, so the polled row stands untouched, live_run
+ * included. Without the fence, a lingering pre-run "available" patch
+ * (e.g. one still held across an SSE reconnect) overwrote a newer
+ * polled "running" row, erased its live_run via the reconciliation
+ * above, and the bench offered the working member as a loan. The feed
+ * complements the fence by clearing its whole overlay on transport
+ * error, so nothing stale survives a reconnect at all. A patch with
+ * no observedAt stamp cannot be proven stale and always applies;
+ * omitting polledAtMs disables the fence (older callers, replay).
  */
 export function applyPresenceOverlay(
   agents: AgentState[],
   patches: ReadonlyMap<string, PresencePatch>,
+  polledAtMs?: number,
 ): AgentState[] {
   if (patches.size === 0) return agents;
   return agents.map((agent) => {
     const patch = patches.get(agent.id);
     if (!patch) return agent;
+    if (
+      polledAtMs !== undefined &&
+      patch.observedAt !== undefined &&
+      patch.observedAt < polledAtMs
+    ) {
+      return agent;
+    }
     const runEnded =
       !patch.in_flight &&
       (patch.status === "available" || patch.status === "assigned");
