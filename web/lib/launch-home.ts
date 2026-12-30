@@ -12,7 +12,6 @@ import type { sql as SqlFn } from "./db";
 import type { OpenPr } from "./queries";
 import { canonicalPrKey } from "./pr-verification";
 import {
-  CAUSAL_MERGE_MS,
   loadMergeObservations,
   mergeAttemptOutcome,
   pastTime,
@@ -337,7 +336,7 @@ export type LedgerRow = {
 
 /** Actions the crew took (or, in shadow, would have) on its own. */
 const ACTION_OUTCOMES: Record<string, string[]> = {
-  merge: ["merge", "would_merge"],
+  merge: ["merge", "merge_unverified", "would_merge"],
   conflict_resolution: ["resolve", "would_resolve"],
 };
 
@@ -350,8 +349,12 @@ export function ledgerLine(r: LedgerRow): string {
   // #801: "Merged" only when the shared merge model says this action was the
   // merge. An attempt says what is known of its PR, and unknown is unknown.
   switch (r.merge_outcome) {
-    case "merged_later":
-      return `Tried to merge ${pr}; it was merged later`;
+    case "attribution_unverified":
+      return `${pr} was merged; the crew's part in it is not confirmed`;
+    case "unverified":
+      return `Tried to merge ${pr}; GitHub accepted it but the merge is not confirmed`;
+    case "already_merged":
+      return `Tried to merge ${pr}; it was already merged`;
     case "open":
       return `Tried to merge ${pr}; it is still open`;
     case "closed":
@@ -450,7 +453,8 @@ export function ledgerFrom(
     // Only what was done (or would have been). "Left for the owner" is not
     // something the crew did without them.
     if (!(ACTION_OUTCOMES[action] ?? []).includes(outcome)) continue;
-    const atMs = pastTime(r.ts instanceof Date ? r.ts.toISOString() : r.ts, nowMs + CAUSAL_MERGE_MS);
+    // #801 r2: an action dated in the future is untrustworthy and skipped.
+    const atMs = pastTime(r.ts instanceof Date ? r.ts.toISOString() : r.ts, nowMs);
     if (atMs === null) continue;
     const shadow = p.shadow === true;
     const prUrl = typeof p.pr_url === "string" ? p.pr_url : null;
@@ -459,7 +463,17 @@ export function ledgerFrom(
     if (action === "merge" && !shadow) {
       const key = prUrl ? canonicalPrKey(prUrl) : null;
       const m = key ? model.get(key) : undefined;
-      mergeOutcome = mergeAttemptOutcome(atMs, m);
+      mergeOutcome = mergeAttemptOutcome(
+        atMs,
+        m,
+        {
+          outcome,
+          verified_at: p.verified_at,
+          merge_commit_sha: p.merge_commit_sha,
+          verified_via: p.verified_via,
+        },
+        nowMs,
+      );
       mergedAt = m?.merged_at ?? null;
       if (mergeOutcome === "merged" && key) {
         if (mergedKeys.has(key)) continue; // one merge per PR, newest first

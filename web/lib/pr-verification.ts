@@ -95,11 +95,20 @@ export function pastTime(value: unknown, nowMs: number): number | null {
 
 type Candidate = { stamp: number | null; state: MergeState; merged_at: number | null };
 
+/**
+ * #801 r2 (Dot): one outcome per PR from the sync's observations.
+ * - An observation whose sync stamp is present but malformed or in the
+ *   future is untrustworthy and dropped; a missing stamp is a legacy row,
+ *   kept below every stamped one.
+ * - A merge time after its own sync stamp is incoherent and dropped.
+ * - Among the newest observations (same stamp), merged and closed together
+ *   contradict each other: the PR is unknown, whatever order they came in.
+ */
 export function reconcileMerges(
   observations: readonly MergeObservation[],
   nowMs: number = Date.now(),
 ): Map<string, MergeOutcome> {
-  const best = new Map<string, Candidate>();
+  const all = new Map<string, Candidate[]>();
   const seen = new Set<string>();
   for (const o of observations) {
     if (!o.pr_url) continue;
@@ -110,37 +119,37 @@ export function reconcileMerges(
     if (!o.project_repo || !verifyPrUrl(o.pr_url, o.project_repo, flag).verified) continue;
     const state = o.pr_state ?? "";
     if (!STATES.has(state)) continue;
+    const rawStamp = o.last_synced_at;
+    const missing = rawStamp === null || rawStamp === undefined || rawStamp === "";
+    const stamp = missing ? null : pastTime(rawStamp, nowMs);
+    if (!missing && stamp === null) continue; // malformed or future stamp
     const mergedAt = state === "merged" ? pastTime(o.merged_at, nowMs) : null;
     if (state === "merged" && mergedAt === null) continue;
-    const c: Candidate = { stamp: pastTime(o.last_synced_at, nowMs), state: state as MergeState, merged_at: mergedAt };
-    const prior = best.get(key);
-    if (!prior || better(c, prior)) best.set(key, c);
+    if (mergedAt !== null && stamp !== null && mergedAt > stamp) continue; // incoherent
+    const list = all.get(key) ?? [];
+    list.push({ stamp, state: state as MergeState, merged_at: mergedAt });
+    all.set(key, list);
   }
   const out = new Map<string, MergeOutcome>();
   for (const key of seen) {
-    const c = best.get(key);
-    out.set(
-      key,
-      c
-        ? { state: c.state, merged_at: c.merged_at === null ? null : new Date(c.merged_at).toISOString() }
-        : { state: "unknown", merged_at: null },
-    );
+    out.set(key, settle(all.get(key) ?? []));
   }
   return out;
 }
 
-function better(c: Candidate, prior: Candidate): boolean {
-  // A stamped observation always beats an unstamped one.
-  if (c.stamp !== null && prior.stamp === null) return true;
-  if (c.stamp === null && prior.stamp !== null) return false;
-  if (c.stamp !== null && prior.stamp !== null && c.stamp !== prior.stamp) return c.stamp > prior.stamp;
-  // Equal stamps (or both unstamped): a terminal state beats open; between
-  // two merges, the earliest merge time is the merge.
-  if (prior.state === "open" && c.state !== "open") return true;
-  if (c.state === "merged" && prior.state === "merged") {
-    return (c.merged_at ?? Infinity) < (prior.merged_at ?? Infinity);
+function settle(cands: readonly Candidate[]): MergeOutcome {
+  if (!cands.length) return { state: "unknown", merged_at: null };
+  const stamped = cands.filter((c) => c.stamp !== null);
+  const pool = stamped.length ? stamped : cands;
+  const top = stamped.length ? Math.max(...stamped.map((c) => c.stamp as number)) : null;
+  const newest = top === null ? pool : pool.filter((c) => c.stamp === top);
+  const states = new Set(newest.map((c) => c.state));
+  if (states.has("merged") && states.has("closed")) return { state: "unknown", merged_at: null };
+  if (states.has("merged")) {
+    const first = Math.min(...newest.filter((c) => c.state === "merged").map((c) => c.merged_at as number));
+    return { state: "merged", merged_at: new Date(first).toISOString() };
   }
-  return false;
+  return { state: states.has("closed") ? "closed" : "open", merged_at: null };
 }
 
 /** Every merge time in the model, one per PR. */
@@ -150,24 +159,64 @@ export function mergeTimes(model: ReadonlyMap<string, MergeOutcome>): string[] {
   return out.sort();
 }
 
+/** A merge action may precede GitHub's recorded merge time by this skew at
+ * most (#801 r2): clocks differ, but an action never credits a merge that
+ * happened before it. */
+export const MERGE_CLOCK_SKEW_MS = 2 * 60_000;
+
+export type MergeAttemptOutcome =
+  | "merged"
+  | "attribution_unverified"
+  | "unverified"
+  | "already_merged"
+  | "open"
+  | "closed"
+  | "unknown";
+
+/** The crew's own merge receipt on a ledger row (#801 r2, Dot): the merge
+ * writer records GitHub's re-read as ``verified_at`` with the merge commit,
+ * or ``verified_via`` settled_merge_state on the recovery path. */
+export type MergeReceipt = {
+  outcome: string;
+  verified_at: unknown;
+  merge_commit_sha: unknown;
+  verified_via: unknown;
+};
+
+const COMMIT = /^[0-9a-f]{40}$/;
+
+export function hasMergeReceipt(r: MergeReceipt, actionAtMs: number, nowMs: number): boolean {
+  if (r.outcome !== "merge") return false;
+  const at = pastTime(r.verified_at, nowMs);
+  if (at === null || at < actionAtMs - MERGE_CLOCK_SKEW_MS) return false;
+  const sha = typeof r.merge_commit_sha === "string" ? r.merge_commit_sha : "";
+  return COMMIT.test(sha) || r.verified_via === "settled_merge_state";
+}
+
 /**
- * How near a merge action and the PR's merge time must be for the action to
- * be the merge (#801, Dot r1): an old attempt is not credited for a merge
- * that happened later by other hands.
+ * What became of one crew merge action. Credit ("merged") needs the crew's
+ * own merge receipt; time near the PR's merge only corroborates it. A merge
+ * with no receipt is "attribution_unverified", an action after the PR's
+ * merge time is never the merge, and GitHub's unconfirmed acceptance is
+ * "unverified".
  */
-export const CAUSAL_MERGE_MS = 15 * 60_000;
-
-export type MergeAttemptOutcome = "merged" | "merged_later" | "open" | "closed" | "unknown";
-
-/** What became of one crew merge action, from the model. */
 export function mergeAttemptOutcome(
   actionAtMs: number,
   outcome: MergeOutcome | undefined,
+  receipt: MergeReceipt,
+  nowMs: number = Date.now(),
 ): MergeAttemptOutcome {
+  if (receipt.outcome === "merge_unverified") return "unverified";
+  const mergedMs = outcome?.state === "merged" && outcome.merged_at ? new Date(outcome.merged_at).getTime() : null;
+  if (mergedMs !== null && actionAtMs > mergedMs + MERGE_CLOCK_SKEW_MS) return "already_merged";
+  if (hasMergeReceipt(receipt, actionAtMs, nowMs)) {
+    // The model must not contradict the receipt.
+    if (!outcome || outcome.state === "unknown" || outcome.state === "merged") return "merged";
+    return "unknown";
+  }
   if (!outcome || outcome.state === "unknown") return "unknown";
-  if (outcome.state !== "merged" || !outcome.merged_at) return outcome.state;
-  const merged = new Date(outcome.merged_at).getTime();
-  return Math.abs(merged - actionAtMs) <= CAUSAL_MERGE_MS ? "merged" : "merged_later";
+  if (outcome.state !== "merged") return outcome.state;
+  return "attribution_unverified";
 }
 
 /**

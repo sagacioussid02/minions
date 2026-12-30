@@ -277,14 +277,14 @@ test("#801: Done without you credits a merge only to the action that made it", (
     obs(9, { merged_at: "2026-12-28T04:34:53Z" }),
     obs(3, { pr_state: "open", merged_at: null }),
     obs(4, { pr_state: "closed", merged_at: null }),
-    obs(11, { merged_at: "2026-12-30T15:00:00Z" }), // merged 1h ago by other hands
+    obs(11, { merged_at: "2026-12-30T15:00:00Z", last_synced_at: "2026-12-30T15:30:00Z" }), // merged 1h ago
   ], NOW801);
   const rows = lh.ledgerFrom([
-    act(9, "2026-12-28T04:34:55Z"),
-    act(9, "2026-12-28T04:34:56Z", { pr_url: `https://github.com/ACME/ts-tally/pull/9/` }), // alias
+    act(9, "2026-12-28T04:34:55Z", RECEIPT("2026-12-28T04:34:57Z")),
+    act(9, "2026-12-28T04:34:56Z", { pr_url: `https://github.com/ACME/ts-tally/pull/9/`, ...RECEIPT("2026-12-28T04:34:58Z") }), // alias
     act(3, "2026-12-25T17:29:02Z"),
     act(4, "2026-12-25T17:00:00Z"),
-    act(11, "2026-12-28T15:00:00Z"), // 48h before the merge
+    act(11, "2026-12-28T15:00:00Z"), // 48h before the merge, no receipt
     act(12, "2026-12-26T10:00:00Z"), // no sync record at all
     act(13, "not a time"),            // skipped, never the whole list
   ], model, NOW801);
@@ -292,12 +292,73 @@ test("#801: Done without you credits a merge only to the action that made it", (
     "Merged PR #9",
     "Tried to merge PR #3; it is still open",
     "Tried to merge PR #4; it was closed without merging",
-    "Tried to merge PR #11; it was merged later",
+    "PR #11 was merged; the crew's part in it is not confirmed",
     "Tried to merge PR #12; its merge is not confirmed",
   ]));
   const { done, attempts } = lh.splitLedger(rows);
   assert.equal(done.length, 1);
   assert.equal(attempts.length, 4, "attempts are listed apart, never under done");
+});
+
+// ---- #801 r2 (Dot) ----------------------------------------------------------
+
+const RECEIPT = (at, sha = "c".repeat(40)) => ({ verified_at: at, merge_commit_sha: sha });
+
+test("#801 r2: credit needs the crew's own merge receipt; time only corroborates", () => {
+  const model = mr.reconcileMerges([
+    obs(21, { merged_at: "2026-12-29T10:04:00Z", last_synced_at: "2026-12-29T11:00:00Z" }),
+    obs(22, { merged_at: "2026-12-29T10:00:00Z", last_synced_at: "2026-12-29T11:00:00Z" }),
+    obs(23, { merged_at: "2026-12-29T10:00:00Z", last_synced_at: "2026-12-29T11:00:00Z" }),
+    obs(24, { pr_state: "open", merged_at: null }),
+    obs(25, { merged_at: "2026-12-29T10:00:00Z", last_synced_at: "2026-12-29T11:00:00Z" }),
+  ], NOW801);
+  const rows = lh.ledgerFrom([
+    // Legacy merge with no receipt, an independent merge 4 minutes later.
+    act(21, "2026-12-29T10:00:00Z"),
+    // An action 5 minutes after the PR merged is never the merge, receipt or not.
+    act(22, "2026-12-29T10:05:00Z", RECEIPT("2026-12-29T10:05:01Z")),
+    // GitHub accepted the merge, the re-read did not confirm it.
+    act(23, "2026-12-29T10:00:00Z", { outcome: "merge_unverified" }),
+    // A receipt the model contradicts (still open) is not credit.
+    act(24, "2026-12-29T10:00:00Z", RECEIPT("2026-12-29T10:00:01Z")),
+    // A receipt on the recovery path, settled_merge_state.
+    act(25, "2026-12-29T09:59:30Z", { verified_at: "2026-12-29T10:00:02Z", merge_commit_sha: null, verified_via: "settled_merge_state" }),
+    // An action dated in the future is skipped.
+    act(26, "2027-01-02T00:00:00Z", RECEIPT("2027-01-02T00:00:01Z")),
+  ], model, NOW801);
+  assert.equal(lines(rows), JSON.stringify([
+    "PR #21 was merged; the crew's part in it is not confirmed",
+    "Tried to merge PR #22; it was already merged",
+    "Tried to merge PR #23; GitHub accepted it but the merge is not confirmed",
+    "Tried to merge PR #24; its merge is not confirmed",
+    "Merged PR #25",
+  ]));
+  const { done, attempts } = lh.splitLedger(rows);
+  assert.equal(JSON.stringify(done.map((r) => r.pr_number)), JSON.stringify([25]));
+  assert.equal(attempts.length, 4);
+  // A malformed receipt (short sha, no via) is no receipt.
+  assert.equal(mr.hasMergeReceipt({ outcome: "merge", verified_at: "2026-12-29T10:00:01Z", merge_commit_sha: "abc", verified_via: null },
+    Date.parse("2026-12-29T10:00:00Z"), NOW801), false);
+});
+
+test("#801 r2: stamps must be trustworthy and coherent; ties never depend on order", () => {
+  const T0 = "2026-12-29T12:00:00Z";
+  const m = mr.reconcileMerges([
+    // A malformed or future sync stamp drops the observation (not unstamped).
+    obs(31, { last_synced_at: "garbage" }),
+    obs(32, { last_synced_at: "2027-03-01T00:00:00Z" }),
+    // A merge time after its own sync stamp is incoherent.
+    obs(33, { merged_at: "2026-12-29T13:00:00Z", last_synced_at: T0 }),
+  ], NOW801);
+  assert.equal(m.get(`${REPO}#31`).state, "unknown");
+  assert.equal(m.get(`${REPO}#32`).state, "unknown");
+  assert.equal(m.get(`${REPO}#33`).state, "unknown");
+  const merged = obs(34, { merged_at: "2026-12-29T11:00:00Z", last_synced_at: T0 });
+  const closed = obs(34, { pr_state: "closed", merged_at: null, last_synced_at: T0 });
+  for (const order of [[merged, closed], [closed, merged]]) {
+    const r = mr.reconcileMerges(order, NOW801).get(`${REPO}#34`);
+    assert.equal(r.state, "unknown", "equal-stamp merged and closed contradict");
+  }
 });
 
 test("#801: the ledger and the tile read the same model in real SQL (PGlite)", async (t) => {
@@ -324,7 +385,7 @@ test("#801: the ledger and the tile read the same model in real SQL (PGlite)", a
   await run("t2", 3, "merged", { merged_at: "2026-12-25T18:00:00Z" }); // another tenant
   for (const [n, ts] of [[9, "2026-12-28T04:34:55Z"], [3, "2026-12-25T17:29:02Z"]]) {
     await db.query("INSERT INTO activity_log VALUES ('t1', 'ts-tally', 'autonomous_action', $1, $2)",
-      [JSON.stringify(act(n, ts).payload), ts]);
+      [JSON.stringify(act(n, ts, n === 9 ? RECEIPT("2026-12-28T04:34:57Z") : {}).payload), ts]);
   }
   const tagged = async (strings, ...vals) => {
     let text = strings[0];
