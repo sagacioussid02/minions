@@ -268,7 +268,13 @@ def start_run(
 def load_run(
     tenant_id: str | None, run_id: UUID, *, store: RunStoreLike | None = None
 ) -> RunHandle | None:
-    """Pick up a run recorded earlier (a review touching its PR's run)."""
+    """Pick up a run recorded earlier (a review touching its PR's run).
+
+    A picked-up run is never the founder's legacy work (#166, Dot #795):
+    that mark is not persisted and belongs only to a run this process opened
+    with no tenant (``start_run``). So a run loaded by id, with or without a
+    tenant, takes the tenant budget path; a fallback for it is checked
+    against the budget, never waved through as legacy."""
     tenant = resolve_tenant(tenant_id)
     st = store or _default_store()
     if tenant is None or st is None:
@@ -278,7 +284,7 @@ def load_run(
     except Exception:  # noqa: BLE001
         logger.warning("could not load run %s", run_id, exc_info=True)
         return None
-    return RunHandle(run, st, founder_legacy=not tenant_id) if run is not None else None
+    return RunHandle(run, st) if run is not None else None
 
 
 @contextmanager
