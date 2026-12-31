@@ -186,6 +186,140 @@ For an enabled project, planning SHALL pin the current baseline of the current g
 - **WHEN** a baseline of an older generation is passed as current
 - **THEN** it is refused for planning
 
+### Requirement: The code inventory records paths and exported symbols (amendment, #813)
+The code collector SHALL record, per baseline, the source paths its readers cover at the analyzed SHA and the module-qualified symbols each file exports, as versioned facts with `classification: observed`, `kind: corroborated` and the analyzed SHA as their revision. Every path SHALL be `listed`, `not_listed` (covered and absent) or `not_covered` (unknown); only `not_listed` SHALL answer absent. It SHALL NOT list vendored, generated, forbidden or secret paths, and every question about forbidden or secret paths SHALL answer unknown, from the inventory and from any live check. A file whose symbols cannot be read, including one with an unresolved re-export, SHALL be marked unread, never "exports nothing". Each fact SHALL stay within 64 KB serialized and the inventory within 1 MB, and the planner SHALL receive only the index, never the inventory wholesale.
+
+#### Scenario: A file exists on the analyzed SHA
+- **WHEN** `src/formatMoney.ts` exports `formatMoney` at the analyzed SHA
+- **THEN** `has_path("src/formatMoney.ts")` and `has_symbol("formatMoney", path="src/formatMoney.ts")` answer true with the inventory fact's id
+
+#### Scenario: The same name in two modules
+- **WHEN** two listed files both export `formatMoney`
+- **THEN** `has_symbol("formatMoney")` without a path answers unknown
+
+#### Scenario: A file the inventory does not cover
+- **WHEN** a plan asks about `README.md`, `.github/workflows/ci.yml`, a Java file or a test
+- **THEN** `has_path` answers unknown, never false
+
+#### Scenario: A path past the bound
+- **WHEN** the inventory is truncated and a path is not listed
+- **THEN** `has_path` answers unknown for it, never false
+
+#### Scenario: A secret or forbidden file
+- **WHEN** the checkout holds `.env.production` or a forbidden path
+- **THEN** no inventory fact lists it and every lookup about it answers unknown
+
+#### Scenario: A comment, a wildcard or an unparsable file
+- **WHEN** a file declares `formatMoney` only in a comment, re-exports with `export * from`, or cannot be parsed
+- **THEN** `has_symbol` answers unknown for names it might export, never true or false
+
+#### Scenario: A rename
+- **WHEN** a file is renamed and nothing else changes
+- **THEN** the fingerprint changes and a new version is written
+
+### Requirement: Existence claims need evidence at mint (amendment, #814)
+A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. In `shadow` (the default) recording SHALL be the only effect: no item SHALL drop or defer, and no claim SHALL be fed into the corrective retry. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL act on claims. After the one corrective retry, only an item whose relied-on claim is `contradicted` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A create claim on something that exists (`exists_conflict`) SHALL be advice for the retry and SHALL NOT drop the item; only the separate #807 strict branch MAY close a proposal as a duplicate. An `unproven` claim, whatever its sub-reason, SHALL NOT prove the opposite: in `enforce` it SHALL defer only its item and the items that rely on it, re-checked by the proposal lifecycle without a model call or new paid planning at most 3 times within 72 hours, ending in exactly one terminal receipt. Execution eligibility SHALL be a durable per-order receipt, separate from the immutable approved source, joined at refinement and at every dispatch, claim and materialization lane. Ordinary approval SHALL run eligible orders only and SHALL NOT release a deferred order. Only an explicit, recorded owner acceptance of the item SHALL release it, or a grounded re-check under the existing approval. A dependent SHALL run only after its producer is delivered. A stale re-check SHALL NOT overwrite a later owner act, rejection, revocation or setting change. A stale baseline SHALL be used only where the compare between the pinned and observed SHAs is proven complete. Every other citation SHALL stay recorded, not required.
+
+#### Scenario: Shadow by default
+- **WHEN** a project's `existence_claims` is unset
+- **THEN** every claim and its evidence is recorded, no claim is sent to the corrective retry, and the minted plan and its paid retry are the ones today
+
+#### Scenario: A relied-on symbol that does not exist
+- **WHEN** an enforce project's item relies on `formatMoney` in `src/money.ts` and the inventory answers false
+- **THEN** after the retry the item is dropped as `contradicted` with the inventory fact id
+
+#### Scenario: Creating what already exists
+- **WHEN** an enforce project's item creates `src/formatMoney.ts` and the inventory answers true
+- **THEN** the retry is asked to correct the intent to modify or name what is new, the item is kept whatever the retry returns, and the claim is recorded as `exists_conflict` with the inventory fact id
+
+#### Scenario: Creating over an existing stub
+- **WHEN** an enforce project's item creates a working `formatMoney` and `src/formatMoney.ts` exports a `formatMoney` that returns an empty string
+- **THEN** the item is kept and recorded as `exists_conflict`; nothing at mint treats the stub as the requested behaviour
+
+#### Scenario: Creating over a partial implementation
+- **WHEN** an enforce project's item adds negative-value handling to a `formatMoney` that exists and handles positive values only, and the Manager left the intent as create
+- **THEN** the item is kept, recorded as `exists_conflict`, and the retry is told to mark the file modify
+
+#### Scenario: A duplicate is closed only by the strict branch
+- **WHEN** a pending proposal repeats work already on main
+- **THEN** no existence claim closes it; only the #807 strict branch can, under its own conditions, and while that branch is off the owner decides
+
+#### Scenario: An ordered producer
+- **WHEN** item 1 creates `src/api.ts` exporting `fetchTotals` and item 2 relies on it
+- **THEN** item 2's claim is grounded by item 1; if item 1 drops, item 2 drops as `producer_dropped`; a later item never grounds an earlier one
+
+#### Scenario: Old-shape new files
+- **WHEN** an older plan lists new docs, test or CI files in `files` with no intent
+- **THEN** those paths are not claims and nothing drops for them
+
+#### Scenario: A stale baseline
+- **WHEN** the pinned SHA is behind the observed head and a claim's path changed in between
+- **THEN** that claim goes to the live check at the observed head; untouched paths use the baseline
+
+#### Scenario: The live check is down
+- **WHEN** no baseline answers a claim of an enforce project and the live check is unavailable
+- **THEN** the claim is `unproven` (`live_unavailable`), only that item and the items relying on it are deferred, the plan's other items are minted as usual, and the deferral is re-checked later without new paid planning
+
+#### Scenario: Every unknown reason defers, never drops
+- **WHEN** an enforce project's claim is unproven for `unsupported_stack`, `lookup_budget`, `truncated_inventory`, `incomplete_compare`, `forbidden_path`, `parse_ambiguous` or `stale_grant`
+- **THEN** the claim never counts as contradicted or as existing, nothing drops for it, and only its item and dependents defer
+
+#### Scenario: A deferral ends in one receipt
+- **WHEN** a deferred order is re-checked or acted on
+- **THEN** it ends in exactly one terminal receipt: `grounded_released`, `owner_released`, `contradicted`, `expired_unknown` (after 3 re-checks or 72 hours; the owner may still accept it explicitly), `declined` or `superseded`, recorded on the order
+
+#### Scenario: Approving a mixed plan while a claim is unknown
+- **WHEN** the owner approves a plan of A (an unknown claim), B (independent) and C (relies on A)
+- **THEN** only B is refined, queued and run; A and C are held with their reasons, their approved source and order ids unchanged
+
+#### Scenario: A deferred item is released
+- **WHEN** A's claim re-checks grounded, or the owner explicitly accepts A naming its revision and the affected orders
+- **THEN** A alone is refined and queued exactly once under the existing approval, with one terminal receipt; C waits until A is delivered
+
+#### Scenario: Two claims on one item
+- **WHEN** an item has one grounded claim and one unknown claim
+- **THEN** the item stays deferred until every claim is grounded, or the owner explicitly accepts it
+
+#### Scenario: A stale re-check after an owner act
+- **WHEN** a re-check finishes after the owner rejected the proposal, a grant was revoked, or the repo or generation changed
+- **THEN** its compare-and-set fails, nothing is released, and the receipt stays `declined` or `superseded`
+
+#### Scenario: Leaving enforce while an item is deferred
+- **WHEN** the owner switches `existence_claims` to shadow or off
+- **THEN** new plans stop deferring, but an already deferred order stays held until it is released or terminal; the switch is not a permission to run
+
+#### Scenario: Owner acceptance cannot override access
+- **WHEN** an item is unknown because its path is forbidden or the grant is revoked
+- **THEN** the owner cannot accept it past that, and the normal gates hold
+
+#### Scenario: Everything deferred
+- **WHEN** no order of an approved plan is eligible
+- **THEN** no active sprint with zero runnable work starts; the sprint is held, closes `no_eligible_work` when every order is terminal or at the bound, and the next planning run and cadence are not blocked
+
+#### Scenario: A deferral never blocks planning
+- **WHEN** a proposal holds a deferred item
+- **THEN** the proposal is resolved by the owner like any other, no new paid planning is started for the deferral, a later planning run is not held by it, and an independent wave runs as usual
+
+#### Scenario: A compare with a rename or a deletion
+- **WHEN** a path a claim names was renamed or deleted between the pinned and observed SHAs
+- **THEN** both the old and new paths of the rename, and the deleted path, count as touched and go to the live check
+
+#### Scenario: A compare that cannot be proven complete
+- **WHEN** the compare between the pinned and observed SHAs is unreadable, truncated or shows the branches diverged
+- **THEN** no path is assumed untouched; every claim goes to the live check at the observed head, or is unproven (`incomplete_compare`) if that is unavailable
+
+#### Scenario: A subtask's claim
+- **WHEN** a subtask in an enforce project relies on a symbol that does not exist
+- **THEN** its top-level item is dropped and the drop names the subtask's claim
+
+#### Scenario: Every item drops
+- **WHEN** every item of an enforce project's plan drops after the retry
+- **THEN** no empty sprint is minted and the plan takes today's "nothing grounded" path
+
+#### Scenario: A claim with evidence
+- **WHEN** every claim of an item has evidence
+- **THEN** the item is planned and each claim's evidence id is recorded, cited or not
+
 ### Requirement: A frozen retro and scoped lessons
 The terminal close receipt SHALL write one retro per sprint window, idempotently, whose every line cites a receipt, and at most five lessons per seat with sources. Late feedback SHALL be appended as an addendum. Lessons SHALL be scoped to tenant, project, generation and seat, and SHALL distinguish presented, cited, applied and verified.
 

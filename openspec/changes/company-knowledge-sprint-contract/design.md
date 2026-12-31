@@ -219,6 +219,72 @@ project:
 - The fact's name says what it is: checks observed on this revision, not a
   verification of the project.
 
+### Source inventory (amendment, #813, Dec 30; r2 for Dot's spec review)
+
+Owner decision (Sidd, Dec 29 22:56 MST, relayed by Muse): build it. Today the
+code domain records only counts (`source_files` = 3, no paths), so no fact can
+say that `src/formatMoney.ts` exists, and no baseline can contradict a plan
+item that assumes it.
+
+The code collector also records the project's **source inventory** at the
+analyzed SHA. Same write path, fence, fingerprint and versioning as every
+other fact (K-2).
+
+- **Fact types (r2).** Inventory facts use the existing types:
+  `classification: observed`, `kind: corroborated` (there is no `observed`
+  kind), evidence `checkout`, the analyzed SHA as `source_revision`, and the
+  exact scoped baseline (tenant, project, generation) of the run. No new
+  type, no migration.
+- **Coverage is explicit (r2).** The inventory covers only what its readers
+  can read: source files that `crews.api_surface.is_source_path` accepts
+  (TS/JS, Go and Python, tests excluded). Every path has one of three
+  states, and the index records which classes are covered:
+  - `listed`: a covered path at the SHA;
+  - `not_listed`: a covered path class, fully enumerated, and the path is
+    not in it, so absent at that SHA;
+  - `not_covered`: everything else, which always answers `unknown`. That
+    includes docs, config and CI files (README, YAML), other languages
+    (Java, Swift), tests, submodules, and paths past a bound.
+  Vendored and generated trees (`node_modules/`, `vendor/`, `dist/`,
+  `build/`, `.git/`) are never listed. Forbidden paths (the engineer's
+  forbidden-path rule) and secret-shaped paths (`.env*`, key and credential
+  files) are never listed, and every question about them answers `unknown`,
+  from the inventory and from any live check, so neither can confirm that
+  such a file exists.
+- **Symbols are qualified (r2).** A symbol entry is
+  `{path, name, kind, visibility}`: `kind` is function, class, type,
+  constant or unknown; `visibility` is `exported`, `default` or
+  `re_export`. A wildcard re-export (`export * from`) or a named re-export
+  is recorded as unresolved, never as the target's names. Comments are
+  stripped before reading. A file over 256 KB, one the reader can't parse,
+  or one with an unresolved re-export is marked `symbols_unread` for the
+  names it might export; it never reads as "exports nothing".
+- **Shape and bounds (r2).** One fact per top-level directory,
+  `code/source_inventory:<dir>` (`.` for root files), plus one index fact,
+  `code/source_inventory_index`, with the covered classes, the directory
+  list, counts and truncation. The serialized value of each fact is at most
+  64 KB and the whole inventory at most 1 MB; reading and parsing stop at a
+  per-run budget of 2,000 files or 60 seconds, whichever comes first. Past
+  any bound the index says `truncated: true`, and what is not listed reads
+  `not_covered`, never absent. The inventory is never fed wholesale into the
+  planner's context: the planner gets the index line only, and lookups go
+  through `query`.
+- **Lookup (r2).** `intelligence.query` gains `has_path(path)` and
+  `has_symbol(name, *, path=None, module=None, kind=None)`. Each returns
+  `(answer, fact_id)`, where `answer` is `True`, `False` or `None`:
+  - `has_path` answers `False` only for a `not_listed` path;
+  - `has_symbol` without a `path` or `module` answers `True` only when exactly
+    one listed file exports that name (two modules with the same name give
+    `None`), and `False` only when every covered file was read and none
+    exports it;
+  - `None` when the inventory is missing, truncated past that path, stale,
+    contested, not covering it, or marks that file `symbols_unread`.
+  Only `True` and `False` from a usable fact are evidence.
+- **Fingerprint.** The inventory digests are part of the content fingerprint,
+  so adding, removing or renaming a source file, or changing its exports,
+  makes a new version. A change to file contents that keeps the same exports
+  does not.
+
 ## K-3. Planning reads one pinned baseline (first consumer, shadow)
 
 For an enabled project, weekly planning:
@@ -262,7 +328,179 @@ After planning, `stamp_knowledge` runs on every plan, enabled or not:
   Model-supplied `knowledge` is never kept.
 
 Citations are recorded, not required. An uncited order is planned and approval
-is unchanged.
+is unchanged. **The one exception is an existence claim** (amendment below).
+
+### Existence claims need evidence (amendment, #814, Dec 30; r2 for Dot's spec review)
+
+Owner decision (Sidd, Dec 29 22:56 MST, relayed by Muse): build it. This
+reverses the shadow posture above **for existence claims only**, and only
+where the rollout flag below turns it on. Every other citation stays
+recorded, not required.
+
+An **existence claim** is a premise of a plan item, its subtasks included,
+that something already exists, or doesn't yet. The planner finds these claims
+deterministically, with no model call, with an explicit intent per claim:
+
+- **relies** (`exists`): a symbol in the item's `symbols`, or a path in its
+  `files` that the item marks `modify`;
+- **creates** (`absent`): a symbol in `adds_symbols`, or a path the item
+  marks `create`;
+- **unknown intent**: a path in `files` with no mark. A new optional
+  per-path intent (`files_intent: {path: create|modify}`) carries the mark.
+  Older plans parse with no marks, so their paths are `unknown` intent and
+  are **not** existence claims at all (r2: backward compatible; a new docs,
+  test or DevOps file on the old shape is never rejected).
+- **premise prose**, only when it maps to the item: "builds on", "extends",
+  "uses the existing", "README says", a named `#N` or sprint, in the item's
+  own text. A plan-level goal, risk or discussion line is a claim only when
+  it names an item's file or symbol; otherwise it stays with
+  `premise_violations` as today. A reference to an issue or PR claims only
+  that it exists in the pinned repo (owner/repo and number), never that it
+  shipped.
+
+**Ordered producers (r2).** A claim that relies on a symbol or path that an
+**earlier** item of the same plan creates is grounded by that item, as
+`plan_grounding._plan_adds` already allows, but only when that earlier item
+is itself grounded and is earlier in the plan's order. A later item never
+grounds an earlier one, a cycle grounds nothing, and when the producer
+drops, every item that relied on it drops with it (named in its record).
+
+**Evidence.** Each claim needs one of these:
+
+1. **A usable fact from the pinned baseline.** A fact of the plan's pinned
+   baseline (K-3 step 2) that was presented or that the server looked up for
+   this check, is not stale, contested, inferred, unknown or unverified, and
+   answers the claim (`has_path`, `has_symbol` above). The fact id is
+   recorded as the claim's evidence, whether or not the model cited it.
+2. **The live-repo check.** The equivalent check against the default branch
+   (`SymbolLookup`, `FileLookup`, `RefLookup`), run only when the baseline has
+   no usable answer. Every live answer in one plan is tied to **one observed
+   SHA** of the default branch, read once at the start; a lookup that sees
+   another head is `unknown`. `FileLookup` today returns text or `None`; the
+   check needs a tri-state (`present`, `absent`, `unreadable`) so that a read
+   failure is never "absent". Each live answer is recorded with the repo, the
+   SHA and the lookup that gave it. The budget is the existing
+   `MAX_SYMBOL_FILE_READS` (25 file reads per plan) plus at most 50 existence
+   lookups per plan; past it, the rest are `unknown`.
+3. **A stale baseline (r2, r3).** A pinned baseline whose SHA is behind the
+   observed head is used only for paths and symbols the commits in between
+   did not touch, and only when the compare between the two SHAs is proven
+   **complete**: the head is strictly ahead of the pinned SHA (not diverged),
+   the compare is not truncated (fewer files than the API's page cap, and
+   the commit count matches), and every changed file is read with its status.
+   A rename counts as touching both the old and the new path, and a deletion
+   touches its path. When the compare is unreadable, truncated or diverged,
+   no path is assumed untouched: every claim goes to the live check at the
+   observed head, or is `unproven` (`incomplete_compare`) if that is
+   unavailable. Observations from two heads are never mixed.
+
+**Rollout (r2, r3).** A new per-project setting, `existence_claims`, takes
+`shadow` (default, everywhere), `enforce` or `off`. In `shadow` every claim and
+its evidence is recorded under `knowledge.existence` and nothing else
+changes: no item drops or defers, and no claim is fed into the corrective
+Manager retry, so the plan minted, and the paid retry it takes, are today's. `enforce` is turned on by the owner, one canary
+project at a time, and is the only mode that drops. Turning it on is a
+settings change for the owner, never a migration or a code default.
+
+**At mint, in `enforce` (r3).** Each claim gets one reason:
+
+- `grounded`: evidence answers it as the item says.
+- `contradicted`: a **relied-on** symbol or path is proven absent (an inventory
+  `not_listed` answer, or a live `absent` at the observed SHA). This is the
+  only reason that drops an item after the one corrective Manager retry.
+- `exists_conflict` (was `would_duplicate` in r2): something the item says it
+  **creates** already exists, as a module-qualified export or a listed path.
+  This is advice, never a drop: an existing file or export says nothing about
+  whether the requested behaviour exists (a stub, a partial implementation
+  and a complete one look the same here; #825). The retry is told to correct
+  the intent to `modify` and say what changes, or to keep `create` and name
+  what is new. Whatever the retry returns, the item stays, with the conflict
+  and its evidence recorded for the owner.
+- `producer_dropped`: the earlier item it relied on dropped as `contradicted`.
+- `unproven`: no proof either way, with a sub-reason (below).
+
+A proposal is closed as a duplicate only by the separate #807 strict branch
+(`crews/already_on_main.py`, #830), never by an existence claim: that needs
+the order's lossless identity to match an order already delivered and
+verified for the same canonical project, at the exact pinned commit and
+tree, with passing receipts, and it is switched off (Sidd, Dec 31). #807 and
+#814 share no term: `exists_conflict` is advice at mint, `already-on-main/v1`
+is the strict branch's marker.
+
+**Unknown never proves the opposite (r3).** `unproven` carries one of:
+`live_unavailable`, `unsupported_stack`, `lookup_budget`,
+`truncated_inventory`, `incomplete_compare`, `forbidden_path`,
+`parse_ambiguous` (an unread file, an unresolved re-export, a name exported by
+two modules with no path given) and `stale_grant` (the baseline's grant is
+stale, revoked or contested). None of them drops anything, in any mode. A
+parent falls with a subtask only for `contradicted`, the rule
+`drop_ungrounded` keys on.
+
+**Deferral is per item, bounded and visible (r3, r4).** In `enforce`, an item
+with an `unproven` claim is minted as **deferred**, and so is every item that
+relies on it. Every other item is minted and planned as usual, so independent
+work and cadence are untouched. The approved source stays immutable: deferral
+never removes, reinserts or reindexes an order.
+
+*Eligibility receipts (r4).* Execution eligibility is a separate durable
+record, one per order (decision id, order identity, scoped plan revision),
+never a field of the approved source. Its states are:
+
+- `eligible`;
+- `deferred` (with the unknown sub-reasons of every claim of the order);
+- terminal: `grounded_released`, `owner_released`, `contradicted`,
+  `expired_unknown`, `declined`, `superseded`.
+
+An item is `eligible` only when **every** one of its claims is grounded,
+because one grounded claim never clears another unknown. A dependent is
+eligible only when each producer it relies on is itself eligible and
+**delivered** (its order merged), since a producer that is merely grounded is
+not delivered. Changes go by compare-and-set on the receipt's revision, and a
+no-change re-check updates the same record.
+
+*Every lane reads it.* Refinement (`crews/refinement.py`) and every
+dispatch or claim lane read the receipt: task creation, the queued-task claim
+in `execute_approved`, backlog, replan and waves, and order materialization
+(`orders/materialize.py`). An order that is not `eligible` is not expanded
+into a task, not queued, not claimed and not materialized as runnable. It is
+listed as held, with its reason. When it later becomes eligible, refinement
+expands **that order only**, exactly once, under the proposal's existing
+approval. The idempotency key is the receipt, not "tasks already exist", so
+a held order is never lost. Normal approval and admission gates still apply.
+
+*Approval permits only eligible work.* The owner's ordinary approve of the
+proposal approves the plan, but runs only its eligible orders. It never
+releases a deferred order implicitly. To run a deferred order, the owner
+explicitly accepts that item: the deferred items are shown with an accept
+action. Acceptance is recorded as an `owner_released` receipt that names the
+exact scoped revision and every affected order identity (the item and the
+dependents it releases), with a reason, by compare-and-set. Dependents still
+wait on their producer's delivery. An owner acceptance never overrides a
+forbidden path or revoked access: those stay unknown and outside the owner's
+existence override, and the normal gates hold.
+
+*What ends a deferral, and what doesn't.* Two re-check results, `grounded`
+and `contradicted`, end a claim's deferral, at most 3 times within 72 hours,
+with no model call and no new paid planning. If the order is still unknown at
+the bound, it ends as `expired_unknown`. A `grounded` re-check releases the
+order (`grounded_released`) only under the proposal's existing approval, and
+it is never itself a permission to run. A rejection of the proposal ends every
+deferral as `declined`. So does a revoked grant. A repo or generation change
+ends it as `superseded`. The switch out of `enforce` ends nothing: it only
+stops further deferrals, and an order already deferred stays held until it
+is released or terminal. A stale re-check never overwrites a later owner act,
+rejection, revocation or setting change: its compare-and-set fails and it
+records nothing.
+
+*All deferred.* A plan with no eligible order mints a proposal whose items
+are all held. Approving it starts no active sprint with zero runnable work.
+The sprint stays `held` and is closed `no_eligible_work` when every order is
+terminal or at the 72-hour bound. It never blocks the next planning run and
+never starts a paid replan.
+
+A plan whose every item drops as `contradicted` follows today's "nothing
+grounded" path and never mints an empty sprint. Approval, caps and cadence
+are unchanged for eligible work.
 
 **Drift** (a newer version promoted after the pin) is recorded at the terminal
 close receipt (K-4), not at an earlier visit.
