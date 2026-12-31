@@ -207,8 +207,8 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "utf8",
   );
   assert.ok(
-    floor.includes("buildRosterCapacity(agents, agentHasActivity)"),
-    "bench capacity uses the shared recorded-work predicate",
+    floor.includes("buildRosterCapacity(data.agents, agentHasActivity)"),
+    "bench capacity uses the shared recorded-work predicate over the polled snapshot alone (#797 r5: SSE overlay is provisional display, never a loan input)",
   );
   assert.ok(
     floor.includes("applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt)"),
