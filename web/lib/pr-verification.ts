@@ -41,6 +41,31 @@ export function verifyPrUrl(
   return { verified: true };
 }
 
+/**
+ * The strict binding for a dossier PR observation (#534 r3). Unlike
+ * `verifyPrUrl` — a legacy helper that trusts a reference when the
+ * project's repo is unknown — an observation may be presented as
+ * GitHub-confirmed only with provenance: a nonempty canonical repo (the
+ * caller supplies it only when the project's manifest names exactly
+ * one), and a canonical PR key on that very repo whose number equals
+ * the number the owner was asked about. A missing or ambiguous repo, a
+ * malformed URL, or a URL naming a different number than the pinned one
+ * all leave the observation unconfirmed.
+ */
+export function dossierObservationVerified(
+  url: string | null | undefined,
+  projectRepo: string | null | undefined,
+  pinnedNumber: number | null | undefined,
+): boolean {
+  const repo = projectRepo?.trim();
+  if (!url || !repo) return false;
+  if (pinnedNumber == null || !Number.isSafeInteger(pinnedNumber) || pinnedNumber <= 0) return false;
+  const key = canonicalPrKey(url);
+  if (!key) return false;
+  const hash = key.lastIndexOf("#");
+  return key.slice(0, hash) === repo.toLowerCase() && Number(key.slice(hash + 1)) === pinnedNumber;
+}
+
 /** Canonical GitHub identity for a verified PR reference; URL aliases share a key. */
 export function canonicalPrKey(url: string): string | null {
   const repo = prUrlRepo(url);

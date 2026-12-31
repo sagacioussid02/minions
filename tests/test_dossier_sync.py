@@ -466,3 +466,42 @@ def test_terminal_observation_refuses_identity_and_state_mismatch(tmp_path: Path
     assert not store.record_terminal_observation(closed)
     saved = store.get(str(original.id))
     assert saved is not None and saved.gh_pr_state is None
+
+
+def test_open_observation_never_reopens_terminal_evidence_at_an_equal_stamp(
+    tmp_path: Path,
+) -> None:
+    """#534 r3: on an equal timestamp the terminal state wins — a closed
+    receipt at T is not overwritten by an open observation at T (the JSON
+    store let it through; Postgres used <= with no terminal tie-break).
+    A strictly newer open observation is a genuine reopen and still
+    lands, but "merged" is final at any stamp."""
+    store = DossierDraftStore(tmp_path / "d.json")
+    t0 = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+    original = store.save(_pr_open_draft(gh_pr_state="open", last_synced_at=t0))
+    closed = original.model_copy(update={"gh_pr_state": "closed", "last_synced_at": t0})
+    # The terminal observation itself lands on an equal stamp (terminal
+    # beats open), in both directions of the tie.
+    assert store.record_terminal_observation(closed)
+    reopen_equal = original.model_copy(update={"gh_pr_state": "open", "last_synced_at": t0})
+    assert not store.record_open_observation(reopen_equal)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state == "closed" and saved.last_synced_at == t0
+    # Strictly newer: a genuine reopen, handled explicitly.
+    reopen_newer = original.model_copy(
+        update={"gh_pr_state": "open", "last_synced_at": t0 + timedelta(minutes=5)}
+    )
+    assert store.record_open_observation(reopen_newer)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state == "open"
+    # "merged" is final even against a strictly newer open observation.
+    merged = original.model_copy(
+        update={"gh_pr_state": "merged", "last_synced_at": t0 + timedelta(minutes=10)}
+    )
+    assert store.record_terminal_observation(merged)
+    reopen_after_merge = original.model_copy(
+        update={"gh_pr_state": "open", "last_synced_at": t0 + timedelta(minutes=15)}
+    )
+    assert not store.record_open_observation(reopen_after_merge)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state == "merged"

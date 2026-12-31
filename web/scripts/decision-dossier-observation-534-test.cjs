@@ -109,15 +109,23 @@ async function makeDb(t) {
   return { db, tag };
 }
 
-async function seed(ctx, { draft = {}, repo = "acme/demo" } = {}) {
+async function seed(ctx, { draft = {}, decision = {}, repo = "acme/demo", extraRepos = [] } = {}) {
   const { db } = ctx;
   await db.query("DELETE FROM decisions");
   await db.query("DELETE FROM dossier_drafts");
   await db.query("DELETE FROM tenant_projects");
-  await db.query("INSERT INTO tenant_projects VALUES ($1, 'demo', $2)", [
-    TENANT,
-    JSON.stringify({ source: { repo } }),
-  ]);
+  if (repo !== null) {
+    await db.query("INSERT INTO tenant_projects VALUES ($1, 'demo', $2)", [
+      TENANT,
+      JSON.stringify({ source: { repo } }),
+    ]);
+  }
+  for (const extra of extraRepos) {
+    await db.query("INSERT INTO tenant_projects VALUES ($1, 'demo', $2)", [
+      TENANT,
+      JSON.stringify({ source: { repo: extra } }),
+    ]);
+  }
   await db.query(
     "INSERT INTO decisions VALUES ($1, $2, 'demo', 'pending', 'dossier_merge', 'low', NULL, $3, NULL, $4)",
     [
@@ -132,6 +140,7 @@ async function seed(ctx, { draft = {}, repo = "acme/demo" } = {}) {
         dossier_pr_number: 7,
         dossier_head_sha: "abc123",
         dossier_target_path: "PROJECT_DOSSIER.md",
+        ...decision,
       }),
     ],
   );
@@ -284,6 +293,67 @@ test("decision page: a draft belonging to another tenant proves nothing", async 
   if (!ctx) return;
   try {
     await seed(ctx, { draft: { tenant: OTHER_TENANT } });
+    const html = await renderDecision(ctx);
+    assert.match(html, /Not confirmed on GitHub yet/);
+    assert.doesNotMatch(html, /confirms this pull request is open/);
+  } finally {
+    await ctx.db.close();
+  }
+});
+
+// ---------- #534 r3: provenance must be present, unique, and number-exact ----------
+
+const prVerification = loadModule("lib/pr-verification.ts");
+
+test("dossierObservationVerified: missing/ambiguous repo or wrong number never verifies (#534 r3)", () => {
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, "acme/demo", 7), true);
+  // No manifest repo at all (verifyPrUrl's legacy trust must not leak in).
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, null, 7), false);
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, undefined, 7), false);
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, "", 7), false);
+  // The URL names a different number than the owner was asked about.
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, "acme/demo", 8), false);
+  // No pinned number, no URL, wrong repo, malformed URL.
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, "acme/demo", null), false);
+  assert.equal(prVerification.dossierObservationVerified(null, "acme/demo", 7), false);
+  assert.equal(prVerification.dossierObservationVerified(PR_URL, "acme/other", 7), false);
+  assert.equal(prVerification.dossierObservationVerified("not a url", "acme/demo", 7), false);
+});
+
+test("decision page: no manifest row leaves the observation unconfirmed (#534 r3)", async (t) => {
+  const ctx = await makeDb(t);
+  if (!ctx) return;
+  try {
+    await seed(ctx, { repo: null });
+    const html = await renderDecision(ctx);
+    assert.match(html, /Not confirmed on GitHub yet/);
+    assert.doesNotMatch(html, /confirms this pull request is open/);
+  } finally {
+    await ctx.db.close();
+  }
+});
+
+test("decision page: two manifest rows naming different repos leave it unconfirmed (#534 r3)", async (t) => {
+  const ctx = await makeDb(t);
+  if (!ctx) return;
+  try {
+    await seed(ctx, { extraRepos: ["acme/other"] });
+    const html = await renderDecision(ctx);
+    assert.match(html, /Not confirmed on GitHub yet/);
+    assert.doesNotMatch(html, /confirms this pull request is open/);
+  } finally {
+    await ctx.db.close();
+  }
+});
+
+test("decision page: a URL naming another number than the pinned one is unconfirmed (#534 r3)", async (t) => {
+  const ctx = await makeDb(t);
+  if (!ctx) return;
+  try {
+    // Draft and decision both pin #8, but the PR URL is /pull/7: the
+    // draft joins, the observation is fresh — and still proves nothing
+    // about the PR the owner was asked about.
+    await seed(ctx, { decision: { dossier_pr_number: 8 }, draft: { pr_number: 8 } });
     const html = await renderDecision(ctx);
     assert.match(html, /Not confirmed on GitHub yet/);
     assert.doesNotMatch(html, /confirms this pull request is open/);

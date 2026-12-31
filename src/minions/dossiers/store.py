@@ -52,6 +52,16 @@ class DossierDraftStore:
             or (
                 current.last_synced_at is not None and current.last_synced_at > draft.last_synced_at
             )
+            # Terminal evidence is never silently re-opened (#534 r3):
+            # "merged" and "nonexistent" are final at any stamp, and a
+            # "closed" receipt yields only to a strictly newer open
+            # observation — on an equal stamp the terminal state wins.
+            or current.gh_pr_state in ("merged", "nonexistent")
+            or (
+                current.gh_pr_state == "closed"
+                and current.last_synced_at is not None
+                and current.last_synced_at >= draft.last_synced_at
+            )
         ):
             return False
         current.gh_pr_state = "open"

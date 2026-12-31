@@ -522,6 +522,187 @@ def test_a_decline_stamps_the_terminal_observation(tmp_path: Path) -> None:
     assert got.gh_pr_state == "closed" and got.last_synced_at == NOW
 
 
+# ---- identity at every read + the terminal settle gate (#534 r3) ------------
+
+
+class _WrongRepoOpen(FakeGitHub):
+    """A read that comes back naming another repo's PR — same number,
+    still open there."""
+
+    def get_pull_request(self, number: int) -> PR:
+        real = next(p for p in self.prs if p.number == number)
+        return PR(number, real.head_sha, "https://github.test/other-repo/pull/7")
+
+
+def test_a_decline_never_acts_on_a_wrong_repo_response(tmp_path: Path) -> None:
+    """Regression (#534 r3): the declined path bypassed the identity check
+    entirely — a same-number wrong-repo open response was commented on,
+    closed, and written up as the owner's decline (the draft KEPT). Bound
+    first, it does nothing at all, and a later pass with the right read
+    performs the decline."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.REJECTED)
+    good = w.gh
+    w.gh = _WrongRepoOpen(prs=good.prs, pr_files=good.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert w.gh.comments == [] and good.prs[0].state == "open"
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state is None and got.last_synced_at is None
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(CLOSED_KEY)
+    # Retryable: the next pass reads the real PR and performs the decline.
+    w.gh = good
+    (out,) = w.sweep()
+    assert out.action == "closed"
+    assert w.draft_status(draft) == DossierStatus.KEPT
+
+
+class _SecondReadWrongRepoMerged(FakeGitHub):
+    """The sweep's own read is the genuine PR; every later read (the merge
+    path re-reads) names another repo's already-merged PR."""
+
+    reads = 0
+
+    def get_pull_request(self, number: int) -> PR:
+        self.reads += 1
+        real = next(p for p in self.prs if p.number == number)
+        if self.reads == 1:
+            return real
+        return PR(
+            number,
+            real.head_sha,
+            "https://github.test/other-repo/pull/7",
+            state="closed",
+            merged=True,
+        )
+
+
+def test_an_approved_ask_never_merges_on_the_merge_paths_own_reread(tmp_path: Path) -> None:
+    """Regression (#534 r3): the sweep checked its first read, then
+    merge_dossier_pr re-read unchecked — a wrong-repo merged response
+    marked the genuine draft MERGED and the decision EXECUTED."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh = _SecondReadWrongRepoMerged(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "blocked"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.APPROVED
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state is None
+
+
+class _SecondReadWrongRepoOpen(FakeGitHub):
+    """First read genuine (the head moved); the re-ask's re-read names
+    another repo's PR at a new head."""
+
+    reads = 0
+
+    def get_pull_request(self, number: int) -> PR:
+        self.reads += 1
+        real = next(p for p in self.prs if p.number == number)
+        if self.reads == 1:
+            return real
+        return PR(number, "someone-elses-commit", "https://github.test/other-repo/pull/7")
+
+
+def test_a_reask_is_never_filed_from_a_wrong_repo_reread(tmp_path: Path) -> None:
+    """Regression (#534 r3): reask_dossier re-read unchecked and filed the
+    new ask from that response's URL and head, withdrawing the real ask."""
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.gh.prs[0].head_sha = "someone-elses-commit"
+    w.gh = _SecondReadWrongRepoOpen(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.PENDING
+    assert len(w.decisions.list_all()) == 1
+
+
+class _TerminalRefusingStore:
+    """Delegates everything to the real store except the terminal CAS,
+    which always refuses — the forced-persistence-failure probe."""
+
+    def __init__(self, inner: DossierDraftStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def record_terminal_observation(self, draft: DossierDraft) -> bool:
+        return False
+
+
+def test_a_terminal_read_whose_stamp_is_refused_never_settles_the_ask(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r3): the terminal stamp's result was ignored —
+    with the CAS forced to refuse, the ask still timed out and the draft
+    settled locally, stranding the false "open" evidence forever. The ask
+    now stays pending and retryable until the evidence lands."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    refusing = _TerminalRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.PENDING
+    assert _observed(w, draft).status is DossierStatus.PR_OPEN
+    # Retryable: with a working store the next pass reconciles and settles.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    assert _observed(w, draft).gh_pr_state == "merged"
+
+
+def test_an_older_close_never_settles_over_a_newer_open_observation(
+    tmp_path: Path,
+) -> None:
+    """Dot's fixture (#534 r3): open evidence at 12:15; a pass reads the
+    PR closed but stamps at 12:00 — the terminal CAS refuses to move the
+    evidence backwards, and the ask must not settle on it. A subsequent
+    pass at a current time reconciles and settles."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    _sweep_at(w, NOW + timedelta(minutes=15))
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "open" and got.last_synced_at == NOW + timedelta(minutes=15)
+    w.gh.prs[0].state = "closed"
+    (out,) = _sweep_at(w, NOW)
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.PENDING
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "open" and got.last_synced_at == NOW + timedelta(minutes=15)
+    (out,) = _sweep_at(w, NOW + timedelta(minutes=30))
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "closed" and got.last_synced_at == NOW + timedelta(minutes=30)
+
+
+def test_an_approved_ask_whose_terminal_stamp_is_refused_stays_approved(
+    tmp_path: Path,
+) -> None:
+    """The approved path settles through merge_dossier_pr's own re-read;
+    the same evidence gate applies there (#534 r3)."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    refusing = _TerminalRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.APPROVED
+    assert _observed(w, draft).status is DossierStatus.PR_OPEN
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

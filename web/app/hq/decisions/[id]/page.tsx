@@ -4,7 +4,7 @@ import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
 import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
 import { dossierPrObservationMs, dossierPrStateLabel } from "@/lib/dossier";
-import { verifyPrUrl } from "@/lib/pr-verification";
+import { dossierObservationVerified } from "@/lib/pr-verification";
 import { DOSSIER_DECISION_LINE } from "@/lib/launch-state";
 import { getCurrentTenant } from "@/lib/tenant";
 
@@ -26,6 +26,7 @@ type Row = {
   created_at: Date | string;
   structured_plan: unknown;
   pr_url: string | null;
+  dossier_pr_number: string | null;
   dossier_head: string | null;
   dossier_path: string | null;
   dossier_blocked: string | null;
@@ -57,6 +58,7 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
                created_at,
                COALESCE(structured_plan, payload->'structured_plan') AS structured_plan,
                payload->>'pr_url' AS pr_url,
+               payload->>'dossier_pr_number' AS dossier_pr_number,
                payload->>'dossier_head_sha' AS dossier_head,
                payload->>'dossier_target_path' AS dossier_path,
                payload->>'dossier_merge_blocked' AS dossier_blocked,
@@ -123,11 +125,18 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
   `) as Array<{ pr_url: string | null; skip_reason: string | null }>)[0];
   const items = planItemsOf(d.structured_plan);
   const created = d.created_at instanceof Date ? d.created_at.toISOString() : String(d.created_at);
-  // #534 r2: the linked draft's observation counts only when the ask's PR
-  // URL verifies against the project's manifest repo; an unverified
-  // reference is unconfirmed, never evidence. The observation's stamp is
+  // #534 r2/r3: the linked draft's observation counts only with strict
+  // provenance — a unique canonical manifest repo, and the ask URL's
+  // canonical PR key on that repo with the very number the owner was
+  // asked about. A missing or ambiguous repo, or a URL naming another
+  // number, is unconfirmed, never evidence. The observation's stamp is
   // shown only when it is a real, past check time.
-  const prVerified = d.type === "dossier_merge" && verifyPrUrl(d.pr_url, d.project_repo).verified;
+  const pinnedNumber =
+    d.dossier_pr_number != null && /^\d+$/.test(d.dossier_pr_number)
+      ? Number(d.dossier_pr_number)
+      : null;
+  const prVerified =
+    d.type === "dossier_merge" && dossierObservationVerified(d.pr_url, d.project_repo, pinnedNumber);
   const ghState = prVerified ? d.gh_pr_state : null;
   const syncedAt = prVerified ? d.pr_synced_at : null;
   const checkedMs = dossierPrObservationMs(syncedAt);

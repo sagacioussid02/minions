@@ -1596,25 +1596,40 @@ def merge_dossier_pr(
     if number is None or not head_sha or not path:
         return out("blocked", "the ask does not name a PR, head and file")
     pr = github.get_pull_request(number)
+    if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
+        # The merge path re-reads the PR; that read is bound to the ask
+        # before anything acts on it (#534 r3) — a same-number response
+        # from another repo settles and merges nothing.
+        return out("blocked", "the GitHub response did not match the asked-about pull request")
     if pr.merged:
-        _stamp_terminal_observation(
+        if not _terminal_evidence_recorded(
             decision,
             "merged",
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
-        )
+        ):
+            # Observed, but the evidence did not land: settling would
+            # strand the ask over an "open" record (#534 r3). Retryable.
+            return out(
+                "waiting",
+                "the PR was merged by hand, but that terminal observation is not recorded yet",
+            )
         _set_draft(dossier_store, draft_id, status=DossierStatus.MERGED)
         decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
         return out("gone", "already merged")
     if pr.state != "open":
-        _stamp_terminal_observation(
+        if not _terminal_evidence_recorded(
             decision,
             "closed",
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
-        )
+        ):
+            return out(
+                "waiting",
+                "the dossier PR was closed, but that terminal observation is not recorded yet",
+            )
         decision_store.update_status(
             decision.id, DecisionStatus.TIMED_OUT, reason="the dossier PR was closed"
         )
@@ -1652,11 +1667,17 @@ def merge_dossier_pr(
         pr_title=getattr(pr, "title", None),
         now=now,
     )
+    # The merge is executed and irreversible: it settles on the action,
+    # never to be repeated, and the lifecycle save itself carries the
+    # terminal evidence so the receipt is durable even if the CAS stamp
+    # above was refused (#534 r3).
     _set_draft(
         dossier_store,
         draft_id,
         status=DossierStatus.MERGED,
         merged_at=now or datetime.now(tz=UTC),
+        gh_pr_state="merged",
+        last_synced_at=now or datetime.now(tz=UTC),
     )
     decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
     return out("merged")
@@ -1679,6 +1700,16 @@ def close_declined_dossier_pr(
     number, _, _ = pinned(decision)
     if number is not None:
         pr = github.get_pull_request(number)
+        if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
+            # Not the asked-about PR: no comment, no close, no evidence,
+            # no local settle — a later pass with the right read performs
+            # the decline (#534 r3).
+            return DossierSweepOutcome(
+                decision_id=str(decision.id),
+                project=decision.project,
+                action="waiting",
+                reason="the GitHub response did not match the asked-about pull request",
+            )
         if pr.state == "open":
             github.comment_on_pull_request(
                 number=number,
@@ -1708,6 +1739,7 @@ def reask_dossier(
     github: Any,
     decision_store: Any,
     notifier: Any,
+    dossier_store: Any = None,
 ) -> DossierSweepOutcome:
     """D5 step 5: someone pushed to the PR. Withdraw this ask and ask again
     about the new head; the merge checks run on that one."""
@@ -1717,6 +1749,15 @@ def reask_dossier(
     number, _, path = pinned(decision)
     assert number is not None
     pr = github.get_pull_request(number)
+    if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
+        # The re-ask is filed from this re-read's URL and head; a response
+        # that is not the asked-about PR files nothing (#534 r3).
+        return DossierSweepOutcome(
+            decision_id=str(decision.id),
+            project=decision.project,
+            action="waiting",
+            reason="the GitHub response did not match the asked-about pull request",
+        )
     extra = _dossier_extra(decision)
     ask_to_merge(
         project=decision.project,
@@ -1775,6 +1816,50 @@ def _response_matches_ask(decision: Decision, pr: Any, *, dossier_store: Any) ->
     return True
 
 
+def _response_bound_to_ask(decision: Decision, pr: Any, *, dossier_store: Any) -> bool:
+    """Bind a GitHub response to the ask before the sweep ACTS on it (#534 r3).
+
+    The decline, approved-merge and re-ask paths mutate the world — a
+    comment, a close, a merge, a new ask — so the read they act on needs
+    provenance, not just a matching number: the response URL must equal an
+    anchor, either the ask's own ``pr_url`` or the linked draft's
+    ``pr_url`` once the draft's project/number check out. A present-but-
+    wrong anchor refuses outright, and when no anchor is present or
+    readable the number alone binds nothing and the caller must not act.
+    No new API call: the check runs on the already-read response and the
+    already-stored draft.
+    """
+    from minions.dossiers.pr import pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+
+    number, _, _ = pinned(decision)
+    url = getattr(pr, "html_url", None)
+    if number is None or getattr(pr, "number", None) != number or not url:
+        return False
+    bound = False
+    ask_url = getattr(decision, "pr_url", None)
+    if ask_url:
+        if url != ask_url:
+            return False
+        bound = True
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if dossier_store is not None and draft_id:
+        try:
+            draft = dossier_store.get(str(draft_id))
+        except Exception:  # noqa: BLE001 - an unreadable draft cannot widen trust
+            draft = None
+        if draft is not None:
+            if (
+                draft.project != decision.project
+                or draft.pr_number != number
+                or not draft.pr_url
+                or draft.pr_url != url
+            ):
+                return False
+            bound = True
+    return bound
+
+
 def _stamp_terminal_observation(
     decision: Decision,
     state: str,
@@ -1828,6 +1913,62 @@ def _stamp_terminal_observation(
     with suppress(Exception):
         return bool(dossier_store.record_terminal_observation(observed))
     return False
+
+
+def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store: Any) -> bool:
+    """True when the draft already durably holds this terminal state (#534 r3).
+
+    The settle gate's second leg: a terminal observation another observer
+    already recorded is a durable receipt, so an ask may settle on it even
+    when this pass's own stamp was refused as stale. The stores' monotonic
+    CAS keeps the freshest evidence and a terminal state is never silently
+    overwritten by an open one, so a stored terminal state is the newest
+    word. Identity binds exactly as in :func:`_stamp_terminal_observation`.
+    """
+    from minions.dossiers.pr import pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+
+    if dossier_store is None or state not in ("merged", "closed"):
+        return False
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if not draft_id:
+        return False
+    try:
+        draft = dossier_store.get(str(draft_id))
+    except Exception:  # noqa: BLE001 - evidence must never sink the sweep
+        return False
+    number, _, _ = pinned(decision)
+    ask_url = getattr(decision, "pr_url", None)
+    return bool(
+        draft is not None
+        and draft.project == decision.project
+        and number is not None
+        and draft.pr_number == number
+        and draft.pr_url
+        and (not ask_url or draft.pr_url == ask_url)
+        and draft.gh_pr_state == state
+    )
+
+
+def _terminal_evidence_recorded(
+    decision: Decision,
+    state: str,
+    *,
+    dossier_store: Any,
+    pr_title: str | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Whether a terminal state is durably recorded for this ask (#534 r3).
+
+    An ask may settle on a terminal read only when the evidence actually
+    landed: this pass's CAS stamp, or a matching durable receipt already
+    in the store. A refused stamp — a newer open observation is on record,
+    or the store failed — leaves the ask unsettled and retryable instead
+    of timing it out over evidence that still says "open", indefinitely.
+    """
+    return _stamp_terminal_observation(
+        decision, state, dossier_store=dossier_store, pr_title=pr_title, now=now
+    ) or _terminal_receipt_recorded(decision, state, dossier_store=dossier_store)
 
 
 def _stamp_open_observation(
@@ -1966,13 +2107,32 @@ def sweep_dossier_prs(
                     from minions.dossiers.refresh import DRAFT_ID_KEY
                     from minions.models.dossier import DossierStatus
 
-                    _stamp_terminal_observation(
+                    if not _terminal_evidence_recorded(
                         d,
                         "merged" if pr.merged else "closed",
                         dossier_store=dossier_store,
                         pr_title=getattr(pr, "title", None),
                         now=now,
-                    )
+                    ):
+                        # The terminal read is real, but its evidence did
+                        # not land — a newer open observation is on record,
+                        # or the store refused. Settling now would time the
+                        # ask out over evidence that still says "open",
+                        # indefinitely (#534 r3); a later pass reconciles.
+                        out.append(
+                            DossierSweepOutcome(
+                                decision_id=str(d.id),
+                                project=d.project,
+                                action="waiting",
+                                reason=(
+                                    "the dossier PR was merged by hand"
+                                    if pr.merged
+                                    else "the dossier PR was closed"
+                                )
+                                + ", but that terminal observation is not recorded yet",
+                            )
+                        )
+                        continue
                     if pr.merged:
                         _set_draft(
                             dossier_store,
@@ -1993,7 +2153,11 @@ def sweep_dossier_prs(
                 if pr.state == "open" and not pr.merged and pr.head_sha != head_sha:
                     out.append(
                         reask_dossier(
-                            d, github=gh, decision_store=decision_store, notifier=notifier
+                            d,
+                            github=gh,
+                            decision_store=decision_store,
+                            notifier=notifier,
+                            dossier_store=dossier_store,
                         )
                     )
                     continue

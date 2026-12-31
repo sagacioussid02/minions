@@ -50,7 +50,10 @@ class PostgresDossierDraftStore:
 
         Unlike a full stale draft save, this cannot reopen a draft the owner
         declined or change a different PR while the GitHub call was in flight.
-        Tenant RLS remains the store's existing scope boundary.
+        Tenant RLS remains the store's existing scope boundary. Terminal
+        evidence is never silently re-opened (#534 r3): "merged"/"nonexistent"
+        refuse at any stamp, and a "closed" receipt yields only to a strictly
+        newer open observation — on an equal stamp the terminal state wins.
         """
         if draft.last_synced_at is None:
             return False
@@ -67,6 +70,9 @@ class PostgresDossierDraftStore:
                   AND pr_url = %s AND pr_number IS NOT DISTINCT FROM %s
                   AND (payload->>'last_synced_at' IS NULL
                     OR (payload->>'last_synced_at')::timestamptz <= %s)
+                  AND COALESCE(payload->>'gh_pr_state', '') NOT IN ('merged', 'nonexistent')
+                  AND (COALESCE(payload->>'gh_pr_state', '') <> 'closed'
+                    OR (payload->>'last_synced_at')::timestamptz < %s)
                 """,
                 (
                     Jsonb(evidence),
@@ -74,6 +80,7 @@ class PostgresDossierDraftStore:
                     draft.project,
                     draft.pr_url,
                     draft.pr_number,
+                    draft.last_synced_at,
                     draft.last_synced_at,
                 ),
             )
