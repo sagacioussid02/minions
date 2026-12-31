@@ -66,12 +66,14 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // the polled snapshot, so the roster does too. Without the overlay the
   // card dots lag the strip and sit on "available" gray while the strip
   // already shows the agent running.
-  // The overlay wins for EVERY derivation below, not just the card dots
-  // (Dot r2 HOLD on #797): projects, filters, the acted/dormant split
-  // and both crewCounts all read liveData. Counting the polled rows
-  // while Home/Floor read the overlaid rows made the Roster report a
-  // different crew ("0 of 1", "+1 who haven't acted yet") for the same
-  // moment the strip showed as assigned.
+  // The overlay wins for the CARDS (dots, status lines) — and for
+  // nothing else (#797 r6, Dot r5 HOLD). The recorded-work counts and
+  // the acted/dormant split read the POLLED snapshot alone, through
+  // the same filters: a provisional SSE frame that flips a never-acted
+  // member to "assigned" between polls is live signal, not history,
+  // and must not move the "N of M" headline or file the member as
+  // crew while the Floor's polled bench still shows them unacted
+  // (on r5 Home said 1 of 1, Floor said 0 with recorded work).
   const presence = usePresenceFeed(true);
   const liveData = useMemo(
     () => applyPresenceOverlay(data, presence.byId, dataUpdatedAt),
@@ -94,9 +96,9 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
     [liveData]
   );
 
-  const filtered = useMemo(() => {
+  const applyFilters = (rows: AgentState[]) => {
     const q = search.trim().toLowerCase();
-    return liveData
+    return rows
       .filter((a) => tierFilter === "all" || a.role_tier === tierFilter)
       .filter((a) =>
         projectFilter === "all"
@@ -119,18 +121,42 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
         const bn = b.display_name ?? b.role;
         return an.localeCompare(bn);
       });
-  }, [liveData, search, tierFilter, projectFilter]);
+  };
+
+  const filtered = useMemo(
+    () => applyFilters(liveData),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [liveData, search, tierFilter, projectFilter],
+  );
+  const filteredPolled = useMemo(
+    () => applyFilters(data),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, search, tierFilter, projectFilter],
+  );
 
   // Default view (#347 Phase 3): the crew that has actually worked.
   // Never-active seats wait behind "Show everyone" — unless the owner is
   // explicitly looking (a search or a filter is set), when hiding a match
   // would read as a bug. The headline counts come from crewCounts (#791)
+  // over the polled rows (#797 r6)
   // — the same computation the Home strip and the Floor bench render —
   // and splitRoster partitions by that same predicate, so the numbers
   // and the rows shown never disagree.
-  const { active, dormant } = useMemo(() => splitRoster(filtered), [filtered]);
-  const allCounts = useMemo(() => crewCounts(liveData), [liveData]);
-  const filteredCounts = useMemo(() => crewCounts(filtered), [filtered]);
+  // The split partitions the OVERLAID cards by the POLLED rows'
+  // recorded work, so the rows shown and the counts printed are the
+  // same history (#797 r6).
+  const { active: activePolled } = useMemo(
+    () => splitRoster(filteredPolled),
+    [filteredPolled],
+  );
+  const activeIds = useMemo(
+    () => new Set(activePolled.map((a) => a.id)),
+    [activePolled],
+  );
+  const active = filtered.filter((a) => activeIds.has(a.id));
+  const dormant = filtered.filter((a) => !activeIds.has(a.id));
+  const allCounts = useMemo(() => crewCounts(data), [data]);
+  const filteredCounts = useMemo(() => crewCounts(filteredPolled), [filteredPolled]);
   const looking =
     search.trim().length > 0 || tierFilter !== "all" || projectFilter !== "all";
   const shown = looking || showEveryone ? [...active, ...dormant] : active;
@@ -170,7 +196,8 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           ))}
         </select>
         <span className="text-[var(--text-muted)]">
-          {shown.length} of {allCounts.total}
+          {shown.length} of {allCounts.total} · counts from the last refreshed
+          snapshot; card status is a live signal (provisional)
         </span>
         {dormant.length > 0 && !looking && (
           <button
