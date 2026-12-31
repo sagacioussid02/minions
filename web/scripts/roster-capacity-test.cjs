@@ -315,3 +315,70 @@ test("bench availability agrees with the status pool rollup, member by member (D
   assert.equal(capShared.reserved, 0);
   assert.equal(capShared.loanable, 1);
 });
+
+test("capacity and loans ignore reordered SSE: polled snapshot alone decides (Dot r4 HOLD on #797)", () => {
+  const rosterCapacity = load("lib/roster-capacity.ts");
+  const pools = load("lib/pools.ts");
+  const sentry = load("lib/sentry.ts");
+  const schemas = load("lib/schemas.ts");
+  const decisionsInbox = load("lib/decisions-inbox.ts", { "./schemas": schemas });
+  const lively = load("lib/lively-home.ts", {
+    "./failure-events": load("lib/failure-events.ts"),
+    "./sentry": sentry,
+    "./schemas": schemas,
+    "./decisions-inbox": decisionsInbox,
+  });
+  const bucketOf = (capacity, bucket) => capacity.find((b) => b.bucket === bucket);
+  const poolOf = (rows, pool) => pools.computePoolCapacity(rows).find((p) => p.pool === pool);
+
+  // Dot's r4 reordered-snapshot scenario, verbatim timing: the server
+  // observed the engineer AVAILABLE at t100 (SSE snapshot); a newer
+  // poll observed her RUNNING at t200 and was received at t220; the
+  // delayed/buffered old SSE frame only arrives at t240. The feed
+  // stamps receipt (t240), so the r4 receipt-time fence cannot prove
+  // the frame stale — and indeed the overlay (display) DOES flip her
+  // to available. That is exactly why capacity must not read it.
+  const polled = [{
+    id: "eng-1",
+    seats: 1,
+    role: "engineer",
+    project: null,
+    in_flight: true,
+    status: "running",
+    live_run: { started_at: "2026-12-30T00:00:00.000Z" },
+    errored: false,
+    last_event_at: "2026-12-30T00:00:00.000Z",
+    recent_events: [{}],
+  }];
+  const delayedPatch = new Map([["eng-1", {
+    status: "available",
+    detail: null,
+    in_flight: false,
+    observedAt: 240,
+  }]]);
+  const overlaid = lively.applyPresenceOverlay(polled, delayedPatch, 220);
+  assert.equal(overlaid[0].status, "available"); // display is provisional — it flips
+  assert.equal(overlaid[0].live_run, null);
+
+  // Capacity, pools and loans are computed from the polled rows alone
+  // (Floor.tsx, #797 r5): the working engineer stays assigned, the
+  // pool agrees, and no loan is offered — whatever the overlay says.
+  const cap = bucketOf(
+    rosterCapacity.buildRosterCapacity(polled, lively.agentHasActivity),
+    "delivery",
+  );
+  assert.equal(cap.assigned, 1);
+  assert.equal(cap.available, 0);
+  assert.equal(cap.loanable, 0);
+  assert.equal(poolOf(polled, "engineering").running, 1);
+  assert.equal(poolOf(polled, "engineering").available, 0);
+
+  // Source pin: Floor must keep feeding the polled snapshot — never
+  // the overlaid rows — to all three capacity consumers.
+  const floor = fs.readFileSync(path.join(root, "components/floor/Floor.tsx"), "utf8");
+  assert.match(floor, /buildRosterCapacity\(data\.agents/);
+  assert.match(floor, /computePoolCapacity\(data\.agents\)/);
+  assert.match(floor, /buildAllocationRecommendations\(data\.agents/);
+  assert.doesNotMatch(floor, /buildRosterCapacity\(agents/);
+  assert.doesNotMatch(floor, /computePoolCapacity\(agents\)/);
+});
