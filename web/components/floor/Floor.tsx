@@ -7,7 +7,7 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
-import { agentHasActivity, applyPresenceOverlay } from "@/lib/lively-home";
+import { agentHasRecordedWork, applyPresenceOverlay } from "@/lib/lively-home";
 import {
   AUDIT_ROLES,
   DELIVERY_POOL_ROLES,
@@ -196,7 +196,7 @@ export function Floor({
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
   const capacity = useMemo(
-    () => buildRosterCapacity(data.agents, agentHasActivity),
+    () => buildRosterCapacity(data.agents, agentHasRecordedWork),
     [data.agents],
   );
   const poolCapacity = useMemo(() => computePoolCapacity(data.agents), [data.agents]);
@@ -251,6 +251,10 @@ export function Floor({
             )}
           </div>
         </div>
+        <p className="mb-3 text-xs text-[var(--text-muted)]">
+          Counts and loan offers come from the last refreshed snapshot; card
+          status is a live signal (provisional) and can run ahead of it.
+        </p>
         <CapacitySummary capacity={capacity} />
         <PoolCapacitySummary capacity={poolCapacity} />
         <AllocationRecommendations items={recommendations} />
@@ -818,6 +822,9 @@ function AgentCard({
             }}
           >
             {stateLabel}
+          </span>
+          <span className="text-[10px] normal-case tracking-normal text-[var(--text-muted)]">
+            live signal · provisional
           </span>
         </div>
       </div>
