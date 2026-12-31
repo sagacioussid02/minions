@@ -253,6 +253,119 @@ def test_nothing_merges_while_the_owner_has_not_answered(tmp_path: Path) -> None
     assert w.gh.merged == []
 
 
+# ---- the sweep stamps the observation HQ confirms from (#534) ----------------
+
+
+def _sweep_at(w: World, when: datetime, **overrides: Any) -> list[Any]:
+    kwargs: dict[str, Any] = {
+        "open_github": lambda _p: w.gh,
+        "decision_store": w.decisions,
+        "dossier_store": w.dossiers,
+        "notifier": w.notifier,
+        "frozen": lambda _p: False,
+        "now": when,
+    }
+    kwargs.update(overrides)
+    return sweep_dossier_prs(w.decisions.list_all(), **kwargs)
+
+
+def _observed(w: World, draft: DossierDraft) -> DossierDraft:
+    got = w.dossiers.get(str(draft.id))
+    assert got is not None
+    return got
+
+
+def test_a_pending_sweep_stamps_the_open_observation(tmp_path: Path) -> None:
+    """Regression (#534): the sweep read the PR every pass but never wrote
+    the observation, so the dossier stayed unconfirmed forever while the
+    decision detail claimed it open. A verified unchanged-open read must
+    stamp gh_pr_state/last_synced_at on the draft."""
+    w = World(tmp_path)
+    draft, _ = w.open()
+    assert _observed(w, draft).gh_pr_state is None
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert "confirms" in (out.reason or "")
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "open"
+    assert got.last_synced_at == NOW
+    # Evidence only: the local lifecycle is untouched.
+    assert got.status is DossierStatus.PR_OPEN
+
+
+def test_repeated_sweeps_refresh_the_observation_timestamp(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, _ = w.open()
+    w.sweep()
+    later = NOW + timedelta(hours=2)
+    _sweep_at(w, later)
+    assert _observed(w, draft).last_synced_at == later
+    # An older observation never overwrites a newer one.
+    _sweep_at(w, NOW)
+    assert _observed(w, draft).last_synced_at == later
+
+
+def test_no_github_access_stamps_nothing_and_says_so(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, _ = w.open()
+    (out,) = _sweep_at(w, NOW, open_github=lambda _p: None)
+    assert out.action == "waiting" and out.reason == "no GitHub access"
+    got = _observed(w, draft)
+    assert got.gh_pr_state is None and got.last_synced_at is None
+
+
+def test_a_404_read_stamps_nothing_and_the_ask_survives(tmp_path: Path) -> None:
+    """An ambiguous 404 is not proof the PR is gone: no stamp, no terminal
+    state, the pending ask stands (#534, Dot's fixture)."""
+
+    class NotFound(FakeGitHub):
+        def get_pull_request(self, number: int) -> PR:
+            raise GitHubError("Not Found", status_code=404)
+
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh = NotFound()
+    (out,) = w.sweep()
+    assert out.action == "blocked" and "GitHubError" in (out.reason or "")
+    got = _observed(w, draft)
+    assert got.gh_pr_state is None and got.last_synced_at is None
+    assert w.status(decision) == DecisionStatus.PENDING
+
+
+def test_a_response_for_a_different_pr_stamps_nothing(tmp_path: Path) -> None:
+    """A read that comes back naming another repo's PR (same number and
+    head, different URL) is not evidence for this dossier: fail closed,
+    no stamp, and the outcome must not claim confirmation."""
+
+    class WrongRepo(FakeGitHub):
+        def get_pull_request(self, number: int) -> PR:
+            real = next(p for p in self.prs if p.number == number)
+            return PR(number, real.head_sha, "https://github.test/other-repo/pull/7")
+
+    w = World(tmp_path)
+    draft, _ = w.open()
+    w.gh = WrongRepo(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "waiting" and "confirms" not in (out.reason or "")
+    got = _observed(w, draft)
+    assert got.gh_pr_state is None and got.last_synced_at is None
+
+
+def test_a_settled_draft_is_never_stamped_open(tmp_path: Path) -> None:
+    """The CAS binds to the live lifecycle: once the draft has settled
+    (here: kept after a decline), a late sweep read cannot stamp it open
+    or overwrite newer evidence."""
+    w = World(tmp_path)
+    draft, _ = w.open()
+    settled = _observed(w, draft).model_copy(update={"status": DossierStatus.KEPT})
+    w.dossiers.save(settled)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    got = _observed(w, draft)
+    assert got.gh_pr_state is None and got.last_synced_at is None
+    assert got.status is DossierStatus.KEPT
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

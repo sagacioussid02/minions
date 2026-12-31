@@ -1709,6 +1709,68 @@ def reask_dossier(
     )
 
 
+def _stamp_open_observation(
+    decision: Decision,
+    pr: Any,
+    *,
+    dossier_store: Any,
+    now: datetime | None = None,
+) -> bool:
+    """Record the sweep's verified open read as dossier evidence (#534).
+
+    The PR_REVIEW sweep already reads the exact PR behind a pending ask,
+    but a successfully read, open, unchanged PR used to leave no trace:
+    the dossier draft's ``gh_pr_state`` / ``last_synced_at`` observation —
+    the one HQ's read projection confirms from — was only ever written by
+    the founder-CLI dossier sync, so a tenant's pending dossier stayed
+    unconfirmed forever while the decision detail presented the ask-time
+    rationale as live state.
+
+    The stamp is metadata-only and compare-and-set
+    (``record_open_observation``): it binds to the stored draft's own
+    project/PR identity, refuses a draft whose lifecycle has moved on
+    (owner decline, merge), and never lets an older observation overwrite
+    a newer one. A GitHub response for any other PR or repo fails closed:
+    no stamp, no claim. Evidence must never sink the sweep, so every
+    failure here is a quiet False.
+    """
+    from minions.dossiers.pr import pinned
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.models.dossier import DossierStatus
+
+    if dossier_store is None:
+        return False
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
+    if not draft_id:
+        return False
+    try:
+        draft = dossier_store.get(str(draft_id))
+    except Exception:  # noqa: BLE001 - evidence must never sink the sweep
+        return False
+    if draft is None or draft.status is not DossierStatus.PR_OPEN:
+        return False
+    number, _, _ = pinned(decision)
+    if (
+        draft.project != decision.project
+        or number is None
+        or draft.pr_number != number
+        or getattr(pr, "number", None) != number
+        or not draft.pr_url
+        or getattr(pr, "html_url", None) != draft.pr_url
+    ):
+        return False
+    observed = draft.model_copy(
+        update={
+            "gh_pr_state": "open",
+            "last_synced_at": now or datetime.now(tz=UTC),
+            "pr_title": getattr(pr, "title", None) or draft.pr_title,
+        }
+    )
+    with suppress(Exception):
+        return bool(dossier_store.record_open_observation(observed))
+    return False
+
+
 def sweep_dossier_prs(
     decisions: list[Decision],
     *,
@@ -1762,6 +1824,7 @@ def sweep_dossier_prs(
                 )
                 continue
             number, head_sha, _ = pinned(d)
+            confirmed_open = False
             if number is not None and head_sha:
                 pr = gh.get_pull_request(number)
                 if d.status == DecisionStatus.PENDING and (pr.merged or pr.state != "open"):
@@ -1793,6 +1856,14 @@ def sweep_dossier_prs(
                         )
                     )
                     continue
+                if d.status == DecisionStatus.PENDING and pr.state == "open" and not pr.merged:
+                    # The read above verified this exact PR, open at the
+                    # asked-about head: stamp the observation HQ confirms
+                    # from (#534). Metadata-only; the ask itself is
+                    # untouched, and a refused stamp changes nothing.
+                    confirmed_open = _stamp_open_observation(
+                        d, pr, dossier_store=dossier_store, now=now
+                    )
             if d.status == DecisionStatus.APPROVED:
                 out.append(
                     merge_dossier_pr(
@@ -1808,7 +1879,12 @@ def sweep_dossier_prs(
             else:
                 out.append(
                     DossierSweepOutcome(
-                        decision_id=str(d.id), project=d.project, action="waiting", reason="asked"
+                        decision_id=str(d.id),
+                        project=d.project,
+                        action="waiting",
+                        reason="asked; GitHub confirms the PR is open"
+                        if confirmed_open
+                        else "asked",
                     )
                 )
         except Exception as e:  # noqa: BLE001 - one project's failure is its own

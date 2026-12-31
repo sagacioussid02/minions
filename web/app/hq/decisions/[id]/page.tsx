@@ -3,6 +3,7 @@ import { sql } from "@/lib/db";
 import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
 import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
+import { dossierPrStateLabel } from "@/lib/dossier";
 import { DOSSIER_DECISION_LINE } from "@/lib/launch-state";
 import { getCurrentTenant } from "@/lib/tenant";
 
@@ -27,6 +28,9 @@ type Row = {
   dossier_head: string | null;
   dossier_path: string | null;
   dossier_blocked: string | null;
+  /** #534: the linked draft's GitHub observation, if any sync recorded one. */
+  gh_pr_state: string | null;
+  pr_synced_at: string | null;
 };
 
 /**
@@ -50,8 +54,17 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
                payload->>'pr_url' AS pr_url,
                payload->>'dossier_head_sha' AS dossier_head,
                payload->>'dossier_target_path' AS dossier_path,
-               payload->>'dossier_merge_blocked' AS dossier_blocked
+               payload->>'dossier_merge_blocked' AS dossier_blocked,
+               ds.gh_pr_state, ds.pr_synced_at
         FROM decisions
+        LEFT JOIN LATERAL (
+          SELECT dd.payload->>'gh_pr_state' AS gh_pr_state,
+                 dd.payload->>'last_synced_at' AS pr_synced_at
+          FROM dossier_drafts dd
+          WHERE dd.tenant_id = ${tenant.tenant_id}::uuid
+            AND dd.id::text = decisions.payload->>'dossier_draft_id'
+          LIMIT 1
+        ) ds ON TRUE
         WHERE tenant_id = ${tenant.tenant_id}::uuid AND id = ${id}::uuid
       `) as Row[])
     : [];
@@ -116,7 +129,13 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
           )}
         </div>
 
-        {d.rationale && <p className="text-sm text-[var(--text-primary)]">{d.rationale}</p>}
+        {/* #534: a dossier ask's stored rationale is ask-time text, not a
+            live state claim — the dossier section below carries the
+            observed state instead, so the rationale is not rendered for
+            dossier_merge decisions. */}
+        {d.type !== "dossier_merge" && d.rationale && (
+          <p className="text-sm text-[var(--text-primary)]">{d.rationale}</p>
+        )}
 
         {d.type === "dossier_merge" ? (
           <section aria-label="Dossier pull request" className="flex flex-col gap-2 text-sm">
@@ -141,9 +160,19 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
                 </>
               )}
             </p>
+            <p className="text-sm text-[var(--text-primary)]">
+              {dossierPrStateLabel(d.gh_pr_state, d.pr_synced_at)}
+              {d.pr_synced_at && (
+                <>
+                  {" "}
+                  Last checked <LocalTime iso={d.pr_synced_at} variant="datetime" />.
+                </>
+              )}
+            </p>
             <p className="text-xs text-[var(--text-muted)]">
-              Approving merges it as it stands now. If anyone pushes to it first, nothing merges and
-              you are asked again. Declining closes it; the crew still uses the dossier.
+              Approving records your answer; the crew merges it on its next pass, only if the head
+              above is still the head. If anyone pushes to it first, nothing merges and you are
+              asked again. Declining closes it; the crew still uses the dossier.
             </p>
             {d.status === "pending" && (
               <p className="text-xs text-[var(--text-muted)]">{DOSSIER_DECISION_LINE}</p>
