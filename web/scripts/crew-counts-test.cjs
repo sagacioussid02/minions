@@ -3,7 +3,7 @@
 // strip counted people after person-grouping (with its own "crew"
 // rule), the Roster counted directory rows, and the Floor / Replay
 // bench counted seats. One definition now: the directory rows are the
-// population, acted = recorded work (agentHasActivity), and every
+// population, acted = recorded work (agentHasRecordedWork), and every
 // surface renders crewCounts / that predicate. This test pins the three
 // surfaces to the same numbers on one fixture tenant, and pins the
 // component wiring so no surface grows a private recount again.
@@ -85,7 +85,7 @@ test("the Roster split is the same count", () => {
 });
 
 test("the bench buckets sum to the same count", () => {
-  const capacity = rosterCapacity.buildRosterCapacity(TENANT, lively.agentHasActivity);
+  const capacity = rosterCapacity.buildRosterCapacity(TENANT, lively.agentHasRecordedWork);
   const counts = lively.crewCounts(TENANT);
   assert.equal(
     capacity.reduce((n, b) => n + b.total, 0),
@@ -175,14 +175,50 @@ test("the show-everyone label's two numbers: dormant member rows vs people revea
   assert.equal(others.length, 1); // the people the click reveals
 });
 
+test("Dot r5: a first SSE assignment between polls mints no recorded work (#797 r6)", () => {
+  // One never-acted shared engineer, polled idle. A genuine first
+  // assigned SSE frame lands before the next poll.
+  const polled = [
+    row({ id: "engineer@shared", display_name: "Pat", project: null }),
+  ];
+  const patches = new Map([
+    ["engineer@shared", { status: "assigned", detail: "Fix CI", in_flight: false }],
+  ]);
+  const overlaid = lively.applyPresenceOverlay(polled, patches);
+  // The provisional card DOES say assigned — that is the live signal.
+  assert.equal(overlaid[0].status, "assigned");
+  // But recorded work is history: on the polled snapshot every surface
+  // agrees the member has not acted yet. (The old predicate counted
+  // status != available as activity, so Home/Roster said 1 of 1 while
+  // the Floor bench said 0 with recorded work.)
+  assert.equal(lively.agentHasRecordedWork(overlaid[0]), false);
+  assert.equal(lively.crewCounts(polled).acted, 0);
+  assert.equal(lively.crewCounts(polled).dormant, 1);
+  const capacity = rosterCapacity.buildRosterCapacity(polled, lively.agentHasRecordedWork);
+  assert.equal(capacity.reduce((n, b) => n + b.acted, 0), 0);
+  assert.equal(capacity.reduce((n, b) => n + b.dormant, 0), 1);
+  // And the converse frame: a polled running member with recorded
+  // work, then a delayed available patch — the card may say available
+  // (provisional), the polled history still counts the work.
+  const polledBusy = [
+    row({ id: "engineer@shared", display_name: "Pat", project: null, status: "running", in_flight: true, last_event_at: AT, last_event: "crew_started" }),
+  ];
+  const stale = new Map([
+    ["engineer@shared", { status: "available", detail: null, in_flight: false }],
+  ]);
+  const overlaidBusy = lively.applyPresenceOverlay(polledBusy, stale);
+  assert.equal(overlaidBusy[0].status, "available");
+  assert.equal(lively.crewCounts(polledBusy).acted, 1);
+});
+
 test("the surfaces render the shared computation, not a private recount", () => {
   const strip = fs.readFileSync(
     path.join(__dirname, "../components/home/PresenceStrip.tsx"),
     "utf8",
   );
-  assert.ok(strip.includes("crewCounts(agents)"), "strip counts come from crewCounts");
+  assert.ok(strip.includes("crewCounts(data.agents)"), "strip counts come from crewCounts over the POLLED snapshot alone (#797 r6: the overlay is provisional display, never a count input)");
   assert.ok(strip.includes("applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt)"), "strip rows come from the shared overlay merge, fenced by the poll's fetch time");
-  assert.ok(strip.includes("splitCrewByRecordedWork(entries, agents)"));
+  assert.ok(strip.includes("splitCrewByRecordedWork(entries, data.agents)"), "strip split files people by the polled rows' recorded work");
   assert.ok(strip.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"));
   assert.ok(
     strip.includes("`Show everyone (+${counts.dormant} members · ${others.length}"),
@@ -194,11 +230,13 @@ test("the surfaces render the shared computation, not a private recount", () => 
     path.join(__dirname, "../components/roster/RosterGrid.tsx"),
     "utf8",
   );
-  // Roster counts read the SSE-overlaid rows (liveData), not the
-  // polled snapshot (#797 r3): Home/Floor overlay, so the Roster's
-  // split and totals must overlay too or the surfaces disagree.
-  assert.ok(roster.includes("crewCounts(liveData)"), "roster total comes from crewCounts over the overlaid rows");
-  assert.ok(roster.includes("crewCounts(filtered)"), "roster dormant comes from crewCounts");
+  // Roster counts read the POLLED snapshot alone (#797 r6, Dot r5
+  // HOLD — supersedes the r3 overlay-counts pin): the overlay is
+  // provisional display for the cards; the headline counts and the
+  // acted/dormant split read the same polled history as Home/Floor.
+  assert.ok(roster.includes("crewCounts(data)"), "roster total comes from crewCounts over the polled rows");
+  assert.ok(roster.includes("crewCounts(filteredPolled)"), "roster filtered counts come from crewCounts over the polled rows");
+  assert.ok(roster.includes("last refreshed"), "roster labels its counts as the last refreshed snapshot");
   assert.ok(roster.includes("applyPresenceOverlay(data, presence.byId, dataUpdatedAt)"), "roster rows come from the shared overlay merge, fenced by the poll's fetch time");
   assert.ok(!roster.includes("of {data.length}"), "no raw row-length headline");
 
@@ -207,8 +245,8 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "utf8",
   );
   assert.ok(
-    floor.includes("buildRosterCapacity(data.agents, agentHasActivity)"),
-    "bench capacity uses the shared recorded-work predicate over the polled snapshot alone (#797 r5: SSE overlay is provisional display, never a loan input)",
+    floor.includes("buildRosterCapacity(data.agents, agentHasRecordedWork)"),
+    "bench capacity uses the shared recorded-work predicate over the polled snapshot alone (#797 r5/r6: SSE overlay is provisional display, never a loan or history input)",
   );
   assert.ok(
     floor.includes("applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt)"),
@@ -219,6 +257,8 @@ test("the surfaces render the shared computation, not a private recount", () => 
     "project tile seats use the pod occupancy predicate (project or in-flight)",
   );
   assert.ok(floor.includes("available now"), "bench labels the live dimension as now");
+  assert.ok(floor.includes("last refreshed snapshot"), "bench labels its counts as the last refreshed snapshot (#797 r6)");
+  assert.ok(floor.includes("live signal · provisional"), "floor cards label their status as a provisional live signal (#797 r6)");
   assert.ok(
     floor.includes("loanable") && floor.includes("pod-reserved"),
     "bench labels loanable seats apart from pod-reserved seats (#797 r4)",
