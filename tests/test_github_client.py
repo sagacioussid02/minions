@@ -338,6 +338,77 @@ def test_get_pr_check_status_swallows_stale_head_sha():
     assert details is None
 
 
+def _pr7_handler(*, check_runs: list, workflows_status: int, workflows_json=None):
+    """Handler for PR #7 (head sha cafe) with configurable check-runs/workflows."""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/pulls/7"):
+            return httpx.Response(
+                200,
+                json={
+                    "number": 7,
+                    "title": "x",
+                    "state": "open",
+                    "draft": True,
+                    "html_url": "u",
+                    "head": {"ref": "feat", "sha": "cafe"},
+                    "base": {"ref": "main"},
+                },
+            )
+        if "/commits/cafe/check-runs" in req.url.path:
+            return httpx.Response(200, json={"check_runs": check_runs})
+        if req.url.path.endswith("/contents/.github/workflows"):
+            return httpx.Response(workflows_status, json=workflows_json or {"message": "x"})
+        return httpx.Response(500)
+
+    return handler
+
+
+def test_get_pr_check_status_no_ci_repo_returns_none_conclusion():
+    """#318: a repo with no CI workflows can never produce a check, so the
+    conclusion is the explicit "none" — not an endless not-yet."""
+    client = _client(_pr7_handler(check_runs=[], workflows_status=404))
+    conclusion, details = client.get_pr_check_status(7)
+    assert conclusion == "none"
+    assert details is None
+
+
+def test_get_pr_check_status_ci_repo_with_zero_checks_stays_unknown():
+    """#318: workflows exist but this PR reported no checks — that stays
+    unknown (None), distinct from both "none" and "pending"."""
+    client = _client(
+        _pr7_handler(
+            check_runs=[],
+            workflows_status=200,
+            workflows_json=[{"name": "ci.yml", "type": "file"}],
+        )
+    )
+    conclusion, details = client.get_pr_check_status(7)
+    assert conclusion is None
+    assert details is None
+
+
+def test_get_pr_check_status_pending_checks_still_pending():
+    """#318: a CI repo with an in-flight check still reads "pending"."""
+    client = _client(
+        _pr7_handler(
+            check_runs=[{"status": "in_progress", "conclusion": None}],
+            workflows_status=200,
+            workflows_json=[{"name": "ci.yml", "type": "file"}],
+        )
+    )
+    conclusion, _ = client.get_pr_check_status(7)
+    assert conclusion == "pending"
+
+
+def test_get_pr_check_status_workflows_read_failure_stays_unknown():
+    """#318: if the workflows listing cannot be read, fail soft to unknown
+    rather than claiming the repo has no CI."""
+    client = _client(_pr7_handler(check_runs=[], workflows_status=500))
+    conclusion, _ = client.get_pr_check_status(7)
+    assert conclusion is None
+
+
 def test_get_pr_check_status_propagates_unexpected_errors():
     """A 500 on check-runs is a real error and should still raise."""
 

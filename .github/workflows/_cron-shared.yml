@@ -1,3 +1,4 @@
+
 name: Minions cron (shared)
 
 # Reusable workflow called by daily.yml / weekly.yml / friday.yml.
@@ -12,6 +13,13 @@ on:
         description: 'minions subcommand, e.g. "cron daily" or "cron weekly --no-dry-run".'
         required: true
         type: string
+      run_when_cron_disabled:
+        description: >-
+          Run scheduled triggers even when the repo sets MINIONS_DISABLE_CRON.
+          Only for jobs with no other home, such as the tenant execute backstop.
+        required: false
+        type: boolean
+        default: false
     secrets:
       ANTHROPIC_API_KEY:
         required: true
@@ -27,7 +35,15 @@ on:
         required: true
       MINIONS_DATABASE_URL:
         required: true
+      MINIONS_OWNER_EMAIL:
+        required: false
       CLERK_SECRET_KEY:
+        required: false
+      # LLM failover keys (#225, config/llm_failover.json). Optional: a step
+      # without its key is skipped.
+      MINIONS_SECRET_OPENROUTER_API_KEY:
+        required: false
+      MINIONS_SECRET_GEMINI_API_KEY:
         required: false
 
 permissions:
@@ -39,15 +55,18 @@ jobs:
     # on the public demo mirror so scheduled runs no-op there (no real API
     # keys configured; would just burn Actions minutes). Manual
     # `workflow_dispatch` still runs (for demo walkthroughs). Forks/clones
-    # don't set the variable, so their crons run normally.
+    # don't set the variable, so their crons run normally. A caller passes
+    # `run_when_cron_disabled: true` only for a job that has no other home
+    # (the tenant execute backstop).
     if: >-
       github.event_name == 'workflow_dispatch'
       || vars.MINIONS_DISABLE_CRON != 'true'
+      || inputs.run_when_cron_disabled
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -69,6 +88,15 @@ jobs:
           LANGFUSE_HOST: ${{ secrets.LANGFUSE_HOST }}
           MINIONS_NOTIFIER: gmail
           MINIONS_SECRET_GMAIL_APP_PASSWORD: ${{ secrets.MINIONS_SECRET_GMAIL_APP_PASSWORD }}
+          # Operator emails (incidents, watchdog). The repo's portfolio.yaml
+          # owner is a placeholder, so the real address comes from a secret.
+          MINIONS_OWNER_EMAIL: ${{ secrets.MINIONS_OWNER_EMAIL }}
+          # The founder's own workspace: its questions go to the operator
+          # address above, every other workspace's to its own owner.
+          MINIONS_FOUNDER_TENANT_ID: ${{ secrets.MINIONS_FOUNDER_TENANT_ID }}
+          # One fleet per database (beta design rule 1): "1" once the org
+          # repo's schedules are off, and the tenant worker runs the founder.
+          MINIONS_FOUNDER_ON_WORKER: ${{ vars.MINIONS_FOUNDER_ON_WORKER }}
           # Use the PAT for managed-project repo access. Workflow token is
           # scoped to this repo only.
           GITHUB_TOKEN: ${{ secrets.MINIONS_GH_PAT }}
@@ -77,6 +105,34 @@ jobs:
           # Resolves tenant approval-email recipients (src/minions/notify/clerk_users.py).
           # Optional: unset just means tenant decisions fall back to manifest.owner.
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          # LLM failover (#225): steps 2 and 4 of the provider cascade.
+          MINIONS_SECRET_OPENROUTER_API_KEY: ${{ secrets.MINIONS_SECRET_OPENROUTER_API_KEY }}
+          MINIONS_SECRET_GEMINI_API_KEY: ${{ secrets.MINIONS_SECRET_GEMINI_API_KEY }}
+          # Crew merging on the tenant fleet. A project's crew merges only when
+          # its owner chose a crew merge option in HQ settings (saved, active
+          # consent) and every autonomy gate passes; this is the fleet switch
+          # over all of them. Unset is on. Set the repo variable to "off" to
+          # stop every crew merge, or "shadow" to only record what would merge.
+          MINIONS_AUTONOMY: ${{ vars.MINIONS_AUTONOMY || 'on' }}
+          # Operator daily spending cap (launch/operator_cap.py). Unset fails
+          # closed since #672 and holds every crew merge (gate 9), so the
+          # worker always gets one. Change the amount with the repo variable.
+          MINIONS_OPERATOR_DAILY_CAP_USD: ${{ vars.MINIONS_OPERATOR_DAILY_CAP_USD || '25' }}
+          MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES: ${{ vars.MINIONS_OPERATOR_DAILY_ACTIONS_MINUTES }}
+          # Crew initiative kill switch (#337): set the repo variable to "off".
+          MINIONS_INITIATIVE: ${{ vars.MINIONS_INITIATIVE }}
+          # Company knowledge (#750, intelligence/cohort.py): which projects
+          # refresh and plan from the knowledge baseline. A comma list of
+          # "<tenant uuid>:<project uuid>"; unset or malformed means none.
+          # MINIONS_INTELLIGENCE_REFRESH "off" stops all of it; unset is on.
+          MINIONS_INTELLIGENCE_COHORT: ${{ vars.MINIONS_INTELLIGENCE_COHORT }}
+          MINIONS_INTELLIGENCE_REFRESH: ${{ vars.MINIONS_INTELLIGENCE_REFRESH }}
+          # Principal Engineer architecture suggestions (leadership-kpis D4): a dry run
+          # unless the repo variable is "on"; "off" or unset stops them.
+          MINIONS_PE_SUGGESTIONS: ${{ vars.MINIONS_PE_SUGGESTIONS }}
+          MINIONS_EXPECTED_DB_IDENTITY: ${{ vars.MINIONS_EXPECTED_DB_IDENTITY }}
+          MINIONS_ENFORCE_SOURCE_OF_TRUTH: ${{ vars.MINIONS_ENFORCE_SOURCE_OF_TRUTH }}
+          MINIONS_EXECUTION_ROLE: ${{ vars.MINIONS_EXECUTION_ROLE }}
         run: |
           echo "Running: minions ${{ inputs.command }}"
           {

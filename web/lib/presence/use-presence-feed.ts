@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useReducer } from "react";
+import type { PresencePatch } from "@/lib/lively-home";
 import type { AgentState } from "@/lib/schemas";
 
 /**
@@ -10,11 +11,18 @@ import type { AgentState } from "@/lib/schemas";
  * this only tracks per-agent status/detail patches so the UI can flip a card
  * to "blocked"/"reviewing" within seconds instead of waiting up to 3s for
  * the next full poll. See openspec/changes/live-presence-and-capacity.
+ *
+ * Freshness (#797 r4): every patch is stamped with its receipt time
+ * (`observedAt`) so applyPresenceOverlay can fence out patches older
+ * than the polled snapshot they would overwrite, and a transport error
+ * CLEARS the overlay outright — a patch that predates a disconnect
+ * must never linger across the reconnect and erase a run the poll has
+ * since seen. The reconnect's fresh `init` frame repopulates the map.
  */
 
 export interface PresenceFeed {
   /** Latest status/detail/in_flight per agent id, from `init` + deltas. */
-  byId: Map<string, Pick<AgentState, "status" | "detail" | "in_flight">>;
+  byId: Map<string, PresencePatch>;
   /** "live" / "reconnecting…" while connected, null before the first frame. */
   transportLabel: string | null;
   lastHeartbeatAt: number;
@@ -27,7 +35,7 @@ type Action =
   | { kind: "transport_error" };
 
 interface State {
-  byId: Map<string, Pick<AgentState, "status" | "detail" | "in_flight">>;
+  byId: Map<string, PresencePatch>;
   lastHeartbeatAt: number;
   transportError: boolean;
   connected: boolean;
@@ -36,25 +44,31 @@ interface State {
 function reducer(state: State, action: Action): State {
   switch (action.kind) {
     case "init": {
+      const observedAt = Date.now();
       const byId = new Map(
-        action.agents.map((a) => [a.id, pick(a)] as const),
+        action.agents.map((a) => [a.id, pick(a, observedAt)] as const),
       );
-      return { byId, lastHeartbeatAt: Date.now(), transportError: false, connected: true };
+      return { byId, lastHeartbeatAt: observedAt, transportError: false, connected: true };
     }
     case "update": {
+      const observedAt = Date.now();
       const byId = new Map(state.byId);
-      for (const a of action.agents) byId.set(a.id, pick(a));
-      return { ...state, byId, lastHeartbeatAt: Date.now(), transportError: false };
+      for (const a of action.agents) byId.set(a.id, pick(a, observedAt));
+      return { ...state, byId, lastHeartbeatAt: observedAt, transportError: false };
     }
     case "heartbeat":
       return { ...state, lastHeartbeatAt: Date.now(), transportError: false };
     case "transport_error":
-      return { ...state, transportError: true };
+      // Drop every held patch: while disconnected the poll is the only
+      // truth, and the reconnect's init frame rebuilds the overlay
+      // from current state. Keeping pre-disconnect patches let a stale
+      // "available" erase a newer polled run (#797 r4).
+      return { ...state, byId: new Map(), transportError: true };
   }
 }
 
-function pick(a: AgentState): Pick<AgentState, "status" | "detail" | "in_flight"> {
-  return { status: a.status, detail: a.detail, in_flight: a.in_flight };
+function pick(a: AgentState, observedAt: number): PresencePatch {
+  return { status: a.status, detail: a.detail, in_flight: a.in_flight, observedAt };
 }
 
 export function usePresenceFeed(enabled = true): PresenceFeed {
@@ -69,26 +83,44 @@ export function usePresenceFeed(enabled = true): PresenceFeed {
     if (!enabled) return;
     if (typeof window === "undefined" || typeof EventSource === "undefined") return;
 
-    const es = new EventSource("/api/presence/stream");
-    es.addEventListener("init", (e) => {
-      try {
-        const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
-        dispatch({ kind: "init", agents });
-      } catch (err) {
-        console.error("presence init parse failed", err);
+    let es: EventSource | null = null;
+    const open = () => {
+      es = new EventSource("/api/presence/stream");
+      es.addEventListener("init", (e) => {
+        try {
+          const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
+          dispatch({ kind: "init", agents });
+        } catch (err) {
+          console.error("presence init parse failed", err);
+        }
+      });
+      es.addEventListener("presence_update", (e) => {
+        try {
+          const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
+          dispatch({ kind: "update", agents });
+        } catch (err) {
+          console.error("presence update parse failed", err);
+        }
+      });
+      es.addEventListener("heartbeat", () => dispatch({ kind: "heartbeat" }));
+      es.addEventListener("error", () => dispatch({ kind: "transport_error" }));
+    };
+    // The server queries the database for as long as this is open, so a tab
+    // nobody is looking at must not hold it.
+    const sync = () => {
+      if (document.hidden) {
+        es?.close();
+        es = null;
+      } else if (!es) {
+        open();
       }
-    });
-    es.addEventListener("presence_update", (e) => {
-      try {
-        const agents = JSON.parse((e as MessageEvent).data) as AgentState[];
-        dispatch({ kind: "update", agents });
-      } catch (err) {
-        console.error("presence update parse failed", err);
-      }
-    });
-    es.addEventListener("heartbeat", () => dispatch({ kind: "heartbeat" }));
-    es.addEventListener("error", () => dispatch({ kind: "transport_error" }));
-    return () => es.close();
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      es?.close();
+    };
   }, [enabled]);
 
   const transportLabel = useMemo(() => {

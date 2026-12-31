@@ -25,6 +25,11 @@ class DecisionType(StrEnum):
     BUDGET_RAISE = "budget_raise"
     PORTFOLIO_REVIEW = "portfolio_review"
     DOSSIER_REFRESH = "dossier_refresh"
+    # dossier-at-onboarding D5: merge the open dossier PR, as it stands.
+    DOSSIER_MERGE = "dossier_merge"
+    CHARTER = "charter"
+    # project-direction B: the crew's vision and 10-sprint roadmap for a project.
+    ROADMAP = "roadmap"
     OTHER = "other"
 
 
@@ -170,6 +175,14 @@ class Decision(BaseModel):
     # via `minions sprints backfill <project>`.
     sprint_number: int | None = None
 
+    # The job that produced this proposal (tenant control plane, A17). A
+    # retried planning job finds it and does not plan a second time.
+    source_job_id: str | None = None
+
+    # Set when the owner could not be notified of this pending Decision after
+    # retries (#226). HQ shows it, so the proposal never waits unseen.
+    notification_error: str | None = None
+
     critique: DevilsAdvocateCritique | None = None
     security_review: SecurityReview | None = None
     portfolio_review: PortfolioReview | None = None
@@ -188,6 +201,19 @@ class Decision(BaseModel):
     # the founder — the decisions.tenant_id column DEFAULT already resolves
     # that case.
     tenant_id: str | None = None
+
+    # War Room mode (#178, D2): the most urgent label among the sprint's
+    # items and the war room it was planned under. Stamped at creation;
+    # None for work planned outside a war room.
+    war_room_priority: Literal["p0", "p1", "p2"] | None = None
+    war_room_id: str | None = None
+
+    # Crew initiative (#337): work the crew proposed by itself. ``auto``
+    # started without asking; ``default_yes`` goes ahead at ``proceed_after``
+    # unless the owner answers first; ``owner`` waits like any decision.
+    initiative_tier: Literal["auto", "default_yes", "owner"] | None = None
+    initiative_item_id: str | None = None
+    proceed_after: datetime | None = None
 
     @model_validator(mode="after")
     def _apply_role_priority_defaults(self) -> Decision:

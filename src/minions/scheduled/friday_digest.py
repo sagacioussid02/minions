@@ -47,6 +47,7 @@ def run_friday_digest(
     week_window_days: int = 7,
     open_github_client: Callable[[Manifest], GitHubClient | None] | None = None,
     send: bool = True,
+    initiative_lines: Callable[[], list[str]] | None = None,
 ) -> FridayDigestReport:
     started = datetime.now(tz=UTC).isoformat()
     cutoff = datetime.now(tz=UTC) - timedelta(days=week_window_days)
@@ -67,6 +68,13 @@ def run_friday_digest(
         r for r in renewal_statuses(load_active_manifests(projects_dir)) if r.severity != "ok"
     ]
 
+    crew_lines: list[str] = []
+    if initiative_lines is not None:
+        try:
+            crew_lines = initiative_lines()
+        except Exception:  # noqa: BLE001 — digest must never crash the cron
+            crew_lines = ["- the initiative scorecard could not be read"]
+
     body = _render_digest(
         pending=pending,
         approved=approved,
@@ -76,6 +84,7 @@ def run_friday_digest(
         monitor=monitor,
         window_days=week_window_days,
         renewals=upcoming_renewals,
+        initiative=crew_lines,
     )
 
     if send:
@@ -108,6 +117,7 @@ def _render_digest(
     monitor: DailyMonitorReport,
     window_days: int,
     renewals: Sequence[RenewalStatus] = (),
+    initiative: Sequence[str] = (),
 ) -> str:
     lines: list[str] = [
         f"# Minions weekly digest — last {window_days}d",
@@ -127,6 +137,9 @@ def _render_digest(
             label = "🔑 rotate" if r.kind == "secret_rotation" else "📄 renew"
             link = f" ([link]({r.url}))" if r.url else ""
             lines.append(f"- {label} **{r.name}** ({r.project}) — {r.due} · {when}{link}")
+    if initiative:
+        lines.append("\n## Taken on by the crew\n")
+        lines += initiative
     if pending:
         lines.append("\n## Awaiting your review\n")
         for d in in_window:

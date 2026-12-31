@@ -1,0 +1,133 @@
+{
+  "default_preset": "lean",
+  "engineers": {
+    "min": 1,
+    "max": 5
+  },
+  "presets": {
+    "lean": {
+      "engineers": 2,
+      "manager": false,
+      "security": true,
+      "ui_healthchecker": false
+    },
+    "full": {
+      "engineers": 3,
+      "manager": true,
+      "security": false,
+      "ui_healthchecker": true
+    }
+  },
+  "seats": {
+    "product_owner": {
+      "title": "Product Owner",
+      "scope": "project",
+      "role": "product_owner",
+      "roles": [
+        "product_owner",
+        "documentation_engineer"
+      ],
+      "required": true,
+      "does": "I turn your goals into sprint plans and keep the work tied to them."
+    },
+    "principal_engineer": {
+      "title": "Principal Engineer",
+      "scope": "project",
+      "role": "principal_engineer",
+      "roles": [
+        "principal_engineer",
+        "tech_team_lead",
+        "team_architect",
+        "cloud_devops",
+        "senior_devops"
+      ],
+      "required": true,
+      "does": "I own the design and the technical calls, and review the risky changes."
+    },
+    "manager": {
+      "title": "Engineering Manager",
+      "scope": "project",
+      "role": "manager",
+      "roles": [
+        "manager"
+      ],
+      "required": false,
+      "does": "I run the sprint: who does what, and that it lands."
+    },
+    "engineer": {
+      "title": "Engineer",
+      "scope": "project",
+      "role": "engineer",
+      "roles": [
+        "engineer",
+        "senior_engineer",
+        "intern",
+        "performance_engineer",
+        "data_engineer"
+      ],
+      "required": true,
+      "does": "I build what the sprint plan asks for and open the pull requests."
+    },
+    "qa": {
+      "title": "QA Engineer",
+      "scope": "shared",
+      "role": "qa_engineer",
+      "roles": [
+        "qa_engineer",
+        "test_architect"
+      ],
+      "required": true,
+      "does": "I check that each change works and is tested before it merges."
+    },
+    "auditor": {
+      "title": "Auditor",
+      "scope": "shared",
+      "role": "chief_auditor",
+      "roles": [
+        "chief_auditor",
+        "process_auditor",
+        "code_auditor",
+        "cost_auditor",
+        "devils_advocate"
+      ],
+      "required": true,
+      "does": "I audit every sprint: real merged work that serves the goal."
+    },
+    "security": {
+      "title": "Security",
+      "scope": "shared",
+      "role": "security_champion",
+      "roles": [
+        "security_champion",
+        "devsecops"
+      ],
+      "required": false,
+      "does": "I review changes for security problems before they merge."
+    },
+    "ui_healthchecker": {
+      "title": "UI Healthchecker",
+      "scope": "shared",
+      "role": "ui_healthchecker",
+      "roles": [
+        "ui_healthchecker"
+      ],
+      "required": false,
+      "does": "I watch the live site and tell you when it breaks."
+    }
+  },
+  "leadership": [
+    "ceo",
+    "cto",
+    "managing_director",
+    "org_owner"
+  ],
+  "stand_in": {
+    "manager": "principal_engineer",
+    "security": "principal_engineer",
+    "ui_healthchecker": null
+  },
+  "_generated": {
+    "generator": "minions.team.seats.team_document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
+  }
+}

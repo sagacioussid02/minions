@@ -14,10 +14,12 @@ export function HeroEvent({ event }: { event: HeroEventT }) {
   if (!event) {
     return (
       <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg-surface)] px-5 py-3 text-base text-[var(--text-muted)]">
-        Quiet floor. No meaningful events recorded yet.
+        Quiet floor. Nothing notable in the last week.
       </div>
     );
   }
+
+  if (event.incident) return <IncidentCard incident={event.incident} />;
 
   const ageMs = new Date().getTime() - new Date(event.ts).getTime();
   const isLive = ageMs < 2 * 60 * 1000;
@@ -68,6 +70,59 @@ export function HeroEvent({ event }: { event: HeroEventT }) {
           )
         )}
       </div>
+    </div>
+  );
+}
+
+const TONE = {
+  danger: "var(--state-danger)",
+  warn: "var(--state-warn)",
+  ok: "var(--state-success)",
+} as const;
+
+function IncidentCard({ incident }: { incident: NonNullable<NonNullable<HeroEventT>["incident"]> }) {
+  const color = TONE[incident.tone];
+  const rows = [
+    ["When", incident.when],
+    ["Affected", incident.affected],
+    ["Who has it", incident.owner],
+    ["What next", incident.next],
+  ];
+  return (
+    <div
+      className="rounded-2xl border border-[var(--line)] border-l-4 bg-[var(--bg-elevated)] px-5 py-4"
+      style={{ borderLeftColor: color }}
+    >
+      <div className="flex flex-wrap items-center gap-2 text-xs uppercase tracking-wider text-[var(--text-muted)]">
+        <span>Incident</span>
+        <span className="rounded-full border px-2 py-0.5" style={{ borderColor: color, color }}>
+          {incident.state}
+        </span>
+        <span className="rounded-full border border-[var(--line)] px-2 py-0.5">
+          {incident.needsYou ? "Needs you" : "Nothing needed from you"}
+        </span>
+        {incident.action && (
+          <a
+            href={incident.action.href}
+            className="ml-auto rounded-md border border-[var(--line)] px-2.5 py-1 normal-case tracking-normal text-[var(--text-primary)] hover:border-[var(--accent)]/40"
+          >
+            {incident.action.label}
+          </a>
+        )}
+      </div>
+      <div className="mt-2 text-lg font-medium tracking-tight text-[var(--text-primary)]">{incident.title}</div>
+      <dl className="mt-2 grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 text-sm">
+        {rows.map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt className="text-[var(--text-muted)]">{label}</dt>
+            <dd className="text-[var(--text-primary)]">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <details className="mt-2 text-xs text-[var(--text-muted)]">
+        <summary className="cursor-pointer">Technical error</summary>
+        <div className="mt-1 break-all font-mono">{incident.raw}</div>
+      </details>
     </div>
   );
 }

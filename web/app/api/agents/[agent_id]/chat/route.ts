@@ -11,12 +11,18 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { buildAgentContext } from "@/lib/agent-chat/context";
-import { respond } from "@/lib/agent-chat/chat";
+import { fallbackKey, freeFallbackAllowed, respond } from "@/lib/agent-chat/chat";
 import {
+  agentChatSpendTodayAllTenantsUsd,
   agentChatSpendTodayUsd,
-  dailyBudgetCap,
+  chatRatePerMinute,
+  globalDailyBudgetCap,
   recordChatCost,
+  tenantDailyCap,
+  userTurnsLastMinute,
 } from "@/lib/agent-chat/cost";
+import { sql } from "@/lib/db";
+import { getCurrentTenant } from "@/lib/tenant";
 import {
   appendMessage,
   createThread,
@@ -65,16 +71,38 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
     );
   }
 
-  // Per-day budget cap (X1). Default $1/day across all agents; override
-  // via MINIONS_AGENT_CHAT_DAILY_BUDGET_USD on the deployment.
-  const cap = dailyBudgetCap();
+  // Limits on the shared Anthropic key (see lib/agent-chat/cost.ts):
+  // per-tenant rate, per-tenant daily cap, then a global daily hard cap.
+  const tenant = await getCurrentTenant();
+  const rate = chatRatePerMinute();
+  const recentTurns = await userTurnsLastMinute();
+  if (recentTurns >= rate) {
+    return NextResponse.json(
+      { error: `too many messages: ${rate} per minute. Try again shortly.` },
+      { status: 429, headers: { "Retry-After": "60" } },
+    );
+  }
+
+  const cap = tenantDailyCap(tenant);
   const spentToday = await agentChatSpendTodayUsd();
   if (spentToday >= cap) {
     return NextResponse.json(
       {
-        error: `agent chat is over the daily spend cap ($${spentToday.toFixed(4)} of $${cap.toFixed(2)}). Resets at midnight UTC; raise MINIONS_AGENT_CHAT_DAILY_BUDGET_USD to extend.`,
+        error: `agent chat is over your daily spend cap ($${spentToday.toFixed(4)} of $${cap.toFixed(2)}). Resets at midnight UTC.`,
         spent_today_usd: spentToday,
         cap_usd: cap,
+      },
+      { status: 429 },
+    );
+  }
+
+  const globalCap = globalDailyBudgetCap();
+  const globalSpent = await agentChatSpendTodayAllTenantsUsd();
+  if (globalSpent >= globalCap) {
+    return NextResponse.json(
+      {
+        error:
+          "agent chat is paused for today: the service-wide daily limit is reached. Resets at midnight UTC.",
       },
       { status: 429 },
     );
@@ -117,7 +145,9 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
       history,
       userMessage: body.message,
       context,
+      contextNote: body.context_note ?? null,
       apiKey,
+      fallbackKey: freeFallbackAllowed(Boolean(tenant.founder)) ? fallbackKey() : null,
     });
 
     const agentMsg = await appendMessage({
@@ -151,6 +181,22 @@ export async function POST(req: NextRequest, ctx: RouteParams): Promise<Response
     return NextResponse.json(payload);
   } catch (err) {
     console.error("[/api/agents/.../chat POST]", err);
+    // First-user test B1: an Ask failure was only logged here, so Home said
+    // "No new failures" while the owner read a raw API error. Record it as
+    // an activity event the Failures tile counts. Best effort.
+    try {
+      await sql()`
+        INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload, tenant_id)
+        VALUES (
+          NOW(), 'ask_failed', ${parsed.project ?? null}, '', 'agent_chat',
+          ${`ask-failed-${agent_id}-${Date.now()}`},
+          ${(err instanceof Error ? err.message : String(err)).slice(0, 500)},
+          ${JSON.stringify({ agent_id, agents: [parsed.role] })}::jsonb, ${tenant.tenant_id}
+        )
+      `;
+    } catch (logErr) {
+      console.error("[/api/agents/.../chat POST] could not record ask_failed", logErr);
+    }
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "internal" },
       { status: 500 },

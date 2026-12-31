@@ -8,6 +8,7 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
 from minions.models.question import QuestionRecord, QuestionStatus
 
 
@@ -28,6 +29,7 @@ def make_question_store(json_path: Path) -> QuestionStoreLike:
     if backend == "json":
         from minions.questions.store import QuestionStore
 
+        guard_store_fallback("questions", backend="json", reason="explicit_json")
         return QuestionStore(json_path)
     if has_database_url():
         from minions.questions.store_postgres import PostgresQuestionStore
@@ -35,4 +37,5 @@ def make_question_store(json_path: Path) -> QuestionStoreLike:
         return PostgresQuestionStore()
     from minions.questions.store import QuestionStore
 
+    guard_store_fallback("questions", backend="json", reason="no_database_url")
     return QuestionStore(json_path)

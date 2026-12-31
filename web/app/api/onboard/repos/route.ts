@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentTenant } from "@/lib/tenant";
-import { saveOnboardingStep } from "@/lib/onboarding";
+import { nextStep, saveOnboardingStep } from "@/lib/onboarding";
 import type { PickedRepo } from "@/lib/tenant-projects";
 
-/** Step A submit: save the chosen repos, advance to the manifest step. */
+/** Step A submit: save the chosen repos, advance to the next step. */
 export async function POST(req: NextRequest) {
   const tenant = await getCurrentTenant();
   const body = (await req.json().catch(() => null)) as { repos?: PickedRepo[] } | null;
@@ -18,6 +18,6 @@ export async function POST(req: NextRequest) {
       { status: 409 },
     );
   }
-  await saveOnboardingStep(tenant.tenant_id, "manifest", { repos });
+  await saveOnboardingStep(tenant.tenant_id, nextStep("repos"), { repos });
   return NextResponse.json({ ok: true });
 }

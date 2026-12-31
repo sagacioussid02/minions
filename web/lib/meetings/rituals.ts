@@ -97,6 +97,20 @@ export const MEETING_RITUALS: Record<string, MeetingRitual> = {
       engineer: "west",
     },
   },
+  // question-deadlines D4: the owner left a question unanswered past its
+  // deadline. The PO proposes, the devil's advocate challenges it against the
+  // project's current state, and a judge with no stake rules.
+  judgment: {
+    label: "PO judgment",
+    agenda:
+      "Decide a question the owner left unanswered: propose, challenge against the project's state, judge the risk.",
+    multi_agent: true,
+    seat_layout: {
+      product_owner: "north",
+      devils_advocate: "south",
+      principal_engineer: "east",
+    },
+  },
   code_auditor: {
     label: "Code audit",
     agenda: "Spot-check recent merges for hidden risk or untested paths.",

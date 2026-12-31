@@ -1,0 +1,319 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
+// question-overlays task 3: the overlay shows the owner's waiting questions,
+// nearest deadline first, each with what it holds up.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+const ts = require("typescript");
+
+const WEB = path.join(__dirname, "..");
+function load(file, imports = {}) {
+  const compiled = ts.transpileModule(fs.readFileSync(path.join(WEB, file), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const mod = {};
+  vm.runInNewContext(compiled, {
+    exports: mod, JSON, Math, Object, Map, Set, Date, Number, String, URLSearchParams,
+    require: (name) => (name in imports ? imports[name] : require(name)),
+  });
+  return mod;
+}
+const ov = load("lib/question-overlay.ts", { "./questions-waiting": load("lib/questions-waiting.ts") });
+const qw = load("lib/questions-waiting.ts");
+
+test("blocksOf: stored scope first, else derived like Python", () => {
+  assert.equal(ov.blocksOf({ blocks: "pr:u", related_pr_url: "v" }), "pr:u");
+  assert.equal(ov.blocksOf({ kind: "sprint_goal", goal_sprint: 4 }), "sprint_goal:4");
+  assert.equal(ov.blocksOf({ direction_id: "d" }), "direction:d");
+  assert.equal(ov.blocksOf({ related_pr_url: "u", related_decision_id: "x" }), "pr:u");
+  assert.equal(ov.blocksOf({ related_decision_id: "x" }), "decision:x");
+  assert.equal(ov.blocksOf({}), "nothing");
+});
+
+test("what waits is said in words", () => {
+  assert.match(ov.blocksWords("pr:https://github.com/o/r/pull/21"), /Pull request #21 does not merge/);
+  assert.match(ov.blocksWords("sprint_goal:5"), /sprint 5 waits; planning goes on/);
+  assert.match(ov.blocksWords("direction:x"), /sprints go on/);
+  assert.match(ov.blocksWords("nothing"), /carries on/);
+});
+
+const q = (id, decide_at, created_at = "2026-12-01T00:00:00Z") =>
+  ov.toWaiting({ id, project: "p", status: "asked", payload: { question: id, decide_at, created_at } });
+
+test("nearest deadline first, none last", () => {
+  const out = ov.orderWaiting([q("c", null), q("b", "2026-12-20T00:00:00Z"), q("a", "2026-12-19T00:00:00Z")]);
+  assert.equal(out.map((x) => x.id).join(), "a,b,c");
+});
+
+test("Not now hides it for the session only", () => {
+  const all = [q("a", null), q("b", null)];
+  assert.equal(ov.visible(all, ["a"]).map((x) => x.id).join(), "b");
+});
+
+const snapshotRow = (over = {}) => ({
+  total: 1, next_decide: null, high_risk: 0, next_drop: null, merge_requests: 1,
+  question_rows: [{ id: "1", project: "p", status: "escalated", created_at: "2026-12-01T00:00:00Z",
+    payload: JSON.stringify({ question: "Q", why: "W", default_answer: "D" }),
+    cursor: "infinity|2026-12-01T00:00:00.000000Z|1" }],
+  question_after: 1,
+  merge_rows: [{ id: "2", project: "p", status: "asked", created_at: "2026-12-02T00:00:00Z",
+    payload: { question: "Merge?", kind: "merge_pr", decide_at: "2026-12-20T00:00:00Z" },
+    cursor: "2026-12-20T00:00:00.000000Z|2026-12-02T00:00:00.000000Z|2" }],
+  merge_after: 1,
+  ...over,
+});
+
+test("loads only the tenant's waiting, unanswered questions, counts and rows in one statement (#789, #804)", async () => {
+  const texts = [];
+  let values = [];
+  const db = async (strings, ...v) => {
+    texts.push(strings.join("?"));
+    values = v;
+    return [snapshotRow()];
+  };
+  const out = await ov.loadWaiting(db, "t-1");
+  assert.equal(texts.length, 1); // one snapshot, never a count and a list read apart
+  assert.match(texts[0], /status IN \('open', 'escalated', 'asked'\)/);
+  assert.match(texts[0], /payload->>'answer' IS NULL/);
+  assert.equal(values[0], "t-1");
+  // One priority across both kinds: the merge request's deadline comes first.
+  assert.equal(out.questions.map((q) => q.id).join(), "2,1");
+  assert.equal(out.questions[1].default_answer, "D");
+  assert.equal(out.questions[1].blocks, "nothing");
+  assert.equal(out.counts.mergeRequests, 1);
+  assert.equal(JSON.stringify(out.remaining), JSON.stringify({ questions: 0, merges: 0 }));
+});
+
+test("a kind past the page says how many more wait and where to continue (#804)", async () => {
+  const db = async () => [snapshotRow({ total: 201, question_after: 201 })];
+  const out = await ov.loadWaiting(db, "t-1");
+  assert.equal(out.remaining.questions, 200);
+  assert.equal(out.next.questions, "infinity|2026-12-01T00:00:00.000000Z|1");
+  assert.equal(out.next.merges, null);
+  // A continuation passes the cursor apart into the keyset predicate.
+  let values = [];
+  await ov.loadWaiting(async (s, ...v) => { values = v; return [snapshotRow()]; }, "t-1", { questions: out.next.questions });
+  assert.ok(values.includes("2026-12-01T00:00:00.000000Z"));
+  assert.ok(values.includes("infinity"));
+});
+
+test("the overlay's 1 of N is Home's count, merge requests apart (#789)", () => {
+  const counts = { total: 33, mergeRequests: 6, nextDecide: null, highRisk: 0, nextDrop: null };
+  assert.equal(ov.positionWords({ kind: null }, counts), "1 of 33 questions");
+  assert.equal(ov.positionWords({ kind: "merge_pr" }, counts), "1 of 6 merge requests");
+  assert.equal(ov.positionWords({ kind: null }, { ...counts, total: 1 }), null);
+  assert.equal(ov.positionWords({ kind: null }, null), null);
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.doesNotMatch(comp, /1 of \{shown\.length\}/);
+  assert.doesNotMatch(comp, /ready (for you )?to merge/);
+});
+
+test("the overlay reads again after an answer and never guesses a count (#804)", () => {
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.doesNotMatch(comp, /Math\.max\(/); // no local decrement
+  assert.match(comp, /setState\(\(cur\) => freshState\(cur\)\)/); // a fresh snapshot after answering
+  assert.match(comp, /kindsToRead\(/); // next page only for the kinds that may outrank the top row
+  assert.match(comp, /topToShow\(/);
+});
+
+test("the overlay is non-modal and mounted on every HQ page", () => {
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.doesNotMatch(comp, /aria-modal|role="dialog"|inset-0/);
+  assert.match(comp, /Go with the default/);
+  assert.match(comp, /Not now/);
+  const layout = fs.readFileSync(path.join(WEB, "app/hq/layout.tsx"), "utf8");
+  assert.match(layout, /<QuestionOverlay \/>/);
+});
+
+test("cursors parse only in the one format, and order as the SQL does (#804)", () => {
+  assert.equal(JSON.stringify(qw.parseCursor("infinity|2026-12-01T00:00:00.000000Z|ab-1")),
+    JSON.stringify({ k: "infinity", c: "2026-12-01T00:00:00.000000Z", id: "ab-1" }));
+  for (const bad of ["", "x", "a|b|c", "infinity|infinity|1", "2026-12-01|2026-12-01T00:00:00.000000Z|1",
+    "infinity|2026-12-01T00:00:00.000000Z|1;drop", "infinity|2026-12-01T00:00:00.000000Z|1|2"]) {
+    assert.equal(qw.parseCursor(bad), null, bad);
+  }
+  const rows = ["infinity|2026-12-01T00:00:00.000000Z|b", "2026-12-31T00:00:00.000000Z|2026-12-02T00:00:00.000000Z|z",
+    "infinity|2026-12-01T00:00:00.000000Z|a", "2026-12-20T00:00:00.000000Z|2026-12-03T00:00:00.000000Z|y"]
+    .map((cursor) => ({ cursor }));
+  assert.equal([...rows].sort(qw.byPriority).map((r) => r.cursor.slice(-1)).join(""), "yzab");
+  assert.equal(qw.countWords({ total: 1, mergeRequests: 2 }), "1 question waiting on you · 2 merge requests waiting on you");
+});
+
+
+// #804 r3 (Dot): continuing pages, against the real snapshot SQL in PGlite.
+async function pglite(t) {
+  let PGlite;
+  try {
+    ({ PGlite } = require("@electric-sql/pglite"));
+  } catch {
+    t.skip("PGlite not installed");
+    return null;
+  }
+  const db = new PGlite();
+  await db.exec(`CREATE TABLE questions (id uuid PRIMARY KEY, tenant_id uuid, project text, status text,
+    created_at timestamptz, payload jsonb)`);
+  const tagged = async (strings, ...vals) => {
+    let text = strings[0];
+    for (let i = 1; i < strings.length; i++) text += `$${i}` + strings[i];
+    return (await db.query(text, vals)).rows;
+  };
+  return { db, tagged };
+}
+const TID = "00000000-0000-4000-8000-0000000000aa";
+const uid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+async function seed(db, n, { merge = false, decide = () => null, base = 0 } = {}) {
+  const values = [];
+  for (let i = 0; i < n; i++) {
+    const created = new Date(Date.UTC(2026, 11, 1) + (base + i) * 1000).toISOString();
+    const payload = { question: `${merge ? "m" : "q"}${i + 1}`, created_at: created };
+    if (merge) payload.kind = "merge_pr";
+    const d = decide(i);
+    if (d) payload.decide_at = d;
+    values.push(`('${uid(base + i + 1)}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`);
+  }
+  await db.exec(`INSERT INTO questions VALUES ${values.join(",")}`);
+}
+// Drive the overlay's loop as the component does: read what kindsToRead asks, fold it in.
+async function settle(state, hidden, fetchPage, max = 20) {
+  const reads = [];
+  for (let i = 0; i < max; i++) {
+    const kinds = ov.kindsToRead(state, hidden);
+    if (!kinds.length) return { state, reads };
+    const req = ov.pageRequest(state, kinds);
+    reads.push(req);
+    state = ov.absorb(state, state.gen, await fetchPage(req));
+  }
+  throw new Error("the overlay kept reading");
+}
+
+test("201 questions and 401 merge requests, all put away: three reads, no restart, no doubles (#804 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  await seed(pg.db, 201);
+  await seed(pg.db, 401, { merge: true, base: 1000 });
+  const fetchPage = (req) => ov.loadWaiting(pg.tagged, TID, req);
+  // First read: page one of both kinds, and the top row is safe to show.
+  let { state, reads } = await settle(ov.freshState(null), [], fetchPage);
+  assert.equal(reads.length, 1);
+  assert.equal(JSON.stringify(reads[0]), "{}");
+  assert.equal(state.rows.length, 400);
+  assert.equal(ov.topToShow(state, []).question, "q1");
+  // Put every row away, as Not now does, and keep putting away whatever comes.
+  let hidden = state.rows.map((x) => x.id);
+  const all = [...reads];
+  for (;;) {
+    const kinds = ov.kindsToRead(state, hidden);
+    if (!kinds.length) break;
+    const req = ov.pageRequest(state, kinds);
+    all.push(req);
+    state = ov.absorb(state, state.gen, await fetchPage(req));
+    hidden = state.rows.map((x) => x.id);
+    assert.ok(all.length < 10, "kept reading");
+  }
+  assert.equal(all.length, 3, JSON.stringify(all));
+  assert.equal(all[1].only, undefined); // both kinds had more
+  assert.ok(all[1].questions && all[1].merges);
+  assert.equal(all[2].only, "merges"); // the questions were done: never read again from the start
+  assert.equal(all[2].questions, undefined);
+  assert.equal(state.rows.length, 602);
+  assert.equal(new Set(state.rows.map((x) => x.id)).size, 602);
+  assert.ok(state.place.questions.done && state.place.merges.done);
+  assert.equal(ov.topToShow(state, hidden), null);
+  assert.equal(ov.kindsToRead(state, hidden).length, 0); // no more reads, ever
+  assert.equal(state.counts.total, 201);
+  assert.equal(state.counts.mergeRequests, 401);
+  await pg.db.close();
+});
+
+test("an earlier-deadline question on page two shows before later merge requests on page one (#804 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const at = (min) => new Date(Date.UTC(2027, 0, 1) + min * 60000).toISOString();
+  await seed(pg.db, 201, { decide: (i) => at(i) });
+  await seed(pg.db, 5, { merge: true, base: 1000, decide: (i) => at(300 + i) });
+  const fetchPage = (req) => ov.loadWaiting(pg.tagged, TID, req);
+  let { state } = await settle(ov.freshState(null), [], fetchPage);
+  assert.ok(state.place.merges.done);
+  // Put away the first 200 questions: the merge requests held are on top, but q201 outranks them.
+  const hidden = state.rows.filter((x) => !ov.isMergePrompt(x)).map((x) => x.id);
+  assert.equal(hidden.length, 200);
+  assert.equal(ov.topToShow(state, hidden), null); // not shown until the questions' next page is read
+  assert.equal(JSON.stringify(ov.kindsToRead(state, hidden)), JSON.stringify(["questions"]));
+  const out = await settle(state, hidden, fetchPage);
+  assert.equal(out.reads.length, 1);
+  assert.equal(out.reads[0].only, "questions");
+  assert.equal(ov.topToShow(out.state, hidden).question, "q201");
+  await pg.db.close();
+});
+
+test("a failed read changes nothing and the retry continues where it was (#804 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  await seed(pg.db, 250);
+  const fetchPage = (req) => ov.loadWaiting(pg.tagged, TID, req);
+  let { state } = await settle(ov.freshState(null), [], fetchPage);
+  const hidden = state.rows.map((x) => x.id);
+  const req = ov.pageRequest(state, ov.kindsToRead(state, hidden));
+  // The read fails (the component catches it and shows the error): state is untouched.
+  const before = JSON.stringify(state);
+  const failing = async () => { throw new Error("503"); };
+  try {
+    state = ov.absorb(state, state.gen, await failing(req));
+  } catch {
+    // the component shows "Couldn't load the next questions" and waits for Try again
+  }
+  assert.equal(JSON.stringify(state), before);
+  // Retry: the same cursor, not page one.
+  const again = ov.pageRequest(state, ov.kindsToRead(state, hidden));
+  assert.equal(JSON.stringify(again), JSON.stringify(req));
+  assert.ok(again.questions);
+  const out = await settle(state, hidden, fetchPage);
+  assert.equal(out.state.rows.length, 250);
+  assert.equal(ov.topToShow(out.state, hidden).question, "q201");
+  await pg.db.close();
+});
+
+test("a read from before a fresh start is dropped, and a read that moves no cursor stops the overlay (#804 r3)", async () => {
+  const row = (id, cursor, kind = null) => ({ ...ov.toWaiting({ id, project: "p", status: "asked", payload: { question: id, kind }, cursor }) });
+  const load = (rows, next, fetched = ["questions", "merges"]) => ({
+    questions: rows, counts: { total: 9, mergeRequests: 1, nextDecide: null, highRisk: 0, nextDrop: null },
+    remaining: { questions: 1, merges: 0 }, next, fetched,
+  });
+  const c = (n) => `infinity|2026-12-01T00:00:0${n}.000000Z|${n}`;
+  let s = ov.absorb(ov.freshState(null), 1, load([row("1", c(1))], { questions: c(1), merges: null }));
+  assert.equal(s.place.questions.after, c(1));
+  assert.ok(s.place.merges.done);
+  // An answer starts a fresh read (generation 2); the older read's answer changes nothing.
+  const fresh = ov.freshState(s);
+  assert.equal(fresh.gen, 2);
+  assert.equal(ov.absorb(fresh, 1, load([row("9", c(9))], { questions: null, merges: null })), fresh);
+  // A read that moves no cursor counts as a stall; after MAX_STALLS the overlay stops reading.
+  const stuck = load([], { questions: c(1), merges: null }, ["questions"]);
+  s = ov.absorb(s, s.gen, stuck);
+  assert.equal(s.stalls, 1);
+  s = ov.absorb(s, s.gen, stuck);
+  assert.equal(s.stalls, ov.MAX_STALLS);
+  assert.equal(ov.kindsToRead(s, ["1"]).length, 0);
+  // A cursor never moves back.
+  const back = ov.absorb({ ...s, stalls: 0 }, s.gen, load([], { questions: c(0), merges: null }, ["questions"]));
+  assert.equal(back.place.questions.after, c(1));
+  // The route refuses a cursor it can't read rather than read page one.
+  const route = fs.readFileSync(path.join(WEB, "app/api/questions/waiting/route.ts"), "utf8");
+  assert.match(route, /!parseCursor\(afterQ\)/);
+  assert.match(route, /status: 400/);
+  assert.equal(ov.requestParams({ only: "merges", merges: c(1) }), `?only=merges&after_m=${encodeURIComponent(c(1))}`);
+});
+
+test("Decisions: a later page's counts replace page one's, and a change is said, never hidden (#804 r3)", () => {
+  assert.equal(qw.countsMoved({ total: 3, mergeRequests: 1 }, { total: 3, mergeRequests: 1 }), false);
+  assert.equal(qw.countsMoved({ total: 3, mergeRequests: 1 }, { total: 2, mergeRequests: 1 }), true);
+  assert.equal(qw.countsMoved({ total: 3, mergeRequests: 1 }, { total: 3, mergeRequests: 0 }), true);
+  assert.equal(qw.countsMoved({ total: 3 }, null), false);
+  const comp = fs.readFileSync(path.join(WEB, "components/decisions/CrewQuestions.tsx"), "utf8");
+  assert.match(comp, /const waiting = extra\.waiting \?\? first/);
+  assert.match(comp, /The counts changed while you read/);
+  assert.match(comp, /couldn&apos;t be read/);
+  assert.doesNotMatch(comp, /d\.remaining\?\.\[kind\] \?\? 0/); // a missing count is never zero
+});

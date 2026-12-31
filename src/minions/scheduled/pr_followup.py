@@ -220,7 +220,9 @@ def run_pr_followup(
                     engineer_runs_store=engineer_runs_store,
                     tenant_id=manifest.tenant_id,
                 )
-                cap = manifest.flow_control.max_open_prs
+                from minions.launch.mode import effective_manifest
+
+                cap = effective_manifest(manifest, store).flow_control.max_open_prs
                 if open_prs >= cap:
                     outcomes.append(
                         PRFollowupOutcome(

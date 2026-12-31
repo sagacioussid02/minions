@@ -14,6 +14,7 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
 from minions.models.decision import Decision, DecisionStatus
 
 
@@ -28,6 +29,19 @@ class DecisionStoreLike(Protocol):
         status: DecisionStatus,
         reason: str | None = None,
     ) -> Decision: ...
+    def expire_pending(
+        self,
+        decision_id: UUID | str,
+        reason: str,
+        marks: dict[str, object] | None = None,
+        *,
+        expect_plan: dict[str, object] | None = None,
+        expect_scope: tuple[str | None, str] | None = None,
+        claim: str = "",
+    ) -> Decision | None: ...
+    def mark_pending(
+        self, decision_id: UUID | str, marks: dict[str, object]
+    ) -> Decision | None: ...
 
 
 def make_decision_store(json_path: Path) -> DecisionStoreLike:
@@ -40,6 +54,7 @@ def make_decision_store(json_path: Path) -> DecisionStoreLike:
     if backend == "json":
         from minions.approval.store import DecisionStore
 
+        guard_store_fallback("decisions", backend="json", reason="explicit_json")
         return DecisionStore(json_path)
     if has_database_url():
         from minions.approval.store_postgres import PostgresDecisionStore
@@ -47,4 +62,5 @@ def make_decision_store(json_path: Path) -> DecisionStoreLike:
         return PostgresDecisionStore()
     from minions.approval.store import DecisionStore
 
+    guard_store_fallback("decisions", backend="json", reason="no_database_url")
     return DecisionStore(json_path)

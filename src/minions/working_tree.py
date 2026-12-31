@@ -14,9 +14,13 @@ This module is the one place that decides:
   return that path. If the clone exists from a prior run, fetch + reset to
   the latest ``default_branch`` instead of re-cloning from scratch.
 
-Authentication uses :func:`minions.github.auth.get_github_token`, which
-itself falls back through ``GITHUB_TOKEN`` env → AWS Secrets Manager → ``gh
-auth token``. Public repos work without a token; private repos need one.
+Authentication: tenant manifests (``Manifest.tenant_id`` set) resolve a
+GitHub App installation token first — the same seam the tenant-aware call
+sites use explicitly — because the operator's token chain has no access to
+tenant repos. Everything else uses
+:func:`minions.github.auth.get_github_token`, which itself falls back
+through ``GITHUB_TOKEN`` env → AWS Secrets Manager → ``gh auth token``.
+Public repos work without a token; private repos need one.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ def resolve_working_tree(
     *,
     cache_dir: Path,
     token: str | None = None,
+    ref: str | None = None,
 ) -> Path:
     """Return a real local directory for ``manifest``'s working tree.
 
@@ -48,9 +53,15 @@ def resolve_working_tree(
     ``manifest.source.repo`` into ``cache_dir / manifest.name``.
 
     ``token`` is used to authenticate clones of private repos. If ``None``,
-    we resolve via :func:`minions.github.auth.get_github_token` (env var →
-    AWS Secrets Manager → ``gh auth token``). Public-repo clones still work
-    when no token is available.
+    we resolve one for the manifest (see :func:`_resolve_token_safe`):
+    tenant manifests get their GitHub App installation token, the rest get
+    the operator chain (env var → AWS Secrets Manager → ``gh auth token``).
+    Public-repo clones still work when no token is available.
+
+    ``ref`` checks out another branch (detached) after the default branch
+    is fetched: an in-place repair verifies its patches against the PR's
+    own head, never against the default branch. Only for clones, so a
+    ``source.path`` working tree is never moved off its branch.
     """
     src = manifest.source
 
@@ -73,7 +84,7 @@ def resolve_working_tree(
         )
 
     if token is None:
-        token = _resolve_token_safe()
+        token = _resolve_token_safe(manifest)
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / manifest.name
@@ -81,11 +92,27 @@ def resolve_working_tree(
     url = _clone_url(src.repo, token)
 
     if (target / ".git").is_dir():
-        _run(["git", "-C", str(target), "fetch", "--depth=1", "origin", branch])
-        _run(["git", "-C", str(target), "reset", "--hard", f"origin/{branch}"])
-        # In case the default branch changed name upstream, point HEAD at the
-        # newly-fetched ref so further `git log` calls work.
-        _run(["git", "-C", str(target), "checkout", branch], check=False)
+        # The stored origin URL embeds the token from clone time, and a
+        # tenant installation token lives ~60 minutes — without a refresh
+        # every later fetch authenticates with a dead token and 403s
+        # forever. Re-point origin at the freshly built URL first.
+        _run(["git", "-C", str(target), "remote", "set-url", "origin", url], check=False)
+        # The original single-branch clone tracks only its original branch.
+        # Explicitly fetch the requested remote ref, including after a default
+        # branch change, and reset that local branch to the fetched commit.
+        remote_ref = f"refs/remotes/origin/{branch}"
+        _run(
+            [
+                "git",
+                "-C",
+                str(target),
+                "fetch",
+                "--depth=1",
+                "origin",
+                f"+refs/heads/{branch}:{remote_ref}",
+            ]
+        )
+        _run(["git", "-C", str(target), "checkout", "--force", "-B", branch, remote_ref])
     else:
         _run(
             [
@@ -99,6 +126,13 @@ def resolve_working_tree(
                 str(target),
             ]
         )
+
+    if ref and ref != branch:
+        _run(["git", "-C", str(target), "fetch", "--depth=1", "origin", ref])
+        _run(["git", "-C", str(target), "checkout", "--detach", "--force", "FETCH_HEAD"])
+        # Files an earlier preflight wrote are untracked; drop them so the
+        # checkout is the PR head and nothing else (ignored caches stay).
+        _run(["git", "-C", str(target), "clean", "-fd"], check=False)
 
     return target
 
@@ -138,13 +172,32 @@ def _redact(arg: str) -> str:
     return arg
 
 
-def _resolve_token_safe() -> str | None:
-    """Look up a GitHub token via the standard chain; swallow failures.
+def _resolve_token_safe(manifest: Manifest) -> str | None:
+    """Look up a GitHub token for ``manifest``; swallow failures.
 
-    The orchestrator expects clones to work without a token for public repos,
-    so token-resolution failure is not fatal — we return None and let the
-    clone proceed unauthenticated.
+    Tenant manifests resolve their GitHub App installation token first —
+    the operator's own token chain (the fallback below) is not a member of
+    the tenant's installation and cannot read tenant repos, so tokenless
+    call sites (discoverer, discovery sweep, engineer preflight) used to
+    clone tenant projects unauthenticated and hit 403s. Tenant-aware call
+    sites pass the installation token explicitly; this is the same seam
+    for the ones that don't.
+
+    The orchestrator expects clones to work without a token for public
+    repos, so token-resolution failure is not fatal — we return None and
+    let the clone proceed unauthenticated.
     """
+    if manifest.tenant_id:
+        try:
+            from minions.github.app_auth import get_installation_token
+
+            return get_installation_token(manifest.tenant_id)
+        except Exception as e:  # noqa: BLE001 — fall through to the operator chain
+            logger.info(
+                "no installation token for tenant %s working-tree clones: %s",
+                manifest.tenant_id,
+                e,
+            )
     try:
         from minions.github.auth import get_github_token
 

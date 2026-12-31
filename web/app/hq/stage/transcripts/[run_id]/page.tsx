@@ -1,6 +1,5 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { HeartbeatDot } from "@/components/HeartbeatDot";
 import { listTranscriptByRun } from "@/lib/queries";
 
 export const dynamic = "force-dynamic";
@@ -39,14 +38,8 @@ export default async function TranscriptPage({
 
   return (
     <div className="relative flex min-h-screen flex-col">
-      <header className="relative flex items-center justify-between border-b border-[var(--line)] px-6 py-3">
+      <nav aria-label="Breadcrumb" className="flex items-center gap-2 border-b border-[var(--line)] px-6 py-2 text-xs">
         <div className="flex items-center gap-3">
-          <Link
-            href="/hq"
-            className="font-mono text-sm tracking-tight text-[var(--accent)]"
-          >
-            ⌬ minions
-          </Link>
           <Link
             href="/hq/stage"
             className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -57,8 +50,7 @@ export default async function TranscriptPage({
             /transcripts/{run_id.slice(0, 8)}
           </span>
         </div>
-        <HeartbeatDot />
-      </header>
+      </nav>
       <main className="relative flex-1 px-6 py-6">
         <section className="mb-6 rounded-lg border border-[var(--line)] bg-[var(--surface-1)] p-5">
           <div className="font-mono text-lg tracking-tight">

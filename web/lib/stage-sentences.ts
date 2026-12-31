@@ -1,4 +1,5 @@
 import { type ActivityEvent } from "@/lib/schemas";
+import { presentError } from "@/lib/error-presentation";
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -14,7 +15,7 @@ export function sentenceOnly(event: ActivityEvent, decisionSummary?: string | nu
       return summary ? `wrapped work on "${summary}"` : "wrapped a working session";
     case "crew_failed":
       return event.error
-        ? `hit a blocker: ${event.error}`
+        ? `hit a blocker: ${presentError(event.error).headline}`
         : summary
           ? `hit a blocker while working on "${summary}"`
           : "hit a blocker";
@@ -32,6 +33,18 @@ export function sentenceOnly(event: ActivityEvent, decisionSummary?: string | nu
       return "answered in the Leadership Room";
     case "sprint_planned":
       return summary ? `planned sprint work around "${summary}"` : "planned sprint work";
+    case "sprint_skipped": {
+      // #488: name the first dropped item and its contradiction; the
+      // bundled guess at causes is gone.
+      const dropped = Array.isArray(event.payload?.["dropped"])
+        ? (event.payload["dropped"] as unknown[]).filter(
+            (d): d is string => typeof d === "string",
+          )
+        : [];
+      if (!dropped.length) return "skipped this sprint: nothing grounded to plan";
+      const more = dropped.length > 1 ? ` (+${dropped.length - 1} more)` : "";
+      return `skipped this sprint: ${dropped[0]}${more}`;
+    }
     case "agent_spoke": {
       const p = event.payload ?? {};
       const name = String(

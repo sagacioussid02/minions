@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { sql } from "@/lib/db";
 import { PMAnswerSchema } from "@/lib/schemas";
+import { getCurrentTenant, getTenantId } from "@/lib/tenant";
+import { loadSettings } from "@/lib/settings";
+import { loadPlanProgress, progressLines } from "@/lib/plan-progress";
+
+const PROGRESS_QUESTION = /progress|on track|how (are|is) (we|it|the project)|where (are|do) we|milestone|ten[- ]sprint|the plan|what (happens|is) next|what next|next steps?/i;
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +33,9 @@ export async function POST(req: NextRequest) {
 
 async function createPmAnswer(project: string, question: string) {
   const s = sql();
+  // Every read and write below stays inside the caller's tenant: a project
+  // name alone must never reach another tenant's decisions or rituals.
+  const tid = await getTenantId();
   await s`
     CREATE TABLE IF NOT EXISTS pm_answers (
       id uuid PRIMARY KEY,
@@ -41,6 +49,7 @@ async function createPmAnswer(project: string, question: string) {
     SELECT payload->>'summary' AS summary, id::text AS id
     FROM decisions
     WHERE project = ${project}
+      AND tenant_id = ${tid}
       AND COALESCE(payload->>'summary', '') NOT LIKE '%[DRY RUN]%'
     ORDER BY created_at DESC
     LIMIT 5
@@ -54,6 +63,7 @@ async function createPmAnswer(project: string, question: string) {
         SELECT payload
         FROM agile_rituals
         WHERE project = ${project}
+          AND tenant_id = ${tid}
         ORDER BY created_at DESC
         LIMIT 3
       `) as Array<{ payload: Record<string, unknown> }>)
@@ -68,7 +78,20 @@ async function createPmAnswer(project: string, question: string) {
   ];
   const summaries = decisionRows.map((d) => d.summary).filter(Boolean).join("; ");
   const latestRitual = ritualRows[0]?.payload?.summary;
-  const answer = secretish
+  // R19: "how are we progressing against the plan, and what happens next?" is
+  // answered from the same stored records the project page shows.
+  let progressAnswer: string | null = null;
+  if (!secretish && PROGRESS_QUESTION.test(question)) {
+    try {
+      const tenant = await getCurrentTenant();
+      const loaded = await loadSettings(s, tid, project, { founder: tenant.founder });
+      progressAnswer = progressLines(await loadPlanProgress(s, tenant, project, loaded.settings.intent.sprint_goals)).join(" ");
+      citations.push("plan");
+    } catch {
+      progressAnswer = null;
+    }
+  }
+  const answer = progressAnswer ?? (secretish
     ? (
         `For ${project}, I can discuss secret names and rotation process, but not values. ` +
         "Rotation should go through Security Champion or DevSecOps: create the new value, " +
@@ -78,7 +101,7 @@ async function createPmAnswer(project: string, question: string) {
     : (
         `${project} current PM view: ${String(latestRitual ?? "no Agile ritual yet")}. ` +
         `Recent Decisions: ${summaries || "none recorded"}.`
-      );
+      ));
 
   const payload = {
     id,
@@ -91,14 +114,15 @@ async function createPmAnswer(project: string, question: string) {
   };
 
   await s`
-    INSERT INTO pm_answers (id, project, created_at, payload)
-    VALUES (${id}::uuid, ${project}, NOW(), ${JSON.stringify(payload)}::jsonb)
+    INSERT INTO pm_answers (id, project, created_at, payload, tenant_id)
+    VALUES (${id}::uuid, ${project}, NOW(), ${JSON.stringify(payload)}::jsonb, ${tid})
   `;
   await s`
-    INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload)
+    INSERT INTO activity_log (ts, event, project, decision_id, crew, run_id, error, payload, tenant_id)
     VALUES (
       NOW(), 'pm_answered', ${project}, ${id}, 'pm_spokesperson',
-      ${`pm-${project}-${id}`}, NULL, ${JSON.stringify({ agents: ["product_manager"] })}::jsonb
+      ${`pm-${project}-${id}`}, NULL, ${JSON.stringify({ agents: ["product_manager"] })}::jsonb,
+      ${tid}
     )
   `;
   return payload;

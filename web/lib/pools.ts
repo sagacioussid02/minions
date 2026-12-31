@@ -48,7 +48,11 @@ export interface PoolCapacity {
 
 /** Bucket already-fetched agents by pool — always returns all 4 pools. */
 export function computePoolCapacity(
-  agents: Array<{ role: string; status: "running" | "blocked" | "reviewing" | "assigned" | "available" }>,
+  agents: Array<{
+    role: string;
+    seats: number;
+    status: "running" | "blocked" | "reviewing" | "assigned" | "available";
+  }>,
 ): PoolCapacity[] {
   const counts = new Map<Pool, PoolCapacity>(
     POOL_NAMES.map((pool) => [
@@ -60,7 +64,7 @@ export function computePoolCapacity(
     const pool = poolForRole(agent.role);
     if (!pool) continue;
     const bucket = counts.get(pool)!;
-    bucket[agent.status] += 1;
+    bucket[agent.status] += agent.seats;
   }
   return POOL_NAMES.map((pool) => counts.get(pool)!);
 }

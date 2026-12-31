@@ -34,6 +34,9 @@ export type AgentChatThread = z.infer<typeof AgentChatThreadSchema>;
 export const ChatPostBodySchema = z.object({
   thread_id: z.string().uuid().optional(),
   message: z.string().trim().min(1).max(4000),
+  // Optional caller-supplied context (e.g. the Sprint page's Talk button,
+  // #294): appended to the system prompt for this turn only, never stored.
+  context_note: z.string().trim().min(1).max(2000).optional(),
 });
 export type ChatPostBody = z.infer<typeof ChatPostBodySchema>;
 

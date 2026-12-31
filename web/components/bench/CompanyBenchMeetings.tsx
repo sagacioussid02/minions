@@ -10,6 +10,7 @@ import type {
 } from "@/lib/schemas";
 import { agentSeedFor, prettyRole } from "@/lib/roles";
 import { Avatar } from "@/components/Avatar";
+import { LocalTime } from "@/components/time/LocalTime";
 import { AgentLabel } from "@/components/AgentLabel";
 import { AgentChatPanel } from "@/components/agent-chat/AgentChatPanel";
 import { RoundTable } from "@/components/meetings/RoundTable";
@@ -28,16 +29,19 @@ import { Meeting3DClient } from "@/components/meetings/Meeting3DClient";
 export function CompanyBenchMeetings({
   agents,
   meetings,
+  next = [],
 }: {
   agents: AgentState[];
   meetings: MeetingSummary[];
+  /** What is scheduled next, so an old last meeting reads as a cadence, not an outage. */
+  next?: Array<{ label: string; when: string }>;
 }) {
   const [chatTarget, setChatTarget] = useState<AgentState | null>(null);
 
   return (
     <section className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(260px,340px)_1fr]">
       <RosterPanel agents={agents} onChat={setChatTarget} />
-      <MeetingsPanel meetings={meetings} />
+      <MeetingsPanel meetings={meetings} next={next} />
       {chatTarget && (
         <AgentChatPanel agent={chatTarget} onClose={() => setChatTarget(null)} />
       )}
@@ -198,7 +202,13 @@ function RosterRow({
 
 /* --------------------------------------------------------------- meetings */
 
-function MeetingsPanel({ meetings }: { meetings: MeetingSummary[] }) {
+function MeetingsPanel({
+  meetings,
+  next,
+}: {
+  meetings: MeetingSummary[];
+  next: Array<{ label: string; when: string }>;
+}) {
   const [selected, setSelected] = useState<string | null>(null);
 
   if (selected) {
@@ -219,6 +229,11 @@ function MeetingsPanel({ meetings }: { meetings: MeetingSummary[] }) {
           last 7 days · {meetings.length}
         </span>
       </header>
+      {next.length > 0 && (
+        <p data-next-meetings className="border-b border-[var(--line)] px-4 py-2 text-xs text-[var(--text-muted)]">
+          Next: {next.map((n) => `${n.label} ${n.when}`).join(" · ")}
+        </p>
+      )}
       {ordered.length === 0 ? (
         <p className="p-6 text-center text-xs text-[var(--text-muted)]">
           No meetings in the last 7 days.
@@ -279,7 +294,7 @@ function MeetingRow({
           </p>
           {/* Meeting metadata: start, duration, attendees, turns. */}
           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
-            <span>started · {fmtDateTime(meeting.started_at)}</span>
+            <span>started · <LocalTime iso={meeting.started_at} variant="datetime" /></span>
             <span>
               {live ? "running" : "total"} ·{" "}
               {fmtDuration(meeting.started_at, meeting.last_event_at)}
@@ -298,10 +313,7 @@ function MeetingRow({
   );
 }
 
-function fmtDateTime(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
-}
+
 
 function fmtDuration(startIso: string, endIso: string): string {
   const ms = new Date(endIso).getTime() - new Date(startIso).getTime();

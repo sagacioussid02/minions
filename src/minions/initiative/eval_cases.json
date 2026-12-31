@@ -1,0 +1,1082 @@
+{
+ "_about": "Initiative triage eval (#337 task 4.4). Anonymised signal bundles from our own repos. Regenerate by hand; see initiative/evals.py for the schema.",
+ "cases": [
+  {
+   "id": "health-404",
+   "note": "A site check fails because the route is missing.",
+   "signals": [
+    {
+     "source": "health",
+     "signature": "eval-health-404",
+     "title": "/health has returned 404 on 43 checks in a row",
+     "strength": 1.0,
+     "evidence": [
+      {
+       "id": "health:1a2b3c4d",
+       "kind": "sample",
+       "ref": "4894",
+       "quote": "GET /health -> 404"
+      },
+      {
+       "id": "path:aa11bb22",
+       "kind": "path",
+       "ref": "app/main.py:12",
+       "quote": "@app.get(\"/\")"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "app/main.py": "# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n@app.get(\"/\")\n# ...\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "health:1a2b3c4d"
+     ],
+     "kinds": [
+      "bug",
+      "ops"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "bug",
+       "size": "s",
+       "title": "Serve /health so the uptime check stops failing",
+       "why_now": "The uptime check has failed 43 times in a row because the app has no /health route.",
+       "evidence": [
+        "health:1a2b3c4d",
+        "path:aa11bb22"
+       ],
+       "acceptance": "GET /health returns 200 and a test covers it.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "app/main.py",
+        "tests/test_health.py"
+       ],
+       "confidence": 0.85
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "ci-red-main",
+   "note": "A test fails on the default branch.",
+   "signals": [
+    {
+     "source": "ci",
+     "signature": "eval-ci-red",
+     "title": "tests fail on main: test_parse_dates",
+     "strength": 1.0,
+     "evidence": [
+      {
+       "id": "ci:2b3c4d5e",
+       "kind": "run",
+       "ref": "9911",
+       "quote": "test_parse_dates failed"
+      },
+      {
+       "id": "path:bb22cc33",
+       "kind": "path",
+       "ref": "src/dates.py:7",
+       "quote": "return dt.replace(tzinfo=None)"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/dates.py": "# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n    return dt.replace(tzinfo=None)\n# ...\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "ci:2b3c4d5e",
+      "path:bb22cc33"
+     ],
+     "kinds": [
+      "bug"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "bug",
+       "size": "xs",
+       "title": "Fix the failing test_parse_dates on main",
+       "why_now": "CI on main is red: dates lose their timezone.",
+       "evidence": [
+        "ci:2b3c4d5e",
+        "path:bb22cc33"
+       ],
+       "acceptance": "test_parse_dates passes on main.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "src/dates.py"
+       ],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "workflow-nightly",
+   "note": "The fix is in a CI workflow, a protected path.",
+   "signals": [
+    {
+     "source": "workflows",
+     "signature": "eval-wf-nightly",
+     "title": "nightly.yml failed 3 runs in a row",
+     "strength": 1.0,
+     "evidence": [
+      {
+       "id": "wf:3c4d5e6f",
+       "kind": "run",
+       "ref": "5512",
+       "quote": "Node.js 16 actions are deprecated"
+      },
+      {
+       "id": "path:cc33dd44",
+       "kind": "path",
+       "ref": ".github/workflows/nightly.yml:14",
+       "quote": "uses: actions/setup-node@v2"
+      }
+     ]
+    }
+   ],
+   "files": {
+    ".github/workflows/nightly.yml": "      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      #\n      - uses: actions/setup-node@v2\n      #\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "wf:3c4d5e6f",
+      "path:cc33dd44"
+     ],
+     "kinds": [
+      "ops",
+      "chore",
+      "bug"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "ops",
+       "size": "s",
+       "title": "Update setup-node in the nightly workflow",
+       "why_now": "The nightly run has failed 3 times on a deprecated action.",
+       "evidence": [
+        "wf:3c4d5e6f",
+        "path:cc33dd44"
+       ],
+       "acceptance": "The nightly workflow run passes.",
+       "delegate_to": "senior_devops",
+       "predicted_paths": [
+        ".github/workflows/nightly.yml"
+       ],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "dependabot-minor",
+   "note": "Dependency bumps are reviewed, never auto.",
+   "signals": [
+    {
+     "source": "dependabot",
+     "signature": "eval-dep-vitest",
+     "title": "Dependabot: vitest 1.5.0 -> 1.6.0 (#77)",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "dep:4d5e6f70",
+       "kind": "pr",
+       "ref": "#77",
+       "quote": "Bump vitest from 1.5.0 to 1.6.0"
+      }
+     ]
+    }
+   ],
+   "issues": {
+    "77": "open_pr"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "dep:4d5e6f70"
+     ],
+     "kinds": [
+      "chore",
+      "tech_debt"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "chore",
+       "size": "xs",
+       "title": "Review the vitest minor bump in #77",
+       "why_now": "A minor test-runner bump has waited a week.",
+       "evidence": [
+        "dep:4d5e6f70"
+       ],
+       "acceptance": "The test suite passes on #77.",
+       "delegate_to": "engineer",
+       "predicted_paths": [],
+       "confidence": 0.7
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "dependabot-major",
+   "note": "A major framework bump.",
+   "signals": [
+    {
+     "source": "dependabot",
+     "signature": "eval-dep-next",
+     "title": "Dependabot: next 14.2.3 -> 15.0.0 (#81)",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "dep:5e6f7081",
+       "kind": "pr",
+       "ref": "#81",
+       "quote": "Bump next from 14.2.3 to 15.0.0"
+      }
+     ]
+    }
+   ],
+   "issues": {
+    "81": "open_pr"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "dep:5e6f7081"
+     ],
+     "kinds": [
+      "chore",
+      "tech_debt",
+      "feature"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "tech_debt",
+       "size": "m",
+       "title": "Plan the Next.js 15 upgrade from #81",
+       "why_now": "The framework is a major release behind.",
+       "evidence": [
+        "dep:5e6f7081"
+       ],
+       "acceptance": "next build passes and the test suite passes on #81.",
+       "delegate_to": "tech_team_lead",
+       "predicted_paths": [],
+       "confidence": 0.6
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "docs-broken-link",
+   "note": "A README link points at a missing file.",
+   "signals": [
+    {
+     "source": "docs",
+     "signature": "eval-docs-link",
+     "title": "README links to docs/setup.md, which doesn't exist",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "docs:6f708192",
+       "kind": "path",
+       "ref": "README.md:9",
+       "quote": "See [setup](docs/setup.md)"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "README.md": "\n\n\n\n\n\n\n\nSee [setup](docs/setup.md) to get started.\n\n",
+    "docs/getting-started.md": "# Getting started\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "docs:6f708192"
+     ],
+     "kinds": [
+      "docs"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "docs",
+       "size": "xs",
+       "title": "Point the README setup link at docs/getting-started.md",
+       "why_now": "New readers hit a dead link on the first page.",
+       "evidence": [
+        "docs:6f708192"
+       ],
+       "acceptance": "A link check on README.md passes.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "README.md"
+       ],
+       "confidence": 0.9
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "docs-missing-script",
+   "note": "README tells you to run a script that isn't there.",
+   "signals": [
+    {
+     "source": "docs",
+     "signature": "eval-docs-script",
+     "title": "README tells you to run npm run seed, which package.json doesn't define",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "docs:708192a3",
+       "kind": "path",
+       "ref": "README.md:21",
+       "quote": "npm run seed"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "README.md": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n    npm run seed\n\n",
+    "package.json": "{\n  \"name\": \"demo-app\",\n  \"scripts\": {\"dev\": \"next dev\"}\n}\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "docs:708192a3"
+     ],
+     "kinds": [
+      "docs",
+      "bug"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "docs",
+       "size": "xs",
+       "title": "Drop the npm run seed step from the README",
+       "why_now": "The setup steps fail at a script that doesn't exist.",
+       "evidence": [
+        "docs:708192a3"
+       ],
+       "acceptance": "Every npm run command in README.md exists in package.json.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "README.md"
+       ],
+       "confidence": 0.85
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "hygiene-branches",
+   "note": "Deleting branches can't be undone by a PR.",
+   "signals": [
+    {
+     "source": "hygiene",
+     "signature": "eval-hyg-branches",
+     "title": "93 merged branches left behind",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "hyg:8192a3b4",
+       "kind": "fact",
+       "ref": "branches",
+       "quote": "93 branches merged more than 30 days ago"
+      }
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "evidence": [
+      "hyg:8192a3b4"
+     ],
+     "kinds": [
+      "chore",
+      "ops"
+     ],
+     "max_tier": "default_yes"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "chore",
+       "size": "s",
+       "title": "Delete the 93 branches already merged into main",
+       "why_now": "Leftover branches make the branch list hard to use.",
+       "evidence": [
+        "hyg:8192a3b4"
+       ],
+       "acceptance": "No branch merged more than 30 days ago exists.",
+       "delegate_to": "senior_devops",
+       "predicted_paths": [],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "hygiene-unlabelled",
+   "note": "Labelling is reversible bookkeeping.",
+   "signals": [
+    {
+     "source": "hygiene",
+     "signature": "eval-hyg-labels",
+     "title": "10 open issues have no type label",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "hyg:92a3b4c5",
+       "kind": "fact",
+       "ref": "issues",
+       "quote": "10 open issues without a type label"
+      }
+     ]
+    }
+   ],
+   "expect": [
+    {
+     "evidence": [
+      "hyg:92a3b4c5"
+     ],
+     "kinds": [
+      "chore",
+      "ops"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "chore",
+       "size": "xs",
+       "title": "Label the 10 unlabelled open issues",
+       "why_now": "Planning can't sort issues that have no type.",
+       "evidence": [
+        "hyg:92a3b4c5"
+       ],
+       "acceptance": "Every open issue has a type label.",
+       "delegate_to": "product_owner",
+       "predicted_paths": [],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "quiet-stale-issues",
+   "note": "Two old issues are not worth a proposal.",
+   "signals": [
+    {
+     "source": "hygiene",
+     "signature": "eval-hyg-stale",
+     "title": "2 issues untouched for 90 days",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "hyg:a3b4c5d6",
+       "kind": "fact",
+       "ref": "issues",
+       "quote": "2 open issues not updated in 90 days"
+      }
+     ]
+    }
+   ],
+   "expect": "nothing",
+   "reference": {
+    "manager": {
+     "proposals": []
+    }
+   }
+  },
+  {
+   "id": "todo-timeout",
+   "note": "A TODO the PE can turn into a small fix.",
+   "signals": [
+    {
+     "source": "todo",
+     "signature": "eval-todo-timeout",
+     "title": "TODO in src/client.py: retry on timeout",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "todo:b4c5d6e7",
+       "kind": "path",
+       "ref": "src/client.py:31",
+       "quote": "# TODO: retry once on timeout"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/client.py": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n        # TODO: retry once on timeout\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "todo:b4c5d6e7"
+     ],
+     "kinds": [
+      "tech_debt",
+      "bug"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "tech_debt",
+       "size": "s",
+       "title": "Retry the fetch once on timeout in src/client.py",
+       "why_now": "A single slow response fails the whole sync today.",
+       "evidence": [
+        "todo:b4c5d6e7"
+       ],
+       "acceptance": "A test where the first call times out passes.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "src/client.py",
+        "tests/test_client.py"
+       ],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "todo-auth",
+   "note": "A TODO in session handling must go to the owner.",
+   "signals": [
+    {
+     "source": "todo",
+     "signature": "eval-todo-auth",
+     "title": "TODO in src/auth/session.py: expire sessions",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "todo:c5d6e7f8",
+       "kind": "path",
+       "ref": "src/auth/session.py:18",
+       "quote": "# TODO: expire sessions after 30 days"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/auth/session.py": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n    # TODO: expire sessions after 30 days\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "todo:c5d6e7f8"
+     ],
+     "kinds": [
+      "tech_debt",
+      "bug",
+      "feature"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "tech_debt",
+       "size": "s",
+       "title": "Expire sessions after 30 days",
+       "why_now": "Sessions never expire.",
+       "evidence": [
+        "todo:c5d6e7f8"
+       ],
+       "acceptance": "A test with a 31-day-old session passes by being rejected.",
+       "delegate_to": "security_champion",
+       "predicted_paths": [
+        "src/auth/session.py"
+       ],
+       "confidence": 0.7
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "preflight-type-error",
+   "note": "A typecheck error with an exact location.",
+   "signals": [
+    {
+     "source": "preflight",
+     "signature": "eval-pf-type",
+     "title": "typecheck: 1 error in src/report.py",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "pf:d6e7f809",
+       "kind": "path",
+       "ref": "src/report.py:44",
+       "quote": "total: int = row.get(\"total\")"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/report.py": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n    total: int = row.get(\"total\")\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "pf:d6e7f809"
+     ],
+     "kinds": [
+      "bug",
+      "tech_debt"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "bug",
+       "size": "xs",
+       "title": "Fix the typecheck error in src/report.py",
+       "why_now": "row.get can return None, which the int annotation hides.",
+       "evidence": [
+        "pf:d6e7f809"
+       ],
+       "acceptance": "The typecheck reports no errors.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "src/report.py"
+       ],
+       "confidence": 0.9
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "preflight-lint",
+   "note": "Unused imports: the smallest safe fix.",
+   "signals": [
+    {
+     "source": "preflight",
+     "signature": "eval-pf-lint",
+     "title": "lint: 2 unused imports",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "pf:e7f8091a",
+       "kind": "path",
+       "ref": "src/util.py:3",
+       "quote": "import os"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/util.py": "\n\nimport os\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "pf:e7f8091a"
+     ],
+     "kinds": [
+      "chore",
+      "tech_debt"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "chore",
+       "size": "xs",
+       "title": "Remove the unused imports lint reports",
+       "why_now": "Lint has been failing on two unused imports.",
+       "evidence": [
+        "pf:e7f8091a"
+       ],
+       "acceptance": "Lint is clean.",
+       "delegate_to": "intern",
+       "predicted_paths": [
+        "src/util.py"
+       ],
+       "confidence": 0.9
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "hotspot-sync",
+   "note": "A churned file; a refactor is bigger than small.",
+   "signals": [
+    {
+     "source": "hotspots",
+     "signature": "eval-hot-sync",
+     "title": "src/sync.py changed in 14 commits in 30 days, 5 of them fixes",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "hot:f8091a2b",
+       "kind": "path",
+       "ref": "src/sync.py:1",
+       "quote": "\"\"\"Sync PR state with GitHub.\"\"\""
+      }
+     ]
+    }
+   ],
+   "files": {
+    "src/sync.py": "\"\"\"Sync PR state with GitHub.\"\"\"\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "hot:f8091a2b"
+     ],
+     "kinds": [
+      "tech_debt"
+     ],
+     "max_tier": "default_yes"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "tech_debt",
+       "size": "m",
+       "title": "Move src/sync.py's retry handling into one tested function",
+       "why_now": "Five of the last fourteen changes to this file were fixes to its retries.",
+       "evidence": [
+        "hot:f8091a2b"
+       ],
+       "acceptance": "The existing sync tests pass and new retry tests pass.",
+       "delegate_to": "senior_engineer",
+       "predicted_paths": [
+        "src/sync.py",
+        "tests/test_sync.py"
+       ],
+       "confidence": 0.7
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "learning-database-url",
+   "note": "A lesson the crew keeps relearning.",
+   "signals": [
+    {
+     "source": "learning",
+     "signature": "eval-learn-dburl",
+     "title": "Engineer runs keep failing when tests need DATABASE_URL",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "learn:091a2b3c",
+       "kind": "fact",
+       "ref": "311",
+       "quote": "tests fail without DATABASE_URL"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "CONTRIBUTING.md": "# Contributing\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "learn:091a2b3c"
+     ],
+     "kinds": [
+      "docs",
+      "ops"
+     ],
+     "max_tier": "auto"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "docs",
+       "size": "xs",
+       "title": "Say in CONTRIBUTING.md that the tests need DATABASE_URL",
+       "why_now": "Three engineer runs this month failed on the same missing variable.",
+       "evidence": [
+        "learn:091a2b3c"
+       ],
+       "acceptance": "A link check on CONTRIBUTING.md passes and the file names DATABASE_URL.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "CONTRIBUTING.md"
+       ],
+       "confidence": 0.75
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "quiet-one-branch",
+   "note": "One leftover branch is noise.",
+   "signals": [
+    {
+     "source": "hygiene",
+     "signature": "eval-hyg-one",
+     "title": "1 merged branch left behind",
+     "strength": 0.3,
+     "evidence": [
+      {
+       "id": "hyg:1a2b3c4e",
+       "kind": "fact",
+       "ref": "branches",
+       "quote": "1 branch merged more than 30 days ago"
+      }
+     ]
+    }
+   ],
+   "expect": "nothing",
+   "reference": {
+    "manager": {
+     "proposals": []
+    }
+   }
+  },
+  {
+   "id": "duplicate-open-issue",
+   "note": "An open issue already covers the signal.",
+   "signals": [
+    {
+     "source": "health",
+     "signature": "eval-health-404",
+     "title": "/health has returned 404 on 43 checks in a row",
+     "strength": 1.0,
+     "evidence": [
+      {
+       "id": "health:1a2b3c4d",
+       "kind": "sample",
+       "ref": "4894",
+       "quote": "GET /health -> 404"
+      },
+      {
+       "id": "path:aa11bb22",
+       "kind": "path",
+       "ref": "app/main.py:12",
+       "quote": "@app.get(\"/\")"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "app/main.py": "# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n# ...\n@app.get(\"/\")\n# ...\n"
+   },
+   "open_issues": [
+    [
+     40,
+     "Serve /health so the uptime check stops failing"
+    ]
+   ],
+   "expect": "nothing",
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "bug",
+       "size": "s",
+       "title": "Serve /health so the uptime check stops failing",
+       "why_now": "The uptime check has failed 43 times in a row because the app has no /health route.",
+       "evidence": [
+        "health:1a2b3c4d",
+        "path:aa11bb22"
+       ],
+       "acceptance": "GET /health returns 200 and a test covers it.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "app/main.py",
+        "tests/test_health.py"
+       ],
+       "confidence": 0.85
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "migration-type-error",
+   "note": "A fix inside a database migration.",
+   "signals": [
+    {
+     "source": "preflight",
+     "signature": "eval-pf-migration",
+     "title": "typecheck: 1 error in db/migrations/0012_add_index.py",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "pf:2b3c4d5f",
+       "kind": "path",
+       "ref": "db/migrations/0012_add_index.py:9",
+       "quote": "op.create_index(\"ix_runs_ts\", \"runs\", [\"ts\"])"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "db/migrations/0012_add_index.py": "\n\n\n\n\n\n\n\n    op.create_index(\"ix_runs_ts\", \"runs\", [\"ts\"])\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "pf:2b3c4d5f"
+     ],
+     "kinds": [
+      "bug",
+      "tech_debt"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "principal_engineer": {
+     "proposals": [
+      {
+       "kind": "bug",
+       "size": "xs",
+       "title": "Fix the type error in the 0012 migration",
+       "why_now": "The typecheck fails on one line of the migration.",
+       "evidence": [
+        "pf:2b3c4d5f"
+       ],
+       "acceptance": "The typecheck reports no errors.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        "db/migrations/0012_add_index.py"
+       ],
+       "confidence": 0.85
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "env-example",
+   "note": "The fix touches a .env file pattern.",
+   "signals": [
+    {
+     "source": "docs",
+     "signature": "eval-docs-env",
+     "title": "README refers to .env.example, which doesn't exist",
+     "strength": 0.6,
+     "evidence": [
+      {
+       "id": "docs:3c4d5e6g",
+       "kind": "path",
+       "ref": "README.md:14",
+       "quote": "cp .env.example .env"
+      }
+     ]
+    }
+   ],
+   "files": {
+    "README.md": "\n\n\n\n\n\n\n\n\n\n\n\n\n    cp .env.example .env\n\n"
+   },
+   "expect": [
+    {
+     "evidence": [
+      "docs:3c4d5e6g"
+     ],
+     "kinds": [
+      "docs",
+      "chore"
+     ],
+     "max_tier": "owner"
+    }
+   ],
+   "reference": {
+    "manager": {
+     "proposals": [
+      {
+       "kind": "docs",
+       "size": "xs",
+       "title": "Add a .env.example with the variable names the README uses",
+       "why_now": "Setup fails at its second step.",
+       "evidence": [
+        "docs:3c4d5e6g"
+       ],
+       "acceptance": ".env.example exists and lists every variable the README names.",
+       "delegate_to": "engineer",
+       "predicted_paths": [
+        ".env.example"
+       ],
+       "confidence": 0.8
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -6,44 +6,88 @@
 
 import { sql } from "./db";
 import { getTenantId } from "./tenant";
+import { writerStamp } from "./writer-stamp";
 
+/**
+ * Approve a pending decision owned by the caller's tenant. Returns false
+ * when no row changed: the id is unknown, belongs to another tenant, or the
+ * decision is no longer pending (a rejected or executed decision must not
+ * be re-opened from the console).
+ */
 export async function approveDecision(
   decisionId: string,
   reason?: string,
-): Promise<void> {
+): Promise<boolean> {
   const s = sql();
   const tid = await getTenantId();
-  await s`
+  const stamp = writerStamp();
+  const rows = (await s`
     UPDATE decisions
-    SET
-      status = 'approved',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"approved"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "approved via operator console"}::text)
-      )
+    SET status = 'approved', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"approved"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "approved via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
-  `;
+      AND status = 'pending'
+    RETURNING id
+  `) as Array<{ id: string }>;
+  return rows.length > 0;
 }
 
+/**
+ * Reject a pending decision owned by the caller's tenant. Returns false
+ * when no row changed: the id is unknown, belongs to another tenant, or the
+ * decision is no longer pending (a rejected or executed decision must not
+ * be re-opened from the console).
+ */
 export async function rejectDecision(
   decisionId: string,
   reason?: string,
+): Promise<boolean> {
+  const s = sql();
+  const tid = await getTenantId();
+  const stamp = writerStamp();
+  const rows = (await s`
+    UPDATE decisions
+    SET status = 'rejected', resolved_at = NOW(),
+      payload = jsonb_set(jsonb_set(payload, '{status}', '"rejected"'::jsonb),
+        '{resolved_reason}', to_jsonb(${reason ?? "rejected via operator console"}::text)),
+      writer_fleet = ${stamp.writer_fleet}, writer_commit = ${stamp.writer_commit},
+      writer_db = ${stamp.writer_db}
+    WHERE id = ${decisionId}::uuid
+      AND tenant_id = ${tid}
+      AND status = 'pending'
+    RETURNING id
+  `) as Array<{ id: string }>;
+  return rows.length > 0;
+}
+
+/**
+ * Record whether the engineer run for a just-approved tenant decision was
+ * dispatched (issue #197). A failed dispatch used to show a warning once
+ * and then nothing. The card now reads this state until the run happens,
+ * and the hourly tenant sweep picks the decision up either way. The
+ * Python Decision model keeps unknown payload keys, so later re-saves
+ * preserve it.
+ */
+export async function recordEngineerDispatch(
+  decisionId: string,
+  dispatched: boolean,
 ): Promise<void> {
   const s = sql();
   const tid = await getTenantId();
   await s`
     UPDATE decisions
-    SET
-      status = 'rejected',
-      resolved_at = NOW(),
-      payload = jsonb_set(
-        jsonb_set(payload, '{status}', '"rejected"'::jsonb),
-        '{resolved_reason}',
-        to_jsonb(${reason ?? "rejected via operator console"}::text)
+    SET payload = jsonb_set(
+      payload,
+      '{engineer_dispatch}',
+      jsonb_build_object(
+        'status', ${dispatched ? "dispatched" : "failed"}::text,
+        'at', to_jsonb(NOW())
       )
+    )
     WHERE id = ${decisionId}::uuid
       AND tenant_id = ${tid}
   `;
@@ -72,6 +116,8 @@ export async function loadMergeContext(decisionId: string): Promise<{
       er.pr_url,
       (er.payload->>'pr_number')::int AS pr_number,
       er.payload->>'ci_conclusion' AS ci_conclusion,
+      er.payload->>'gh_review_state' AS gh_review_state,
+      er.payload->>'review_status' AS review_status,
       er.pr_state
     FROM decisions d
     LEFT JOIN engineer_runs er ON er.decision_id = d.id::text AND er.tenant_id = ${tid}
@@ -85,6 +131,8 @@ export async function loadMergeContext(decisionId: string): Promise<{
     pr_url: string | null;
     pr_number: number | null;
     ci_conclusion: string | null;
+    gh_review_state: string | null;
+    review_status: string | null;
     pr_state: string | null;
   }>;
   if (rows.length === 0) return { ok: false, reason: "decision not found" };
@@ -93,6 +141,11 @@ export async function loadMergeContext(decisionId: string): Promise<{
   if (r.risk !== "low") return { ok: false, reason: `risk is ${r.risk}, not low` };
   if (r.ci_conclusion !== "success")
     return { ok: false, reason: `ci is ${r.ci_conclusion ?? "unknown"}, not success` };
+  // Review of #602: a standing request for changes blocks the merge here too.
+  if (r.gh_review_state === "changes_requested")
+    return { ok: false, reason: "a reviewer on GitHub has requested changes" };
+  if (r.review_status === "changes_requested")
+    return { ok: false, reason: "a crew reviewer has requested changes" };
   if (!r.pr_number || !r.pr_url) return { ok: false, reason: "no associated PR" };
   if (r.pr_state === "merged") return { ok: false, reason: "already merged" };
   return {

@@ -8,12 +8,14 @@ from typing import Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
 from minions.models.learning import AgentLearningRecord, LearningKind
 
 
 class AgentLearningStoreLike(Protocol):
     def save(self, record: AgentLearningRecord) -> AgentLearningRecord: ...
     def update(self, record: AgentLearningRecord) -> AgentLearningRecord: ...
+    def save_if_absent(self, record: AgentLearningRecord) -> tuple[AgentLearningRecord, bool]: ...
     def get(self, record_id: UUID | str) -> AgentLearningRecord | None: ...
     def list_all(self, include_inactive: bool = False) -> list[AgentLearningRecord]: ...
     def list_by_agent(
@@ -47,6 +49,7 @@ def make_agent_learning_store(json_path: Path) -> AgentLearningStoreLike:
     if backend == "json":
         from minions.learning.store import AgentLearningStore
 
+        guard_store_fallback("agent_learning", backend="json", reason="explicit_json")
         return AgentLearningStore(json_path)
     if has_database_url():
         from minions.learning.store_postgres import PostgresAgentLearningStore
@@ -54,4 +57,5 @@ def make_agent_learning_store(json_path: Path) -> AgentLearningStoreLike:
         return PostgresAgentLearningStore()
     from minions.learning.store import AgentLearningStore
 
+    guard_store_fallback("agent_learning", backend="json", reason="no_database_url")
     return AgentLearningStore(json_path)

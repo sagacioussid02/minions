@@ -66,6 +66,7 @@ async function postChat(args: {
   agentId: string;
   threadId: string | null;
   message: string;
+  contextNote?: string;
 }): Promise<ChatPostResponse> {
   const r = await fetch(`/api/agents/${encodeURIComponent(args.agentId)}/chat`, {
     method: "POST",
@@ -73,6 +74,7 @@ async function postChat(args: {
     body: JSON.stringify({
       thread_id: args.threadId ?? undefined,
       message: args.message,
+      context_note: args.contextNote,
     }),
   });
   if (!r.ok) {
@@ -85,16 +87,23 @@ async function postChat(args: {
 export function AgentChatPanel({
   agent,
   onClose,
+  sprintContext,
 }: {
   agent: AgentState;
   onClose: () => void;
+  /**
+   * Context note from the Sprint page's Talk button (#294). When present the
+   * panel starts on a fresh thread and the note rides with its first
+   * message, so the agent's first answer already knows its sprint cards.
+   */
+  sprintContext?: string;
 }) {
   const qc = useQueryClient();
   // Explicit user selection (clicking a thread from history). When null, the
   // active thread falls back to the most-recent thread on file, unless
   // `wantsNewThread` is true (operator clicked "new thread").
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [wantsNewThread, setWantsNewThread] = useState(false);
+  const [wantsNewThread, setWantsNewThread] = useState(Boolean(sprintContext));
   const [draft, setDraft] = useState("");
   const [showThreadList, setShowThreadList] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -199,6 +208,9 @@ export function AgentChatPanel({
       agentId: agent.id,
       threadId: activeThreadId,
       message: trimmed,
+      // The sprint context belongs to a fresh thread only — an existing
+      // thread already has its own history (#294).
+      contextNote: activeThreadId === null ? sprintContext : undefined,
     });
     setDraft("");
   }

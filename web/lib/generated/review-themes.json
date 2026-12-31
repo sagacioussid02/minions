@@ -1,0 +1,43 @@
+{
+  "window": 5,
+  "min_prs": 2,
+  "max_lines": 4,
+  "themes": [
+    {
+      "theme": "tests",
+      "line": "Add tests for the behaviour you change, including the edge cases."
+    },
+    {
+      "theme": "error_handling",
+      "line": "Handle the failure paths: errors, empty input and timeouts."
+    },
+    {
+      "theme": "scope",
+      "line": "Keep the PR to the planned task; leave unrelated changes out."
+    },
+    {
+      "theme": "naming",
+      "line": "Name things for what they do; follow the codebase's names."
+    },
+    {
+      "theme": "duplication",
+      "line": "Reuse what the codebase already has instead of copying it."
+    },
+    {
+      "theme": "types",
+      "line": "Type what you add, and keep the type checker clean."
+    },
+    {
+      "theme": "docs",
+      "line": "Update the docs and comments that your change makes wrong."
+    },
+    {
+      "theme": "security",
+      "line": "Validate input and keep secrets and permissions tight."
+    }
+  ],
+  "_generated": {
+    "generator": "minions.learning.reviews.document",
+    "commit": "9215f9cfed8b0a21858dc6a41e874e63fa4bb2d4"
+  }
+}

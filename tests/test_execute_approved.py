@@ -98,6 +98,32 @@ def test_skips_dry_run_decisions(tmp_path: Path) -> None:
     assert "dry-run" in (report.outcomes[0].reason or "")
 
 
+def test_leaves_platform_incident_fixes_to_the_worker(tmp_path: Path) -> None:
+    from minions.incidents.diagnosis import PLATFORM_PROJECT
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    store.save(_decision(PLATFORM_PROJECT))
+    calls: list[str] = []
+
+    def runner(decision: Decision, *_a: Any, **_k: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(decision_id=str(decision.id), pr_url="x", dry_run=False)
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+    )
+
+    assert calls == []
+    assert [o.status for o in report.outcomes] == ["skipped"]  # not "error"
+    assert "incident fix" in (report.outcomes[0].reason or "")
+
+
 def test_skips_decisions_that_already_have_engineer_run(tmp_path: Path) -> None:
     store = DecisionStore(tmp_path / "decisions.json")
     runs = EngineerRunStore(tmp_path / "engineer_runs.json")
@@ -576,3 +602,556 @@ def test_fresh_pr_decision_has_no_in_place_fields(tmp_path: Path) -> None:
     assert captured.get("target_branch") is None
     assert captured.get("existing_pr_number") is None
     assert captured.get("retry_attempt") == 0
+
+
+def test_a_claim_check_stop_is_kept_so_the_next_sweep_does_not_pay_again(
+    tmp_path: Path,
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    calls: list[str] = []
+
+    def false_claims(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="claim check failed twice; no PR opened: README describes CI",
+            claim_violations=["`README.md` describes CI as running, but …"],
+            dry_run=False,
+        )
+
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": runs,
+        "open_github_client": _fake_github_client,
+        "dry_run": False,
+        "runner": false_claims,
+    }
+    first = run_execute_approved(**kwargs)
+    assert first.skipped == 1
+    kept = runs.get(str(d.id))
+    assert kept is not None and kept.skipped and "claim check" in (kept.skip_reason or "")
+    second = run_execute_approved(**kwargs)
+    assert "already" in (second.outcomes[0].reason or "")
+    assert len(calls) == 1
+
+
+# ---- #410: an approved plan becomes tasks before the engineer runs -------------
+
+
+def _planned(project: str = "Demo") -> Decision:
+    from minions.models.sprint_plan import PlanItem, StructuredSprintPlan
+
+    d = _decision(project, summary="Sprint 24 proposal")
+    d.structured_plan = StructuredSprintPlan(
+        goal="g",
+        features=[PlanItem(title="Add pricing page"), PlanItem(title="Add signup flow")],
+    )
+    return d
+
+
+def test_an_approved_plan_with_no_tasks_is_refined_before_it_runs(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    seen: list[str | None] = []
+
+    def runner(decision: Decision, *_a: Any, task: Task | None = None, **_k: Any) -> EngineerResult:
+        seen.append(task.title if task else None)
+        return EngineerResult(
+            decision_id=str(decision.id),
+            task_id=str(task.id) if task else None,
+            pr_url="https://example/pr/3",
+            pr_number=3,
+            branch_name="minions/eng/t",
+            files_changed=["README.md"],
+            dry_run=False,
+        )
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+    )
+
+    assert {t.title for t in tasks.list_by_decision(decision.id)} == {
+        "Add pricing page",
+        "Add signup flow",
+    }
+    assert len(seen) == 1 and seen[0] in {"Add pricing page", "Add signup flow"}
+
+
+def test_a_dry_run_creates_no_tasks(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _planned()
+    store.save(decision)
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=True,
+        runner=_success_runner(),
+        task_store=tasks,
+    )
+    assert tasks.list_by_decision(decision.id) == []
+
+
+def test_a_failed_refinement_is_reported_and_the_decision_does_not_run(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    decision = _planned()
+    store.save(decision)
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr("minions.crews.refinement.refine_decision", boom)
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=EngineerRunStore(tmp_path / "engineer_runs.json"),
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")),
+        task_store=TaskStore(tmp_path / "tasks.json"),
+    )
+    assert [o.status for o in report.outcomes] == ["error"]
+    assert "store down" in (report.outcomes[0].reason or "")
+
+
+# ---- #410: a guardrail stop reaches the owner --------------------------------
+
+
+def _blocked_runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+    return EngineerResult(
+        decision_id=str(decision.id),
+        skipped=True,
+        skip_reason="claim check failed twice; no PR opened: README describes CI",
+        claim_violations=["`README.md` describes CI as running, but …"],
+        dry_run=False,
+    )
+
+
+def _run_blocked(tmp_path: Path, *, dry_run: bool = False) -> tuple[Any, Decision]:
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision("Demo")
+    store.save(d)
+    questions = QuestionStore(tmp_path / "questions.json")
+    kwargs: dict[str, Any] = {
+        "projects_dir": PROJECTS_DIR,
+        "store": store,
+        "engineer_runs_store": EngineerRunStore(tmp_path / "engineer_runs.json"),
+        "open_github_client": _fake_github_client,
+        "dry_run": dry_run,
+        "runner": _blocked_runner,
+        "questions_store": questions,
+    }
+    run_execute_approved(**kwargs)
+    return questions, d
+
+
+def test_a_blocked_sprint_files_one_question_for_the_owner(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    (q,) = questions.list_by_status(QuestionStatus.ESCALATED)
+    assert q.related_decision_id == d.id
+    assert q.authority == "owner" and q.target_role == "operator"
+    assert "README describes CI" in (q.context or "")
+    assert "opened no PR" in q.question
+
+
+def test_a_dry_run_files_no_question(tmp_path: Path) -> None:
+    questions, _ = _run_blocked(tmp_path, dry_run=True)
+    assert questions.list_all() == []
+
+
+def test_the_same_blocked_decision_is_not_escalated_twice(tmp_path: Path) -> None:
+    from minions.models.question import QuestionStatus
+
+    questions, d = _run_blocked(tmp_path)
+    from minions.scheduled.execute_approved import _escalate_blocked_run
+
+    _escalate_blocked_run(questions, d, None, "again")
+    assert len(questions.list_by_status(QuestionStatus.ESCALATED)) == 1
+
+
+# ---- crew-ships-end-to-end D5: every skip names its reason -------------------
+
+
+def test_skip_exits_carry_stable_reason_codes(tmp_path: Path) -> None:
+    from minions.incidents.diagnosis import PLATFORM_PROJECT
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    store.save(_decision("Demo", summary="[DRY RUN] Sprint proposal for Demo"))
+    store.save(_decision(PLATFORM_PROJECT))
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_success_runner(),
+    )
+    by_project = {o.project: o for o in report.outcomes}
+    assert by_project["Demo"].reason_code == "dry_run_decision"
+    assert by_project[PLATFORM_PROJECT].reason_code == "platform_incident_elsewhere"
+    # The summary can no longer aggregate to a bare "skipped N".
+    assert report.skips_by_reason() == {
+        "dry_run_decision": 1,
+        "platform_incident_elsewhere": 1,
+    }
+    assert "dry_run_decision ×1" in report.skip_breakdown()
+    # The platform skip (a pre-run skip) is recorded on the decision record.
+    platform = store.get(by_project[PLATFORM_PROJECT].decision_id)
+    assert platform is not None
+    extra = platform.__pydantic_extra__ or {}
+    assert extra["last_dispatch_skip"]["code"] == "platform_incident_elsewhere"
+
+
+def test_run_already_exists_skip_names_the_existing_run(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+    runs.save(
+        EngineerResult(decision_id=str(d.id), pr_url="https://x/pr/3", dry_run=False),
+        project="Demo",
+    )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_success_runner(),
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "run_already_exists"
+    assert str(d.id) in (outcome.reason_detail or "")
+    assert "https://x/pr/3" in (outcome.reason_detail or "")
+    after = store.get(d.id)
+    assert after is not None
+    extra = after.__pydantic_extra__ or {}
+    assert extra["last_dispatch_skip"]["code"] == "run_already_exists"
+
+
+def test_tasks_not_queued_skip_names_states_and_stamps_tasks(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _decision("Demo", summary="Sprint proposal for Demo")
+    store.save(decision)
+    blocked = _task(decision, "Wire the export")
+    blocked.status = "blocked"
+    blocked.payload["blocked_reason"] = "engineer produced no allowed file changes"
+    tasks.save(blocked)
+    in_flight = _task(decision, "Write the README")
+    in_flight.status = "in_progress"
+    tasks.save(in_flight)
+
+    def runner(decision: Decision, *_a: Any, **_k: Any) -> EngineerResult:
+        raise AssertionError("runner must not run when no task is queued")
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "tasks_not_queued"
+    detail = outcome.reason_detail or ""
+    assert "Wire the export: blocked" in detail
+    assert "engineer produced no allowed file changes" in detail
+    assert "Write the README: in_progress" in detail
+    # The pre-run skip is recorded on the task records HQ reads.
+    for task_id in (blocked.id, in_flight.id):
+        after = tasks.get(task_id)
+        assert after is not None
+        assert after.payload["last_dispatch_skip"]["code"] == "tasks_not_queued"
+
+
+def test_engineer_skip_outcome_carries_the_classified_code(tmp_path: Path) -> None:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    d = _decision("Demo")
+    store.save(d)
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=_blocked_runner,
+    )
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped"
+    assert outcome.reason_code == "guardrail_claims"
+    assert report.skips_by_reason() == {"guardrail_claims": 1}
+
+
+def test_held_in_place_repair_closes_the_attempt_and_asks_no_one(tmp_path: Path) -> None:
+    """A repair whose checks were red pushed nothing (beta design rule 2).
+    The fix decision is closed so the repair loop can try again under its
+    cap; it is not left APPROVED (which read as "repair queued" forever),
+    re-run every sweep, or turned into an owner question."""
+    from minions.questions.store import QuestionStore
+
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    questions = QuestionStore(tmp_path / "q.json")
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    project = list(manifests.keys())[0]
+    fix = _decision(project, summary="Fix changes requested on PR #99")
+    fix.__pydantic_extra__["existing_pr_number"] = 99  # type: ignore[index]
+    fix.__pydantic_extra__["existing_pr_branch"] = "minions/eng/some-feature"  # type: ignore[index]
+    store.save(fix)
+
+    def runner(decision: Decision, manifest: Any, **kw: Any) -> EngineerResult:
+        return EngineerResult(
+            decision_id=str(decision.id),
+            skipped=True,
+            skip_reason="preflight failed on step 'test' after 1 correction attempts",
+            skip_reason_code="preflight_failed",
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+        questions_store=questions,
+    )
+
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status == DecisionStatus.EXECUTED
+    held = runs.get(str(fix.id))
+    assert held is not None and held.skipped is True
+    assert questions.list_all() == []
+    assert [o.reason_code for o in report.outcomes] == ["preflight_failed"]
+
+
+def _github_returning_pr(pr: Any) -> Any:
+    def factory(_manifest: Any) -> Any:
+        class _Client:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *_: Any) -> None:
+                return None
+
+            def get_pull_request(self, _number: int) -> Any:
+                if isinstance(pr, BaseException):
+                    raise pr
+                return pr
+
+        return _Client()
+
+    return factory
+
+
+def _in_place_fix(store: DecisionStore, project: str) -> Decision:
+    fix = _decision(project, summary="Fix changes requested on PR #99")
+    fix.__pydantic_extra__["existing_pr_number"] = 99  # type: ignore[index]
+    fix.__pydantic_extra__["existing_pr_branch"] = "minions/eng/some-feature"  # type: ignore[index]
+    store.save(fix)
+    return fix
+
+
+def _run_in_place_fix(
+    tmp_path: Path, github_factory: Any
+) -> tuple[Any, Decision, DecisionStore, EngineerRunStore, list[str]]:
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    manifests = load_active_manifests(PROJECTS_DIR)
+    fix = _in_place_fix(store, list(manifests.keys())[0])
+    calls: list[str] = []
+
+    def runner(decision: Decision, manifest: Any, **_kw: Any) -> EngineerResult:
+        calls.append(str(decision.id))
+        return EngineerResult(
+            decision_id=str(decision.id),
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=github_factory,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+    )
+    return report, fix, store, runs, calls
+
+
+def test_a_repair_for_a_merged_pr_is_skipped_and_closed_out(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, store, runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=True, state="closed"))
+    )
+    assert calls == []  # the engineer never ran
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped" and outcome.reason_code == "pr_already_closed"
+    assert "merged" in (outcome.reason or "")
+    assert runs.get(str(fix.id)) is None  # no run record: not a repair attempt
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status is DecisionStatus.EXECUTED
+    stamp = (saved.model_extra or {}).get("last_dispatch_skip") or {}
+    assert stamp.get("code") == "pr_already_closed" and "merged" in stamp.get("reason", "")
+
+
+def test_a_repair_for_a_closed_pr_is_skipped_and_closed_out(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, store, runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=False, state="closed"))
+    )
+    assert calls == []
+    (outcome,) = report.outcomes
+    assert outcome.status == "skipped" and outcome.reason_code == "pr_already_closed"
+    assert "closed" in (outcome.reason or "")
+    assert runs.get(str(fix.id)) is None
+    saved = store.get(fix.id)
+    assert saved is not None and saved.status is DecisionStatus.EXECUTED
+
+
+def test_a_repair_for_an_open_pr_executes_as_before(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    report, fix, _store, _runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(SimpleNamespace(merged=False, state="open"))
+    )
+    assert calls == [str(fix.id)] and report.executed == 1
+
+
+def test_a_failed_live_pr_check_falls_through_to_execution(tmp_path: Path) -> None:
+    report, fix, _store, _runs, calls = _run_in_place_fix(
+        tmp_path, _github_returning_pr(RuntimeError("api down"))
+    )
+    assert calls == [str(fix.id)] and report.executed == 1
+
+
+def test_a_successful_in_place_repair_closes_its_task_run(tmp_path: Path, monkeypatch: Any) -> None:
+    """The stalled-at-resume leak, end to end: the repair succeeds, its
+    row is stripped of the PR, and its task run must end terminal —
+    not flipped back to running by the mirror."""
+    from minions.runs.mirror import MirroredEngineerRunStore, task_run_id
+    from minions.runs.store import RunStore
+
+    tenant = "11111111-1111-1111-1111-111111111111"
+    monkeypatch.setenv("MINIONS_FOUNDER_TENANT_ID", tenant)
+    store = DecisionStore(tmp_path / "decisions.json")
+    run_store = RunStore(tmp_path / "runs.json")
+    runs = MirroredEngineerRunStore(EngineerRunStore(tmp_path / "eng.json"), run_store)
+
+    manifests = load_active_manifests(PROJECTS_DIR)
+    manifest = list(manifests.values())[0]
+    runs.save(
+        EngineerResult(
+            decision_id="orig-decision",
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            branch_name="minions/eng/some-feature",
+            dry_run=False,
+        ),
+        project=manifest.name,
+        tenant_id=None,
+    )
+    fix = _in_place_fix(store, list(manifests.keys())[0])
+
+    def runner(decision: Decision, _manifest: Any, **_kw: Any) -> EngineerResult:
+        return EngineerResult(
+            decision_id=str(decision.id),
+            pr_url="https://github.com/x/repo/pull/99",
+            pr_number=99,
+            branch_name="minions/eng/some-feature",
+            dry_run=False,
+        )
+
+    report = run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        max_runs=1,
+    )
+
+    assert report.executed == 1
+    repair = runs.get(str(fix.id))
+    assert repair is not None and repair.pr_url is None
+    assert repair.repair_of_decision_id == "orig-decision"
+    run = run_store.get(tenant, task_run_id(tenant, str(fix.id), None))
+    assert run is not None and run.state == "succeeded"
+
+
+def test_execute_assigns_the_backlog_before_it_dispatches(tmp_path: Path) -> None:
+    """Beta design rule 5: an unassigned task becomes queued in the same pass
+    that dispatches, instead of waiting for a cron the hosted path never runs."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    runs = EngineerRunStore(tmp_path / "engineer_runs.json")
+    tasks = TaskStore(tmp_path / "tasks.json")
+    decision = _decision("Demo")
+    store.save(decision)
+    waiting = _task(decision, "Add the changelog")
+    waiting.owner_agent_id = None
+    waiting.owner_display_name = None
+    waiting.status = "unassigned"
+    tasks.save(waiting)
+
+    ran: list[str] = []
+
+    def runner(d: Decision, manifest: Any, **kw: Any) -> EngineerResult:
+        ran.append(kw["task"].title if kw.get("task") else "")
+        return EngineerResult(decision_id=str(d.id), pr_url="https://x/pull/1", dry_run=False)
+
+    run_execute_approved(
+        projects_dir=PROJECTS_DIR,
+        store=store,
+        engineer_runs_store=runs,
+        open_github_client=_fake_github_client,
+        dry_run=False,
+        runner=runner,
+        task_store=tasks,
+        assign_backlog=True,
+        max_runs=1,
+    )
+
+    assert ran == ["Add the changelog"]
+    assert tasks.get(waiting.id).status != "unassigned"  # type: ignore[union-attr]

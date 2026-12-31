@@ -8,13 +8,16 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from minions.db.connection import connect
+from minions.db.connection import connect, unscoped
+from minions.db.tolerant import parse_rows
 from minions.models.agile import AgileRitualRecord, PMAnswerRecord
 
 
 class PostgresAgileStore:
     def _ensure_tables(self) -> None:
-        with connect() as conn, conn.cursor() as cur:
+        # Schema setup, not tenant data: run as the login role, because the
+        # tenant RLS role may not run DDL (#224).
+        with unscoped(), connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS agile_rituals (
@@ -83,12 +86,13 @@ class PostgresAgileStore:
                     (project,),
                 )
             rows = cur.fetchall()
-        return [
-            AgileRitualRecord.model_validate(
+        return parse_rows(
+            "agile_rituals",
+            rows,
+            lambda row: AgileRitualRecord.model_validate(
                 row[0] if isinstance(row[0], dict) else json.loads(row[0])
-            )
-            for row in rows
-        ]
+            ),
+        )
 
     def get_ritual(self, record_id: UUID | str) -> AgileRitualRecord | None:
         self._ensure_tables()

@@ -45,6 +45,40 @@ class PostgresDossierDraftStore:
             )
         return draft
 
+    def record_open_observation(self, draft: DossierDraft) -> bool:
+        """CAS the observed PR/status and update only read-model metadata.
+
+        Unlike a full stale draft save, this cannot reopen a draft the owner
+        declined or change a different PR while the GitHub call was in flight.
+        Tenant RLS remains the store's existing scope boundary.
+        """
+        if draft.last_synced_at is None:
+            return False
+        evidence = {
+            "gh_pr_state": "open",
+            "last_synced_at": draft.last_synced_at.isoformat(),
+            "pr_title": draft.pr_title,
+        }
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE dossier_drafts SET payload = payload || %s
+                WHERE id = %s AND project = %s AND status = 'pr_open'
+                  AND pr_url = %s AND pr_number IS NOT DISTINCT FROM %s
+                  AND (payload->>'last_synced_at' IS NULL
+                    OR (payload->>'last_synced_at')::timestamptz <= %s)
+                """,
+                (
+                    Jsonb(evidence),
+                    str(draft.id),
+                    draft.project,
+                    draft.pr_url,
+                    draft.pr_number,
+                    draft.last_synced_at,
+                ),
+            )
+            return cur.rowcount == 1
+
     def get(self, draft_id: str) -> DossierDraft | None:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(

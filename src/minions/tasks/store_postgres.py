@@ -141,7 +141,7 @@ class PostgresTaskStore:
             cur.execute(
                 "SELECT owner_agent_id, COUNT(*) "
                 "FROM tasks "
-                "WHERE status IN ('queued', 'in_progress', 'review') "
+                "WHERE status IN ('queued', 'in_progress') "
                 "GROUP BY owner_agent_id"
             )
             rows = cur.fetchall()

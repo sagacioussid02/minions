@@ -8,8 +8,8 @@ export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const project = searchParams.get("project") ?? undefined;
-    const rawWindow = searchParams.get("window") ?? "this_week";
-    const window = SprintWindowSchema.catch("this_week").parse(rawWindow);
+    const rawWindow = searchParams.get("window") ?? "last_30d";
+    const window = SprintWindowSchema.catch("last_30d").parse(rawWindow);
     const board = await listSprintBoard(project, window);
     return NextResponse.json(SprintBoardSchema.parse(board));
   } catch (err) {

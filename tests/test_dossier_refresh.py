@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from minions.approval.store import DecisionStore
 from minions.dossiers.refresh import (
     COMMIT_SHA_KEY,
@@ -223,3 +225,32 @@ def test_file_decision_allows_new_after_executed(tmp_path: Path) -> None:
     assert second.id != first.id
     assert len(store.list_all()) == 2
     assert len(notifier.calls) == 2
+
+
+def test_dossier_refresh_goes_ahead_on_silence_when_initiative_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#337: a doc refresh is default-yes, so it proceeds after the window."""
+    from datetime import timedelta
+
+    m = _manifest("dossier-default-yes")
+    d = file_dossier_refresh_decision(
+        draft=_draft(m.name),
+        manifest=m,
+        decision_store=DecisionStore(tmp_path / "dec.json"),
+        dossier_store=DossierDraftStore(tmp_path / "dr.json"),
+        notifier=_CapturingNotifier(),
+    )
+    assert d.initiative_tier == "default_yes"
+    assert d.proceed_after == d.created_at + timedelta(hours=m.initiative.default_yes_hours)
+
+    monkeypatch.setenv("MINIONS_INITIATIVE", "off")
+    m2 = _manifest("dossier-kill-switch")
+    d2 = file_dossier_refresh_decision(
+        draft=_draft(m2.name),
+        manifest=m2,
+        decision_store=DecisionStore(tmp_path / "dec2.json"),
+        dossier_store=DossierDraftStore(tmp_path / "dr2.json"),
+        notifier=_CapturingNotifier(),
+    )
+    assert d2.initiative_tier is None and d2.proceed_after is None

@@ -13,33 +13,33 @@
 export interface HumanizedContent {
   /** One-line preview suitable for a chat bubble. */
   preview: string;
-  /** Full prose body suitable for the transcript drawer. Cleaned but not
-   *  truncated; for JSON inputs this is a multi-line pretty-printed version. */
+  /** Full body for the transcript drawer. Structured turns keep the complete
+   * original content behind the explicit raw-details toggle. */
   body: string;
   /** Whether the original content was structured JSON. */
   isJson: boolean;
 }
 
 const MAX_PREVIEW_CHARS = 160;
+const STRUCTURED_FALLBACK = "Structured output (full turn available in meeting details)";
 
 export function humanize(rawContent: string): HumanizedContent {
   const trimmed = (rawContent ?? "").trim();
   if (!trimmed) return { preview: "", body: "", isJson: false };
 
-  // Heuristic detection: starts with { or [ AND parses cleanly.
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+  // Work from the complete turn, BEFORE clipping it. Stored/legacy
+  // summaries may contain an incomplete JSON prefix; don't print that
+  // prefix as prose just because JSON.parse cannot finish it.
+  const structured = structuredText(trimmed);
+  if (structured !== null) {
+    let preview = STRUCTURED_FALLBACK;
     try {
-      const parsed = JSON.parse(trimmed);
-      const preview = extractHeadline(parsed);
-      const body = JSON.stringify(parsed, null, 2);
-      return {
-        preview: clamp(preview, MAX_PREVIEW_CHARS),
-        body,
-        isJson: true,
-      };
+      preview = extractHeadline(JSON.parse(structured)) || STRUCTURED_FALLBACK;
     } catch {
-      // Fall through to plain-text rendering.
+      // Producer may still be streaming, or the stored output was truncated.
+      // Do not guess a field value from an incomplete payload.
     }
+    return { preview: clamp(preview, MAX_PREVIEW_CHARS), body: trimmed, isJson: true };
   }
 
   return {
@@ -47,6 +47,35 @@ export function humanize(rawContent: string): HumanizedContent {
     body: trimmed,
     isJson: false,
   };
+}
+
+/** Find standalone/line-leading structured output, including fenced LLM
+ * JSON. JSON-like incomplete prefixes also count; markdown links and
+ * ordinary bracketed labels must still read as prose.
+ */
+function structuredText(text: string): string | null {
+  const fence = /(?:^|\n)\s*```json\b[^\S\n]*\n?([\s\S]*)/i.exec(text);
+  if (fence) return fence[1].replace(/(?:^|\n)[ \t]*```[ \t]*(?:\r?\n|$)[\s\S]*$/, "").trim();
+
+  const plainFence = /^\s*```[^\S\n]*\n([\s\S]*)/.exec(text);
+  const candidate = plainFence
+    ? plainFence[1].replace(/(?:^|\n)[ \t]*```[ \t]*(?:\r?\n|$)[\s\S]*$/, "").trim()
+    : text;
+  // A braced object is recognizable even when its last bytes are absent.
+  // For bracket-leading text, distinguish arrays from ordinary markdown
+  // links, labels and dates. A complete array parses; incomplete ones need
+  // a clear JSON prefix, never a speculative read of a field.
+  for (const start of candidate.matchAll(/(?:^|\n)[ \t]*(?=[{\[])/g)) {
+    const found = candidate.slice(start.index + start[0].length);
+    if (found.startsWith("{")) return found;
+    if (/^\[[^\]\n]+\]\(/.test(found)) continue;
+    try {
+      if (Array.isArray(JSON.parse(found))) return found;
+    } catch {
+      if (/^\[\s*(?:[{"\[]|$|(?:true|false|null|-?\d+(?:\.\d+)?)(?=\s*(?:,|$)))/.test(found)) return found;
+    }
+  }
+  return null;
 }
 
 /**
@@ -77,14 +106,19 @@ export function cleanInlineText(raw: string): string {
  * shapes like `{goal, features:[…], bugs:[…], tech_debt:[…]}` — `goal`
  * is the operator-facing one-liner.
  */
-function extractHeadline(parsed: unknown): string {
-  if (typeof parsed === "string") return parsed;
+function extractHeadline(parsed: unknown, depth = 0): string {
+  if (depth > 12) return "";
+  if (typeof parsed === "string") {
+    // A string containing another serialized object is not a readable
+    // headline. Leave that content to the explicit raw-details toggle.
+    return structuredText(parsed.trim()) === null ? cleanInlineText(parsed) : "";
+  }
   if (Array.isArray(parsed)) {
     for (const item of parsed) {
-      const inner = extractHeadline(item);
+      const inner = extractHeadline(item, depth + 1);
       if (inner) return inner;
     }
-    return "(empty list)";
+    return "";
   }
   if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
@@ -99,17 +133,22 @@ function extractHeadline(parsed: unknown): string {
     ];
     for (const key of candidates) {
       const v = obj[key];
-      if (typeof v === "string" && v.trim().length > 0) return v.trim();
+      if (typeof v === "string" && v.trim().length > 0) {
+        const headline = extractHeadline(v, depth + 1);
+        if (headline) return headline;
+      }
     }
     // Try the first item of any list-shaped values (features, bugs, …).
     for (const key of ["features", "items", "bugs", "tech_debt", "plan_items"]) {
       const v = obj[key];
       if (Array.isArray(v) && v.length > 0) {
-        const inner = extractHeadline(v[0]);
-        if (inner) return inner;
+        for (const item of v) {
+          const inner = extractHeadline(item, depth + 1);
+          if (inner) return inner;
+        }
       }
     }
-    return "(structured plan)";
+    return "";
   }
   return "";
 }

@@ -114,6 +114,8 @@ def audit_pr(
         project=record.project,
         decision_id=record.decision_id,
         role="code_auditor",
+        tenant_id=record.tenant_id,
+        founder=record.tenant_id is None,
     )
     try:
         with crew_run(
@@ -181,7 +183,10 @@ def _run_llm(
         portfolio=portfolio,
         cadence="v0_frugal",
     )
-    auditor = make_crewai_agent(auditor_min, api_key=api_key)
+    from minions.crew_context.runtime import for_run
+
+    with for_run(decision.project):  # the auditor is shared; it reads this project's context
+        auditor = make_crewai_agent(auditor_min, api_key=api_key)
 
     diff_block = _render_diff(files)
     description = textwrap.dedent(

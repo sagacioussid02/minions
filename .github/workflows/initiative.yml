@@ -1,0 +1,23 @@
+name: Crew initiative
+
+# Weekdays 09:45 UTC. Crew initiative (#337): for each project with free
+# capacity, collect signals, ask the Manager and Principal Engineer what the
+# crew could take on by itself, then ground, tier and file the proposals.
+# Spend is capped per project by initiative.max_usd_per_run ($0.25 default).
+# The repo variable MINIONS_INITIATIVE=off stops it everywhere.
+
+on:
+  schedule:
+    - cron: '45 9 * * 1-5'
+  workflow_dispatch: {}
+
+concurrency:
+  group: minions-cron
+  cancel-in-progress: false
+
+jobs:
+  initiative:
+    uses: ./.github/workflows/_cron-shared.yml
+    with:
+      command: cron initiative --no-dry-run
+    secrets: inherit

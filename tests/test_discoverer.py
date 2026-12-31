@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from minions.crews.discoverer import (
-    CREW_VERSION,
+    CREW_VERSION_V1,
     DossierVerificationError,
     RepoReadings,
     assemble_dossier,
@@ -66,7 +66,7 @@ def _full_dossier(sha: str, citations: list[str] | None = None) -> str:
         f"---\n"
         f"generated_at: 2026-05-20T00:00:00Z\n"
         f"commit_sha: {sha}\n"
-        f"crew: {CREW_VERSION}\n"
+        f"crew: {CREW_VERSION_V1}\n"
         f"sections_present: [architecture, data, infra, security, "
         f"hot_spots, tech_debt, incidents, questions]\n"
         f"---\n\n"

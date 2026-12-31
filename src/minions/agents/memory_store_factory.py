@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from minions.db.connection import has_database_url
+from minions.db.enforcement import guard_store_fallback
 from minions.models.agent_memory import AgentMemoryRecord
 
 
@@ -35,6 +36,7 @@ def make_agent_memory_store(json_path: Path) -> AgentMemoryStoreLike:
     if backend == "json":
         from minions.agents.memory_store import AgentMemoryStore
 
+        guard_store_fallback("agent_memory", backend="json", reason="explicit_json")
         return AgentMemoryStore(json_path)
     if has_database_url():
         from minions.agents.memory_store_postgres import PostgresAgentMemoryStore
@@ -42,4 +44,5 @@ def make_agent_memory_store(json_path: Path) -> AgentMemoryStoreLike:
         return PostgresAgentMemoryStore()
     from minions.agents.memory_store import AgentMemoryStore
 
+    guard_store_fallback("agent_memory", backend="json", reason="no_database_url")
     return AgentMemoryStore(json_path)
