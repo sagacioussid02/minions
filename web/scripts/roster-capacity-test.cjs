@@ -45,7 +45,7 @@ test("bench capacity counts directory members by the shared recorded-work predic
     { role: "qa_engineer", seats: 1, project: null, in_flight: false, status: "blocked", live_run: null, errored: false, last_event_at: actedAt, recent_events: [] },
   ];
 
-  const capacity = rosterCapacity.buildRosterCapacity(agents, lively.agentHasActivity);
+  const capacity = rosterCapacity.buildRosterCapacity(agents, lively.agentHasRecordedWork);
   // Members, not seats: bucket totals sum to the directory count (4),
   // NOT to countSeats (5) — the bench used to report the seat total, a
   // third number next to the Roster's rows and the strip's people (#791).
@@ -136,7 +136,7 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
     { ...idle, role: "engineer", last_event_at: "2026-12-20T09:00:00.000Z" },
   ];
   const capExp = bucketOf(
-    rosterCapacity.buildRosterCapacity(experienced, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(experienced, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capExp.total, 1);
@@ -159,7 +159,7 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
     },
   ];
   const capActive = bucketOf(
-    rosterCapacity.buildRosterCapacity(activeHistoric, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(activeHistoric, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capActive.acted, 1);
@@ -174,13 +174,13 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   // available" when the engineering pool is empty).
   const placeholder = [{ ...idle, role: "legal", seats: 4 }];
   const capPlaceholderDelivery = bucketOf(
-    rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capPlaceholderDelivery.total, 0);
   assert.equal(capPlaceholderDelivery.available, 0);
   const capPlaceholder = bucketOf(
-    rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(placeholder, lively.agentHasRecordedWork),
     "unknown",
   );
   assert.equal(capPlaceholder.total, 1);
@@ -205,7 +205,7 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
     { ...idle, role: "engineer", project: null },
   ];
   const capSvp = bucketOf(
-    rosterCapacity.buildRosterCapacity(sharedVsProject, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(sharedVsProject, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capSvp.total, 2);
@@ -219,10 +219,10 @@ test("capacity keeps the directory and live dimensions separate (Dot HOLD on #79
   // Replay: capacity is a pure read of the rows as given — no clock —
   // so a snapshot rendered later yields the captured moment's numbers,
   // stale history included.
-  const again = rosterCapacity.buildRosterCapacity(experienced, lively.agentHasActivity);
+  const again = rosterCapacity.buildRosterCapacity(experienced, lively.agentHasRecordedWork);
   assert.equal(
     JSON.stringify(again),
-    JSON.stringify(rosterCapacity.buildRosterCapacity(experienced, lively.agentHasActivity)),
+    JSON.stringify(rosterCapacity.buildRosterCapacity(experienced, lively.agentHasRecordedWork)),
   );
 });
 
@@ -261,7 +261,7 @@ test("bench availability agrees with the status pool rollup, member by member (D
   for (const status of ["assigned", "reviewing", "blocked", "running"]) {
     const rows = [{ ...idle, role: "engineer", status }];
     const delivery = bucketOf(
-      rosterCapacity.buildRosterCapacity(rows, lively.agentHasActivity),
+      rosterCapacity.buildRosterCapacity(rows, lively.agentHasRecordedWork),
       "delivery",
     );
     assert.equal(delivery.assigned, 1, status);
@@ -282,7 +282,7 @@ test("bench availability agrees with the status pool rollup, member by member (D
     },
   ];
   const capRun = bucketOf(
-    rosterCapacity.buildRosterCapacity(running, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(running, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capRun.assigned, 1);
@@ -296,7 +296,7 @@ test("bench availability agrees with the status pool rollup, member by member (D
   // answer.
   const pod = [{ ...idle, role: "engineer", project: "a" }];
   const capPod = bucketOf(
-    rosterCapacity.buildRosterCapacity(pod, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(pod, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capPod.assigned, 0);
@@ -308,7 +308,7 @@ test("bench availability agrees with the status pool rollup, member by member (D
   // The only loanable shape: free, shared, in a loanable pool.
   const shared = [{ ...idle, role: "engineer", project: null }];
   const capShared = bucketOf(
-    rosterCapacity.buildRosterCapacity(shared, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(shared, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(capShared.available, 1);
@@ -364,7 +364,7 @@ test("capacity and loans ignore reordered SSE: polled snapshot alone decides (Do
   // (Floor.tsx, #797 r5): the working engineer stays assigned, the
   // pool agrees, and no loan is offered — whatever the overlay says.
   const cap = bucketOf(
-    rosterCapacity.buildRosterCapacity(polled, lively.agentHasActivity),
+    rosterCapacity.buildRosterCapacity(polled, lively.agentHasRecordedWork),
     "delivery",
   );
   assert.equal(cap.assigned, 1);
