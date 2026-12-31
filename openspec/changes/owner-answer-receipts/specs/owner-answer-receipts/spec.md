@@ -56,3 +56,47 @@ any action. Unproven or foreign scope SHALL NOT be exposed.
 - **WHEN** a new answer exists or a viewer requests another project's receipt
 - **THEN** a prior effect is shown only as its own authorized historical revision
 - **AND** foreign or unreadable data cannot appear as current applied work
+
+### Requirement: Typed scoped merge answers become grants, never prose replay (amendment, A5)
+
+An owner's merge answer SHALL become a grant only on a typed merge ask that enumerates its targets (repo id, PR number and node id, full head SHA, action merge) under an immutable set digest. The grant SHALL be parsed once at filing against that ask's closed affirmatives. It SHALL bind tenant, project id, repo id, owner id, question id and revision, consent generation, the set digest and an expiry. Owner-self phrasing SHALL record `owner_self` with no grant. Prose to any other kind of question SHALL stay advice. The legacy merge-answer path SHALL produce no grant or effect, and legacy rows SHALL be marked `legacy_answer_unverified` and never converted. The consumer SHALL claim each (grant, target) once by compare-and-set, recheck every binding under the row lock, and merge only through the existing crew-merge path, with no direct merge and no automatic undraft. It SHALL write exactly one receipt per target, typed `accepted_pending`, `applied` (only with a verified merge commit), `already_merged_externally`, `could_not_apply`, `declined` or `no_effect`. Every outcome SHALL be shown on the question, and the UI SHALL never show a grant as success.
+
+#### Scenario: A typed scoped yes
+- **WHEN** the owner accepts a typed merge ask for one PR at its exact head, and every merge gate passes
+- **THEN** the crew-merge path merges it and the question shows `applied` with the merge commit
+
+#### Scenario: Owner-self or the wrong kind
+- **WHEN** the owner writes "I'll merge it", or answers yes to a question of another kind
+- **THEN** no grant is filed, and the question shows `owner_self` or `wrong_kind`
+
+#### Scenario: A short SHA or a swapped repo
+- **WHEN** an ask names a short SHA, or another repo or project with the same PR number
+- **THEN** filing refuses and no grant exists
+
+#### Scenario: The head moves, or the grant expires or is revoked
+- **WHEN** the head moves while the grant is pending, the grant expires, or it is revoked before the merge call
+- **THEN** the target ends `could_not_apply` with that reason, and nothing is re-scoped
+
+#### Scenario: A draft or failing check
+- **WHEN** a target PR is a draft or has a failing or missing check
+- **THEN** the target shows `accepted_pending` with a typed reason and the next actor, and is never undrafted by the consumer
+
+#### Scenario: A stale worker or a duplicate dispatch
+- **WHEN** two workers or sweeps consume the same grant
+- **THEN** one claim wins, and the other returns the existing receipt
+
+#### Scenario: A crash after a possible merge
+- **WHEN** the worker dies after a merge call whose result is unknown, or the PR was merged by hand
+- **THEN** recovery reconciles the exact PR, head and merge commit, and records `applied` or `already_merged_externally` once
+
+#### Scenario: A partial set or a cross-tenant set
+- **WHEN** one target of a set fails, or a set names a PR of another tenant
+- **THEN** only that target holds and each member shows its own result, and a cross-tenant set is refused at filing
+
+#### Scenario: The receipt store is unavailable
+- **WHEN** a receipt cannot be written or read
+- **THEN** the question shows waiting or unverified, never applied
+
+#### Scenario: Toffoli
+- **WHEN** qxplore #61, #62 and #63 are reconciled
+- **THEN** each shows `legacy_answer_unverified`, `head_missing` or `draft_or_no_checks` as it applies, the Dec 30 "merge it" is never replayed, and a merge happens only after one new typed, scoped ask that Sidd answers, with a receipt per PR
