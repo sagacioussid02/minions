@@ -17,6 +17,14 @@ class QuestionStoreLike(Protocol):
     def get(self, question_id: UUID | str) -> QuestionRecord | None: ...
     def list_all(self) -> list[QuestionRecord]: ...
     def list_by_status(self, status: QuestionStatus) -> list[QuestionRecord]: ...
+    def append_context_if_live(
+        self,
+        question_id: UUID | str,
+        note: str,
+        *,
+        related_decision_id: UUID | str,
+        asker_role: str,
+    ) -> bool: ...
 
 
 def make_question_store(json_path: Path) -> QuestionStoreLike:

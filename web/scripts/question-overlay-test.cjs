@@ -22,6 +22,7 @@ function load(file, imports = {}) {
 }
 const ov = load("lib/question-overlay.ts", { "./questions-waiting": load("lib/questions-waiting.ts") });
 const qw = load("lib/questions-waiting.ts");
+const qs = load("lib/question-snooze.ts");
 
 test("blocksOf: stored scope first, else derived like Python", () => {
   assert.equal(ov.blocksOf({ blocks: "pr:u", related_pr_url: "v" }), "pr:u");
@@ -327,6 +328,7 @@ test("a snoozed question is out of the waiting list until the snooze passes (que
     [uid(1), { question: "snoozed", created_at: created, snoozed_until: new Date(now + 3600e3).toISOString() }],
     [uid(2), { question: "snooze over", created_at: created, snoozed_until: new Date(now - 3600e3).toISOString() }],
     [uid(3), { question: "never snoozed", created_at: created }],
+    [uid(4), { question: "snoozed merge", kind: "merge_pr", created_at: created, snoozed_until: new Date(now + 3600e3).toISOString() }],
   ];
   const values = rows
     .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
@@ -334,6 +336,102 @@ test("a snoozed question is out of the waiting list until the snooze passes (que
   await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
   const load = await ov.loadWaiting(pg.tagged, TID, {});
   assert.equal(load.questions.map((q) => q.question).sort().join(","), "never snoozed,snooze over");
-  assert.equal(load.counts.total, 2);
+  // #833 r2: the counts stay canonical — a snoozed row is still an
+  // unresolved owner obligation, counted in the total and told apart in
+  // counts.snoozed; only the overlay's pages leave it out.
+  assert.equal(load.counts.total, 3);
+  assert.equal(load.counts.snoozed, 1);
+  assert.equal(load.counts.mergeRequests, 1);
   await pg.db.close();
+});
+
+test("a malformed snoozed_until is no snooze and breaks nothing (#833 r2)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const rows = [
+    [uid(1), { question: "garbage snooze", created_at: created, snoozed_until: "not-a-timestamp" }],
+    [uid(2), { question: "plain", created_at: created }],
+  ];
+  const values = rows
+    .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+  // The r1 predicate cast the stored value outright: one malformed row
+  // crashed the whole snapshot and the unrelated question vanished too.
+  const load = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(load.questions.map((q) => q.question).sort().join(","), "garbage snooze,plain");
+  assert.equal(load.counts.total, 2);
+  assert.equal(load.counts.snoozed, 0);
+  await pg.db.close();
+});
+
+test("a due question is never hidden by a snooze (#833 r2)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const now = Date.now();
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const rows = [
+    // Snoozed while its deadline was far off; the deadline was then
+    // shortened past — the row is due, so the snooze must not hide it.
+    [uid(1), { question: "due after shortening", created_at: created,
+      snoozed_until: new Date(now + 12 * 3600e3).toISOString(), decide_at: new Date(now - 60e3).toISOString() }],
+    // Snoozed, deadline still ahead: put away as intended.
+    [uid(2), { question: "snoozed not due", created_at: created,
+      snoozed_until: new Date(now + 12 * 3600e3).toISOString(), decide_at: new Date(now + 30 * 60e3).toISOString() }],
+  ];
+  const values = rows
+    .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+  const load = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(load.questions.map((q) => q.question).join(","), "due after shortening");
+  assert.equal(load.counts.total, 2);
+  assert.equal(load.counts.snoozed, 1);
+  await pg.db.close();
+});
+
+test("the snooze write derives its clamp inside the UPDATE (#833 r2)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const now = Date.now();
+  const created = new Date(now - 3600e3).toISOString();
+  const rows = [
+    [uid(1), "asked", { question: "already due", created_at: created, decide_at: new Date(now - 60e3).toISOString() }],
+    [uid(2), "asked", { question: "deadline in 12h", created_at: created, decide_at: new Date(now + 12 * 3600e3).toISOString() }],
+    [uid(3), "asked", { question: "deadline in 48h", created_at: created, decide_at: new Date(now + 48 * 3600e3).toISOString() }],
+    [uid(4), "answered", { question: "settled", created_at: created, answer: "done" }],
+  ];
+  const values = rows
+    .map(([id, status, payload]) => `('${id}', '${TID}', 'p', '${status}', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+
+  // Already due: no snooze is written at all (r1 returned 200 + 24h).
+  assert.equal(await qs.snoozeQuestion(pg.tagged, TID, uid(1)), null);
+  const due = await pg.db.query(`SELECT payload->>'snoozed_until' AS s FROM questions WHERE id = '${uid(1)}'`);
+  assert.equal(due.rows[0].s, null);
+
+  // A deadline inside the window clamps the snooze to the deadline itself,
+  // computed by the UPDATE from the row — not by a read beforehand.
+  const clamped = await qs.snoozeQuestion(pg.tagged, TID, uid(2));
+  assert.equal(clamped.snoozed_until, rows[1][2].decide_at);
+
+  // A deadline past the window gets the full day.
+  const full = await qs.snoozeQuestion(pg.tagged, TID, uid(3));
+  const drift = Math.abs(Date.parse(full.snoozed_until) - (now + 24 * 3600e3));
+  assert.ok(drift < 120e3, `snooze drifted ${drift}ms`);
+
+  // Settled rows match nothing.
+  assert.equal(await qs.snoozeQuestion(pg.tagged, TID, uid(4)), null);
+  await pg.db.close();
+});
+
+test("the overlay's put-away is deadline-bound and a failed save is said out loud (#833 r2)", () => {
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.match(comp, /snoozed_until/); // the persisted deadline replaces the provisional one
+  assert.match(comp, /until > now/); // hidden entries expire; they are not session-permanent
+  assert.match(comp, /refreshExpired/); // expiry/focus restarts the read
+  assert.match(comp, /couldn't be saved/); // a failed snooze surfaces instead of implying it persisted
+  assert.doesNotMatch(comp, /Fire-and-forget/); // the r1 swallow is gone
 });

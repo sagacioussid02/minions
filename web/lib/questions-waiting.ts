@@ -11,6 +11,16 @@
  * A pending prompt alone is no proof its PR is still ready to merge, so the
  * words are "merge requests waiting on you", never "ready to merge".
  *
+ * The overlay's "Not now" snooze is an OVERLAY-ONLY put-away (question-loop
+ * fix): a snoozed row leaves the overlay's pages until its snooze passes,
+ * but it is still an unresolved owner obligation, so every count here —
+ * the canonical waiting total included — keeps counting it, and the
+ * snapshot reports how many are snoozed apart (`counts.snoozed`). The row
+ * also stays in the Decisions inbox, and the crew's email nudges follow
+ * their own schedule (they do not read the snooze; that is a separate,
+ * known follow-up). A row whose deadline has arrived is never hidden by a
+ * snooze, however the snooze got there.
+ *
  * Dot's #804 hold: a count and the list under it must be one read. The
  * snapshot below is ONE statement, so its counts and both kinds' pages come
  * from one database snapshot; a question settled mid-read can't make them
@@ -32,6 +42,9 @@ export type QuestionsWaiting = {
   nextDrop: string | null;
   /** Merge prompts (kind merge_pr) waiting on the owner, counted apart. */
   mergeRequests?: number;
+  /** Waiting questions currently put away from the overlay only (snoozed);
+   * they are still inside `total` — an overlay snooze is not a resolution. */
+  snoozed?: number;
 };
 
 export const NO_QUESTIONS: QuestionsWaiting = {
@@ -105,6 +118,7 @@ type SnapshotRow = {
   high_risk: number;
   next_drop: Date | string | null;
   merge_requests: number;
+  snoozed: number;
   question_rows: WaitingRow[] | string | null;
   question_after: number;
   merge_rows: WaitingRow[] | string | null;
@@ -128,13 +142,22 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
     WITH w AS (
       SELECT id::text AS id, project, status, created_at, payload,
              COALESCE(payload->>'kind', '') = 'merge_pr' AS is_merge,
-             COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k
+             COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k,
+             -- Overlay snooze (#833 r2): put away from the overlay only,
+             -- and only while the snooze is in the future AND the row is
+             -- not due — a deadline at or past now is never hidden, even
+             -- if it was shortened after the snooze was stamped. A stored
+             -- value that is not a well-formed timestamp is no snooze at
+             -- all: the shape check keeps the cast from ever seeing it
+             -- (a malformed value used to crash the whole snapshot).
+             CASE WHEN payload->>'snoozed_until' ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[T ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):?[0-5][0-9])$'
+                  THEN (payload->>'snoozed_until')::timestamptz > now()
+                       AND COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) > now()
+                  ELSE FALSE END AS overlay_snoozed
       FROM questions
       WHERE tenant_id = ${tenantId}::uuid
         AND status IN ('open', 'escalated', 'asked')
         AND payload->>'answer' IS NULL
-        AND CASE WHEN payload->>'snoozed_until' IS NULL THEN TRUE
-              ELSE (payload->>'snoozed_until')::timestamptz <= now() END
         AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
           AND payload->>'escalated_at' IS NULL
           AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
@@ -148,12 +171,12 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
       FROM w
     ),
     qa AS (
-      SELECT * FROM wc WHERE NOT is_merge
+      SELECT * FROM wc WHERE NOT is_merge AND NOT overlay_snoozed
         AND (${q?.k ?? null}::text IS NULL
           OR (sort_k, created_at, id COLLATE "C") > (${q?.k ?? null}::timestamptz, ${q?.c ?? null}::timestamptz, ${q?.id ?? null}::text COLLATE "C"))
     ),
     ma AS (
-      SELECT * FROM wc WHERE is_merge
+      SELECT * FROM wc WHERE is_merge AND NOT overlay_snoozed
         AND (${m?.k ?? null}::text IS NULL
           OR (sort_k, created_at, id COLLATE "C") > (${m?.k ?? null}::timestamptz, ${m?.c ?? null}::timestamptz, ${m?.id ?? null}::text COLLATE "C"))
     ),
@@ -167,6 +190,7 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
       (SELECT min((payload->>'decide_at')::timestamptz) FROM w
         WHERE NOT is_merge AND payload->>'authority' = 'owner') AS next_drop,
       (SELECT count(*) FROM w WHERE is_merge)::int AS merge_requests,
+      (SELECT count(*) FROM w WHERE NOT is_merge AND overlay_snoozed)::int AS snoozed,
       (SELECT COALESCE(json_agg(json_build_object(
           'id', id, 'project', project, 'status', status, 'created_at', created_at,
           'payload', payload, 'cursor', cursor)
@@ -204,6 +228,7 @@ export function foldSnapshot(result: unknown): WaitingSnapshot {
       highRisk: Number(r.high_risk),
       nextDrop: iso(r.next_drop),
       mergeRequests: Number(r.merge_requests ?? 0),
+      snoozed: Number(r.snoozed ?? 0),
     },
     questions: page(rowsOf(r.question_rows), r.question_after),
     merges: page(rowsOf(r.merge_rows), r.merge_after),

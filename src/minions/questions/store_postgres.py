@@ -49,6 +49,76 @@ class PostgresQuestionStore:
                 ),
             )
 
+    def append_context_if_live(
+        self,
+        question_id: UUID | str,
+        note: str,
+        *,
+        related_decision_id: UUID | str,
+        asker_role: str,
+    ) -> bool:
+        """Atomically append ``note`` to a question's context (#833 r2).
+
+        One UPDATE, guarded on the row as it stands at write time: same id,
+        still live, still unanswered, still bound to the same decision +
+        asker role. The new context is computed from the row's own current
+        payload inside the statement, so a concurrent owner write (an
+        answer, a snooze) is never overwritten by a stale snapshot — the
+        append either lands on the current row or does not land at all.
+        Returns True when the note stands in the row's context afterwards
+        (appended now, or already there); False otherwise.
+        """
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE questions
+                SET payload = payload || jsonb_build_object(
+                    'context',
+                    CASE WHEN COALESCE(payload->>'context', '') = ''
+                         THEN 'Why it stopped: ' || %s
+                         ELSE payload->>'context'
+                              || '\n\nAdditional blocked-run context: ' || %s
+                    END)
+                WHERE id = %s
+                  AND status IN ('open', 'escalated', 'asked')
+                  AND payload->>'answer' IS NULL
+                  AND payload->>'related_decision_id' = %s
+                  AND payload->>'asker_role' = %s
+                  AND position(%s in COALESCE(payload->>'context', '')) = 0
+                RETURNING id
+                """,
+                (
+                    note,
+                    note,
+                    str(question_id),
+                    str(related_decision_id),
+                    asker_role,
+                    note,
+                ),
+            )
+            if cur.fetchone() is not None:
+                return True
+            # No row updated: either the note was already recorded (the
+            # position guard above), or the row is no longer the live,
+            # unanswered question it was addressed to. Tell them apart with
+            # a read — it writes nothing, so it cannot clobber anything.
+            cur.execute(
+                "SELECT status, payload FROM questions WHERE id = %s",
+                (str(question_id),),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return False
+        payload = row[1] if isinstance(row[1], dict) else json.loads(row[1])
+        q = QuestionRecord.model_validate(payload)
+        return (
+            row[0] in ("open", "escalated", "asked")
+            and q.answer is None
+            and str(q.related_decision_id) == str(related_decision_id)
+            and q.asker_role == asker_role
+            and note in (q.context or "")
+        )
+
     def get(self, question_id: UUID | str) -> QuestionRecord | None:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(

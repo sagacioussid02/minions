@@ -367,10 +367,10 @@ def _guardrail_plan_fingerprint(decision: Decision) -> str:
     """Content key for the plan a guardrail question is asked about.
 
     Stamped on the question at filing (``filed_snapshot``) and recomputed on
-    later blocked passes: an answered guardrail question suppresses re-filing
-    only while the plan it was asked about is unchanged, so the fingerprint
-    covers exactly the plan's content — summary, plan text and the
-    structured plan.
+    later blocked passes. One half of the incident key (see
+    :func:`_guardrail_incident_key`): it covers exactly the plan's content —
+    summary, plan text and the structured plan — so a materially changed
+    plan is a different incident, never the same one under a new title.
     """
     import hashlib
     import json
@@ -385,6 +385,44 @@ def _guardrail_plan_fingerprint(decision: Decision) -> str:
         ),
     }
     return hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
+    """Stable key for WHAT stopped the run — the incident's other half.
+
+    The diagnostic is one ``"; "``-joined line per field (see
+    :func:`blocked_diagnostic`); most of it is per-run noise (task ids,
+    preflight output). Two segments name the block itself and are stable
+    across passes for the same block: the run's stated ``reason:`` and the
+    ``rejected paths:`` it was stopped on. A different protected path (or a
+    different stated reason) is a different block and must key differently;
+    the same block re-checked an hour later keys the same.
+    """
+    import hashlib
+    import re
+
+    segments: list[str] = []
+    if diagnostic:
+        for label in ("reason:", "rejected paths:"):
+            for segment in diagnostic.split("; "):
+                if segment.startswith(label):
+                    segments.append(segment.strip())
+                    break
+    if not segments:
+        segments.append(f"reason: {reason}")
+    joined = "\n".join(re.sub(r"\s+", " ", s) for s in segments)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _guardrail_incident_key(decision: Decision, fingerprint: str, cause_key: str) -> str:
+    """One guardrail incident = this decision + this plan revision + this
+    block cause. Stamped on the question at filing; every later filing
+    decision for the decision is made per incident, never per decision
+    alone (#833 r2)."""
+    import hashlib
+
+    raw = f"{decision.id}|{fingerprint}|{cause_key}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _escalate_blocked_run(
@@ -402,14 +440,32 @@ def _escalate_blocked_run(
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
 
-    The dedupe looks at every live status, not just ESCALATED: the question
-    sweep promotes a fresh question to ASKED within minutes, and a dedupe
-    that only sees ESCALATED goes blind at exactly that point — the blocked
-    decision then re-files hourly (the sidspace loop: 18 rows for one
-    decision). An ANSWERED guardrail question also suppresses re-filing
-    while the decision's plan is unchanged (see
-    :func:`_guardrail_plan_fingerprint`); a materially changed plan may ask
-    again.
+    Filing is governed per INCIDENT — decision + plan revision + block cause
+    (see :func:`_guardrail_incident_key`) — under three rules (#833 r2):
+
+    - While any guardrail question for the decision is live, a blocked pass
+      adds its evidence to that question's context and files nothing. The
+      dedupe looks at every live status, not just ESCALATED: the question
+      sweep promotes a fresh question to ASKED within minutes, and a dedupe
+      that only sees ESCALATED goes blind at exactly that point — the
+      blocked decision then re-files hourly (the sidspace loop: 18 rows for
+      one decision). The context append is the store's atomic
+      ``append_context_if_live``: a whole-record save from the listed
+      snapshot could revert an owner answer (or a fresh snooze) that landed
+      in between, so there is deliberately no save fallback.
+    - An ANSWERED question suppresses only its own incident, and only
+      bounded: this filer never reads prose answers as a release (applying
+      answers is #779's work, not this one's), so after an answer the same
+      incident may be asked ONCE more as a follow-up if the block is still
+      there, and never again for that incident key. A different incident —
+      a materially changed plan, or a different block cause on the same
+      plan — is a new incident and is asked; an old answer never silences
+      a distinct scope.
+    - A question filed before incident stamps existed (legacy) is only a
+      one-time dedupe hint: it suppresses a pass whose evidence is exactly
+      the evidence already in its context (the production sidspace row).
+      A new diagnostic breaks the hint — a matching summary alone proves
+      neither an unchanged plan nor an owner resolution.
 
     Delivery-floor D4: while a PO replan is still available for the blocked
     task (``replan_available``), no "Edit the plan so…" question is filed —
@@ -422,12 +478,17 @@ def _escalate_blocked_run(
     from minions.questions.ask import ask, blocks_decision
 
     try:
+        # Every status: the incident bound below must see a follow-up that
+        # already ran its course (decided/dropped after owner silence), not
+        # just live and answered rows, or it would grant another follow-up
+        # each time one settles.
         guardrail = [
             q
-            for status in (*LIVE_STATUSES, QuestionStatus.ANSWERED)
+            for status in QuestionStatus
             for q in questions_store.list_by_status(status)
             if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail"
         ]
+        note = diagnostic or reason
         live = sorted(
             (q for q in guardrail if q.status in LIVE_STATUSES),
             key=lambda q: q.created_at,
@@ -435,57 +496,105 @@ def _escalate_blocked_run(
         if live:
             q = live[0]
             # #423: the asked question is frozen once it exists (it is
-            # escalated to the owner on creation). A later blocked run
-            # may add context, but must not rewrite the question.
-            note = diagnostic or reason
-            if note and note not in (q.context or ""):
-                q.context = (
-                    f"{q.context}\n\nAdditional blocked-run context: {note}"
-                    if q.context
-                    else f"Why it stopped: {note}"
+            # escalated to the owner on creation). A later blocked run may
+            # add context, but must not rewrite the question — and the
+            # append must be atomic (see the docstring): if the row was
+            # answered or settled between the list and here, the append
+            # simply does not land and this pass files nothing either; the
+            # next pass re-reads and applies the answered rules below.
+            append = getattr(questions_store, "append_context_if_live", None)
+            if note and append is not None and note not in (q.context or ""):
+                append(
+                    q.id,
+                    note,
+                    related_decision_id=decision.id,
+                    asker_role="engineer_guardrail",
                 )
-                questions_store.save(q)
             return
         fingerprint = _guardrail_plan_fingerprint(decision)
+        incident = _guardrail_incident_key(
+            decision, fingerprint, _guardrail_cause_key(reason, diagnostic)
+        )
+
+        def _file(*, follow_up: bool) -> None:
+            title = f" ({task.title})" if task is not None else ""
+            questions_store.save(
+                ask(
+                    project=decision.project,
+                    asker_role="engineer_guardrail",
+                    asker_agent_id=f"engineer@{decision.project}",
+                    question=(
+                        f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
+                        "Edit the plan so the claim holds, or tell the crew to drop it."
+                    ),
+                    context=f"Why it stopped: {diagnostic or reason}",
+                    why=(
+                        "A guardrail stopped the engineer before any code changed; "
+                        "the sprint's work stays parked until the plan is fixed or dropped."
+                    ),
+                    default=(
+                        "Nothing in the repository changes and this sprint's blocked work stays "
+                        "parked. At the deadline the Product Owner decides how to go on, and "
+                        "you're told. Other work goes on."
+                    ),
+                    blocks=blocks_decision(decision.id),
+                    related_decision_id=decision.id,
+                    escalate="a guardrail blocked the sprint's work",
+                    authority="owner",
+                    filed_snapshot={
+                        "plan_fingerprint": fingerprint,
+                        "incident_key": incident,
+                        "follow_up": follow_up,
+                    },
+                )
+            )
+
+        same_incident = [
+            q
+            for q in guardrail
+            if (q.filed_snapshot or {}).get("incident_key") == incident
+            # A copy the sweep withdrew as a duplicate of the standing row
+            # never asked anything itself; it does not spend the incident's
+            # follow-up.
+            and not (
+                q.status == QuestionStatus.WITHDRAWN
+                and "same question as" in (q.withdrawn_reason or "")
+            )
+        ]
+        if same_incident:
+            # This incident was already put to the owner. If it was answered
+            # and this is its first recurrence, ask once more as a follow-up
+            # (the answer's effect is #779's to apply; silence here would
+            # claim a resolution this filer cannot prove). If it closed any
+            # other way — decided, dropped, withdrawn, or the follow-up
+            # already ran — the incident has had its asks; the block itself
+            # stays recorded on the run and the task either way.
+            if len(same_incident) < 2 and any(
+                q.status == QuestionStatus.ANSWERED for q in same_incident
+            ):
+                _file(follow_up=True)
+            return
         for q in guardrail:
             if q.status != QuestionStatus.ANSWERED:
                 continue
-            stamp = (q.filed_snapshot or {}).get("plan_fingerprint")
-            if stamp is not None:
-                if stamp == fingerprint:
-                    return
-            elif decision.summary and decision.summary in q.question:
-                # Filed before the stamp existed: the question text quotes
-                # the plan's summary verbatim, so a summary that still
-                # matches is the same plan the owner already answered.
+            stamp = q.filed_snapshot or {}
+            if stamp.get("incident_key"):
+                continue  # governed by the same-incident rules above
+            if stamp.get("plan_fingerprint") not in (None, fingerprint):
+                continue  # a stamped plan that has since changed: new incident
+            # Legacy row (filed before incident stamps): a one-time dedupe
+            # hint only. It covers this pass solely when the evidence is
+            # exactly what the owner already saw and answered — the summary
+            # still quoted in its text AND this pass's diagnostic already in
+            # its context. A different diagnostic is new evidence and asks.
+            if (
+                decision.summary
+                and decision.summary in q.question
+                and note
+                and note in (q.context or "")
+            ):
                 return
-        title = f" ({task.title})" if task is not None else ""
-        questions_store.save(
-            ask(
-                project=decision.project,
-                asker_role="engineer_guardrail",
-                asker_agent_id=f"engineer@{decision.project}",
-                question=(
-                    f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
-                    "Edit the plan so the claim holds, or tell the crew to drop it."
-                ),
-                context=f"Why it stopped: {diagnostic or reason}",
-                why=(
-                    "A guardrail stopped the engineer before any code changed; "
-                    "the sprint's work stays parked until the plan is fixed or dropped."
-                ),
-                default=(
-                    "Nothing in the repository changes and this sprint's blocked work stays "
-                    "parked. At the deadline the Product Owner decides how to go on, and "
-                    "you're told. Other work goes on."
-                ),
-                blocks=blocks_decision(decision.id),
-                related_decision_id=decision.id,
-                escalate="a guardrail blocked the sprint's work",
-                authority="owner",
-                filed_snapshot={"plan_fingerprint": fingerprint},
-            )
-        )
+        _file(follow_up=False)
     except Exception:  # noqa: BLE001 — the block is already recorded on the run
         return
 

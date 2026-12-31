@@ -23,6 +23,24 @@ const HIDDEN_KEY = "minions.overlay.hidden";
 // The inbox pages list every question already.
 const INBOX_PATHS = ["/hq/decisions"];
 
+/**
+ * A question put away from the overlay, and when it comes back: the
+ * deadline the snooze route persisted, not "for this session" (#833 r2).
+ * The session copy is only the instant first layer — the server's
+ * `snoozed_until` governs, an expired entry is pruned (and the read
+ * restarted, since the question may outrank rows already read), and a
+ * save that fails brings the question back with the failure said out
+ * loud. This is an overlay snooze only; the crew's email nudges follow
+ * their own schedule.
+ */
+type HiddenEntry = { id: string; until: number };
+
+const SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+function liveHidden(entries: HiddenEntry[], now: number): string[] {
+  return entries.filter((e) => e.until > now).map((e) => e.id);
+}
+
 function deadline(q: WaitingQuestion): string | null {
   if (!q.decide_at) return null;
   const at = new Date(q.decide_at);
@@ -36,8 +54,8 @@ function deadline(q: WaitingQuestion): string | null {
 /**
  * Waiting questions as a non-blocking overlay on every HQ page (R10): a card
  * in the corner, no backdrop, so the page stays usable. Answer, go with the
- * default, or put it away — hidden for this session at once and snoozed on
- * the server until tomorrow or its deadline (it stays in the inbox).
+ * default, or put it away — snoozed on the server until tomorrow or its
+ * deadline, whichever is sooner (it stays in the inbox).
  */
 export function QuestionOverlay() {
   const pathname = usePathname();
@@ -46,7 +64,7 @@ export function QuestionOverlay() {
   stateRef.current = state;
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [hidden, setHidden] = useState<string[]>([]);
+  const [hidden, setHidden] = useState<HiddenEntry[]>([]);
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
   const [ready, setReady] = useState(false);
@@ -59,9 +77,16 @@ export function QuestionOverlay() {
   // (lib/question-overlay). The counts are never decremented here: after an
   // answer the overlay starts a fresh read, and an older read's answer is
   // dropped by its generation.
+  const storeHidden = useCallback((next: HiddenEntry[]) => {
+    setHidden(next);
+    try {
+      sessionStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
+    } catch {}
+  }, []);
+
   const read = useCallback(async () => {
     const s = stateRef.current;
-    const kinds = kindsToRead(s, hiddenRef.current);
+    const kinds = kindsToRead(s, liveHidden(hiddenRef.current, Date.now()));
     if (kinds.length === 0) return;
     setLoading(true);
     try {
@@ -79,39 +104,90 @@ export function QuestionOverlay() {
   }, []);
   useEffect(() => {
     try {
-      setHidden(JSON.parse(sessionStorage.getItem(HIDDEN_KEY) ?? "[]") as string[]);
+      const raw = JSON.parse(sessionStorage.getItem(HIDDEN_KEY) ?? "[]") as unknown;
+      const now = Date.now();
+      // Entries are {id, until}; anything else (the old bare-id shape
+      // carried no deadline) is dropped — if that put-away reached the
+      // server, the snapshot itself leaves the row out while it lasts.
+      setHidden(
+        Array.isArray(raw)
+          ? raw.filter(
+              (e): e is HiddenEntry =>
+                typeof e === "object" &&
+                e !== null &&
+                typeof (e as HiddenEntry).id === "string" &&
+                typeof (e as HiddenEntry).until === "number" &&
+                (e as HiddenEntry).until > now,
+            )
+          : [],
+      );
     } catch {
       setHidden([]);
     }
     setReady(true);
   }, []);
 
-  const toRead = kindsToRead(state, hidden).join();
+  // When a put-away runs out, prune it and read from the start again: the
+  // question whose snooze expired may outrank rows already read, and the
+  // cursors only move forward within a read. Checked on focus and on a
+  // timer, so a question left open in a tab comes back on time.
+  const refreshExpired = useCallback(() => {
+    const now = Date.now();
+    const cur = hiddenRef.current;
+    if (!cur.some((e) => e.until <= now)) return;
+    storeHidden(cur.filter((e) => e.until > now));
+    setState((cur2) => freshState(cur2));
+  }, [storeHidden]);
+  useEffect(() => {
+    if (!ready) return;
+    window.addEventListener("focus", refreshExpired);
+    const t = setInterval(refreshExpired, 30_000);
+    return () => {
+      window.removeEventListener("focus", refreshExpired);
+      clearInterval(t);
+    };
+  }, [ready, refreshExpired]);
+
+  const activeHidden = liveHidden(hidden, Date.now());
+  const toRead = kindsToRead(state, activeHidden).join();
   useEffect(() => {
     // Read the page each kind needs, one read at a time, until the top row is safe to show.
     if (ready && !loading && !loadError && toRead) void read();
   }, [ready, loading, loadError, toRead, state, read]);
 
-  const hide = useCallback((id: string) => {
-    setHidden((h) => {
-      const next = [...h, id];
-      try {
-        sessionStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
-      } catch {}
-      return next;
-    });
-    setDraft("");
-    setError(null);
-    // Persist the put-away server-side too (question-loop fix): the
-    // session hide above is the instant first layer, but on its own the
-    // same standing question resurfaced in every new browser session.
-    // Fire-and-forget — a failed snooze changes nothing on screen.
-    void fetch("/api/questions/snooze", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ question_id: id }),
-    }).catch(() => {});
-  }, []);
+  const hide = useCallback(
+    (id: string) => {
+      // Put it away at once, provisionally until the longest snooze the
+      // server grants; the persisted deadline replaces the provisional
+      // one when the save lands.
+      storeHidden([
+        ...hiddenRef.current.filter((e) => e.id !== id),
+        { id, until: Date.now() + SNOOZE_MS },
+      ]);
+      setDraft("");
+      setError(null);
+      void (async () => {
+        try {
+          const r = await fetch("/api/questions/snooze", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ question_id: id }),
+          });
+          if (!r.ok) throw new Error(String(r.status));
+          const d = (await r.json()) as { snoozed_until?: string };
+          const until = d.snoozed_until ? Date.parse(d.snoozed_until) : NaN;
+          if (!Number.isFinite(until)) throw new Error("snooze without a deadline");
+          storeHidden([...hiddenRef.current.filter((e) => e.id !== id), { id, until }]);
+        } catch {
+          // The put-away did not persist: bring the question back and say
+          // so, instead of leaving it hidden on a save that never landed.
+          storeHidden(hiddenRef.current.filter((e) => e.id !== id));
+          setError("That put-away couldn't be saved, so the question is back. It also stays in your Decisions inbox.");
+        }
+      })();
+    },
+    [storeHidden],
+  );
 
   const answer = useCallback(
     async (q: WaitingQuestion, text: string) => {
@@ -138,7 +214,7 @@ export function QuestionOverlay() {
 
   if (INBOX_PATHS.some((p) => pathname?.startsWith(p))) return null;
   const stalled = state.stalls >= MAX_STALLS;
-  const q = topToShow(state, hidden);
+  const q = topToShow(state, activeHidden);
   const counts = state.counts;
   if (!q) {
     if (!loadError && !stalled) return null;
