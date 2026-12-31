@@ -97,16 +97,18 @@ export function tenantDailyCap(tenant: {
 
 /**
  * Return the signed-in tenant's cumulative agent_chat spend today, in USD.
- * Per tenant, so one tenant can't use up another's daily cap. Safe: returns 0 if
- * cost_log is empty/missing or anything goes wrong — never blocks a
- * legitimate operator turn behind an observability hiccup.
+ * Per tenant, so one tenant can't use up another's daily cap. Fails closed
+ * (returns Infinity) if the read fails — the same posture as the global cap
+ * below: unknown spend is treated as over cap, never as $0, so a broken
+ * query can't admit paid chat past the tenant's limit (#166). A successful
+ * read of a genuinely empty ledger still returns 0 and admits.
  */
 export async function agentChatSpendTodayUsd(): Promise<number> {
   try {
     return await agentChatSpendToday(await getTenantId());
   } catch (err) {
-    console.warn("[agent-chat cost] spend-today query failed; returning 0", err);
-    return 0;
+    console.warn("[agent-chat cost] spend-today query failed; failing closed", err);
+    return Number.POSITIVE_INFINITY;
   }
 }
 

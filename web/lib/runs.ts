@@ -709,10 +709,15 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
 /** The tenant's agent-chat spend today. */
 export async function agentChatSpendToday(tid: string): Promise<number> {
   const s = sql();
+  // Canonical ledger bounds (spendWindowBounds): the day is the UTC
+  // calendar day, computed in JS and bound as a parameter — never
+  // DATE_TRUNC on NOW(), which follows the database session timezone
+  // and can shift the window by hours (#166).
+  const { dayStart } = spendWindowBounds(new Date());
   const rows = (await s`
     SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
     FROM cost_log
-    WHERE ts >= DATE_TRUNC('day', NOW())
+    WHERE ts >= ${dayStart.toISOString()}::timestamptz
       AND tenant_id = ${tid}
       AND payload->>'surface' = 'agent_chat'
   `) as Array<{ total: number }>;
@@ -723,10 +728,11 @@ export async function agentChatSpendToday(tid: string): Promise<number> {
 export async function agentChatSpendTodayAllTenants(): Promise<number> {
   const s = sql();
   // tenant-scoping: allow-global — the global cap must sum every tenant.
+  const { dayStart } = spendWindowBounds(new Date());
   const rows = (await s`
     SELECT COALESCE(SUM(cost_usd), 0)::float8 AS total
     FROM cost_log
-    WHERE ts >= DATE_TRUNC('day', NOW())
+    WHERE ts >= ${dayStart.toISOString()}::timestamptz
       AND payload->>'surface' = 'agent_chat'
   `) as Array<{ total: number }>;
   return num(rows[0]?.total);
