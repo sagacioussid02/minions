@@ -292,7 +292,12 @@ one before it.
   the merge effect and stops replay of historical unbound answers. The changes
   and close effects keep working as they do now, under their existing
   validation, until a typed equivalent replaces each one. Neither is turned
-  off before its replacement is live.
+  off before its replacement is live. They act only on a fresh, currently
+  scoped ask: the exact current repo, project and PR, the full current head,
+  and the current owner's authorization. Today's URL check and prefix head
+  comparison are not that contract. Any other answered row gets
+  `legacy_answer_unverified` and a new scoped question, never a replay. A hold
+  stays a no-op.
 - A merge grant never closes a PR. Historical effects that were already
   applied stay immutable.
 

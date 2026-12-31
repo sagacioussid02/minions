@@ -50,15 +50,24 @@ A route SHALL be keyed by tenant, immutable project id, channel, recipient and c
 
 ### Requirement: One Needs-You item and gate 11 read the route
 
-An unproven route with consent SHALL show exactly one Needs-You item per project per config generation, with send-test inline, deduplicated retries and no emails. The item SHALL close only on a proof at the current generation. Gate 11 SHALL read the route state, and every other merge gate SHALL still apply.
+An unproven route with consent SHALL show exactly one Needs-You item per project per config generation, with send-test inline, deduplicated retries and no extra reminder emails (the test notification itself is still sent). The item SHALL close only on a proof at the current generation. Gate 11 SHALL read the route state, and every other merge gate SHALL still apply.
 
 #### Scenario: A founder project after one owner action
 - **WHEN** the owner re-confirms consent or presses send-test and the test is observed
 - **THEN** the item closes and gate 11 passes, and the next low-risk, exact-head-reviewed, CI-green crew PR still clears every other gate
 
-#### Scenario: Refusals
-- **WHEN** consent is revoked at the same moment, two workers send the same test, or the result cannot be persisted
-- **THEN** the route is not PROVEN and the gate refuses
+#### Scenario: Two workers claim the same test
+- **WHEN** two workers claim the same route and request generation
+- **THEN** only the winning claim sends, the duplicate claimant sends nothing, and the winner's valid proof stands
+
+#### Scenario: Consent revoked
+- **WHEN** consent is revoked while a test request is pending or after the route is PROVEN
+- **THEN** the pending automatic request is not sent and merge dispatch is blocked, independently of the proof, and an existing valid proof is not deleted
+- **AND** an explicit owner send-test stays available as its own authorized test, where current policy allows it, and never counts as merge consent
+
+#### Scenario: A new result cannot be persisted
+- **WHEN** a new test result cannot be persisted, or the effective route state is stale or unknown
+- **THEN** that result neither creates nor advances a proof, and the gate fails closed on the unknown state
 
 #### Scenario: Personas #124
 - **WHEN** the notifier is proven on twin/personas
