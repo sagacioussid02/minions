@@ -17,7 +17,8 @@ exceptions:
 * ``JobFailedError`` (or any other exception) is a failed attempt: retry with
   backoff, or dead.
 * ``JobDeferredError`` means "not now, not my fault" (the tenant's execute lock is
-  busy): the attempt is refunded.
+  busy, or a dated backoff whose deadline the error carries): the attempt is
+  refunded and the same job is rescheduled, at the deadline when one is known.
 * Returning a string completes the job with that ``outcome`` note.
 
 The ritual entry points catch per-project errors and *return* them, so the
@@ -73,10 +74,20 @@ class JobBlockedError(JobFailedError):
 class JobDeferredError(Exception):
     """A handler cannot run yet for reasons that aren't the job's fault."""
 
-    def __init__(self, reason: str, delay: timedelta = EXECUTE_LOCK_RETRY) -> None:
+    def __init__(
+        self,
+        reason: str,
+        delay: timedelta = EXECUTE_LOCK_RETRY,
+        *,
+        retry_at: datetime | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.delay = delay
+        # An authoritative deadline when the caller knows one (a backoff
+        # expiry, #543): the worker defers the job to it instead of
+        # now + delay, so the next run lands when the wait actually ends.
+        self.retry_at = retry_at
 
 
 # Kinds that succeed many times a day and write no "done" activity row: a
@@ -194,7 +205,12 @@ def _run_job(deps: WorkerDeps, job: Job, worker_id: str) -> JobResult:
             with _active(run):
                 outcome = _invoke(deps, job)
         except JobDeferredError as deferred:
-            until = deps.clock() + deferred.delay
+            now = deps.clock()
+            until = deferred.retry_at
+            if until is None or until <= now:
+                # No known deadline (or a stale one): fall back to the
+                # delay, so a deferral never lands in the past and spins.
+                until = now + deferred.delay
             deps.store.defer(
                 job.id,
                 until,
@@ -477,6 +493,14 @@ def make_planning_handler(
         if errors:
             raise JobFailedError("; ".join(o.error or "planning failed" for o in errors))
         o = outcomes[0]
+        retry_after = getattr(o, "retry_after", None)
+        if retry_after is not None:
+            # #543: a dated backoff (the clone-health cooldown) skipped
+            # this run. Waiting is not a completed planning pass: defer
+            # the same job to the authoritative deadline instead of
+            # succeeding, which would let the scheduler push the next
+            # run a whole cadence out.
+            raise JobDeferredError(o.error or "planning deferred", retry_at=retry_after)
         if o.status == "submitted":
             text = f"submitted proposal {o.decision_id}" if o.decision_id else "submitted"
             # #226: a failed owner notification is part of the outcome, not buried.
