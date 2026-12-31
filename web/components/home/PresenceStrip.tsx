@@ -90,22 +90,26 @@ export function PresenceStrip({ initialAgents }: { initialAgents: AgentState[] }
   // busiest one — the chips are people.
   const entries = useMemo(() => groupPresenceByPerson(presenceStrip(agents)), [agents]);
 
-  // The counts, though, are directory counts (#791): crewCounts over the
-  // raw rows is the one crew total every surface shares (Home strip,
-  // Roster, Floor bench), and the split files a person as crew when any
-  // of their rows has recorded work — the same definition the Roster's
-  // active/dormant split uses. The "Show all N crew" button reads these
-  // numbers, so it agrees with the Roster's "acted of total" instead of
-  // counting folded chips. The "show everyone" toggle names BOTH
-  // numbers, labelled: the dormant member-row count (the Roster's
-  // statistic) and the people the click actually reveals — the chips
-  // fold rows into people, so the two counts differ whenever a dormant
-  // row belongs to an acted person (Dot HOLD on #797).
-  const counts = useMemo(() => crewCounts(agents), [agents]);
+  // The counts, though, are directory counts (#791) over the POLLED
+  // snapshot alone (#797 r6, Dot r5 HOLD): crewCounts over the polled
+  // rows is the one crew total every surface shares (Home strip,
+  // Roster, Floor bench) — the chips above render the provisional
+  // SSE overlay, but a live patch must not mint recorded work or move
+  // a count between polls. The split files a person as crew when any
+  // of their POLLED rows has recorded work — the same definition the
+  // Roster's active/dormant split uses. The "Show all N crew" button
+  // reads these numbers, so it agrees with the Roster's "acted of
+  // total" instead of counting folded chips. The "show everyone"
+  // toggle names BOTH numbers, labelled: the dormant member-row count
+  // (the Roster's statistic) and the people the click actually
+  // reveals — the chips fold rows into people, so the two counts
+  // differ whenever a dormant row belongs to an acted person (Dot
+  // HOLD on #797).
+  const counts = useMemo(() => crewCounts(data.agents), [data.agents]);
   const [everyone, setEveryone] = useState(false);
   const { crew, others } = useMemo(
-    () => splitCrewByRecordedWork(entries, agents),
-    [entries, agents],
+    () => splitCrewByRecordedWork(entries, data.agents),
+    [entries, data.agents],
   );
   const shown = everyone ? entries : crew;
 
