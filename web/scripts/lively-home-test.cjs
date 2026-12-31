@@ -419,9 +419,15 @@ test("roster split: never-active seats are dormant, anyone with a record is acti
     in_flight: false,
     errored: true,
   });
+  // #797 r6 (Dot r5 HOLD): the split is HISTORY — a status-only
+  // "assigned" seat with no recorded event/output/decision is live
+  // signal, not recorded work, so qa@p is dormant here even though
+  // agentHasActivity (the live-or-history helper) still sees her.
   const { active, dormant } = lively.splitRoster([ghost, worker, assigned, broke]);
-  assert.deepEqual(active.map((a) => a.id), ["eng@p", "qa@p", "ops@p"]);
-  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared"]);
+  assert.deepEqual(active.map((a) => a.id), ["eng@p", "ops@p"]);
+  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared", "qa@p"]);
+  assert.equal(lively.agentHasRecordedWork(assigned), false);
+  assert.equal(lively.agentHasActivity(assigned), true);
   assert.equal(lively.agentHasActivity(ghost), false);
   assert.equal(lively.agentHasActivity(worker), true);
 });
