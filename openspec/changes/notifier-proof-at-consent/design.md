@@ -74,17 +74,12 @@ actually depend on it UNKNOWN or DEGRADED. There is no cross-tenant toggle. A
 configured fallback channel may carry notices only under an explicit policy,
 and it never heals the failed primary.
 
-## Open decision for Sidd (before the build)
+## Decided: provider_accepted counts as PROVEN (Sidd, Dec 31 11:26 MST, relayed by Muse)
 
-Does `provider_accepted` alone count as PROVEN, or only `owner_confirmed`?
-
-- **Lean (Claude):** `provider_accepted` counts in Phase 1, labelled honestly,
-  with the challenge link added so `owner_confirmed` arrives on the same
-  email. That is today's rule, which proved go-tally, ts-tally, hello-minions
-  and wordtally on Dec 17 and Dec 25. Requiring the click would re-block those
-  four for no new safety.
-- **Dot's point:** server acceptance is not inbox delivery. That is true, and it
-  is also the bar those projects already passed.
+`provider_accepted` alone counts as PROVEN in Phase 1. It is labelled as
+provider acceptance, never as "delivered". The challenge link still ships, so
+`owner_confirmed` can land on the same notice. This keeps today's bar, which
+go-tally, ts-tally, hello-minions and wordtally passed on Dec 17 and Dec 25.
 
 ## Deferred: Phase 2, degraded-mode merges (separate spec, not now)
 

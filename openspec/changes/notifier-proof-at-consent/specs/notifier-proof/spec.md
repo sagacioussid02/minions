@@ -30,7 +30,11 @@ A route SHALL be keyed by tenant, immutable project id, channel, recipient and c
 
 ### Requirement: Observations are labelled, authenticated and ordered
 
-`run_test` SHALL record `provider_accepted`, not "delivered". A click on the test notification's one-time challenge link SHALL record `owner_confirmed`. The token SHALL be single-use, short-lived and bound to the route and the owner. Each observation SHALL carry a per-route sequence number. An older success SHALL NOT clear a newer failure. Self-heal SHALL require a success on the same route at the current generation.
+`run_test` SHALL record `provider_accepted`, not "delivered", and in Phase 1 a `provider_accepted` observation at the current generation SHALL make the route PROVEN. A click on the test notification's one-time challenge link SHALL record `owner_confirmed`. The token SHALL be single-use, short-lived and bound to the route and the owner. Each observation SHALL carry a per-route sequence number. An older success SHALL NOT clear a newer failure. Self-heal SHALL require a success on the same route at the current generation.
+
+#### Scenario: Provider acceptance proves the route
+- **WHEN** the mail server accepts the test notification at the current generation
+- **THEN** the route is PROVEN, the record says provider acceptance and never "delivered", and a later click on the challenge link adds owner_confirmed to the same route
 
 #### Scenario: An old success after a new failure
 - **WHEN** a success with a lower sequence number is recorded after a failure

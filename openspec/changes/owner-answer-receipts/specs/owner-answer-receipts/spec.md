@@ -59,7 +59,7 @@ any action. Unproven or foreign scope SHALL NOT be exposed.
 
 ### Requirement: Typed scoped merge answers become grants, never prose replay (amendment, A5)
 
-An owner's merge answer SHALL become a grant only on a typed merge ask that enumerates its targets (repo id, PR number and node id, full head SHA, action merge) under an immutable set digest. The grant SHALL be parsed once at filing against that ask's closed affirmatives. It SHALL bind tenant, project id, repo id, owner id, question id and revision, consent generation, the set digest and an expiry. Owner-self phrasing SHALL record `owner_self` with no grant. Prose to any other kind of question SHALL stay advice. The legacy merge-answer path SHALL produce no grant or effect, and legacy rows SHALL be marked `legacy_answer_unverified` and never converted. The consumer SHALL claim each (grant, target) once by compare-and-set, recheck every binding under the row lock, and merge only through the existing crew-merge path, with no direct merge and no automatic undraft. It SHALL write exactly one receipt per target, typed `accepted_pending`, `applied` (only with a verified merge commit), `already_merged_externally`, `could_not_apply`, `declined` or `no_effect`. Every outcome SHALL be shown on the question, and the UI SHALL never show a grant as success.
+An owner's merge answer SHALL become a grant only on a typed merge ask that enumerates its targets (repo id, PR number and node id, full head SHA, action merge) under an immutable set digest. The grant SHALL be parsed once at filing against that ask's closed affirmatives. It SHALL bind tenant, project id, repo id, owner id, question id and revision, consent generation, the set digest and an `expires_at` that is the earlier of 24 hours and any existing authority's expiry. Owner-self phrasing SHALL record `owner_self` with no grant. Prose to any other kind of question SHALL stay advice. The legacy merge-answer path SHALL produce no grant or effect, and legacy rows SHALL be marked `legacy_answer_unverified` and never converted. The consumer SHALL claim each (grant, target) once by compare-and-set, recheck every binding under the row lock, and merge only through the existing crew-merge path, with no direct merge. The consumer MAY undraft a PR the crew itself opened, under existing authority, recording that as a separate receipt; it SHALL NOT undraft any other PR. It SHALL write exactly one receipt per target, typed `accepted_pending`, `applied` (only with a verified merge commit), `already_merged_externally`, `could_not_apply`, `declined` or `no_effect`. Every outcome SHALL be shown on the question, and the UI SHALL never show a grant as success.
 
 #### Scenario: A typed scoped yes
 - **WHEN** the owner accepts a typed merge ask for one PR at its exact head, and every merge gate passes
@@ -79,7 +79,8 @@ An owner's merge answer SHALL become a grant only on a typed merge ask that enum
 
 #### Scenario: A draft or failing check
 - **WHEN** a target PR is a draft or has a failing or missing check
-- **THEN** the target shows `accepted_pending` with a typed reason and the next actor, and is never undrafted by the consumer
+- **THEN** the target shows `accepted_pending` with a typed reason and the next actor
+- **AND** if the PR is the crew's own draft, the consumer may undraft it under existing authority with its own undraft receipt, and attempts the merge only after CI finishes at the resulting head; a draft the crew did not open is never undrafted
 
 #### Scenario: A stale worker or a duplicate dispatch
 - **WHEN** two workers or sweeps consume the same grant

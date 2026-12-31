@@ -157,8 +157,9 @@ grants, with no prose replay and no hand-merging. Claude's Dec 30 suggestion C
 hold on it stands. Read against main `35709f3`: `questions/merge_answers.py` and
 the `__main__.py` echo of merge-answer outcomes.
 
-**The rule change.** Today `merge_answers.py` says "a yes is the owner's to
-merge". The new rule: an owner's merge answer to a *typed, scoped* merge ask
+**The rule change (decided by Sidd, Dec 31).** Today `merge_answers.py` says
+"a yes is the owner's to merge". That rule is superseded for typed, scoped
+merge asks only. The new rule: an owner's merge answer to a *typed, scoped* merge ask
 becomes a grant that the crew carries out through the existing guarded merge
 path. Prose answers to anything else stay advice. A legacy answer is never
 replayed. Each slice below is a merge-only vertical slice, and none skips the
@@ -177,7 +178,7 @@ one before it.
 - The grant binds the tenant, project id, repo id, owner id, question id and
   accepted revision, the consent generation, the set digest and `expires_at`.
   `expires_at` is the earlier of 24 hours and any existing authority's
-  expiry; the policy is Sidd's choice.
+  expiry (decided by Sidd, Dec 31).
 - A refusal or ambiguity at filing is recorded as a truthful disposition
   (`not_a_grant`, `ambiguous`, `wrong_kind`), never as an authorization.
 - The fence: the legacy `merge_answers` path can no longer produce a grant or
@@ -201,9 +202,11 @@ one before it.
 - The merge goes through the existing crew-merge path: exact full head,
   current PR identity, consent, freshness, exact-head review, CI, budget,
   risk and freeze, hold, lease, and two-write reconciliation.
-- There is no direct merge and no automatic undraft. If an already-authorized
-  crew action readies its own draft, that is a separate receipt, and CI must
-  finish at the resulting head.
+- There is no direct merge. The crew may undraft its *own* PR under existing
+  authority (decided by Sidd, Dec 31). That undraft is recorded as its own
+  receipt, separate from the merge receipt, and CI must finish at the
+  resulting head before the merge is attempted. The consumer never undrafts a
+  PR the crew did not open.
 - One receipt per target:
   - `accepted_pending`, with a typed reason (`draft`, `no_checks`,
     `ci_running`, `review_missing`, `budget_hold`) plus the next actor and time;
@@ -236,13 +239,15 @@ one before it.
 - It passes when each PR shows either a correct typed reason or a SHA-bound
   merge.
 
-### Open decisions for Sidd (before the build)
+### Decided by Sidd (Dec 31 11:26 MST, relayed by Muse)
 
-1. The grant lifetime. Dot suggests at most 24 hours.
-2. Whether the crew may undraft its *own* PRs under existing authority, as a
+1. A merge grant's `expires_at` is the earlier of 24 hours and any existing
+   authority's expiry.
+2. The crew may undraft its own PRs under existing authority, recorded as a
    separate receipt.
-3. Confirm that "a yes is the owner's to merge" is superseded for typed,
-   scoped asks only.
+3. "A yes is the owner's to merge" is superseded for typed, scoped merge asks
+   only. Prose answers to anything else stay advice, and legacy answers are
+   never replayed.
 
 ## Rollout
 

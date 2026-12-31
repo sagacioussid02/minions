@@ -40,9 +40,9 @@
   - **S3 (A3):** the crew-merge consumer and one receipt per target.
   - **S4 (A4):** every outcome on the question; remove the silent-skip echo.
   - **Toffoli acceptance:** see design.md, A5.
-  - **Decisions for Sidd before the build:** the grant lifetime (at most 24
-    hours, per Dot), whether the crew may undraft its own PRs as a separate
-    receipt, and confirming that "a yes is the owner's to merge" is superseded
+  - **Decided by Sidd (Dec 31):** the grant expires at the earlier of 24
+    hours and any existing authority's expiry; the crew may undraft its own
+    PRs as a separate receipt; "a yes is the owner's to merge" is superseded
     for typed, scoped asks only.
   - **Tests (Dot's list):** a positive case; "I'll merge it"; a yes to the
     wrong kind; an old or short SHA; a swapped project or repo with the same
