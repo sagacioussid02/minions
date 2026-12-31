@@ -36,7 +36,8 @@ function deadline(q: WaitingQuestion): string | null {
 /**
  * Waiting questions as a non-blocking overlay on every HQ page (R10): a card
  * in the corner, no backdrop, so the page stays usable. Answer, go with the
- * default, or put it away for this session (it stays in the inbox).
+ * default, or put it away — hidden for this session at once and snoozed on
+ * the server until tomorrow or its deadline (it stays in the inbox).
  */
 export function QuestionOverlay() {
   const pathname = usePathname();
@@ -101,6 +102,15 @@ export function QuestionOverlay() {
     });
     setDraft("");
     setError(null);
+    // Persist the put-away server-side too (question-loop fix): the
+    // session hide above is the instant first layer, but on its own the
+    // same standing question resurfaced in every new browser session.
+    // Fire-and-forget — a failed snooze changes nothing on screen.
+    void fetch("/api/questions/snooze", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question_id: id }),
+    }).catch(() => {});
   }, []);
 
   const answer = useCallback(

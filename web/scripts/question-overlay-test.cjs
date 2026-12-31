@@ -317,3 +317,23 @@ test("Decisions: a later page's counts replace page one's, and a change is said,
   assert.match(comp, /couldn&apos;t be read/);
   assert.doesNotMatch(comp, /d\.remaining\?\.\[kind\] \?\? 0/); // a missing count is never zero
 });
+
+test("a snoozed question is out of the waiting list until the snooze passes (question-loop fix)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const now = Date.now();
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const rows = [
+    [uid(1), { question: "snoozed", created_at: created, snoozed_until: new Date(now + 3600e3).toISOString() }],
+    [uid(2), { question: "snooze over", created_at: created, snoozed_until: new Date(now - 3600e3).toISOString() }],
+    [uid(3), { question: "never snoozed", created_at: created }],
+  ];
+  const values = rows
+    .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+  const load = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(load.questions.map((q) => q.question).sort().join(","), "never snoozed,snooze over");
+  assert.equal(load.counts.total, 2);
+  await pg.db.close();
+});

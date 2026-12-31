@@ -363,6 +363,30 @@ def _bump_machinery_attempts(
     return 1
 
 
+def _guardrail_plan_fingerprint(decision: Decision) -> str:
+    """Content key for the plan a guardrail question is asked about.
+
+    Stamped on the question at filing (``filed_snapshot``) and recomputed on
+    later blocked passes: an answered guardrail question suppresses re-filing
+    only while the plan it was asked about is unchanged, so the fingerprint
+    covers exactly the plan's content — summary, plan text and the
+    structured plan.
+    """
+    import hashlib
+    import json
+
+    plan = {
+        "summary": decision.summary,
+        "diff_or_plan": decision.diff_or_plan,
+        "structured_plan": (
+            decision.structured_plan.model_dump(mode="json")
+            if decision.structured_plan is not None
+            else None
+        ),
+    }
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _escalate_blocked_run(
     questions_store: QuestionStoreLike | None,
     decision: Decision,
@@ -378,6 +402,15 @@ def _escalate_blocked_run(
     for good. One question per decision, so a second blocked task or the next
     sweep does not pile up copies. Never raises: the run's own record stands.
 
+    The dedupe looks at every live status, not just ESCALATED: the question
+    sweep promotes a fresh question to ASKED within minutes, and a dedupe
+    that only sees ESCALATED goes blind at exactly that point — the blocked
+    decision then re-files hourly (the sidspace loop: 18 rows for one
+    decision). An ANSWERED guardrail question also suppresses re-filing
+    while the decision's plan is unchanged (see
+    :func:`_guardrail_plan_fingerprint`); a materially changed plan may ask
+    again.
+
     Delivery-floor D4: while a PO replan is still available for the blocked
     task (``replan_available``), no "Edit the plan so…" question is filed —
     the replan replaces the order instead of making the block the owner's
@@ -385,23 +418,46 @@ def _escalate_blocked_run(
     """
     if questions_store is None or replan_available:
         return
-    from minions.models.question import QuestionStatus
+    from minions.models.question import LIVE_STATUSES, QuestionStatus
     from minions.questions.ask import ask, blocks_decision
 
     try:
-        for q in questions_store.list_by_status(QuestionStatus.ESCALATED):
-            if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail":
-                # #423: the asked question is frozen once it exists (it is
-                # escalated to the owner on creation). A later blocked run
-                # may add context, but must not rewrite the question.
-                note = diagnostic or reason
-                if note and note not in (q.context or ""):
-                    q.context = (
-                        f"{q.context}\n\nAdditional blocked-run context: {note}"
-                        if q.context
-                        else f"Why it stopped: {note}"
-                    )
-                    questions_store.save(q)
+        guardrail = [
+            q
+            for status in (*LIVE_STATUSES, QuestionStatus.ANSWERED)
+            for q in questions_store.list_by_status(status)
+            if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail"
+        ]
+        live = sorted(
+            (q for q in guardrail if q.status in LIVE_STATUSES),
+            key=lambda q: q.created_at,
+        )
+        if live:
+            q = live[0]
+            # #423: the asked question is frozen once it exists (it is
+            # escalated to the owner on creation). A later blocked run
+            # may add context, but must not rewrite the question.
+            note = diagnostic or reason
+            if note and note not in (q.context or ""):
+                q.context = (
+                    f"{q.context}\n\nAdditional blocked-run context: {note}"
+                    if q.context
+                    else f"Why it stopped: {note}"
+                )
+                questions_store.save(q)
+            return
+        fingerprint = _guardrail_plan_fingerprint(decision)
+        for q in guardrail:
+            if q.status != QuestionStatus.ANSWERED:
+                continue
+            stamp = (q.filed_snapshot or {}).get("plan_fingerprint")
+            if stamp is not None:
+                if stamp == fingerprint:
+                    return
+            elif decision.summary and decision.summary in q.question:
+                # Filed before the stamp existed: the question text quotes
+                # the plan's summary verbatim, so a summary that still
+                # matches is the same plan the owner already answered.
                 return
         title = f" ({task.title})" if task is not None else ""
         questions_store.save(
@@ -427,6 +483,7 @@ def _escalate_blocked_run(
                 related_decision_id=decision.id,
                 escalate="a guardrail blocked the sprint's work",
                 authority="owner",
+                filed_snapshot={"plan_fingerprint": fingerprint},
             )
         )
     except Exception:  # noqa: BLE001 — the block is already recorded on the run

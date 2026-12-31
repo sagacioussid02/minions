@@ -101,6 +101,12 @@ class QuestionRecord(BaseModel):
     escalated_at: datetime | None = None
     escalation_reason: str | None = None
 
+    # Question-loop fix: the owner put this question away from the HQ
+    # overlay ("Not now"); the waiting query hides it until this passes.
+    # Written by the web snooze route into the payload — both stores
+    # persist the whole record as JSON, so the field needs no migration.
+    snoozed_until: datetime | None = None
+
     created_at: datetime = Field(default_factory=lambda: datetime.now(tz=UTC))
 
     # --- question-deadlines D1. All optional so older rows still parse. ---

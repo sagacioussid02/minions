@@ -133,6 +133,8 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
       WHERE tenant_id = ${tenantId}::uuid
         AND status IN ('open', 'escalated', 'asked')
         AND payload->>'answer' IS NULL
+        AND CASE WHEN payload->>'snoozed_until' IS NULL THEN TRUE
+              ELSE (payload->>'snoozed_until')::timestamptz <= now() END
         AND NOT (COALESCE(payload->>'target_role', '') = 'principal_engineer'
           AND payload->>'escalated_at' IS NULL
           AND COALESCE(payload->>'authority', '') NOT IN ('cto', 'owner'))
