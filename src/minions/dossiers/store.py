@@ -60,6 +60,52 @@ class DossierDraftStore:
         self.save(current)
         return True
 
+    def record_terminal_observation(self, draft: DossierDraft) -> bool:
+        """Update only GitHub read evidence for a terminal PR state.
+
+        The terminal counterpart of ``record_open_observation`` (#534 r2):
+        a verified merged/closed read reconciles the draft's evidence even
+        after the local lifecycle has settled, so a stale "open" stamp can
+        never outlive the PR it described. Same discipline — identity must
+        match, the stamp only moves forward, metadata only — plus two
+        terminal rules: "merged" is final (a later "closed" read never
+        downgrades it) and a "nonexistent" record (a 404 the founder sync
+        settled) is never overwritten from a sweep read. The local status
+        must still be live (``pr_open``) or already agree with the observed
+        terminal state, so this cannot rewrite a settled draft's history.
+        """
+        state = draft.gh_pr_state
+        if state not in ("merged", "closed"):
+            return False
+        current = self.get(str(draft.id))
+        if (
+            current is None
+            or current.project != draft.project
+            or current.pr_url != draft.pr_url
+            or current.pr_number != draft.pr_number
+            or draft.last_synced_at is None
+            or (
+                current.last_synced_at is not None and current.last_synced_at > draft.last_synced_at
+            )
+            or current.gh_pr_state == "nonexistent"
+            or (current.gh_pr_state == "merged" and state != "merged")
+        ):
+            return False
+        agrees = (
+            current.status is DossierStatus.PR_OPEN
+            or (state == "merged" and current.status is DossierStatus.MERGED)
+            or (
+                state == "closed" and current.status in (DossierStatus.KEPT, DossierStatus.REJECTED)
+            )
+        )
+        if not agrees:
+            return False
+        current.gh_pr_state = state
+        current.last_synced_at = draft.last_synced_at
+        current.pr_title = draft.pr_title
+        self.save(current)
+        return True
+
     def get(self, draft_id: str) -> DossierDraft | None:
         raw = self._load_all().get(draft_id)
         return DossierDraft.model_validate(raw) if raw else None

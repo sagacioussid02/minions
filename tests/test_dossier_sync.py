@@ -414,3 +414,55 @@ def test_open_observation_does_not_revert_concurrent_owner_decline(tmp_path: Pat
     saved = store.get(str(original.id))
     assert saved is not None and saved.status is DossierStatus.REJECTED
     assert saved.last_synced_at is None
+
+
+def test_terminal_observation_reconciles_a_settled_draft(tmp_path: Path) -> None:
+    """#534 r2: a draft the crew already merged locally can still take the
+    terminal GitHub evidence, so its stale "open" stamp does not outlive
+    the PR; and "merged" is final — a later "closed" read never
+    downgrades it, and an older stamp never overwrites a newer one."""
+    from datetime import UTC, datetime, timedelta
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    t0 = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+    original = store.save(_pr_open_draft(gh_pr_state="open", last_synced_at=t0))
+    original.status = DossierStatus.MERGED
+    store.save(original)
+    merged = original.model_copy(
+        update={"gh_pr_state": "merged", "last_synced_at": t0 + timedelta(minutes=15)}
+    )
+    assert store.record_terminal_observation(merged)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state == "merged"
+    assert saved.last_synced_at == t0 + timedelta(minutes=15)
+    assert saved.status is DossierStatus.MERGED
+
+    downgrade = original.model_copy(
+        update={"gh_pr_state": "closed", "last_synced_at": t0 + timedelta(minutes=30)}
+    )
+    assert not store.record_terminal_observation(downgrade)
+    older = original.model_copy(
+        update={"gh_pr_state": "merged", "last_synced_at": t0 + timedelta(minutes=5)}
+    )
+    assert not store.record_terminal_observation(older)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state == "merged"
+    assert saved.last_synced_at == t0 + timedelta(minutes=15)
+
+
+def test_terminal_observation_refuses_identity_and_state_mismatch(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    store = DossierDraftStore(tmp_path / "d.json")
+    t0 = datetime(2026, 12, 31, 12, 0, tzinfo=UTC)
+    original = store.save(_pr_open_draft())
+    wrong_pr = original.model_copy(
+        update={"gh_pr_state": "closed", "last_synced_at": t0, "pr_number": 8}
+    )
+    assert not store.record_terminal_observation(wrong_pr)
+    # A superseded draft's evidence is history; the CAS does not touch it.
+    store.save(original.model_copy(update={"status": DossierStatus.SUPERSEDED}))
+    closed = original.model_copy(update={"gh_pr_state": "closed", "last_synced_at": t0})
+    assert not store.record_terminal_observation(closed)
+    saved = store.get(str(original.id))
+    assert saved is not None and saved.gh_pr_state is None

@@ -3,7 +3,8 @@ import { sql } from "@/lib/db";
 import { DossierAskButtons } from "@/components/decisions/DossierAskButtons";
 import { LocalTime } from "@/components/time/LocalTime";
 import { planItemsOf } from "@/lib/decisions-inbox";
-import { dossierPrStateLabel } from "@/lib/dossier";
+import { dossierPrObservationMs, dossierPrStateLabel } from "@/lib/dossier";
+import { verifyPrUrl } from "@/lib/pr-verification";
 import { DOSSIER_DECISION_LINE } from "@/lib/launch-state";
 import { getCurrentTenant } from "@/lib/tenant";
 
@@ -31,6 +32,10 @@ type Row = {
   /** #534: the linked draft's GitHub observation, if any sync recorded one. */
   gh_pr_state: string | null;
   pr_synced_at: string | null;
+  /** The linked draft's local lifecycle, and the project's manifest repo
+   * the PR URL is verified against (#534 r2). */
+  draft_status: string | null;
+  project_repo: string | null;
 };
 
 /**
@@ -55,14 +60,26 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
                payload->>'dossier_head_sha' AS dossier_head,
                payload->>'dossier_target_path' AS dossier_path,
                payload->>'dossier_merge_blocked' AS dossier_blocked,
-               ds.gh_pr_state, ds.pr_synced_at
+               ds.gh_pr_state, ds.pr_synced_at, ds.draft_status, ds.project_repo
         FROM decisions
         LEFT JOIN LATERAL (
           SELECT dd.payload->>'gh_pr_state' AS gh_pr_state,
-                 dd.payload->>'last_synced_at' AS pr_synced_at
+                 dd.payload->>'last_synced_at' AS pr_synced_at,
+                 dd.status AS draft_status,
+                 tp.repo AS project_repo
           FROM dossier_drafts dd
+          LEFT JOIN LATERAL (
+            SELECT CASE WHEN COUNT(DISTINCT lower(NULLIF(t.manifest_json->'source'->>'repo', ''))) = 1
+                        THEN MIN(NULLIF(t.manifest_json->'source'->>'repo', '')) END AS repo
+            FROM tenant_projects t
+            WHERE t.tenant_id = ${tenant.tenant_id}::uuid
+              AND COALESCE(t.manifest_json->>'name', t.project) = decisions.project
+          ) tp ON TRUE
           WHERE dd.tenant_id = ${tenant.tenant_id}::uuid
             AND dd.id::text = decisions.payload->>'dossier_draft_id'
+            AND dd.project = decisions.project
+            AND dd.pr_url = decisions.payload->>'pr_url'
+            AND dd.pr_number::text = decisions.payload->>'dossier_pr_number'
           LIMIT 1
         ) ds ON TRUE
         WHERE tenant_id = ${tenant.tenant_id}::uuid AND id = ${id}::uuid
@@ -106,6 +123,14 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
   `) as Array<{ pr_url: string | null; skip_reason: string | null }>)[0];
   const items = planItemsOf(d.structured_plan);
   const created = d.created_at instanceof Date ? d.created_at.toISOString() : String(d.created_at);
+  // #534 r2: the linked draft's observation counts only when the ask's PR
+  // URL verifies against the project's manifest repo; an unverified
+  // reference is unconfirmed, never evidence. The observation's stamp is
+  // shown only when it is a real, past check time.
+  const prVerified = d.type === "dossier_merge" && verifyPrUrl(d.pr_url, d.project_repo).verified;
+  const ghState = prVerified ? d.gh_pr_state : null;
+  const syncedAt = prVerified ? d.pr_synced_at : null;
+  const checkedMs = dossierPrObservationMs(syncedAt);
 
   return (
     <main className="mx-auto w-full max-w-3xl px-6 py-6">
@@ -161,11 +186,11 @@ export default async function DecisionPage({ params }: { params: Promise<{ id: s
               )}
             </p>
             <p className="text-sm text-[var(--text-primary)]">
-              {dossierPrStateLabel(d.gh_pr_state, d.pr_synced_at)}
-              {d.pr_synced_at && (
+              {dossierPrStateLabel(ghState, syncedAt, Date.now(), prVerified ? d.draft_status : null)}
+              {syncedAt && checkedMs !== null && (
                 <>
                   {" "}
-                  Last checked <LocalTime iso={d.pr_synced_at} variant="datetime" />.
+                  Last checked <LocalTime iso={syncedAt} variant="datetime" />.
                 </>
               )}
             </p>

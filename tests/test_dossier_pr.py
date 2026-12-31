@@ -366,6 +366,162 @@ def test_a_settled_draft_is_never_stamped_open(tmp_path: Path) -> None:
     assert got.status is DossierStatus.KEPT
 
 
+# ---- terminal reconciliation + identity binding first (#534 r2) --------------
+
+
+def test_a_manual_merge_reconciles_the_terminal_observation(tmp_path: Path) -> None:
+    """Regression (#534 r2): the open stamp went indefinitely false after
+    a hand merge — the draft settled locally as MERGED while its GitHub
+    evidence still said open at the old time. The sweep's verified
+    terminal read must reconcile gh_pr_state/last_synced_at too."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.sweep()
+    assert _observed(w, draft).gh_pr_state == "open"
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    later = NOW + timedelta(minutes=15)
+    (out,) = _sweep_at(w, later)
+    assert out.action == "gone"
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED
+    assert got.gh_pr_state == "merged"
+    assert got.last_synced_at == later
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+
+
+def test_a_manual_close_reconciles_without_a_false_owner_decline(tmp_path: Path) -> None:
+    """An external close is GitHub evidence, not an owner decline: the
+    terminal observation lands, but the draft is never marked KEPT."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.sweep()
+    w.gh.prs[0].state = "closed"
+    later = NOW + timedelta(minutes=15)
+    (out,) = _sweep_at(w, later)
+    assert out.action == "gone"
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "closed"
+    assert got.last_synced_at == later
+    assert got.status is DossierStatus.PR_OPEN
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+
+
+def test_repeated_observations_move_open_then_terminal_in_order(tmp_path: Path) -> None:
+    """Same PR, several observations: each fresher read supersedes the
+    last, and the terminal read ends the sequence."""
+    w = World(tmp_path)
+    draft, _ = w.open()
+    w.sweep()
+    _sweep_at(w, NOW + timedelta(hours=1))
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "open" and got.last_synced_at == NOW + timedelta(hours=1)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    _sweep_at(w, NOW + timedelta(hours=2))
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "merged" and got.last_synced_at == NOW + timedelta(hours=2)
+
+
+def test_a_stale_open_read_never_overwrites_a_terminal_observation(tmp_path: Path) -> None:
+    """Another observer already recorded the close at a later time than
+    this sweep's read: the stale open read stamps nothing and the outcome
+    must not claim confirmation."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    closed_at = NOW + timedelta(minutes=15)
+    assert w.dossiers.record_terminal_observation(
+        _observed(w, draft).model_copy(
+            update={"gh_pr_state": "closed", "last_synced_at": closed_at}
+        )
+    )
+    (out,) = w.sweep()
+    assert out.action == "waiting" and "confirms" not in (out.reason or "")
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "closed" and got.last_synced_at == closed_at
+    assert w.status(decision) == DecisionStatus.PENDING
+
+
+class _WrongRepoMerged(FakeGitHub):
+    """A read that comes back naming another repo's PR — same number,
+    already merged there."""
+
+    def get_pull_request(self, number: int) -> PR:
+        real = next(p for p in self.prs if p.number == number)
+        return PR(
+            number,
+            real.head_sha,
+            "https://github.test/other-repo/pull/7",
+            state="closed",
+            merged=True,
+        )
+
+
+def test_a_wrong_repo_merged_response_settles_nothing(tmp_path: Path) -> None:
+    """Regression (#534 r2): the identity check used to live inside the
+    open stamp, after the terminal branch — a wrong-repo merged response
+    marked the genuine draft MERGED and timed the pending ask out. Bound
+    first, it settles nothing at all."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh = _WrongRepoMerged(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.PENDING
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state is None and got.last_synced_at is None
+
+
+def test_a_response_matching_the_draft_but_not_the_ask_stamps_nothing(tmp_path: Path) -> None:
+    """The response and the draft agree, but the ask names a different
+    URL: the response is not evidence for this ask."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    stored.pr_url = "https://github.test/pr/999"
+    w.decisions.save(stored)
+    (out,) = w.sweep()
+    assert out.action == "waiting" and "confirms" not in (out.reason or "")
+    got = _observed(w, draft)
+    assert got.gh_pr_state is None and got.last_synced_at is None
+    assert w.status(decision) == DecisionStatus.PENDING
+
+
+def test_an_approved_ask_never_merges_on_a_mismatched_response(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh = _WrongRepoMerged(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "blocked"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.APPROVED
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state is None
+
+
+def test_a_crew_merge_stamps_the_terminal_observation(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    (out,) = w.sweep()
+    assert out.action == "merged"
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED
+    assert got.gh_pr_state == "merged" and got.last_synced_at == NOW
+
+
+def test_a_decline_stamps_the_terminal_observation(tmp_path: Path) -> None:
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.REJECTED)
+    (out,) = w.sweep()
+    assert out.action == "closed"
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.KEPT
+    assert got.gh_pr_state == "closed" and got.last_synced_at == NOW
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

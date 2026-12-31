@@ -40,36 +40,63 @@ export type DossierRow = {
  */
 export const DOSSIER_PR_FRESHNESS_MS = 3 * 3_600_000;
 
+/**
+ * The observation's stamp as epoch ms, or null when it cannot support any
+ * state claim at all (#534 r2): missing, unparseable, or in the future.
+ * An "open" record with no usable stamp is not a check that happened —
+ * it renders as unconfirmed, never as "last confirmed".
+ */
+export function dossierPrObservationMs(
+  lastSyncedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (!lastSyncedAt) return null;
+  const t = new Date(lastSyncedAt).getTime();
+  return Number.isFinite(t) && t <= nowMs ? t : null;
+}
+
 /** True only when a fresh observation confirms the dossier PR open. */
 export function dossierPrConfirmedOpen(
   ghState: string | null | undefined,
   lastSyncedAt: string | null | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  if (ghState !== "open" || !lastSyncedAt) return false;
-  const t = new Date(lastSyncedAt).getTime();
-  return Number.isFinite(t) && t <= nowMs && nowMs - t <= DOSSIER_PR_FRESHNESS_MS;
+  if (ghState !== "open") return false;
+  const t = dossierPrObservationMs(lastSyncedAt, nowMs);
+  return t !== null && nowMs - t <= DOSSIER_PR_FRESHNESS_MS;
 }
+
+const PR_UNCONFIRMED =
+  "Not confirmed on GitHub yet: no check has verified this pull request's current state.";
 
 /**
  * The dossier PR's state in words, from the observation alone (#534):
- * only a fresh "open" observation may be called open; a stale one is
- * named stale; anything else is unconfirmed rather than asserted.
+ * only a fresh "open" observation on a still-open draft may be called
+ * currently open; a stale one is named stale; an open observation whose
+ * draft has since settled locally is historical, not current; and any
+ * state without a usable observation stamp is unconfirmed rather than
+ * asserted (#534 r2).
  */
 export function dossierPrStateLabel(
   ghState: string | null | undefined,
   lastSyncedAt: string | null | undefined,
   nowMs: number = Date.now(),
+  draftStatus?: DossierStatus | string | null,
 ): string {
+  const t = dossierPrObservationMs(lastSyncedAt, nowMs);
+  if (t === null || !ghState) return PR_UNCONFIRMED;
   if (ghState === "open") {
-    return dossierPrConfirmedOpen(ghState, lastSyncedAt, nowMs)
+    if (draftStatus != null && draftStatus !== "pr_open") {
+      return "GitHub confirmed this pull request open at the last check, but the dossier has since been settled in Minions — that check is historical, not a current state.";
+    }
+    return nowMs - t <= DOSSIER_PR_FRESHNESS_MS
       ? "GitHub confirms this pull request is open."
       : "GitHub last confirmed this pull request open, but that check is stale — its current state is unconfirmed.";
   }
   if (ghState === "merged") return "GitHub reports this pull request was merged.";
   if (ghState === "closed") return "GitHub reports this pull request is closed.";
   if (ghState === "nonexistent") return "GitHub reports this pull request no longer exists.";
-  return "Not confirmed on GitHub yet: no check has verified this pull request's current state.";
+  return PR_UNCONFIRMED;
 }
 
 const SETTLED: DossierStatus[] = ["merged", "kept"];

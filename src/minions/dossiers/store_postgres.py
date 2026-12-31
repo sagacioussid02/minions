@@ -79,6 +79,50 @@ class PostgresDossierDraftStore:
             )
             return cur.rowcount == 1
 
+    def record_terminal_observation(self, draft: DossierDraft) -> bool:
+        """CAS a verified terminal (merged/closed) observation, metadata only.
+
+        The terminal counterpart of ``record_open_observation`` (#534 r2),
+        with the same identity and monotonic-stamp guards, plus: "merged"
+        is final (never downgraded to "closed"), a "nonexistent" record is
+        never overwritten, and the local status must be live (``pr_open``)
+        or already agree with the observed terminal state.
+        """
+        if draft.gh_pr_state not in ("merged", "closed") or draft.last_synced_at is None:
+            return False
+        evidence = {
+            "gh_pr_state": draft.gh_pr_state,
+            "last_synced_at": draft.last_synced_at.isoformat(),
+            "pr_title": draft.pr_title,
+        }
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE dossier_drafts SET payload = payload || %s
+                WHERE id = %s AND project = %s
+                  AND pr_url = %s AND pr_number IS NOT DISTINCT FROM %s
+                  AND (payload->>'last_synced_at' IS NULL
+                    OR (payload->>'last_synced_at')::timestamptz <= %s)
+                  AND COALESCE(payload->>'gh_pr_state', '') <> 'nonexistent'
+                  AND (COALESCE(payload->>'gh_pr_state', '') <> 'merged' OR %s = 'merged')
+                  AND (status = 'pr_open'
+                    OR (%s = 'merged' AND status = 'merged')
+                    OR (%s = 'closed' AND status IN ('kept', 'rejected')))
+                """,
+                (
+                    Jsonb(evidence),
+                    str(draft.id),
+                    draft.project,
+                    draft.pr_url,
+                    draft.pr_number,
+                    draft.last_synced_at,
+                    draft.gh_pr_state,
+                    draft.gh_pr_state,
+                    draft.gh_pr_state,
+                ),
+            )
+            return cur.rowcount == 1
+
     def get(self, draft_id: str) -> DossierDraft | None:
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
