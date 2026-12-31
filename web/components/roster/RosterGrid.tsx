@@ -9,6 +9,8 @@ import { AgentLabel } from "@/components/AgentLabel";
 import { Avatar } from "@/components/Avatar";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
 import {
+  applyPresenceOverlay,
+  crewCounts,
   presenceLine,
   presenceStrip,
   splitRoster,
@@ -38,7 +40,7 @@ const TIER_BADGE: Record<string, string> = {
 };
 
 export function RosterGrid({ initial }: { initial: AgentState[] }) {
-  const { data } = useQuery({
+  const { data, dataUpdatedAt } = useQuery({
     queryKey: ["roster"],
     queryFn: fetchAgents,
     initialData: initial,
@@ -64,14 +66,19 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
   // the polled snapshot, so the roster does too. Without the overlay the
   // card dots lag the strip and sit on "available" gray while the strip
   // already shows the agent running.
+  // The overlay wins for the CARDS (dots, status lines) — and for
+  // nothing else (#797 r6, Dot r5 HOLD). The recorded-work counts and
+  // the acted/dormant split read the POLLED snapshot alone, through
+  // the same filters: a provisional SSE frame that flips a never-acted
+  // member to "assigned" between polls is live signal, not history,
+  // and must not move the "N of M" headline or file the member as
+  // crew while the Floor's polled bench still shows them unacted
+  // (on r5 Home said 1 of 1, Floor said 0 with recorded work).
   const presence = usePresenceFeed(true);
-  const liveData = useMemo(() => {
-    if (presence.byId.size === 0) return data;
-    return data.map((agent) => {
-      const patch = presence.byId.get(agent.id);
-      return patch ? { ...agent, ...patch } : agent;
-    });
-  }, [data, presence.byId]);
+  const liveData = useMemo(
+    () => applyPresenceOverlay(data, presence.byId, dataUpdatedAt),
+    [data, presence.byId, dataUpdatedAt],
+  );
   const entriesById = useMemo(
     () => new Map(presenceStrip(liveData).map((e) => [e.agentId, e])),
     [liveData]
@@ -81,17 +88,17 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
     () =>
       Array.from(
         new Set(
-          data
+          liveData
             .map((a) => a.project)
             .filter((p): p is string => Boolean(p))
         )
       ).sort(),
-    [data]
+    [liveData]
   );
 
-  const filtered = useMemo(() => {
+  const applyFilters = (rows: AgentState[]) => {
     const q = search.trim().toLowerCase();
-    return data
+    return rows
       .filter((a) => tierFilter === "all" || a.role_tier === tierFilter)
       .filter((a) =>
         projectFilter === "all"
@@ -114,13 +121,42 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
         const bn = b.display_name ?? b.role;
         return an.localeCompare(bn);
       });
-  }, [data, search, tierFilter, projectFilter]);
+  };
+
+  const filtered = useMemo(
+    () => applyFilters(liveData),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [liveData, search, tierFilter, projectFilter],
+  );
+  const filteredPolled = useMemo(
+    () => applyFilters(data),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, search, tierFilter, projectFilter],
+  );
 
   // Default view (#347 Phase 3): the crew that has actually worked.
   // Never-active seats wait behind "Show everyone" — unless the owner is
   // explicitly looking (a search or a filter is set), when hiding a match
-  // would read as a bug.
-  const { active, dormant } = useMemo(() => splitRoster(filtered), [filtered]);
+  // would read as a bug. The headline counts come from crewCounts (#791)
+  // over the polled rows (#797 r6)
+  // — the same computation the Home strip and the Floor bench render —
+  // and splitRoster partitions by that same predicate, so the numbers
+  // and the rows shown never disagree.
+  // The split partitions the OVERLAID cards by the POLLED rows'
+  // recorded work, so the rows shown and the counts printed are the
+  // same history (#797 r6).
+  const { active: activePolled } = useMemo(
+    () => splitRoster(filteredPolled),
+    [filteredPolled],
+  );
+  const activeIds = useMemo(
+    () => new Set(activePolled.map((a) => a.id)),
+    [activePolled],
+  );
+  const active = filtered.filter((a) => activeIds.has(a.id));
+  const dormant = filtered.filter((a) => !activeIds.has(a.id));
+  const allCounts = useMemo(() => crewCounts(data), [data]);
+  const filteredCounts = useMemo(() => crewCounts(filteredPolled), [filteredPolled]);
   const looking =
     search.trim().length > 0 || tierFilter !== "all" || projectFilter !== "all";
   const shown = looking || showEveryone ? [...active, ...dormant] : active;
@@ -160,7 +196,8 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           ))}
         </select>
         <span className="text-[var(--text-muted)]">
-          {shown.length} of {data.length}
+          {shown.length} of {allCounts.total} · counts from the last refreshed
+          snapshot; card status is a live signal (provisional)
         </span>
         {dormant.length > 0 && !looking && (
           <button
@@ -171,7 +208,7 @@ export function RosterGrid({ initial }: { initial: AgentState[] }) {
           >
             {showEveryone
               ? "Show active crew only"
-              : `Show everyone (+${dormant.length} who haven't acted yet)`}
+              : `Show everyone (+${filteredCounts.dormant} who haven't acted yet)`}
           </button>
         )}
       </div>

@@ -5,12 +5,14 @@ const STATE_WORD = {
   verified: "Verified",
   failing: "Failing",
   unverified: "Unverified",
+  stale: "Stale",
 } as const;
 
 const PILL_CLASS = {
   verified: "bg-[var(--green-bg)] text-[var(--green)]",
   failing: "bg-[var(--red-bg)] text-[var(--red)]",
   unverified: "bg-[var(--amber-bg)] text-[var(--gold)]",
+  stale: "bg-[var(--amber-bg)] text-[var(--gold)]",
 } as const;
 
 /**
@@ -25,7 +27,10 @@ const PILL_CLASS = {
  * samples the Sentry page renders; nothing here is computed twice.
  */
 export function HealthEvidence({ siteHealth }: { siteHealth: SiteHealth }) {
-  const checks = healthCheckEvidence(siteHealth);
+  // One as-of for the whole card (#794 re-review): cached payloads are
+  // reclassified against this instant, so an old "verified" ages here
+  // instead of rendering green indefinitely.
+  const checks = healthCheckEvidence(siteHealth, new Date());
   if (checks.length === 0) return null;
   const verified = checks.filter((c) => c.state === "verified").length;
   const allVerified = verified === checks.length;

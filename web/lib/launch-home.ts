@@ -11,6 +11,14 @@
 import type { sql as SqlFn } from "./db";
 import type { OpenPr } from "./queries";
 import { canonicalPrKey } from "./pr-verification";
+import {
+  loadMergeObservations,
+  mergeAttemptOutcome,
+  pastTime,
+  reconcileMerges,
+  type MergeAttemptOutcome,
+  type MergeOutcome,
+} from "./pr-verification";
 
 export const LAUNCH_SPRINTS = 3;
 
@@ -315,11 +323,20 @@ export type LedgerRow = {
   gates: LedgerGate[];
   undo: string | null;
   error: string | null;
+  /**
+   * #801: what became of a crew merge, from the shared merge read model
+   * (merge-record.ts), the one Home's "PRs merged" tile counts. Only
+   * "merged" is something done; the rest are attempts. Undefined for a
+   * row read without the model (shadow and conflict resolution rows).
+   */
+  merge_outcome?: MergeAttemptOutcome;
+  /** The PR's merge time in the model, when it merged. */
+  merged_at?: string | null;
 };
 
 /** Actions the crew took (or, in shadow, would have) on its own. */
 const ACTION_OUTCOMES: Record<string, string[]> = {
-  merge: ["merge", "would_merge"],
+  merge: ["merge", "merge_unverified", "would_merge"],
   conflict_resolution: ["resolve", "would_resolve"],
 };
 
@@ -328,12 +345,62 @@ export function ledgerLine(r: LedgerRow): string {
   if (r.action === "conflict_resolution") {
     return r.shadow ? `Would have resolved the conflict on ${pr}` : `Resolved the conflict on ${pr}`;
   }
-  return r.shadow ? `Would have merged ${pr}` : `Merged ${pr}`;
+  if (r.shadow) return `Would have merged ${pr}`;
+  // #801: "Merged" only when the shared merge model says this action was the
+  // merge. An attempt says what is known of its PR, and unknown is unknown.
+  switch (r.merge_outcome) {
+    case "attribution_unverified":
+      return `${pr} was merged; the crew's part in it is not confirmed`;
+    case "pending_sync":
+      return `Merged ${pr}; waiting for the PR sync to confirm it`;
+    case "unverified":
+      return `Tried to merge ${pr}; GitHub accepted it but the merge is not confirmed`;
+    case "already_merged":
+      return `Tried to merge ${pr}; it was already merged`;
+    case "open":
+      return `Tried to merge ${pr}; it is still open`;
+    case "closed":
+      return `Tried to merge ${pr}; it was closed without merging`;
+    case "unknown":
+      return `Tried to merge ${pr}; its merge is not confirmed`;
+    default:
+      return `Merged ${pr}`;
+  }
 }
 
-/** Done by the crew vs. recorded in shadow mode, which did nothing. */
-export function splitLedger(rows: LedgerRow[]): { done: LedgerRow[]; shadow: LedgerRow[] } {
-  return { done: rows.filter((r) => !r.shadow), shadow: rows.filter((r) => r.shadow) };
+/** A crew merge that the model does not credit as the merge. */
+export function isAttempt(r: LedgerRow): boolean {
+  return !r.shadow && r.action === "merge" && r.merge_outcome !== undefined && r.merge_outcome !== "merged";
+}
+
+/**
+ * #801: the PRs Home counts as merged, from the same records: one per PR
+ * the sync recorded merged. "Done without you" lists the crew's own merges
+ * among these; the "PRs merged" tile counts these since the last visit.
+ */
+export function lastMergedAt(mergedAt: readonly string[]): string | null {
+  let best: number | null = null;
+  for (const t of mergedAt) {
+    const ms = new Date(t).getTime();
+    if (Number.isFinite(ms) && (best === null || ms > best)) best = ms;
+  }
+  return best === null ? null : new Date(best).toISOString();
+}
+
+/**
+ * Done by the crew, attempts it made that the merge model does not credit
+ * (#801: listed apart, never under "done"), and shadow records.
+ */
+export function splitLedger(rows: LedgerRow[]): {
+  done: LedgerRow[];
+  attempts: LedgerRow[];
+  shadow: LedgerRow[];
+} {
+  return {
+    done: rows.filter((r) => !r.shadow && !isAttempt(r)),
+    attempts: rows.filter(isAttempt),
+    shadow: rows.filter((r) => r.shadow),
+  };
 }
 
 function gatesOf(raw: unknown): LedgerGate[] {
@@ -350,39 +417,89 @@ function gatesOf(raw: unknown): LedgerGate[] {
 
 export async function loadLedger(db: Sql, tenantId: string, limit = 30): Promise<LedgerRow[] | null> {
   try {
-    const rows = (await db`
-      SELECT ts, project, payload
-      FROM activity_log
-      WHERE tenant_id = ${tenantId} AND event = 'autonomous_action'
-        AND payload->>'action' IN ('merge', 'conflict_resolution')
-      ORDER BY ts DESC
-      LIMIT ${limit}
-    `) as { ts: unknown; project: string; payload: Record<string, unknown> | null }[];
-    const out: LedgerRow[] = [];
-    for (const r of rows) {
-      const p = r.payload ?? {};
-      const action = String(p.action ?? "");
-      const outcome = String(p.outcome ?? "");
-      // Only what was done (or would have been). "Left for the owner" is not
-      // something the crew did without them.
-      if (!(ACTION_OUTCOMES[action] ?? []).includes(outcome)) continue;
-      out.push({
-        at: new Date(String(r.ts)).toISOString(),
-        project: r.project,
-        action,
-        outcome,
-        shadow: p.shadow === true,
-        pr_number: typeof p.pr_number === "number" ? p.pr_number : null,
-        pr_url: typeof p.pr_url === "string" ? p.pr_url : null,
-        risk: typeof p.risk === "string" ? p.risk : null,
-        gates: gatesOf(p.gates),
-        undo: typeof p.undo === "string" && p.undo ? p.undo : null,
-        error: typeof p.error === "string" && p.error ? p.error : null,
-      });
-    }
-    return out;
+    const [rows, observations] = await Promise.all([
+      db`
+        SELECT ts, project, payload
+        FROM activity_log
+        WHERE tenant_id = ${tenantId} AND event = 'autonomous_action'
+          AND payload->>'action' IN ('merge', 'conflict_resolution')
+        ORDER BY ts DESC
+        LIMIT ${limit}
+      ` as unknown as Promise<{ ts: unknown; project: string; payload: Record<string, unknown> | null }[]>,
+      loadMergeObservations(db, tenantId),
+    ]);
+    return ledgerFrom(rows, reconcileMerges(observations));
   } catch (err) {
     console.error("[ledger]", err);
     return null;
   }
+}
+
+/**
+ * #801: ledger rows from the action log and the shared merge model. One row
+ * per real merge of a PR: URL aliases and repeated merge actions on the same
+ * PR collapse to the newest. A row whose time does not parse is skipped,
+ * never the whole list.
+ */
+export function ledgerFrom(
+  rows: { ts: unknown; project: string; payload: Record<string, unknown> | null }[],
+  model: ReadonlyMap<string, MergeOutcome>,
+  nowMs: number = Date.now(),
+): LedgerRow[] {
+  const out: LedgerRow[] = [];
+  const mergedKeys = new Set<string>();
+  for (const r of rows) {
+    const p = r.payload ?? {};
+    const action = String(p.action ?? "");
+    const outcome = String(p.outcome ?? "");
+    // Only what was done (or would have been). "Left for the owner" is not
+    // something the crew did without them.
+    if (!(ACTION_OUTCOMES[action] ?? []).includes(outcome)) continue;
+    // #801 r2: an action dated in the future is untrustworthy and skipped.
+    const atMs = pastTime(r.ts instanceof Date ? r.ts.toISOString() : r.ts, nowMs);
+    if (atMs === null) continue;
+    const shadow = p.shadow === true;
+    const prUrl = typeof p.pr_url === "string" ? p.pr_url : null;
+    let mergeOutcome: MergeAttemptOutcome | undefined;
+    let mergedAt: string | null | undefined;
+    if (action === "merge" && !shadow) {
+      const key = prUrl ? canonicalPrKey(prUrl) : null;
+      const m = key ? model.get(key) : undefined;
+      // #801 r3: the row's number, when present, must be its URL's number.
+      const urlNumber = key ? Number(key.slice(key.lastIndexOf("#") + 1)) : null;
+      const numberMatches = typeof p.pr_number !== "number" || p.pr_number === urlNumber;
+      mergeOutcome = mergeAttemptOutcome(
+        atMs,
+        m,
+        {
+          outcome,
+          verified_at: p.verified_at,
+          merge_commit_sha: p.merge_commit_sha,
+          verified_via: p.verified_via,
+        },
+        nowMs,
+        { key, numberMatches },
+      );
+      mergedAt = m?.merged_at ?? null;
+      if (mergeOutcome === "merged" && key) {
+        if (mergedKeys.has(key)) continue; // one merge per PR, newest first
+        mergedKeys.add(key);
+      }
+    }
+    out.push({
+      at: new Date(atMs).toISOString(),
+      project: r.project,
+      action,
+      outcome,
+      shadow,
+      pr_number: typeof p.pr_number === "number" ? p.pr_number : null,
+      pr_url: prUrl,
+      risk: typeof p.risk === "string" ? p.risk : null,
+      gates: gatesOf(p.gates),
+      undo: typeof p.undo === "string" && p.undo ? p.undo : null,
+      error: typeof p.error === "string" && p.error ? p.error : null,
+      ...(mergeOutcome !== undefined ? { merge_outcome: mergeOutcome, merged_at: mergedAt } : {}),
+    });
+  }
+  return out;
 }

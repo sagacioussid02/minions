@@ -88,7 +88,13 @@ test("the strip wires the window: collapsed default, toggle only on overflow", (
   // The control renders only when the window overflows, in the site's
   // voice, and mirrors its state to aria-expanded.
   assert.ok(stripSource.includes("win.overflows &&"));
-  assert.ok(stripSource.includes("`Show all ${shown.length} crew`"));
+  // Deliberate (Claude HOLD on #797): the label reads the shared
+  // crewCounts, not the folded chip count — expanded it names the
+  // directory total, collapsed the acted count, so the button agrees
+  // with the Roster's "acted of total" instead of counting chips.
+  assert.ok(
+    stripSource.includes("`Show all ${everyone ? counts.total : counts.acted} crew`"),
+  );
   assert.ok(stripSource.includes('"Show less"'));
   assert.ok(stripSource.includes("aria-expanded={expanded}"));
   // Chips keep their identity and destination: same roster link per agent.

@@ -236,6 +236,11 @@ export const QuestionSchema = z.object({
   related_decision_status: z.string().nullable().optional(),
   related_reference_unavailable: z.boolean().optional(),
   status: z.enum(["open", "answered", "escalated", "cancelled", "asked", "dropped", "decided"]),
+  // #789: merge_pr is a merge request waiting on the owner, counted apart from
+  // questions. Optional: other readers and old fixtures lack it.
+  kind: z.string().nullable().optional(),
+  /** A waiting row's place in the one priority; continue after it (#804). */
+  cursor: z.string().optional(),
   created_at: z.string().datetime(),
   escalated_at: z.string().datetime().nullable(),
   // question-deadlines D1: the clock, set once the PO asks the owner.
@@ -746,10 +751,12 @@ export const SiteHealthCheckSchema = z.object({
   check_path: z.string(),
   // Display label from the manifest declaration ("Guest auth"); null → path.
   name: z.string().nullable(),
-  // verified: latest sample passed. failing: latest sample failed.
-  // unverified: declared in the manifest but no sample yet (#309) — its own
-  // state, never folded into green and never shown as a failure.
-  state: z.enum(["verified", "failing", "unverified"]),
+  // verified: latest sample passed and is fresh. failing: latest sample
+  // failed. unverified: declared in the manifest but no sample yet (#309)
+  // — its own state, never folded into green and never shown as a failure.
+  // stale: latest sample passed but is older than the freshness bound
+  // (#794) — old evidence, not current health; never counted as verified.
+  state: z.enum(["verified", "failing", "unverified", "stale"]),
   ok: z.boolean(),
   status_code: z.number().nullable(),
   latency_ms: z.number().nullable(),

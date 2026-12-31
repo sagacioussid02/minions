@@ -68,6 +68,8 @@ def learning_facts_reader(tenant_id: str, project: str) -> Callable[[], list[Lea
                 "AND (expires_at IS NULL OR expires_at > NOW()) AND created_at > NOW() - %s "
                 # A declined proposal must not come back as a signal to propose.
                 "AND source_type <> 'initiative' "
+                # K-5: retro lessons reach a prompt only through scoped presentation.
+                "AND source_type <> 'retro' "
                 "ORDER BY created_at DESC LIMIT 500",
                 (tenant_id, project, LEARNING_LOOKBACK),
             )

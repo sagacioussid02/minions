@@ -1,8 +1,22 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
-import { blocksWords, visible, type WaitingQuestion } from "@/lib/question-overlay";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  absorb,
+  blocksWords,
+  freshState,
+  isMergePrompt,
+  kindsToRead,
+  MAX_STALLS,
+  type OverlayState,
+  pageRequest,
+  positionWords,
+  requestParams,
+  topToShow,
+  type WaitingLoad,
+  type WaitingQuestion,
+} from "@/lib/question-overlay";
 import { formatLocalDate } from "@/lib/time-format";
 
 const HIDDEN_KEY = "minions.overlay.hidden";
@@ -26,23 +40,56 @@ function deadline(q: WaitingQuestion): string | null {
  */
 export function QuestionOverlay() {
   const pathname = usePathname();
-  const [all, setAll] = useState<WaitingQuestion[]>([]);
+  const [state, setState] = useState<OverlayState>(() => freshState(null));
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [hidden, setHidden] = useState<string[]>([]);
+  const hiddenRef = useRef(hidden);
+  hiddenRef.current = hidden;
+  const [ready, setReady] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // #804 r3 (Dot): each kind keeps its own place and a done kind is never
+  // read again; the top row shows only once no unread row can outrank it
+  // (lib/question-overlay). The counts are never decremented here: after an
+  // answer the overlay starts a fresh read, and an older read's answer is
+  // dropped by its generation.
+  const read = useCallback(async () => {
+    const s = stateRef.current;
+    const kinds = kindsToRead(s, hiddenRef.current);
+    if (kinds.length === 0) return;
+    setLoading(true);
+    try {
+      const r = await fetch(`/api/questions/waiting${requestParams(pageRequest(s, kinds))}`);
+      if (!r.ok) throw new Error(String(r.status));
+      const d = (await r.json()) as WaitingLoad;
+      setState((cur) => absorb(cur, s.gen, d));
+      setLoadError(null);
+    } catch {
+      // A failed read from an older generation says nothing about this one.
+      if (stateRef.current.gen === s.gen) setLoadError("Couldn't load the next questions waiting on you.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
   useEffect(() => {
     try {
       setHidden(JSON.parse(sessionStorage.getItem(HIDDEN_KEY) ?? "[]") as string[]);
     } catch {
       setHidden([]);
     }
-    fetch("/api/questions/waiting")
-      .then((r) => (r.ok ? r.json() : { questions: [] }))
-      .then((d: { questions?: WaitingQuestion[] }) => setAll(d.questions ?? []))
-      .catch(() => setAll([]));
+    setReady(true);
   }, []);
+
+  const toRead = kindsToRead(state, hidden).join();
+  useEffect(() => {
+    // Read the page each kind needs, one read at a time, until the top row is safe to show.
+    if (ready && !loading && !loadError && toRead) void read();
+  }, [ready, loading, loadError, toRead, state, read]);
 
   const hide = useCallback((id: string) => {
     setHidden((h) => {
@@ -67,8 +114,9 @@ export function QuestionOverlay() {
           body: JSON.stringify({ question_id: q.id, answer: text }),
         });
         if (!r.ok) throw new Error(((await r.json().catch(() => ({}))) as { error?: string }).error ?? "failed");
-        setAll((qs) => qs.filter((x) => x.id !== q.id));
         setDraft("");
+        // Read the counts and rows again from the start rather than guess them.
+        setState((cur) => freshState(cur));
       } catch (e) {
         setError(e instanceof Error ? e.message : "failed");
       } finally {
@@ -79,9 +127,32 @@ export function QuestionOverlay() {
   );
 
   if (INBOX_PATHS.some((p) => pathname?.startsWith(p))) return null;
-  const shown = visible(all, hidden);
-  const q = shown[0];
-  if (!q) return null;
+  const stalled = state.stalls >= MAX_STALLS;
+  const q = topToShow(state, hidden);
+  const counts = state.counts;
+  if (!q) {
+    if (!loadError && !stalled) return null;
+    return (
+      <aside
+        aria-label="Questions for you"
+        className="fixed bottom-4 right-4 z-40 w-[22rem] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4 text-sm shadow-lg"
+      >
+        <p className="text-xs text-red-500">
+          {loadError ?? "The next questions waiting on you didn't load."} The Decisions page lists them all.
+        </p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoadError(null);
+            if (stalled) setState((cur) => ({ ...cur, stalls: 0 }));
+          }}
+          className="mt-2 rounded-md border border-[var(--line)] px-3 py-1 text-xs text-[var(--text-primary)]"
+        >
+          Try again
+        </button>
+      </aside>
+    );
+  }
   const clock = deadline(q);
   return (
     <aside
@@ -89,8 +160,8 @@ export function QuestionOverlay() {
       className="fixed bottom-4 right-4 z-40 w-[22rem] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--line)] bg-[var(--bg-surface)] p-4 text-sm shadow-lg"
     >
       <p className="text-xs uppercase tracking-wider text-[var(--text-muted)]">
-        A question for you · {q.project}
-        {shown.length > 1 && <span> · 1 of {shown.length}</span>}
+        {isMergePrompt(q) ? "A merge request for you" : "A question for you"} · {q.project}
+        {positionWords(q, counts) && <span> · {positionWords(q, counts)}</span>}
       </p>
       <p className="mt-2 font-medium text-[var(--text-primary)]">{q.question}</p>
       {q.why && <p className="mt-2 text-xs text-[var(--text-muted)]">Why it matters: {q.why}</p>}
@@ -109,6 +180,11 @@ export function QuestionOverlay() {
         placeholder="Your answer"
       />
       {error && <p className="mt-1 text-xs text-red-500">{error}</p>}
+      {(stalled || loadError) && (
+        <p className="mt-1 text-xs text-red-500">
+          The rest of the waiting list didn&apos;t load, so an earlier one may be waiting. The Decisions page lists them all.
+        </p>
+      )}
       <div className="mt-2 flex flex-wrap gap-2">
         <button
           type="button"

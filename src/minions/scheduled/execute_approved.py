@@ -15,8 +15,9 @@ Design rules mirror the other `scheduled/*.py` modules:
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -546,7 +547,7 @@ def _record_dispatch_skip(
     Decision's extra fields (the machinery-attempts precedent). Never
     raises — the outcome already carries the code.
     """
-    from datetime import UTC, datetime
+    from datetime import UTC
 
     stamp = {"code": code, "reason": detail, "at": datetime.now(tz=UTC).isoformat()}
     try:
@@ -640,7 +641,7 @@ def run_execute_approved(
     the platform operator is alerted (``alert_operator``). The project owner
     never gets a question for it.
     """
-    from datetime import UTC, datetime
+    from datetime import UTC
 
     runner = runner or run_engineer_crew
     started = datetime.now(tz=UTC).isoformat()
@@ -1686,6 +1687,7 @@ def _audit_sprints(
                 store=close_store,
                 task_store=task_store,
                 audit_store=audit_store,
+                engineer_runs_store=engineer_runs_store,
             )
         with suppress(Exception):
             _evaluate_sprint_leads(
@@ -2119,11 +2121,91 @@ def _steer_in_window_sprints(
     return len(outcomes)
 
 
+def _close_pr_outcomes(
+    d: Decision,
+    terminal: Any,
+    runs: Sequence[Any],
+    tasks: Sequence[Any] = (),
+) -> dict[str, str]:
+    """What the frozen close record knows of each order's PR, keyed by task
+    id (#826 r3-r4, Dot). Only a verified (``kind="floor"``) receipt says
+    anything, "merged" needs the receipt's own frozen PR URL for that order to
+    be the task's, and "closed" needs a run bound to this very task. ``terminal`` is the sprint's immutable terminal
+    receipt (exact tenant, project, decision and cutoff); with none, nothing
+    is known. "merged" only for an order the receipt itself ties to its PR
+    (``per_order`` task id and number) and counted merged by the cutoff, and
+    only when no other order of the sprint has the same PR number (two repos,
+    one number: unknown). "closed" only from that order's own run (this
+    decision, this task, the same canonical PR URL) observed closed by the
+    receipt's cutoff. Later evidence is the fulfillment channel's, never this
+    record's; an order with no PR gets no outcome."""
+    from minions.sprint_audit.lead import _pr_ref_of
+
+    if terminal is None or str(getattr(terminal, "decision_id", "")) != str(d.id):
+        return {}
+    if getattr(terminal, "project", None) != d.project or str(
+        getattr(terminal, "tenant_id", "") or ""
+    ) != str(d.tenant_id or ""):
+        return {}
+    cutoff = terminal.cutoff
+    verified = getattr(terminal, "kind", "floor") == "floor"
+    counted = {int(p["pr_number"]) for p in terminal.prs if isinstance(p.get("pr_number"), int)}
+    # #826 r4 (Dot): the receipt's own frozen PR identity per order; a
+    # receipt written without it proves nothing about which repo.
+    receipt_orders = {
+        (str(o.get("task_id")), o.get("pr_number"), _pr_ref_of(o.get("pr_url")))
+        for o in terminal.per_order
+        if o.get("task_id") is not None and _pr_ref_of(o.get("pr_url")) is not None
+    }
+    mine = [
+        t
+        for t in tasks
+        if str(getattr(t, "decision_id", "")) == str(d.id) and t.pr_number is not None
+    ]
+    numbers = [t.pr_number for t in mine]
+    out: dict[str, str] = {}
+    for t in mine:
+        ref = _pr_ref_of(t.pr_url)
+        if ref is None or ref[1] != t.pr_number:
+            continue
+        if numbers.count(t.pr_number) > 1:
+            continue  # the same number in two repos: the receipt can't tell them apart
+        if not verified:
+            continue  # an unverified or legacy receipt: honest unknown
+        if t.pr_number in counted and (str(t.id), t.pr_number, ref) in receipt_orders:
+            out[str(t.id)] = "merged"
+            continue
+        # #826 r5 (Dot): the latest trustworthy observation of this order's
+        # own PR at or before the cutoff decides; a closed PR that was
+        # reopened before the close is not "closed", and two observations at
+        # the same time that disagree are unknown.
+        seen: list[tuple[Any, str]] = []
+        for run in runs:
+            if (
+                str(getattr(run, "tenant_id", None) or "") == str(d.tenant_id or "")
+                and getattr(run, "project", None) == d.project
+                and str(getattr(run, "decision_id", "")) == str(d.id)
+                and str(getattr(run, "task_id", None) or "") == str(t.id)
+                and _pr_ref_of(getattr(run, "pr_url", None)) == ref
+            ):
+                at = getattr(run, "last_synced_at", None)
+                state = getattr(run, "pr_state", None)
+                if at is not None and at <= cutoff and state in ("open", "closed", "merged"):
+                    seen.append((at, str(state)))
+        if seen:
+            latest = max(at for at, _ in seen)
+            states = {st for at, st in seen if at == latest}
+            if states == {"closed"}:
+                out[str(t.id)] = "closed"
+    return out
+
+
 def _learn_from_closed_sprints(
     *,
     store: DecisionStore,
     task_store: TaskStoreLike,
     audit_store: Any,
+    engineer_runs_store: Any = None,
 ) -> int:
     """Write sprint-close learning rows for closed sprints (delivery-floor
     D8). A sprint counts as closed when its sprint audit is written — the
@@ -2150,6 +2232,10 @@ def _learn_from_closed_sprints(
         Path(__file__).resolve().parents[3] / "data" / "local" / "questions.json"
     )
     questions = questions_store.list_all()
+    from minions.scheduled.sprint_close import make_close_stores
+
+    _r, _c, terminal = make_close_stores()
+    runs = _list_runs(engineer_runs_store)
     written = 0
     for c in candidates(store.list_all()):
         d = c.decision
@@ -2165,7 +2251,19 @@ def _learn_from_closed_sprints(
 
         learnable = [t for t in tasks if not (t.status == "blocked" and is_machinery_block(t))]
         with suppress(Exception):
-            write_sprint_close_learnings(project=d.project, tasks=learnable, store=learning_store)
+            write_sprint_close_learnings(
+                project=d.project,
+                tasks=learnable,
+                store=learning_store,
+                pr_outcomes=_close_pr_outcomes(
+                    d,
+                    terminal.terminal_for(
+                        tenant_id=d.tenant_id or "", project=d.project, decision_id=str(d.id)
+                    ),
+                    runs,
+                    tasks,
+                ),
+            )
             apply_sprint_review_thumbs(
                 project=d.project,
                 questions=[q for q in questions if q.project == d.project],
@@ -2183,7 +2281,7 @@ def _compute_kpis(
     open_github_client: Callable[[Manifest], GitHubClient | None],
 ) -> int:
     """Compute each project's technical KPIs when due (leadership-kpis D2). Never raises."""
-    from datetime import UTC, datetime
+    from datetime import UTC
 
     from minions.kpis.run import compute_due
     from minions.kpis.store_factory import make_kpi_store
@@ -2248,7 +2346,7 @@ def _pe_suggestions(
     """The Principal Engineer's weekly architecture pass (leadership-kpis D4).
     A dry run (nothing called, nothing written) unless MINIONS_PE_SUGGESTIONS=on.
     Never raises."""
-    from datetime import UTC, datetime, timedelta
+    from datetime import UTC, timedelta
     from pathlib import Path
 
     from minions.kpis.store_factory import make_kpi_store

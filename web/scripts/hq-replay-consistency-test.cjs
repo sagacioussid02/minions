@@ -59,7 +59,17 @@ test("Replay Floor uses its server snapshot and cannot poll live agents", () => 
     "@/lib/project-color": { registerProjects: () => {} },
     "@/lib/recency": {},
     "@/lib/pools": { computePoolCapacity: () => [] },
-    "@/lib/roster-capacity": { buildRosterCapacity: () => [] },
+    "@/lib/lively-home": {
+      crewCounts: () => ({ total: 0, acted: 0, dormant: 0 }),
+      // Floor now merges its rows through the shared overlay helper
+      // (#797 r3); with no SSE in Replay the merge is the identity.
+      applyPresenceOverlay: (agents) => agents,
+      agentHasActivity: () => false,
+    },
+    "@/lib/roster-capacity": {
+      buildRosterCapacity: () => [],
+      buildAllocationRecommendations: () => [],
+    },
     "@/lib/vocabulary": {},
     "@/components/agents/WorkList": {},
     "@/lib/presence/use-presence-feed": { usePresenceFeed: () => ({ byId: new Map() }) },
@@ -219,7 +229,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./card-plan": load("lib/card-plan.ts", {}),
     "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
     "./schemas": {},
-    "./meetings/rituals": {},
+    "./meetings/rituals": {}, "./meetings/format": {},
     "./sentry": load("lib/sentry.ts", {}),
     "./settings": load("lib/settings.ts", {}),
     "./team": team,

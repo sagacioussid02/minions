@@ -807,6 +807,9 @@ def run_weekly_planning(
                 decision.__pydantic_extra__ = {
                     **(decision.__pydantic_extra__ or {}),
                     "planner_version": PLANNER_VERSION,
+                    # #807: the knowledge baseline this plan read, on the
+                    # record itself (the plan's own stamp keeps the detail).
+                    **_knowledge_record_stamp(decision.structured_plan),
                 }
                 # PR-C item 5: a plan whose predecessor has no VERIFIED
                 # terminal receipt is stamped "prior close unverified"
@@ -1224,3 +1227,15 @@ def _architecture_note(manifest: Manifest) -> str:
     except Exception:  # noqa: BLE001
         logger.warning("accepted architecture suggestions unavailable", exc_info=True)
         return ""
+
+
+def _knowledge_record_stamp(plan: Any) -> dict[str, object]:
+    """#807: the baseline id and generation a minted plan read, for the
+    decision record. Nothing when knowledge was off or missing."""
+    k = getattr(plan, "knowledge", None) or {}
+    if not isinstance(k, dict) or k.get("enabled") is not True:
+        return {}
+    return {
+        "knowledge_baseline_id": k.get("baseline_id"),
+        "knowledge_generation": k.get("generation"),
+    }
