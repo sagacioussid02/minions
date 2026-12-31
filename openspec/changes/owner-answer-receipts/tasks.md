@@ -31,6 +31,36 @@
   their exact T-2/K-5/T-6 proof. Test loss/restart/concurrency, then canary.
 - [ ] A4: Decisions projection, then Crew Room read-only timeline when R-1
   exists; no mock effect, stale and inaccessible receipts never shown as success.
+- [ ] **A5 (amendment, Dec 31): the merge-answer vertical slice, in order and
+  with no slice skipped.**
+  - **S1 (A2b2b):** typed merge ask, canonical filing, the legacy fence, and
+    `legacy_answer_unverified`.
+  - **S2 (A2c):** resolver and compare-and-set claim, with every binding
+    rechecked under the row lock.
+  - **S3 (A3):** the crew-merge consumer and one receipt per target.
+  - **S4 (A4):** every outcome on the question; remove the silent-skip echo.
+  - **Toffoli acceptance:** see design.md, A5.
+  - **Decided by Sidd (Dec 31):** the grant expires at the earlier of 24
+    hours and any existing authority's expiry; the crew may undraft its own
+    PRs as a separate receipt; "a yes is the owner's to merge" is superseded
+    for typed, scoped asks only.
+  - **Red-team amendments (Dot r1 on #834):** server-derived owner and exact
+    immutable targets; 24 hours from server acceptance, never past existing
+    authority, never creating consent; recheck at both undraft and merge
+    dispatch inside `merge_and_tell`; causal evidence before `applied`, with
+    `attribution_unknown` otherwise; keep the legacy changes and close
+    effects until typed equivalents replace them; A5 ships as a consumer
+    under A3, after the close release.
+  - **Tests (Dot's list):** a positive case; "I'll merge it"; a yes to the
+    wrong kind; an old or short SHA; a swapped project or repo with the same
+    PR number; an expired or revoked grant; a stale-worker race; a duplicate
+    dispatch; a cross-tenant set; a draft or failing check; a head shift while
+    pending; a partial set; a manual merge or an uncertain timeout; an
+    unavailable receipt store; and no false applied in the UI. Also:
+    revocation, expiry or an authority change after the claim, while CI runs
+    and right before dispatch (own drafts only); a verified SHA after a
+    timeout; real changes-requested repair and an explicit close still
+    working; and historical applied effects staying immutable.
 - [ ] Validate actual scoped owner answer -> one effect/receipt and unchanged
   unrelated sprint throughput, real owner cap and no new model calls; Muse gate.
 

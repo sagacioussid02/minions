@@ -148,6 +148,173 @@ recorded event, not a duplicate paid call or simulated persona, and collapses
 replays. An owner free-chat message is never an answer or approval. No new
 notifications unless existing policy independently warrants one.
 
+## A5 — merge-answer vertical slice (amendment, Dec 31)
+
+Source: the Round 2 item 1(b) draft on Tasklane task 927b0490, Dec 31 16:25Z.
+It follows Dot's ordering: A2b2b canonical filing comes first, then typed
+grants, with no prose replay and no hand-merging. Claude's Dec 30 suggestion C
+(letting the merge consumer skip canonical filing) is dropped, because Dot's
+hold on it stands. Read against main `35709f3`: `questions/merge_answers.py` and
+the `__main__.py` echo of merge-answer outcomes.
+
+**The rule change (decided by Sidd, Dec 31).** Today `merge_answers.py` says
+"a yes is the owner's to merge". That rule is superseded for typed, scoped
+merge asks only. The new rule: an owner's merge answer to a *typed, scoped* merge ask
+becomes a grant that the crew carries out through the existing guarded merge
+path. Prose answers to anything else stay advice. A legacy answer is never
+replayed. Each slice below is a merge-only vertical slice, and none skips the
+one before it.
+
+### S1. Canonical filing and the legacy fence (A2b2b, with the minimal A2b2a projection and append it needs)
+
+- A new typed merge ask displays an enumerated set of targets. Each target is
+  a repo id, a PR number and node id, a full head SHA and the action `merge`.
+  The set gets an immutable digest.
+- The filer parses the answer once, at filing, against a closed list of
+  affirmatives for that ask. "I'll merge it", "I will merge" and other
+  owner-self phrasing are recorded as `owner_self`, with no grant. A general
+  yes, ok or lgtm counts only on the typed ask's own accept control, never as
+  free text answering another kind of question.
+- The grant binds the tenant, project id, repo id, owner id, question id and
+  accepted revision, the consent generation, the set digest and `expires_at`.
+  `expires_at` is the earlier of 24 hours and any existing authority's
+  expiry (decided by Sidd, Dec 31).
+- A refusal or ambiguity at filing is recorded as a truthful disposition
+  (`not_a_grant`, `ambiguous`, `wrong_kind`), never as an authorization.
+- The fence: the legacy `merge_answers` path can no longer produce a grant or
+  a merge, and historical answers are never replayed. Existing legacy rows get
+  the disposition `legacy_answer_unverified` and are never converted into
+  bindings. Its changes-requested and close effects are kept until typed
+  equivalents replace them (see the red-team amendments below).
+
+### S2. Resolver and claim (A2c)
+
+- The consumer lives in the typed rulings machinery, not in a new executor.
+- It takes one canonical, durable compare-and-set claim per (grant, target),
+  replay-safe, with a single writer.
+- Under the row lock it rechecks every binding. A change to the head, repo,
+  project, question revision, owner, consent generation or set invalidates the
+  grant. Nothing is re-scoped implicitly.
+- A revocation takes effect only before the irreversible merge call.
+- It runs right after filing, with a bounded recovery sweep. No paid model
+  re-parses anything.
+
+### S3. Consumer and receipt (A3)
+
+- The merge goes through the existing crew-merge path: exact full head,
+  current PR identity, consent, freshness, exact-head review, CI, budget,
+  risk and freeze, hold, lease, and two-write reconciliation.
+- There is no direct merge. The crew may undraft its *own* PR under existing
+  authority (decided by Sidd, Dec 31). That undraft is recorded as its own
+  receipt, separate from the merge receipt, and CI must finish at the
+  resulting head before the merge is attempted. The consumer never undrafts a
+  PR the crew did not open.
+- One logical outcome per target, projected from A3's append-only events:
+  - `accepted_pending`, with a typed reason (`draft`, `no_checks`,
+    `ci_running`, `review_missing`, `budget_hold`) plus the next actor and time;
+  - `applied`, only with a verified merge commit;
+  - `already_merged_externally`;
+  - `could_not_apply`, with a typed reason (`head_moved`, `consent_missing`,
+    `expired`, `revoked`);
+  - `declined` or `no_effect`.
+- After a crash that may have followed a GitHub merge, the consumer first
+  reconciles the exact PR, head and merge commit and the causal action
+  evidence. Without causal evidence it records `attribution_unknown`, never
+  `applied`. There is no endless retry and no replay.
+- In a set, a failed target holds only itself, and a partial set shows each
+  member's real result.
+
+### S4. Visibility (A4)
+
+- Each question in HQ shows its receipts per target. The UI mirrors receipts,
+  never grants, so a grant is never shown as a success.
+- The silent skip goes away. Today's `__main__.py` echo drops
+  `status == "skipped"`; every outcome is now recorded on the question.
+- The A4 Decisions projection follows once S3 is proven.
+
+### Toffoli acceptance (qxplore #61, #62, #63)
+
+- No hand-merge, no mass undraft, and no replay of the Dec 30 "merge it".
+- First, reconcile what exists and show `legacy_answer_unverified`,
+  `head_missing` or `draft_or_no_checks` on each PR, as applicable.
+- Then, only if Sidd still wants them merged, post one new typed, scoped ask
+  that lists the three exact PRs and heads. Sidd answers it, and each PR gets
+  its own receipt.
+- It passes when each PR shows either a correct typed reason or a SHA-bound
+  merge.
+
+### A5 red-team amendments (Dot r1 on #834)
+
+**Grant issuance.**
+- A5 keeps the A2b2b database legacy fence and R2 atomic filing.
+- The owner is derived on the server from the authenticated session.
+- Each target is selected exactly and is immutable, under a digest. A set is
+  one project and repo, or it enumerates each target's canonical scope.
+- The grant binds the existing canonical authority and approval epoch, and the
+  decision, order and task revision where T-2 applies.
+- `expires_at` counts 24 hours from server acceptance and is never later than
+  the existing authority's expiry. No grant creates or extends consent.
+- Only a bare accept on the typed control issues a grant. Prose,
+  owner-self wording and conditional wording never do.
+
+**The irreversible boundary.**
+- The S2 row-lock recheck at the first claim isn't enough for a claim that
+  waits on CI or review.
+- Immediately before dispatch, the existing `merge_and_tell` stop and attempt
+  fence rechecks all of these: grant revision, expiry and revocation, repo
+  access, consent, the current head, and the existing gates. It does this at
+  both points: the undraft of the crew's own PR and the merge.
+- A claim and its dispatch are serialized against revocation. A refusal
+  before dispatch is recorded apart from an in-flight outcome.
+- No long database transaction spans a GitHub call.
+- No paid, provider or release permission is added.
+
+**Receipt causality.**
+- "One receipt per target" means one logical outcome projection per target,
+  backed by A3's append-only, immutable status and effect events. It never
+  overwrites `accepted_pending` into `applied`, and it never hides the separate
+  undraft receipt.
+- The claim and attempt are persisted before the call.
+- A verified merge SHA alone is not proof that our call caused the merge,
+  above all after a timeout. Recovery checks the PR's identity, its head and
+  merge commit, and the causal action evidence. It then records exactly one
+  of:
+  - `applied`: our call caused it;
+  - `already_merged_externally`;
+  - `attribution_unknown`: waiting, with the next actor named.
+- Unknown or unavailable evidence never reports `applied`, and an uncertain
+  call is never replayed. Recovery is bounded, or it ends at an explicit
+  terminal unknown with the next actor named.
+
+**The legacy feature cutover.**
+- Today `questions/merge_answers.py` also applies the owner's changes-requested
+  feedback (repair counters reset) and an explicit close. The fence stops only
+  the merge effect and stops replay of historical unbound answers. The changes
+  and close effects keep working as they do now, under their existing
+  validation, until a typed equivalent replaces each one. Neither is turned
+  off before its replacement is live. They act only on a fresh, currently
+  scoped ask: the exact current repo, project and PR, the full current head,
+  and the current owner's authorization. Today's URL check and prefix head
+  comparison are not that contract. Any other answered row gets
+  `legacy_answer_unverified` and a new scoped question, never a replay. A hold
+  stays a no-op.
+- A merge grant never closes a PR. Historical effects that were already
+  applied stay immutable.
+
+**Order with A3.** A5 is a consumer under A3's receipt contract, not a parallel
+executor. A3's close release ships first. The merge consumer follows, one
+consumer at a time, as A3 already requires.
+
+### Decided by Sidd (Dec 31 11:26 MST, relayed by Muse)
+
+1. A merge grant's `expires_at` is the earlier of 24 hours and any existing
+   authority's expiry.
+2. The crew may undraft its own PRs under existing authority, recorded as a
+   separate receipt.
+3. "A yes is the owner's to merge" is superseded for typed, scoped merge asks
+   only. Prose answers to anything else stay advice, and legacy answers are
+   never replayed.
+
 ## Rollout
 
 A1 narrow safety repair is separately reviewable; A2–A4 require agreed spec and
