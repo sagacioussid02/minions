@@ -36,6 +36,7 @@ class DecisionStoreLike(Protocol):
         marks: dict[str, object] | None = None,
         *,
         expect_plan: dict[str, object] | None = None,
+        claim: str = "",
     ) -> Decision | None: ...
     def mark_pending(
         self, decision_id: UUID | str, marks: dict[str, object]

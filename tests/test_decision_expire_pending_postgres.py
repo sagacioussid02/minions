@@ -221,3 +221,36 @@ def test_807_racing_expect_plan_expiries_close_it_once(store: object) -> None:
     for t in threads:
         t.join()
     assert sum(r is not None for r in results) == 1
+
+
+def test_807_r2_a_claim_closes_one_decision_per_key_across_rows(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    ds = [_planned() for _ in range(4)]
+    for d in ds:
+        s.save(d)  # type: ignore[attr-defined]
+    plans = {d.id: s.get(d.id).structured_plan.model_dump(mode="json") for d in ds}  # type: ignore[attr-defined]
+    key = f"{T}:p1:{'a' * 40}"
+    results: list[object] = []
+    barrier = threading.Barrier(len(ds))
+
+    def go(d: Decision) -> None:
+        barrier.wait()
+        results.append(
+            s.expire_pending(  # type: ignore[attr-defined]
+                d.id, "dup", {"duplicate_key": key}, expect_plan=plans[d.id], claim=key
+            )
+        )
+
+    threads = [threading.Thread(target=go, args=(d,)) for d in ds]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(r is not None for r in results) == 1
+    pending = [d for d in ds if s.get(d.id).status is DecisionStatus.PENDING]  # type: ignore[attr-defined]
+    assert len(pending) == 3
+    # Another key (another project or commit) is not blocked by this one.
+    other = pending[0]
+    assert s.expire_pending(  # type: ignore[attr-defined]
+        other.id, "dup", {"duplicate_key": "k2"}, expect_plan=plans[other.id], claim="k2"
+    )
