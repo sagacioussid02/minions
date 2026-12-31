@@ -703,6 +703,149 @@ def test_an_approved_ask_whose_terminal_stamp_is_refused_stays_approved(
     assert w.status(decision) == DecisionStatus.EXECUTED
 
 
+# ---- the terminal CAS is never bypassed (#534 r4) ---------------------------
+
+
+class _ReceiptDuringMerge(FakeGitHub):
+    """While the crew's merge call is in flight, another observer records
+    a verified merged receipt a minute later than the merge itself."""
+
+    dossiers: DossierDraftStore | None = None
+    draft_id: str = ""
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        if self.dossiers is not None:
+            current = self.dossiers.get(self.draft_id)
+            assert current is not None
+            self.dossiers.save(
+                current.model_copy(
+                    update={
+                        "gh_pr_state": "merged",
+                        "last_synced_at": NOW + timedelta(minutes=1),
+                    }
+                )
+            )
+        return super().merge_pull_request(number=number, commit_title=commit_title, sha=sha)
+
+
+def test_a_crew_merge_never_regresses_a_newer_terminal_receipt(tmp_path: Path) -> None:
+    """Regression (#534 r4): the post-merge lifecycle save wrote the
+    terminal evidence unconditionally, regressing a newer verified
+    receipt (12:01) to the merge time (12:00). The merge effect settles
+    on the ask; the draft's evidence moves only through the CAS."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    gh = _ReceiptDuringMerge(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    gh.dossiers, gh.draft_id = w.dossiers, str(draft.id)
+    w.gh = gh
+    (out,) = w.sweep()
+    assert out.action == "merged"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "merged"
+    assert got.last_synced_at == NOW + timedelta(minutes=1)
+
+
+class _ReassignDuringMerge(FakeGitHub):
+    """While the crew's merge call is in flight, the decision's linked
+    draft is reassigned to a different PR (#8)."""
+
+    dossiers: DossierDraftStore | None = None
+    draft_id: str = ""
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        if self.dossiers is not None:
+            current = self.dossiers.get(self.draft_id)
+            assert current is not None
+            self.dossiers.save(
+                current.model_copy(update={"pr_number": 8, "pr_url": "https://github.test/pr/8"})
+            )
+        return super().merge_pull_request(number=number, commit_title=commit_title, sha=sha)
+
+
+def test_a_crew_merge_leaves_a_reassigned_draft_untouched(tmp_path: Path) -> None:
+    """Regression (#534 r4): when the CAS refused (the linked draft now
+    names PR #8), the post-merge fallback still marked that draft MERGED
+    on PR #7's evidence. The #7 merge settles on the ask alone; the
+    reassigned draft is not this merge's to touch."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    gh = _ReassignDuringMerge(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    gh.dossiers, gh.draft_id = w.dossiers, str(draft.id)
+    w.gh = gh
+    (out,) = w.sweep()
+    assert out.action == "merged"
+    assert w.gh.merged and w.status(decision) == DecisionStatus.EXECUTED
+    got = _observed(w, draft)
+    assert got.pr_number == 8
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.gh_pr_state is None and got.last_synced_at is None
+
+
+def test_a_bare_closed_state_with_no_stamp_never_settles_a_pending_ask(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r4): the recorded-receipt leg accepted a bare
+    gh_pr_state="closed" with a NULL stamp as a durable receipt, settling
+    a pending ask on a claim with no observation behind it. A receipt
+    must carry its stamp; with the stamp leg forced to refuse, the ask
+    stands until a real observation lands."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.dossiers.save(
+        _observed(w, draft).model_copy(update={"gh_pr_state": "closed", "last_synced_at": None})
+    )
+    w.gh.prs[0].state = "closed"
+    refusing = _TerminalRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "waiting"
+    assert w.status(decision) == DecisionStatus.PENDING
+    # Retryable: with a working store the terminal observation lands and
+    # the ask settles on the receipt.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    got = _observed(w, draft)
+    assert got.gh_pr_state == "closed" and got.last_synced_at == NOW
+
+
+def test_a_decline_close_retries_until_the_terminal_receipt_lands(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r4): the decline path wrote CLOSED_KEY even when
+    the terminal stamp was refused, so the sweep skipped the decision
+    forever and the close was never reconciled. The decline itself stays
+    recorded (the owner is never asked again), but the close
+    reconciliation retries — and the retry's read sees the PR already
+    closed, so nothing is commented on or closed twice."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.REJECTED)
+    refusing = _TerminalRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "waiting"
+    assert w.gh.prs[0].state == "closed" and len(w.gh.comments) == 1
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(CLOSED_KEY)
+    assert _observed(w, draft).status is DossierStatus.PR_OPEN
+    # Retryable: the next pass reconciles the already-closed PR.
+    (out,) = w.sweep()
+    assert out.action == "closed"
+    assert len(w.gh.comments) == 1
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.KEPT
+    assert got.gh_pr_state == "closed" and got.last_synced_at == NOW
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(CLOSED_KEY)
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

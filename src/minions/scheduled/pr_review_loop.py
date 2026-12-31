@@ -1660,25 +1660,28 @@ def merge_dossier_pr(
         return out("blocked", reason)
     if not merged:
         return out("blocked", "GitHub did not merge it")
-    _stamp_terminal_observation(
+    # The merge is executed and irreversible: the effect is recorded on
+    # the ask itself (EXECUTED below) and never replayed. The draft is
+    # touched only through the identity-bound terminal CAS — the
+    # evidence stamp lands there or nowhere — and the lifecycle flip
+    # follows the recorded evidence: a refused CAS (a newer verified
+    # receipt already on record, or the linked draft now naming another
+    # PR) leaves the draft exactly as it was for a later reconciling
+    # pass, instead of regressing the receipt or marking a different
+    # PR's draft merged (#534 r4).
+    if _terminal_evidence_recorded(
         decision,
         "merged",
         dossier_store=dossier_store,
         pr_title=getattr(pr, "title", None),
         now=now,
-    )
-    # The merge is executed and irreversible: it settles on the action,
-    # never to be repeated, and the lifecycle save itself carries the
-    # terminal evidence so the receipt is durable even if the CAS stamp
-    # above was refused (#534 r3).
-    _set_draft(
-        dossier_store,
-        draft_id,
-        status=DossierStatus.MERGED,
-        merged_at=now or datetime.now(tz=UTC),
-        gh_pr_state="merged",
-        last_synced_at=now or datetime.now(tz=UTC),
-    )
+    ):
+        _set_draft(
+            dossier_store,
+            draft_id,
+            status=DossierStatus.MERGED,
+            merged_at=now or datetime.now(tz=UTC),
+        )
     decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
     return out("merged")
 
@@ -1719,13 +1722,26 @@ def close_declined_dossier_pr(
                 ),
             )
             github.close_pull_request(number=number)
-        _stamp_terminal_observation(
+        if not _terminal_evidence_recorded(
             decision,
             "merged" if pr.merged else "closed",
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
-        )
+        ):
+            # The close happened (or already had), but the terminal
+            # evidence did not land. The owner's decline stands recorded
+            # on the decision itself — they are never asked again — but
+            # CLOSED_KEY is written only over a recorded receipt, so a
+            # later pass retries the reconciliation; its read sees the
+            # PR already closed, so nothing is commented on or closed
+            # twice (#534 r4).
+            return DossierSweepOutcome(
+                decision_id=str(decision.id),
+                project=decision.project,
+                action="waiting",
+                reason="the dossier PR was closed, but that terminal observation is not recorded yet",
+            )
     _set_draft(dossier_store, _dossier_extra(decision).get(DRAFT_ID_KEY), status=DossierStatus.KEPT)
     _save_extra(decision_store, decision, **{CLOSED_KEY: (now or datetime.now(tz=UTC)).isoformat()})
     return DossierSweepOutcome(
@@ -1923,7 +1939,10 @@ def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store:
     when this pass's own stamp was refused as stale. The stores' monotonic
     CAS keeps the freshest evidence and a terminal state is never silently
     overwritten by an open one, so a stored terminal state is the newest
-    word. Identity binds exactly as in :func:`_stamp_terminal_observation`.
+    word. Identity binds exactly as in :func:`_stamp_terminal_observation`,
+    and the receipt must carry its observation stamp: a bare state string
+    with no ``last_synced_at`` is a claim, not a receipt, and settles
+    nothing (#534 r4).
     """
     from minions.dossiers.pr import pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -1947,6 +1966,7 @@ def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store:
         and draft.pr_url
         and (not ask_url or draft.pr_url == ask_url)
         and draft.gh_pr_state == state
+        and draft.last_synced_at is not None
     )
 
 
