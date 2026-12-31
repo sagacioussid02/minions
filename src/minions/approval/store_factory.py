@@ -30,7 +30,12 @@ class DecisionStoreLike(Protocol):
         reason: str | None = None,
     ) -> Decision: ...
     def expire_pending(
-        self, decision_id: UUID | str, reason: str, marks: dict[str, object] | None = None
+        self,
+        decision_id: UUID | str,
+        reason: str,
+        marks: dict[str, object] | None = None,
+        *,
+        expect_plan: dict[str, object] | None = None,
     ) -> Decision | None: ...
     def mark_pending(
         self, decision_id: UUID | str, marks: dict[str, object]

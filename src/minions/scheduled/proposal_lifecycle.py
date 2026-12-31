@@ -22,6 +22,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from minions.crews.already_on_main import (
+    DUPLICATE_MARKER,
+    PinnedEvidence,
+    PinnedTree,
+    Proof,
+    proven_duplicates,
+)
 from minions.crews.plan_grounding import (
     PLANNER_VERSION,
     PlanFacts,
@@ -47,6 +54,14 @@ class ProposalContext:
     # #808: company knowledge is on for this project right now (cohort and
     # switch, read for this sweep). False when off or unknown.
     knowledge_on: bool = False
+    # #807 strict: the repo read at one pinned commit, and test receipts
+    # bound to it. None (the default, and production until an evidence
+    # source is wired) means no proof, so nothing is withdrawn as a duplicate.
+    pinned: PinnedTree | None = None
+    evidence: PinnedEvidence | None = None
+    # The pinned commits at which this project already had a proposal
+    # withdrawn on a proof. None = unknown, which never withdraws.
+    prior_duplicate_shas: frozenset[str] | None = None
 
 
 # #808: the reason a pre-knowledge proposal is superseded. A pending proposal
@@ -85,15 +100,28 @@ def revalidation_reasons(d: Decision, ctx: ProposalContext) -> list[str]:
     # carries a knowledge stamp (even {"enabled": false}), so this fires at
     # most once per pre-knowledge proposal and never on its re-mint.
     reasons = [PRE_KNOWLEDGE] if ctx.knowledge_on and not plan.knowledge else []
+    # #807 strict: a proof rests on its own pinned read, not on the profile.
+    proofs = [p.reason() for p in duplicate_proofs(d, ctx)]
     if ctx.profile is None:
-        return reasons
+        return reasons + proofs
     reasons.extend(
         f'"{v.title}": {v.reason}'
         for v in grounding_violations(plan, ctx.profile, ctx.ref_lookup, ctx.facts)
         if not v.advisory  # #807 r2: advice never withdraws a proposal
     )
     reasons.extend(premise_violations(plan, ctx.facts))
+    reasons.extend(proofs)
     return reasons
+
+
+def duplicate_proofs(d: Decision, ctx: ProposalContext) -> list[Proof]:
+    """#807 strict: the orders proven to be on main, bounded to one
+    withdrawal per project per pinned commit. [] when unknown."""
+    if ctx.prior_duplicate_shas is None or ctx.pinned is None:
+        return []
+    if ctx.pinned.sha in ctx.prior_duplicate_shas:
+        return []  # already withdrawn once at this commit: the owner decides
+    return proven_duplicates(d.structured_plan, ctx.pinned, ctx.evidence)
 
 
 def is_sprint_proposal(d: Decision) -> bool:
@@ -146,6 +174,7 @@ def run_proposal_lifecycle(
         result.checked += 1
         ctx = context_for(d)
         reasons = revalidation_reasons(d, ctx) if ctx is not None else []
+        proofs = duplicate_proofs(d, ctx) if ctx is not None else []
         sprint = f"Sprint {d.sprint_number}" if d.sprint_number is not None else "A proposal"
         if reasons:
             reason = withdraw_reason(d, reasons)
@@ -153,10 +182,20 @@ def run_proposal_lifecycle(
             marks: dict[str, object] = (
                 {"superseded_marker": SUPERSEDED_MARKER} if superseded else {}
             )
+            if proofs:
+                marks.update(_duplicate_marks(d, proofs))
             # Pending-only (#808, Dot r1): if the owner approved or rejected
             # it while this sweep read the repo, their decision stands and
-            # nothing is recorded or sent.
-            closed = store.expire_pending(d.id, reason, marks)  # type: ignore[attr-defined]
+            # nothing is recorded or sent. #807 strict: a proof holds only
+            # for the plan it was made on, so the write also requires the
+            # stored plan to be the one that was checked.
+            closed = (
+                store.expire_pending(  # type: ignore[attr-defined]
+                    d.id, reason, marks, expect_plan=_plan_revision(d)
+                )
+                if proofs
+                else store.expire_pending(d.id, reason, marks)  # type: ignore[attr-defined]
+            )
             if closed is None:
                 result.skipped.append(d)
                 continue
@@ -168,6 +207,7 @@ def run_proposal_lifecycle(
                     "reasons": reasons[:5],
                     "planner_version": stamp_of(d),
                     **({"superseded_marker": SUPERSEDED_MARKER} if superseded else {}),
+                    **(_duplicate_marks(d, proofs) if proofs else {}),
                 },
             )
             _tell(
@@ -177,6 +217,8 @@ def run_proposal_lifecycle(
                 + (
                     "was planned before company knowledge was on for it"
                     if superseded
+                    else "proposes work that is already on the default branch"
+                    if proofs and len(proofs) == len(reasons)
                     else "no longer held against the repo"
                 )
                 + ", so the crew "
@@ -229,6 +271,41 @@ def run_proposal_lifecycle(
             else:
                 result.nudged.append(d)
     return result
+
+
+def _plan_revision(d: Decision) -> dict[str, object]:
+    assert d.structured_plan is not None
+    return d.structured_plan.model_dump(mode="json")
+
+
+def _duplicate_marks(d: Decision, proofs: list[Proof]) -> dict[str, object]:
+    k = d.structured_plan.knowledge if d.structured_plan is not None else {}
+    return {
+        "duplicate_marker": DUPLICATE_MARKER,
+        "already_on_main": {
+            "sha": proofs[0].sha,
+            "orders": [p.title for p in proofs[:10]],
+            "baseline_id": k.get("baseline_id"),
+            "generation": k.get("generation"),
+        },
+    }
+
+
+def prior_duplicate_shas(decisions: list[Decision], project: str, tenant: str) -> frozenset[str]:
+    """The pinned commits at which ``project`` already had a proposal
+    withdrawn on a proof (the bounded durable marker)."""
+    out: set[str] = set()
+    for d in decisions:
+        extra = d.__pydantic_extra__ or {}
+        if d.project != project or d.tenant_id != tenant:
+            continue
+        if extra.get("duplicate_marker") != DUPLICATE_MARKER:
+            continue
+        info = extra.get("already_on_main")
+        sha = info.get("sha") if isinstance(info, dict) else None
+        if isinstance(sha, str) and sha:
+            out.add(sha)
+    return frozenset(out)
 
 
 def _nudge_due(created_at: datetime, last_nudged: object, now: datetime) -> bool:
