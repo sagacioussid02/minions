@@ -123,16 +123,38 @@ class DecisionStore:
         return d
 
     def expire_pending(
-        self, decision_id: UUID | str, reason: str, marks: dict[str, object] | None = None
+        self,
+        decision_id: UUID | str,
+        reason: str,
+        marks: dict[str, object] | None = None,
+        *,
+        expect_plan: dict[str, object] | None = None,
+        expect_scope: tuple[str | None, str] | None = None,
+        claim: str = "",
     ) -> Decision | None:
         """Close a PENDING decision as timed out, only if it is still pending
         when the write happens (#808). Returns the closed decision, or None
         when it was already resolved (an owner's approval or rejection that
         landed during the system's re-check always wins) or is missing.
-        ``marks`` are model extras written with the transition."""
+        ``marks`` are model extras written with the transition. With
+        ``expect_plan`` (#807), only while the stored plan is still that one;
+        with ``expect_scope``, only while its (tenant, project) is that one;
+        with ``claim``, only while no decision already carries that
+        ``duplicate_key`` (once per project and commit, across rows)."""
         with self._locked():
             d = self.get(decision_id)
             if d is None or d.status is not DecisionStatus.PENDING:
+                return None
+            if claim and any(
+                raw.get("duplicate_key") == claim for raw in self._load_all().values()
+            ):
+                return None
+            if expect_scope is not None and (d.tenant_id, d.project) != expect_scope:
+                return None
+            if expect_plan is not None and (
+                d.structured_plan is None
+                or d.structured_plan.model_dump(mode="json") != expect_plan
+            ):
                 return None
             d.status = DecisionStatus.TIMED_OUT
             d.resolved_at = datetime.now(UTC)

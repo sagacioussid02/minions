@@ -166,3 +166,102 @@ def test_808_r2_another_tenant_can_neither_expire_nor_stamp_it(store: object) ->
     assert got.status is DecisionStatus.PENDING and "age_nudged_at" not in (
         got.__pydantic_extra__ or {}
     )
+
+
+def _planned() -> Decision:
+    from tests.test_already_on_main_strict import _feature, _plan
+
+    d = _pending()
+    d.structured_plan = _plan(_feature())
+    return d
+
+
+def test_807_expect_plan_expires_only_the_plan_that_was_checked(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _planned()
+    s.save(d)  # type: ignore[attr-defined]
+    read = s.get(d.id)  # type: ignore[attr-defined]
+    assert read.structured_plan is not None
+    checked = read.structured_plan.model_dump(mode="json")
+    # A plan that differs from the stored one changes nothing.
+    other = {**checked, "goal": "another plan"}
+    assert s.expire_pending(d.id, "dup", {"m": 1}, expect_plan=other) is None  # type: ignore[attr-defined]
+    assert s.get(d.id).status is DecisionStatus.PENDING  # type: ignore[attr-defined]
+    # The plan as read back from the store round-trips and expires it.
+    closed = s.expire_pending(d.id, "dup", {"m": 1}, expect_plan=checked)  # type: ignore[attr-defined]
+    assert closed is not None and closed.status is DecisionStatus.TIMED_OUT
+    assert (s.get(d.id).__pydantic_extra__ or {})["m"] == 1  # type: ignore[attr-defined]
+
+
+def test_807_expect_plan_never_overrides_an_owner_decision(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _planned()
+    s.save(d)  # type: ignore[attr-defined]
+    checked = s.get(d.id).structured_plan.model_dump(mode="json")  # type: ignore[attr-defined]
+    s.update_status(d.id, DecisionStatus.APPROVED, reason="owner")  # type: ignore[attr-defined]
+    assert s.expire_pending(d.id, "dup", expect_plan=checked) is None  # type: ignore[attr-defined]
+    assert s.get(d.id).status is DecisionStatus.APPROVED  # type: ignore[attr-defined]
+
+
+def test_807_racing_expect_plan_expiries_close_it_once(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _planned()
+    s.save(d)  # type: ignore[attr-defined]
+    checked = s.get(d.id).structured_plan.model_dump(mode="json")  # type: ignore[attr-defined]
+    results: list[object] = []
+    barrier = threading.Barrier(4)
+
+    def go(n: int) -> None:
+        barrier.wait()
+        results.append(s.expire_pending(d.id, f"dup {n}", expect_plan=checked))  # type: ignore[attr-defined]
+
+    threads = [threading.Thread(target=go, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(r is not None for r in results) == 1
+
+
+def test_807_r2_a_claim_closes_one_decision_per_key_across_rows(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    ds = [_planned() for _ in range(4)]
+    for d in ds:
+        s.save(d)  # type: ignore[attr-defined]
+    plans = {d.id: s.get(d.id).structured_plan.model_dump(mode="json") for d in ds}  # type: ignore[attr-defined]
+    key = f"{T}:p1:{'a' * 40}"
+    results: list[object] = []
+    barrier = threading.Barrier(len(ds))
+
+    def go(d: Decision) -> None:
+        barrier.wait()
+        results.append(
+            s.expire_pending(  # type: ignore[attr-defined]
+                d.id, "dup", {"duplicate_key": key}, expect_plan=plans[d.id], claim=key
+            )
+        )
+
+    threads = [threading.Thread(target=go, args=(d,)) for d in ds]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(r is not None for r in results) == 1
+    pending = [d for d in ds if s.get(d.id).status is DecisionStatus.PENDING]  # type: ignore[attr-defined]
+    assert len(pending) == 3
+    # Another key (another project or commit) is not blocked by this one.
+    other = pending[0]
+    assert s.expire_pending(  # type: ignore[attr-defined]
+        other.id, "dup", {"duplicate_key": "k2"}, expect_plan=plans[other.id], claim="k2"
+    )
+
+
+def test_807_r3_expect_scope_refuses_another_tenant_or_project(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _planned()
+    s.save(d)  # type: ignore[attr-defined]
+    plan = s.get(d.id).structured_plan.model_dump(mode="json")  # type: ignore[attr-defined]
+    for scope in ((T, "other-project"), (OTHER_T, "ts-tally")):
+        assert s.expire_pending(d.id, "dup", expect_plan=plan, expect_scope=scope) is None  # type: ignore[attr-defined]
+    assert s.get(d.id).status is DecisionStatus.PENDING  # type: ignore[attr-defined]
+    assert s.expire_pending(d.id, "dup", expect_plan=plan, expect_scope=(T, "ts-tally"))  # type: ignore[attr-defined]
