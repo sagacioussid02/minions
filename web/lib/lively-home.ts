@@ -302,14 +302,23 @@ function words(id: string): string {
  *
  * The definition: the population is the agent directory — the
  * listActiveAgents rows themselves. `total` is the directory count,
- * `acted` is the rows with recorded work (agentHasActivity), `dormant`
+ * `acted` is the rows with recorded work (agentHasRecordedWork), `dormant`
  * is the rest. Every surface renders its numbers from crewCounts (and
  * its split from the same predicate), never from a local recount.
+ *
+ * Recorded work is HISTORY (#797 r6, Dot r5 HOLD): it reads only the
+ * snapshot's recorded fields, never live signal (status / in_flight /
+ * live_run). A presence patch that flips a never-acted member to
+ * "assigned" between polls must not mint recorded work — the first
+ * assignment is live signal until the next poll records it. And every
+ * surface computes these counts from the POLLED snapshot alone, so
+ * Home, Roster and Floor print the same history at the same moment;
+ * the SSE overlay is provisional display (chips, dots, cards) only.
  */
 export type CrewCounts = { total: number; acted: number; dormant: number };
 
 export function crewCounts(agents: AgentState[]): CrewCounts {
-  const acted = agents.filter(agentHasActivity).length;
+  const acted = agents.filter(agentHasRecordedWork).length;
   return { total: agents.length, acted, dormant: agents.length - acted };
 }
 
@@ -343,7 +352,7 @@ export function splitCrewByRecordedWork(
 ): { crew: PresenceEntry[]; others: PresenceEntry[] } {
   const actedPeople = new Set<string>();
   for (const a of agents) {
-    if (agentHasActivity(a)) actedPeople.add(crewPersonKey(a));
+    if (agentHasRecordedWork(a)) actedPeople.add(crewPersonKey(a));
   }
   const isCrew = (e: PresenceEntry) =>
     actedPeople.has(
@@ -396,11 +405,15 @@ export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight"> 
 
 /**
  * THE way a surface combines its polled rows with the presence SSE
- * overlay (#797, Dot r2 / Claude HOLD): the live patch wins over the
- * polled snapshot for every derivation — counts, splits, capacity and
- * cards alike — never just for the status dot. Home, Roster and Floor
- * all route through this one merge so they cannot drift onto different
- * row sets again.
+ * overlay for DISPLAY (#797, Dot r2 / Claude HOLD; narrowed r5/r6):
+ * the live patch wins over the polled snapshot for what a member's
+ * card, chip and dot SAY — never for a count. Recorded-work counts,
+ * splits, capacity and loan numbers are computed from the polled
+ * snapshot alone on every surface (#797 r5/r6, Dot r4/r5 HOLDs):
+ * the overlay is a provisional live signal on a different clock, and
+ * two clocks must not be asserted as one simultaneous fact. Cards
+ * label their status as that live signal; counts label themselves
+ * as the last refreshed snapshot.
  *
  * One reconciliation on top of the plain spread: the poll also carries
  * `live_run` (the "working on: …" record), which the patch does not.
@@ -466,6 +479,31 @@ export function agentHasActivity(a: AgentState): boolean {
 }
 
 /**
+ * Recorded work, history only (#797 r6): the member has work HQ can
+ * point at in the snapshot — a recorded event, recent events, an
+ * error, or a recorded output / decision. Deliberately EXCLUDES the
+ * live-signal fields (status, in_flight, live_run): those say what
+ * the member is doing right now, not what they have done, and the
+ * presence overlay patches exactly those fields — counting them as
+ * history let a provisional SSE frame rewrite the crew's past
+ * between polls (Dot r5 HOLD: Home/Roster counted a first SSE
+ * assignment as recorded work while the Floor's polled bench did
+ * not). crewCounts, the Roster split, the strip split and the bench
+ * history dimension all use this predicate over polled rows.
+ */
+export function agentHasRecordedWork(a: AgentState): boolean {
+  return (
+    a.errored ||
+    a.last_event_at != null ||
+    a.last_event != null ||
+    a.last_output != null ||
+    a.last_error != null ||
+    a.last_decision_id != null ||
+    (a.recent_events ?? []).length > 0
+  );
+}
+
+/**
  * The roster split (#347 Phase 3): agents with a track record are the
  * crew a first-time owner meets; configured seats that never acted (the
  * legal / marketing / HR placeholders) wait behind "show everyone",
@@ -476,8 +514,8 @@ export function splitRoster(agents: AgentState[]): {
   dormant: AgentState[];
 } {
   return {
-    active: agents.filter(agentHasActivity),
-    dormant: agents.filter((a) => !agentHasActivity(a)),
+    active: agents.filter(agentHasRecordedWork),
+    dormant: agents.filter((a) => !agentHasRecordedWork(a)),
   };
 }
 
