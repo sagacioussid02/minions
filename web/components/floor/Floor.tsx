@@ -152,6 +152,16 @@ export function Floor({
     () => applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt),
     [data.agents, presence.byId, dataUpdatedAt],
   );
+  // Capacity and loan recommendations read the POLLED snapshot alone
+  // (#797 r5, Dot r4 HOLD): the SSE feed stamps patches at client
+  // receipt, not at server observation, so a delayed or buffered frame
+  // can arrive after a newer poll and still carry an older observation
+  // — receipt order is not freshness, and no fence on receipt time can
+  // prove it. The overlay therefore stays provisional DISPLAY (cards,
+  // dots, project groups below); every number that offers a person —
+  // bench capacity, pool capacity, the allocation readout — is
+  // computed from `data.agents`, the one authoritative snapshot, so a
+  // reordered SSE frame can never create or erase a loan offer.
   const refMs = referenceNow ? new Date(referenceNow).getTime() : null;
 
   useEffect(() => {
@@ -185,11 +195,14 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildRosterCapacity(agents, agentHasActivity), [agents]);
-  const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
+  const capacity = useMemo(
+    () => buildRosterCapacity(data.agents, agentHasActivity),
+    [data.agents],
+  );
+  const poolCapacity = useMemo(() => computePoolCapacity(data.agents), [data.agents]);
   const recommendations = useMemo(
-    () => buildAllocationRecommendations(agents, capacity),
-    [agents, capacity],
+    () => buildAllocationRecommendations(data.agents, capacity),
+    [data.agents, capacity],
   );
 
   if (agents.length === 0) {
