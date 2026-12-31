@@ -182,8 +182,10 @@ one before it.
 - A refusal or ambiguity at filing is recorded as a truthful disposition
   (`not_a_grant`, `ambiguous`, `wrong_kind`), never as an authorization.
 - The fence: the legacy `merge_answers` path can no longer produce a grant or
-  an effect. Existing legacy rows get the disposition
-  `legacy_answer_unverified` and are never converted into bindings.
+  a merge, and historical answers are never replayed. Existing legacy rows get
+  the disposition `legacy_answer_unverified` and are never converted into
+  bindings. Its changes-requested and close effects are kept until typed
+  equivalents replace them (see the red-team amendments below).
 
 ### S2. Resolver and claim (A2c)
 
@@ -207,7 +209,7 @@ one before it.
   receipt, separate from the merge receipt, and CI must finish at the
   resulting head before the merge is attempted. The consumer never undrafts a
   PR the crew did not open.
-- One receipt per target:
+- One logical outcome per target, projected from A3's append-only events:
   - `accepted_pending`, with a typed reason (`draft`, `no_checks`,
     `ci_running`, `review_missing`, `budget_hold`) plus the next actor and time;
   - `applied`, only with a verified merge commit;
@@ -216,7 +218,9 @@ one before it.
     `expired`, `revoked`);
   - `declined` or `no_effect`.
 - After a crash that may have followed a GitHub merge, the consumer first
-  reconciles the exact PR, head and merge commit. There is no endless retry.
+  reconciles the exact PR, head and merge commit and the causal action
+  evidence. Without causal evidence it records `attribution_unknown`, never
+  `applied`. There is no endless retry and no replay.
 - In a set, a failed target holds only itself, and a partial set shows each
   member's real result.
 
@@ -238,6 +242,63 @@ one before it.
   its own receipt.
 - It passes when each PR shows either a correct typed reason or a SHA-bound
   merge.
+
+### A5 red-team amendments (Dot r1 on #834)
+
+**Grant issuance.**
+- A5 keeps the A2b2b database legacy fence and R2 atomic filing.
+- The owner is derived on the server from the authenticated session.
+- Each target is selected exactly and is immutable, under a digest. A set is
+  one project and repo, or it enumerates each target's canonical scope.
+- The grant binds the existing canonical authority and approval epoch, and the
+  decision, order and task revision where T-2 applies.
+- `expires_at` counts 24 hours from server acceptance and is never later than
+  the existing authority's expiry. No grant creates or extends consent.
+- Only a bare accept on the typed control issues a grant. Prose,
+  owner-self wording and conditional wording never do.
+
+**The irreversible boundary.**
+- The S2 row-lock recheck at the first claim isn't enough for a claim that
+  waits on CI or review.
+- Immediately before dispatch, the existing `merge_and_tell` stop and attempt
+  fence rechecks all of these: grant revision, expiry and revocation, repo
+  access, consent, the current head, and the existing gates. It does this at
+  both points: the undraft of the crew's own PR and the merge.
+- A claim and its dispatch are serialized against revocation. A refusal
+  before dispatch is recorded apart from an in-flight outcome.
+- No long database transaction spans a GitHub call.
+- No paid, provider or release permission is added.
+
+**Receipt causality.**
+- "One receipt per target" means one logical outcome projection per target,
+  backed by A3's append-only, immutable status and effect events. It never
+  overwrites `accepted_pending` into `applied`, and it never hides the separate
+  undraft receipt.
+- The claim and attempt are persisted before the call.
+- A verified merge SHA alone is not proof that our call caused the merge,
+  above all after a timeout. Recovery checks the PR's identity, its head and
+  merge commit, and the causal action evidence. It then records exactly one
+  of:
+  - `applied`: our call caused it;
+  - `already_merged_externally`;
+  - `attribution_unknown`: waiting, with the next actor named.
+- Unknown or unavailable evidence never reports `applied`, and an uncertain
+  call is never replayed. Recovery is bounded, or it ends at an explicit
+  terminal unknown with the next actor named.
+
+**The legacy feature cutover.**
+- Today `questions/merge_answers.py` also applies the owner's changes-requested
+  feedback (repair counters reset) and an explicit close. The fence stops only
+  the merge effect and stops replay of historical unbound answers. The changes
+  and close effects keep working as they do now, under their existing
+  validation, until a typed equivalent replaces each one. Neither is turned
+  off before its replacement is live.
+- A merge grant never closes a PR. Historical effects that were already
+  applied stay immutable.
+
+**Order with A3.** A5 is a consumer under A3's receipt contract, not a parallel
+executor. A3's close release ships first. The merge consumer follows, one
+consumer at a time, as A3 already requires.
 
 ### Decided by Sidd (Dec 31 11:26 MST, relayed by Muse)
 

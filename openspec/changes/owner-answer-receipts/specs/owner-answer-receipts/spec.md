@@ -59,7 +59,7 @@ any action. Unproven or foreign scope SHALL NOT be exposed.
 
 ### Requirement: Typed scoped merge answers become grants, never prose replay (amendment, A5)
 
-An owner's merge answer SHALL become a grant only on a typed merge ask that enumerates its targets (repo id, PR number and node id, full head SHA, action merge) under an immutable set digest. The grant SHALL be parsed once at filing against that ask's closed affirmatives. It SHALL bind tenant, project id, repo id, owner id, question id and revision, consent generation, the set digest and an `expires_at` that is the earlier of 24 hours and any existing authority's expiry. Owner-self phrasing SHALL record `owner_self` with no grant. Prose to any other kind of question SHALL stay advice. The legacy merge-answer path SHALL produce no grant or effect, and legacy rows SHALL be marked `legacy_answer_unverified` and never converted. The consumer SHALL claim each (grant, target) once by compare-and-set, recheck every binding under the row lock, and merge only through the existing crew-merge path, with no direct merge. The consumer MAY undraft a PR the crew itself opened, under existing authority, recording that as a separate receipt; it SHALL NOT undraft any other PR. It SHALL write exactly one receipt per target, typed `accepted_pending`, `applied` (only with a verified merge commit), `already_merged_externally`, `could_not_apply`, `declined` or `no_effect`. Every outcome SHALL be shown on the question, and the UI SHALL never show a grant as success.
+An owner's merge answer SHALL become a grant only on a typed merge ask that enumerates its targets (repo id, PR number and node id, full head SHA, action merge) under an immutable set digest. The grant SHALL be parsed once at filing against that ask's closed affirmatives. It SHALL bind tenant, project id, repo id, owner id, question id and revision, consent generation, the set digest and an `expires_at` that is the earlier of 24 hours and any existing authority's expiry. Owner-self phrasing SHALL record `owner_self` with no grant. Prose to any other kind of question SHALL stay advice. The legacy merge-answer path SHALL produce no grant and no merge, historical answers SHALL never be replayed, and legacy rows SHALL be marked `legacy_answer_unverified` and never converted. The legacy changes-requested and close effects SHALL keep working until a typed equivalent replaces each one, and a merge grant SHALL never close a PR. The consumer SHALL claim each (grant, target) once by compare-and-set, recheck every binding under the row lock, and merge only through the existing crew-merge path, with no direct merge. The consumer MAY undraft a PR the crew itself opened, under existing authority, recording that as a separate receipt; it SHALL NOT undraft any other PR. It SHALL persist the claim and attempt before the call, recheck grant revision, expiry, revocation, repo access, consent, current head and existing gates immediately before both an own-draft undraft and the merge dispatch inside the existing stop and attempt fence, and hold no database transaction across a GitHub call. It SHALL project one logical outcome per target from append-only A3 events, typed `accepted_pending`, `applied` (only with a verified merge commit and causal evidence that this consumer's call made it), `already_merged_externally`, `attribution_unknown`, `could_not_apply`, `declined` or `no_effect`. Every outcome SHALL be shown on the question, and the UI SHALL never show a grant as success.
 
 #### Scenario: A typed scoped yes
 - **WHEN** the owner accepts a typed merge ask for one PR at its exact head, and every merge gate passes
@@ -88,7 +88,7 @@ An owner's merge answer SHALL become a grant only on a typed merge ask that enum
 
 #### Scenario: A crash after a possible merge
 - **WHEN** the worker dies after a merge call whose result is unknown, or the PR was merged by hand
-- **THEN** recovery reconciles the exact PR, head and merge commit, and records `applied` or `already_merged_externally` once
+- **THEN** recovery reconciles the exact PR, head, merge commit and causal action evidence, records `applied` only with causal evidence, `already_merged_externally` for a merge it did not make, or `attribution_unknown` with the next actor, and never replays the call
 
 #### Scenario: A partial set or a cross-tenant set
 - **WHEN** one target of a set fails, or a set names a PR of another tenant
@@ -101,3 +101,19 @@ An owner's merge answer SHALL become a grant only on a typed merge ask that enum
 #### Scenario: Toffoli
 - **WHEN** qxplore #61, #62 and #63 are reconciled
 - **THEN** each shows `legacy_answer_unverified`, `head_missing` or `draft_or_no_checks` as it applies, the Dec 30 "merge it" is never replayed, and a merge happens only after one new typed, scoped ask that Sidd answers, with a receipt per PR
+
+#### Scenario: Revocation or expiry after the claim
+- **WHEN** the grant is revoked or expires, the owner or authority changes, or consent is withdrawn after the claim, while CI runs, or immediately before dispatch
+- **THEN** the fence refuses before the undraft or merge call and records a refusal before dispatch, distinct from an in-flight outcome
+
+#### Scenario: A verified merge SHA after a timeout
+- **WHEN** the merge call times out and the PR later shows a merge commit with no causal evidence from this attempt
+- **THEN** the target records `attribution_unknown` with the next actor, not `applied`
+
+#### Scenario: Changes requested and close keep working
+- **WHEN** the owner answers a merge ask with written feedback or an explicit close, before typed equivalents exist
+- **THEN** the existing changes-requested repair or close happens as it does today, and no merge grant is issued
+
+#### Scenario: Undraft and merge stay separate
+- **WHEN** the consumer undrafts the crew's own PR and later merges it
+- **THEN** two receipts exist, and the undraft receipt is never overwritten by the merge outcome

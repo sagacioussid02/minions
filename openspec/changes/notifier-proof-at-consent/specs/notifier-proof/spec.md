@@ -63,3 +63,27 @@ An unproven route with consent SHALL show exactly one Needs-You item per project
 #### Scenario: Personas #124
 - **WHEN** the notifier is proven on twin/personas
 - **THEN** #124 counts as delivered only when /health returns 200 at the deployed SHA; the notifier is one blocker there, not assumed to be the only one
+
+### Requirement: Attempts are causal, and the cutover has one source of truth
+
+A test attempt SHALL be assigned its per-route sequence durably before it is sent, with claims deduplicated per route and request generation and completion by a monotonic compare-and-set that rejects a stale claim or generation. A challenge SHALL bind the notice id, sequence, current owner and session, recipient and generation, SHALL require an explicit authenticated action (not a GET), and SHALL be consumed atomically once. A change of owner or recipient authority, provider or credential, route config, or project id SHALL invalidate exactly the dependent routes. Consent and the route's test request SHALL be written in one transaction on canonical project id and consent generation, failing closed on a partial or unreadable write. A display-name write or an ignored persistence failure SHALL NOT count as proof. Every reader of gate 11 SHALL read the same route snapshot with no permissive fallback to legacy flags, and a legacy timestamp not bound to a route SHALL NOT prove a route. Revoking consent SHALL stop merge and send claims without deleting a valid proof.
+
+#### Scenario: An old challenge or old failure after a newer attempt
+- **WHEN** an older notice's challenge is clicked, or an older failure lands, after a newer attempt on the same route
+- **THEN** neither changes the route state set by the newer attempt
+
+#### Scenario: A mail scanner fetches the challenge link
+- **WHEN** the challenge link is fetched without the authenticated owner action
+- **THEN** nothing is recorded as owner_confirmed and the challenge stays unconsumed
+
+#### Scenario: Owner replaced, or same name in the same tenant
+- **WHEN** the project owner is replaced, or two projects in one tenant share a name with different ids
+- **THEN** the old owner's challenge cannot confirm, and a proof on one project id never applies to the other
+
+#### Scenario: Persistence fails or scope is missing at the gate
+- **WHEN** the proof write returns False, the consent row is missing or unreadable, or consent is revoked while gate 11 is evaluated
+- **THEN** gate 11 refuses, and a legitimate earlier proof stays intact
+
+#### Scenario: Legacy flag only
+- **WHEN** a project has a legacy notifier_verified_at but no route record
+- **THEN** gate 11 treats the route as UNPROVEN until the per-route cutover re-tests it

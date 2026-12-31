@@ -67,6 +67,47 @@ Gate 11 reads the route state instead of the two nullable manifest fields
 (`notifier_verified_at`, `autonomy_notify_failed_at`). The and/or precedence in
 today's condition goes away with them.
 
+## P7. Causality, owner and generation (Dot r1 on #834)
+
+- A test attempt gets its per-route sequence number durably *before* the send.
+  Claims are deduplicated per route and request generation. Completion is a
+  monotonic compare-and-set that rejects a stale claim or a stale route
+  generation.
+- A challenge binds the exact notice id, its sequence, the current owner and
+  session, the recipient and the generation. It needs an explicit
+  authenticated action, never a plain GET that a mail scanner could follow. It
+  is consumed atomically, once. Clicking an old notice never heals a newer
+  failure.
+- Invalidation covers more than a channel or recipient change. A change of
+  owner or recipient authority, provider or credential, route config, or a
+  project recreated under a new id invalidates exactly the routes that depend
+  on it.
+- "No emails" means no extra reminder emails. The test notification itself is
+  still sent.
+- A proof stays sticky until a real route change or a real failure.
+- A valid proof is separate from authority. Revoking consent stops merge and
+  send claims, but it doesn't delete a valid proof. A duplicate worker is
+  refused without invalidating the legitimate winning proof.
+
+## P8. One canonical cutover, not a second truth (Dot r1 on #834)
+
+- Today `web/lib/autonomy.ts` writes the manifest JSON and then calls
+  `saveConsent` (settings is authoritative). A request written only in the
+  manifest update can't be atomic with consent. Consent (its canonical project
+  id and consent generation in settings) and the route's test request are
+  written in one transaction, on every grant path and on owner re-confirm. A
+  partial or unreadable write fails closed.
+- Two existing behaviours can never count as positive proof:
+  - `notifier_check.save_keys` writes by display name.
+  - `run_test` ignores a False return from persistence.
+- Gate 11, `act.py`, HQ and the consent readers all read the same route
+  snapshot. None of them falls back to the legacy flags with a permissive OR.
+- A legacy `notifier_verified_at` that isn't bound to a route can't prove a new
+  route. The rollout is: shadow, then compare, then a controlled cutover per
+  route with a re-test. Nothing is inferred or backfilled, and there is no
+  fleet-wide reset. Phase 2 stays dark.
+- This spec approves no migration and no activation. Each needs Sidd's yes.
+
 ## Shared-provider failure
 
 A confirmed failure of a shared credential or provider marks the routes that
