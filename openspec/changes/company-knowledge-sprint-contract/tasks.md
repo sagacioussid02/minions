@@ -45,11 +45,20 @@ will be rebuilt against this revision.
   grounded producer in the same plan (no cycles; a dropped producer drops
   its dependents), or the live check tied to one observed SHA with a
   tri-state file lookup and a budget of 25 file reads and 50 lookups a plan.
-  A per-project `existence_claims` setting is `shadow` by default (record,
-  never drop); only `enforce`, set by the owner one canary at a time, drops
-  `contradicted`, `would_duplicate` and `producer_dropped` items after the
-  one retry. An outage or unsupported stack defers the plan without new paid
-  planning, never trims it. It changes what sprint planning mints, so it is
+  A per-project `existence_claims` setting is `shadow` by default (record
+  only: no drop, no deferral, nothing fed to the paid retry); only `enforce`,
+  set by the owner one canary at a time, drops, and only `contradicted`
+  (relied-on, proven absent) and `producer_dropped` items, after the one
+  retry. A create over something that exists is `exists_conflict`, advice
+  for the retry that never drops (r3; a duplicate is closed only by the
+  #807 strict branch, #830). Every `unproven` sub-reason defers just the
+  item and its dependents, re-checked by the lifecycle (no model call, no
+  paid planning) at most 3 times in 72 hours, ending `grounded`,
+  `contradicted` or `expired_unknown`; the owner's act ends a deferral. A
+  stale baseline needs a proven-complete compare (renames and deletions
+  touched; truncated, unreadable or diverged goes live). Tests cover every
+  scenario in the spec, including stub and partial implementations and the
+  owner acting mid-deferral. It changes what sprint planning mints, so it is
   owner-gated: Sidd cleared it on Dec 29, and turning `enforce` on for a
   project is his setting change. Medium risk. It depends on 3a for the
   baseline path; the live-check path can land first.

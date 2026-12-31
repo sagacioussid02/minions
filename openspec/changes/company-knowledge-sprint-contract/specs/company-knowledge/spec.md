@@ -218,11 +218,11 @@ The code collector SHALL record, per baseline, the source paths its readers cove
 - **THEN** the fingerprint changes and a new version is written
 
 ### Requirement: Existence claims need evidence at mint (amendment, #814)
-A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL drop items: after the one corrective retry, an item whose claim is `contradicted` or `would_duplicate` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A plan whose claims are `unproven` because the live check is unavailable or the stack is unsupported SHALL be deferred and re-checked without a new paid planning run, never trimmed. Every other citation SHALL stay recorded, not required.
+A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. In `shadow` (the default) recording SHALL be the only effect: no item SHALL drop or defer, and no claim SHALL be fed into the corrective retry. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL act on claims. After the one corrective retry, only an item whose relied-on claim is `contradicted` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A create claim on something that exists (`exists_conflict`) SHALL be advice for the retry and SHALL NOT drop the item; only the separate #807 strict branch MAY close a proposal as a duplicate. An `unproven` claim, whatever its sub-reason, SHALL NOT prove the opposite: in `enforce` it SHALL defer only its item and the items that rely on it, re-checked by the proposal lifecycle without a model call or new paid planning at most 3 times within 72 hours, ending in exactly one recorded terminal disposition (`grounded`, `contradicted` or `expired_unknown`). The owner's act SHALL end a deferral. A stale baseline SHALL be used only where the compare between the pinned and observed SHAs is proven complete. Every other citation SHALL stay recorded, not required.
 
 #### Scenario: Shadow by default
 - **WHEN** a project's `existence_claims` is unset
-- **THEN** every claim and its evidence is recorded and the minted plan is the one minted today
+- **THEN** every claim and its evidence is recorded, no claim is sent to the corrective retry, and the minted plan and its paid retry are the ones today
 
 #### Scenario: A relied-on symbol that does not exist
 - **WHEN** an enforce project's item relies on `formatMoney` in `src/money.ts` and the inventory answers false
@@ -230,7 +230,19 @@ A plan item, subtasks included, whose premise claims, with an explicit create or
 
 #### Scenario: Creating what already exists
 - **WHEN** an enforce project's item creates `src/formatMoney.ts` and the inventory answers true
-- **THEN** after the retry the item is dropped as `would_duplicate`
+- **THEN** the retry is asked to correct the intent to modify or name what is new, the item is kept whatever the retry returns, and the claim is recorded as `exists_conflict` with the inventory fact id
+
+#### Scenario: Creating over an existing stub
+- **WHEN** an enforce project's item creates a working `formatMoney` and `src/formatMoney.ts` exports a `formatMoney` that returns an empty string
+- **THEN** the item is kept and recorded as `exists_conflict`; nothing at mint treats the stub as the requested behaviour
+
+#### Scenario: Creating over a partial implementation
+- **WHEN** an enforce project's item adds negative-value handling to a `formatMoney` that exists and handles positive values only, and the Manager left the intent as create
+- **THEN** the item is kept, recorded as `exists_conflict`, and the retry is told to mark the file modify
+
+#### Scenario: A duplicate is closed only by the strict branch
+- **WHEN** a pending proposal repeats work already on main
+- **THEN** no existence claim closes it; only the #807 strict branch can, under its own conditions, and while that branch is off the owner decides
 
 #### Scenario: An ordered producer
 - **WHEN** item 1 creates `src/api.ts` exporting `fetchTotals` and item 2 relies on it
@@ -245,8 +257,32 @@ A plan item, subtasks included, whose premise claims, with an explicit create or
 - **THEN** that claim goes to the live check at the observed head; untouched paths use the baseline
 
 #### Scenario: The live check is down
-- **WHEN** no baseline answers a claim and the live check is unavailable
-- **THEN** the claim is `unproven`, the plan records `live_check: unavailable`, nothing drops for it, and the proposal is re-checked later without new paid planning
+- **WHEN** no baseline answers a claim of an enforce project and the live check is unavailable
+- **THEN** the claim is `unproven` (`live_unavailable`), only that item and the items relying on it are deferred, the plan's other items are minted as usual, and the deferral is re-checked later without new paid planning
+
+#### Scenario: Every unknown reason defers, never drops
+- **WHEN** an enforce project's claim is unproven for `unsupported_stack`, `lookup_budget`, `truncated_inventory`, `incomplete_compare`, `forbidden_path`, `parse_ambiguous` or `stale_grant`
+- **THEN** the claim never counts as contradicted or as existing, nothing drops for it, and only its item and dependents defer
+
+#### Scenario: A deferral ends in one disposition
+- **WHEN** a deferred item's claim is re-checked
+- **THEN** it ends `grounded` (executable), `contradicted` (kept out of execution, with evidence) or, after 3 re-checks or 72 hours, `expired_unknown` (kept out of execution, the owner may approve it); the disposition is on the record and the item
+
+#### Scenario: The owner acts during a deferral
+- **WHEN** the owner approves or rejects the proposal, approves the deferred item, or switches `existence_claims` to shadow or off while an item is deferred
+- **THEN** the owner's act wins, the re-check stops, and a switch out of enforce records the item as `released_by_owner`
+
+#### Scenario: A deferral never blocks planning
+- **WHEN** a proposal holds a deferred item
+- **THEN** the proposal is resolved by the owner like any other, no new paid planning is started for the deferral, and a later planning run is not held by it
+
+#### Scenario: A compare with a rename or a deletion
+- **WHEN** a path a claim names was renamed or deleted between the pinned and observed SHAs
+- **THEN** both the old and new paths of the rename, and the deleted path, count as touched and go to the live check
+
+#### Scenario: A compare that cannot be proven complete
+- **WHEN** the compare between the pinned and observed SHAs is unreadable, truncated or shows the branches diverged
+- **THEN** no path is assumed untouched; every claim goes to the live check at the observed head, or is unproven (`incomplete_compare`) if that is unavailable
 
 #### Scenario: A subtask's claim
 - **WHEN** a subtask in an enforce project relies on a symbol that does not exist

@@ -382,44 +382,85 @@ drops, every item that relied on it drops with it (named in its record).
    SHA and the lookup that gave it. The budget is the existing
    `MAX_SYMBOL_FILE_READS` (25 file reads per plan) plus at most 50 existence
    lookups per plan; past it, the rest are `unknown`.
-3. **A stale baseline (r2).** A pinned baseline whose SHA is behind the
+3. **A stale baseline (r2, r3).** A pinned baseline whose SHA is behind the
    observed head is used only for paths and symbols the commits in between
-   did not touch (read from the compare between the two SHAs). Anything they
-   touched goes to the live check. Observations from two heads are never
-   mixed.
+   did not touch, and only when the compare between the two SHAs is proven
+   **complete**: the head is strictly ahead of the pinned SHA (not diverged),
+   the compare is not truncated (fewer files than the API's page cap, and
+   the commit count matches), and every changed file is read with its status.
+   A rename counts as touching both the old and the new path, and a deletion
+   touches its path. When the compare is unreadable, truncated or diverged,
+   no path is assumed untouched: every claim goes to the live check at the
+   observed head, or is `unproven` (`incomplete_compare`) if that is
+   unavailable. Observations from two heads are never mixed.
 
-**Rollout (r2).** A new per-project setting, `existence_claims`, takes
+**Rollout (r2, r3).** A new per-project setting, `existence_claims`, takes
 `shadow` (default, everywhere), `enforce` or `off`. In `shadow` every claim and
-its evidence is recorded under `knowledge.existence` and nothing is dropped,
-so the plan minted is today's. `enforce` is turned on by the owner, one canary
+its evidence is recorded under `knowledge.existence` and nothing else
+changes: no item drops or defers, and no claim is fed into the corrective
+Manager retry, so the plan minted, and the paid retry it takes, are today's. `enforce` is turned on by the owner, one canary
 project at a time, and is the only mode that drops. Turning it on is a
 settings change for the owner, never a migration or a code default.
 
-**At mint, in `enforce`.** An item with a claim that lacks evidence goes into
-the planning crew's one corrective Manager retry, as today's grounding
-violations do. If the claim still lacks evidence after the retry, the item is
-dropped. A parent falls with its subtask's claim, the same rule
-`drop_ungrounded` keys on. The Decision records each claim under
-`knowledge.existence`, as `{item, claim, intent, kind, reason, evidence}`.
-`reason` is one of:
+**At mint, in `enforce` (r3).** Each claim gets one reason:
 
-- `contradicted`: the evidence says the opposite, for example a relied-on
-  symbol that doesn't exist;
-- `would_duplicate`: something it creates already exists (as a module-
-  qualified export, never a same-name declaration elsewhere);
-- `unproven`: no usable answer either way;
-- `producer_dropped`: the earlier item it relied on dropped.
+- `grounded`: evidence answers it as the item says.
+- `contradicted`: a **relied-on** symbol or path is proven absent (an inventory
+  `not_listed` answer, or a live `absent` at the observed SHA). This is the
+  only reason that drops an item after the one corrective Manager retry.
+- `exists_conflict` (was `would_duplicate` in r2): something the item says it
+  **creates** already exists, as a module-qualified export or a listed path.
+  This is advice, never a drop: an existing file or export says nothing about
+  whether the requested behaviour exists (a stub, a partial implementation
+  and a complete one look the same here; #825). The retry is told to correct
+  the intent to `modify` and say what changes, or to keep `create` and name
+  what is new. Whatever the retry returns, the item stays, with the conflict
+  and its evidence recorded for the owner.
+- `producer_dropped`: the earlier item it relied on dropped as `contradicted`.
+- `unproven`: no proof either way, with a sub-reason (below).
 
-**Outage and unsupported stacks (r2).** When the live check is unavailable
-(GitHub down) or the stack is not covered (no supported language), claims are
-`unproven`, but the plan is **deferred, not trimmed**: no item drops for
-`unproven` alone, the plan records `live_check: unavailable` or
-`unsupported_stack`, and the next planning visit tries again without a new
-paid planning run (the minted proposal is kept and re-checked, as the
-proposal lifecycle already does). `contradicted` and `would_duplicate` still
-drop. A plan whose every item drops follows today's "nothing grounded" path
-and never mints an empty sprint. Approval, caps and cadence are unchanged for
-what remains.
+A proposal is closed as a duplicate only by the separate #807 strict branch
+(`crews/already_on_main.py`, #830), never by an existence claim: that needs
+the order's lossless identity to match an order already delivered and
+verified for the same canonical project, at the exact pinned commit and
+tree, with passing receipts, and it is switched off (Sidd, Dec 31). #807 and
+#814 share no term: `exists_conflict` is advice at mint, `already-on-main/v1`
+is the strict branch's marker.
+
+**Unknown never proves the opposite (r3).** `unproven` carries one of:
+`live_unavailable`, `unsupported_stack`, `lookup_budget`,
+`truncated_inventory`, `incomplete_compare`, `forbidden_path`,
+`parse_ambiguous` (an unread file, an unresolved re-export, a name exported by
+two modules with no path given) and `stale_grant` (the baseline's grant is
+stale, revoked or contested). None of them drops anything, in any mode. A
+parent falls with a subtask only for `contradicted`, the rule
+`drop_ungrounded` keys on.
+
+**Deferral is per item, bounded and visible (r3).** In `enforce`, an item with
+an `unproven` claim is minted as **deferred**, along with the items that
+rely on it; every other item of the plan is minted and planned as usual, so
+independent work and cadence are untouched. A deferred item is in the
+proposal the owner sees, marked deferred with its sub-reason, and is not
+handed to the engineer until it resolves. Each claim keeps a durable re-check
+identity (decision id, the item's lossless identity, the claim key), and the
+proposal lifecycle sweep re-checks it with no model call and no new paid
+planning, at most 3 times and at most 72 hours from mint. It ends in exactly
+one terminal disposition, written on the record and shown on the item:
+
+- `grounded`: the item becomes executable as minted;
+- `contradicted`: the item stays out of execution, with the evidence;
+- `expired_unknown`: still unknown at the bound. The item stays out of
+  execution, and the owner may approve it explicitly from the proposal.
+
+A deferred item never keeps the proposal pending on its own, and it never
+blocks a later planning run: the owner's approve or reject of the proposal
+resolves it like any other item. When the owner acts during the deferral,
+the owner's act wins and the re-check stops. That covers an approve or reject
+of the proposal, an explicit approve of the item, or a switch of
+`existence_claims` to `shadow` or `off` (then the deferred items become
+ordinary items, recorded as `released_by_owner`). A plan whose every item
+drops as `contradicted` follows today's "nothing grounded" path and never
+mints an empty sprint. Approval, caps and cadence are unchanged.
 
 **Drift** (a newer version promoted after the pin) is recorded at the terminal
 close receipt (K-4), not at an earlier visit.
