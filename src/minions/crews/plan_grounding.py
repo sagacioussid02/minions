@@ -101,6 +101,7 @@ _LICENSES = (
     "CC-BY", "EPL", "Zlib", "Boost",
 )  # fmt: skip
 MAX_FILE_READS = 5
+MAX_EXISTENCE_READS = 12  # #807: per plan, for the already-on-main check
 
 _STACK_TERMS: dict[str, tuple[str, ...]] = {
     "node": ("npm", "npx", "package.json", "package-lock.json", "node_modules", "yarn",
@@ -135,6 +136,10 @@ class Violation:
     index: int
     title: str
     reason: str
+    # #807 r2 (Dot): an advisory finding goes into the one corrective retry
+    # (the Manager can switch create to modify, or pin real evidence), but
+    # never drops an item, withdraws a proposal or fails a replan by itself.
+    advisory: bool = False
 
     def __str__(self) -> str:
         return f'item "{self.title}": {self.reason}'
@@ -312,6 +317,23 @@ class PlanFacts:
     read_file: FileLookup | None = None
     _files: dict[str, str | None] = field(default_factory=dict)
     _reads: int = 0
+    _exists_reads: int = 0
+
+    def exact_text(self, path: str) -> str | None:
+        """The file at exactly ``path`` (no ``.md`` fallback), on its own
+        read budget (#807) so the already-on-main check never starves the
+        file-claim checks. None when absent or unknown."""
+        if path in self._files:
+            return self._files[path]
+        if self.read_file is None or self._exists_reads >= MAX_EXISTENCE_READS:
+            return None
+        self._exists_reads += 1
+        try:
+            text = self.read_file(path)
+        except Exception:  # noqa: BLE001 - unknown, never a violation
+            return None
+        self._files[path] = text
+        return text
 
     def file_text(self, name: str) -> str | None:
         candidates = [name]
@@ -682,6 +704,90 @@ def _scope_reasons(item: PlanItem) -> list[str]:
     return []
 
 
+# ---- already on main (#807) ----------------------------------------------------
+#
+# Every other check here flags what does NOT exist. ts-tally Sprint 3 proposed
+# src/formatMoney.ts and said it would ADD formatMoney, which was already on
+# main in that very file, and the order passed every check.
+#
+# The check is narrow on purpose (Dot r1): an order is already done on the
+# default branch only when it says it creates something (adds_symbols) and
+# every one of those symbols is already exported by one of the order's own
+# files there (module-scoped: another module exporting the same name is no
+# proof), every file it names exists there, and every DONE WHEN check that can
+# be read off the branch already holds there. A fix, which relies on symbols
+# rather than adding them, is never flagged: a symbol that exists says nothing
+# about whether its behaviour is right. Anything unknown is never a violation.
+
+
+def _exported_by(path: str, text: str) -> set[str] | None:
+    """The names ``path`` exports, or None when its kind can't be read."""
+    if not is_source_path(path):
+        return None
+    if path.endswith(".py"):
+        found = py_exports(text, package_init=path.endswith("__init__.py"))
+        return set(found) if found is not None else None
+    if path.endswith(".go"):
+        return go_exports(text)
+    if path.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")):
+        return set(ts_exports(text).named)
+    return None
+
+
+# #807 r2 (Dot): a commented-out declaration is not an export, and a
+# re-export (`export { x } from "./y"`, `export * from`) is not resolved here.
+_REEXPORT = re.compile(r"^\s*export\s+(?:\*|\{[^}]*\}|type\s+\{[^}]*\})\s+from\b", re.MULTILINE)
+_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_LINE_COMMENT = re.compile(r"(?m)^\s*(?://|#).*$")
+
+
+def _strip_comments(path: str, text: str) -> str:
+    if not path.endswith(".py"):
+        text = _BLOCK_COMMENT.sub("", text)
+    return _LINE_COMMENT.sub("", text)
+
+
+def _already_on_main_reasons(item: PlanItem, facts: PlanFacts | None) -> list[str]:
+    if facts is None or not item.files or not item.adds_symbols or item.subtasks:
+        return []
+    texts: dict[str, str] = {}
+    for path in item.files:
+        text = facts.exact_text(path)
+        if text is None:
+            return []  # a new file, or unknown
+        texts[path] = text
+    exported: set[str] = set()
+    for path, text in texts.items():
+        if _REEXPORT.search(text):
+            return []  # a re-export's target is unresolved here: unknown
+        names = _exported_by(path, _strip_comments(path, text))
+        if names is not None:
+            exported |= names
+    for name in item.adds_symbols:
+        if name not in exported:
+            return []
+    proof: list[str] = [f"exports {n}" for n in item.adds_symbols[:3]]
+    for check in item.checks:
+        if check.kind == "base_tests_pass":
+            continue
+        if check.kind == "test_passes":
+            return []  # running a test is unknown here
+        if check.kind == "exports":
+            if check.arg not in exported:
+                return []
+        elif check.kind == "file_contains":
+            text = texts.get(check.arg) or facts.exact_text(check.arg)
+            if text is None or check.text not in text:
+                return []
+            proof.append(f"{check.arg} contains {check.text!r}")
+    files = ", ".join(item.files[:3]) + (" …" if len(item.files) > 3 else "")
+    return [
+        f"it says it adds what {files} may already declare ("
+        f"{'; '.join(dict.fromkeys(proof))}): make it a change to the existing code, "
+        "or pin a check that fails on the default branch today"
+    ]
+
+
 def grounding_violations(
     plan: StructuredSprintPlan,
     profile: ProjectProfile,
@@ -705,6 +811,8 @@ def grounding_violations(
                 out.append(Violation(section, i, item.title, reason))
             for reason in _scope_reasons(item):
                 out.append(Violation(section, i, item.title, reason))
+            for reason in _already_on_main_reasons(item, facts):
+                out.append(Violation(section, i, item.title, reason, advisory=True))
     return out
 
 
@@ -766,6 +874,8 @@ def drop_ungrounded(
     """The plan without the violating items, and a line per dropped item."""
     bad: dict[tuple[str, int], list[str]] = {}
     for v in violations:
+        if v.advisory:
+            continue  # #807 r2: advice for the retry, never a drop
         bad.setdefault((v.section, v.index), []).append(v.reason)
     if not bad:
         return plan, []

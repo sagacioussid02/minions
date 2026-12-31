@@ -87,6 +87,6 @@ test("Home links each project's page", () => {
 
 test("spend not yet tied to a run is named, never hidden (run-records D5)", () => {
   const base = { sprints_proposed: 1, sprints_approved: 1, sprints_held: 0, prs_merged: 0, questions: 0 };
-  assert.match(wc.numbersLine({ ...base, spend_usd: 1.5, unattributed_usd: 0.25 }), /\$1\.50 spent \(\$0\.25 unattributed\)/);
-  assert.doesNotMatch(wc.numbersLine({ ...base, spend_usd: 1.5, unattributed_usd: 0 }), /unattributed/);
+  assert.match(wc.numbersLine({ ...base, spend_usd: 1.5, unattributed_usd: 0.25 }), /\$1\.50 spent \(\$0\.25 with no run recorded\)/);
+  assert.doesNotMatch(wc.numbersLine({ ...base, spend_usd: 1.5, unattributed_usd: 0 }), /with no run recorded/);
 });

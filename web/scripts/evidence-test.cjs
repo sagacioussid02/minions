@@ -23,7 +23,7 @@ function load(file, imports = {}) {
   return mod;
 }
 
-const evidence = load("lib/evidence.ts");
+const evidence = load("lib/evidence.ts", { "./sentry": load("lib/sentry.ts") });
 
 const ev = (event, over = {}) => ({
   id: 1,
@@ -118,10 +118,11 @@ const check = (over) => ({
 });
 
 test("health check evidence: verified shows the recorded status and latency", () => {
+  // Explicit as-of (#794 re-review): the sample is fresh at this instant.
   const out = evidence.healthCheckEvidence({
     projects: [{ project: "p", ok: true, checks: [check({})], cert_expires_at: null, cert_days_until: null, cert_severity: null }],
     renewals: [],
-  });
+  }, new Date("2026-12-14T17:05:00.000Z"));
   assert.equal(out.length, 1);
   assert.equal(out[0].detail, "HTTP 200 · 123 ms");
 });

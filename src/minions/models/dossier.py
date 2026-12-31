@@ -98,6 +98,9 @@ class DossierDraft(BaseModel):
     # is the evidence it was projected from, so an external close/reopen
     # is distinguishable from a decision-driven status change.
     gh_pr_state: str | None = None
+    # Read-model evidence, not merge authority. Only GitHub reconciliation writes it.
+    last_synced_at: datetime | None = None
+    pr_title: str | None = None
 
     markdown: str
     sections_present: list[DossierSection] = Field(default_factory=list)

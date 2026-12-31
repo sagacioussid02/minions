@@ -39,6 +39,27 @@ class DossierDraftStore:
         self._save_all(all_data)
         return draft
 
+    def record_open_observation(self, draft: DossierDraft) -> bool:
+        """Update only GitHub read evidence, not the local lifecycle."""
+        current = self.get(str(draft.id))
+        if (
+            current is None
+            or current.status is not DossierStatus.PR_OPEN
+            or current.project != draft.project
+            or current.pr_url != draft.pr_url
+            or current.pr_number != draft.pr_number
+            or draft.last_synced_at is None
+            or (
+                current.last_synced_at is not None and current.last_synced_at > draft.last_synced_at
+            )
+        ):
+            return False
+        current.gh_pr_state = "open"
+        current.last_synced_at = draft.last_synced_at
+        current.pr_title = draft.pr_title
+        self.save(current)
+        return True
+
     def get(self, draft_id: str) -> DossierDraft | None:
         raw = self._load_all().get(draft_id)
         return DossierDraft.model_validate(raw) if raw else None

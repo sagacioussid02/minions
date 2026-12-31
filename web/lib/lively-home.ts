@@ -33,6 +33,12 @@ export const FINDING_EVENTS = [
 export type AwayDigest = {
   /** PRs merged since the watermark. */
   prsMerged: number;
+  /**
+   * #801: the newest merge in the shared merge read model, so a
+   * tile reading "none since your last visit" still says when the last
+   * merge was, and never reads as "nothing merged" beside a list of merges.
+   */
+  lastMergedAt?: string | null;
   /** Findings (audits, site-down, deploy checks) since the watermark. */
   findings: number;
   /** Failures since the watermark. */
@@ -106,17 +112,26 @@ export function digestSince(
 
   // The #309 headline, aggregated over projects: the same checkCounts()
   // the Sentry page renders per project, summed — never a second logic.
+  // The digest's own `now` is the as-of (#794 re-review): stored states
+  // are reclassified against it, so a cached payload ages here too.
   const health = { verified: 0, failing: 0, unverified: 0, total: 0 };
   for (const p of siteHealth.projects) {
-    const c = checkCounts(p);
+    const c = checkCounts(p, now);
     health.verified += c.verified;
     health.failing += c.failing;
     health.unverified += c.unverified;
     health.total += c.total;
   }
 
+  let lastMs: number | null = null;
+  for (const t of mergedAt) {
+    const ms = new Date(t).getTime();
+    if (Number.isFinite(ms) && (lastMs === null || ms > lastMs)) lastMs = ms;
+  }
+
   return {
     prsMerged,
+    lastMergedAt: lastMs === null ? null : new Date(lastMs).toISOString(),
     findings,
     failures,
     // One waiting count, from the same source the needs-you strip uses:
@@ -603,8 +618,9 @@ export { WAITING_QUESTION_STATUSES };
  * reopens it), so the count filters by status — the same set loadNeedsYou
  * counts server-side, never a second definition.
  */
-export function waitingQuestionTotal(questions: Array<{ status: string }>): number {
-  return questions.filter((q) => WAITING_QUESTION_STATUSES.has(q.status)).length;
+export function waitingQuestionTotal(questions: Array<{ status: string; kind?: string | null }>): number {
+  // #789: merge prompts are merge requests, counted apart.
+  return questions.filter((q) => WAITING_QUESTION_STATUSES.has(q.status) && q.kind !== "merge_pr").length;
 }
 
 /** One project's owner guidance, as read from tenant_projects. */

@@ -94,13 +94,24 @@ def set_attribution(
     decision_id: str | None = None,
     role: str | None = None,
     tenant_id: str | None = None,
+    founder: bool = False,
 ) -> None:
+    """Attribute the calls that follow to a project.
+
+    ``founder`` is the explicit mark of the founder's own legacy work (#166,
+    Dot #795): a trusted founder entrypoint passes it, for a founder
+    portfolio manifest (no tenant) or the founder's portfolio and platform
+    work. A paid fallback runs unguarded only under it. A tenant call can't
+    carry it."""
+    if founder and tenant_id:
+        raise ValueError("a tenant call is not the founder's own work")
     _attribution.set(
         {
             "project": project,
             "decision_id": str(decision_id or ""),
             "role": role or "",
             "tenant_id": tenant_id or "",
+            **({"founder": project} if founder else {}),
         }
     )
 

@@ -41,7 +41,7 @@ const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("li
   "./error-presentation": ep,
 });
 const grouping = load("lib/stage-grouping.ts");
-const evidence = load("lib/evidence.ts");
+const evidence = load("lib/evidence.ts", { "./sentry": load("lib/sentry.ts") });
 
 const BASE = new Date("2026-12-15T13:00:00.000Z").getTime();
 const ev = (id, event, minsAgo, over = {}) => ({
@@ -205,4 +205,58 @@ test("rendered feed: the scrum wall becomes one 'ran N times' group with the lat
   assert.match(html, /hello-minions scrum: 0 blockers/);
   // The individual bookkeeping sentences are behind the expander, not the wall.
   assert.equal((html.match(/published scrum notes/g) ?? []).length, 0);
+});
+
+// #802: the same tenant can have different live and historical row counts.
+// Both headers must make the actual query window and returned-row cap clear.
+test("Activity and Replay identify their distinct windows and returned row counts", () => {
+  const River = loadRiver();
+  const all = Array.from({ length: 90 }, (_, i) =>
+    ev(i + 1, "pr_merged", i * 7, { payload: { pr_url: "https://github.com/o/r/pull/9" } }),
+  );
+  const live = renderToStaticMarkup(React.createElement(River, { initial: all }));
+  const replay = renderToStaticMarkup(React.createElement(River, {
+    initial: all.slice(0, 9),
+    referenceNow: new Date(BASE).toISOString(),
+  }));
+  assert.match(live, /Live · last 24 hours at the most recent read/);
+  assert.match(live, /Up to 200 event records/);
+  assert.match(live, /Showing 90 event records · 90 feed items after grouping/);
+  assert.doesNotMatch(live, /60 minutes ending at/);
+  assert.match(replay, /Replay · 60 minutes ending at the selected replay time/);
+  assert.match(replay, /Up to 200 event records/);
+  assert.match(replay, /Showing 9 event records · 9 feed items after grouping/);
+  assert.doesNotMatch(replay, /last 24 hours/);
+});
+
+test("the feed labels event records separately from grouped items, including empty and singular", () => {
+  const River = loadRiver();
+  const events = [0, 1, 2, 3].flatMap((n) =>
+    scrumPair(n, n * 10, `hello-minions scrum: ${n} blockers`),
+  );
+  const grouped = renderToStaticMarkup(React.createElement(River, {
+    initial: events,
+    referenceNow: new Date(BASE).toISOString(),
+  }));
+  assert.match(grouped, /Showing 8 event records · 1 feed item after grouping/);
+  const one = renderToStaticMarkup(React.createElement(River, { initial: [ev(1, "pr_merged", 1)] }));
+  assert.match(one, /Showing 1 event record · 1 feed item after grouping/);
+  const empty = renderToStaticMarkup(React.createElement(River, {
+    initial: [],
+    referenceNow: new Date(BASE).toISOString(),
+  }));
+  assert.match(empty, /Showing 0 event records · 0 feed items after grouping/);
+  assert.match(empty, /60 minutes ending at the selected replay time/);
+  assert.match(empty, /Up to 200 event records/);
+});
+
+test("Activity scope copy agrees with the bounded entry points and their queries", () => {
+  const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
+  assert.match(read("app/hq/page.tsx"), /listRecentEvents\(\{ limit: 200, windowMinutes: 24 \* 60 \}\)/);
+  assert.match(read("components/river/River.tsx"), /limit=200&window_minutes=1440/);
+  assert.match(read("components/home/NewSinceVisit.tsx"), /limit=200&window_minutes=1440/);
+  assert.match(read("app/hq/replay/page.tsx"), /listRecentEventsAt\(cutoff, 200\)/);
+  assert.match(read("lib/queries-asof.ts"), /activity_log\.ts <= \$\{asOf\}::timestamptz/);
+  assert.match(read("lib/queries-asof.ts"), /activity_log\.ts > \$\{asOf\}::timestamptz - INTERVAL '60 minutes'/);
+  assert.match(read("lib/queries-asof.ts"), /LIMIT \$\{limit\}/);
 });

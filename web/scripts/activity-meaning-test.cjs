@@ -43,7 +43,7 @@ const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("li
   "./error-presentation": ep,
 });
 const grouping = load("lib/stage-grouping.ts");
-const evidence = load("lib/evidence.ts");
+const evidence = load("lib/evidence.ts", { "./sentry": load("lib/sentry.ts") });
 
 // "Now" for every fixture: run groups are derived against this instant.
 const BASE = new Date("2026-12-15T15:30:00.000Z").getTime();

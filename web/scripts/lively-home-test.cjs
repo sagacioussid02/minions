@@ -71,7 +71,7 @@ const health = {
       project: "a",
       ok: false,
       checks: [
-        { state: "verified", ok: true },
+        { state: "verified", ok: true, last_check_at: "2026-12-14T17:58:00.000Z", last_ok_at: "2026-12-14T17:58:00.000Z", samples_24h: 10 },
         { state: "unverified", ok: false },
       ],
     },
@@ -79,7 +79,7 @@ const health = {
       project: "b",
       ok: false,
       checks: [
-        { state: "verified", ok: true },
+        { state: "verified", ok: true, last_check_at: "2026-12-14T17:58:00.000Z", last_ok_at: "2026-12-14T17:58:00.000Z", samples_24h: 10 },
         { state: "failing", ok: false },
       ],
     },

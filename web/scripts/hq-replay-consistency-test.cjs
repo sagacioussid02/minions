@@ -229,7 +229,7 @@ test("live HQ marks the latest failed run blocked like Replay does", async () =>
     "./card-plan": load("lib/card-plan.ts", {}),
     "./roster": roster, "./agent-activity": load("lib/agent-activity.ts", {}), "./agent-work": load("lib/agent-work.ts", {}),
     "./schemas": {},
-    "./meetings/rituals": {},
+    "./meetings/rituals": {}, "./meetings/format": {},
     "./sentry": load("lib/sentry.ts", {}),
     "./settings": load("lib/settings.ts", {}),
     "./team": team,

@@ -39,7 +39,7 @@ const roster = load("lib/roster.ts", { "./team": team });
 const ep = load("lib/error-presentation.ts");
 const renderer = load("lib/activity-renderer.ts", { "./failure-events": load("lib/failure-events.ts"), "./roles": roles, "./error-presentation": ep });
 const grouping = load("lib/stage-grouping.ts");
-const evidence = load("lib/evidence.ts");
+const evidence = load("lib/evidence.ts", { "./sentry": load("lib/sentry.ts") });
 const tenant = { getTenantId: async () => "tenant-a", getCurrentTenant: async () => ({ tenant_id: "tenant-a", founder: false }) };
 const timestamp = new Date("2026-12-05T14:00:00Z");
 const error = "Connection unexpectedly closed while planning.\nRetry details are available here.";
@@ -76,7 +76,7 @@ test("live and replay role reads retain the failed run's stored error", async ()
     "./incident-brief": load("lib/incident-brief.ts", { "./error-presentation": load("lib/error-presentation.ts"), "./time-format": load("lib/time-format.ts") }), "./pr-verification": load("lib/pr-verification.ts"),
     "./db": { sql: () => sql }, "./tenant": tenant, "./roles": roles,
     "./activity-renderer": renderer, "./error-presentation": ep, "./card-plan": load("lib/card-plan.ts"), "./roster": roster, "./agent-activity": load("lib/agent-activity.ts"), "./agent-work": load("lib/agent-work.ts"), "./schemas": {},
-    "./meetings/rituals": {}, "./sentry": load("lib/sentry.ts"),
+    "./meetings/rituals": {}, "./meetings/format": {}, "./sentry": load("lib/sentry.ts"),
     "./settings": load("lib/settings.ts"), "./team": team,
   });
   const agent = (await live.listActiveAgents()).find((item) => item.id === "manager@demo-site");

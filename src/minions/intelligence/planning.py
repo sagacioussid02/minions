@@ -519,6 +519,8 @@ def stamp_knowledge(
         "enabled": True,
         "tenant_id": ctx.tenant_id,
         "project_id": ctx.project_id,
+        # #807: the repository the pinned baseline belongs to.
+        "repo": ctx.repo,
         "generation": ctx.generation,
         "baseline_id": ctx.baseline_id,
         "version": ctx.version,
