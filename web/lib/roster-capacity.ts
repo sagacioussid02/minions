@@ -98,7 +98,7 @@ export function countSeats(agents: ReadonlyArray<{ seats: number }>): number {
  * they answer different questions:
  *
  * - Directory (history): `acted` / `dormant` split the members by the
- *   shared recorded-work predicate the caller injects (agentHasActivity
+ *   shared recorded-work predicate the caller injects (agentHasRecordedWork
  *   from lively-home — injected so this module stays dependency-free).
  *   Bucket acted sums to crewCounts().acted.
  * - Live (right now): `assigned` counts a member who is busy per the
