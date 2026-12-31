@@ -309,18 +309,70 @@ function words(id: string): string {
 }
 
 /**
- * What the strip shows first: this workspace's project crew, plus anyone who
- * is busy. Idle shared agents and agents that never did anything wait behind
- * "show everyone".
+ * THE crew count (#791): one definition for every surface that reports a
+ * crew total — the Home presence strip, the Roster page and the Floor /
+ * Replay bench used to count three different things (people after
+ * person-grouping, directory rows, and seats) with two different notions
+ * of "active", so the same tenant showed three totals.
+ *
+ * The definition: the population is the agent directory — the
+ * listActiveAgents rows themselves. `total` is the directory count,
+ * `acted` is the rows with recorded work (agentHasRecordedWork), `dormant`
+ * is the rest. Every surface renders its numbers from crewCounts (and
+ * its split from the same predicate), never from a local recount.
+ *
+ * Recorded work is HISTORY (#797 r6, Dot r5 HOLD): it reads only the
+ * snapshot's recorded fields, never live signal (status / in_flight /
+ * live_run). A presence patch that flips a never-acted member to
+ * "assigned" between polls must not mint recorded work — the first
+ * assignment is live signal until the next poll records it. And every
+ * surface computes these counts from the POLLED snapshot alone, so
+ * Home, Roster and Floor print the same history at the same moment;
+ * the SSE overlay is provisional display (chips, dots, cards) only.
  */
-export function splitPresence(entries: PresenceEntry[]): {
-  crew: PresenceEntry[];
-  others: PresenceEntry[];
-} {
+export type CrewCounts = { total: number; acted: number; dormant: number };
+
+export function crewCounts(agents: AgentState[]): CrewCounts {
+  const acted = agents.filter(agentHasRecordedWork).length;
+  return { total: agents.length, acted, dormant: agents.length - acted };
+}
+
+/**
+ * The person key groupPresenceByPerson folds by, recomputed for a raw
+ * directory row: (display name, role) when the row carries a real name,
+ * the agent id when it does not (an unnamed row is never shown to be the
+ * same person as anything else).
+ */
+export function crewPersonKey(agent: AgentState): string {
+  const name = agent.display_name ?? agent.id;
+  return name !== agent.id ? `person:${name}|${agent.role}` : `agent:${agent.id}`;
+}
+
+/**
+ * The presence strip's split, on the #791 definition: a person is crew
+ * when ANY of their directory rows has recorded work — including an idle
+ * shared-bench person whose work is in the past (the Roster counts that
+ * row active, so the strip must not file the person under "everyone
+ * else"). People with no recorded work on any row wait behind the
+ * "show everyone" toggle, whose label names both numbers:
+ * crewCounts().dormant member rows (the same dormant-member statistic
+ * the Roster prints) and the people the click reveals. The chips fold
+ * members into people: a dormant row belonging to an acted person is
+ * already represented inside that person's crew chip ("+N more"), so
+ * the toggle reveals the remaining, wholly-dormant people — `others`.
+ */
+export function splitCrewByRecordedWork(
+  entries: PresenceEntry[],
+  agents: AgentState[],
+): { crew: PresenceEntry[]; others: PresenceEntry[] } {
+  const actedPeople = new Set<string>();
+  for (const a of agents) {
+    if (agentHasRecordedWork(a)) actedPeople.add(crewPersonKey(a));
+  }
   const isCrew = (e: PresenceEntry) =>
-    e.status !== "available" ||
-    e.errored ||
-    (e.project !== null && e.project !== "shared" && e.lastEventAt !== null);
+    actedPeople.has(
+      e.name !== e.agentId ? `person:${e.name}|${e.role}` : `agent:${e.agentId}`,
+    );
   return { crew: entries.filter(isCrew), others: entries.filter((e) => !isCrew(e)) };
 }
 
@@ -353,6 +405,78 @@ export function crewStripWindow(
   return { visible, hidden: total - visible, overflows };
 }
 
+/** The per-agent patch the presence SSE feed carries (use-presence-feed). */
+export type PresencePatch = Pick<AgentState, "status" | "detail" | "in_flight"> & {
+  /**
+   * When the feed received the frame this patch came from (client
+   * clock, ms epoch), stamped by use-presence-feed at receipt. The
+   * freshness fence in applyPresenceOverlay compares it against the
+   * polled snapshot's fetch time. Optional only so hand-built patches
+   * (tests, replay stubs) stay valid — a patch with no stamp cannot be
+   * proven stale and always applies.
+   */
+  observedAt?: number;
+};
+
+/**
+ * THE way a surface combines its polled rows with the presence SSE
+ * overlay for DISPLAY (#797, Dot r2 / Claude HOLD; narrowed r5/r6):
+ * the live patch wins over the polled snapshot for what a member's
+ * card, chip and dot SAY — never for a count. Recorded-work counts,
+ * splits, capacity and loan numbers are computed from the polled
+ * snapshot alone on every surface (#797 r5/r6, Dot r4/r5 HOLDs):
+ * the overlay is a provisional live signal on a different clock, and
+ * two clocks must not be asserted as one simultaneous fact. Cards
+ * label their status as that live signal; counts label themselves
+ * as the last refreshed snapshot.
+ *
+ * One reconciliation on top of the plain spread: the poll also carries
+ * `live_run` (the "working on: …" record), which the patch does not.
+ * When the patch says the run has ended — nothing in flight and a
+ * resting status (available / assigned) — a polled live_run is stale
+ * and is cleared, or the card keeps saying "available · working on: X"
+ * beside a bench that counts the member free. A running / blocked /
+ * reviewing patch keeps the run record: those states can still be
+ * inside the session the record describes.
+ *
+ * Freshness fence (#797 r4, Dot r3 HOLD): a patch only wins over a
+ * polled row when it is not provably older than that row's snapshot.
+ * Callers pass `polledAtMs` — when their polled data was fetched (the
+ * query's dataUpdatedAt). A patch the feed received BEFORE that fetch
+ * (observedAt < polledAtMs) is already reflected in — or superseded
+ * by — the snapshot, so the polled row stands untouched, live_run
+ * included. Without the fence, a lingering pre-run "available" patch
+ * (e.g. one still held across an SSE reconnect) overwrote a newer
+ * polled "running" row, erased its live_run via the reconciliation
+ * above, and the bench offered the working member as a loan. The feed
+ * complements the fence by clearing its whole overlay on transport
+ * error, so nothing stale survives a reconnect at all. A patch with
+ * no observedAt stamp cannot be proven stale and always applies;
+ * omitting polledAtMs disables the fence (older callers, replay).
+ */
+export function applyPresenceOverlay(
+  agents: AgentState[],
+  patches: ReadonlyMap<string, PresencePatch>,
+  polledAtMs?: number,
+): AgentState[] {
+  if (patches.size === 0) return agents;
+  return agents.map((agent) => {
+    const patch = patches.get(agent.id);
+    if (!patch) return agent;
+    if (
+      polledAtMs !== undefined &&
+      patch.observedAt !== undefined &&
+      patch.observedAt < polledAtMs
+    ) {
+      return agent;
+    }
+    const runEnded =
+      !patch.in_flight &&
+      (patch.status === "available" || patch.status === "assigned");
+    return { ...agent, ...patch, live_run: runEnded ? null : agent.live_run };
+  });
+}
+
 /**
  * Whether an agent has ever done anything HQ can point at: a run in
  * flight, a live assignment, an error, or any recorded event. Derived
@@ -370,6 +494,31 @@ export function agentHasActivity(a: AgentState): boolean {
 }
 
 /**
+ * Recorded work, history only (#797 r6): the member has work HQ can
+ * point at in the snapshot — a recorded event, recent events, an
+ * error, or a recorded output / decision. Deliberately EXCLUDES the
+ * live-signal fields (status, in_flight, live_run): those say what
+ * the member is doing right now, not what they have done, and the
+ * presence overlay patches exactly those fields — counting them as
+ * history let a provisional SSE frame rewrite the crew's past
+ * between polls (Dot r5 HOLD: Home/Roster counted a first SSE
+ * assignment as recorded work while the Floor's polled bench did
+ * not). crewCounts, the Roster split, the strip split and the bench
+ * history dimension all use this predicate over polled rows.
+ */
+export function agentHasRecordedWork(a: AgentState): boolean {
+  return (
+    a.errored ||
+    a.last_event_at != null ||
+    a.last_event != null ||
+    a.last_output != null ||
+    a.last_error != null ||
+    a.last_decision_id != null ||
+    (a.recent_events ?? []).length > 0
+  );
+}
+
+/**
  * The roster split (#347 Phase 3): agents with a track record are the
  * crew a first-time owner meets; configured seats that never acted (the
  * legal / marketing / HR placeholders) wait behind "show everyone",
@@ -380,8 +529,8 @@ export function splitRoster(agents: AgentState[]): {
   dormant: AgentState[];
 } {
   return {
-    active: agents.filter(agentHasActivity),
-    dormant: agents.filter((a) => !agentHasActivity(a)),
+    active: agents.filter(agentHasRecordedWork),
+    dormant: agents.filter((a) => !agentHasRecordedWork(a)),
   };
 }
 

@@ -180,17 +180,108 @@ test("only a live run record makes an agent look busy", () => {
   assert.doesNotMatch(lineFor({ last_event: "crew_started", in_flight: true }), /Working/);
 });
 
-test("the strip starts with this workspace's crew; idle shared agents wait behind the toggle", () => {
-  const { crew, others } = lively.splitPresence(
-    lively.presenceStrip([
-      agent({ id: "mine", status: "available" }),
-      agent({ id: "shared-idle", project: null, status: "available" }),
-      agent({ id: "shared-busy", project: null, status: "running" }),
-      agent({ id: "never", status: "available", last_event_at: null, last_event: null }),
-    ]),
+test("presence overlay: the live patch wins over the polled rows (#797 r3)", () => {
+  const run = {
+    run_id: "r1",
+    crew: "engineer",
+    project: "p",
+    decision_id: null,
+    decision_summary: "Implement feature",
+    started_at: "2026-12-14T17:30:00.000Z",
+  };
+  const polled = [
+    agent({ id: "eng@p", status: "available", in_flight: false, live_run: null, recent_events: [] }),
+    agent({ id: "done@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+    agent({ id: "busy@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+  ];
+  const patches = new Map([
+    // First assignment arrives by SSE before the next poll: the
+    // overlaid row is assigned/in-flight, so counts and splits derived
+    // from it (Roster, Floor, strip) agree with the strip's dot.
+    ["eng@p", { status: "assigned", detail: "Task waiting", in_flight: true }],
+    // Completion arrives by SSE: not in flight, resting status — the
+    // polled live_run is stale and must be cleared, or the card says
+    // "available · working on: Implement feature".
+    ["done@p", { status: "available", detail: null, in_flight: false }],
+    // A still-running patch keeps its live_run record.
+    ["busy@p", { status: "running", detail: null, in_flight: true }],
+  ]);
+  const live = lively.applyPresenceOverlay(polled, patches);
+  assert.equal(live[0].status, "assigned");
+  assert.equal(live[0].in_flight, true);
+  assert.equal(lively.agentHasActivity(live[0]), true);
+  assert.equal(live[1].status, "available");
+  assert.equal(live[1].in_flight, false);
+  assert.equal(live[1].live_run, null);
+  assert.equal(live[2].live_run.decision_summary, "Implement feature");
+  // No patches: the polled rows pass through untouched.
+  assert.equal(lively.applyPresenceOverlay(polled, new Map()), polled);
+});
+
+test("presence overlay freshness fence: a stale patch never overwrites a newer polled row (#797 r4)", () => {
+  const run = {
+    run_id: "r1",
+    crew: "engineer",
+    project: "p",
+    decision_id: null,
+    decision_summary: "Implement feature",
+    started_at: "2026-12-14T17:30:00.000Z",
+  };
+  const T0 = Date.parse("2026-12-14T17:31:00.000Z");
+  // The poll has since seen the member running, live run attached.
+  const polled = [
+    agent({ id: "eng@p", status: "running", in_flight: true, live_run: run, recent_events: [] }),
+  ];
+  // Dot's r3 scenario: a lingering "available" patch from before the
+  // run — held across an SSE reconnect — is OLDER than the poll that
+  // saw the run. The polled row stands, run record included, so the
+  // bench never counts the working member free or offers the loan.
+  const stale = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false, observedAt: T0 }],
+  ]);
+  const fenced = lively.applyPresenceOverlay(polled, stale, T0 + 60_000);
+  assert.equal(fenced[0].status, "running");
+  assert.equal(fenced[0].in_flight, true);
+  assert.equal(fenced[0].live_run.decision_summary, "Implement feature");
+  // A patch received after the poll was fetched is fresher than the
+  // snapshot and still wins — including the run-ended reconciliation.
+  const fresh = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false, observedAt: T0 + 120_000 }],
+  ]);
+  const merged = lively.applyPresenceOverlay(polled, fresh, T0 + 60_000);
+  assert.equal(merged[0].status, "available");
+  assert.equal(merged[0].live_run, null);
+  // A patch with no receipt stamp cannot be proven stale: it applies.
+  const unstamped = new Map([
+    ["eng@p", { status: "available", detail: null, in_flight: false }],
+  ]);
+  assert.equal(
+    lively.applyPresenceOverlay(polled, unstamped, T0 + 60_000)[0].status,
+    "available",
   );
-  assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine"]);
-  assert.deepEqual(others.map((e) => e.agentId).sort(), ["never", "shared-idle"]);
+  // Without a poll time the fence is off (older callers, replay).
+  assert.equal(lively.applyPresenceOverlay(polled, stale)[0].status, "available");
+  assert.equal(lively.applyPresenceOverlay(polled, stale)[0].live_run, null);
+});
+
+test("the strip starts with the crew that has recorded work; the never-active wait behind the toggle (#791)", () => {
+  // One definition everywhere: a person is crew when any of their rows
+  // has recorded work — an idle shared agent WITH a past event is crew
+  // (the Roster counts that row active), not an "other". Only the
+  // never-active wait behind the toggle.
+  const rows = [
+    agent({ id: "mine", display_name: "Mine", status: "available" }),
+    agent({ id: "shared-idle", display_name: "Idle Shared", project: null, status: "available" }),
+    agent({ id: "shared-busy", display_name: "Busy Shared", project: null, status: "running" }),
+    agent({ id: "never", display_name: "Never", status: "available", last_event_at: null, last_event: null, recent_events: [] }),
+  ];
+  const { crew, others } = lively.splitCrewByRecordedWork(lively.presenceStrip(rows), rows);
+  assert.deepEqual(crew.map((e) => e.agentId), ["shared-busy", "mine", "shared-idle"]);
+  assert.deepEqual(others.map((e) => e.agentId), ["never"]);
+  const counts = lively.crewCounts(rows);
+  assert.equal(counts.total, 4);
+  assert.equal(counts.acted, 3);
+  assert.equal(counts.dormant, 1);
 });
 
 test("crew strip groups by person: one card per person across projects (#520)", () => {
@@ -274,22 +365,29 @@ test("person grouping never merges distinct people (#520)", () => {
   assert.ok(grouped.every((e) => e.alsoCount === 0));
 });
 
-test("crew counts count people after grouping (#520)", () => {
-  const { crew, others } = lively.splitPresence(
-    lively.groupPresenceByPerson(
-      lively.presenceStrip([
-        agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", detail: "PR #79" }),
-        agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x" }),
-        agent({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", status: "available" }),
-        agent({ id: "legal@shared", display_name: "Lex", role: "legal", project: null, status: "available", last_event_at: null, last_event: null }),
-      ]),
-    ),
-  );
-  // 4 seat instances, 3 people total: 2 in crew (Vera counted once)
-  // + 1 idle shared person behind the toggle — the strip's
-  // "Show all N crew" and "+N" read these lengths.
+test("crew counts are directory counts after grouping (#520 + #791)", () => {
+  const rows = [
+    agent({ id: "engineer@a", display_name: "Vera", project: "a", status: "reviewing", detail: "PR #79" }),
+    agent({ id: "engineer@b", display_name: "Vera", project: "b", status: "assigned", detail: "do x" }),
+    agent({ id: "manager@a", display_name: "Noor", role: "manager", project: "a", status: "available" }),
+    agent({ id: "legal@shared", display_name: "Lex", role: "legal", project: null, status: "available", last_event_at: null, last_event: null, recent_events: [] }),
+  ];
+  const entries = lively.groupPresenceByPerson(lively.presenceStrip(rows));
+  const { crew, others } = lively.splitCrewByRecordedWork(entries, rows);
+  // 4 directory rows, 3 people: 2 people in crew (Vera counted once)
+  // + 1 never-active person behind the toggle.
   assert.equal(crew.length, 2);
   assert.equal(others.length, 1);
+  // The numbers the strip's buttons print are crewCounts over the rows —
+  // the same totals the Roster and the bench render (#791): Vera's two
+  // acted rows count twice in the directory even though she is one chip,
+  // and the dormant count is exactly the rows behind the toggle.
+  const counts = lively.crewCounts(rows);
+  assert.equal(counts.total, 4);
+  assert.equal(counts.acted, 3);
+  assert.equal(counts.dormant, 1);
+  const membersBehindToggle = others.reduce((n, e) => n + 1 + e.alsoCount, 0);
+  assert.equal(membersBehindToggle, counts.dormant);
 });
 
 test("roster split: never-active seats are dormant, anyone with a record is active (Phase 3)", () => {
@@ -321,9 +419,15 @@ test("roster split: never-active seats are dormant, anyone with a record is acti
     in_flight: false,
     errored: true,
   });
+  // #797 r6 (Dot r5 HOLD): the split is HISTORY — a status-only
+  // "assigned" seat with no recorded event/output/decision is live
+  // signal, not recorded work, so qa@p is dormant here even though
+  // agentHasActivity (the live-or-history helper) still sees her.
   const { active, dormant } = lively.splitRoster([ghost, worker, assigned, broke]);
-  assert.deepEqual(active.map((a) => a.id), ["eng@p", "qa@p", "ops@p"]);
-  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared"]);
+  assert.deepEqual(active.map((a) => a.id), ["eng@p", "ops@p"]);
+  assert.deepEqual(dormant.map((a) => a.id), ["legal@shared", "qa@p"]);
+  assert.equal(lively.agentHasRecordedWork(assigned), false);
+  assert.equal(lively.agentHasActivity(assigned), true);
   assert.equal(lively.agentHasActivity(ghost), false);
   assert.equal(lively.agentHasActivity(worker), true);
 });

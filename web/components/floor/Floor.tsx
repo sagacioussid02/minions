@@ -7,6 +7,7 @@ import { agentSeedFor, iconFor, prettyRole, roleShortLabel } from "@/lib/roles";
 import { colorFor, registerProjects } from "@/lib/project-color";
 import { vitalityFromAge } from "@/lib/recency";
 import { computePoolCapacity } from "@/lib/pools";
+import { agentHasRecordedWork, applyPresenceOverlay } from "@/lib/lively-home";
 import {
   AUDIT_ROLES,
   DELIVERY_POOL_ROLES,
@@ -14,6 +15,7 @@ import {
   SPECIALIST_ROLES,
   buildRosterCapacity,
   countSeats,
+  type RosterCapacity,
 } from "@/lib/roster-capacity";
 import { PoolCapacitySummary } from "@/components/floor/PoolCapacitySummary";
 import { usePresenceFeed } from "@/lib/presence/use-presence-feed";
@@ -132,7 +134,7 @@ export function Floor({
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [showAllProjects, setShowAllProjects] = useState(false);
   const [showShared, setShowShared] = useState(false);
-  const { data } = useQuery({
+  const { data, dataUpdatedAt } = useQuery({
     queryKey: ["agents", referenceNow ?? "live"],
     queryFn: fetchAgents,
     initialData: { agents: initial },
@@ -142,14 +144,24 @@ export function Floor({
 
   // Presence deltas patch status/detail/in_flight between the 3s polls above
   // — replay mode (referenceNow set) has no live SSE signal to overlay.
+  // dataUpdatedAt fences the overlay (#797 r4): a patch received before
+  // the latest poll was fetched is already in that snapshot and must
+  // not overwrite it.
   const presence = usePresenceFeed(!referenceNow);
-  const agents = useMemo(() => {
-    if (presence.byId.size === 0) return data.agents;
-    return data.agents.map((agent) => {
-      const patch = presence.byId.get(agent.id);
-      return patch ? { ...agent, ...patch } : agent;
-    });
-  }, [data.agents, presence.byId]);
+  const agents = useMemo(
+    () => applyPresenceOverlay(data.agents, presence.byId, dataUpdatedAt),
+    [data.agents, presence.byId, dataUpdatedAt],
+  );
+  // Capacity and loan recommendations read the POLLED snapshot alone
+  // (#797 r5, Dot r4 HOLD): the SSE feed stamps patches at client
+  // receipt, not at server observation, so a delayed or buffered frame
+  // can arrive after a newer poll and still carry an older observation
+  // — receipt order is not freshness, and no fence on receipt time can
+  // prove it. The overlay therefore stays provisional DISPLAY (cards,
+  // dots, project groups below); every number that offers a person —
+  // bench capacity, pool capacity, the allocation readout — is
+  // computed from `data.agents`, the one authoritative snapshot, so a
+  // reordered SSE frame can never create or erase a loan offer.
   const refMs = referenceNow ? new Date(referenceNow).getTime() : null;
 
   useEffect(() => {
@@ -183,11 +195,14 @@ export function Floor({
   const visibleProjects = showAllProjects
     ? projectGroups
     : projectGroups.filter(([project]) => project === activeProject);
-  const capacity = useMemo(() => buildRosterCapacity(agents), [agents]);
-  const poolCapacity = useMemo(() => computePoolCapacity(agents), [agents]);
+  const capacity = useMemo(
+    () => buildRosterCapacity(data.agents, agentHasRecordedWork),
+    [data.agents],
+  );
+  const poolCapacity = useMemo(() => computePoolCapacity(data.agents), [data.agents]);
   const recommendations = useMemo(
-    () => buildAllocationRecommendations(agents, capacity),
-    [agents, capacity],
+    () => buildAllocationRecommendations(data.agents, capacity),
+    [data.agents, capacity],
   );
 
   if (agents.length === 0) {
@@ -236,6 +251,10 @@ export function Floor({
             )}
           </div>
         </div>
+        <p className="mb-3 text-xs text-[var(--text-muted)]">
+          Counts and loan offers come from the last refreshed snapshot; card
+          status is a live signal (provisional) and can run ahead of it.
+        </p>
         <CapacitySummary capacity={capacity} />
         <PoolCapacitySummary capacity={poolCapacity} />
         <AllocationRecommendations items={recommendations} />
@@ -299,16 +318,14 @@ export function Floor({
   );
 }
 
-function CapacitySummary({
-  capacity,
-}: {
-  capacity: Array<{ bucket: string; total: number; assigned: number; available: number }>;
-}) {
+function CapacitySummary({ capacity }: { capacity: RosterCapacity[] }) {
   const labels: Record<string, string> = {
     executive: "Executive",
     specialist: "Specialists",
     delivery: "Engineering pool",
     audit: "Audit guardrails",
+    // Roles in no known pool: counted honestly, never as delivery.
+    unknown: "Other roles",
   };
   return (
     <div className="mb-4 grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4">
@@ -317,12 +334,21 @@ function CapacitySummary({
           <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             {labels[item.bucket] ?? item.bucket}
           </div>
+          {/* Live dimension: busy right now (authoritative status plus
+              active evidence), of the bucket's members. */}
           <div className="mt-1 flex items-end justify-between gap-2">
             <div className="text-xl font-semibold text-[var(--text-primary)]">
               {item.assigned}/{item.total}
             </div>
-            <div className="text-xs text-[var(--text-muted)]">
-              {item.available} available
+            <div className="text-right text-xs text-[var(--text-muted)]">
+              <div>{item.available} available now</div>
+              {/* Reservation split (#797 r4): available is not the same
+                  as loanable — a free member holding a pod seat is
+                  reserved to that project, so the two are labelled
+                  apart and only the loanable count feeds the readout. */}
+              <div>
+                {item.loanable} loanable · {item.reserved} pod-reserved
+              </div>
             </div>
           </div>
           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-100">
@@ -330,6 +356,10 @@ function CapacitySummary({
               className="h-full rounded-full bg-[var(--accent)]"
               style={{ width: `${item.total > 0 ? (item.assigned / item.total) * 100 : 0}%` }}
             />
+          </div>
+          {/* Directory dimension: the #791 history split, on the same total. */}
+          <div className="mt-2 text-xs text-[var(--text-muted)]">
+            {item.acted} with recorded work · {item.dormant} yet to act
           </div>
         </div>
       ))}
@@ -339,7 +369,7 @@ function CapacitySummary({
 
 function buildAllocationRecommendations(
   agents: AgentState[],
-  capacity: Array<{ bucket: string; total: number; assigned: number; available: number }>,
+  capacity: RosterCapacity[],
 ): string[] {
   const delivery = capacity.find((item) => item.bucket === "delivery");
   const specialist = capacity.find((item) => item.bucket === "specialist");
@@ -352,16 +382,28 @@ function buildAllocationRecommendations(
   }
   const activeProject = [...projectActivity.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
   const items: string[] = [];
-  if (delivery && delivery.available > 0) {
+  // Loans are offered only from the loanable count (#797 r4): a member
+  // who is free but holds a pod seat is reserved to that project, and a
+  // member whose authoritative status is busy is not free at all — the
+  // old readout counted both as loanable and contradicted the bench.
+  if (delivery && delivery.loanable > 0) {
     items.push(
       activeProject
-        ? `${delivery.available} delivery seat${delivery.available === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
-        : `${delivery.available} delivery seat${delivery.available === 1 ? "" : "s"} are available for the next approved sprint item.`,
+        ? `${delivery.loanable} delivery crew member${delivery.loanable === 1 ? "" : "s"} can be loaned into ${activeProject} or the next approved sprint item.`
+        : `${delivery.loanable} delivery crew member${delivery.loanable === 1 ? "" : "s"} are available for the next approved sprint item.`,
+    );
+  } else if (delivery && delivery.available > 0) {
+    items.push(
+      `${delivery.available} delivery crew member${delivery.available === 1 ? "" : "s"} are free right now but reserved to their project pods — not loanable.`,
     );
   }
-  if (specialist && specialist.available > 0) {
+  if (specialist && specialist.loanable > 0) {
     items.push(
-      `${specialist.available} senior specialist seat${specialist.available === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
+      `${specialist.loanable} senior specialist crew member${specialist.loanable === 1 ? "" : "s"} can cover architecture, deployment, QA, or security investigations across projects.`,
+    );
+  } else if (specialist && specialist.available > 0 && items.length === 0) {
+    items.push(
+      `${specialist.available} senior specialist crew member${specialist.available === 1 ? "" : "s"} are free right now but reserved to their project pods — not loanable.`,
     );
   }
   if (items.length === 0) {
@@ -501,7 +543,17 @@ function ProjectTile({
     .map((agent) => (agent.last_event_at ? new Date(agent.last_event_at).getTime() : null))
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0];
-  const active = countSeats(members.filter((agent) => agent.in_flight));
+  // Pod seats against the pod's own occupancy predicate (Claude/Dot
+  // HOLD on #797): a member of this pod — a project row — or work in
+  // flight counts toward the tile's "assigned now", so the tile never
+  // says "ready" for a pod whose members the bench shows as holding
+  // seats. This is pod occupancy, a different question from bench
+  // availability: buildRosterCapacity derives available/loanable from
+  // the authoritative status (a status-busy shared member is not
+  // loanable), while the tile only ever sees this pod's own rows.
+  const active = countSeats(
+    members.filter((agent) => agent.project || agent.in_flight),
+  );
   const failure = members
     .filter((agent) => agent.last_error)
     .sort((a, b) => (b.last_event_at ?? "").localeCompare(a.last_event_at ?? ""))[0];
@@ -770,6 +822,9 @@ function AgentCard({
             }}
           >
             {stateLabel}
+          </span>
+          <span className="text-[10px] normal-case tracking-normal text-[var(--text-muted)]">
+            live signal · provisional
           </span>
         </div>
       </div>
