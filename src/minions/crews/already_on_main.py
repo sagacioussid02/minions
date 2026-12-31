@@ -22,12 +22,12 @@ proven duplicate only when every one of these holds:
 * the order is a feature that adds named symbols in named files (a fix relies
   on existing symbols, so a symbol that exists says nothing about it), with no
   subtasks and no other order claiming the same symbol;
-* identity: the order is, to the letter, an order already delivered and
-  verified for this canonical project (``behaviour_identity``: its title,
-  acceptance, files, added symbols and checks, normalized), tested by the same
-  test file text it was verified with (``delivered_key``). Test names and
-  green receipts alone never establish behaviour, so an order with new or
-  reworded acceptance is never proven, however its tests look;
+* identity: the order is, byte for byte, an order already delivered and
+  verified for this canonical project (``behaviour_identity``: its full record
+  as canonical JSON, no folding), verified on this exact commit and tree
+  (``delivered_key``). Test names and green receipts alone never establish
+  behaviour, so a reworded, widened or re-scoped order is never proven, and
+  neither is any newer tree (a partial revert, a changed implementation);
 * it pins at least one ``test_passes`` check by its full receipt id
   (``file::name``) in one of the order's own files, that exact id passed at
   the pinned commit, and no receipt for the same test was skipped, failed or
@@ -36,8 +36,11 @@ proven duplicate only when every one of these holds:
   with comments removed, and each ``file_contains`` text is in the file with
   comments removed.
 
-The set of delivered identities is gathered by the sweep from verified,
-merged orders (none is wired yet, so nothing is proven in production). The
+The set of delivered keys is for a producer to gather, and none is wired, so
+nothing is proven in production. A producer may add a key only for an order
+it read from a prior accepted decision of the same typed canonical tenant,
+project and repository, with merge and check receipts for the exact commit
+and tree it records. The
 lifecycle closes only a proposal whose every order is proven, once per
 project and commit (``DUPLICATE_MARKER``).
 """
@@ -45,6 +48,7 @@ project and commit (``DUPLICATE_MARKER``).
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -66,7 +70,6 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # Trailing comments too: stripping more can only turn a match into unknown.
 _TRAILING_COMMENT = re.compile(r"(?://|#).*$", re.MULTILINE)
-_SPACE = re.compile(r"\s+")
 
 
 class PinnedEvidence(Protocol):
@@ -144,38 +147,20 @@ def _plain(path: str, text: str) -> str:
     return _TRAILING_COMMENT.sub("", stripped)
 
 
-def _norm(text: str) -> str:
-    return _SPACE.sub(" ", text).strip().casefold()
-
-
 def behaviour_identity(item: PlanItem) -> str:
-    """The normalized identity of what an order asks for: title, acceptance,
-    files, added symbols and checks. Two orders share it only when they ask
-    for the same thing, word for word up to case and spacing."""
-    h = hashlib.sha256()
-    h.update(f"title:{_norm(item.title)}\n".encode())
-    h.update(f"accept:{_norm(item.acceptance_criteria)}\n".encode())
-    for path in sorted(set(item.files)):
-        h.update(f"file:{path}\n".encode())
-    for name in sorted(set(item.adds_symbols)):
-        h.update(f"adds:{name}\n".encode())
-    for line in sorted({f"{c.kind}:{c.arg}:{_norm(c.text)}" for c in item.checks}):
-        h.update(f"check:{line}\n".encode())
-    return h.hexdigest()
+    """The lossless identity of an order: its full record as canonical JSON
+    (every field, exact strings, sorted keys). Any change to what it asks,
+    its scope, its constraints or its rationale is another identity."""
+    raw = json.dumps(item.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def delivered_key(item: PlanItem, files: Mapping[str, str]) -> str | None:
-    """What a delivered, verified order is remembered by: its
-    ``behaviour_identity`` and the exact text of the test files its
-    ``test_passes`` checks name, in ``files``. A rewritten or emptied test is
-    another key. None when a named test file is not in ``files``."""
-    h = hashlib.sha256()
-    for path in sorted({c.arg.partition("::")[0] for c in item.checks if c.kind == "test_passes"}):
-        text = files.get(path)
-        if not path or text is None:
-            return None
-        h.update(f"{path}\0{text}\0".encode())
-    return f"{behaviour_identity(item)}:{h.hexdigest()}"
+def delivered_key(item: PlanItem, files: Mapping[str, str], sha: str) -> str:
+    """What a delivered, verified order is remembered by: its lossless
+    ``behaviour_identity`` and the exact commit and tree it was verified on
+    (``tree_digest_for``). Any later commit, or any changed file in the tree,
+    is another key: a newer tree is unproven, never assumed to still hold."""
+    return f"{behaviour_identity(item)}:{tree_digest_for(files.items(), tested_sha=sha)}"
 
 
 def _positive_int(value: object) -> bool:
@@ -240,8 +225,8 @@ def _proof(
 ) -> tuple[str, ...] | None:
     if item.subtasks or not item.files or not item.adds_symbols:
         return None
-    if delivered_key(item, tree.files) not in tree.delivered:
-        return None  # no delivered, verified order asked for exactly this, tested so
+    if delivered_key(item, tree.files, tree.sha) not in tree.delivered:
+        return None  # not this exact order, verified on this exact commit and tree
     if any(claimed.get(name, 0) > 1 for name in item.adds_symbols):
         return None  # two orders claim one name: neither is proven
     if not any(c.kind == "test_passes" and c.arg for c in item.checks):

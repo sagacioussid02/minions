@@ -105,7 +105,7 @@ def _tree(
     verified (with the test text they were verified with: ``files``)."""
     files = TREE if files is None else files
     items = (_feature(),) if delivered_for is None else delivered_for
-    keys = {delivered_key(i, files) for i in items}
+    keys = {delivered_key(i, files, SHA) for i in items}
     fields: dict[str, Any] = {
         "tenant_id": TENANT,
         "project": "ts-tally",
@@ -116,7 +116,7 @@ def _tree(
         "generation": 1,
         "files": files,
         "head_after": SHA,
-        "delivered": frozenset(k for k in keys if k),
+        "delivered": frozenset(keys),
     }
     fields.update(over)
     return PinnedTree(**fields)
@@ -180,9 +180,24 @@ def test_a_reworded_or_widened_order_is_not_the_delivered_one() -> None:
     )
     assert proven_duplicates(_plan(widened), delivered, _evidence()) == []
     assert behaviour_identity(widened) != behaviour_identity(_feature())
-    # Case and spacing alone are the same order.
-    same = _feature(title="  add   FORMATMONEY ")
-    assert behaviour_identity(same) == behaviour_identity(_feature())
+
+
+def test_the_identity_is_lossless() -> None:
+    # Dot r3: case, spacing and every material field are part of the order.
+    base = _feature(acceptance_criteria='Return "USD 1"')
+    variants = [
+        _feature(acceptance_criteria='Return "usd 1"'),
+        _feature(acceptance_criteria='Return "USD  1"'),
+        _feature(acceptance_criteria='Return "USD 1"', rationale="Needs multiple currencies"),
+        _feature(acceptance_criteria='Return "USD 1"', symbols=["parseMoney"]),
+        _feature(acceptance_criteria='Return "USD 1"', addresses_feedback=["fb-1"]),
+        _feature(acceptance_criteria='Return "USD 1"', title="Add formatMoney "),
+    ]
+    delivered = _tree(delivered_for=(base,))
+    assert len(proven_duplicates(_plan(base), delivered, _evidence())) == 1
+    for v in variants:
+        assert behaviour_identity(v) != behaviour_identity(base)
+        assert proven_duplicates(_plan(v), delivered, _evidence()) == []
 
 
 def test_a_test_rewritten_since_delivery_is_not_the_delivered_one() -> None:
@@ -196,14 +211,32 @@ def test_a_test_rewritten_since_delivery_is_not_the_delivered_one() -> None:
             'test("unrelated", () => { formatMoney(1); expect(true).toBe(true); });\n'
         ),
     }
-    delivered = _tree().delivered  # remembered with the test as verified
-    assert (
-        proven_duplicates(_plan(_feature()), _tree(now, delivered=delivered), _evidence(now)) == []
-    )
+    delivered = _tree().delivered  # remembered on the tree it was verified on
+    tree = _tree(now, delivered=delivered)
+    assert proven_duplicates(_plan(_feature()), tree, _evidence(now)) == []
 
 
-def test_a_delivered_key_needs_every_named_test_file() -> None:
-    assert delivered_key(_feature(), {"src/formatMoney.ts": IMPL}) is None
+def test_a_partial_revert_since_delivery_is_not_the_delivered_one() -> None:
+    # The named positive-only test and the suite still pass; the negative
+    # half of the accepted behaviour was reverted in the implementation.
+    reverted = {
+        **TREE,
+        "src/formatMoney.ts": IMPL.replace("  return", '  if (cents < 0) return "";\n  return', 1),
+    }
+    delivered = _tree().delivered
+    tree = _tree(reverted, delivered=delivered)
+    assert proven_duplicates(_plan(_feature()), tree, _evidence(reverted)) == []
+
+
+def test_a_newer_commit_is_unproven_even_with_the_same_files() -> None:
+    newer = "e" * 40
+    delivered = _tree().delivered  # verified at SHA
+    tree = _tree(sha=newer, head_after=newer, delivered=delivered)
+    plan = _plan(_feature(), repo_sha=newer)
+    ev = _evidence(tested_sha=newer, tree_digest=tree_digest_for(TREE.items(), tested_sha=newer))
+    assert proven_duplicates(plan, tree, ev) == []
+    # The same read at the delivered commit is proven: only the commit differs.
+    assert len(proven_duplicates(_plan(_feature()), _tree(), _evidence())) == 1
 
 
 def test_a_bare_test_name_is_not_proven() -> None:
