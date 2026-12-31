@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -92,6 +93,10 @@ class PlanningOutcome(BaseModel):
     error: str | None = None
     profile_summary: str | None = None  # short one-line context for the digest
     budget_fraction: float | None = None  # populated when status == "throttled"
+    # Populated only on the clone-health cooldown skip (#543): the
+    # authoritative next-attempt time, carried structurally so the worker
+    # defers the job to it instead of reading a date out of the error text.
+    retry_after: datetime | None = None
 
 
 class WeeklyPlanningReport(BaseModel):
@@ -446,6 +451,7 @@ def run_weekly_planning(
                                 f"{health_state.next_attempt_at.isoformat()}: "
                                 f"{health_state.last_error}"
                             ),
+                            retry_after=health_state.next_attempt_at,
                         )
                     )
                     continue
