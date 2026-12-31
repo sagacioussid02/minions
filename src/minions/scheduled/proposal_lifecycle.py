@@ -122,8 +122,8 @@ def duplicate_proofs(d: Decision, ctx: ProposalContext) -> list[Proof]:
     plan = d.structured_plan
     if plan is None or not ctx.knowledge_on or ctx.pinned is None:
         return []
-    if d.tenant_id != ctx.pinned.tenant_id:
-        return []
+    if d.tenant_id != ctx.pinned.tenant_id or d.project != ctx.pinned.project:
+        return []  # the pinned read was selected for another decision scope
     proofs = proven_duplicates(plan, ctx.pinned, ctx.evidence)
     return proofs if proofs and len(proofs) == order_count(plan) else []
 
@@ -200,7 +200,12 @@ def run_proposal_lifecycle(
             # plan to be the one checked and claims the key atomically.
             closed = (
                 store.expire_pending(  # type: ignore[attr-defined]
-                    d.id, reason, marks, expect_plan=_plan_revision(d), claim=key
+                    d.id,
+                    reason,
+                    marks,
+                    expect_plan=_plan_revision(d),
+                    expect_scope=(d.tenant_id, d.project),
+                    claim=key,
                 )
                 if proofs
                 else store.expire_pending(d.id, reason, marks)  # type: ignore[attr-defined]

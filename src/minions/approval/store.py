@@ -129,6 +129,7 @@ class DecisionStore:
         marks: dict[str, object] | None = None,
         *,
         expect_plan: dict[str, object] | None = None,
+        expect_scope: tuple[str | None, str] | None = None,
         claim: str = "",
     ) -> Decision | None:
         """Close a PENDING decision as timed out, only if it is still pending
@@ -137,6 +138,7 @@ class DecisionStore:
         landed during the system's re-check always wins) or is missing.
         ``marks`` are model extras written with the transition. With
         ``expect_plan`` (#807), only while the stored plan is still that one;
+        with ``expect_scope``, only while its (tenant, project) is that one;
         with ``claim``, only while no decision already carries that
         ``duplicate_key`` (once per project and commit, across rows)."""
         with self._locked():
@@ -146,6 +148,8 @@ class DecisionStore:
             if claim and any(
                 raw.get("duplicate_key") == claim for raw in self._load_all().values()
             ):
+                return None
+            if expect_scope is not None and (d.tenant_id, d.project) != expect_scope:
                 return None
             if expect_plan is not None and (
                 d.structured_plan is None

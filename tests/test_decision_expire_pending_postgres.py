@@ -254,3 +254,14 @@ def test_807_r2_a_claim_closes_one_decision_per_key_across_rows(store: object) -
     assert s.expire_pending(  # type: ignore[attr-defined]
         other.id, "dup", {"duplicate_key": "k2"}, expect_plan=plans[other.id], claim="k2"
     )
+
+
+def test_807_r3_expect_scope_refuses_another_tenant_or_project(store: object) -> None:
+    s = store  # type: ignore[assignment]
+    d = _planned()
+    s.save(d)  # type: ignore[attr-defined]
+    plan = s.get(d.id).structured_plan.model_dump(mode="json")  # type: ignore[attr-defined]
+    for scope in ((T, "other-project"), (OTHER_T, "ts-tally")):
+        assert s.expire_pending(d.id, "dup", expect_plan=plan, expect_scope=scope) is None  # type: ignore[attr-defined]
+    assert s.get(d.id).status is DecisionStatus.PENDING  # type: ignore[attr-defined]
+    assert s.expire_pending(d.id, "dup", expect_plan=plan, expect_scope=(T, "ts-tally"))  # type: ignore[attr-defined]

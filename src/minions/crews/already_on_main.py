@@ -10,9 +10,10 @@ stale, mismatched or unverified leaves the order alone. An order counts as a
 proven duplicate only when every one of these holds:
 
 * binding: the plan carries an enabled, verified knowledge stamp whose tenant,
-  canonical project, baseline id and generation (a positive integer) are the
-  ones the sweep itself selected for this project, and whose ``repo_sha`` is
-  the full pinned commit; the default-branch head re-read after the evidence
+  canonical project, repository, baseline id and generation (a positive
+  integer) are the ones the sweep itself selected for the decision's own
+  project, and whose ``repo_sha`` is the full pinned commit (a stamp with no
+  repository, from before #807, is declined); the default-branch head re-read after the evidence
   is still that commit;
 * one tree: the sweep materialized every file at that commit once (bounded),
   and the test evidence is bound to that commit and to that tree's digest;
@@ -21,22 +22,29 @@ proven duplicate only when every one of these holds:
 * the order is a feature that adds named symbols in named files (a fix relies
   on existing symbols, so a symbol that exists says nothing about it), with no
   subtasks and no other order claiming the same symbol;
+* identity: the order is, to the letter, an order already delivered and
+  verified for this canonical project (``behaviour_identity``: its title,
+  acceptance, files, added symbols and checks, normalized), tested by the same
+  test file text it was verified with (``delivered_key``). Test names and
+  green receipts alone never establish behaviour, so an order with new or
+  reworded acceptance is never proven, however its tests look;
 * it pins at least one ``test_passes`` check by its full receipt id
-  (``file::name``) in one of the order's own files. That exact id passed, no
-  receipt for the same test was skipped, failed or errored, and the test file
-  calls one of the added symbols and asserts. A bare name, a test in another
-  file, or a test file with no call and no assertion proves nothing;
+  (``file::name``) in one of the order's own files, that exact id passed at
+  the pinned commit, and no receipt for the same test was skipped, failed or
+  errored. A bare name or a test in another file proves nothing;
 * every other check passes: each export is declared by the order's own files
   with comments removed, and each ``file_contains`` text is in the file with
   comments removed.
 
-A proof says the order is on main, never that the test is a good test. That
-judgment stays the owner's, which is why the lifecycle closes only a proposal
-whose every order is proven, once per project and commit (``DUPLICATE_MARKER``).
+The set of delivered identities is gathered by the sweep from verified,
+merged orders (none is wired yet, so nothing is proven in production). The
+lifecycle closes only a proposal whose every order is proven, once per
+project and commit (``DUPLICATE_MARKER``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -58,7 +66,7 @@ _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # Trailing comments too: stripping more can only turn a match into unknown.
 _TRAILING_COMMENT = re.compile(r"(?://|#).*$", re.MULTILINE)
-_ASSERTS = re.compile(r"\b(?:expect|assert\w*|t\.(?:Error|Fatal)\w*|require\.\w+)\s*[.(]")
+_SPACE = re.compile(r"\s+")
 
 
 class PinnedEvidence(Protocol):
@@ -91,13 +99,16 @@ class PinnedTree:
     """What the sweep selected and read for one project, at one commit.
 
     ``files`` is every path at ``sha`` with its text, read once; ``tenant_id``,
-    ``project_id``, ``baseline_id`` and ``generation`` are the canonical
-    identity and the durable baseline the sweep itself selected (never the
-    plan's word for them); ``head_after`` is the default branch's head re-read
-    after the evidence was gathered.
+    ``project`` (the decision's own name it was resolved from), ``project_id``,
+    ``repo``, ``baseline_id`` and ``generation`` are the canonical identity and
+    the durable baseline the sweep itself selected (never the plan's word for
+    them); ``delivered`` holds the ``delivered_key`` of orders already
+    delivered and verified for that project; ``head_after`` is the default
+    branch's head re-read after the evidence was gathered.
     """
 
     tenant_id: str
+    project: str
     project_id: str
     repo: str
     sha: str
@@ -105,6 +116,7 @@ class PinnedTree:
     generation: int
     files: Mapping[str, str]
     head_after: str | None
+    delivered: frozenset[str] = frozenset()
 
     def key(self) -> str:
         """The once-per-project-and-commit claim key."""
@@ -132,6 +144,40 @@ def _plain(path: str, text: str) -> str:
     return _TRAILING_COMMENT.sub("", stripped)
 
 
+def _norm(text: str) -> str:
+    return _SPACE.sub(" ", text).strip().casefold()
+
+
+def behaviour_identity(item: PlanItem) -> str:
+    """The normalized identity of what an order asks for: title, acceptance,
+    files, added symbols and checks. Two orders share it only when they ask
+    for the same thing, word for word up to case and spacing."""
+    h = hashlib.sha256()
+    h.update(f"title:{_norm(item.title)}\n".encode())
+    h.update(f"accept:{_norm(item.acceptance_criteria)}\n".encode())
+    for path in sorted(set(item.files)):
+        h.update(f"file:{path}\n".encode())
+    for name in sorted(set(item.adds_symbols)):
+        h.update(f"adds:{name}\n".encode())
+    for line in sorted({f"{c.kind}:{c.arg}:{_norm(c.text)}" for c in item.checks}):
+        h.update(f"check:{line}\n".encode())
+    return h.hexdigest()
+
+
+def delivered_key(item: PlanItem, files: Mapping[str, str]) -> str | None:
+    """What a delivered, verified order is remembered by: its
+    ``behaviour_identity`` and the exact text of the test files its
+    ``test_passes`` checks name, in ``files``. A rewritten or emptied test is
+    another key. None when a named test file is not in ``files``."""
+    h = hashlib.sha256()
+    for path in sorted({c.arg.partition("::")[0] for c in item.checks if c.kind == "test_passes"}):
+        text = files.get(path)
+        if not path or text is None:
+            return None
+        h.update(f"{path}\0{text}\0".encode())
+    return f"{behaviour_identity(item)}:{h.hexdigest()}"
+
+
 def _positive_int(value: object) -> bool:
     return type(value) is int and value > 0
 
@@ -140,8 +186,10 @@ def _bound(plan: StructuredSprintPlan, tree: PinnedTree, evidence: PinnedEvidenc
     k: dict[str, Any] = plan.knowledge or {}
     if k.get("enabled") is not True or k.get("pinned_verified") is not True:
         return False
-    if not (tree.tenant_id and tree.project_id and tree.repo and tree.baseline_id):
+    if not (tree.tenant_id and tree.project and tree.project_id and tree.repo and tree.baseline_id):
         return False
+    if str(k.get("repo") or "") != tree.repo:
+        return False  # another repository, or a stamp from before #807
     if str(k.get("tenant_id") or "") != tree.tenant_id:
         return False
     if str(k.get("project_id") or "") != tree.project_id:
@@ -184,12 +232,7 @@ def _test_proven(arg: str, item: PlanItem, tree: PinnedTree, evidence: PinnedEvi
             return False
     if name in evidence.failed or name in evidence.errored or name in evidence.skipped:
         return False
-    text = tree.files.get(path)
-    if text is None:
-        return False
-    body = _plain(path, text)
-    calls = any(re.search(rf"\b{re.escape(s)}\s*\(", body) for s in item.adds_symbols)
-    return calls and bool(_ASSERTS.search(body))
+    return path in tree.files
 
 
 def _proof(
@@ -197,6 +240,8 @@ def _proof(
 ) -> tuple[str, ...] | None:
     if item.subtasks or not item.files or not item.adds_symbols:
         return None
+    if delivered_key(item, tree.files) not in tree.delivered:
+        return None  # no delivered, verified order asked for exactly this, tested so
     if any(claimed.get(name, 0) > 1 for name in item.adds_symbols):
         return None  # two orders claim one name: neither is proven
     if not any(c.kind == "test_passes" and c.arg for c in item.checks):
@@ -263,6 +308,8 @@ __all__ = [
     "PinnedEvidence",
     "PinnedTree",
     "Proof",
+    "behaviour_identity",
+    "delivered_key",
     "order_count",
     "proven_duplicates",
 ]

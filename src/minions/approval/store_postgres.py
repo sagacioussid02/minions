@@ -192,6 +192,7 @@ class PostgresDecisionStore:
         marks: dict[str, object] | None = None,
         *,
         expect_plan: dict[str, object] | None = None,
+        expect_scope: tuple[str | None, str] | None = None,
         claim: str = "",
     ) -> Decision | None:
         """Close a PENDING decision as timed out in one conditional UPDATE
@@ -199,7 +200,8 @@ class PostgresDecisionStore:
         an owner's approval or rejection that landed during the system's
         re-check always wins. Returns the closed decision, or None. With
         ``expect_plan`` (#807), the row is locked and changes only while its
-        stored plan still reads as that one. With ``claim``, a transaction
+        stored plan still reads as that one, and with ``expect_scope`` only
+        while its (tenant, project) is that one. With ``claim``, a transaction
         advisory lock on the key serializes claimants, and the row changes
         only while no decision already carries that ``duplicate_key``."""
         now = datetime.now(UTC)
@@ -218,7 +220,7 @@ class PostgresDecisionStore:
                 )
                 if cur.fetchone() is not None:
                     return None
-            if expect_plan is not None:
+            if expect_plan is not None or expect_scope is not None:
                 cur.execute(
                     """
                     SELECT payload, tenant_id, resolved_at FROM decisions
@@ -230,7 +232,11 @@ class PostgresDecisionStore:
                 if held is None:
                     return None
                 current = _decision_from_row(*held)
-                if (
+                if expect_scope is not None and (
+                    (current.tenant_id, current.project) != expect_scope
+                ):
+                    return None
+                if expect_plan is not None and (
                     current.structured_plan is None
                     or current.structured_plan.model_dump(mode="json") != expect_plan
                 ):
