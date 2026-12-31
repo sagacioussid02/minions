@@ -218,7 +218,7 @@ The code collector SHALL record, per baseline, the source paths its readers cove
 - **THEN** the fingerprint changes and a new version is written
 
 ### Requirement: Existence claims need evidence at mint (amendment, #814)
-A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. In `shadow` (the default) recording SHALL be the only effect: no item SHALL drop or defer, and no claim SHALL be fed into the corrective retry. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL act on claims. After the one corrective retry, only an item whose relied-on claim is `contradicted` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A create claim on something that exists (`exists_conflict`) SHALL be advice for the retry and SHALL NOT drop the item; only the separate #807 strict branch MAY close a proposal as a duplicate. An `unproven` claim, whatever its sub-reason, SHALL NOT prove the opposite: in `enforce` it SHALL defer only its item and the items that rely on it, re-checked by the proposal lifecycle without a model call or new paid planning at most 3 times within 72 hours, ending in exactly one recorded terminal disposition (`grounded`, `contradicted` or `expired_unknown`). The owner's act SHALL end a deferral. A stale baseline SHALL be used only where the compare between the pinned and observed SHAs is proven complete. Every other citation SHALL stay recorded, not required.
+A plan item, subtasks included, whose premise claims, with an explicit create or modify intent, that a file, symbol or prior work exists, or that something it creates does not exist yet, SHALL have evidence for each claim: a usable fact of the pinned baseline, an earlier grounded item of the same plan that creates it, or the live-repo check tied to one observed default-branch SHA. Paths with no intent (older plans) SHALL NOT be claims. Claims and evidence SHALL be recorded under `knowledge.existence` for every plan. In `shadow` (the default) recording SHALL be the only effect: no item SHALL drop or defer, and no claim SHALL be fed into the corrective retry. Only a project whose `existence_claims` setting is `enforce`, set by the owner, SHALL act on claims. After the one corrective retry, only an item whose relied-on claim is `contradicted` SHALL be dropped, and dependents of a dropped producer SHALL drop with it. A create claim on something that exists (`exists_conflict`) SHALL be advice for the retry and SHALL NOT drop the item; only the separate #807 strict branch MAY close a proposal as a duplicate. An `unproven` claim, whatever its sub-reason, SHALL NOT prove the opposite: in `enforce` it SHALL defer only its item and the items that rely on it, re-checked by the proposal lifecycle without a model call or new paid planning at most 3 times within 72 hours, ending in exactly one terminal receipt. Execution eligibility SHALL be a durable per-order receipt, separate from the immutable approved source, joined at refinement and at every dispatch, claim and materialization lane. Ordinary approval SHALL run eligible orders only and SHALL NOT release a deferred order. Only an explicit, recorded owner acceptance of the item SHALL release it, or a grounded re-check under the existing approval. A dependent SHALL run only after its producer is delivered. A stale re-check SHALL NOT overwrite a later owner act, rejection, revocation or setting change. A stale baseline SHALL be used only where the compare between the pinned and observed SHAs is proven complete. Every other citation SHALL stay recorded, not required.
 
 #### Scenario: Shadow by default
 - **WHEN** a project's `existence_claims` is unset
@@ -264,17 +264,41 @@ A plan item, subtasks included, whose premise claims, with an explicit create or
 - **WHEN** an enforce project's claim is unproven for `unsupported_stack`, `lookup_budget`, `truncated_inventory`, `incomplete_compare`, `forbidden_path`, `parse_ambiguous` or `stale_grant`
 - **THEN** the claim never counts as contradicted or as existing, nothing drops for it, and only its item and dependents defer
 
-#### Scenario: A deferral ends in one disposition
-- **WHEN** a deferred item's claim is re-checked
-- **THEN** it ends `grounded` (executable), `contradicted` (kept out of execution, with evidence) or, after 3 re-checks or 72 hours, `expired_unknown` (kept out of execution, the owner may approve it); the disposition is on the record and the item
+#### Scenario: A deferral ends in one receipt
+- **WHEN** a deferred order is re-checked or acted on
+- **THEN** it ends in exactly one terminal receipt: `grounded_released`, `owner_released`, `contradicted`, `expired_unknown` (after 3 re-checks or 72 hours; the owner may still accept it explicitly), `declined` or `superseded`, recorded on the order
 
-#### Scenario: The owner acts during a deferral
-- **WHEN** the owner approves or rejects the proposal, approves the deferred item, or switches `existence_claims` to shadow or off while an item is deferred
-- **THEN** the owner's act wins, the re-check stops, and a switch out of enforce records the item as `released_by_owner`
+#### Scenario: Approving a mixed plan while a claim is unknown
+- **WHEN** the owner approves a plan of A (an unknown claim), B (independent) and C (relies on A)
+- **THEN** only B is refined, queued and run; A and C are held with their reasons, their approved source and order ids unchanged
+
+#### Scenario: A deferred item is released
+- **WHEN** A's claim re-checks grounded, or the owner explicitly accepts A naming its revision and the affected orders
+- **THEN** A alone is refined and queued exactly once under the existing approval, with one terminal receipt; C waits until A is delivered
+
+#### Scenario: Two claims on one item
+- **WHEN** an item has one grounded claim and one unknown claim
+- **THEN** the item stays deferred until every claim is grounded, or the owner explicitly accepts it
+
+#### Scenario: A stale re-check after an owner act
+- **WHEN** a re-check finishes after the owner rejected the proposal, a grant was revoked, or the repo or generation changed
+- **THEN** its compare-and-set fails, nothing is released, and the receipt stays `declined` or `superseded`
+
+#### Scenario: Leaving enforce while an item is deferred
+- **WHEN** the owner switches `existence_claims` to shadow or off
+- **THEN** new plans stop deferring, but an already deferred order stays held until it is released or terminal; the switch is not a permission to run
+
+#### Scenario: Owner acceptance cannot override access
+- **WHEN** an item is unknown because its path is forbidden or the grant is revoked
+- **THEN** the owner cannot accept it past that, and the normal gates hold
+
+#### Scenario: Everything deferred
+- **WHEN** no order of an approved plan is eligible
+- **THEN** no active sprint with zero runnable work starts; the sprint is held, closes `no_eligible_work` when every order is terminal or at the bound, and the next planning run and cadence are not blocked
 
 #### Scenario: A deferral never blocks planning
 - **WHEN** a proposal holds a deferred item
-- **THEN** the proposal is resolved by the owner like any other, no new paid planning is started for the deferral, and a later planning run is not held by it
+- **THEN** the proposal is resolved by the owner like any other, no new paid planning is started for the deferral, a later planning run is not held by it, and an independent wave runs as usual
 
 #### Scenario: A compare with a rename or a deletion
 - **WHEN** a path a claim names was renamed or deleted between the pinned and observed SHAs

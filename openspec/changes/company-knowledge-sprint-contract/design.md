@@ -436,31 +436,71 @@ stale, revoked or contested). None of them drops anything, in any mode. A
 parent falls with a subtask only for `contradicted`, the rule
 `drop_ungrounded` keys on.
 
-**Deferral is per item, bounded and visible (r3).** In `enforce`, an item with
-an `unproven` claim is minted as **deferred**, along with the items that
-rely on it; every other item of the plan is minted and planned as usual, so
-independent work and cadence are untouched. A deferred item is in the
-proposal the owner sees, marked deferred with its sub-reason, and is not
-handed to the engineer until it resolves. Each claim keeps a durable re-check
-identity (decision id, the item's lossless identity, the claim key), and the
-proposal lifecycle sweep re-checks it with no model call and no new paid
-planning, at most 3 times and at most 72 hours from mint. It ends in exactly
-one terminal disposition, written on the record and shown on the item:
+**Deferral is per item, bounded and visible (r3, r4).** In `enforce`, an item
+with an `unproven` claim is minted as **deferred**, and so is every item that
+relies on it. Every other item is minted and planned as usual, so independent
+work and cadence are untouched. The approved source stays immutable: deferral
+never removes, reinserts or reindexes an order.
 
-- `grounded`: the item becomes executable as minted;
-- `contradicted`: the item stays out of execution, with the evidence;
-- `expired_unknown`: still unknown at the bound. The item stays out of
-  execution, and the owner may approve it explicitly from the proposal.
+*Eligibility receipts (r4).* Execution eligibility is a separate durable
+record, one per order (decision id, order identity, scoped plan revision),
+never a field of the approved source. Its states are:
 
-A deferred item never keeps the proposal pending on its own, and it never
-blocks a later planning run: the owner's approve or reject of the proposal
-resolves it like any other item. When the owner acts during the deferral,
-the owner's act wins and the re-check stops. That covers an approve or reject
-of the proposal, an explicit approve of the item, or a switch of
-`existence_claims` to `shadow` or `off` (then the deferred items become
-ordinary items, recorded as `released_by_owner`). A plan whose every item
-drops as `contradicted` follows today's "nothing grounded" path and never
-mints an empty sprint. Approval, caps and cadence are unchanged.
+- `eligible`;
+- `deferred` (with the unknown sub-reasons of every claim of the order);
+- terminal: `grounded_released`, `owner_released`, `contradicted`,
+  `expired_unknown`, `declined`, `superseded`.
+
+An item is `eligible` only when **every** one of its claims is grounded,
+because one grounded claim never clears another unknown. A dependent is
+eligible only when each producer it relies on is itself eligible and
+**delivered** (its order merged), since a producer that is merely grounded is
+not delivered. Changes go by compare-and-set on the receipt's revision, and a
+no-change re-check updates the same record.
+
+*Every lane reads it.* Refinement (`crews/refinement.py`) and every
+dispatch or claim lane read the receipt: task creation, the queued-task claim
+in `execute_approved`, backlog, replan and waves, and order materialization
+(`orders/materialize.py`). An order that is not `eligible` is not expanded
+into a task, not queued, not claimed and not materialized as runnable. It is
+listed as held, with its reason. When it later becomes eligible, refinement
+expands **that order only**, exactly once, under the proposal's existing
+approval. The idempotency key is the receipt, not "tasks already exist", so
+a held order is never lost. Normal approval and admission gates still apply.
+
+*Approval permits only eligible work.* The owner's ordinary approve of the
+proposal approves the plan, but runs only its eligible orders. It never
+releases a deferred order implicitly. To run a deferred order, the owner
+explicitly accepts that item: the deferred items are shown with an accept
+action. Acceptance is recorded as an `owner_released` receipt that names the
+exact scoped revision and every affected order identity (the item and the
+dependents it releases), with a reason, by compare-and-set. Dependents still
+wait on their producer's delivery. An owner acceptance never overrides a
+forbidden path or revoked access: those stay unknown and outside the owner's
+existence override, and the normal gates hold.
+
+*What ends a deferral, and what doesn't.* Two re-check results, `grounded`
+and `contradicted`, end a claim's deferral, at most 3 times within 72 hours,
+with no model call and no new paid planning. If the order is still unknown at
+the bound, it ends as `expired_unknown`. A `grounded` re-check releases the
+order (`grounded_released`) only under the proposal's existing approval, and
+it is never itself a permission to run. A rejection of the proposal ends every
+deferral as `declined`. So does a revoked grant. A repo or generation change
+ends it as `superseded`. The switch out of `enforce` ends nothing: it only
+stops further deferrals, and an order already deferred stays held until it
+is released or terminal. A stale re-check never overwrites a later owner act,
+rejection, revocation or setting change: its compare-and-set fails and it
+records nothing.
+
+*All deferred.* A plan with no eligible order mints a proposal whose items
+are all held. Approving it starts no active sprint with zero runnable work.
+The sprint stays `held` and is closed `no_eligible_work` when every order is
+terminal or at the 72-hour bound. It never blocks the next planning run and
+never starts a paid replan.
+
+A plan whose every item drops as `contradicted` follows today's "nothing
+grounded" path and never mints an empty sprint. Approval, caps and cadence
+are unchanged for eligible work.
 
 **Drift** (a newer version promoted after the pin) is recorded at the terminal
 close receipt (K-4), not at an earlier visit.

@@ -53,8 +53,13 @@ will be rebuilt against this revision.
   for the retry that never drops (r3; a duplicate is closed only by the
   #807 strict branch, #830). Every `unproven` sub-reason defers just the
   item and its dependents, re-checked by the lifecycle (no model call, no
-  paid planning) at most 3 times in 72 hours, ending `grounded`,
-  `contradicted` or `expired_unknown`; the owner's act ends a deferral. A
+  paid planning) at most 3 times in 72 hours, ending in one terminal receipt.
+  Eligibility is a durable per-order receipt (separate from the immutable
+  approved source) joined at refinement and every dispatch, claim and
+  materialization lane; ordinary approval runs eligible orders only, a
+  deferred order runs only after an explicit recorded owner acceptance or a
+  grounded re-check, a dependent waits for its producer's delivery, and a
+  stale re-check never overwrites an owner act (r4). A
   stale baseline needs a proven-complete compare (renames and deletions
   touched; truncated, unreadable or diverged goes live). Tests cover every
   scenario in the spec, including stub and partial implementations and the
