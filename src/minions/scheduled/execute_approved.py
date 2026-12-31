@@ -414,14 +414,28 @@ def _guardrail_cause_key(reason: str, diagnostic: str | None) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
-def _guardrail_incident_key(decision: Decision, fingerprint: str, cause_key: str) -> str:
+def _guardrail_incident_key(
+    decision: Decision, fingerprint: str, cause_key: str, task: Task | None = None
+) -> str:
     """One guardrail incident = this decision + this plan revision + this
     block cause. Stamped on the question at filing; every later filing
     decision for the decision is made per incident, never per decision
-    alone (#833 r2)."""
+    alone (#833 r2).
+
+    When the blocked work has a task, the task's own durable identity is
+    part of the key (#833 r3): two different tasks in one decision stopped
+    by the same guardrail for the same stated reason are two incidents —
+    keying on the cause alone let task A's answers silently suppress task
+    B's first question. The task RECORD id is used, never a run id (runs
+    are transient; the task is the order). With no task there is no task
+    identity to key on, and the key keeps its legacy aggregate shape, so
+    stamps filed before task keying still match.
+    """
     import hashlib
 
     raw = f"{decision.id}|{fingerprint}|{cause_key}"
+    if task is not None:
+        raw += f"|task:{task.id}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -441,7 +455,8 @@ def _escalate_blocked_run(
     sweep does not pile up copies. Never raises: the run's own record stands.
 
     Filing is governed per INCIDENT — decision + plan revision + block cause
-    (see :func:`_guardrail_incident_key`) — under three rules (#833 r2):
+    + the blocked task's identity when there is one (see
+    :func:`_guardrail_incident_key`) — under three rules (#833 r2):
 
     - While any guardrail question for the decision is live, a blocked pass
       adds its evidence to that question's context and files nothing. The
@@ -467,6 +482,12 @@ def _escalate_blocked_run(
       A new diagnostic breaks the hint — a matching summary alone proves
       neither an unchanged plan nor an owner resolution.
 
+    The read behind those rules is ONE coherent scoped read of the
+    decision's incident records, and the filing itself is conditional
+    (#833 r3): the store re-counts the incident atomically at insert and
+    files only when nothing was filed since the read, so the bound holds
+    even when an owner answer or a competing pass lands mid-flight.
+
     Delivery-floor D4: while a PO replan is still available for the blocked
     task (``replan_available``), no "Edit the plan so…" question is filed —
     the replan replaces the order instead of making the block the owner's
@@ -478,16 +499,29 @@ def _escalate_blocked_run(
     from minions.questions.ask import ask, blocks_decision
 
     try:
-        # Every status: the incident bound below must see a follow-up that
-        # already ran its course (decided/dropped after owner silence), not
-        # just live and answered rows, or it would grant another follow-up
-        # each time one settles.
-        guardrail = [
-            q
-            for status in QuestionStatus
-            for q in questions_store.list_by_status(status)
-            if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail"
-        ]
+        # ONE coherent scoped read of every incident record for this
+        # decision (#833 r3). The old flow read the store once per status;
+        # a row that changed status between two reads — the owner answering
+        # the follow-up at exactly that moment — appeared in NEITHER list,
+        # the incident bound below undercounted, and a third question was
+        # minted. One read is one snapshot: every record appears exactly
+        # once (deduped by id), in the status it held at the read. Every
+        # status is in scope: the bound must see a follow-up that already
+        # ran its course (decided/dropped after owner silence), not just
+        # live and answered rows, or it would grant another follow-up each
+        # time one settles.
+        scoped_read = getattr(questions_store, "list_for_decision", None)
+        if scoped_read is not None:
+            incident_rows = scoped_read(decision.id, "engineer_guardrail")
+        else:
+            # A store without the scoped read: a single list_all is still
+            # one coherent snapshot, unlike the per-status reads.
+            incident_rows = [
+                q
+                for q in questions_store.list_all()
+                if q.related_decision_id == decision.id and q.asker_role == "engineer_guardrail"
+            ]
+        guardrail = list({q.id: q for q in incident_rows}.values())
         note = diagnostic or reason
         live = sorted(
             (q for q in guardrail if q.status in LIVE_STATUSES),
@@ -513,41 +547,54 @@ def _escalate_blocked_run(
             return
         fingerprint = _guardrail_plan_fingerprint(decision)
         incident = _guardrail_incident_key(
-            decision, fingerprint, _guardrail_cause_key(reason, diagnostic)
+            decision, fingerprint, _guardrail_cause_key(reason, diagnostic), task
         )
 
         def _file(*, follow_up: bool) -> None:
             title = f" ({task.title})" if task is not None else ""
-            questions_store.save(
-                ask(
-                    project=decision.project,
-                    asker_role="engineer_guardrail",
-                    asker_agent_id=f"engineer@{decision.project}",
-                    question=(
-                        f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
-                        "Edit the plan so the claim holds, or tell the crew to drop it."
-                    ),
-                    context=f"Why it stopped: {diagnostic or reason}",
-                    why=(
-                        "A guardrail stopped the engineer before any code changed; "
-                        "the sprint's work stays parked until the plan is fixed or dropped."
-                    ),
-                    default=(
-                        "Nothing in the repository changes and this sprint's blocked work stays "
-                        "parked. At the deadline the Product Owner decides how to go on, and "
-                        "you're told. Other work goes on."
-                    ),
-                    blocks=blocks_decision(decision.id),
-                    related_decision_id=decision.id,
-                    escalate="a guardrail blocked the sprint's work",
-                    authority="owner",
-                    filed_snapshot={
-                        "plan_fingerprint": fingerprint,
-                        "incident_key": incident,
-                        "follow_up": follow_up,
-                    },
-                )
+            record = ask(
+                project=decision.project,
+                asker_role="engineer_guardrail",
+                asker_agent_id=f"engineer@{decision.project}",
+                question=(
+                    f"The engineer was stopped on {decision.summary}{title} and opened no PR. "
+                    "Edit the plan so the claim holds, or tell the crew to drop it."
+                ),
+                context=f"Why it stopped: {diagnostic or reason}",
+                why=(
+                    "A guardrail stopped the engineer before any code changed; "
+                    "the sprint's work stays parked until the plan is fixed or dropped."
+                ),
+                default=(
+                    "Nothing in the repository changes and this sprint's blocked work stays "
+                    "parked. At the deadline the Product Owner decides how to go on, and "
+                    "you're told. Other work goes on."
+                ),
+                blocks=blocks_decision(decision.id),
+                related_decision_id=decision.id,
+                escalate="a guardrail blocked the sprint's work",
+                authority="owner",
+                filed_snapshot={
+                    "plan_fingerprint": fingerprint,
+                    "incident_key": incident,
+                    "task_id": str(task.id) if task is not None else None,
+                    "follow_up": follow_up,
+                },
             )
+            # Conditional filing (#833 r3): the store re-counts the
+            # incident's filings atomically at insert time and files only
+            # when the count still equals what the coherent read above saw
+            # (``same_incident``, resolved at call time — both call sites
+            # run after it is computed). A competing filing that landed
+            # after the read refuses this one, so the incident's bound
+            # (one ask + one follow-up) holds under concurrency, not just
+            # in a single-threaded pass. Stores without the conditional
+            # write keep the plain save.
+            conditional = getattr(questions_store, "file_guardrail_question", None)
+            if conditional is not None:
+                conditional(record, incident_key=incident, expected_filed=len(same_incident))
+            else:
+                questions_store.save(record)
 
         same_incident = [
             q

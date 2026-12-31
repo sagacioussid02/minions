@@ -37,7 +37,22 @@ class PostgresQuestionStore:
                     project = EXCLUDED.project,
                     status = EXCLUDED.status,
                     target_role = EXCLUDED.target_role,
-                    payload = EXCLUDED.payload
+                    -- #833 r3: snoozed_until is web-owned (the overlay's
+                    -- "Not now"). A whole-payload save from a snapshot taken
+                    -- before the snooze landed (the sweep's ESCALATED ->
+                    -- ASKED transition is one) must not erase it: merge the
+                    -- CURRENT row's snooze into the incoming payload inside
+                    -- this same statement, so no stale read-then-merge race
+                    -- remains. Only the field is carried — the incoming
+                    -- status and every other field stand, so settled rows
+                    -- still settle and disappear as before.
+                    payload = CASE
+                        WHEN questions.payload->'snoozed_until' IS NOT NULL
+                         AND questions.payload->'snoozed_until' <> 'null'::jsonb
+                        THEN EXCLUDED.payload || jsonb_build_object(
+                            'snoozed_until', questions.payload->'snoozed_until')
+                        ELSE EXCLUDED.payload
+                    END
                 """,
                 (
                     str(question.id),
@@ -130,6 +145,97 @@ class PostgresQuestionStore:
             return None
         payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
         return QuestionRecord.model_validate(payload)
+
+    def list_for_decision(
+        self, related_decision_id: UUID | str, asker_role: str
+    ) -> list[QuestionRecord]:
+        """Every question filed for one decision by one asker role, in ONE
+        statement (#833 r3).
+
+        The guardrail filer used to read the store once per status; a row
+        that changed status between two reads (the owner answering the
+        follow-up at exactly that moment) appeared in NEITHER list and the
+        filer minted another question. One statement is one snapshot:
+        every matching row appears exactly once, in whatever status it
+        held when the statement ran.
+        """
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT payload FROM questions
+                WHERE payload->>'related_decision_id' = %s
+                  AND payload->>'asker_role' = %s
+                ORDER BY created_at
+                """,
+                (str(related_decision_id), asker_role),
+            )
+            rows = cur.fetchall()
+        return parse_rows(
+            "questions",
+            rows,
+            lambda r: QuestionRecord.model_validate(
+                r[0] if isinstance(r[0], dict) else json.loads(r[0])
+            ),
+        )
+
+    def file_guardrail_question(
+        self,
+        question: QuestionRecord,
+        *,
+        incident_key: str,
+        expected_filed: int,
+    ) -> bool:
+        """File a guardrail question only if its incident's filed count is
+        still exactly ``expected_filed`` (#833 r3).
+
+        One transaction: an advisory lock keyed by the incident serializes
+        competing filers, the count is re-read under it, and the insert
+        lands only when the count still matches what the caller read — a
+        filing that landed in between refuses this one instead of minting
+        a second follow-up. The count mirrors the filer's own incident
+        accounting: rows stamped with the same incident key, except copies
+        the sweep withdrew as duplicates of a standing row (they never
+        asked anything themselves). Returns True when the question was
+        filed.
+        """
+        payload = question.model_dump(mode="json")
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"guardrail:{incident_key}",),
+            )
+            cur.execute(
+                """
+                SELECT count(*) FROM questions
+                WHERE payload->>'related_decision_id' = %s
+                  AND payload->>'asker_role' = %s
+                  AND payload->'filed_snapshot'->>'incident_key' = %s
+                  AND NOT (status = 'withdrawn'
+                           AND COALESCE(payload->>'withdrawn_reason', '')
+                               LIKE '%%same question as%%')
+                """,
+                (str(question.related_decision_id), question.asker_role, incident_key),
+            )
+            row = cur.fetchone()
+            if row is None or int(row[0]) != expected_filed:
+                return False
+            cur.execute(
+                """
+                INSERT INTO questions (
+                    id, project, status, target_role, created_at, payload
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                (
+                    str(question.id),
+                    question.project,
+                    question.status.value,
+                    question.target_role,
+                    question.created_at,
+                    Jsonb(payload),
+                ),
+            )
+            return cur.rowcount > 0
 
     def list_all(self) -> list[QuestionRecord]:
         with connect() as conn, conn.cursor() as cur:

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   absorb,
   blocksWords,
+  effectiveHidden,
   freshState,
   isMergePrompt,
   kindsToRead,
@@ -13,6 +14,8 @@ import {
   pageRequest,
   positionWords,
   requestParams,
+  snoozeRefreshDelay,
+  snoozeRefreshDue,
   topToShow,
   type WaitingLoad,
   type WaitingQuestion,
@@ -131,12 +134,30 @@ export function QuestionOverlay() {
   // question whose snooze expired may outrank rows already read, and the
   // cursors only move forward within a read. Checked on focus and on a
   // timer, so a question left open in a tab comes back on time.
+  //
+  // The server's projected earliest snooze expiry is a second clock
+  // (#833 r3): a browser holding no local put-away — a fresh one, or one
+  // where the snooze was stamped from another device — has no entry of
+  // its own to expire, yet the snooze still runs out. The projection each
+  // snapshot carries says when; a timeout is armed for it below, and the
+  // focus/timer checks apply it too. Each projection value restarts the
+  // read at most once, so a snapshot that keeps reporting the same
+  // expiry can't spin the overlay.
+  const snoozeRestartRef = useRef<string | null>(null);
   const refreshExpired = useCallback(() => {
     const now = Date.now();
     const cur = hiddenRef.current;
-    if (!cur.some((e) => e.until <= now)) return;
-    storeHidden(cur.filter((e) => e.until > now));
-    setState((cur2) => freshState(cur2));
+    let restart = false;
+    if (cur.some((e) => e.until <= now)) {
+      storeHidden(cur.filter((e) => e.until > now));
+      restart = true;
+    }
+    const counts = stateRef.current.counts;
+    if (snoozeRefreshDue(counts, now) && counts?.nextSnooze !== snoozeRestartRef.current) {
+      snoozeRestartRef.current = counts?.nextSnooze ?? null;
+      restart = true;
+    }
+    if (restart) setState((cur2) => freshState(cur2));
   }, [storeHidden]);
   useEffect(() => {
     if (!ready) return;
@@ -148,7 +169,20 @@ export function QuestionOverlay() {
     };
   }, [ready, refreshExpired]);
 
-  const activeHidden = liveHidden(hidden, Date.now());
+  // Re-read at the projected expiry itself, not just on the next focus or
+  // timer tick (#833 r3).
+  useEffect(() => {
+    if (!ready) return;
+    const delay = snoozeRefreshDelay(state.counts, Date.now());
+    if (delay === null) return;
+    const t = setTimeout(refreshExpired, delay + 250);
+    return () => clearTimeout(t);
+  }, [ready, state.counts, refreshExpired]);
+
+  // A local put-away never overrides a row that has become due (#833 r3):
+  // if the deadline moved up after the snooze, the server shows the row
+  // again and the card follows the server.
+  const activeHidden = effectiveHidden(state.rows, liveHidden(hidden, Date.now()), Date.now());
   const toRead = kindsToRead(state, activeHidden).join();
   useEffect(() => {
     // Read the page each kind needs, one read at a time, until the top row is safe to show.

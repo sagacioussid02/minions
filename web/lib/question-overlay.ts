@@ -124,6 +124,51 @@ export function visible(qs: WaitingQuestion[], hidden: string[]): WaitingQuestio
   return qs.filter((q) => !h.has(q.id));
 }
 
+/**
+ * The put-aways that actually hide something (#833 r3): a locally hidden
+ * row never overrides a server row that has become due. If a question's
+ * deadline was shortened to now-or-past after it was put away, the server
+ * shows it again (the snapshot never hides a due row) — the local entry
+ * must not keep it off the card in the meantime.
+ */
+export function effectiveHidden(rows: WaitingQuestion[], hidden: string[], now: number): string[] {
+  if (hidden.length === 0) return hidden;
+  const due = new Set(
+    rows
+      .filter((q) => {
+        const at = q.decide_at ? Date.parse(q.decide_at) : Number.NaN;
+        return Number.isFinite(at) && at <= now;
+      })
+      .map((q) => q.id),
+  );
+  return due.size ? hidden.filter((id) => !due.has(id)) : hidden;
+}
+
+/**
+ * Whether the server's projected earliest snooze expiry has arrived, so
+ * the overlay must read again (#833 r3). A browser that holds no local
+ * put-away — a fresh one, or one where the snooze was stamped elsewhere —
+ * has no local expiry to notice; the projection in the counts is the only
+ * signal that a snoozed question is about to resurface.
+ */
+export function snoozeRefreshDue(counts: QuestionsWaiting | null | undefined, now: number): boolean {
+  if (!counts?.nextSnooze) return false;
+  const at = Date.parse(counts.nextSnooze);
+  return Number.isFinite(at) && at <= now;
+}
+
+/**
+ * How long from `now` until the projected earliest snooze expiry, as a
+ * timer delay for the overlay's re-read (#833 r3): null when nothing is
+ * snoozed (no timer to arm), 0 when it is already due.
+ */
+export function snoozeRefreshDelay(counts: QuestionsWaiting | null | undefined, now: number): number | null {
+  if (!counts?.nextSnooze) return null;
+  const at = Date.parse(counts.nextSnooze);
+  if (!Number.isFinite(at)) return null;
+  return Math.max(0, at - now);
+}
+
 import { byPriority, type QuestionsWaiting, type WaitingKind, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;

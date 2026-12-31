@@ -25,6 +25,16 @@ class QuestionStoreLike(Protocol):
         related_decision_id: UUID | str,
         asker_role: str,
     ) -> bool: ...
+    def list_for_decision(
+        self, related_decision_id: UUID | str, asker_role: str
+    ) -> list[QuestionRecord]: ...
+    def file_guardrail_question(
+        self,
+        question: QuestionRecord,
+        *,
+        incident_key: str,
+        expected_filed: int,
+    ) -> bool: ...
 
 
 def make_question_store(json_path: Path) -> QuestionStoreLike:

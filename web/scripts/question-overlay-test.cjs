@@ -427,6 +427,107 @@ test("the snooze write derives its clamp inside the UPDATE (#833 r2)", async (t)
   await pg.db.close();
 });
 
+test("ISO-shaped but impossible snoozes are no snooze and break nothing (#833 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const rows = [
+    // Both values pass the old shape regex, then throw on the timestamp
+    // cast — in r2 either one took the whole waiting snapshot down.
+    [uid(1), { question: "feb thirty", created_at: created, snoozed_until: "2027-02-30T00:00:00Z" }],
+    [uid(2), { question: "offset twenty-three fifty-nine", created_at: created, snoozed_until: "2027-01-01T00:00:00+23:59" }],
+    [uid(3), { question: "plain", created_at: created }],
+  ];
+  const values = rows
+    .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+  const load = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(
+    load.questions.map((q) => q.question).sort().join(","),
+    "feb thirty,offset twenty-three fifty-nine,plain",
+  );
+  assert.equal(load.counts.total, 3);
+  assert.equal(load.counts.snoozed, 0);
+  assert.equal(load.counts.nextSnooze, null);
+  await pg.db.close();
+});
+
+test("the snapshot projects the earliest snooze expiry, merges included (#833 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const now = Date.now();
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const mergeExpiry = new Date(now + 1 * 3600e3).toISOString();
+  const questionExpiry = new Date(now + 2 * 3600e3).toISOString();
+  const rows = [
+    [uid(1), { question: "snoozed question", created_at: created, snoozed_until: questionExpiry }],
+    [uid(2), { question: "snoozed merge", kind: "merge_pr", created_at: created, snoozed_until: mergeExpiry }],
+    [uid(3), { question: "awake", created_at: created }],
+  ];
+  const values = rows
+    .map(([id, payload]) => `('${id}', '${TID}', 'p', 'asked', '${created}', '${JSON.stringify(payload)}'::jsonb)`)
+    .join(",");
+  await pg.db.exec(`INSERT INTO questions VALUES ${values}`);
+  const load = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(load.questions.map((q) => q.question).join(","), "awake");
+  // The projection is the earlier of the two expiries — the merge's —
+  // even though counts.snoozed counts questions only.
+  assert.equal(load.counts.nextSnooze, mergeExpiry);
+  // Not yet due at load time; due once the projected moment passes.
+  assert.equal(ov.snoozeRefreshDue(load.counts, now), false);
+  assert.equal(ov.snoozeRefreshDue(load.counts, Date.parse(mergeExpiry)), true);
+  assert.equal(ov.snoozeRefreshDue(null, now), false);
+  assert.equal(ov.snoozeRefreshDue({ ...load.counts, nextSnooze: null }, now + 99 * 3600e3), false);
+  await pg.db.close();
+});
+
+test("a fresh browser re-reads after a server-only snooze runs out (#833 r3)", async (t) => {
+  const pg = await pglite(t);
+  if (!pg) return;
+  const now = Date.now();
+  const created = new Date(Date.UTC(2026, 11, 30)).toISOString();
+  const expiry = new Date(now + 60e3).toISOString();
+  await pg.db.exec(
+    `INSERT INTO questions VALUES ('${uid(1)}', '${TID}', 'p', 'asked', '${created}', ` +
+    `'${JSON.stringify({ question: "put away elsewhere", created_at: created, snoozed_until: expiry })}'::jsonb)`,
+  );
+  // A browser with NO local put-away of its own (empty hidden list): the
+  // row is out of the first read, and the counts carry the moment it
+  // comes back — the only signal such a browser ever gets.
+  const first = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(first.questions.length, 0);
+  assert.equal(first.counts.nextSnooze, expiry);
+  assert.equal(ov.snoozeRefreshDue(first.counts, now), false);
+  // At the projected moment the refresh is due...
+  assert.equal(ov.snoozeRefreshDue(first.counts, Date.parse(expiry) + 1), true);
+  // ...and the re-read it triggers (a fresh state, as the component
+  // restarts) surfaces the question. The fixtures move the stored snooze
+  // into the past to stand in for the clock having passed, the same way
+  // the "snooze over" row above does.
+  await pg.db.exec(
+    `UPDATE questions SET payload = payload || '{"snoozed_until": "${new Date(now - 60e3).toISOString()}"}'::jsonb`,
+  );
+  const second = await ov.loadWaiting(pg.tagged, TID, {});
+  assert.equal(second.questions.map((x) => x.question).join(","), "put away elsewhere");
+  assert.equal(second.counts.nextSnooze, null);
+  await pg.db.close();
+});
+
+test("a local put-away never overrides a row that has become due (#833 r3)", () => {
+  const past = new Date(Date.now() - 60e3).toISOString();
+  const future = new Date(Date.now() + 3600e3).toISOString();
+  const rows = [q("due", past), q("waiting", future), q("no-deadline", null)];
+  // The due row's id comes out of the hidden set; the others stay hidden.
+  assert.deepEqual(ov.effectiveHidden(rows, ["due", "waiting", "no-deadline"], Date.now()), ["waiting", "no-deadline"]);
+  assert.deepEqual(ov.effectiveHidden(rows, [], Date.now()), []);
+  // The component wires the rule in for what it shows and what it reads.
+  const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
+  assert.match(comp, /effectiveHidden\(state\.rows/);
+  assert.match(comp, /nextSnooze/); // the projection is armed as a re-read clock
+  assert.match(comp, /snoozeRefreshDue/);
+});
+
 test("the overlay's put-away is deadline-bound and a failed save is said out loud (#833 r2)", () => {
   const comp = fs.readFileSync(path.join(WEB, "components/hq/QuestionOverlay.tsx"), "utf8");
   assert.match(comp, /snoozed_until/); // the persisted deadline replaces the provisional one

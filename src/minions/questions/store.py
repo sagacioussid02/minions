@@ -38,10 +38,79 @@ class QuestionStore:
         data = self._load_all()
         raw_existing = data.get(str(question.id))
         if raw_existing is not None:
+            existing = QuestionRecord.model_validate(raw_existing)
             # #423: a notified question's text is frozen on every save.
-            question = freeze_question_text(QuestionRecord.model_validate(raw_existing), question)
+            question = freeze_question_text(existing, question)
+            # #833 r3: snoozed_until is web-owned (the overlay's "Not now").
+            # A whole-record save from a snapshot taken before the snooze
+            # landed must not erase it: the stored row's live snooze wins
+            # over whatever this (stale) copy carries. Only the field is
+            # carried — the incoming record's status and every other field
+            # stand, so settled rows still settle and disappear as before.
+            if (
+                existing.snoozed_until is not None
+                and question.snoozed_until != existing.snoozed_until
+            ):
+                question = question.model_copy(update={"snoozed_until": existing.snoozed_until})
         data[str(question.id)] = question.model_dump(mode="json")
         self._save_all(data)
+
+    def list_for_decision(
+        self, related_decision_id: UUID | str, asker_role: str
+    ) -> list[QuestionRecord]:
+        """Every question filed for one decision by one asker role, from ONE
+        load of the file (#833 r3).
+
+        The guardrail filer used to read the store once per status; a row
+        that changed status between two reads (the owner answering the
+        follow-up at exactly that moment) appeared in NEITHER list and the
+        filer minted another question. One load is one coherent snapshot:
+        every matching row appears exactly once, in whatever status it held
+        at the load.
+        """
+        return [
+            q
+            for q in self.list_all()
+            if str(q.related_decision_id) == str(related_decision_id) and q.asker_role == asker_role
+        ]
+
+    def file_guardrail_question(
+        self,
+        question: QuestionRecord,
+        *,
+        incident_key: str,
+        expected_filed: int,
+    ) -> bool:
+        """File a guardrail question only if its incident's filed count is
+        still exactly ``expected_filed`` (#833 r3).
+
+        The count and the insert happen inside this one load/save, so a
+        competing filing that landed after the caller's read refuses this
+        one instead of minting a second follow-up. The count mirrors the
+        filer's own incident accounting: rows stamped with the same
+        incident key, except copies the sweep withdrew as duplicates of a
+        standing row (they never asked anything themselves). Returns True
+        when the question was filed.
+        """
+        data = self._load_all()
+        filed = 0
+        for raw in data.values():
+            q = QuestionRecord.model_validate(raw)
+            if (
+                str(q.related_decision_id) == str(question.related_decision_id)
+                and q.asker_role == question.asker_role
+                and (q.filed_snapshot or {}).get("incident_key") == incident_key
+                and not (
+                    q.status == QuestionStatus.WITHDRAWN
+                    and "same question as" in (q.withdrawn_reason or "")
+                )
+            ):
+                filed += 1
+        if filed != expected_filed:
+            return False
+        data[str(question.id)] = question.model_dump(mode="json")
+        self._save_all(data)
+        return True
 
     def append_context_if_live(
         self,
