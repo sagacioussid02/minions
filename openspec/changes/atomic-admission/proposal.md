@@ -50,7 +50,9 @@ atomic decision.
 - The hold lifecycle already has the right end states: `open`,
   `settled`, `unknown`, `released`. An `unknown` hold counts in full
   until its usage is known or the operator releases it with a reason
-  (`minions budget release`); holds never expire on their own.
+  (`minions budget release`); holds never expire on their own. (A4
+  refines the counting for multi-effect holds: per-effect, net of
+  what has landed.)
   `reserved()` already turns a failed call into `unknown`.
 - `record_spend` is already one transaction: the cost row through the
   one writer (`pg_insert`, which stamps the hold it belongs to) and the
@@ -66,21 +68,31 @@ atomic decision.
 ## What changes
 
 - **A1. One admission, one transaction.** A single `admit` operation
-  checks every applicable bound — project, tenant, operator, global,
-  provider — in one transaction, against effective spend plus live
-  holds, and writes one hold, or refuses naming the bound that failed.
+  checks every applicable bound in the registry (A7) in one
+  transaction, against effective spend plus live holds, and writes
+  one hold, or refuses naming the bound that failed. Every other
+  writer of a bound — cost writes, settlement, release, corrections,
+  registry changes — takes the same canonical locks.
 - **A2. The hold is the admission.** The hold's id is the admission id.
-  The caller supplies a stable attempt key; admitting the same attempt
-  twice returns the same hold, never a second reservation.
+  The caller supplies a stable attempt key and the server derives an
+  attempt digest over the exact scope, payload, pricing and limits;
+  admitting the same attempt twice returns the same hold, never a
+  second reservation. A per-step dispatch fence (A2a) means the hold
+  can never be spent twice: a possibly-sent step is reconciled, never
+  resent.
 - **A3. Conservative sizing.** The reserved amount covers the primary
   call's worst case, its tool calls and the fallback model's worst
   case, priced from the one parity table (`cost.py` /
   `agent-chat/cost.ts`). A fallback can therefore never charge outside
   a reservation.
 - **A4. Idempotent settle and release, keyed by the admission id.**
-  An uncertain provider effect becomes `unknown` and keeps counting in
-  full; no expiry ever zeroes it. Only settlement on evidence, or an
-  operator release with a reason, ends a hold.
+  An uncertain provider effect becomes `unknown` and keeps counting;
+  no expiry ever zeroes it. Knowledge settles per effect: one landed
+  row proves its own step only, and the hold stays `unknown` for the
+  unresolved remainder, counted net of what has landed — never the
+  full reservation added on top of counted spend. Only settlement on
+  evidence for every step, or an operator release with a reason,
+  ends a hold.
 - **A5. The web chat path joins the same admission.** The chat route
   admits before dispatch, under the durable message claim #752 R-3
   requires; both providers consume the one hold; the cost row is
@@ -90,16 +102,28 @@ atomic decision.
   local work and the room timeline never call `admit` and are never
   refused by hold or cap state. An unreadable admission store blocks
   paid calls only.
-- **A7. One bounds registry.** The five bounds, their windows and their
-  cap sources are named in one place, read by both runtimes. No second
-  cap and no second ledger is introduced.
+- **A7. One bounds registry.** Every enforced bound — the project,
+  tenant, launch, operator, global and provider bounds
+  `budget.evaluate()` and the web route check today — with its
+  window, cap source and exact scope identity (including the provider
+  key identity, per primary and fallback), is named in one place,
+  read by both runtimes. No second cap and no second ledger is
+  introduced. Widening a bound's counted scope (the global cap beyond
+  chat rows, the operator cap beyond launch) is an owner-approved
+  policy migration with a shadow comparison, never a silent
+  correction inside this change.
 
 ## Impact
 
-One new migration (attempt key and bound vector on `budget_holds`;
-its number is Sidd's to approve). The Python reserve path and the web
-chat route change how they admit; caps, cap values, cadence, consent,
-merge gates and settings do not change. Paid concurrency is **not**
-enabled by this change: #752's paid replies stay dark until the chat
-enforcement step is proven, and any widening of who may spend, or how
-much, is a separate approval.
+One new migration (attempt key, attempt digest, bound vector and
+per-step dispatch records on or alongside `budget_holds`; its number
+is Sidd's to approve). The Python reserve path and the web chat route
+change how they admit; caps, cap values, cadence, consent, merge
+gates and settings do not change. Shadow mode writes no holds and
+reserves nothing. Enforcement lands per bound, only over the writers
+the coverage map shows as fenced, drained or isolated, and each
+enforcement flip — like each cap-scope migration — is Sidd's to
+approve separately. Paid concurrency is **not** enabled by this
+change: #752's paid replies stay dark until the chat enforcement step
+is proven, and any widening of who may spend, or how much, is a
+separate approval.

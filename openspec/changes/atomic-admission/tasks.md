@@ -10,47 +10,81 @@ any widening of who may spend, or how much, is a separate approval.
 - [ ] **0. Spec.** This change. Claude gates (Config B), Muse
   reviews, Dot red-teams. Spec only; no implementation authorized by
   the merge.
-- [ ] **1. Migration: attempt key and bound vector on `budget_holds`.**
-  Attempt-key column with a per-tenant unique index; a payload column
-  for the bound vector and the pinned windows. **[Sidd: the migration
-  number is yours to approve before this task starts.]** Medium risk.
-- [ ] **2. The bounds registry (A7).** The five bounds from the
-  design's table as one definition both runtimes read: cap source,
-  window rule, committed rule per bound. Includes the two corrections
-  — the global bound counts every surface, the operator bound counts
-  chat spend. No cap value changes. Medium risk.
+- [ ] **1. Migration: attempt key, digest, bound vector and step
+  records on `budget_holds`.** Attempt-key column with a per-tenant
+  unique index; an attempt-digest column; a payload column for the
+  bound vector and the pinned windows; per-step dispatch records
+  (effect id, fence state, holder token) under the hold, with a
+  unique constraint on effect id for cost writes. **[Sidd: the
+  migration number is yours to approve before this task starts.]**
+  Medium risk.
+- [ ] **2. The bounds registry (A7).** Every bound from the design's
+  table — project monthly, project sandbox with the projectless
+  pool, tenant, launch total, launch per-sprint share, operator,
+  global, provider — as one definition both runtimes read: cap
+  source, window rule, committed rule and exact scope identity per
+  bound (provider entries keyed by non-secret key id, per primary
+  and fallback; the provider limit read from the registry's recorded
+  operator setting per key). Reconciled against `budget.evaluate()`
+  and the web route; display-only figures recorded as display-only.
+  Each bound is registered at the scope it has today. No cap value
+  changes. Medium risk.
+- [ ] **2a. Scope migrations (only on Sidd's approval, per bound).**
+  Widening the global bound beyond chat-surface rows, or the
+  operator bound beyond launch spend: shadow comparison of old-scope
+  vs new-scope committed figures first, the stricter existing scope
+  in force until approval, then the registry version bump. Each
+  migration is its own approval; neither is implied by task 2 or by
+  any enforcement flip. Medium risk.
 - [ ] **3. `committed` for every bound.** Extend
   `budget_holds.committed` / `committed_in` from one project and
   window to a per-bound computation (project, tenant incl. untagged
-  rows, operator cohort, global), each in one statement. Fixtures
-  prove the per-bound figure equals the Python rule on the same
-  ledger, including superseded estimates and verified-lineage
-  negative rows. Medium risk.
-- [ ] **4. `admit` in shadow mode (A1, A2, A3).** One transaction:
-  scope locks in the fixed order (global, operator, tenant, project),
-  per-bound committed, one hold with attempt key, conservative size
-  and bound vector — computed and recorded, while the existing paths
-  still decide. Shadow disagreements are logged with both verdicts.
-  A scope on the JSON hold store is refused by name. Medium-high
+  rows, launch total and per-sprint share, operator cohort, global,
+  provider per key identity), each in one statement, with live holds
+  counted net of their proven consumption and carried across window
+  boundaries. Fixtures prove the per-bound figure equals the Python
+  rule on the same ledger, including superseded estimates and
+  verified-lineage negative rows. Medium risk.
+- [ ] **4. `admit` in shadow mode (A1, A2, A2a, A3).** One
+  transaction: scope locks in the canonical order (provider, global,
+  operator, tenant, project), per-bound committed, attempt key and
+  digest, conservative size and bound vector — computed and recorded
+  **in a separate shadow record**, while the existing paths still
+  decide. Shadow writes no hold, is counted by nothing, and costs
+  nothing. Shadow disagreements are logged with both verdicts. A
+  scope on the JSON hold store is refused by name. Medium-high
   risk.
 - [ ] **5. Adversarial verification on real Postgres.** The fixture
   set under "Fixtures" below, run against native Postgres (not
   PGlite): parallel admissions racing each bound, both runtimes
   racing the global bound, midpoint and cross-midnight windows,
-  crash-after-dispatch, fallback under one hold, attempt-key replay.
-  No task after this one starts until these pass. Medium risk.
+  crash at each dispatch point, fallback under one hold, attempt-key
+  replay, writer races (settle, correction, release, cap revision)
+  against admissions, and mixed old/new workers under shadow. No
+  task after this one starts until these pass. Medium risk.
+- [ ] **5a. The paid-writer coverage map and cutover fencing.**
+  Enumerate every paid writer per bound (both runtimes, fallback,
+  tool loops, old fleet, legacy paths). Per bound: each writer
+  admits through the one admission, is drained, or is isolated
+  behind its own authorized cap and key identity — or the bound is
+  recorded as blocked and stays unenforced. No enforcement task
+  starts for a bound its map shows as blocked. Medium risk.
 - [ ] **6. Enforce for web chat (A5).** The chat route admits under
-  the durable message claim before dispatch; the fallback consumes
-  the same hold; the cost row goes through the one writer with the
-  hold id, and a failed write marks the hold `unknown`. The #835
-  429/503 answers are unchanged. **[Sidd: the enforcement flip for
-  the chat surface is yours to approve.]** Medium-high risk.
+  the durable message claim before dispatch, with the per-step
+  dispatch fence (A2a); the fallback consumes the same hold; the
+  cost row goes through the one writer with the hold and effect ids,
+  and a failed write marks the hold `unknown`. Enforcement applies
+  per bound, only to bounds task 5a shows as fenced for the chat
+  cohort. The #835 429/503 answers are unchanged. **[Sidd: the
+  enforcement flip for the chat surface is yours to approve.]**
+  Medium-high risk.
 - [ ] **7. Enforce for crew calls (A1).** `reserved()` and its
   callers move to the one admission; `budget.evaluate()`'s separately
-  read bounds (sandbox lifetime, launch share, operator pause) stop
-  being separate decisions for admitted calls. **[Sidd: the
-  enforcement flip for the crew surface is yours to approve.]**
-  Medium-high risk.
+  read bounds (sandbox lifetime, launch total and per-sprint share,
+  operator pause) stop being separate decisions for admitted calls.
+  Enforcement applies per bound, only to bounds task 5a shows as
+  fenced for the crew cohort. **[Sidd: the enforcement flip for the
+  crew surface is yours to approve.]** Medium-high risk.
 - [ ] **8. The unknown-hold operator surface (A4).** A listing of
   live `unknown` holds, oldest first, with bound vectors and the
   release-with-reason action (`minions budget release` reaches the
@@ -86,4 +120,36 @@ any widening of who may spend, or how much, is a separate approval.
 - with the admission store unreachable, paid calls fail closed and
   nonbillable work — reads, planning, the room timeline — proceeds;
 - a scope still on the JSON hold store is refused by name, never
-  admitted approximately.
+  admitted approximately;
+- the launch total (and a sprint's per-sprint share) exhausted while
+  every other bound has headroom: the admission is refused naming the
+  launch bound; projectless spend across two sandbox projects draws
+  on the shared pool as `budget.evaluate()` counts it today;
+- two real workers racing one attempt key: exactly one sends, one
+  cost row per effect; crashes at the pre-send marker, in the send,
+  after the response and before the row write each reconcile as
+  `unknown` on retry and are never resent; a late stale claimant
+  sends nothing; a settled attempt replayed returns its receipt and
+  dispatches nothing;
+- the primary's row landed and the fallback's usage unknown: the
+  hold counts the landed spend plus the unresolved remainder, never
+  the full reservation on top; a duplicate cost write for one effect
+  id yields one row; a late row after an operator release lands in
+  full and counts;
+- a hold pinned before midnight with no usage, and one partly
+  consumed across a month boundary: the remaining carries into the
+  new window's committed figure without double counting, and a
+  delayed dispatch past the pinned window revalidates atomically or
+  is refused;
+- writer races on real Postgres: settle vs admission, correction vs
+  release, cap revision vs admission, provider-key routing change vs
+  admission — each observes exactly one ordering, and no bound is
+  overspent;
+- shadow mode over mixed old/new workers: no hold written, committed
+  and settled figures unchanged from the deciding paths, and no
+  double reservation; a bound the coverage map shows as shared with
+  an unfenced writer stays unenforced;
+- spend under two different provider keys, and a fallback from one
+  key to the other: each step counts against its own key's provider
+  bound; an attempt whose key identity cannot be established is
+  refused before dispatch.

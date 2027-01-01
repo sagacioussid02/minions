@@ -4,11 +4,12 @@
 
 ### Requirement: One atomic admission across every bound
 A paid call SHALL be admitted by one operation that, in a single
-transaction, computes what every applicable bound (project, tenant,
-operator, global, provider) has committed — effective ledger spend
-plus live holds, by the shared `budget_holds.committed` rule — and
-writes one hold covering all of them, or refuses naming the bound that
-failed and writes nothing.
+transaction, computes what every applicable bound in the registry
+(project monthly, project sandbox, tenant, launch total, launch
+per-sprint share, operator, global, provider) has committed —
+effective ledger spend plus live holds, by the shared
+`budget_holds.committed` rule — and writes one hold covering all of
+them, or refuses naming the bound that failed and writes nothing.
 
 #### Scenario: Two spenders race one project bound
 - **WHEN** two admissions for one project run concurrently and the
@@ -40,27 +41,148 @@ failed and writes nothing.
 - **THEN** the admission is refused with that reason, never admitted
   approximately
 
+#### Scenario: The launch bound is the one that fails
+- **WHEN** the launch total (or a sprint's per-sprint share) is
+  exhausted while the project, tenant, operator, global and provider
+  bounds all have headroom
+- **THEN** the admission is refused naming the launch bound; a
+  registry that omitted the launch bounds would have admitted it
+
+#### Scenario: Projectless spend draws on the shared pool
+- **WHEN** untagged (projectless) spend accumulates under a tenant
+  with two sandbox-capped projects
+- **THEN** it counts against the shared projectless pool exactly as
+  `budget.evaluate()` counts it today, and admissions for either
+  project see the pool's committed figure
+
+### Requirement: The bounds registry is complete and exact
+The registry SHALL enumerate every bound enforced in code, and each
+entry SHALL name its exact scope identity — project/repo, tenant id
+or operator cohort, and for provider bounds the provider account/key
+identity of the primary and of each fallback, by a non-secret key id
+— plus the cap value, a registry version and the window rule. A cap
+that is null, missing or malformed SHALL refuse admission; a bound
+SHALL be unlimited only when the registry records it as explicitly
+unlimited. A figure that is only displayed SHALL be recorded as
+display-only and SHALL NOT be enforced.
+
+#### Scenario: A provider cap is not configured
+- **WHEN** admission is requested under a provider key identity that
+  has no recorded limit in the registry
+- **THEN** the admission is refused naming the provider bound as
+  unconfigured; no limit is inferred from another key or surface
+
+#### Scenario: A cap value is malformed
+- **WHEN** a bound's recorded cap cannot be read as a number
+- **THEN** admissions against that bound are refused, never admitted
+  as though the bound were unlimited
+
+### Requirement: A bound's scope changes only by approved migration
+A bound SHALL be enforced at exactly the scope it has today until a
+scope change is approved as a policy migration by the owner, with a
+shadow comparison of the old-scope and new-scope committed figures
+recorded. Widening the global bound beyond chat-surface rows, or the
+operator bound beyond launch spend, SHALL NOT take effect inside an
+admission change without that approval; until then the stricter
+existing interpretation stays in force. Spend SHALL be attributed
+to a provider bound only under the key identity actually used, for
+the primary and each fallback separately; spend whose key identity
+cannot be established SHALL fail closed and SHALL NOT be attributed
+by inference.
+
+#### Scenario: The global scope migration is not yet approved
+- **WHEN** crew spend exists under the shared key and the migration
+  widening the global bound beyond chat rows has not been approved
+- **THEN** the global bound is enforced at its current chat-row
+  scope, the crew spend is counted by the bounds that do cover it
+  today, and the shadow comparison records what the widened figure
+  would have been
+
+#### Scenario: Two keys, two provider bounds
+- **WHEN** one tenant spends under key A and another under key B,
+  and a third attempt falls back from key A to key B
+- **THEN** each spend counts against its own key's provider bound —
+  the fallback step against B's — and no tenant is attributed to a
+  provider whose credentials it did not use
+
+#### Scenario: Key identity unknown
+- **WHEN** a dispatch's provider key identity cannot be established
+- **THEN** the admission is refused before dispatch; after dispatch
+  the effect reconciles as `unknown`, never attributed by inference
+
 ### Requirement: A stable admission id per attempt
 The hold written by an admission SHALL be the admission's record: its
 id is the admission id, and it SHALL carry the caller's attempt key
 (a crew run, operation and attempt ordinal, or a chat message claim
-id), unique per tenant.
+id), unique per tenant, together with a server-derived attempt digest
+over the exact scope, the payload hash, the pricing-table version,
+the configured limits and the claim id.
 
 #### Scenario: A retry after a crash
 - **WHEN** a caller crashes after admission and retries the same
-  logical attempt with the same attempt key
+  logical attempt with the same attempt key and a matching digest
 - **THEN** the existing hold is returned and no second reservation is
   written
 
 #### Scenario: A replay with a different size
-- **WHEN** an attempt key is presented again with a different scope or
-  a smaller size than the recorded hold
+- **WHEN** an attempt key is presented again with a different scope,
+  a different payload or limits (a different digest), or a larger or
+  smaller size than the recorded hold
 - **THEN** the admission is refused, and the recorded hold is unchanged
 
 #### Scenario: A genuinely new attempt
 - **WHEN** a caller makes a new attempt under a new attempt key
 - **THEN** it is admitted or refused on the bounds as they stand,
   independently of the earlier attempt's hold
+
+#### Scenario: A settled attempt is replayed
+- **WHEN** an attempt key whose hold is settled or released is
+  presented again
+- **THEN** the stored reply or receipt is returned and nothing is
+  dispatched, reserved or charged again
+
+### Requirement: Dispatch is fenced per step, before any wire call
+Each provider effect an attempt may make — the primary call, each
+fallback call, each tool call in a bounded tool loop — SHALL be a
+step with its own stable effect id under the hold. Before a step's
+wire call, the dispatcher SHALL durably record the step's pre-send
+marker by compare-and-swap under a holder token; only the current
+token holder, with its claim still authorized, may send that step,
+and SHALL recheck authorization and the step's priced fit against
+the hold's remaining size immediately before sending. No provider
+effect, including thread creation, SHALL precede the admission and
+the step's marker. A step that may already have been sent SHALL
+never be resent.
+
+#### Scenario: Two workers race one attempt key
+- **WHEN** two real workers present the same attempt key and digest
+  concurrently and both reach for the primary step
+- **THEN** exactly one wins the step's fence and sends; the other
+  sends nothing, and exactly one cost row exists for the effect
+
+#### Scenario: Crash at the pre-send marker
+- **WHEN** a process dies after recording a step's pre-send marker
+  but before the wire call, and the attempt is retried
+- **THEN** the step is treated as possibly sent: it is not resent,
+  and it reconciles as `unknown` until evidence settles it
+
+#### Scenario: Crash after the send, before the cost row
+- **WHEN** a process dies after the provider answered but before the
+  cost row was written, and the attempt is retried
+- **THEN** the step is not resent; the retry reconciles the step as
+  `unknown`, and a later idempotent write of the step's cost row —
+  keyed by its effect id — settles it without a second row
+
+#### Scenario: A late, stale claimant
+- **WHEN** a claimant whose lease expired presents its old holder
+  token for a step another worker has since fenced
+- **THEN** its fence transition fails and it sends nothing
+
+#### Scenario: A step cannot be priced
+- **WHEN** a step's model is missing from the pricing table, or a
+  tool loop has no configured maximum
+- **THEN** the step fails closed before any wire call; it is never
+  sent on an estimate
 
 ### Requirement: The reservation is sized conservatively
 The reserved amount SHALL be at least the attempt's worst case from
@@ -82,13 +204,37 @@ reserve less than this floor.
   every bound immediately, and the hold is flagged as overrun —
   the excess is never dropped or hidden
 
+#### Scenario: The worst case cannot be computed
+- **WHEN** any element of the floor — primary, a tool call, or the
+  fallback — has no price in the parity table, or a tool/context
+  bound is unbounded
+- **THEN** the admission is refused; the attempt is never admitted
+  on a partial estimate
+
+#### Scenario: An unreconciled overrun blocks the scope
+- **WHEN** a hold stands flagged overrun and unreconciled, and a new
+  paid admission is requested in its scope
+- **THEN** the admission is refused naming the overrun, until the
+  operator reconciles it; true cost rows are still written in the
+  meantime
+
 ### Requirement: Settle and release are idempotent, and uncertainty never expires
 Settle and release SHALL be keyed by the admission id and safe to
-replay. A dispatched attempt whose usage cannot be established SHALL
-become an `unknown` hold that keeps counting its full reservation
-against every bound until a cost row lands under it or the operator
-releases it with a reason. No timer, sweeper or expiry SHALL zero,
-release or discount an unknown hold.
+replay. A dispatched step whose usage cannot be established SHALL
+count as `unknown` from its pre-send marker — before any process has
+a chance to mark it — and SHALL keep counting until that step is
+settled on evidence or released as below. Knowledge SHALL settle per
+step: a hold closes only when every step is settled or released, and
+while any step is unresolved the hold SHALL count its remaining —
+the reservation net of the consumption its landed rows prove — never
+the full reservation added on top of spend already counted from those
+rows. No timer, sweeper or expiry SHALL zero, release or discount an
+unknown hold or an unresolved step. An explicit release of an
+unknown hold SHALL require the operator authorized for that scope
+under the existing override policy, SHALL record an immutable reason
+and the evidence relied on, and SHALL NOT be replayable; a cost row
+that lands after such a release SHALL still be written in full and
+count.
 
 #### Scenario: Settle replayed
 - **WHEN** settle is called twice for one admission
@@ -103,6 +249,28 @@ release or discount an unknown hold.
 #### Scenario: A release with a different reason
 - **WHEN** a released hold is released again with a different reason
 - **THEN** the second release is refused and the original receipt stands
+
+#### Scenario: The primary is known, the fallback is not
+- **WHEN** the primary step's cost row has landed and the fallback
+  step's usage cannot be established
+- **THEN** the hold stays `unknown` for the fallback's remainder
+  only: committed counts the primary's landed spend plus the
+  unresolved remainder — not the full reservation on top of the
+  landed spend — and the verified unused remainder is released only
+  when the fallback resolves or is released
+
+#### Scenario: A late cost row lands after a release
+- **WHEN** an unknown hold was released by an authorized operator
+  and the step's true cost row arrives afterwards
+- **THEN** the row is written in full, counts against the bounds,
+  and is linked to the released hold; the release is not undone and
+  the spend is not hidden
+
+#### Scenario: A duplicate cost write
+- **WHEN** the same step's cost row is written twice, by a retry or
+  a second worker
+- **THEN** exactly one row exists for that effect id, and the bound
+  figures count it once
 
 ### Requirement: The web chat path admits before it dispatches
 A paid chat reply SHALL be admitted under its durable message claim
@@ -126,6 +294,42 @@ write SHALL leave the hold `unknown` rather than the spend unrecorded.
 - **THEN** the hold is marked `unknown` with that reason, so the
   spend is accounted as unestablished, never invisible
 
+#### Scenario: A crashed reply is reconciled, not resent
+- **WHEN** the chat process dies after a step's pre-send marker and
+  the message claim is retried
+- **THEN** the reply is not sent a second time; the claim reconciles
+  from the step markers, and the unresolved steps count as `unknown`
+
+### Requirement: Every writer obeys the bound locks
+Every write that can move a bound's committed figure — admission,
+cost-row writes and settlement, release, signed corrections and
+adjustments, and cap or key changes to the bounds registry — SHALL
+take the advisory locks for every scope it touches in the one
+canonical order (provider, global, operator, tenant, project), or
+run under a serializable isolation level that provably excludes the
+same races. No writer SHALL move a bound unfenced.
+
+#### Scenario: Settlement races an admission
+- **WHEN** a settle for one hold and an admission against the same
+  bound run concurrently on real Postgres
+- **THEN** they serialize on the bound's locks: the admission sees
+  the settled figure or the pre-settle figure, never a torn state,
+  and the bound is never overspent
+
+#### Scenario: A cap revision races an admission
+- **WHEN** a registry change lowers a cap while an admission against
+  that bound is in flight
+- **THEN** the admission is decided entirely under the old registry
+  version or entirely under the new one — its recorded bound vector
+  names the version — never under a mixture
+
+#### Scenario: A correction races a release
+- **WHEN** a signed correction to a hold's cost rows and a release
+  of the same hold run concurrently
+- **THEN** exactly one ordering is observed by both, and the final
+  committed figure reflects the true rows and the release's recorded
+  reason, with no spend lost or double-counted
+
 ### Requirement: Nonbillable work is never blocked by admission
 Work that makes no paid provider call SHALL NOT call admission, hold
 a reservation, or be refused by cap, hold or admission-store state.
@@ -140,20 +344,90 @@ a reservation, or be refused by cap, hold or admission-store state.
 - **THEN** its nonbillable work proceeds; only a new paid dispatch is
   refused
 
-### Requirement: Windows are pinned at admission
+### Requirement: Shadow never reserves, and enforcement covers every writer of a bound
+Shadow-mode verdicts SHALL be recorded in a separate shadow record:
+a shadow observation SHALL NOT write a hold, SHALL NOT be counted
+by committed or settled figures, and SHALL cost nothing. Before a
+bound is enforced, a coverage map SHALL name every paid writer that
+can charge it — both runtimes, primary and fallback dispatch, tool
+loops, old-fleet and legacy paths. A bound SHALL be enforced only
+when every writer sharing it admits through the one admission, is
+drained, or is provably isolated behind its own separately
+authorized cap and key identity; a bound shared with an unfenced
+writer — including a scope on the JSON hold store or a path writing
+the ledger directly — SHALL stay unenforced, and no mixed-version
+path SHALL widen the headroom a bound appears to have. Each
+activation, migration and cap-scope change SHALL be separately
+owner-approved, and #752's paid concurrency SHALL stay dark.
+
+#### Scenario: Shadow mode leaves the books untouched
+- **WHEN** `admit` runs in shadow mode against live traffic on real
+  Postgres, with old and new workers mixed
+- **THEN** no hold is written, committed and settled figures are
+  exactly what the deciding old paths produce, and the shadow
+  records show the verdicts admission would have given — with no
+  double reservation anywhere
+
+#### Scenario: A bound shared with an unfenced writer stays unenforced
+- **WHEN** the coverage map shows a bound is also charged by a
+  legacy path that does not admit, and that path is neither drained
+  nor isolated behind its own authorized cap and key
+- **THEN** enforcement does not claim that bound: admissions against
+  it continue under the existing checks, and the map records the
+  bound as blocked by that writer
+
+#### Scenario: Web-first enforcement over a chat-only bound
+- **WHEN** the coverage map shows a bound is charged only by the
+  web chat path, and web enforcement is activated for it
+- **THEN** chat admissions enforce the bound atomically, and bounds
+  shared with the crew are untouched until the crew step
+
+### Requirement: Windows are pinned at admission, and exposure carries over
 Each admission SHALL capture one instant, in UTC, and charge the
 windows that instant belongs to; the hold SHALL record the window it
-was charged against, and settlement SHALL NOT move a charge to a
-different window.
+was charged against, bound to the attempt by its immutable attempt
+link. A cost row SHALL keep its actual charged/observed timestamp;
+settlement SHALL NOT move a charge to a different window and SHALL
+NOT rewrite a row's timestamp. A live hold's remaining — its
+reservation net of the consumption its own rows prove — SHALL keep
+counting in later windows' committed figures as outstanding exposure
+until the hold closes, and SHALL never be counted twice alongside
+the rows that prove its consumption.
 
 #### Scenario: Admission at the edge of UTC midnight
 - **WHEN** an admission is taken at 23:59:59 UTC and its cost row
   lands at 00:00:01 UTC
-- **THEN** the spend counts against the window captured at admission,
-  and both of the day's figures remain explainable from the hold
+- **THEN** the row keeps its actual 00:00:01 timestamp, the hold's
+  pinned window stays the admission's, and both days' figures remain
+  explainable from the hold without the row being counted in both
 
 #### Scenario: An admission computed across midnight
 - **WHEN** an admission begins before UTC midnight and its bound
   checks would, read naively, straddle two days
 - **THEN** every bound is computed from the one pinned instant, so no
   bound is checked against a different day than another
+
+#### Scenario: Yesterday's reservation is not today's free headroom
+- **WHEN** a hold is pinned just before UTC midnight with no usage
+  yet — or with a fallback still pending — and the new day begins
+- **THEN** the hold's remaining still counts in the new day's
+  committed figure; a new admission is refused if the carried-over
+  exposure leaves no headroom, and the old hold ends only by
+  settling on evidence or by an operator release with a reason
+
+#### Scenario: Partial consumption across a month boundary
+- **WHEN** a hold pinned in one month is partly consumed, its
+  remaining is still open at the month boundary, and a new ledger
+  row lands in the new month
+- **THEN** the new month's committed figure counts the new row plus
+  the hold's remaining net of all its proven consumption, and no
+  amount is counted in both months' spend
+
+#### Scenario: Dispatch delayed past the pinned window
+- **WHEN** an attempt was admitted in one window, no step has been
+  fenced yet, and the window rolls over before dispatch
+- **THEN** the stale admission is not spent: under the canonical
+  locks the old hold is released with the window-rollover reason
+  and a fresh admission is taken against the new window, or the
+  attempt is refused — and a hold settled in a prior window is
+  returned as a receipt only, never as a current admission
