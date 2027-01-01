@@ -52,6 +52,9 @@ platform request id. The line holds:
 - `source_at` and the raw and effective row counts.
 
 It holds no raw ids, tokens or amounts beyond what the body already carries.
+A receipt for an error response, such as a tenant-resolution or ledger-read
+failure, records null for every field that is unavailable and never an
+invented value; it still records the sha256 of the exact error body.
 A capture's body digest can then be compared with the serving side's record
 for the same request id:
 - **match:** the captured bytes equal the bytes a trusted receipt records.
@@ -84,7 +87,10 @@ When the tenant has spend-bearing activity, such as runs or holds, but no
 cost rows, the route shows an explicit spend-data-missing state. It does this
 even when the outgoing zeros equal the empty grouped result, because that is
 #772's fail-loud case (with #780), not a genuinely inactive tenant. Only a
-tenant with no spend-bearing activity may show zeros.
+tenant with no spend-bearing activity may show zeros from an empty ledger.
+This rule is about an empty effective ledger only: zero or signed-net-zero
+figures backed by effective cost rows, which the fence matches per identity,
+are served as zeros.
 
 On a mismatch or a read failure, the affected cost surface shows a truthful
 unavailable state: no fabricated zero and no unverified stale figure.
@@ -114,8 +120,13 @@ the vector and digest and reports one of:
   vector and digest, and the reconstructed ledger all agree per identity. A
   correct vector beside permuted `sandbox_limits` is `mismatch`.
 - `mismatch`, naming the buckets that differ;
-- `stale`: only for an append that is causally identified and not backdated,
-  with the added rows named. This is the one stale branch.
+- `stale`: only when a comparable original snapshot is established, the
+  observed figures and evidence agree with that reconstructed original
+  snapshot per identity, and the only difference from the current ledger is
+  an append that is causally identified and not backdated, with the added rows
+  named. This is the one stale branch. Figures that already disagreed with
+  the original snapshot are `mismatch`, and that takes precedence over any
+  later append.
 - `unverifiable`: the exact historical set can't be rebuilt. This covers any
   append that isn't causally identified, every backdated insert (whether or
   not it changes the count), and a changed estimate, correction, row or budget
