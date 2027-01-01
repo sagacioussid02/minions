@@ -1,0 +1,105 @@
+# Proposal: Atomic admission (#166, for #752)
+
+## Why
+
+A paid call is admitted today by two different postures that cannot see
+each other:
+
+- The **Python crew path** reserves a budget hold before a call
+  (`budget_holds`, migration 0067), but one reservation covers one bound:
+  `PostgresHoldStore.reserve()` takes the per-(tenant, project) advisory
+  lock and checks one caller-supplied `cap_usd` and window in one
+  statement. The other bounds — the sandbox lifetime cap, the launch
+  sprint share, the operator daily cap — are computed as separate reads in
+  `budget.evaluate()`, outside that lock and outside that transaction.
+  Two spenders in different scopes can each pass their own check against
+  headroom the other is already taking.
+- The **web chat path** reserves nothing. The chat route
+  (`web/app/api/agents/[agent_id]/chat/route.ts`) reads today's spend
+  twice (tenant, then global, at one pinned instant — the #835 posture),
+  then dispatches, then records the cost best-effort
+  (`recordChatCost` in `web/lib/agent-chat/cost.ts` swallows insert
+  failures). Between the read and the charge there is no reservation, so
+  any number of concurrent replies can pass the same check; a fallback
+  provider can charge a second time against a call whose first charge is
+  the only one recorded; and a process that dies after dispatch leaves
+  no row and no hold — the spend is simply missing.
+
+The two paths also bound different things. The web global cap sums only
+`payload->>'surface' = 'agent_chat'` rows, so crew spend is invisible to
+it; the Python operator cap pauses launch work only, so chat spend is
+invisible to it. The same shared provider key is therefore guarded by
+two numbers, neither of which counts the other's spend.
+
+#752 (Crew Room) already names the consequence: its R-3 paid replies stay
+dark until "a durable, exact-scope, idempotent message claim plus cost
+admission and reconciliation (including fallback), reusing #166" exists.
+This change is that admission. It is the remaining #166 item: the
+snapshot race (#776), settlement (#796), the fail-closed paid fallback
+(#795), the founder-legacy store (#816) and the validated web aggregates
+(#835) are merged; what is left is that admission itself is not one
+atomic decision.
+
+## What we know
+
+- `budget_holds.committed` is already the one shared rule for what a
+  bound has committed: effective ledger spend (superseded estimates
+  excluded, a negative row counting only with verified lineage) plus
+  every live hold's remaining. `committed_in` is that rule in SQL for
+  one project and one window, in one statement, so one snapshot.
+- The hold lifecycle already has the right end states: `open`,
+  `settled`, `unknown`, `released`. An `unknown` hold counts in full
+  until its usage is known or the operator releases it with a reason
+  (`minions budget release`); holds never expire on their own.
+  `reserved()` already turns a failed call into `unknown`.
+- `record_spend` is already one transaction: the cost row through the
+  one writer (`pg_insert`, which stamps the hold it belongs to) and the
+  hold's consumption together, under the same per-project lock.
+- The web side already fails closed on an unreadable aggregate
+  (#835: `admissionTotal` in `web/lib/runs.ts` validates the raw float8
+  before trusting it; the route answers a distinct 503, never an
+  invented $0). What it lacks is not honesty but a reservation.
+- The JSON hold store (founder-legacy, #816) implements the same store
+  protocol but cannot lock against Postgres writers. Any scope whose
+  holds live in the JSON store is invisible to a Postgres admission.
+
+## What changes
+
+- **A1. One admission, one transaction.** A single `admit` operation
+  checks every applicable bound — project, tenant, operator, global,
+  provider — in one transaction, against effective spend plus live
+  holds, and writes one hold, or refuses naming the bound that failed.
+- **A2. The hold is the admission.** The hold's id is the admission id.
+  The caller supplies a stable attempt key; admitting the same attempt
+  twice returns the same hold, never a second reservation.
+- **A3. Conservative sizing.** The reserved amount covers the primary
+  call's worst case, its tool calls and the fallback model's worst
+  case, priced from the one parity table (`cost.py` /
+  `agent-chat/cost.ts`). A fallback can therefore never charge outside
+  a reservation.
+- **A4. Idempotent settle and release, keyed by the admission id.**
+  An uncertain provider effect becomes `unknown` and keeps counting in
+  full; no expiry ever zeroes it. Only settlement on evidence, or an
+  operator release with a reason, ends a hold.
+- **A5. The web chat path joins the same admission.** The chat route
+  admits before dispatch, under the durable message claim #752 R-3
+  requires; both providers consume the one hold; the cost row is
+  written through the one writer with the hold's id, and a failed
+  write leaves the hold `unknown`, not the spend invisible.
+- **A6. Nonbillable work never touches admission.** Reads, planning,
+  local work and the room timeline never call `admit` and are never
+  refused by hold or cap state. An unreadable admission store blocks
+  paid calls only.
+- **A7. One bounds registry.** The five bounds, their windows and their
+  cap sources are named in one place, read by both runtimes. No second
+  cap and no second ledger is introduced.
+
+## Impact
+
+One new migration (attempt key and bound vector on `budget_holds`;
+its number is Sidd's to approve). The Python reserve path and the web
+chat route change how they admit; caps, cap values, cadence, consent,
+merge gates and settings do not change. Paid concurrency is **not**
+enabled by this change: #752's paid replies stay dark until the chat
+enforcement step is proven, and any widening of who may spend, or how
+much, is a separate approval.
