@@ -78,21 +78,31 @@ deliverable is missing:
   checks (capability only), and authorized real effects, where scope
   approval to open a PR and merge authority to merge it are checked
   separately and re-read at each effect — a project without merge
-  authority still gets its PR, held for the owner's merge. Alpha closes
-  with the existing dispositions
-  (`proved` / `owner_held` / `partial` / `blocked`); `proved` requires
-  a real authorized-class effect, so a dry-run-only close is `partial`
+  authority still gets its PR, held for the owner's merge, while
+  merge authority without scope approval opens nothing. Alpha also
+  exercises the existing `alpha_direction` / `alpha_goal_meeting`
+  and `alpha_planning` actions, producing decisions and a
+  prioritized plan. Alpha closes with the existing dispositions
+  (`proved` / `owner_held` / `partial` / `blocked`); `proved`
+  requires meaningful delivered proof — direction and planning
+  exercised, and a useful PR independently reviewed and checks-green
+  at its exact pinned head, merged under merge authority with the
+  merge receipt verified — so a delivered-unmerged PR closes
+  `owner_held` / `partial` and a dry-run-only close is `partial`
   with reason `capability_only`. An owner may also record a scoped,
   expiring preauthorization for autonomous direction: noncritical
   unknowns then stop blocking after bounded retries, while material
   conflicts, missing grants and prohibited work always block.
 5. **Sprint 1 planning is the exit.** When Alpha closes `proved`, or
-  `owner_held` / `partial` with the owner's recorded acceptance (or a
-  live preauthorization covering the close reasons), Sprint 1 planning
-  is triggered — even if an unrelated owner hold exists. A hold gates
-  the item it names, never the planning trigger. Close and trigger are
-  one durable step, so a crash can neither strand nor duplicate the
-  trigger.
+  `owner_held` / `partial` with the owner's recorded acceptance — or
+  a `partial` close only, under a live preauthorization covering its
+  noncritical close reasons — Sprint 1 planning is triggered, even
+  if an unrelated owner hold exists. A preauthorization never
+  substitutes for acceptance of an `owner_held` close: an unresolved
+  owner merge or authorization hold is the owner's to lift. A hold
+  gates the item it names, never the planning trigger. Close and
+  trigger are one durable step, so a crash can neither strand nor
+  duplicate the trigger.
 6. **Pause and resume are the same operation.** Pausing drives the
   operation to the real stopped state `reopen()` accepts — merely not
   running is not paused — and a paused Sprint 0 resumes its existing

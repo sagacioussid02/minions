@@ -154,21 +154,37 @@ lifted under the acceptance or preauthorization requirements below.
   contest entry names both readings
 
 #### Scenario: The owner accepts a contested section
-- **WHEN** the owner records acceptance of the contested section on
-  the charter surface, against the exact package revision
+- **WHEN** the owner records acceptance of a noncritical contested
+  section on the charter surface, against the exact package revision
 - **THEN** the block lifts and the acceptance is stored on the record
 
 ### Requirement: Acceptance of uncertainty grants nothing by itself
 An owner's acceptance of a contested or unknown section SHALL record
 acceptance of the uncertainty only. It SHALL NOT mark the section
 verified, and SHALL NOT supply a permission, a budget, a cap change
-or a consent the project does not already carry.
+or a consent the project does not already carry. Acceptance SHALL
+NOT lift a block that belongs to the critical set: where a missing
+grant or permission is required for work in the plan, or a material
+conflict stands on a fact the plan would spend or merge against, the
+block SHALL stand after acceptance. The owner MAY instead record the
+removal of the affected item from the scoped plan; the remainder of
+the plan MAY then proceed, the removed item SHALL remain recorded as
+blocked, and acceptance SHALL NOT mark a conflict cleared or a
+forbidden action permitted.
 
 #### Scenario: Acceptance offered as a permission
-- **WHEN** a section is unknown because a grant is missing and the
-  owner accepts the section as-is
-- **THEN** the block on that section lifts, the section still reads
-  `unknown`, and the missing grant is still missing
+- **WHEN** a section is unknown because a grant the planned work
+  requires is missing and the owner accepts the section as-is
+- **THEN** the section still reads `unknown`, the missing grant is
+  still missing, and the block on the work that requires it stands —
+  acceptance of the display does not lift a critical-set block
+
+#### Scenario: The owner removes the affected item instead
+- **WHEN** the owner records removal of the item that required the
+  missing grant from the scoped plan
+- **THEN** the remaining plan proceeds, the removed item stays
+  recorded as blocked on the missing grant, and no forbidden action
+  is treated as accepted
 
 ### Requirement: Preauthorized direction unblocks only the noncritical
 An owner who has chosen autonomous direction MAY record a scoped
@@ -180,8 +196,11 @@ that it continued under the preauthorization. A preauthorization SHALL
 NOT lift a block from the critical set — an exact material conflict
 between evidence readings, a missing grant or permission the work
 requires, or work the project's recorded constraints prohibit — and
-SHALL NOT supply a permission, budget or consent. An expired
-preauthorization SHALL have no effect.
+SHALL NOT supply a permission, budget or consent. A preauthorization
+SHALL cover only noncritical blocks and noncritical `partial` close
+reasons; it SHALL NOT substitute for the owner's acceptance of an
+`owner_held` close or lift an unresolved owner merge or authorization
+hold. An expired preauthorization SHALL have no effect.
 
 #### Scenario: A noncritical unknown under a preauthorization
 - **WHEN** a section stays unknown after the bounded retries and a
@@ -200,21 +219,34 @@ Alpha's delivery demonstration SHALL distinguish dry-run (nonbillable,
 every effect stubbed) from authorized (a real PR under the existing
 gates) in every receipt and display. A dry run SHALL never open a PR
 or merge, and SHALL be recorded as proving capability only. The
-authorized class SHALL check two authorities separately — scope
-approval to open a PR, and merge authority to merge it — and SHALL
-re-read the exact grant, consent and head in force at the moment of
-each effect, not the values Beta observed. A project with scope
-approval but no merge authority SHALL receive its PR, held unmerged
-for the owner's own merge, recorded as delivered-unmerged; lack of
-merge authority SHALL NOT by itself forbid the PR. Only a project
-with neither authority SHALL have the authorized class reported
-unavailable, and it SHALL never be simulated.
+authorized PR SHALL be a useful change drawn from the package's plan
+or starter backlog (D11/D14), and its receipt SHALL pin the exact
+head SHA together with the review and check results recorded at that
+head. The authorized class SHALL check two authorities separately —
+scope approval to open a PR, and merge authority to merge it — and
+SHALL re-read the exact grant, consent and head in force at the
+moment of each effect, not the values Beta observed. A project with
+scope approval but no merge authority SHALL receive its PR, held
+unmerged for the owner's own merge, recorded as delivered-unmerged;
+lack of merge authority SHALL NOT by itself forbid the PR. A project
+without scope approval SHALL have the authorized class reported
+unavailable for opening work — whether it holds merge authority or
+neither authority — because merge authority alone never creates work
+and SHALL NOT be treated as scope approval; the class SHALL never be
+simulated.
 
 #### Scenario: A project without merge authority
 - **WHEN** Alpha demonstrates delivery on a project that has scope
   approval but no recorded merge authority
 - **THEN** the PR is opened through the existing gates, no merge is
   attempted, and the demonstration records delivered-unmerged
+
+#### Scenario: Merge authority without scope approval
+- **WHEN** Alpha demonstrates delivery on a project that has recorded
+  merge authority but no scope approval
+- **THEN** no PR is opened, no authorized effect is attempted, and
+  the authorized class reads unavailable with the reason — merge
+  consent is not permission to create work
 
 #### Scenario: A project with neither authority
 - **WHEN** Alpha demonstrates delivery on a project with no scope
@@ -233,12 +265,28 @@ unavailable, and it SHALL never be simulated.
 - **THEN** no PR is opened, nothing merges, and no model spend is
   billed
 
-### Requirement: `proved` requires delivered proof
-Alpha SHALL close `proved` only when at least one authorized-class
-effect actually landed: a PR opened under scope approval, merged
-where merge authority existed. A close whose demonstration was
+### Requirement: `proved` requires meaningful delivered proof
+Alpha SHALL close `proved` only when all of the following hold:
+(a) Alpha exercised the existing `alpha_direction` /
+`alpha_goal_meeting` actions as appropriate — the owner's
+participation optional where a scoped preauthorization covers
+direction — and `alpha_planning`, producing recorded decisions and a
+prioritized plan; (b) at least one authorized-class PR landed that is
+a useful change from the package's plan or starter backlog (D11/D14),
+independently reviewed and checks-green at its exact head SHA, which
+the receipt SHALL pin; and (c) where merge authority existed, the PR
+merged, and the receipt SHALL record and verify the merge commit, the
+merged head and the checks at that head. A filler, formatting-only,
+test-only or Sprint-0-referential change SHALL NOT count as delivery.
+A delivered-unmerged PR — the merge unavailable or held — SHALL close
+`owner_held` when the owner's merge is the only outstanding step,
+otherwise `partial`; it SHALL NOT close `proved`, and no surface
+SHALL claim a verified merge for it. A close whose demonstration was
 dry-run only SHALL close `partial` with reason `capability_only`, and
-SHALL follow the `partial` exit rule.
+SHALL follow the `partial` exit rule. The close receipt SHALL state
+the demonstration's outcome against the package's recorded KPI
+targets (D11); a KPI target with no delivered outcome SHALL read
+unmet, never redefined to fit what landed.
 
 #### Scenario: A flawless dry run and nothing else
 - **WHEN** Alpha's re-verification is clean and the demonstration ran
@@ -246,17 +294,33 @@ SHALL follow the `partial` exit rule.
 - **THEN** the disposition is `partial` with reason `capability_only`,
   never `proved`
 
+#### Scenario: A delivered-unmerged demonstration
+- **WHEN** Alpha's useful PR is reviewed and checks-green at its
+  pinned head but the merge is held for the owner
+- **THEN** the PR is labelled delivered-unmerged, the disposition is
+  `owner_held`, and no surface claims a verified merge
+
+#### Scenario: A filler PR offered as proof
+- **WHEN** the only authorized-class PR Alpha landed is a test-only
+  or formatting-only change
+- **THEN** it does not count as delivery and the close is not
+  `proved`
+
 ### Requirement: Sprint 1 planning is the exit, and holds stay scoped
 When Alpha closes `proved`, or `owner_held` / `partial` with the
 owner's recorded acceptance, or `partial` whose reasons a live
 preauthorization covers, Sprint 1 planning SHALL be triggered for the
 project. The close and the trigger SHALL be one durable step: writing
 phase `done` and queueing the trigger SHALL be atomic, or joined by a
-retryable outbox row with a unique (generation, phase) key, so that a
-crash between close, enqueue and restart neither strands the trigger
-nor triggers Sprint 1 planning twice for one generation. The Sprint 1
-plan SHALL be built from the pinned package revision the close was
-recorded against. An unrelated owner hold SHALL NOT stop the trigger;
+retryable outbox row with a unique (tenant_id, project_id, generation,
+phase) key, so that a crash between close, enqueue and restart neither
+strands the trigger nor triggers Sprint 1 planning twice for one
+(tenant, project, generation) — including when two projects on one
+tenant are both at generation 1. The Sprint 1 plan SHALL be built
+from the pinned package revision the close was recorded against, and
+SHALL take that revision's recorded KPI targets (D11) as its basis;
+the number of PRs Alpha landed SHALL NOT be presented as meeting
+those targets. An unrelated owner hold SHALL NOT stop the trigger;
 the hold continues to gate only the item it names.
 
 #### Scenario: An unrelated hold exists at Alpha close
@@ -273,8 +337,20 @@ the hold continues to gate only the item it names.
 #### Scenario: A crash lands between close and trigger
 - **WHEN** the process dies after the close commits and before the
   planning trigger is acknowledged, then restarts
-- **THEN** exactly one Sprint 1 planning is triggered for the
-  generation — not zero, not two
+- **THEN** exactly one Sprint 1 planning is triggered for that
+  (tenant, project, generation) — not zero, not two
+
+#### Scenario: Two projects close in the same generation
+- **WHEN** two projects on one tenant, both at generation 1, close
+  Sprint 0 and restart between close and trigger
+- **THEN** each project gets exactly one Sprint 1 planning trigger;
+  neither project's outbox row collides with or consumes the other's
+
+#### Scenario: A preauthorization offered against an owner-held close
+- **WHEN** Alpha closed `owner_held` and a live preauthorization
+  covers its reasons, but no owner acceptance is recorded
+- **THEN** no Sprint 1 planning is triggered; the close waits for the
+  owner's acceptance
 
 ### Requirement: Pause and resume change nothing else
 Pausing a Sprint 0 operation SHALL drive it to the stopped state the
@@ -300,10 +376,21 @@ read the latest revision. A closed Alpha handoff SHALL NOT be closed
 again with a different disposition; resuming or accepting an
 `owner_held` / `partial` / `blocked` Alpha SHALL happen by a separate
 typed transition on the `StartupRecord` that references the close
-receipt it follows, leaving the close receipt immutable. The
-`sprint_zero_draft` step SHALL NOT be authorized under this model; a
-draft created before this change SHALL be left as it stands and SHALL
-migrate only under a separate approval.
+receipt it follows, leaving the close receipt immutable. An
+acceptance, resumption or finish transition SHALL name the package
+revision, generation and close receipt it acts on and SHALL be
+refused if the record's current revision, generation or close
+receipt has moved on; a refusal SHALL change nothing, and every
+published revision SHALL remain readable, including superseded ones.
+The `sprint_zero_draft` step SHALL NOT be authorized under this
+model; a draft created before this change SHALL be left as it stands
+and SHALL migrate only under a separate approval.
+
+#### Scenario: A stale attempt acts on a superseded revision
+- **WHEN** an acceptance transition names a package revision that a
+  newer revision has since superseded
+- **THEN** the write is refused, the record is unchanged, and the
+  superseded revision remains readable
 
 #### Scenario: A committed Beta fact turns out wrong
 - **WHEN** a required check Beta committed as existing is later shown
@@ -366,16 +453,26 @@ implicitly before the act completes.
   enrolled and resumable, and its outstanding holds still gate it
 
 ### Requirement: Failures land on the existing typed outcomes
-An empty repo, a collection failure, a revoked grant or a budget
-refusal SHALL resolve to the typed outcomes and reopen triggers the
-startup machinery already defines; a record SHALL reopen only where
+A collection failure, a revoked grant or a budget refusal SHALL
+resolve to the typed outcomes and reopen triggers the startup
+machinery already defines; a record SHALL reopen only where
 `may_reopen()` allows it (a `blocked` / `failed` outcome with its
 appropriate trigger). No failure SHALL be upgraded to a success
-outcome, and no new failure state SHALL be invented for Sprint 0.
+outcome, and no new failure state SHALL be invented for Sprint 0. A
+known empty repo is not a failure and SHALL follow its own scenario
+below.
 
 #### Scenario: The repo is empty
-- **WHEN** Beta runs against an enrolled project whose repo has no
-  readable content
-- **THEN** Beta closes `blocked` with the reason on the record, and
-  reopens only on a `may_reopen()` trigger such as new evidence or an
-  owner retry
+- **WHEN** Beta runs against an enrolled project whose repository it
+  can read and which has no commits
+- **THEN** Beta commits `verified` with repo SHA `empty` and the
+  `direction_readonly` Alpha successor (`bootstrap_write` false);
+  Alpha proceeds read-only, and no bootstrap write or paid action
+  occurs without a distinct authority
+
+#### Scenario: The repo cannot be read
+- **WHEN** Beta's grant is revoked, so the repository cannot be read
+  at all
+- **THEN** Beta commits `blocked` with block kind `grant`, and the
+  record reopens only on `grant_restored` or `operator_retry` —
+  never on a trigger the machinery does not define

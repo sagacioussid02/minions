@@ -25,7 +25,7 @@ Read against main `0f99e40b`.
 | Collectors: project type, deployment environments, GitHub gating | **Do not exist** | New (task 3) |
 | Workflow test (dry-run e2e) | **Does not exist** | New (task 5) |
 | Real Alpha: re-verification + delivery demonstration | **Does not exist** | New (tasks 6–7) |
-| Close outbox: `done` + Sprint 1 trigger as one durable step | **Does not exist** (the handoff stores close only the handoff) | New (task 8): retryable outbox row with a unique (generation, phase) key |
+| Close outbox: `done` + Sprint 1 trigger as one durable step | **Does not exist** (the handoff stores close only the handoff) | New (task 8): retryable outbox row with a unique (tenant, project, generation, phase) key |
 
 ## The Sprint 0 lifecycle
 
@@ -82,9 +82,20 @@ executable on top of them; everything else in `startup/` is unchanged.
   operation in one idempotent act: a retry after a crash returns the
   existing record and enqueues nothing twice. Close (task 8) writes
   `done` and the Sprint 1 planning trigger as one retryable outbox
-  row keyed uniquely by (generation, phase): a crash between close,
-  enqueue and restart can neither strand the trigger nor mint
-  Sprint 1 planning twice.
+  row keyed uniquely by (tenant_id, project_id, generation, phase)
+  — the record's full identity, since two projects on one tenant can
+  both sit at generation 1: a crash between close, enqueue and
+  restart can neither strand the trigger nor mint Sprint 1 planning
+  twice, and one project's row can never collide with another's.
+- **Acceptance and finish compare-and-swap on the current
+  revision.** The typed transition that accepts a close or finishes
+  one names the (tenant, project, generation, package revision,
+  close receipt) it acts on, and the write is refused if the
+  record's current values have moved on — a stale attempt acting on
+  a superseded revision, or against a close receipt that is no
+  longer the record's latest, changes nothing. Every published
+  snapshot, superseded ones included, remains readable: the
+  compare-and-swap guards the write, never the read.
 
 ## The discovery package
 
@@ -129,7 +140,7 @@ package.
 | D8 | What the crew can do here: which existing gates and actions this repo supports | D4 + D6 + a dry-run probe (task 5) | Workflow-test result |
 | D9 | Permissions required: what the crew lacks and what each unlock would enable | D6 + grant state | Every entry names the permission and the blocked section |
 | D10 | Workflow test: the end-to-end dry run and its result | Task 5 harness | Receipt per stage (plan → order → review), nonbillable |
-| D11 | Suggestions, future plan, charter | Beta synthesis over D1–D10 + the charter record | Suggestions cite sections; the charter is linked, not copied |
+| D11 | Suggestions, future plan, KPI targets, charter | Beta synthesis over D1–D10 + the charter record | Suggestions cite sections; KPI targets are the owner's/charter's as recorded, or `unknown`; the charter is linked, not copied |
 | D12 | Maturity assessment: six dimensions — architecture, design, code, technology, functionality, nonfunctional — each scored on the rubric below from cited evidence | #720/#721 brief evidence + #753 facts + D3/D4/D7 | Beta scores with evidence links per dimension; Alpha re-reads |
 | D13 | Crew fit: which crew members, expertise and roles this project needs, and which the crew actually has | Crew roster/capability records + D8 | A needed-but-absent expertise reads as a gap entry, never assumed present |
 | D14 | Starter backlog: the project's open GitHub issues plus a low-risk starter list derived from D7's gaps | GitHub issues read + D7 | Every starter item cites its issue or gap evidence and its risk class |
@@ -183,7 +194,7 @@ stays out of the way until then, per #753's `enrolled_before_beta`).
 
 ## Alpha: re-verify, then demonstrate
 
-Alpha consumes the Beta→Alpha handoff. It has two halves, in order:
+Alpha consumes the Beta→Alpha handoff. It has three parts, in order:
 
 1. **Re-verification.** Alpha re-reads the evidence itself — fresh API
    and file reads at the current head, not Beta's receipts. A section
@@ -196,30 +207,62 @@ Alpha consumes the Beta→Alpha handoff. It has two halves, in order:
    that resolves it, or the block is lifted by acceptance under
    "Owner guidance" below. Contests on superseded revisions stay
    readable against the revision they were raised on.
-2. **Delivery demonstration.** Two classes, never conflated in any
+2. **Direction and planning.** Alpha exercises the gate's existing
+   direction actions — `alpha_direction` and `alpha_goal_meeting` —
+   to settle direction against the package (the owner's participation
+   is optional where a scoped preauthorization covers direction), and
+   `alpha_planning` to turn D11's future plan and D14's starter
+   backlog into recorded decisions and a prioritized plan. These are
+   the `alpha_*` actions the gate already defines; this change
+   performs them, it does not add new ones.
+3. **Delivery demonstration.** Two classes, never conflated in any
    receipt or display:
    - **Dry-run (nonbillable):** plan → order → review executed against
      the project with every effect stubbed at the gate; proves the
      workflow fits this repo's gating (D8). It proves capability
      only — never delivery, never a merge.
    - **Authorized:** a real low/medium-risk PR through the existing
-     gates. Two authorities are checked separately, each re-read at
-     the moment of its own effect (the exact grant, consent and head
-     in force then, not the ones Beta saw): **scope approval** to
-     open the PR, and **merge authority** to merge it. A project
-     without merge authority still gets its PR if scope approval
-     exists — the PR is held for the owner's own merge, and the
-     demonstration records it as delivered-unmerged. Only a project
-     with neither authority has the class unavailable, and Alpha says
-     so; it is never simulated.
+     gates, drawn from D11's plan or D14's starter backlog: a useful
+     change that ships behavior or closes a gap the package recorded.
+     A filler, formatting-only, test-only or Sprint-0-referential
+     change does not count as delivery. Two authorities are checked
+     separately, each re-read at the moment of its own effect (the
+     exact grant, consent and head in force then, not the ones Beta
+     saw): **scope approval** to open the PR, and **merge authority**
+     to merge it. A project without merge authority still gets its PR
+     if scope approval exists — the PR is held for the owner's own
+     merge, and the demonstration records it as delivered-unmerged.
+     Merge authority without scope approval opens nothing: the
+     authorized class needs scope approval to create work, and
+     holding merge consent is not permission to create it — such a
+     project has the class unavailable for opening, exactly as a
+     project with neither authority does, and Alpha says so; it is
+     never simulated. The PR counts only at its exact head: the
+     demonstration receipt pins the head SHA together with the
+     independent review and the green checks recorded at that head.
+     Where the PR merges, the receipt additionally records the merge
+     commit and verifies the merged head and its checks against the
+     pin. Where the merge is unavailable or held, the PR is labelled
+     delivered-unmerged and no surface claims a verified merge for
+     it.
 
 Alpha closes through the existing handoff with an `AlphaDisposition`:
 `proved`, `owner_held`, `partial`, or `blocked`, each with its reason.
-**`proved` requires delivered proof**: at least one authorized-class
-effect actually landed (a PR opened under scope approval; merged
-where merge authority existed). A close whose demonstration was
-dry-run only is `partial` with reason `capability_only` — capability
-proven, delivery unproven — and follows the `partial` exit rule.
+**`proved` requires meaningful delivered proof**, all of it: direction
+and planning exercised (recorded decisions and a prioritized plan
+produced), and at least one useful authorized-class PR, independently
+reviewed and checks-green at its exact pinned head, merged under merge
+authority with the merge receipt verified against the pin. A
+delivered-unmerged PR — the merge unavailable or held, including the
+scope-approval-without-merge-authority case — closes `owner_held`
+when the owner's merge is the only outstanding step, otherwise
+`partial`, never `proved`. A close whose demonstration was dry-run
+only is `partial` with reason `capability_only` — capability proven,
+delivery unproven — and follows the `partial` exit rule. The close
+receipt states the demonstration's outcome against the package's KPI
+targets (D11): which target the delivered change serves; a target
+with no delivered outcome reads unmet, never redefined to fit what
+landed.
 
 ## Owner guidance: present, absent, preauthorized
 
@@ -231,7 +274,14 @@ Three ways a close can be unblocked, in descending order of strength:
   revision. Acceptance of an uncertainty is acceptance of the
   *unknown* — it never turns a contested fact verified, and it never
   supplies a permission, a budget or a consent the project does not
-  already carry.
+  already carry. And it does not lift a critical-set block: where a
+  missing grant is required for work in the plan, or a material
+  conflict stands on a fact the plan would spend or merge against,
+  acceptance leaves the block standing. The owner's safe alternative
+  is to record removal of the affected item from the scoped plan —
+  the remainder proceeds, the item stays recorded as blocked, and
+  acceptance never marks the conflict cleared or a forbidden action
+  permitted.
 - **Preauthorized direction.** An owner who has chosen autonomous
   direction may record a scoped preauthorization on the charter
   surface: the sections or close reasons it covers, its reason, and
@@ -258,16 +308,26 @@ On Alpha closing `proved`, or `owner_held` / `partial` with the owner's
 recorded acceptance of the package — or, for a `partial` close whose
 reasons a live preauthorization covers, under that preauthorization —
 the close triggers Sprint 1 planning (`weekly_planning` for sprint 1)
-for that project. The close and the trigger are the one durable outbox
+for that project. A preauthorization covers only noncritical `partial`
+close reasons: it never substitutes for acceptance of an `owner_held`
+close, and an unresolved owner merge or authorization hold ends only
+with the owner. The close and the trigger are the one durable outbox
 step of "Lifecycle mechanics adaptation": `done` is not visible
 without the trigger durably queued, and the trigger cannot fire twice
-for one generation. The trigger fires even when an unrelated owner
-hold exists: a hold gates the item it names (per the gate's action
-scoping) and never the planning trigger. Planning is not execution —
-the hold still gates its own item when planning reaches it. The
-triggered Sprint 1 plan is built from the pinned package revision the
-close was recorded against (D11's future plan, D14's starter backlog),
-so what Sprint 1 proposes is traceable to what Sprint 0 verified.
+for one (tenant, project, generation). Accepting or finishing the
+close is the compare-and-swap write of "Lifecycle mechanics
+adaptation": it names the current package revision and close receipt,
+and a stale attempt is refused. The trigger fires even when an
+unrelated owner hold exists: a hold gates the item it names (per the
+gate's action scoping) and never the planning trigger. Planning is
+not execution — the hold still gates its own item when planning
+reaches it. The triggered Sprint 1 plan is built from the pinned
+package revision the close was recorded against (D11's future plan,
+D14's starter backlog), so what Sprint 1 proposes is traceable to
+what Sprint 0 verified. The plan takes the package's recorded KPI
+targets (D11) as its basis: Alpha's delivery is reported against
+them as outcomes, and the number of PRs Alpha landed neither
+redefines nor guarantees them.
 
 ## Pause and resume
 
@@ -285,14 +345,31 @@ cadence or enrollment, and asks for none.
 Failures land on the typed outcomes the machinery already has; this
 change invents no new failure state.
 
-- Empty repo, or a repo with no readable content: Beta closes
-  `blocked` with the reason on the record, and reopens only through
-  `may_reopen()` — a `blocked`/`failed` outcome plus its appropriate
-  trigger (new evidence, a restored grant, an owner retry).
-- Collection failure or a grant revoked mid-run: the affected sections
-  read `unknown` with the reason (D9 names the missing permission);
-  the Beta outcome follows the transition table from the scorecard —
-  it is never upgraded to `verified`.
+- A known empty repo is not a failure. When Beta's read succeeds and
+  the repository simply has no commits, the shipped table commits
+  `verified` with `repo_sha` `empty` and the `direction_readonly`
+  Alpha intent (`bootstrap_write=False`): Alpha proceeds read-only —
+  direction, decisions and plan — and package sections that rest on
+  repo content record the verified empty state (looked, found
+  nothing), not `unknown`. No bootstrap write and no paid action
+  happens for an empty repo without a distinct authority recorded
+  separately; Sprint 0 does not grant one.
+- A repo that cannot be read is a different case, and each cause
+  lands on its own shipped row: `grant_revoked`,
+  `repo_not_in_installation` and `identity_mismatch` commit `blocked`
+  (kind `grant`), reopening only on `grant_restored` or
+  `operator_retry`; `token_unavailable` retries within its attempts,
+  then commits `blocked` (kind `auth_transient`), reopening on
+  `token_available` or `operator_retry`; `machinery_error` retries
+  within its attempts, then commits `blocked` (kind `machinery`),
+  reopening on `operator_retry` or `reconcile`. There is no "new
+  evidence" trigger; the triggers are exactly the ones
+  `may_reopen()` defines.
+- A collection failure that leaves the repo readable (one
+  collector's read denied, a grant revoked mid-run): the affected
+  sections read `unknown` with the reason (D9 names the missing
+  permission); the Beta outcome follows the transition table from
+  the scorecard — it is never upgraded to `verified`.
 - Budget or cap refusal: the operation stops on the existing budget
   outcome; Sprint 0 spends nothing to argue with a cap.
 - A crash anywhere in enrollment, Beta, Alpha or close: the
@@ -358,3 +435,11 @@ On the test tenant, with enrollment on for two fixture projects only:
 9. A project with scope approval but no merge authority receives its
    demonstration PR, held unmerged for the owner; the receipt records
    delivered-unmerged, and no merge is attempted.
+10. Two projects on the same tenant, both at generation 1, close
+    Sprint 0 across a restart between close and trigger; each
+    receives exactly one Sprint 1 planning trigger, and neither
+    project's outbox row collides with or consumes the other's.
+11. An empty-repo fixture commits Beta `verified` (repo SHA `empty`),
+    runs Alpha read-only and writes nothing to the repo; a
+    grant-revoked fixture commits `blocked` (kind `grant`) and stays
+    closed until `grant_restored` or `operator_retry`.

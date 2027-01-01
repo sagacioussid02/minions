@@ -75,10 +75,13 @@ they are except where a task says otherwise.
   reopened; (ii) the Alpha resumption transition — a typed transition
   on the `StartupRecord` referencing the immutable close receipt,
   used for acceptance/resumption of `owner_held` / `partial` /
-  `blocked` closes; (iii) `sprint_zero_draft` no longer authorized
-  under this model (pre-existing drafts untouched). Medium risk:
-  touches the startup store's edges; the commit-once rules themselves
-  are not weakened anywhere.
+  `blocked` closes; the transition names the package revision,
+  generation and close receipt it acts on and is refused, changing
+  nothing, if any of them has moved on (compare-and-swap; every
+  published revision stays readable); (iii) `sprint_zero_draft` no
+  longer authorized under this model (pre-existing drafts untouched).
+  Medium risk: touches the startup store's edges; the commit-once
+  rules themselves are not weakened anywhere.
 - [ ] **6. Real Alpha consumer.** Replaces `fake_alpha` for enrolled
   projects (the fake stays for tests): consumes the handoff, re-reads
   the package's evidence at the current head, writes contest entries
@@ -86,30 +89,51 @@ they are except where a task says otherwise.
   both evidences, and blocks `done` on a contested section until a
   resolving Beta revision, a recorded owner acceptance, or a live
   preauthorization covering a noncritical contest (critical-set
-  contests never lift by preauthorization). Medium risk: Alpha reads
-  only; it writes nothing outside startup records and the overlay.
+  contests never lift by preauthorization). It also performs the
+  existing `alpha_direction` / `alpha_goal_meeting` actions to
+  settle direction against the package (owner participation optional
+  under a scoped preauthorization) and `alpha_planning` to produce
+  the recorded decisions and prioritized plan. Medium risk: Alpha
+  reads only; it writes nothing outside startup records and the
+  overlay.
 - [ ] **7. Alpha delivery demonstration.** The dry-run class wired to
   task 5, then the authorized class: one real low/medium-risk PR
-  through the existing gates. Scope approval (open) and merge
+  through the existing gates. The PR is a useful change from D11/D14
+  — filler, formatting-only, test-only or Sprint-0-referential
+  changes do not count as delivery; the receipt pins the exact head
+  SHA with its independent review and green checks, and a merge
+  records and verifies the merge commit, the merged head and its
+  checks against the pin. Scope approval (open) and merge
   authority (merge) are checked separately and re-read at each
   effect; without merge authority the PR is held for the owner's
-  merge and recorded delivered-unmerged. The two classes stay apart
-  in every receipt and display, and `proved` is closed only on a
-  landed authorized-class effect. **Paid or real effects under this
+  merge and recorded delivered-unmerged, and merge authority without
+  scope approval opens nothing — the authorized class is unavailable
+  for opening, since merge consent is not permission to create work.
+  The two classes stay apart in every receipt and display, and
+  `proved` is closed only on meaningful delivered proof (design.md):
+  direction and planning exercised, and a useful PR reviewed and
+  green at its pinned head and merged with a verified receipt; a
+  delivered-unmerged PR closes `owner_held` (the owner's merge the
+  only step left) or `partial`, never `proved`, and claims no
+  verified merge. **Paid or real effects under this
   task require a separately recorded authorization for the run** —
   on any tenant, not only in task 11; consent and authority are read
   from the project's existing records at effect time, never inferred
   and never carried over from an earlier run. High risk: the first
   real crew effect inside Sprint 0.
 - [ ] **8. Sprint 1 trigger.** On Alpha closing `proved`, or
-  `owner_held` / `partial` with a recorded owner acceptance (or a
-  live preauthorization covering the close reasons), trigger Sprint 1
-  planning for the project, built from the pinned package revision
-  the close was recorded against. Close + trigger are one durable
-  step: an outbox row with a unique (generation, phase) key, retried
-  after a crash, firing exactly once. An unrelated owner hold does
-  not stop the trigger and still gates its own item. Medium risk:
-  touches the boundary between the startup gate and planning.
+  `owner_held` / `partial` with a recorded owner acceptance (for a
+  `partial` close only, a live preauthorization covering its
+  noncritical close reasons — never for an `owner_held` close),
+  trigger Sprint 1 planning for the project, built from the pinned
+  package revision the close was recorded against and taking that
+  revision's KPI targets (D11) as its basis. Close + trigger are one
+  durable step: an outbox row with a unique (tenant_id, project_id,
+  generation, phase) key — two generation-1 projects on one tenant
+  must never collide — retried after a crash, firing exactly once.
+  An unrelated owner hold does not stop the trigger and still gates
+  its own item. Medium risk: touches the boundary between the startup
+  gate and planning.
 - [ ] **9. Pause/resume surface.** Show Sprint 0 state (phase,
   scorecard, contests, disposition) where the owner already works,
   with pause and resume acting on the same operation. Pause drives
@@ -172,10 +196,22 @@ merge step stops the merge at the recheck; an unrelated owner hold
 at Alpha close does not stop the Sprint 1 trigger and still gates
 its own item; Alpha closing `blocked` triggers no planning; a crash
 between close and trigger yields exactly one Sprint 1 planning after
-restart; pause reaches the stopped state and resume reopens the same
-operation with every setting unchanged; an empty repo closes Beta
-`blocked` and reopens only on a `may_reopen()` trigger; a
-shipped-but-unactivated build leaves enrollment off and every
-project legacy; the migration report changes no record. Every
-fixture is shown failing on the parent before it passes on the PR
-where that is possible.
+restart; two projects on one tenant, both generation 1, each close
+and receive exactly one Sprint 1 trigger, neither consuming the
+other's; an acceptance transition naming a superseded package
+revision is refused and the superseded revision still reads; a
+project with merge authority but no scope approval opens no PR and
+the authorized class reads unavailable for opening; a test-only or
+formatting-only demonstration PR does not close `proved`, and a
+delivered-unmerged demonstration closes `owner_held`/`partial`,
+never `proved`, claiming no verified merge; a preauthorization
+offered against an `owner_held` close triggers no planning; pause
+reaches the stopped state and resume reopens the same operation with
+every setting unchanged; a known empty repo commits Beta `verified`
+with the `direction_readonly` successor, Alpha proceeds read-only
+and no bootstrap write occurs, while a repo whose grant is revoked
+commits `blocked` (grant) and reopens only on
+`grant_restored`/`operator_retry`; a shipped-but-unactivated build
+leaves enrollment off and every project legacy; the migration report
+changes no record. Every fixture is shown failing on the parent
+before it passes on the PR where that is possible.
