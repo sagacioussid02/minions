@@ -80,6 +80,12 @@ fence. The check:
   signed corrections and non-sandbox rows;
 - keeps no-run orthogonal.
 
+When the tenant has spend-bearing activity, such as runs or holds, but no
+cost rows, the route shows an explicit spend-data-missing state. It does this
+even when the outgoing zeros equal the empty grouped result, because that is
+#772's fail-loud case (with #780), not a genuinely inactive tenant. Only a
+tenant with no spend-bearing activity may show zeros.
+
 On a mismatch or a read failure, the affected cost surface shows a truthful
 unavailable state: no fabricated zero and no unverified stale figure.
 Unrelated features keep working. There are no secondary database writes and
@@ -103,13 +109,16 @@ watermark and the manifest revision.
 
 A read-only verifier (`minions cost verify`, dry-run by default) recomputes
 the vector and digest and reports one of:
-- `match`;
+- `match`: only when a comparable original snapshot is established, and the
+  observed rendered or captured spend and cap figures, the attached evidence
+  vector and digest, and the reconstructed ledger all agree per identity. A
+  correct vector beside permuted `sandbox_limits` is `mismatch`.
 - `mismatch`, naming the buckets that differ;
-- `stale`: an append since the serve is causally identified, and the rows
-  added are named;
+- `stale`: only for an append that is causally identified and not backdated,
+  with the added rows named. This is the one stale branch.
 - `unverifiable`: the exact historical set can't be rebuilt. This covers any
-  append that isn't causally identified, a backdated insert (even one that
-  changes the count), and a changed estimate, correction, row or budget
+  append that isn't causally identified, every backdated insert (whether or
+  not it changes the count), and a changed estimate, correction, row or budget
   manifest at an unchanged count.
 
 A `mismatch` needs an established comparable original snapshot. Without one,

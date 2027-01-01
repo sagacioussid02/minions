@@ -28,7 +28,7 @@ A comparison SHALL report match when captured bytes equal a trusted receipt, div
 
 ### Requirement: The route fences its figures against the ledger before serving
 
-Before serving any successful numeric spend or cap response, including all-zero, signed or negative figures, the route SHALL compare each outgoing identity's amount, count and cap (including no-project and other-project, shared names, signed corrections and non-sandbox rows, with no-run kept separate) against a separately grouped effective-ledger result from the same tenant, snapshot and as-of. On mismatch or read failure, the affected cost surface SHALL show unavailable, never a fabricated zero or an unverified stale figure, and unrelated features SHALL keep working. No secondary database write or admission change SHALL be made.
+Before serving any successful numeric spend or cap response, including all-zero, signed or negative figures, the route SHALL compare each outgoing identity's amount, count and cap (including no-project and other-project, shared names, signed corrections and non-sandbox rows, with no-run kept separate) against a separately grouped effective-ledger result from the same tenant, snapshot and as-of. When the tenant has spend-bearing activity (runs, holds or similar evidence) but no cost rows, the route SHALL show an explicit spend-data-missing state, even when the outgoing zeros equal the empty grouped result. On mismatch or read failure, the affected cost surface SHALL show unavailable, never a fabricated zero or an unverified stale figure, and unrelated features SHALL keep working. No secondary database write or admission change SHALL be made.
 
 #### Scenario: A correct vector with permuted figures
 - **WHEN** the response would carry a correct evidence vector but permuted or wrong sandbox figures at unchanged totals and counts
@@ -38,9 +38,13 @@ Before serving any successful numeric spend or cap response, including all-zero,
 - **WHEN** the response would carry all-zero project figures while the ledger's grouped buckets are non-zero
 - **THEN** the route serves unavailable for that surface
 
-#### Scenario: A legitimate empty ledger
-- **WHEN** the tenant's effective ledger is genuinely empty and the grouped result agrees
+#### Scenario: A genuinely inactive tenant
+- **WHEN** the tenant has no projects with runs, holds or other spend-bearing activity and its effective ledger is empty
 - **THEN** the route serves the zero figures
+
+#### Scenario: Activity with no cost rows
+- **WHEN** the tenant has runs, holds or other spend-bearing activity but its effective ledger has no cost rows, even if the outgoing figures are all zero and equal the empty grouped result
+- **THEN** the route serves an explicit spend-data-missing state, never zero figures
 
 #### Scenario: Another tenant's figures
 - **WHEN** the outgoing figures come from a different tenant's grouping
@@ -48,7 +52,7 @@ Before serving any successful numeric spend or cap response, including all-zero,
 
 ### Requirement: The response carries verifiable evidence
 
-The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match, mismatch (naming buckets), stale (a causally identified append) or unverifiable (the exact historical set cannot be rebuilt), and SHALL NOT report match or mismatch from a matching count and timestamp alone. Mismatch SHALL require an established comparable original snapshot, otherwise the result is unverifiable; an append not causally identified SHALL be unverifiable. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
+The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match only when a comparable original snapshot is established and the observed rendered or captured spend and cap figures, the attached evidence vector and digest, and the reconstructed ledger all agree per identity; mismatch (naming buckets); stale only for a causally identified, non-backdated append; or unverifiable otherwise, including any backdated insert, and SHALL NOT report match or mismatch from a matching count and timestamp alone. Mismatch SHALL require an established comparable original snapshot, otherwise the result is unverifiable; an append not causally identified SHALL be unverifiable. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
 
 #### Scenario: The captured swapped split
 - **WHEN** a body has correct totals, row count and provenance but the Dec 31 per-project split, and a comparable original snapshot is established
@@ -59,9 +63,13 @@ The response SHALL carry, from the same SQL snapshot as its figures, the canonic
 - **WHEN** two buckets' labels are swapped with totals unchanged
 - **THEN** the digest differs and the verifier reports mismatch
 
-#### Scenario: A concurrent ledger append
-- **WHEN** a row is added between the serve and the verify
-- **THEN** the verifier reports stale and rejects it, distinct from an integrity failure with the added rows, not mismatch
+#### Scenario: A causally identified append
+- **WHEN** a row with a causal identity later than the serve, and not backdated, is added between the serve and the verify
+- **THEN** the verifier reports stale with the added rows, not mismatch
+
+#### Scenario: An append that is not causally identified
+- **WHEN** a row is added between the serve and the verify and its causal order relative to the serve cannot be established
+- **THEN** the verifier reports unverifiable
 
 #### Scenario: A backdated append or a changed budget
 - **WHEN** a backdated row is inserted (whether or not the count changes), or a row or the budget manifest changes at an unchanged count
