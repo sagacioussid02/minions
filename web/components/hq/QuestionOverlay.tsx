@@ -16,6 +16,7 @@ import {
   requestParams,
   snoozeRefreshDelay,
   snoozeRefreshDue,
+  snoozeWatchActive,
   topToShow,
   type WaitingLoad,
   type WaitingQuestion,
@@ -143,6 +144,11 @@ export function QuestionOverlay() {
   // focus/timer checks apply it too. Each projection value restarts the
   // read at most once, so a snapshot that keeps reporting the same
   // expiry can't spin the overlay.
+  //
+  // And while any snooze is in force the same focus/timer checks restart
+  // the read outright (#833 r4, snoozeWatchActive): a deadline shortened
+  // after the last read can't be seen in the counts already held, so
+  // waiting for the projected moment would sleep through it.
   const snoozeRestartRef = useRef<string | null>(null);
   const refreshExpired = useCallback(() => {
     const now = Date.now();
@@ -157,6 +163,15 @@ export function QuestionOverlay() {
       snoozeRestartRef.current = counts?.nextSnooze ?? null;
       restart = true;
     }
+    // #833 r4: while any snooze is in force, re-read even when nothing
+    // held has expired. A deadline shortened after the last read is
+    // invisible in the counts already held — the projected wake moment
+    // still points at the old deadline — so focus and the 30s tick below
+    // restart the read for as long as the watch is active. Bounded by
+    // those two triggers, and each restart is a fresh generation, so a
+    // stale read's answer is dropped; a due server row then outranks any
+    // local put-away (effectiveHidden below).
+    if (!restart && snoozeWatchActive(counts, liveHidden(cur, now).length)) restart = true;
     if (restart) setState((cur2) => freshState(cur2));
   }, [storeHidden]);
   useEffect(() => {

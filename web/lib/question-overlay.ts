@@ -169,6 +169,21 @@ export function snoozeRefreshDelay(counts: QuestionsWaiting | null | undefined, 
   return Math.max(0, at - now);
 }
 
+/**
+ * Whether any snooze is in force — the server projects a wake moment, or
+ * this browser holds a put-away of its own (#833 r4). While one is, a
+ * deadline shortened AFTER the last read is invisible in the counts
+ * already held: the projected wake moment still points at the old
+ * deadline, which may be a day away, and nothing the overlay holds can
+ * reveal the change. So for as long as the watch is active the overlay
+ * re-reads on focus and on its bounded interval, not only when something
+ * it knows expires. Each re-read starts a fresh generation, so a stale
+ * read's answer is dropped and reads never pile up in parallel.
+ */
+export function snoozeWatchActive(counts: QuestionsWaiting | null | undefined, localHidden: number): boolean {
+  return localHidden > 0 || counts?.nextSnooze != null;
+}
+
 import { byPriority, type QuestionsWaiting, type WaitingKind, waitingSnapshot } from "./questions-waiting";
 
 type Sql = (strings: TemplateStringsArray, ...values: unknown[]) => Promise<unknown>;

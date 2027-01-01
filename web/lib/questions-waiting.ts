@@ -20,9 +20,10 @@
  * their own schedule (they do not read the snooze; that is a separate,
  * known follow-up). A row whose deadline has arrived is never hidden by a
  * snooze, however the snooze got there. The snapshot also projects the
- * earliest snooze expiry (`counts.nextSnooze`, either kind) so the
- * overlay knows when to re-read — a browser that never put anything away
- * itself has no local expiry to notice (#833 r3).
+ * earliest moment a snoozed row comes back (`counts.nextSnooze`, either
+ * kind: snooze expiry or deadline, whichever is sooner) so the overlay
+ * knows when to re-read — a browser that never put anything away itself
+ * has no local expiry to notice (#833 r3).
  *
  * Dot's #804 hold: a count and the list under it must be one read. The
  * snapshot below is ONE statement, so its counts and both kinds' pages come
@@ -48,9 +49,10 @@ export type QuestionsWaiting = {
   /** Waiting questions currently put away from the overlay only (snoozed);
    * they are still inside `total` — an overlay snooze is not a resolution. */
   snoozed?: number;
-  /** The earliest overlay snooze (either kind) still in force expires
-   * (ISO), or null when nothing is snoozed. The overlay re-reads at that
-   * moment: a browser holding no local put-away otherwise never learns a
+  /** The earliest moment a snoozed row (either kind) comes back (ISO):
+   * its snooze expiry or its deadline, whichever is sooner (#833 r4), or
+   * null when nothing is snoozed. The overlay re-reads at that moment: a
+   * browser holding no local put-away otherwise never learns a
    * server-only snooze ran out (#833 r3). */
   nextSnooze?: string | null;
 };
@@ -153,16 +155,28 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
       SELECT id::text AS id, project, status, created_at, payload,
              COALESCE(payload->>'kind', '') = 'merge_pr' AS is_merge,
              COALESCE((payload->>'decide_at')::timestamptz, 'infinity'::timestamptz) AS sort_k,
-             -- Overlay snooze (#833 r3): the stored value is parsed with
-             -- pg_input_is_valid BEFORE any cast (PostgreSQL 16+ — CI tests
-             -- on postgres:16 and PGlite is built on 17; nothing in the
-             -- repo targets an older server). The r2 shape regex let
+             -- Overlay snooze (#833 r4): the stored value must pass THREE
+             -- guards before any cast. (1) The strict absolute-ISO shape:
+             -- pg_input_is_valid alone also accepts special and relative
+             -- inputs ('infinity', 'tomorrow', 'now'), which are not a
+             -- persisted snooze — 'infinity' cast fine, then threw in
+             -- foldSnapshot and blanked the whole snapshot; 'tomorrow'
+             -- silently hid its row behind a moving deadline. (2)
+             -- pg_input_is_valid BEFORE the cast (PostgreSQL 16+ — CI
+             -- tests on postgres:16 and PGlite is built on 17; nothing in
+             -- the repo targets an older server): the shape alone let
              -- ISO-shaped but impossible values through (2027-02-30, a
-             -- +23:59 offset) and the cast then threw, taking the whole
-             -- snapshot — every waiting question — down with it. A value
-             -- that does not genuinely parse is NULL here: no snooze.
-             CASE WHEN pg_input_is_valid(payload->>'snoozed_until', 'timestamptz')
-                  THEN (payload->>'snoozed_until')::timestamptz END AS snoozed_at
+             -- +23:59 offset) and the cast then threw, taking every
+             -- waiting question down with it. (3) A finite check on the
+             -- parsed value, so no infinity can reach the projection even
+             -- if the first two guards ever loosen. A value that fails
+             -- any guard is NULL here: no snooze, never an exception.
+             CASE WHEN payload->>'snoozed_until' ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})$'
+                    AND pg_input_is_valid(payload->>'snoozed_until', 'timestamptz')
+                  THEN CASE WHEN (payload->>'snoozed_until')::timestamptz IN ('infinity'::timestamptz, '-infinity'::timestamptz)
+                            THEN NULL
+                            ELSE (payload->>'snoozed_until')::timestamptz END
+             END AS snoozed_at
       FROM questions
       WHERE tenant_id = ${tenantId}::uuid
         AND status IN ('open', 'escalated', 'asked')
@@ -205,10 +219,14 @@ export function waitingSnapshotQuery(db: Sql, tenantId: string, opts: SnapshotOp
         WHERE NOT is_merge AND payload->>'authority' = 'owner') AS next_drop,
       (SELECT count(*) FROM w WHERE is_merge)::int AS merge_requests,
       (SELECT count(*) FROM wc WHERE NOT is_merge AND overlay_snoozed)::int AS snoozed,
-      -- The earliest moment a snoozed row (either kind) comes back, so the
-      -- overlay can re-read then even in a browser that holds no local
-      -- put-away of its own (#833 r3).
-      (SELECT min(snoozed_at) FROM wc WHERE overlay_snoozed) AS next_snooze,
+      -- The earliest moment a snoozed row (either kind) comes back: its
+      -- snooze expiry OR its deadline, whichever is sooner (#833 r4) —
+      -- a deadline shortened under a snooze is when the row resurfaces,
+      -- not the raw snooze, which may be a day away. sort_k is
+      -- 'infinity' for no deadline, so LEAST keeps the snooze then. The
+      -- overlay re-reads at this moment even in a browser that holds no
+      -- local put-away of its own (#833 r3).
+      (SELECT min(LEAST(snoozed_at, sort_k)) FROM wc WHERE overlay_snoozed) AS next_snooze,
       (SELECT COALESCE(json_agg(json_build_object(
           'id', id, 'project', project, 'status', status, 'created_at', created_at,
           'payload', payload, 'cursor', cursor)
@@ -238,7 +256,15 @@ export function foldSnapshot(result: unknown): WaitingSnapshot {
   if (!r) {
     return { counts: NO_QUESTIONS, questions: page([], 0), merges: page([], 0) };
   }
-  const iso = (v: Date | string | null) => (v == null ? null : new Date(v).toISOString());
+  // #833 r4: a non-finite Date folds to null, never a throw — an
+  // 'infinity' that reached this fold in r3 raised RangeError and blanked
+  // the whole snapshot, unrelated questions included. The SQL guards
+  // keep such values out; this is the last line of defence.
+  const iso = (v: Date | string | null) => {
+    if (v == null) return null;
+    const d = new Date(v);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  };
   return {
     counts: {
       total: Number(r.total),
