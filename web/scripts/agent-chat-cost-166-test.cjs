@@ -9,6 +9,11 @@
 // answers a distinct 503 (spend unverifiable), never the known-cap 429,
 // and both reads share one admission instant so they can't straddle
 // UTC midnight into different days.
+// r3: the raw aggregate value is validated before conversion. The Neon
+// driver parses float8 (OID 701) with parseFloat and both admission
+// queries cast ::float8, so a real total is always a JS number; shapes
+// Number() would coerce to a finite 0 ('', whitespace, false, [], [0],
+// '0x0') are malformed adapter values and must throw, not admit.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -417,6 +422,91 @@ test("route: a failed spend read -> 503 unavailable with no spend figure (not th
 
 test("route: a genuinely empty ledger still admits (200, provider called once)", async (t) => {
   const db = await pgliteCostLog(t, []);
+  if (!db) return t.skip("PGlite not installed");
+  const calls = { respond: 0, createThread: 0, appendMessage: 0 };
+  const route = loadRoute({ runsQuery: pgliteTag(db), calls });
+  const res = await post(route);
+  assert.equal(res.status, 200);
+  assert.equal(calls.respond, 1);
+  assert.equal(calls.createThread, 1);
+  await db.close();
+});
+
+// ---------------------------------------------------------------------------
+// r3: malformed adapter shapes. Each shape, in each read, is one of Dot's
+// 12 probes: an actual POST through the real route + cost.ts + runs.ts
+// with only the SQL adapter stubbed. Refusal = 503, no spend figure, zero
+// provider calls / thread writes / message writes.
+// ---------------------------------------------------------------------------
+
+const MALFORMED_TOTALS = [
+  ["empty string", ""],
+  ["whitespace string", "   "],
+  ["boolean false", false],
+  ["empty array", []],
+  ["one-element array", [0]],
+  ["hex string", "0x0"],
+];
+
+// The two admission queries differ by the tenant predicate; the stub
+// answers per query text so one read can be malformed while the other
+// returns a genuine zero.
+function perReadQuery(malformedScope, total) {
+  return async (strings) =>
+    (strings.join(" ").includes("tenant_id") ? "tenant" : "global") === malformedScope
+      ? [{ total }]
+      : [{ total: 0 }];
+}
+
+test("r3 runs-level: malformed adapter shapes throw as malformed in both admission reads", async () => {
+  for (const [label, total] of MALFORMED_TOTALS) {
+    const runs = loadRuns(async () => [{ total }]);
+    await assert.rejects(
+      () => runs.agentChatSpendToday("tenant-a"),
+      /malformed/,
+      `tenant read must reject ${label}`,
+    );
+    await assert.rejects(
+      () => runs.agentChatSpendTodayAllTenants(),
+      /malformed/,
+      `global read must reject ${label}`,
+    );
+  }
+});
+
+test("route r3: malformed TENANT total -> 503 unavailable, zero provider calls/writes (6 probes)", async () => {
+  for (const [label, total] of MALFORMED_TOTALS) {
+    const calls = { respond: 0, createThread: 0, appendMessage: 0 };
+    const route = loadRoute({ runsQuery: perReadQuery("tenant", total), calls });
+    const res = await post(route);
+    assertUnavailable(res, calls);
+    assert.match(
+      res.body.error,
+      /today's spend could not be verified/,
+      `${label}: tenant-scope 503 expected`,
+    );
+  }
+});
+
+test("route r3: malformed GLOBAL total -> 503 unavailable, zero provider calls/writes (6 probes)", async () => {
+  for (const [label, total] of MALFORMED_TOTALS) {
+    const calls = { respond: 0, createThread: 0, appendMessage: 0 };
+    const route = loadRoute({ runsQuery: perReadQuery("global", total), calls });
+    const res = await post(route);
+    assertUnavailable(res, calls);
+    assert.match(
+      res.body.error,
+      /service-wide spend could not be verified/,
+      `${label}: global-scope 503 expected`,
+    );
+  }
+});
+
+test("route r3: finite signed corrections still admit at face value (real SQL)", async (t) => {
+  const db = await pgliteCostLog(t, [
+    ["tenant-a", "0.50", "agent_chat"],
+    ["tenant-a", "-0.25", "agent_chat"],
+  ]);
   if (!db) return t.skip("PGlite not installed");
   const calls = { respond: 0, createThread: 0, appendMessage: 0 };
   const route = loadRoute({ runsQuery: pgliteTag(db), calls });

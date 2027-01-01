@@ -714,17 +714,30 @@ export async function sandboxSpend(tid: string, asOf: Date | null = null): Promi
  * without any query error. A missing row or a nonfinite total throws —
  * the caller fails closed. A genuine SQL COALESCE zero and finite signed
  * corrections pass through at face value (#166).
+ *
+ * The raw value is validated BEFORE any conversion, against the driver
+ * contract: @neondatabase/serverless (lib/db.ts, default options, no
+ * custom type parsers) parses float8 (OID 701) with parseFloat, and both
+ * admission queries cast their aggregate ::float8 — so a real row's
+ * total is ALWAYS a JS number (NaN/±Infinity arrive as nonfinite
+ * numbers). Any other shape can only come from a broken adapter, and
+ * Number() would coerce several of them to a finite 0 ('' -> 0,
+ * false -> 0, [] -> 0, [0] -> 0, '0x0' -> 0) and silently admit a paid
+ * call on an unverified $0. Non-number shapes throw as malformed (#166 r3).
  */
 function admissionTotal(rows: Array<{ total: unknown }>, scope: string): number {
   const row = rows[0];
   if (!row || row.total === null || row.total === undefined) {
     throw new Error(`agent-chat ${scope} spend unavailable: no aggregate row`);
   }
-  const total = Number(row.total);
-  if (!Number.isFinite(total)) {
+  const raw = row.total;
+  if (typeof raw !== "number") {
+    throw new Error(`agent-chat ${scope} spend unavailable: malformed aggregate`);
+  }
+  if (!Number.isFinite(raw)) {
     throw new Error(`agent-chat ${scope} spend unavailable: nonfinite aggregate`);
   }
-  return total;
+  return raw;
 }
 
 /**
