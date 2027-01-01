@@ -12,29 +12,54 @@ they are except where a task says otherwise.
 - [ ] **0. Spec.** This change.
 - [ ] **1. Enrollment wiring.** Nothing sets `startup_mode=beta`
   today: add the one path that does, behind
-  `MINIONS_BETA_ENROLLMENT=on`, writing the project's mode and opening
-  its `StartupRecord` in one act, with the act recorded (who, when,
-  which tenant/project). No caller in this task; activation is
-  task 11. Medium risk: a wrongly enrolled project stops planning, so
-  the write is fail-closed and reversible to `legacy` by the same act.
-- [ ] **2. Discovery package model and assembly.** The pinned package
-  (project, generation, Beta operation, baseline version) rendered
+  `MINIONS_BETA_ENROLLMENT=on`. The act is one idempotent step: it
+  writes the project's mode, opens its `StartupRecord` and enqueues
+  the Beta operation together, with the act recorded (who, when,
+  which tenant/project); a retry after a crash returns the existing
+  record and enqueues nothing twice. No caller in this task;
+  activation is task 11. Medium risk: a wrongly enrolled project
+  stops planning, so the write is fail-closed. Reversal is **not**
+  the same act: unenrollment is a separate, drained, [OWNER] act
+  (design.md, "Migration"), never a flag flip.
+- [ ] **2. Discovery package model, publication and query.** The
+  package as published immutable revisions, materialized at publish
+  time and pinned to (tenant, project, repo, generation, repo head
+  SHA, package revision, Beta attempt id, publish time), assembled
   from existing stores: baseline facts (D3), charter link (D2, D11),
   dossier (D2), #753 intelligence facts where present (D3, D7), and
-  structured Beta receipts for the sections no store holds. Unknown
-  is a stored value with a reason, never an absent section. Low risk:
-  read-only over existing data.
-- [ ] **3. New collectors.** Project type (D1), deployment
-  environments from repo/CI evidence (D5), GitHub gating — branch
-  protection, required checks, review rules (D6) — and CI/CD shape
-  (D4), all through the tenant's grant, each writing a receipt that
-  names its method and the SHA or API read it rests on. A denied read
-  produces `unknown` plus a D9 permissions entry. Medium risk: new
-  API surface against the grant; no write calls to GitHub.
-- [ ] **4. Beta scorecard.** Beta's operation runs the collectors and
-  the assembly and publishes the scorecard (per section: verified +
-  method, or unknown + reason) as the evidence on its outcome, via
-  the existing transition table. The first baseline write for an
+  structured Beta receipts for the sections no store holds. Each
+  section stores its source revisions/digests as provenance. Unknown
+  is a stored value with a reason, never an absent section. The same
+  task adds the per-role query surface: bounded, section-scoped reads
+  of one pinned revision (tenant + project + revision named on every
+  query), each answer carrying the section's evidence timestamp and
+  unknown state. D2's owner confirmation is taken on the HQ console's
+  onboarding charter step — the screen that presents the charter for
+  the owner's consent; that is the exact surface a new tenant meets,
+  and this task wires the confirmation (and later revision
+  acceptances and preauthorizations) to that screen, nowhere else.
+  Low risk: read-only over existing data, plus the confirmation
+  wiring on an existing screen.
+- [ ] **3. New collectors.** Lifecycle class and application type
+  (D1), deployment environments from repo/CI evidence (D5), GitHub
+  gating — branch protection, required checks, review rules (D6) —
+  CI/CD shape and gaps (D4), healthcheck/infra/security gap evidence
+  (D7), maturity evidence for the six D12 dimensions from the
+  #720/#721 briefs and #753 facts, crew-fit inputs (D13), the
+  starter backlog from open issues and D7 gaps (D14), and AaaG
+  template matches with reason and limits (D15), all through the
+  tenant's grant, each writing a receipt that names its method and
+  the SHA or API read it rests on. A denied read produces `unknown`
+  plus a D9 permissions entry. Medium risk: new API surface against
+  the grant; no write calls to GitHub.
+- [ ] **4. Beta scorecard and findings.** Beta's operation runs the
+  collectors and the assembly and publishes the new package revision
+  plus the scorecard (per section: verified + method, or unknown +
+  reason; the six D12 maturity scores with evidence links, kept
+  visibly separate from the confidence rows; and the prioritized
+  findings list) as the evidence on its outcome, via the existing
+  transition table. A re-attempt publishes the next revision; it
+  never edits a published one. The first baseline write for an
   enrolled project stays Beta's, as today. Medium risk: changes what
   a Beta outcome must carry, for enrolled projects only.
 - [ ] **5. Workflow test (dry run).** The nonbillable end-to-end
@@ -43,29 +68,54 @@ they are except where a task says otherwise.
   fixture repo and an enrolled project. It bills nothing and opens
   nothing. Medium risk: a stub that leaks an effect is the failure
   mode; the harness asserts zero GitHub writes and zero spend.
+- [ ] **6a. Lifecycle mechanics adaptation.** The bounded changes
+  design.md names: (i) the Beta correction path — a fresh verification
+  attempt publishing a new package revision with a typed `supersedes`
+  link, gating reading the latest revision, committed outcomes never
+  reopened; (ii) the Alpha resumption transition — a typed transition
+  on the `StartupRecord` referencing the immutable close receipt,
+  used for acceptance/resumption of `owner_held` / `partial` /
+  `blocked` closes; (iii) `sprint_zero_draft` no longer authorized
+  under this model (pre-existing drafts untouched). Medium risk:
+  touches the startup store's edges; the commit-once rules themselves
+  are not weakened anywhere.
 - [ ] **6. Real Alpha consumer.** Replaces `fake_alpha` for enrolled
   projects (the fake stays for tests): consumes the handoff, re-reads
-  the package's evidence at the current head, writes contest receipts
-  for disagreements, and blocks `done` on a contested section until
-  a Beta re-attempt or a recorded owner acceptance. Medium risk:
-  Alpha reads only; it writes nothing outside startup records.
+  the package's evidence at the current head, writes contest entries
+  to the overlay keyed (generation, package revision, section) with
+  both evidences, and blocks `done` on a contested section until a
+  resolving Beta revision, a recorded owner acceptance, or a live
+  preauthorization covering a noncritical contest (critical-set
+  contests never lift by preauthorization). Medium risk: Alpha reads
+  only; it writes nothing outside startup records and the overlay.
 - [ ] **7. Alpha delivery demonstration.** The dry-run class wired to
   task 5, then the authorized class: one real low/medium-risk PR
-  through the existing gates, merged only where the project already
-  carries recorded merge consent, with the two classes kept apart in
-  every receipt and display. High risk: the first real crew effect
-  inside Sprint 0; consent is read from the project's existing
-  record, never inferred.
+  through the existing gates. Scope approval (open) and merge
+  authority (merge) are checked separately and re-read at each
+  effect; without merge authority the PR is held for the owner's
+  merge and recorded delivered-unmerged. The two classes stay apart
+  in every receipt and display, and `proved` is closed only on a
+  landed authorized-class effect. **Paid or real effects under this
+  task require a separately recorded authorization for the run** —
+  on any tenant, not only in task 11; consent and authority are read
+  from the project's existing records at effect time, never inferred
+  and never carried over from an earlier run. High risk: the first
+  real crew effect inside Sprint 0.
 - [ ] **8. Sprint 1 trigger.** On Alpha closing `proved`, or
-  `owner_held` / `partial` with a recorded owner acceptance, trigger
-  Sprint 1 planning for the project. An unrelated owner hold does not
-  stop the trigger and still gates its own item. Medium risk:
+  `owner_held` / `partial` with a recorded owner acceptance (or a
+  live preauthorization covering the close reasons), trigger Sprint 1
+  planning for the project, built from the pinned package revision
+  the close was recorded against. Close + trigger are one durable
+  step: an outbox row with a unique (generation, phase) key, retried
+  after a crash, firing exactly once. An unrelated owner hold does
+  not stop the trigger and still gates its own item. Medium risk:
   touches the boundary between the startup gate and planning.
 - [ ] **9. Pause/resume surface.** Show Sprint 0 state (phase,
   scorecard, contests, disposition) where the owner already works,
-  with pause and resume acting on the same operation. Resume writes
-  no settings. Low risk: display plus two actions on existing
-  machinery.
+  with pause and resume acting on the same operation. Pause drives
+  the operation to the real stopped state `reopen()` accepts —
+  anything less is not shown as paused. Resume writes no settings.
+  Low risk: display plus two actions on existing machinery.
 - [ ] **10. Migration report (dry run only).** For a named project,
   report what its Sprint 0 mapping would be (phase from its record,
   or "no Sprint 0 — legacy") and change nothing. Executing any
@@ -74,9 +124,16 @@ they are except where a task says otherwise.
 - [ ] **11. [OWNER] Live acceptance.** With Sidd's recorded approval,
   enroll the two test-tenant fixture projects (one greenfield, one
   mature) and run design.md "Acceptance" end to end, including the
-  planted-error contest and the unrelated-hold trigger test. No
-  production tenant and no other project is enrolled by this task.
-  High risk: the first live Sprint 0.
+  planted-error contest, the unrelated-hold trigger test, the
+  capability-only close, the delivered-unmerged demonstration, and
+  the two-restart dry run (one restart during Beta collection, one
+  between Alpha close and the planning trigger) asserting no
+  provider, GitHub or database mutations beyond the allowed local
+  test receipts and no duplicated record, revision, contest or plan.
+  This task is also the separately recorded authorization for task
+  7's real effects on the test tenant. No production tenant and no
+  other project is enrolled by this task. High risk: the first live
+  Sprint 0.
 
 ## Negative fixtures every implementation PR keeps green
 
@@ -85,16 +142,40 @@ project mints no sprint before `done`; repo replacement opens a new
 generation's Sprint 0 and never reuses the old package; a denied
 branch-protection read yields D6 `unknown` and a D9 entry, never a
 skipped section; a repo with no deploy evidence reads D5 `unknown`,
-never "no deployments"; an ambiguous project type reads `unknown`;
-Beta with a revoked grant reports `no_access` unknowns, never
-all-verified; Alpha given a planted wrong Beta fact contests the
-section and blocks `done`; a dry run opens no PR, merges nothing and
-bills nothing; an authorized demonstration on a project without
-recorded merge consent reports the class unavailable and simulates
-nothing; an unrelated owner hold at Alpha close does not stop the
-Sprint 1 trigger and still gates its own item; Alpha closing
-`blocked` triggers no planning; pause + resume reopens the same
-operation with every setting unchanged; a shipped-but-unactivated
-build leaves enrollment off and every project legacy; the migration
-report changes no record. Every fixture is shown failing on the
-parent before it passes on the PR where that is possible.
+never "no deployments"; a project with no hosting-account access
+reads D5 `unknown` with reason `no_hosting_access`; an ambiguous
+project type reads `unknown`; a maturity dimension that does not
+apply reads `n/a` and one that cannot be assessed reads `unknown`,
+neither recorded as 0; Beta with a revoked grant reports `no_access`
+unknowns, never all-verified; a charter edit after publication
+leaves revision 1 byte-identical, and a query pinned to revision 1
+returns revision 1 after revision 2, a charter edit and a knowledge
+refresh; two same-name projects on different tenants never return
+each other's sections; a committed Beta fact found wrong is
+corrected only by a superseding revision — the committed outcome is
+never reopened; an owner-held Alpha accepted later gains a typed
+transition while its close receipt still reads `owner_held`; an
+enrollment act retried after a crash returns the same record and
+enqueues Beta once; turning enrollment off mid-Beta leaves the
+project enrolled and resumable with its holds intact; Alpha given a
+planted wrong Beta fact contests the section and blocks `done`; a
+noncritical contest under a live preauthorization lifts after bounded
+retries, and a critical-set contest under the same preauthorization
+does not; an owner acceptance of an unknown section leaves the
+section `unknown` and the missing grant still missing; a dry run
+opens no PR, merges nothing and bills nothing, and a dry-run-only
+Alpha closes `partial`/`capability_only`, never `proved`; an
+authorized demonstration on a project with scope approval but no
+merge authority opens the PR, attempts no merge, and records
+delivered-unmerged; merge authority revoked between Beta and the
+merge step stops the merge at the recheck; an unrelated owner hold
+at Alpha close does not stop the Sprint 1 trigger and still gates
+its own item; Alpha closing `blocked` triggers no planning; a crash
+between close and trigger yields exactly one Sprint 1 planning after
+restart; pause reaches the stopped state and resume reopens the same
+operation with every setting unchanged; an empty repo closes Beta
+`blocked` and reopens only on a `may_reopen()` trigger; a
+shipped-but-unactivated build leaves enrollment off and every
+project legacy; the migration report changes no record. Every
+fixture is shown failing on the parent before it passes on the PR
+where that is possible.

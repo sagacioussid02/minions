@@ -42,38 +42,63 @@ deliverable is missing:
   For an enrolled project, no normal sprint is planned before the record
   reaches `done` — the gate already holds cadence actions; this change
   makes that rule normative and closes the enrollment gap (task 1).
-2. **The discovery package is the deliverable.** A versioned package,
-  pinned to (project, generation, Beta operation, baseline version), with
-  a section per discovery area (design.md D1–D11): project identity and
-  type (greenfield vs mature), owner knowledge, repo/stack inventory,
-  CI/CD, deployment environments, GitHub gating, built vs lacking,
-  crew capabilities, permissions required, the workflow test, and
-  suggestions with the future plan and the charter. Every section names
+  The shipped mechanics are commit-once, so the lifecycle gets a
+  bounded adaptation, not a rewrite (design.md, "Lifecycle mechanics
+  adaptation"): a committed Beta is corrected by a new package
+  revision, a closed Alpha resumes by a typed transition, and
+  `sprint_zero_draft` is disabled under this model.
+2. **The discovery package is the deliverable.** The package is
+  published as immutable, materialized revisions, each pinned to
+  (tenant, project, repo, generation, repo head SHA, package revision,
+  Beta attempt, publish time), with a section per discovery area
+  (design.md D1–D15): project identity, lifecycle class and
+  application type, owner knowledge, repo/stack inventory, CI/CD,
+  deployment environments, GitHub gating, built vs lacking, crew
+  capabilities, permissions required, the workflow test, suggestions
+  with the future plan and the charter, a maturity assessment, crew
+  fit, a starter backlog, and template matches. Every section names
   its source and its verification; what could not be verified is stated
-  as unknown, never filled in.
+  as unknown, never filled in. Crew roles query a pinned revision;
+  a decision always names the revision it was given against.
 3. **Beta gathers and scores.** Beta's phase work is redefined as
   producing the package plus a scorecard: per section, verified (with
-  the method), or unknown (with the reason). Sections Beta cannot source
-  from existing stores are new collectors (task 3); the rest assemble
-  from the baseline, the #753 intelligence facts, the charter and the
-  onboarding dossier.
+  the method), or unknown (with the reason) — and, separately, a
+  maturity score per dimension on a defined 0–4 rubric, plus a
+  prioritized findings list. Evidence confidence and maturity are
+  different judgments and neither substitutes for the other. Sections
+  Beta cannot source from existing stores are new collectors (task 3);
+  the rest assemble from the baseline, the #753 intelligence facts,
+  the charter and the onboarding dossier.
 4. **Alpha re-verifies and demonstrates.** A real Alpha consumer replaces
   the fake one for enrolled projects. Alpha re-reads the evidence itself
-  (a second pass, not a copy of Beta's receipts); a disagreement marks
-  that package section contested. Alpha then demonstrates delivery
-  through the existing gates, in two kept-apart classes: dry-run,
-  nonbillable capability checks, and — only where the project already
-  carries recorded merge consent — an authorized low/medium-risk PR and
-  merge. Alpha closes with the existing dispositions
-  (`proved` / `owner_held` / `partial` / `blocked`).
+  (a second pass, not a copy of Beta's receipts); a disagreement records
+  a contest in an overlay on that package revision — the package itself
+  is never edited. Alpha then demonstrates delivery through the existing
+  gates, in two kept-apart classes: dry-run, nonbillable capability
+  checks (capability only), and authorized real effects, where scope
+  approval to open a PR and merge authority to merge it are checked
+  separately and re-read at each effect — a project without merge
+  authority still gets its PR, held for the owner's merge. Alpha closes
+  with the existing dispositions
+  (`proved` / `owner_held` / `partial` / `blocked`); `proved` requires
+  a real authorized-class effect, so a dry-run-only close is `partial`
+  with reason `capability_only`. An owner may also record a scoped,
+  expiring preauthorization for autonomous direction: noncritical
+  unknowns then stop blocking after bounded retries, while material
+  conflicts, missing grants and prohibited work always block.
 5. **Sprint 1 planning is the exit.** When Alpha closes `proved`, or
-  `owner_held` / `partial` with the owner's recorded acceptance, Sprint 1
-  planning is triggered — even if an unrelated owner hold exists. A hold
-  gates the item it names, never the planning trigger.
-6. **Pause and resume are the same operation.** A paused Sprint 0 resumes
-  its existing operation as a new attempt (the claim/lease/outcome
-  machinery already supports this). Resuming changes no cap, grant,
-  consent or cadence.
+  `owner_held` / `partial` with the owner's recorded acceptance (or a
+  live preauthorization covering the close reasons), Sprint 1 planning
+  is triggered — even if an unrelated owner hold exists. A hold gates
+  the item it names, never the planning trigger. Close and trigger are
+  one durable step, so a crash can neither strand nor duplicate the
+  trigger.
+6. **Pause and resume are the same operation.** Pausing drives the
+  operation to the real stopped state `reopen()` accepts — merely not
+  running is not paused — and a paused Sprint 0 resumes its existing
+  operation as a new attempt (the claim/lease/outcome machinery
+  already supports this). Resuming changes no cap, grant, consent or
+  cadence.
 7. **Migration is by approval only.** Legacy projects are untouched and
   run exactly as before. State a project already has (an in-flight Beta,
   existing sprints) maps onto Sprint 0 by its recorded phase value only;
@@ -90,16 +115,25 @@ deliverable is missing:
 - The first live run is the acceptance run on the test tenant
   (task 11), after the recorded 3-way green flag on this spec and on
   each implementation PR.
-- Off is a true rollback: with enrollment off, every project is legacy
-  and plans exactly as before this change.
+- Off is **not** a rollback, and this proposal does not claim it is:
+  `enrollment_enabled()` gates new enrollment only, and an enrolled
+  project's state is its persisted `startup_mode`. With enrollment
+  off, no new project enrolls; already-enrolled projects stay
+  enrolled, held and resumable, with their outstanding orders and
+  approvals intact. Removing a project from Sprint 0 is a separate,
+  explicit unenrollment act — generation-fenced, drained, and
+  [OWNER]-approved (design.md, "Migration").
 
 ## Not in this change
 
 - #753's knowledge refresh internals and the #817 source inventory: this
   change consumes their facts as evidence; it does not change them.
-- #724's gate mechanics (`authorize`, `gate`, transitions): kept as they
-  are. Where #724's framing and this one differ, this change governs the
-  Sprint 0 contract and #724 governs the mechanics it already shipped.
+- #724's gate mechanics (`authorize`, `gate`, transitions): kept,
+  except the four bounded adaptations design.md names (correction by
+  revision, Alpha resumption by typed transition, `sprint_zero_draft`
+  disabled, enrollment/close durability). Where #724's framing and
+  this one differ, this change governs the Sprint 0 contract and #724
+  governs the mechanics it already shipped.
 - No new scheduler, no second database. The package is assembled from
   existing stores plus structured receipts on the Sprint 0 operation;
   a dedicated package table, if receipts prove too small, is a separate
@@ -114,9 +148,12 @@ deliverable is missing:
    with repo and CI evidence (workflow files, deploy configs) for now?
    Until answered, repo and CI evidence only, and the section says so.
 2. **Alpha's demonstration on a real repo.** Is one authorized
-   low-risk PR + merge under a project's existing merge consent the
-   right proof, or should the first live Alpha be dry-run only? Until
-   answered, dry-run only outside the test tenant.
+   low-risk PR under a project's existing scope approval (merged only
+   where it also carries merge authority) the right delivered proof
+   for `proved`, or should the first live Alpha be dry-run only —
+   accepting that its closes then land as `partial` /
+   `capability_only`? Until answered, dry-run only outside the test
+   tenant.
 
 ## Risk
 
