@@ -30,7 +30,9 @@ any widening of who may spend, or how much, is a separate approval.
   and fallback; the provider limit read from the registry's recorded
   operator setting per key). Recording a provider key's spend limit
   is an owner-approved policy act, recorded as such; an
-  unprovisioned key's bound stands UNCONFIGURED and fails closed.
+  unprovisioned key's bound stands UNCONFIGURED — failing closed
+  only once that bound is activated for enforcement, and evaluated
+  in shadow only (never refusing an admission) until then.
   Reconciled against `budget.evaluate()`
   and the web route; display-only figures recorded as display-only.
   Each bound is registered at the scope it has today — the global
@@ -88,7 +90,11 @@ any widening of who may spend, or how much, is a separate approval.
   cost row goes through the one writer with the hold and effect ids,
   and a failed write marks the hold `unknown`. Enforcement applies
   per bound, only to bounds task 5a shows as fenced for the chat
-  cohort. The #835 429/503 answers are unchanged. **[Sidd: the
+  cohort. Activating chat enforcement does not activate the provider
+  bound: while that bound is not yet activated, an UNCONFIGURED
+  provider key is evaluated in shadow only and never refuses a chat
+  admission — the fail-closed rule for an unconfigured key starts
+  only when the provider bound itself is activated. The #835 429/503 answers are unchanged. **[Sidd: the
   enforcement flip for the chat surface is yours to approve.]**
   Medium-high risk.
 - [ ] **7. Enforce for crew calls (A1).** `reserved()` and its
@@ -185,6 +191,12 @@ any widening of who may spend, or how much, is a separate approval.
   and settled figures unchanged from the deciding paths, and no
   double reservation; a bound the coverage map shows as shared with
   an unfenced writer stays unenforced;
+- an UNCONFIGURED provider bound that is not yet activated, under
+  web-first chat enforcement: the provider verdict is recorded in
+  shadow only and a chat reply passing every enforced bound is
+  admitted, never refused for the provider bound; the same key,
+  after the provider bound is activated, is refused naming the
+  provider bound as unconfigured;
 - spend under two different provider keys, and a fallback from one
   key to the other: each step counts against its own key's provider
   bound; an attempt whose key identity cannot be established is

@@ -134,7 +134,13 @@ gates and settings do not change. Shadow mode writes no holds and
 reserves nothing. Enforcement lands per bound, only over the writers
 the coverage map shows as fenced, drained or isolated, and each
 enforcement flip — like each cap-scope migration — is Sidd's to
-approve separately. Paid concurrency is **not** enabled by this
+approve separately. A bound that is not yet activated — including
+an UNCONFIGURED provider bound whose key has no recorded limit —
+is evaluated in shadow only and never refuses an admission; the
+fail-closed rule for an unconfigured key applies only once its
+provider bound is activated for enforcement, so web-first chat
+enforcement cannot refuse every chat reply over a provider bound
+nobody has switched on yet. Paid concurrency is **not** enabled by this
 change: #752's paid replies stay dark until the chat enforcement step
 is proven, and any widening of who may spend, or how much, is a
 separate approval.

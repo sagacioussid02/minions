@@ -69,17 +69,23 @@ entry SHALL name its exact scope identity — project/repo, tenant id
 or operator cohort, and for provider bounds the provider account/key
 identity of the primary and of each fallback, by a non-secret key id
 — plus the cap value, a registry version and the window rule. A cap
-that is null, missing or malformed SHALL refuse admission; a bound
+that is null, missing or malformed SHALL refuse admission once its
+bound is enforced (a not-yet-activated bound is shadow-only, per
+the shadow requirement below); a bound
 SHALL be unlimited only when the registry records it as explicitly
 unlimited. A figure that is only displayed SHALL be recorded as
 display-only and SHALL NOT be enforced. Recording a provider key's
 spend limit in the registry SHALL be an owner-approved policy act;
 until it is approved and recorded, that key's provider bound SHALL
-stand UNCONFIGURED and admissions under it SHALL fail closed.
+stand UNCONFIGURED. An UNCONFIGURED provider bound SHALL fail
+closed only once that bound is ACTIVATED for enforcement; while
+the bound is not yet activated, it SHALL be evaluated in shadow
+only and SHALL NOT refuse an admission.
 
-#### Scenario: A provider cap is not configured
-- **WHEN** admission is requested under a provider key identity that
-  has no recorded limit in the registry
+#### Scenario: A provider cap is not configured, and the bound is activated
+- **WHEN** the provider bound has been activated for enforcement and
+  admission is requested under a provider key identity that has no
+  recorded limit in the registry
 - **THEN** the admission is refused naming the provider bound as
   unconfigured; no limit is inferred from another key or surface
 
@@ -88,11 +94,12 @@ stand UNCONFIGURED and admissions under it SHALL fail closed.
   proposed for recording in the registry
 - **THEN** the limit takes effect only as an owner-approved policy
   act recorded in the registry; before that approval the bound stays
-  unconfigured and admissions under the key fail closed — the limit
-  is never treated as an already-existing cap
+  unconfigured — failing closed only if the bound is activated for
+  enforcement, and shadow-only until then — and the limit is never
+  treated as an already-existing cap
 
 #### Scenario: A cap value is malformed
-- **WHEN** a bound's recorded cap cannot be read as a number
+- **WHEN** an enforced bound's recorded cap cannot be read as a number
 - **THEN** admissions against that bound are refused, never admitted
   as though the bound were unlimited
 
@@ -490,7 +497,12 @@ drained, or is provably isolated behind its own separately
 authorized cap and key identity; a bound shared with an unfenced
 writer — including a scope on the JSON hold store or a path writing
 the ledger directly — SHALL stay unenforced, and no mixed-version
-path SHALL widen the headroom a bound appears to have. Each
+path SHALL widen the headroom a bound appears to have. A bound that
+is not yet activated for enforcement SHALL be evaluated in shadow
+only and SHALL NOT refuse an admission, whatever its state —
+including a provider bound that stands UNCONFIGURED because its key
+has no recorded limit; activating enforcement for one bound or
+surface SHALL NOT by itself activate another bound. Each
 activation, migration and cap-scope change SHALL be separately
 owner-approved, and #752's paid concurrency SHALL stay dark.
 
@@ -515,6 +527,19 @@ owner-approved, and #752's paid concurrency SHALL stay dark.
   web chat path, and web enforcement is activated for it
 - **THEN** chat admissions enforce the bound atomically, and bounds
   shared with the crew are untouched until the crew step
+
+#### Scenario: An unconfigured provider bound that is not yet activated never refuses a chat reply
+- **WHEN** web chat enforcement is active for the chat bounds, the
+  provider bound has NOT been activated for enforcement, and the
+  provider key a chat reply would spend under has no recorded limit
+  in the registry, so that bound stands UNCONFIGURED
+- **THEN** the provider bound is evaluated in shadow only — its
+  verdict is recorded in the shadow record — and the reply is
+  admitted or refused solely by the bounds that are enforced: a
+  reply passing every enforced bound is admitted, never refused
+  for the unconfigured provider bound. Only once the provider
+  bound itself is activated does an unconfigured key under it
+  fail closed
 
 ### Requirement: Windows are pinned at admission, and exposure carries over
 Each admission SHALL capture one instant, in UTC, and charge the

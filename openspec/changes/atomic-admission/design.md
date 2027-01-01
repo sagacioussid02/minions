@@ -42,7 +42,10 @@ or the operator cohort it scopes to; for provider bounds, the actual
 provider account/key identity for the primary **and** each fallback,
 identified by a non-secret key id (never the raw secret); the cap
 value and a registry version; and the window rule. A cap that is
-null, missing or malformed refuses admission (fail closed); a bound
+null, missing or malformed refuses admission (fail closed) once
+its bound is enforced — a not-yet-activated bound, the
+UNCONFIGURED provider bound included, is shadow-only until
+activation (see the Provider row and "Phasing"); a bound
 is unlimited only when the registry records it as explicitly
 unlimited — unlimited is never inferred from absence.
 
@@ -55,7 +58,7 @@ unlimited — unlimited is never inferred from absence.
 | Launch per-sprint share | launch per-sprint share/held figures read by `budget.evaluate()` | per sprint | the sprint's effective spend + its live holds, against its share of the launch total |
 | Operator | operator daily cap setting (launch `operator_cap`) | UTC day | effective spend of the operator's cohort + its live holds |
 | Global | `MINIONS_AGENT_CHAT_GLOBAL_DAILY_BUDGET_USD` (web) | UTC day | effective spend of every tenant's `surface = 'agent_chat'` rows — all tenants, all key identities, no key filter and no crew rows, exactly as `agentChatSpendTodayAllTenants()` sums them today — plus the live holds charged against this bound |
-| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id (provisioning that setting is an owner-approved policy act — see below). Until such a setting exists for a key, that key's provider bound is UNCONFIGURED and admissions under it fail closed | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
+| Provider | the bounds registry entry for that key identity: the provider account's configured spend limit for the key, recorded as an operator setting per key id (provisioning that setting is an owner-approved policy act — see below). Until such a setting exists for a key, that key's provider bound is UNCONFIGURED. Once that bound is ACTIVATED for enforcement, admissions under the unconfigured key fail closed; while the bound is not yet activated, it is evaluated in shadow only and never refuses an admission (see "Phasing") | provider window | effective spend of every tenant spending under that key identity, every surface, + all live holds under it |
 
 Two scope widenings were proposed by an earlier draft and are **not**
 corrections this change may make on its own: the global bound today
@@ -83,7 +86,9 @@ approved. And a provider limit does not exist until it is
 provisioned: recording a provider account's spend limit in the
 registry is itself an owner-approved policy act — setting a cap,
 not discovering one — and until that approval the key's bound stays
-UNCONFIGURED and admissions under it fail closed (A7).
+UNCONFIGURED. An UNCONFIGURED bound fails closed only once it is
+ACTIVATED for enforcement; before activation it is shadow-only and
+never refuses an admission (A7, "Phasing").
 
 Provider attribution follows the key actually spent under: a tenant's
 spend counts against a provider bound only when the call was made
@@ -448,7 +453,14 @@ change cannot race the admissions it governs. No cap **value**
 changes in this change. Recording a provider key's spend limit in
 the registry is an owner-approved policy act — a cap being set, not
 a fact being transcribed; until it is approved and recorded, that
-key's provider bound is UNCONFIGURED and fails closed.
+key's provider bound is UNCONFIGURED. Activation is what makes an
+UNCONFIGURED bound refuse: once the provider bound is activated
+for enforcement, admissions under an unconfigured key fail closed;
+while the bound is not yet activated, its verdict is computed and
+recorded in shadow only and it never refuses an admission that the
+enforced bounds admit — activating enforcement for other bounds
+(for example web-chat-first enforcement of the chat bounds) does
+not by itself activate the provider bound.
 
 ## Failure behavior
 
@@ -481,6 +493,19 @@ key's provider bound is UNCONFIGURED and fails closed.
   compared against what the old paths did; a disagreement is a defect
   in this design or in the old path, and is settled before
   enforcement.
+- **A not-yet-activated bound never refuses, even when it is
+  UNCONFIGURED.** Enforcement activates per bound, not per surface
+  or per change. A provider bound that has not been activated —
+  including one whose key has no recorded limit and so stands
+  UNCONFIGURED — is evaluated in shadow only: its verdict and bound
+  vector are recorded in the shadow record, and it never refuses an
+  admission decided by the bounds that are enforced. In particular,
+  web-chat-first enforcement does not activate the provider bound:
+  while that bound is unconfigured and not yet activated, a chat
+  admission that passes every enforced bound is admitted, not
+  refused for the provider bound. The fail-closed rule for an
+  unconfigured key applies only from the moment its provider bound
+  is activated for enforcement.
 - **Enforcement is per bound, and only over a fenced cohort.** A
   bound may be enforced only when every writer sharing it either
   admits through the one admission (with the dispatch fence), or is
