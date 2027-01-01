@@ -28,11 +28,19 @@ A comparison SHALL report match when captured bytes equal a trusted receipt, div
 
 ### Requirement: The route fences its figures against the ledger before serving
 
-Before serializing any positive figure, the route SHALL compare each outgoing identity's amount, count and cap (including no-project and other-project, shared names, signed corrections and non-sandbox rows, with no-run kept separate) against a separately grouped effective-ledger result from the same tenant, snapshot and as-of. On mismatch or read failure, the affected cost surface SHALL show unavailable, never a fabricated zero or an unverified stale figure, and unrelated features SHALL keep working. No secondary database write or admission change SHALL be made.
+Before serving any successful numeric spend or cap response, including all-zero, signed or negative figures, the route SHALL compare each outgoing identity's amount, count and cap (including no-project and other-project, shared names, signed corrections and non-sandbox rows, with no-run kept separate) against a separately grouped effective-ledger result from the same tenant, snapshot and as-of. On mismatch or read failure, the affected cost surface SHALL show unavailable, never a fabricated zero or an unverified stale figure, and unrelated features SHALL keep working. No secondary database write or admission change SHALL be made.
 
 #### Scenario: A correct vector with permuted figures
 - **WHEN** the response would carry a correct evidence vector but permuted or wrong sandbox figures at unchanged totals and counts
 - **THEN** the route serves unavailable for that surface, not the figures
+
+#### Scenario: A wrong all-zero response
+- **WHEN** the response would carry all-zero project figures while the ledger's grouped buckets are non-zero
+- **THEN** the route serves unavailable for that surface
+
+#### Scenario: A legitimate empty ledger
+- **WHEN** the tenant's effective ledger is genuinely empty and the grouped result agrees
+- **THEN** the route serves the zero figures
 
 #### Scenario: Another tenant's figures
 - **WHEN** the outgoing figures come from a different tenant's grouping
@@ -40,11 +48,12 @@ Before serializing any positive figure, the route SHALL compare each outgoing id
 
 ### Requirement: The response carries verifiable evidence
 
-The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match, mismatch (naming buckets), stale (a causally identified append) or unverifiable (the exact historical set cannot be rebuilt), and SHALL NOT report match or mismatch from a matching count and timestamp alone. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
+The response SHALL carry, from the same SQL snapshot as its figures, the canonical per-bucket vector keyed by identity (not position), explicit no-project and other-project buckets, raw and effective counts, and a versioned aggregate digest. The digest SHALL use canonical numeric encoding, sorted identity and tenant and period binding, with an immutable row watermark and manifest revision where available. A read-only verifier SHALL report match, mismatch (naming buckets), stale (a causally identified append) or unverifiable (the exact historical set cannot be rebuilt), and SHALL NOT report match or mismatch from a matching count and timestamp alone. Mismatch SHALL require an established comparable original snapshot, otherwise the result is unverifiable; an append not causally identified SHALL be unverifiable. On disagreement or read failure the surface SHALL show unavailable, never an invented zero.
 
 #### Scenario: The captured swapped split
-- **WHEN** a body has correct totals, row count and provenance but the Dec 31 per-project split
+- **WHEN** a body has correct totals, row count and provenance but the Dec 31 per-project split, and a comparable original snapshot is established
 - **THEN** the verifier reports mismatch and names hello, ts, go and no-project
+- **AND** without an established comparable snapshot it reports unverifiable
 
 #### Scenario: Same totals, labels permuted
 - **WHEN** two buckets' labels are swapped with totals unchanged
@@ -52,10 +61,10 @@ The response SHALL carry, from the same SQL snapshot as its figures, the canonic
 
 #### Scenario: A concurrent ledger append
 - **WHEN** a row is added between the serve and the verify
-- **THEN** the verifier reports stale with the added rows, not mismatch
+- **THEN** the verifier reports stale and rejects it, distinct from an integrity failure with the added rows, not mismatch
 
-#### Scenario: A backdated append or a changed budget at unchanged counts
-- **WHEN** a backdated row is inserted, or the budget manifest changes, without changing the row count
+#### Scenario: A backdated append or a changed budget
+- **WHEN** a backdated row is inserted (whether or not the count changes), or a row or the budget manifest changes at an unchanged count
 - **THEN** the verifier reports unverifiable, not match or mismatch
 
 #### Scenario: Signed corrections and superseded estimates
@@ -64,7 +73,7 @@ The response SHALL carry, from the same SQL snapshot as its figures, the canonic
 
 ### Requirement: Attestation and surface closure need Sidd's yes
 
-A body signature SHALL be detached over the digest of the exact canonical payload excluding the signature, with a versioned key id and algorithm checked against a trusted verifier key registry, binding tenant scope, request, deployment, commit, source time and response digest. An invalid signature under a known active key, post-sign mutation, wrong deployment or tenant, or replay SHALL be an integrity failure; a replayed old body SHALL be stale; an unknown key, missing key or legacy response SHALL be unverified, never proof of "not ours". No private signing key SHALL be in a browser, client or log, and the key and its rotation need Sidd's yes. Hosting and DNS settings changes SHALL be recommendations only until Sidd approves each.
+A body signature SHALL be detached over the digest of the exact canonical payload excluding the signature, with a versioned key id and algorithm checked against a trusted verifier key registry, binding tenant scope, request, deployment, commit, source time and response digest. A corrupted or invalid signature under a known active key, post-sign mutation, or wrong tenant or deployment identity SHALL be an integrity failure; an authentic older signed response presented for another request or outside freshness SHALL be stale and rejected; both SHALL refuse any current positive claim; an unknown key, missing key or legacy response SHALL be unverified, never proof of "not ours". No private signing key SHALL be in a browser, client or log, and the key and its rotation need Sidd's yes. Hosting and DNS settings changes SHALL be recommendations only until Sidd approves each.
 
 #### Scenario: A mutated signed body
 - **WHEN** a signed body is changed after signing, or its signature is invalid under a known active key
@@ -72,7 +81,7 @@ A body signature SHALL be detached over the digest of the exact canonical payloa
 
 #### Scenario: A replayed old body
 - **WHEN** a valid signed body from an earlier request is presented again
-- **THEN** the verifier reports stale
+- **THEN** the verifier reports stale and rejects it, distinct from an integrity failure
 
 #### Scenario: A legacy unsigned body
 - **WHEN** a body from before cutover carries no signature or an unknown key

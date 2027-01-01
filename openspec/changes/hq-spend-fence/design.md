@@ -69,9 +69,12 @@ migration number.
 ## F3. Serve-time fence and ledger-verifiable response
 
 **The serve-time fence (this is Sidd's invariant).** Before the route
-serializes any positive figure, it checks the outgoing `sandbox_limits` and
+serves any successful numeric spend or cap response, it checks the outgoing `sandbox_limits` and
 totals against a separately grouped effective-ledger result. Both come from
-the same tenant, the same snapshot and the same as-of. The check:
+the same tenant, the same snapshot and the same as-of. This covers every
+response, including ones that are all zeros, signed or negative, because a
+wrong $0 is the reported defect and a zero-only payload must not bypass the
+fence. The check:
 - compares each identity's amount, count and cap;
 - covers no-project and other-project buckets, duplicate or shared names,
   signed corrections and non-sandbox rows;
@@ -102,11 +105,15 @@ A read-only verifier (`minions cost verify`, dry-run by default) recomputes
 the vector and digest and reports one of:
 - `match`;
 - `mismatch`, naming the buckets that differ;
-- `stale`: an append since the serve is causally identifiable, and the rows
+- `stale`: an append since the serve is causally identified, and the rows
   added are named;
-- `unverifiable`: the exact historical set can't be rebuilt. This covers a
-  backdated insert, a changed estimate or correction, an updated row, or an
-  edited budget manifest at an unchanged count.
+- `unverifiable`: the exact historical set can't be rebuilt. This covers any
+  append that isn't causally identified, a backdated insert (even one that
+  changes the count), and a changed estimate, correction, row or budget
+  manifest at an unchanged count.
+
+A `mismatch` needs an established comparable original snapshot. Without one,
+even the captured swapped split is `unverifiable`.
 
 `source_at` and a row count are not a time machine. A matching count and
 timestamp never yield `match` or `mismatch` alone.
@@ -131,10 +138,12 @@ versioned key id and algorithm, and it binds:
 
 The verifier checks it against a trusted verifier-key registry:
 - **valid:** signed by a known active key, and fresh.
-- **integrity failure:** an invalid signature under a known active key, a
-  change after signing, the wrong deployment or tenant, or a replay.
-- **stale:** a replayed old signed body that doesn't match the current
-  request or freshness window.
+- **integrity failure:** a corrupted or invalid signature under a known active
+  key, a change after signing, or the wrong tenant or deployment identity.
+- **stale (rejected):** an authentic, validly signed older response presented
+  for a different request or outside the freshness window.
+
+Both refuse any current positive claim, and the two states never overlap.
 - **unverified:** an unknown key, no key available, or a legacy or
   uninstrumented response. This lasts until cutover, and it is never proof
   that the body is "not ours".
@@ -155,6 +164,12 @@ spec changes a setting.
 
 ## Order
 
-F0 gaps closed (Sidd), then F1, then F2, then F3, then F4 (after the secret
-yes), then F5 (after the settings yes). Each later build follows the usual
-triangle, and no cure is claimed until repeat live watches pass.
+- **F0:** the inventory is under way, and its external gaps stay listed as
+  open.
+- **F1, and separately approved bounded F2 and F3:** these can proceed while
+  the gaps are open, without claiming the domain is closed.
+- **F4:** only after Sidd's yes on the secret.
+- **F5:** only after Sidd's yes on the settings.
+
+Each later build follows the usual triangle, and no cure is claimed until
+repeat live watches pass.
