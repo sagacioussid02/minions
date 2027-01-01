@@ -30,7 +30,7 @@ At mint, the store SHALL write one snapshot (canonical tenant, project and repo,
 
 ### Requirement: One reader, and approval bound to what was shown
 
-Home, Decisions, Sprint, the executor and the lifecycle sweep SHALL render the proposal from the snapshot by decision id and revision. Approval SHALL be a compare-and-set on tenant, project, decision id, revision, snapshot digest and pending status on every approval path (the generic HQ route, the CLI and approval service, and any existing authorized auto-approval), refusing a missing or mismatched binding before enqueue. Execution SHALL verify the exact accepted snapshot and approval link, never a recomputed live plan, and SHALL never replay dispatched work. A legacy row with a missing or contradictory snapshot field SHALL NOT be rebuilt and executed; it gets a shadow comparison and, on disagreement, a new scoped ask.
+Home, Decisions, Sprint, the executor and the lifecycle sweep SHALL render the proposal from the snapshot by decision id and revision. Approval SHALL be a compare-and-set on tenant, project, decision id, revision, snapshot digest and pending status on every approval path (the generic HQ route, the CLI and approval service, and any existing authorized auto-approval), refusing a missing or mismatched binding before enqueue. Execution SHALL verify the exact accepted snapshot and approval link, never a recomputed live plan, and SHALL never replay dispatched work. This approval binding SHALL apply to sprint proposals only; the generic approve route SHALL keep serving dossier and other non-sprint controls unchanged. A legacy row with a missing or contradictory snapshot field SHALL NOT be rebuilt and executed. A consistent pending legacy row without an exact approval binding SHALL NOT be treated as approved by backfilling a digest: the owner approves a new versioned snapshot, or an existing independently authorized auto-policy creates its own typed binding. The fence SHALL run in shadow until every scoped producer, reader and approval path enforces it, old clients or workers SHALL NOT bypass it once enforced, and a rollback SHALL NOT reinterpret an old approval. A default-yes or initiative binding SHALL also bind that route's current independent authorization; a digest is not consent.
 
 #### Scenario: Three surfaces, one id
 - **WHEN** Home, Decisions and Sprint show the same pending decision
@@ -39,6 +39,18 @@ Home, Decisions, Sprint, the executor and the lifecycle sweep SHALL render the p
 #### Scenario: An empty-body approve
 - **WHEN** the generic HQ approve route receives no revision or digest
 - **THEN** it refuses before anything is enqueued
+
+#### Scenario: A consistent legacy row with no binding
+- **WHEN** a pending legacy row's copies agree but it has no exact approval binding
+- **THEN** no digest is backfilled onto the old card, and it executes only after the owner approves a new versioned snapshot or an existing authorized auto-policy binds it
+
+#### Scenario: A mixed old client
+- **WHEN** an old client or worker approves without a revision and digest after the fence is enforced
+- **THEN** the approval refuses before enqueue
+
+#### Scenario: A dossier control is unaffected
+- **WHEN** the generic approve route serves a dossier or other non-sprint control
+- **THEN** its behaviour is unchanged by this fence
 
 #### Scenario: A legacy row that disagrees
 - **WHEN** a pending legacy row's column and payload copies disagree
@@ -50,11 +62,19 @@ Home, Decisions, Sprint, the executor and the lifecycle sweep SHALL render the p
 
 ### Requirement: Supersession mints a new revision
 
-An explicit replan, including #827 supersession, SHALL atomically retire the old ask and mint a new decision id or revision, with one deterministic winner against a concurrent approval. The superseded ask SHALL stay auditable, and approvals of it SHALL refuse. Cadence, consent and authority SHALL be unchanged.
+An explicit replan, including #827 supersession, SHALL atomically retire the old ask and mint a new decision id or revision, or do neither on failure. If the approval CAS commits first, the accepted snapshot and work orders SHALL stay valid and an ordinary replan of that ask SHALL refuse unless a separately authorized cancellation or revision runs. If the supersession commits first, the old approval and any enqueue from it SHALL refuse. No proposal SHALL resurrect or silently withdraw approved work. The superseded ask SHALL stay auditable, and approvals of it SHALL refuse. Cadence, consent and authority SHALL be unchanged.
 
-#### Scenario: A replan during a pending approval
-- **WHEN** a replan runs while the owner has the old card open
-- **THEN** the replan produces a new revision or id, the old card's approval refuses, and the old snapshot is unchanged
+#### Scenario: Supersession commits first
+- **WHEN** a replan commits while the owner has the old card open
+- **THEN** the replan produces a new revision or id, the old card's approval refuses with nothing enqueued, and the old snapshot is unchanged
+
+#### Scenario: Approval commits first
+- **WHEN** the owner's approval CAS commits before a concurrent replan
+- **THEN** the approved snapshot and its work orders stay valid, and the replan of that ask refuses
+
+#### Scenario: Supersession transaction fails
+- **WHEN** the retire-and-mint transaction fails partway
+- **THEN** neither the retirement nor the new revision exists, and the old ask is unchanged
 
 #### Scenario: A stale save after supersession
 - **WHEN** a stale whole-record save of a superseded or approved ask runs

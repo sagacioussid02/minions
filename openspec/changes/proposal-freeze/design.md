@@ -88,14 +88,29 @@ At execution, the executor verifies the exact accepted snapshot and its
 approval link, not a recomputed live plan. Work already dispatched is never
 replayed.
 
-## R4b. Legacy rows
+R4 covers sprint proposals only. The generic approve route keeps serving
+dossier and other non-sprint controls exactly as today.
+
+For an existing default-yes or initiative route, the binding covers the exact
+snapshot plus that route's current, independent authorization and
+conditions. A digest is not consent, and it never bypasses live authority.
+
+## R4b. Legacy rows and mixed versions
 
 A legacy row with a missing or contradictory snapshot field is not proof of
 what the owner saw. It is never silently rebuilt and executed.
-- Consistent pending legacy rows go through a shadow comparison first.
+- Consistency is not retroactive authorization. A consistent pending legacy
+  row with no exact approval binding is not approved by backfilling a digest
+  onto the old card. Either the owner sees a new versioned snapshot and
+  approves that, or an existing, independently authorized auto-policy creates
+  its own typed binding.
 - On disagreement, the owner gets a new scoped ask.
-- Historical approved and executed rows stay immutable.
-- In-flight authorized tasks are not stranded.
+- Until every scoped producer, reader and approval path enforces the fence,
+  the fence runs in shadow only. An old client or worker cannot bypass it
+  once it is on.
+- A rollback never reinterprets an old approval.
+- Historical approved and executed rows stay immutable, and work already
+  dispatched under an authorized approval is not stranded or replayed.
 
 ## R5. Supersession stays legitimate
 
@@ -103,7 +118,17 @@ An explicit replan, including #827 supersession, atomically retires the old
 ask and mints a new decision id or revision, in one operation, preserving
 #827 and its scope. The race between a supersession and an approval has one
 deterministic winner. The old ask stays auditable, and an approval of the old
-revision refuses. Nothing here blocks planning on other projects, and cadence, consent
+revision refuses. Both race directions are defined:
+- **The approval CAS commits first:** the accepted snapshot and its work
+  orders stay valid. An ordinary replan or supersession of that ask refuses,
+  unless a separately authorized cancellation or revision procedure runs.
+- **The supersession commits first:** the old approval CAS, and any enqueue
+  from it, refuse.
+
+Retiring the old ask and minting the new one is atomic. On failure, neither
+happens. No new proposal resurrects or silently withdraws approved work.
+
+Nothing here blocks planning on other projects, and cadence, consent
 and authority are unchanged.
 
 ## Tests
