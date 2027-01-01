@@ -366,6 +366,10 @@ class PostgresDecisionStore:
         changes: dict[str, object],
         *,
         expect_tenant: str | None,
+        expect_status: DecisionStatus | None = None,
+        expect_project: str | None = None,
+        expect_extra: dict[str, object] | None = None,
+        expect_absent: tuple[str, ...] = (),
     ) -> Decision | None:
         """Merge ``changes`` into a record's extras in one guarded
         write (#534 r9).
@@ -378,7 +382,15 @@ class PostgresDecisionStore:
         caller's stale copy can never undo a concurrent owner answer
         or drop metadata another writer landed. Returns the patched
         record, or None — with nothing written — when the record is
-        missing or the tenant does not bind."""
+        missing or the tenant does not bind.
+
+        The caller's expectations (#534 r10) — current status,
+        project, exact values of named extras, absence of named
+        extras — are checked against the row as read under the same
+        ``FOR UPDATE`` lock, so the check and the write are one step
+        against any other writer: the dossier merge attempt's
+        pre-send claim refuses, inside its own write, a record an
+        owner answer has already taken terminal."""
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT payload, tenant_id, resolved_at FROM decisions WHERE id = %s FOR UPDATE",
@@ -389,6 +401,17 @@ class PostgresDecisionStore:
                 return None
             d = _decision_from_row(*row)
             if not tenant_matches(d.tenant_id, expect_tenant):
+                return None
+            if expect_status is not None and d.status is not expect_status:
+                return None
+            if expect_project is not None and d.project != expect_project:
+                return None
+            extra = dict(d.model_extra or {})
+            if expect_extra is not None and any(
+                extra.get(key) != value for key, value in expect_extra.items()
+            ):
+                return None
+            if any(extra.get(key) is not None for key in expect_absent):
                 return None
             cur.execute(
                 """

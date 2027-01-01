@@ -13,6 +13,7 @@ import pytest
 from minions.approval.store import DecisionStore
 from minions.dossiers.analysis import AnalysisDeps, run_dossier_analysis
 from minions.dossiers.pr import (
+    ATTEMPT_KEY,
     BLOCKED_KEY,
     BRANCH,
     CLOSED_KEY,
@@ -1188,16 +1189,20 @@ class _TimedOutSettleRefusingStore:
 
 def test_a_pending_hand_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
     """Regression (#534 r7, Dot HOLD point 1, the pending case): a
-    pending ask whose PR was merged by hand — the lifecycle transition
-    is refused, so the marker is written, and then the TIMED_OUT
-    settle itself is lost. The marker must carry the settlement it
-    owes (target TIMED_OUT, the hand-merge cause, the verified URL),
-    and the next pass must route the still-PENDING ask to the
-    reconciling pass, which finishes the draft, settles the ask with
-    the recorded cause, and only then clears the marker. In r6 a
-    PENDING ask never routed to reconciliation at all: the marker
-    stood while the pending branch re-derived the settle from a fresh
-    external read, and cleared only on a third pass."""
+    pending ask whose PR was merged externally — the lifecycle
+    transition is refused, so the marker is written, and then the
+    TIMED_OUT settle itself is lost. The marker must carry the
+    settlement it owes (target TIMED_OUT, the recorded cause, the
+    verified URL), and the next pass must route the still-PENDING
+    ask to the reconciling pass, which finishes the draft, settles
+    the ask with the recorded cause, and only then clears the
+    marker. In r6 a PENDING ask never routed to reconciliation at
+    all: the marker stood while the pending branch re-derived the
+    settle from a fresh external read, and cleared only on a third
+    pass. The recorded cause itself follows #534 r10: the merge was
+    observed, its origin unverified — r7 recorded "merged by hand"
+    here, an attribution the absence of a crew attempt cannot
+    support (Dot HOLD point 2, the inverse)."""
     w = World(tmp_path)
     draft, decision = w.open()
     w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
@@ -1213,7 +1218,7 @@ def test_a_pending_hand_merge_marker_survives_a_lost_settle_write(tmp_path: Path
     stored = w.decisions.get(decision.id)
     marker = stored.model_extra.get(RECONCILE_KEY) if stored and stored.model_extra else None
     assert marker and marker["target_status"] == "timed_out"
-    assert marker["reason"] == "the dossier PR was merged by hand"
+    assert marker["reason"] == "the dossier PR was merged; origin unverified"
     assert marker["origin_status"] == "pending"
     assert marker["pr_url"] == w.gh.prs[0].html_url
     got = _observed(w, draft)
@@ -1224,7 +1229,8 @@ def test_a_pending_hand_merge_marker_survives_a_lost_settle_write(tmp_path: Path
     assert w.gh.merged == []
     assert w.status(decision) == DecisionStatus.TIMED_OUT
     stored = w.decisions.get(decision.id)
-    assert stored is not None and stored.resolved_reason == "the dossier PR was merged by hand"
+    assert stored is not None
+    assert stored.resolved_reason == "the dossier PR was merged; origin unverified"
     assert not (stored.model_extra or {}).get(RECONCILE_KEY)
     assert _observed(w, draft).status is DossierStatus.MERGED
     assert w.sweep() == []
@@ -1927,3 +1933,224 @@ def test_a_waiting_dossier_ask_wakes_the_pr_review_sweep() -> None:
         NOW,
     )
     assert [j for j in store.all() if j.kind == JobKind.PR_REVIEW]
+
+
+# ---- the merge attempt is a claim; attribution stays honest (#534 r10) -------
+
+
+class _OwnerRejectsBeforeAttemptCommit:
+    """Delegates to the real decision store; the moment a pass tries
+    to commit its merge attempt, the owner's rejection lands first —
+    before the attempt write itself (#534 r10, Dot HOLD point 1)."""
+
+    def __init__(self, inner: DecisionStore, decision_id: Any) -> None:
+        self._inner = inner
+        self._decision_id = decision_id
+        self.fired = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def patch_extra(self, decision_id: Any, changes: dict[str, Any], **kw: Any) -> Any:
+        if not self.fired and changes.get(ATTEMPT_KEY):
+            self.fired = True
+            self._inner.update_status(
+                self._decision_id, DecisionStatus.REJECTED, reason="owner withdrew"
+            )
+        return self._inner.patch_extra(decision_id, changes, **kw)
+
+
+def test_an_owner_rejection_before_the_attempt_commit_stops_the_merge(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r10, Dot HOLD point 1): the r9 attempt fence
+    was a plain guarded patch — it checked the tenant and nothing
+    else, and its caller ignored the patched record it returned. An
+    owner rejection landing in the very write that commits the
+    attempt left the record REJECTED, and the pass merged anyway:
+    the fake GitHub recorded the merge of a withdrawn ask. The
+    pre-send claim is now a CAS in that same write: it lands only
+    while the stored record still stands APPROVED, still names this
+    project and linked draft, and carries no unconsumed attempt —
+    the loser refuses before any external effect. No lock is held
+    across the network call; the claim is the last write before it."""
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    racing = _OwnerRejectsBeforeAttemptCommit(w.decisions, decision.id)
+    (out,) = _sweep_at(w, NOW, decision_store=racing)
+    assert racing.fired
+    assert out.action == "waiting"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.REJECTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "owner withdrew"
+    assert not (stored.model_extra or {}).get(ATTEMPT_KEY)
+
+
+def test_a_second_claim_while_an_attempt_stands_refuses(tmp_path: Path) -> None:
+    """Regression (#534 r10, Dot HOLD point 1, the unconsumed-attempt
+    leg): an attempt already standing on the record — a previous
+    pass's claim whose outcome was never consumed — refuses a new
+    claim outright. In r9 the second pass simply overwrote the
+    attempt and merged, so two passes could each believe they held
+    the one claim on the same effect."""
+    w = World(tmp_path)
+    _, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    pr = w.gh.prs[0]
+    standing = {
+        "effect": "merge_attempt",
+        "state": "intent",
+        "pr_number": pr.number,
+        "pr_url": pr.html_url,
+        "head_sha": pr.head_sha,
+        "recorded_at": NOW.isoformat(),
+    }
+    assert (
+        w.decisions.patch_extra(decision.id, {ATTEMPT_KEY: standing}, expect_tenant=TENANT)
+        is not None
+    )
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert (stored.model_extra or {})[ATTEMPT_KEY] == standing
+
+
+class _CrashBeforeSendGitHub(FakeGitHub):
+    """The process dies after the attempt is recorded but before the
+    merge request is ever sent (#534 r10, Dot HOLD point 2)."""
+
+    def merge_pull_request(self, **_: Any) -> bool:
+        raise RuntimeError("simulated crash before the merge was sent")
+
+
+def test_a_crash_after_the_intent_leaves_an_external_merge_unattributed(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r10, Dot HOLD point 2): intent is not proof
+    of effect. The attempt is recorded, the process dies before the
+    merge request is sent (zero merge calls), an external actor
+    merges the PR — and in r9 the observing pass read the standing
+    intent and settled the ask EXECUTED / "merged": crew causality
+    inferred from an intent that never reached the wire. The
+    observed outcome and the attribution are now recorded
+    separately: the merge is a fact (the draft reconciles to
+    MERGED, the ask settles), and the attempt is preserved as
+    UNKNOWN origin — never upgraded to the crew's cause on intent
+    alone."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh = _CrashBeforeSendGitHub(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "blocked"  # the crash surfaces; nothing was sent
+    assert w.gh.merged == []
+    stored = w.decisions.get(decision.id)
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY) if stored else None
+    assert attempt and attempt.get("state") == "intent"
+    # An external actor merges the PR; the crew never sent anything.
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged; origin unverified"
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert attempt and attempt.get("state") == "unknown"
+    assert attempt.get("origin") == "unknown"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+class _MergeThen502GitHub(FakeGitHub):
+    """The merge lands, but the response is lost — the call raises a
+    502 as if the request had failed (#534 r10, Dot HOLD point 3)."""
+
+    def merge_pull_request(
+        self, *, number: int, commit_title: str | None = None, sha: str | None = None, **_: Any
+    ) -> bool:
+        self.merged.append((number, sha))
+        pr = self.get_pull_request(number)
+        pr.merged, pr.state = True, "closed"
+        raise GitHubError("response lost", status_code=502)
+
+
+def test_an_ambiguous_merge_response_is_never_called_a_hand_merge(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r10, Dot HOLD point 3): a 502 after the merge
+    actually landed is not proof of refusal. In r9 the handler
+    treated every GitHubError alike: it cleared the attempt, and the
+    next pass — finding a merged PR and no attempt — settled the
+    ask "merged by hand" over the crew's one real effect. An
+    ambiguous response (a 5xx, a transport loss) now keeps the
+    attempt, marked SENT, for read-only reconciliation: the next
+    pass credits the crew's sent effect to the crew, and the
+    uncertain effect is never resent."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh = _MergeThen502GitHub(prs=w.gh.prs, pr_files=w.gh.pr_files)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    attempt = (stored.model_extra or {}).get(ATTEMPT_KEY) if stored else None
+    assert attempt and attempt.get("state") == "sent"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert not (stored.model_extra or {}).get(ATTEMPT_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+def test_a_pending_external_merge_records_no_human_attribution(tmp_path: Path) -> None:
+    """Regression (#534 r10, Dot HOLD point 2, the inverse): a
+    pending ask whose PR was merged externally, with no crew attempt
+    anywhere in the story. Absence of intent is not evidence of a
+    human either — in r9 the sweep settled the ask TIMED_OUT with
+    "the dossier PR was merged by hand", an attribution it had no
+    evidence for. The outcome (merged) is recorded; the origin is
+    recorded as unverified."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    assert stored.resolved_reason == "the dossier PR was merged; origin unverified"
+    assert _observed(w, draft).status is DossierStatus.MERGED
+
+
+def test_an_approved_external_merge_without_an_attempt_is_unattributed(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r10, Dot HOLD point 2, the legacy case): an
+    approved ask, a merged PR, and no attempt on the record at all —
+    a record written before attempts existed, or one whose writes
+    were lost. In r9 the observing pass asserted "merged by hand"
+    from the absence alone. The merge is observed and settled; the
+    origin stays unverified."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "merged; origin unverified"
+    assert _observed(w, draft).status is DossierStatus.MERGED

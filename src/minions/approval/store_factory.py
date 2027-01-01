@@ -60,6 +60,10 @@ class DecisionStoreLike(Protocol):
         changes: dict[str, object],
         *,
         expect_tenant: str | None,
+        expect_status: DecisionStatus | None = None,
+        expect_project: str | None = None,
+        expect_extra: dict[str, object] | None = None,
+        expect_absent: tuple[str, ...] = (),
     ) -> Decision | None: ...
     def settle_guarded(
         self,

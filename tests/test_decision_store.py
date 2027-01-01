@@ -329,3 +329,76 @@ def test_settle_guarded_preserves_a_terminal_owner_answer(tmp_path):
         )
         is None
     )
+
+
+def test_patch_extra_expectations_make_a_conditional_claim(tmp_path):
+    """#534 r10: patch_extra can carry the caller's expectations of
+    the record it patches — the merge attempt's pre-send claim. The
+    write lands only while every expectation holds against the
+    record as read in the same locked step (status, project, bound
+    extras, absent keys); any mismatch is a quiet None with nothing
+    written, so a claim that loses its race — above all to a
+    terminal owner answer — refuses before any external effect."""
+    store = DecisionStore(tmp_path / "decisions.json")
+    d = _decision()
+    d.__pydantic_extra__ = {"bound_key": "draft-1"}
+    store.save(d)
+    store.update_status(d.id, DecisionStatus.APPROVED, reason="approved")
+    claim = {"dossier_merge_attempt": {"pr_number": 7, "state": "intent"}}
+    got = store.patch_extra(
+        d.id,
+        claim,
+        expect_tenant=None,
+        expect_status=DecisionStatus.APPROVED,
+        expect_project="Demo",
+        expect_extra={"bound_key": "draft-1"},
+        expect_absent=("dossier_merge_attempt",),
+    )
+    assert got is not None and got.status is DecisionStatus.APPROVED
+    assert (got.model_extra or {}).get("dossier_merge_attempt") == claim["dossier_merge_attempt"]
+    # A second claim while the attempt stands refuses, and writes nothing.
+    assert (
+        store.patch_extra(
+            d.id,
+            {"dossier_merge_attempt": {"pr_number": 8}},
+            expect_tenant=None,
+            expect_status=DecisionStatus.APPROVED,
+            expect_absent=("dossier_merge_attempt",),
+        )
+        is None
+    )
+    got = store.get(d.id)
+    assert got is not None
+    assert (got.model_extra or {}).get("dossier_merge_attempt") == claim["dossier_merge_attempt"]
+    # A terminal owner answer refuses the claim and is preserved exactly.
+    store.update_status(d.id, DecisionStatus.REJECTED, reason="owner withdrew")
+    assert (
+        store.patch_extra(
+            d.id,
+            {"other": 1},
+            expect_tenant=None,
+            expect_status=DecisionStatus.APPROVED,
+        )
+        is None
+    )
+    got = store.get(d.id)
+    assert got is not None and got.status is DecisionStatus.REJECTED
+    assert got.resolved_reason == "owner withdrew"
+    assert (got.model_extra or {}).get("other") is None
+    # A wrong project or a mismatched bound extra refuses too.
+    d2 = _decision()
+    d2.__pydantic_extra__ = {"bound_key": "draft-1"}
+    store.save(d2)
+    assert store.patch_extra(d2.id, {"x": 1}, expect_tenant=None, expect_project="Other") is None
+    assert (
+        store.patch_extra(
+            d2.id, {"x": 1}, expect_tenant=None, expect_extra={"bound_key": "draft-2"}
+        )
+        is None
+    )
+    assert (
+        store.patch_extra(
+            d2.id, {"x": 1}, expect_tenant=None, expect_extra={"bound_key": "draft-1"}
+        )
+        is not None
+    )

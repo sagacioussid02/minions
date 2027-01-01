@@ -245,6 +245,10 @@ class DecisionStore:
         changes: dict[str, object],
         *,
         expect_tenant: str | None,
+        expect_status: DecisionStatus | None = None,
+        expect_project: str | None = None,
+        expect_extra: dict[str, object] | None = None,
+        expect_absent: tuple[str, ...] = (),
     ) -> Decision | None:
         """Merge ``changes`` into a record's extras in one guarded
         write (#534 r9).
@@ -255,14 +259,40 @@ class DecisionStore:
         metadata another writer landed. The caller's tenant must bind
         exactly (a missing tenant matches only a missing tenant).
         Returns the patched record, or None — with nothing written —
-        when the record is missing or the tenant does not bind."""
+        when the record is missing or the tenant does not bind.
+
+        The write can also carry the caller's expectations of the
+        record it patches (#534 r10), checked against the record as
+        read in the same locked step: its current status
+        (``expect_status``), its project (``expect_project``), the
+        exact values of named extras (``expect_extra``), and the
+        absence of named extras (``expect_absent`` — a key cleared to
+        None counts as absent). Any mismatch is a quiet None with
+        nothing written. The dossier merge attempt's pre-send claim
+        is the caller: the claim lands only while the record still
+        stands APPROVED under its exact tenant/project/draft binding
+        with no unconsumed attempt standing, so a terminal owner
+        answer that lands before the claim — even inside the claim's
+        own write window — refuses the claim before any external
+        effect. A status read on an earlier snapshot could never
+        promise that; the check and the write are one step."""
         with self._locked():
             d = self.get(decision_id)
             if d is None:
                 return None
             if not tenant_matches(d.tenant_id, expect_tenant):
                 return None
+            if expect_status is not None and d.status is not expect_status:
+                return None
+            if expect_project is not None and d.project != expect_project:
+                return None
             extra = dict(d.__pydantic_extra__ or {})
+            if expect_extra is not None and any(
+                extra.get(key) != value for key, value in expect_extra.items()
+            ):
+                return None
+            if any(extra.get(key) is not None for key in expect_absent):
+                return None
             extra.update(changes)
             d.__pydantic_extra__ = extra
             self._save_unlocked(d)

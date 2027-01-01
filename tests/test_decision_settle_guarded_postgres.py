@@ -173,3 +173,53 @@ def test_the_guarded_writes_bind_the_tenant_exactly(store: object) -> None:
     got = s.get(d.id)  # type: ignore[attr-defined]
     assert got.status is DecisionStatus.PENDING
     assert (got.model_extra or {}).get("x") is None
+
+
+def test_patch_extra_expectations_make_a_conditional_claim(store: object) -> None:
+    """#534 r10: the pre-send claim as a CAS on real Postgres — the
+    expectations are checked against the row read FOR UPDATE in the
+    same transaction as the patch, so a claim that loses its race
+    to a terminal owner answer refuses with nothing written."""
+    s = store  # type: ignore[assignment]
+    d = _decision()
+    d.__pydantic_extra__ = {"bound_key": "draft-1"}
+    s.save(d)  # type: ignore[attr-defined]
+    s.update_status(d.id, DecisionStatus.APPROVED, reason="approved")  # type: ignore[attr-defined]
+    claim = {ATTEMPT_KEY: {"effect": "merge_attempt", "pr_number": 7, "state": "intent"}}
+    got = s.patch_extra(  # type: ignore[attr-defined]
+        d.id,
+        claim,
+        expect_tenant=T,
+        expect_status=DecisionStatus.APPROVED,
+        expect_project="demo",
+        expect_extra={"bound_key": "draft-1"},
+        expect_absent=(ATTEMPT_KEY,),
+    )
+    assert got is not None and got.status is DecisionStatus.APPROVED
+    # A second claim while the attempt stands refuses.
+    assert (
+        s.patch_extra(  # type: ignore[attr-defined]
+            d.id,
+            {ATTEMPT_KEY: {"pr_number": 8}},
+            expect_tenant=T,
+            expect_status=DecisionStatus.APPROVED,
+            expect_absent=(ATTEMPT_KEY,),
+        )
+        is None
+    )
+    # A terminal owner answer refuses the claim and is preserved.
+    s.update_status(d.id, DecisionStatus.REJECTED, reason="owner withdrew")  # type: ignore[attr-defined]
+    assert (
+        s.patch_extra(  # type: ignore[attr-defined]
+            d.id,
+            {"other": 1},
+            expect_tenant=T,
+            expect_status=DecisionStatus.APPROVED,
+        )
+        is None
+    )
+    got = s.get(d.id)  # type: ignore[attr-defined]
+    assert got.status is DecisionStatus.REJECTED
+    assert got.resolved_reason == "owner withdrew"
+    assert (got.model_extra or {}).get("other") is None
+    assert (got.model_extra or {}).get(ATTEMPT_KEY) == claim[ATTEMPT_KEY]

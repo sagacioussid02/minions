@@ -1558,6 +1558,107 @@ def _save_extra(store: Any, decision: Decision, **changes: Any) -> None:
     store.save(decision)
 
 
+#: The causes an observing pass may record for a merged dossier PR
+#: (#534 r10). The observed outcome — merged — is a fact of the
+#: GitHub read. The origin is a separate claim, and it is recorded
+#: only when the record carries evidence for it: the crew's cause
+#: when a standing attempt proves the crew's effect, and otherwise
+#: the unverified cause — never a human inferred from the absence
+#: of an attempt, never the crew inferred from a bare intent.
+MERGE_CAUSE_CREW = "merged"
+MERGE_CAUSE_UNKNOWN = "merged; origin unverified"
+MERGE_CAUSE_UNKNOWN_LONG = "the dossier PR was merged; origin unverified"
+
+
+def _attempt_attribution(decision: Decision, *, number: int, head_sha: str | None) -> str:
+    """What a standing merge attempt proves about a merge observed
+    after the fact (#534 r10).
+
+    The attempt is a small state machine, and only its later states
+    are evidence of an effect. ``confirmed`` — the merge call
+    returned success and that receipt was recorded on the attempt
+    before anything else was written — and ``sent`` — the call was
+    dispatched and its response lost, ambiguous, but the crew's
+    request is the one effect known to have been aimed at this
+    exact PR number, URL and head — credit the merge to the crew.
+    ``intent`` (claimed, possibly never sent: a crash between the
+    claim and the wire leaves exactly that record behind while an
+    external actor merges), a legacy attempt carrying no state, an
+    attempt for another PR or head, and no attempt at all prove
+    nothing about who merged: the origin stays unverified, and the
+    absence of an attempt is never evidence of a human.
+    """
+    from minions.dossiers.pr import ATTEMPT_KEY
+
+    attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+    ask_url = getattr(decision, "pr_url", None)
+    if (
+        isinstance(attempt, dict)
+        and attempt.get("pr_number") == number
+        and (not ask_url or attempt.get("pr_url") == ask_url)
+        and attempt.get("head_sha") == head_sha
+        and attempt.get("state") in ("sent", "confirmed")
+    ):
+        return MERGE_CAUSE_CREW
+    return MERGE_CAUSE_UNKNOWN
+
+
+def _patch_attempt_state(decision_store: Any, decision: Decision, state: str) -> None:
+    """Advance the standing attempt's state in place (#534 r10).
+
+    A guarded patch of the record as stored, like every write on
+    this path — never a save of this pass's stale copy. A failure is
+    logged, never swallowed: the caller degrades honestly (a lost
+    ``confirmed`` leaves the attempt at ``intent``, and a later
+    observation of the merge then records the origin unverified
+    rather than claim a receipt that exists nowhere durable)."""
+    from minions.dossiers.pr import ATTEMPT_KEY
+
+    attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+    if not isinstance(attempt, dict) or attempt.get("state") == state:
+        return
+    try:
+        decision_store.patch_extra(
+            decision.id,
+            {ATTEMPT_KEY: {**attempt, "state": state}},
+            expect_tenant=decision.tenant_id,
+        )
+    except Exception:  # noqa: BLE001 - logged; the attribution degrades, nothing breaks
+        logger.warning(
+            "dossier merge attempt for decision %s could not be marked %s",
+            decision.id,
+            state,
+            exc_info=True,
+        )
+
+
+def _mark_attempt_unknown(decision_store: Any, decision: Decision) -> None:
+    """Preserve a standing merge attempt as UNKNOWN origin (#534 r10).
+
+    The merge it aimed at has been observed and settled with the
+    origin unverified; the attempt stays on the record — state
+    ``unknown``, origin ``unknown`` — as the honest trace of the
+    crew's unproven intent, instead of being cleared as if consumed
+    or upgraded into a cause. Best-effort and never raising: the
+    settle that precedes it already recorded the unverified origin,
+    so a failed patch loses nothing but the annotation."""
+    from minions.dossiers.pr import ATTEMPT_KEY
+
+    attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
+    if not isinstance(attempt, dict) or attempt.get("state") == "unknown":
+        return
+    resolved = {
+        **attempt,
+        "state": "unknown",
+        "origin": "unknown",
+        "resolved_at": datetime.now(tz=UTC).isoformat(),
+    }
+    with suppress(Exception):
+        decision_store.patch_extra(
+            decision.id, {ATTEMPT_KEY: resolved}, expect_tenant=decision.tenant_id
+        )
+
+
 def _transition_draft_lifecycle(
     decision: Decision,
     state: str,
@@ -1762,19 +1863,20 @@ def merge_dossier_pr(
         # from another repo settles and merges nothing.
         return out("blocked", "the GitHub response did not match the asked-about pull request")
     if pr.merged:
-        # Causality is read from the record, never assumed from the
-        # observation alone (#534 r9): a fenced crew attempt tied to
-        # this exact PR number and head — persisted before the merge
-        # call itself, below — establishes the crew's merge. Without
-        # one the crew cannot have merged (it never merges without
-        # recording the attempt first), and the merge is the owner's.
-        attempt = _dossier_extra(decision).get(ATTEMPT_KEY)
-        crew_attempt = (
-            isinstance(attempt, dict)
-            and attempt.get("pr_number") == number
-            and attempt.get("head_sha") == head_sha
-        )
-        cause = "merged" if crew_attempt else "merged by hand"
+        # The observed outcome and the attribution are recorded
+        # separately (#534 r10). The merge is a fact of this read.
+        # Its origin is a claim the record must carry evidence for:
+        # a standing attempt in a state that proves the crew's
+        # effect — confirmed on the merge's own response, or sent
+        # with the response lost — credits the crew; a bare intent
+        # (claimed, possibly never sent) and no attempt at all both
+        # leave the origin unverified. In r9 any bound attempt
+        # settled the ask with the crew's cause and the absence of
+        # one asserted "merged by hand": causality inferred from an
+        # intent that may never have reached the wire, and a human
+        # inferred from missing evidence. Neither inference survives.
+        cause = _attempt_attribution(decision, number=number, head_sha=head_sha)
+        crew_attempt = cause == MERGE_CAUSE_CREW
         if not _terminal_evidence_recorded(
             decision,
             "merged",
@@ -1787,9 +1889,7 @@ def merge_dossier_pr(
             # strand the ask over an "open" record (#534 r3). Retryable.
             return out(
                 "waiting",
-                "the PR was merged, but that terminal observation is not recorded yet"
-                if crew_attempt
-                else "the PR was merged by hand, but that terminal observation is not recorded yet",
+                "the PR was merged, but that terminal observation is not recorded yet",
             )
         if not _transition_draft_lifecycle(
             decision,
@@ -1817,6 +1917,12 @@ def merge_dossier_pr(
                 reason=cause,
             )
         guarded_settle(DecisionStatus.EXECUTED, cause, clear_attempt=crew_attempt)
+        if not crew_attempt:
+            # The attempt (if any) is not consumed by an effect it
+            # cannot be credited with: it stays on the record as the
+            # unknown-origin trace of the crew's unproven intent
+            # (#534 r10).
+            _mark_attempt_unknown(decision_store, decision)
         return out("gone", "already merged")
     if pr.state != "open":
         if not _terminal_evidence_recorded(
@@ -1850,30 +1956,51 @@ def merge_dossier_pr(
         return out("waiting", "the autonomy kill switch is off (MINIONS_AUTONOMY=off)")
     if frozen:
         return out("waiting", "agent merges are frozen for this project")
-    # Fence the attempt BEFORE the possible external effect (#534 r9):
-    # a durable intent tied to the exact PR number and head this pass
-    # is about to merge. If the intent cannot be recorded, the merge
-    # is not attempted — the crew never merges unrecorded. The intent
-    # is what later establishes causality when the merge is observed:
-    # if every write after the effect is lost (the reconcile marker
-    # included), the observing pass reads the attempt and settles with
-    # the crew's cause instead of asserting a hand merge it has no
-    # evidence for. A refused or empty merge result clears the intent
-    # again — that attempt effected nothing.
+    # Claim the merge BEFORE the possible external effect (#534
+    # r10). The claim is a conditional write, not a note: it lands
+    # only while the stored record still stands APPROVED under the
+    # exact tenant, project and linked-draft binding this pass read,
+    # with no unconsumed attempt already standing — checked against
+    # the record in the same locked write that commits the claim.
+    # In r9 the fence was a plain guarded patch: it checked the
+    # tenant alone, its caller ignored the record it returned, and
+    # an owner rejection landing in the claim's own write window
+    # left the record REJECTED while the pass merged anyway. A claim
+    # that loses its race refuses here, before any external effect;
+    # no lock is held across the network call — the claim is the
+    # last write before it, and the merge call itself is pinned to
+    # the claimed head.
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+
+    draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
     attempt = {
         "effect": "merge_attempt",
+        "state": "intent",
         "pr_number": number,
         "pr_url": pr.html_url,
         "head_sha": head_sha,
         "recorded_at": (now or datetime.now(tz=UTC)).isoformat(),
     }
-    if (
-        decision_store.patch_extra(
-            decision.id, {ATTEMPT_KEY: attempt}, expect_tenant=decision.tenant_id
+    claimed = decision_store.patch_extra(
+        decision.id,
+        {ATTEMPT_KEY: attempt},
+        expect_tenant=decision.tenant_id,
+        expect_status=DecisionStatus.APPROVED,
+        expect_project=decision.project,
+        expect_extra={DRAFT_ID_KEY: draft_id} if draft_id else None,
+        expect_absent=(ATTEMPT_KEY,),
+    )
+    if claimed is None:
+        return out(
+            "waiting",
+            "the merge claim did not land on the approved ask as read; nothing was merged",
         )
-        is None
-    ):
-        return out("waiting", "the merge attempt could not be recorded; nothing was merged")
+    # This pass's copy now carries the claim it just committed, so
+    # the state transitions below patch the attempt as claimed.
+    decision.__pydantic_extra__ = {
+        **_dossier_extra(decision),
+        ATTEMPT_KEY: attempt,
+    }
     try:
         merged = github.merge_pull_request(
             number=number,
@@ -1881,7 +2008,29 @@ def merge_dossier_pr(
             sha=head_sha,
         )
     except GitHubError as e:
-        # Branch protection or a moved head: the owner merges by hand.
+        if e.status_code is None or e.status_code >= 500:
+            # Ambiguous (#534 r10): a 5xx or a lost response is not
+            # proof of refusal — the merge may have landed. The
+            # attempt is kept and marked SENT (the crew's request is
+            # known to have been dispatched at this exact PR and
+            # head) for read-only reconciliation: a later pass
+            # observes the PR and settles from the record. The
+            # uncertain effect is never resent — the claim CAS
+            # refuses a second claim while this attempt stands.
+            _patch_attempt_state(decision_store, decision, "sent")
+            reason = (
+                f"GitHub's answer to the merge was lost ({e}); "
+                "whether it merged is reconciled on a later pass"
+            )[:300]
+            if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
+                decision_store.patch_extra(
+                    decision.id, {BLOCKED_KEY: reason}, expect_tenant=decision.tenant_id
+                )
+            return out("waiting", reason)
+        # A definitive refusal — branch protection, a moved head, a
+        # conflict: the effect provably did not happen, so the
+        # attempt is cleared (it effected nothing) and the refusal is
+        # recorded once. The owner merges by hand.
         reason = f"GitHub refused the merge: {e}"[:300]
         changes: dict[str, Any] = {ATTEMPT_KEY: None}
         if _dossier_extra(decision).get(BLOCKED_KEY) != reason:
@@ -1893,6 +2042,14 @@ def merge_dossier_pr(
             decision.id, {ATTEMPT_KEY: None}, expect_tenant=decision.tenant_id
         )
         return out("blocked", "GitHub did not merge it")
+    # The merge call returned success: that response is the receipt,
+    # and it is recorded on the attempt BEFORE anything else is
+    # written (#534 r10). If the marker write below is the one that
+    # is lost, the observing pass still finds a CONFIRMED attempt and
+    # credits the crew. A crash in the narrow window before this
+    # patch degrades the attribution to unverified — honestly, since
+    # the receipt then exists nowhere durable.
+    _patch_attempt_state(decision_store, decision, "confirmed")
     # The merge is executed and irreversible: the effect is recorded on
     # the ask itself (EXECUTED below) and never replayed. The draft is
     # touched only through the identity-bound terminal CAS — the
@@ -1915,9 +2072,13 @@ def merge_dossier_pr(
     # clears only once the receipt, the lifecycle AND the settle are
     # all durable. The one window r8 left — the failure between the
     # external success and the marker write itself — is fenced by
-    # the attempt recorded before the effect (#534 r9): an observing
-    # pass reads it and settles with the crew's cause, never an
-    # asserted hand merge.
+    # the attempt claimed before the effect and confirmed on the
+    # merge's own response before the marker is attempted (#534
+    # r9/r10): an observing pass reads the confirmed attempt and
+    # settles with the crew's cause, never an asserted hand merge.
+    # An attempt that never got past intent — a crash before the
+    # send, a confirmation that was itself lost — settles the same
+    # observation with the origin unverified (#534 r10).
     #
     # The finish itself is one conditional store write (#534 r9).
     # When the receipt and the lifecycle are durable, the marked CAS
@@ -2412,7 +2573,7 @@ def _reconcile_merged_dossier(
 
     The merge itself already happened and is recorded on the ask
     (RECONCILE_KEY); it is never replayed. The ask's own status may be
-    EXECUTED (the crew-merge path), TIMED_OUT (a hand-merge settle),
+    EXECUTED (the crew-merge path), TIMED_OUT (an external-merge settle),
     or still PENDING/APPROVED (the settle write after the marker was
     lost). This pass re-reads the PR — read-only — and retries the
     terminal evidence and the conditional lifecycle transition, bound
@@ -2519,11 +2680,28 @@ def _reconcile_merged_dossier(
         decision.resolved_reason = done.resolved_reason
         return True
 
+    def finish_recovery() -> bool:
+        """Complete the recovery, keeping the attribution honest
+        (#534 r10).
+
+        The marked write above clears the attempt along with the
+        marker — right for a merge the record credits to the crew.
+        When the marker's recorded cause is the unverified one, the
+        attempt is the attribution record, not a spent claim: it is
+        restored, marked unknown, from this pass's own copy of it, so
+        the finished record keeps the observed outcome and the
+        unproven origin side by side."""
+        if not complete_recovery():
+            return False
+        if recorded_reason in (MERGE_CAUSE_UNKNOWN, MERGE_CAUSE_UNKNOWN_LONG):
+            _mark_attempt_unknown(decision_store, decision)
+        return True
+
     def superseded(reason: str) -> DossierSweepOutcome:
         # The draft is permanently not this merge's to touch; the
         # recorded merge stands on the ask alone, so the ask's own
         # recorded settle is all that remains to make durable.
-        if not complete_recovery():
+        if not finish_recovery():
             return out(
                 "waiting",
                 "the recorded merge changed under this pass; a later pass reconciles",
@@ -2601,7 +2779,7 @@ def _reconcile_merged_dossier(
             "waiting",
             "the merge's receipt is recorded, but the draft lifecycle is not reconciled yet",
         )
-    if not complete_recovery():
+    if not finish_recovery():
         return out(
             "waiting",
             "the recorded merge changed under this pass; a later pass reconciles",
@@ -2622,8 +2800,8 @@ def sweep_dossier_prs(
 ) -> list[DossierSweepOutcome]:
     """Every dossier ask, one pass: merge the approved, close the declined,
     re-ask where the head moved, and reconcile a recorded merge whose
-    terminal receipt did not land (#534 r5) — including a hand merge
-    whose lifecycle transition was refused, whose ask settled with the
+    terminal receipt did not land (#534 r5) — including an external
+    merge whose lifecycle transition was refused, whose ask settled with the
     marker standing (#534 r6), and a settle lost after the marker was
     written, which the reconciling pass finishes with the marker's
     recorded cause (#534 r7). One project's failure never stops
@@ -2645,8 +2823,9 @@ def sweep_dossier_prs(
         # A marked ask routes to the reconciling pass from any settled
         # or settling status (#534 r6): EXECUTED (the crew-merge path),
         # APPROVED (the settle write after the marker was lost), or
-        # TIMED_OUT (a hand-merge settle whose lifecycle was refused) —
-        # and from PENDING, when a hand merge's own settle was the
+        # TIMED_OUT (an external-merge settle whose lifecycle was
+        # refused) — and from PENDING, when an external merge's own
+        # settle was the
         # write that was lost (#534 r7).
         reconcile = d.status in (
             DecisionStatus.PENDING,
@@ -2734,7 +2913,7 @@ def sweep_dossier_prs(
                                 project=d.project,
                                 action="waiting",
                                 reason=(
-                                    "the dossier PR was merged by hand"
+                                    "the dossier PR was merged"
                                     if pr.merged
                                     else "the dossier PR was closed"
                                 )
@@ -2749,12 +2928,17 @@ def sweep_dossier_prs(
                         status=DossierStatus.MERGED,
                         pr_url=pr.html_url,
                     ):
-                        # The hand merge is a fact and its receipt
-                        # landed, but the lifecycle write was refused:
-                        # record the read-only reconciliation BEFORE
-                        # the settle, so a later pass finishes the
-                        # draft instead of stranding it PR_OPEN under a
-                        # timed-out ask (#534 r6).
+                        # The merge is a fact and its receipt landed,
+                        # but the lifecycle write was refused: record
+                        # the read-only reconciliation BEFORE the
+                        # settle, so a later pass finishes the draft
+                        # instead of stranding it PR_OPEN under a
+                        # timed-out ask (#534 r6). The recorded cause
+                        # is the honest one (#534 r10): the merge was
+                        # observed; its origin is unverified — this
+                        # path never held a crew claim on the effect,
+                        # and absence of one is not evidence of a
+                        # human.
                         _record_merge_reconcile(
                             decision_store,
                             d,
@@ -2763,7 +2947,7 @@ def sweep_dossier_prs(
                             head_sha=head_sha,
                             merged_at=now or datetime.now(tz=UTC),
                             target_status=DecisionStatus.TIMED_OUT,
-                            reason="the dossier PR was merged by hand",
+                            reason=MERGE_CAUSE_UNKNOWN_LONG,
                         )
                     # The settle is the guarded one (#534 r9): it
                     # lands only on a record still standing at
@@ -2771,13 +2955,13 @@ def sweep_dossier_prs(
                     # this pass's own reads — above all during the
                     # lifecycle transition — is preserved exactly as
                     # stored instead of being overwritten by the
-                    # hand-merge timeout.
+                    # external-merge timeout.
                     done = decision_store.settle_guarded(
                         d.id,
                         expect_tenant=d.tenant_id,
                         origin_status=DecisionStatus.PENDING,
                         target_status=DecisionStatus.TIMED_OUT,
-                        reason="the dossier PR was merged by hand"
+                        reason=MERGE_CAUSE_UNKNOWN_LONG
                         if pr.merged
                         else "the dossier PR was closed",
                     )
