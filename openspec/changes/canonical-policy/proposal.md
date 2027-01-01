@@ -27,7 +27,13 @@ is a bug that looks like a decision.
 - One decision table per decision domain, kept as data in the repo.
   The table is the rule. A generator produces exactly one Python
   module and one TypeScript module from it; both are pure functions:
-  facts in, verdict plus machine-readable reasons out.
+  facts in, the domain's typed verdict plus machine-readable reasons
+  out. Typed means the source semantics survive transcription:
+  domain 1's verdict is `gates.py`'s own shape — an outcome of
+  `would_merge`, `merge` or `left_for_owner`, the per-gate passed /
+  deferred results, and the effective risk — not a flattened
+  allow/refuse. A `would_merge` is an observational outcome from
+  shadow mode; it is never an executable allow.
 - Three domains in v1, in this order: (1) merge/notifier gate
   decisions, encoding the eleven gates and gate 11's route state from
   the merged #834 spec; (2) cost-cap bounds verdicts, consuming the
@@ -39,12 +45,25 @@ is a bug that looks like a decision.
 - The hard rule: once a domain is flipped, an effect in that domain —
   a merge dispatch, a gate pass that releases work, a paid admission —
   happens only on a verdict from the current table version, presented
-  by the effect site itself.
+  by the effect site itself. A verdict is evidence, not a capability:
+  it is bound to one effect identity (tenant, project, repo, PR, head,
+  task, decision, question, revision, as the domain uses them), and
+  the effect site re-checks the current facts — consent epoch, grant
+  expiry, head, budget — at the moment of the effect, inside that
+  effect's own conditional claim, and refuses a stale, foreign or
+  expired verdict even when its table version is current.
 - Each domain migrates shadow-first, mirroring B2: the policy verdict
   is computed and recorded in a separate shadow record next to the
   existing path's decision, disagreements are logged with both
   verdicts, and enforcement flips per domain only on Sidd's yes, with
-  the old hand-written path deleted in the same change.
+  the old hand-written path deleted in the same change. A flip is
+  fenced against mixed fleets: every effect and read site in the
+  domain (direct dispatch paths included) is inventoried, and old
+  executables are drained or refuse effects fail-closed rather than
+  keep enforcing the old policy. Table versions only move forward:
+  a rollback is a new, higher version whose rows restore the earlier
+  rules — an old version is never reinstated, so a delayed verdict
+  stamped with it stays stale forever.
 
 ## Impact
 

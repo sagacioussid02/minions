@@ -6,9 +6,19 @@ Read against main `777e91f3` and the merged/open specs this design
 builds on:
 
 - `src/minions/autonomy/gates.py` — the eleven merge gates as one pure
-  Python function, `evaluate(GateInputs) -> Verdict`, each gate a name,
-  a pass/fail/deferred flag and a detail string. "A gate that cannot
-  be read fails." Gate 11 is the notifier gate.
+  Python function, `evaluate(GateInputs) -> Verdict`. A `Gate` is a
+  name, a `passed` flag, a detail string and a `deferred` flag: a
+  deferred gate (its data does not exist yet) does not block a shadow
+  "would merge", but blocks a real merge. The `Verdict` carries an
+  outcome — `would_merge`, `merge` or `left_for_owner` — the
+  `effective_risk`, and every gate's result. Inputs include the
+  autonomy mode (`shadow` / `on` / `off`), the head SHA beside the
+  reviewed head SHA, a human's unanswered changes-requested flag, and
+  `notify_failed`. "A gate that cannot be read fails." Gate 11 is the
+  notifier gate. The risk floor, protected-path and secret-scan logic
+  the gates call lives in pure helpers in
+  `src/minions/autonomy/risk.py` (`risk_floor`, `max_risk`,
+  `protected_hits`, `scan_secrets`, `only_tests_or_docs`).
 - `web/lib/autonomy.ts` and the HQ readers — the web runtime's own
   consent and gate-11 logic, written separately from the Python.
   The #834 spec (P8) already had to order every gate-11 reader onto
@@ -67,13 +77,20 @@ Each domain is one declarative data file in the repo
 - the fact schema: every fact the domain's verdict may read, with its
   type and whether it is required;
 - the rows, in order. Each row has an id, a condition over the facts,
-  the verdict it yields (`allow` or `refuse` for gate domains; the
-  named effect or `no_effect` for the answer domain) and one or more
-  reason codes.
+  the verdict it yields and one or more reason codes. A row's verdict
+  is in the domain's typed outcome set, never a generic allow/refuse:
+  domain 1 yields `gates.py`'s outcomes (`would_merge`, `merge`,
+  `left_for_owner`) with the per-gate results and effective risk the
+  source verdict carries; domain 2 yields pass or the named failed
+  bound; domain 3 yields the named effect or `no_effect`. Flattening
+  a domain's outcomes to a boolean is a transcription bug, and the
+  corpus (D4) pins the full typed verdict, not just its sign.
 
 Rows are evaluated in order; the first row whose condition fully
 matches decides. The last row is the domain's explicit default, and
-for every v1 domain the default refuses (`allow` is never a default).
+for every v1 domain the default yields the domain's non-effect
+outcome (`left_for_owner`, a named-bound refusal, `no_effect`) — an
+effect is never a default.
 The generator proves totality at build time: any fact combination no
 row covers is a build error unless the explicit default row covers
 it, and the default row must be present — a table that can fall
@@ -90,6 +107,27 @@ predicates are the exception: a table that routes most of its rows
 through them has failed at being a table, and the spec review should
 say so.
 
+Two validations run at generation time, so neither can drift in
+silently. First, row overlap: because the first full match decides,
+two rows whose conditions can both match are an intentional ordering
+only if the table declares them so; an undeclared overlap is a build
+error. Second, predicates are versioned: a row naming a predicate at
+a version the registry does not carry fails generation — an unknown
+predicate version never falls back to a nearby one.
+
+Some facts are themselves computed by pure helpers today — the risk
+floor, protected-path hits and secret scan in `autonomy/risk.py` are
+the domain 1 examples. The table does not re-implement them as hidden
+row logic, and a caller does not get to assert their outputs
+unlabelled. Each such computation is one of two things: a registered
+predicate, implemented once per runtime from the helper's own spec
+and pinned to the exact diff/head it runs over; or a precomputed fact
+whose value travels with its provenance — the helper's identity and
+version and the exact head it was computed over — validated against
+the fact schema like any other fact. A precomputed fact whose
+provenance names a different head than the facts it sits beside is
+malformed, and refuses as such (D3).
+
 ### D2. Two generated modules, one generator
 
 One generator reads a table and emits:
@@ -97,10 +135,14 @@ One generator reads a table and emits:
 - `src/minions/policy/<domain>.py`
 - `web/lib/policy/<domain>.ts`
 
-Both expose the same shape: `decide(facts)` returning
-`{ verdict, reasons, table_version }`, where `reasons` is a list of
-stable machine-readable codes, each with a fixed human line in the
-table. Generated files carry a header with the table version and the
+Both expose the same shape: `decide(facts)` returning the domain's
+typed verdict object — the outcome, the per-gate results and
+effective risk where the domain has them, `reasons`, `table_version`
+and the table's content hash. `reasons` is a list of stable
+machine-readable codes in a fixed order (the order the deciding rows
+and gates produced them), each with a fixed human line in the table;
+the order is part of the verdict, and the corpus compares it exactly.
+Generated files carry a header with the table version and the
 table's content hash, and are never hand-edited: CI regenerates from
 the table and fails on any diff. A fix to a generated module is a fix
 to the table or the generator, never to the output.
@@ -124,19 +166,50 @@ A generated module:
   receipt can record why it was permitted, not only why others were
   stopped.
 
+Facts cross the module boundary in one canonical typed form, defined
+by the domain's fact schema, because the two runtimes' native types
+do not agree by accident:
+
+- numbers are finite: NaN and ±Infinity are malformed facts, never
+  values a row may compare, and integers beyond the schema's declared
+  precision are malformed rather than silently rounded in one
+  runtime;
+- timestamps are instants: a timestamp fact carries its zone or is
+  normalized to UTC by the caller before it is passed, and the table
+  compares instants, never wall-clock strings;
+- enums are closed: a value outside the schema's named set is
+  malformed, not a new case a row may miss;
+- "not read" and "read as none" are different facts. A fact the
+  caller could not read is absent (or carries the schema's explicit
+  unread marker, where the source semantics distinguish it — gate
+  inputs use it for deferred), and yields the source's unread
+  semantics; a null is a value only where the schema declares one,
+  and means what the schema says it means. Conflating the two is a
+  malformed fact set.
+
 ### D4. Parity is one corpus, run by both suites
 
 Each domain has one fixture corpus (`policy/fixtures/<domain>.json`):
-fact sets with the expected verdict and expected reason codes. The
-Python suite and the web suite both run the same corpus against their
-generated module; a case where the two runtimes disagree fails both
-suites. The corpus covers every scenario in this change's spec, every
-scenario of the source specs the domain transcribes (#834's notifier
-and answer scenarios for domains 1 and 3, B2's bound scenarios for
-domain 2), and the Dec 31 ruling cases. Adding a row without adding
-its corpus cases is an incomplete change; the generator's totality
-check plus the corpus are the whole defence against the two modules
-drifting, and they are mechanical, not reviewer vigilance.
+fact sets with the expected full typed verdict — outcome, per-gate
+results, effective risk, and the complete reason list in its stable
+order. The Python suite and the web suite both run the same corpus
+against their generated module, and parity is judged by one aggregate
+parity gate over both suites' corpus results: if either suite
+mismatches the corpus on any case, the change fails — one suite
+passing is not parity, and two suites independently comparing only
+their own outputs never constitutes the check. The corpus covers
+every scenario in this change's spec, every scenario of the source
+specs the domain transcribes (#834's notifier and answer scenarios
+for domains 1 and 3, B2's bound scenarios for domain 2), and the
+Dec 31 ruling cases. It also carries adversarial cases written to
+break naive implementations: overlapping rows decided only by
+declared order, a predicate named at an unknown version, a domain 2
+fact set carrying a subset of the applicable bound vector, numeric
+precision edges, and an unread fact beside a null one. Adding a row
+without adding its corpus cases is an incomplete change; the
+generator's totality check plus the corpus are the whole defence
+against the two modules drifting, and they are mechanical, not
+reviewer vigilance.
 
 Parity proves the two modules agree. It cannot prove the table is
 right — a wrong row generates identically wrong code twice. Tables
@@ -148,14 +221,48 @@ are therefore reviewed with the same care as a spec, through the
 **Domain 1 — merge/notifier gates.** Facts are the `GateInputs` shape
 the Python already uses, extended with gate 11's route facts from
 #834: the route state (UNPROVEN, PROVEN, DEGRADED, UNKNOWN) at the
-current config generation, the observation label
-(`provider_accepted`, `owner_confirmed`), consent state and
-generation, and the grant facts for a typed merge ask (scope, issue
-time, expiry). The verdict is per gate and overall, matching
-`evaluate()`'s semantics: a gate that cannot be read fails; UNKNOWN
-route state refuses; `provider_accepted` at the current generation
-proves the route in Phase 1. The web stops evaluating its own copy:
-it gathers the same facts and calls the generated TypeScript module.
+current config generation, the latest observation with its per-route
+sequence (label `provider_accepted` or `owner_confirmed`, and the
+latest failure — #834's rule that an older success does not clear a
+newer failure is a fact the table reads, not a caller's summary),
+consent state (none / active / expired / paused) and generation, and
+the grant facts for a typed merge ask (scope, issue time, expiry).
+The mode (`shadow` / `on` / `off`) is a fact, as are the head SHA and
+the reviewed head SHA, a human's unanswered changes-requested flag,
+and `notify_failed`.
+
+The verdict is `evaluate()`'s own, unflattened: the outcome
+(`would_merge`, `merge`, `left_for_owner`), the effective risk, and
+every gate's passed / deferred result. The semantics the table must
+preserve exactly:
+
+- a gate that cannot be read fails; a gate whose data does not exist
+  yet is deferred — deferred blocks a real merge but not a shadow
+  `would_merge`;
+- `would_merge` exists only in shadow mode and is observational: it
+  records what the gates would do and authorizes nothing, and no
+  effect site may act on it;
+- `mode=off` yields `left_for_owner` regardless of the gates;
+- the reviewed head must be the current head, and an unanswered
+  human changes-requested at that head blocks;
+- a failed notification (`notify_failed`) keeps its current effect
+  on the outcome;
+- UNKNOWN route state refuses; `provider_accepted` at the current
+  generation proves the route in Phase 1.
+
+Two authority paths run through this domain and never cross. The
+autonomous path is the crew acting under consent and the gates. The
+owner path is a manual or typed owner grant — the owner merging
+their own PR, or a typed scoped ask under the Dec 31 rulings. Facts
+from one path do not satisfy the other: a typed owner grant is not
+autonomous consent, autonomous consent is not an owner grant, and
+`owner_must_merge` keeps its current meaning. The corpus for this
+domain is mandatory and exact: every scenario of the #834 notifier
+spec — route generation binding, the per-route sequence and
+last-failure rules, generation reset on channel / recipient /
+provider / owner change, consent revocation — beside every scenario
+of this spec. The web stops evaluating its own copy: it gathers the
+same facts and calls the generated TypeScript module.
 
 **Domain 2 — cost-cap bounds verdicts.** Facts are, per bound: the
 B2 registry entry (bound identity, cap, window rule, scope identity,
@@ -166,15 +273,23 @@ committed, never reads the ledger and never redefines a bound: it
 compares figures against the registry entry it was handed. A fact set
 carrying a registry version the table does not know refuses with
 `registry_version_unknown` — a verdict is only ever given against the
-registry version it names. Domain 2 lands with or after B2's registry
-task, never before it; B2's `admit` remains the transaction and the
-hold, and consumes this verdict inside it.
+registry version it names. The fact set must carry the complete
+bound vector for the registry version it names — every applicable
+bound, none missing, none duplicated: B2 already refuses admission
+on a partial vector, and this domain inherits the rule. A subset
+vector refuses with `fact_incomplete:bound_vector`; no subset of the
+registered bounds can yield a pass. Domain 2 lands with or after
+B2's registry task, never before it; B2's `admit` remains the
+transaction and the hold, and consumes this verdict inside it.
 
 **Domain 3 — owner-answer effects.** Facts are the typed answer (its
 kind, its target binding — tenant, canonical project id, question id
 and revision, exact decision/PR/head where relevant), the answer's
 qualifications as recorded by the #779 episode contract, and current
-authority (consent state, authorization epoch). The verdict is the
+authority (consent state, authorization epoch). The epoch is not
+decoration: the effect site claims the effect through the answer
+record's own compare-and-set (D6), so an answer whose epoch moved
+after the verdict cannot be claimed on the old verdict. The verdict is the
 effect the answer authorizes, or `no_effect` with the reason: prose
 and conditional answers are `no_effect`/`advice_only`; only a typed,
 scoped, unqualified answer matching its recorded target yields the
@@ -200,6 +315,54 @@ domain's status (shadow / enforced per site) is recorded in the
 table file's rollout section — the spec does not claim a domain is
 canonical while a hand-written copy still decides anywhere.
 
+A verdict is evidence, not a capability. A current table version
+alone does not make a verdict current authority: facts move after a
+verdict is computed — consent is revoked, a grant expires, a head
+advances, a question is withdrawn, a budget is spent — and a verdict
+computed before the move must not carry an effect after it. So a
+verdict binds to one effect identity and one fact set, and the
+effect site re-checks both at the moment of the effect:
+
+- the verdict names its effect identity: the tenant, project and
+  repo, and the PR and head, task, decision, question and revision
+  the domain's effect acts on. A verdict presented for any other
+  identity is foreign and refuses;
+- the verdict carries a canonical digest of the facts it judged,
+  with the consent / authorization epoch and every expiry among
+  them. At the effect, the site re-reads the current relevant facts,
+  re-digests them, and refuses on any mismatch — stale, foreign or
+  missing evidence all refuse, they never fall back to the recorded
+  verdict;
+- the re-check happens at the effect's own linearization point, as
+  part of the conditional claim that performs the effect: inside
+  B2's admission transaction for domain 2, in the answer record's
+  compare-and-set for domain 3, and in the merge dispatch's head and
+  gate re-check for domain 1. A verdict checked earlier and carried
+  across the gap is exactly the stale-verdict failure this rules out.
+
+The effect's receipt records the fact digest, the table version and
+content hash, and the reasons — enough to re-judge the effect later,
+and no more: fact values that are secrets never enter a fact set, so
+no receipt can carry one.
+
+A flip also has to survive a mixed fleet. Deleting the web's copy in
+a pull request does not atomically switch the deployed worker, the
+web app and every other running executable: old processes keep
+running old code, and in-flight work decided under the old path is
+still in flight. Each domain therefore carries an enforcement epoch
+alongside its table version, and a flip is not complete until:
+
+- every effect and read site in the domain is inventoried — direct
+  dispatch paths included, not only the wrapped call sites — and each
+  site is recorded as shadow, enforced or fenced;
+- every old executable is drained or restarted onto the new epoch,
+  or fenced: a site running an older enforcement epoch refuses
+  effects fail-closed rather than enforcing the old policy beside
+  the new one;
+- shadow comparison stays like-for-like: shadow records carry the
+  table version they were computed under, and a disagreement across
+  versions is a version difference, not a rule disagreement.
+
 Migration per domain, mirroring B2's shadow discipline:
 
 1. **Wrap.** The existing call sites are wrapped to gather the domain's
@@ -223,11 +386,29 @@ Migration per domain, mirroring B2's shadow discipline:
 
 The table version is stamped on every verdict and recorded wherever
 the effect's receipt is recorded, so any past effect can be re-judged
-against the exact table that allowed it. Rollback is reverting the
-table file and regenerating: no data migration, no stored state to
-unwind. Effects already taken under an older version stand, with
-their version on their receipt; rollback changes future verdicts
-only.
+against the exact table that allowed it.
+
+Versions only move forward. A table version, once superseded, is
+never reinstated: rollback is a NEW table version — higher than every
+version before it, with a new content hash — whose rows restore the
+earlier rules, followed by regeneration. This is not bookkeeping
+vanity. If rolling back reinstated the old version number, a delayed
+verdict stamped with that version — computed before the bad rule
+shipped, carried across the incident — would become "current" again
+and could carry an effect; under a forward-only version it stays
+stale forever, and the effect site refuses it (D6). The same rule
+applies to the enforcement epoch: a rollback of a flip is a new,
+higher epoch in which the domain is unenforced, not a return to the
+old epoch.
+
+The owner's flip and the owner's rollback are separate decisions
+with separate approvals: a flip's approval does not pre-approve its
+rollback, because the two have different authority consequences —
+one starts effects under new rules, the other stops them. No data
+migration and no stored state to unwind either way. Effects already
+taken stand, with their version and content hash on their receipts;
+a receipt is immutable evidence of what was decided, and it never
+authorizes reusing its verdict for a new effect.
 
 ## Risks
 
@@ -248,6 +429,21 @@ only.
   read different snapshots), and the mitigation is the same one #834
   ordered: per domain, the wrapped call sites read one snapshot of
   the domain's facts, named in the domain's migration task.
+- **A verdict outlives its facts.** A verdict computed in good faith
+  is presented after consent moved, a head advanced or a grant
+  expired. Mitigated by D6: the verdict binds to an effect identity
+  and a fact digest, and the effect site re-checks at the effect's
+  own linearization point. The residual risk is a fact the digest
+  does not cover; the domain's fact schema is therefore the complete
+  list of facts its effects depend on, and a dependency discovered
+  later is a schema change through the gate, not a caller-side
+  addition.
+- **A mixed fleet enforces two policies at once.** Old executables
+  outlive the flip change. Mitigated by the enforcement epoch and
+  the flip fence in D6: inventory, drain, or fail-closed refusal.
+  The residual risk is a site the inventory missed; the inventory
+  explicitly includes direct dispatch paths, and a site found later
+  is fenced on discovery and recorded as a flip defect.
 - **Scope creep.** Every scattered check looks like a policy. The v1
   domain list is closed (D5); additions are new specs.
 - **A second truth during shadow.** Shadow records are verdicts
