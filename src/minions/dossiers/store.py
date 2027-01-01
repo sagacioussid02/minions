@@ -205,6 +205,11 @@ class DossierDraftStore:
         write makes the predicate fail and nothing is written: a newer
         receipt or an owner decision is never overwritten by a stale
         lifecycle flip.
+
+        ``merged_at`` is first-wins (#534 r7): a repeat transition —
+        the idempotent retry after a lost settle — keeps the merge
+        time the first transition recorded instead of rewriting it
+        with its own pass time, in this store and in Postgres alike.
         """
         if gh_pr_state not in ("merged", "closed"):
             return False
@@ -221,7 +226,7 @@ class DossierDraftStore:
             ):
                 return False
             update: dict[str, Any] = {"status": status}
-            if merged_at is not None:
+            if merged_at is not None and current.merged_at is None:
                 update["merged_at"] = merged_at
             self._save_unlocked(current.model_copy(update=update))
             return True

@@ -156,6 +156,22 @@ def test_transition_lifecycle_lands_on_the_verified_record(tmp_path: Path) -> No
     assert _transition(store, d) is True
 
 
+def test_transition_lifecycle_merged_at_is_first_wins(tmp_path: Path) -> None:
+    """Regression (#534 r7, Claude point 4): a repeat transition — the
+    idempotent retry after a lost settle — used to rewrite merged_at
+    with its own pass time. The first recorded merge time holds."""
+    store = DossierDraftStore(tmp_path / "dossier_drafts.json")
+    d = _receipted(store)
+    first = datetime(2026, 12, 8, 12, 5, tzinfo=UTC)
+    later = datetime(2026, 12, 8, 13, 5, tzinfo=UTC)
+    assert _transition(store, d, merged_at=first) is True
+    assert _transition(store, d, merged_at=later) is True
+    fetched = store.get(str(d.id))
+    assert fetched is not None
+    assert fetched.status is DossierStatus.MERGED
+    assert fetched.merged_at == first
+
+
 def test_transition_lifecycle_refuses_a_reassigned_record(tmp_path: Path) -> None:
     store = DossierDraftStore(tmp_path / "dossier_drafts.json")
     d = _receipted(store)

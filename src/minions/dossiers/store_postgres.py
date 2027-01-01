@@ -163,19 +163,30 @@ class PostgresDossierDraftStore:
         (42P18, #534 r6); the caller is expected to bind the verified
         draft's own URL, so a legacy ask that carries no URL of its own
         still binds an exact, nonnull identity.
+
+        ``merged_at`` is first-wins (#534 r7), in the column and in the
+        payload alike: a repeat transition — the idempotent retry after
+        a lost settle — keeps the merge time the first transition
+        recorded instead of rewriting it with its own pass time. The
+        two parameters of the payload CASE carry explicit ``::text``
+        casts: compared only with ``IS NOT NULL`` and passed to
+        ``jsonb_build_object``, they would otherwise have no type
+        context — the 42P18 trap again.
         """
         if gh_pr_state not in ("merged", "closed"):
             return False
         patch: dict[str, Any] = {"status": status.value}
-        if merged_at is not None:
-            patch["merged_at"] = merged_at.isoformat()
+        merged_at_iso = merged_at.isoformat() if merged_at is not None else None
         with connect() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 UPDATE dossier_drafts
                 SET status = %s,
-                    merged_at = COALESCE(%s, merged_at),
+                    merged_at = COALESCE(merged_at, %s),
                     payload = payload || %s
+                        || CASE WHEN payload->>'merged_at' IS NULL AND %s::text IS NOT NULL
+                                THEN jsonb_build_object('merged_at', %s::text)
+                                ELSE '{}'::jsonb END
                 WHERE id = %s AND project = %s
                   AND pr_number IS NOT DISTINCT FROM %s
                   AND pr_url IS NOT DISTINCT FROM %s
@@ -187,6 +198,8 @@ class PostgresDossierDraftStore:
                     status.value,
                     merged_at,
                     Jsonb(patch),
+                    merged_at_iso,
+                    merged_at_iso,
                     str(draft_id),
                     project,
                     pr_number,

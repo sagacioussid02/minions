@@ -78,14 +78,17 @@ async function seed(db, { prUrl = URL, prNumber = 7, status = "pr_open", stamp =
   );
 }
 
-// Bind in the Python tuple's order: status, merged_at, payload patch,
-// id, project, pr_number, pr_url, gh_pr_state, status.
-async function transition(db, { prUrl = URL, prNumber = 7 } = {}) {
-  const patch = JSON.stringify({ status: "merged", merged_at: MERGED_AT });
+// Bind in the Python tuple's order: status, merged_at, payload patch
+// (status only), merged_at ISO twice (the payload first-wins CASE,
+// #534 r7), id, project, pr_number, pr_url, gh_pr_state, status.
+async function transition(db, { prUrl = URL, prNumber = 7, mergedAt = MERGED_AT } = {}) {
+  const patch = JSON.stringify({ status: "merged" });
   const res = await db.query(extractTransitionSql(), [
     "merged",
-    MERGED_AT,
+    mergedAt,
     patch,
+    mergedAt,
+    mergedAt,
     ID,
     "demo",
     prNumber,
@@ -114,6 +117,22 @@ test("transition_lifecycle SQL: a matched receipt transitions (#534 r6)", async 
   assert.equal(row.payload.last_synced_at, STAMP);
   // Idempotent: already at the target status, the write still lands.
   assert.equal(await transition(db), 1);
+});
+
+test("transition_lifecycle SQL: merged_at is first-wins on a repeat transition (#534 r7)", async (t) => {
+  const db = await makeDb(t);
+  if (!db) return;
+  await seed(db);
+  assert.equal(await transition(db), 1);
+  // The idempotent retry after a lost settle carries its own pass
+  // time; the first recorded merge time must hold in both the column
+  // and the payload (r6 rewrote it: COALESCE(new, merged_at) in the
+  // column and the patch's merged_at in the payload).
+  const later = "2026-12-08T13:05:00.000Z";
+  assert.equal(await transition(db, { mergedAt: later }), 1);
+  const row = await stored(db);
+  assert.equal(new Date(row.merged_at).toISOString(), MERGED_AT);
+  assert.equal(row.payload.merged_at, MERGED_AT);
 });
 
 test("transition_lifecycle SQL: a legacy NULL-URL record binds exactly (#534 r6)", async (t) => {

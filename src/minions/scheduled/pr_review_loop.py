@@ -1565,6 +1565,7 @@ def _transition_draft_lifecycle(
     dossier_store: Any,
     status: Any,
     merged_at: datetime | None = None,
+    pr_url: str | None = None,
 ) -> bool:
     """Move the linked draft's lifecycle, conditioned on the verified
     record (#534 r5).
@@ -1582,11 +1583,19 @@ def _transition_draft_lifecycle(
     silently on a real database while file-store tests stayed green
     (#534 r6).
 
-    The URL bound into the store's predicate is the linked draft's
-    own, read back here and checked against the ask exactly as in
-    :func:`_stamp_terminal_observation`: the draft's URL is the
-    verified identity, so a legacy ask that carries no URL of its own
-    still binds an exact nonnull URL — never a wildcard.
+    The URL bound into the store's predicate is the verified identity,
+    never a value re-derived from a later mutable draft read (#534
+    r7): when the caller passes ``pr_url`` — the URL from its own
+    verified GitHub read, or the one recorded on the reconciliation
+    marker — the stored draft must still name exactly that URL and
+    that URL is what the store binds. Without a passed URL the
+    draft's own URL is bound, checked against the ask exactly as in
+    :func:`_stamp_terminal_observation`, so a legacy ask that carries
+    no URL of its own still binds an exact nonnull URL — never a
+    wildcard. Either way, a draft reassigned after the evidence CAS —
+    even to the same PR number in another repo, carrying its own
+    terminal stamp — refuses here instead of being marked with the
+    read PR's outcome.
     """
     from minions.dossiers.pr import pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -1615,6 +1624,7 @@ def _transition_draft_lifecycle(
         or draft.pr_number != number
         or not draft.pr_url
         or (ask_url and draft.pr_url != ask_url)
+        or (pr_url is not None and draft.pr_url != pr_url)
     ):
         return False
     try:
@@ -1623,7 +1633,7 @@ def _transition_draft_lifecycle(
                 str(draft_id),
                 project=decision.project,
                 pr_number=number,
-                pr_url=draft.pr_url,
+                pr_url=pr_url if pr_url is not None else draft.pr_url,
                 gh_pr_state=state,
                 status=status,
                 merged_at=merged_at,
@@ -1643,8 +1653,11 @@ def _record_merge_reconcile(
     decision: Decision,
     *,
     number: int,
+    pr_url: str,
     head_sha: str | None,
     merged_at: datetime,
+    target_status: DecisionStatus,
+    reason: str,
 ) -> None:
     """Mark an ask whose merge is a fact but whose draft receipt or
     lifecycle did not land, for the sweep's read-only reconciling pass
@@ -1652,10 +1665,21 @@ def _record_merge_reconcile(
 
     Written BEFORE the ask's status settle, so a failure between the
     two writes leaves the marker standing and the next pass routes the
-    ask — approved, executed, or timed out — to the reconciling pass
-    instead of losing the receipt. Only a linked draft has a receipt or
-    lifecycle to reconcile; an ask without one stands on its recorded
-    outcome alone.
+    ask — pending, approved, executed, or timed out — to the
+    reconciling pass instead of losing the receipt. Only a linked draft
+    has a receipt or lifecycle to reconcile; an ask without one stands
+    on its recorded outcome alone.
+
+    The marker carries the settlement the effect still owes (#534
+    r7): the ask's status at this moment (``origin_status``), the
+    status it must reach (``target_status``) and the cause recorded
+    for it (``reason``) — plus the exact PR URL from the verified
+    GitHub read. The reconciling pass finishes a still-unsettled ask
+    with that recorded cause and binds the draft by that recorded
+    URL; it never re-derives either from a later read, so a crew
+    merge whose settle was lost is never relabelled "merged by hand"
+    by the pass that recovers it, and a draft reassigned since the
+    merge is never touched on this marker's say-so.
     """
     from minions.dossiers.pr import RECONCILE_KEY
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -1669,8 +1693,12 @@ def _record_merge_reconcile(
             RECONCILE_KEY: {
                 "effect": "merged",
                 "pr_number": number,
+                "pr_url": pr_url,
                 "head_sha": head_sha,
                 "merged_at": merged_at.isoformat(),
+                "origin_status": decision.status.value,
+                "target_status": target_status.value,
+                "reason": reason,
             }
         },
     )
@@ -1716,6 +1744,7 @@ def merge_dossier_pr(
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
+            pr_url=pr.html_url,
         ):
             # Observed, but the evidence did not land: settling would
             # strand the ask over an "open" record (#534 r3). Retryable.
@@ -1724,7 +1753,11 @@ def merge_dossier_pr(
                 "the PR was merged by hand, but that terminal observation is not recorded yet",
             )
         if not _transition_draft_lifecycle(
-            decision, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
+            decision,
+            "merged",
+            dossier_store=dossier_store,
+            status=DossierStatus.MERGED,
+            pr_url=pr.html_url,
         ):
             # The merge is a fact and its receipt landed, but the
             # lifecycle write itself was refused — a transient store
@@ -1736,8 +1769,11 @@ def merge_dossier_pr(
                 decision_store,
                 decision,
                 number=number,
+                pr_url=pr.html_url,
                 head_sha=head_sha,
                 merged_at=now or datetime.now(tz=UTC),
+                target_status=DecisionStatus.EXECUTED,
+                reason="merged by hand",
             )
         decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
         return out("gone", "already merged")
@@ -1748,6 +1784,7 @@ def merge_dossier_pr(
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
+            pr_url=pr.html_url,
         ):
             return out(
                 "waiting",
@@ -1801,20 +1838,25 @@ def merge_dossier_pr(
         dossier_store=dossier_store,
         pr_title=getattr(pr, "title", None),
         now=now,
+        pr_url=pr.html_url,
     ) and _transition_draft_lifecycle(
         decision,
         "merged",
         dossier_store=dossier_store,
         status=DossierStatus.MERGED,
         merged_at=merged_at,
+        pr_url=pr.html_url,
     )
     if not reconciled:
         _record_merge_reconcile(
             decision_store,
             decision,
             number=number,
+            pr_url=pr.html_url,
             head_sha=head_sha,
             merged_at=merged_at,
+            target_status=DecisionStatus.EXECUTED,
+            reason="merged",
         )
     decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
     return out("merged")
@@ -1862,6 +1904,7 @@ def close_declined_dossier_pr(
             dossier_store=dossier_store,
             pr_title=getattr(pr, "title", None),
             now=now,
+            pr_url=pr.html_url,
         ):
             # The close happened (or already had), but the terminal
             # evidence did not land. The owner's decline stands recorded
@@ -1888,6 +1931,7 @@ def close_declined_dossier_pr(
                 "merged" if pr.merged else "closed",
                 dossier_store=dossier_store,
                 status=DossierStatus.KEPT,
+                pr_url=pr.html_url,
             )
         ):
             # The evidence landed, but the lifecycle write itself was
@@ -2045,6 +2089,7 @@ def _stamp_terminal_observation(
     dossier_store: Any,
     pr_title: str | None = None,
     now: datetime | None = None,
+    pr_url: str | None = None,
 ) -> bool:
     """Record a verified merged/closed read as dossier evidence (#534 r2).
 
@@ -2057,6 +2102,13 @@ def _stamp_terminal_observation(
     lifecycle are settled by the callers exactly as before, and an external
     close is recorded as GitHub state — never as an owner decline. Every
     failure here is a quiet False; evidence must never sink the sweep.
+
+    ``pr_url`` is the URL from the caller's own verified GitHub read
+    (#534 r7): when given, the stamp binds to THAT identity — the
+    stored draft must still name it, and the CAS copy carries it, so a
+    draft reassigned between the read and this stamp (even to the same
+    PR number in another repo) refuses instead of stamping the new
+    record with the old PR's terminal state.
     """
     from minions.dossiers.pr import pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -2079,6 +2131,7 @@ def _stamp_terminal_observation(
         or draft.pr_number != number
         or not draft.pr_url
         or (ask_url and draft.pr_url != ask_url)
+        or (pr_url is not None and draft.pr_url != pr_url)
     ):
         return False
     observed = draft.model_copy(
@@ -2093,7 +2146,13 @@ def _stamp_terminal_observation(
     return False
 
 
-def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store: Any) -> bool:
+def _terminal_receipt_recorded(
+    decision: Decision,
+    state: str,
+    *,
+    dossier_store: Any,
+    pr_url: str | None = None,
+) -> bool:
     """True when the draft already durably holds this terminal state (#534 r3).
 
     The settle gate's second leg: a terminal observation another observer
@@ -2101,10 +2160,11 @@ def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store:
     when this pass's own stamp was refused as stale. The stores' monotonic
     CAS keeps the freshest evidence and a terminal state is never silently
     overwritten by an open one, so a stored terminal state is the newest
-    word. Identity binds exactly as in :func:`_stamp_terminal_observation`,
-    and the receipt must carry its observation stamp: a bare state string
-    with no ``last_synced_at`` is a claim, not a receipt, and settles
-    nothing (#534 r4).
+    word. Identity binds exactly as in :func:`_stamp_terminal_observation`
+    — including, when the caller passes ``pr_url``, the URL from its own
+    verified GitHub read (#534 r7) — and the receipt must carry its
+    observation stamp: a bare state string with no ``last_synced_at`` is
+    a claim, not a receipt, and settles nothing (#534 r4).
     """
     from minions.dossiers.pr import pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -2127,6 +2187,7 @@ def _terminal_receipt_recorded(decision: Decision, state: str, *, dossier_store:
         and draft.pr_number == number
         and draft.pr_url
         and (not ask_url or draft.pr_url == ask_url)
+        and (pr_url is None or draft.pr_url == pr_url)
         and draft.gh_pr_state == state
         and draft.last_synced_at is not None
     )
@@ -2139,6 +2200,7 @@ def _terminal_evidence_recorded(
     dossier_store: Any,
     pr_title: str | None = None,
     now: datetime | None = None,
+    pr_url: str | None = None,
 ) -> bool:
     """Whether a terminal state is durably recorded for this ask (#534 r3).
 
@@ -2147,10 +2209,13 @@ def _terminal_evidence_recorded(
     in the store. A refused stamp — a newer open observation is on record,
     or the store failed — leaves the ask unsettled and retryable instead
     of timing it out over evidence that still says "open", indefinitely.
+    ``pr_url`` threads the caller's verified GitHub read through both
+    legs (#534 r7), so the receipt that counts is the one naming the PR
+    that was actually read.
     """
     return _stamp_terminal_observation(
-        decision, state, dossier_store=dossier_store, pr_title=pr_title, now=now
-    ) or _terminal_receipt_recorded(decision, state, dossier_store=dossier_store)
+        decision, state, dossier_store=dossier_store, pr_title=pr_title, now=now, pr_url=pr_url
+    ) or _terminal_receipt_recorded(decision, state, dossier_store=dossier_store, pr_url=pr_url)
 
 
 def _stamp_open_observation(
@@ -2227,16 +2292,22 @@ def _reconcile_merged_dossier(
 
     The merge itself already happened and is recorded on the ask
     (RECONCILE_KEY); it is never replayed. The ask's own status may be
-    EXECUTED (the crew-merge path), TIMED_OUT (a hand-merge settle), or
-    still APPROVED (the settle write after the marker was lost) — this
-    pass touches only the draft's receipt and lifecycle, never the
-    ask's status, so a settled owner's answer is never reopened. It
-    re-reads the PR — read-only — and retries the terminal evidence and
-    the conditional lifecycle transition. The key clears only on a
-    durable matched receipt + lifecycle, or on permanent supersession
-    of the draft: the linked record now names a different PR, or its
-    lifecycle was settled as superseded. Anything else leaves the key
-    in place for a later pass.
+    EXECUTED (the crew-merge path), TIMED_OUT (a hand-merge settle),
+    or still PENDING/APPROVED (the settle write after the marker was
+    lost). This pass re-reads the PR — read-only — and retries the
+    terminal evidence and the conditional lifecycle transition, bound
+    to the exact PR URL the marker recorded (#534 r7). The key clears
+    only once everything the marker records is durable: the matched
+    receipt + lifecycle — or a confirmed permanent supersession of
+    the draft — AND, when the ask is still unsettled at the status
+    the marker was recorded from, the ask's own settle, finished here
+    with the marker's recorded target status and cause. A settled
+    status is never reopened or rewritten, a terminal owner answer is
+    never touched, and no cause is ever claimed from this pass's own
+    external read: the only cause it can apply is the one recorded on
+    the marker when the merge happened. A marker recorded before r7
+    carries no cause, so its ask is left for the ordinary paths.
+    Anything else leaves the key in place for a later pass.
     """
     from minions.dossiers.pr import RECONCILE_KEY, pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -2255,31 +2326,81 @@ def _reconcile_merged_dossier(
     draft_id = _dossier_extra(decision).get(DRAFT_ID_KEY)
     if dossier_store is None or not draft_id or number is None:
         return out("waiting", "the merge reconciliation is missing its draft or PR")
+    # The identity and the settlement the marker recorded (#534 r7):
+    # the exact PR URL from the verified read at merge time, and the
+    # target status + cause the effect still owes the ask. The ask's
+    # own URL is the fallback identity for a marker recorded before
+    # r7 stored one.
+    recorded_url = key.get("pr_url") or getattr(decision, "pr_url", None)
+    if not isinstance(recorded_url, str) or not recorded_url:
+        recorded_url = None
+    origin_status = key.get("origin_status")
+    target: DecisionStatus | None = None
+    if key.get("target_status") in (DecisionStatus.EXECUTED.value, DecisionStatus.TIMED_OUT.value):
+        target = DecisionStatus(key["target_status"])
+    recorded_reason = key.get("reason")
+    if not isinstance(recorded_reason, str) or not recorded_reason:
+        recorded_reason = None
+
+    def finish_ask() -> None:
+        """Complete the ask's recorded settle, if it is still owed.
+
+        Runs only while the ask still stands at the status the marker
+        was recorded from — a durable settle, a terminal owner answer,
+        or a status the owner moved the ask to afterwards is never
+        rewritten. The write is idempotent (a settle that landed but
+        whose answer was lost leaves the ask at the target, where this
+        no longer applies) and a failure propagates, so the marker —
+        cleared only after this returns — stands for the next pass.
+        The settled fields are copied back onto this pass's object:
+        the marker clear that follows is a full save of it, and must
+        not clobber the settle it was ordered after.
+        """
+        if (
+            target is not None
+            and recorded_reason is not None
+            and decision.status.value == origin_status
+            and decision.status in (DecisionStatus.PENDING, DecisionStatus.APPROVED)
+        ):
+            settled = decision_store.update_status(decision.id, target, reason=recorded_reason)
+            decision.status = settled.status
+            decision.resolved_at = settled.resolved_at
+            decision.resolved_reason = settled.resolved_reason
+
+    def superseded(reason: str) -> DossierSweepOutcome:
+        # The draft is permanently not this merge's to touch; the
+        # recorded merge stands on the ask alone, so the ask's own
+        # recorded settle is all that remains to make durable.
+        finish_ask()
+        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
+        return out("gone", reason)
+
     try:
         draft = dossier_store.get(str(draft_id))
     except Exception:  # noqa: BLE001 - reconciliation must never sink the sweep
         draft = None
     if draft is None:
         return out("waiting", "the merge reconciliation's draft is not readable yet")
-    ask_url = getattr(decision, "pr_url", None)
-    if (
-        draft.project != decision.project
-        or draft.pr_number != number
-        or not draft.pr_url
-        or (ask_url and draft.pr_url != ask_url)
-    ):
+    if draft.project != decision.project or draft.pr_number != number:
         # The linked draft now names a different PR: for this ask the
         # draft is permanently superseded, and the recorded merge
         # stands on the ask alone. Nothing here is this merge's to
         # touch.
-        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
-        return out(
-            "gone",
-            "the linked draft now names a different pull request; the recorded merge stands",
+        return superseded(
+            "the linked draft now names a different pull request; the recorded merge stands"
+        )
+    if not draft.pr_url:
+        # A draft that never carried a URL is not a supersession
+        # (#534 r7): there is no recorded identity to reconcile
+        # against, so the marker stands and the pass says why, instead
+        # of clearing the key as if the draft had been replaced.
+        return out("waiting", "the linked draft has no PR URL; cannot reconcile")
+    if recorded_url and draft.pr_url != recorded_url:
+        return superseded(
+            "the linked draft now names a different pull request; the recorded merge stands"
         )
     if draft.status is DossierStatus.SUPERSEDED:
-        _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
-        return out("gone", "the linked draft was superseded; the recorded merge stands")
+        return superseded("the linked draft was superseded; the recorded merge stands")
     pr = github.get_pull_request(number)
     if not _response_bound_to_ask(decision, pr, dossier_store=dossier_store):
         return out("waiting", "the GitHub response did not match the asked-about pull request")
@@ -2291,6 +2412,7 @@ def _reconcile_merged_dossier(
         dossier_store=dossier_store,
         pr_title=getattr(pr, "title", None),
         now=now,
+        pr_url=pr.html_url,
     ):
         return out("waiting", "the merge's terminal observation is not recorded yet")
     merged_at = now or datetime.now(tz=UTC)
@@ -2304,11 +2426,13 @@ def _reconcile_merged_dossier(
         dossier_store=dossier_store,
         status=DossierStatus.MERGED,
         merged_at=merged_at,
+        pr_url=pr.html_url,
     ):
         return out(
             "waiting",
             "the merge's receipt is recorded, but the draft lifecycle is not reconciled yet",
         )
+    finish_ask()
     _save_extra(decision_store, decision, **{RECONCILE_KEY: None})
     return out("gone", "the recorded merge's terminal receipt is reconciled")
 
@@ -2328,7 +2452,9 @@ def sweep_dossier_prs(
     re-ask where the head moved, and reconcile a recorded merge whose
     terminal receipt did not land (#534 r5) — including a hand merge
     whose lifecycle transition was refused, whose ask settled with the
-    marker standing (#534 r6). One project's failure never stops
+    marker standing (#534 r6), and a settle lost after the marker was
+    written, which the reconciling pass finishes with the marker's
+    recorded cause (#534 r7). One project's failure never stops
     another.
 
     ``kill_switch_off`` defaults to the fleet switch (``MINIONS_AUTONOMY``);
@@ -2347,8 +2473,11 @@ def sweep_dossier_prs(
         # A marked ask routes to the reconciling pass from any settled
         # or settling status (#534 r6): EXECUTED (the crew-merge path),
         # APPROVED (the settle write after the marker was lost), or
-        # TIMED_OUT (a hand-merge settle whose lifecycle was refused).
+        # TIMED_OUT (a hand-merge settle whose lifecycle was refused) —
+        # and from PENDING, when a hand merge's own settle was the
+        # write that was lost (#534 r7).
         reconcile = d.status in (
+            DecisionStatus.PENDING,
             DecisionStatus.APPROVED,
             DecisionStatus.EXECUTED,
             DecisionStatus.TIMED_OUT,
@@ -2420,6 +2549,7 @@ def sweep_dossier_prs(
                         dossier_store=dossier_store,
                         pr_title=getattr(pr, "title", None),
                         now=now,
+                        pr_url=pr.html_url,
                     ):
                         # The terminal read is real, but its evidence did
                         # not land — a newer open observation is on record,
@@ -2441,7 +2571,11 @@ def sweep_dossier_prs(
                         )
                         continue
                     if pr.merged and not _transition_draft_lifecycle(
-                        d, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
+                        d,
+                        "merged",
+                        dossier_store=dossier_store,
+                        status=DossierStatus.MERGED,
+                        pr_url=pr.html_url,
                     ):
                         # The hand merge is a fact and its receipt
                         # landed, but the lifecycle write was refused:
@@ -2454,8 +2588,11 @@ def sweep_dossier_prs(
                             decision_store,
                             d,
                             number=number,
+                            pr_url=pr.html_url,
                             head_sha=head_sha,
                             merged_at=now or datetime.now(tz=UTC),
+                            target_status=DecisionStatus.TIMED_OUT,
+                            reason="the dossier PR was merged by hand",
                         )
                     decision_store.update_status(
                         d.id,

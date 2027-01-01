@@ -106,6 +106,24 @@ def test_pg_transition_lands_on_the_verified_record() -> None:
 
 
 @pytest.mark.usefixtures("pg_schema")
+def test_pg_transition_merged_at_is_first_wins() -> None:
+    """Regression (#534 r7, Claude point 4): a repeat transition keeps
+    the first recorded merge time — in the column and in the payload —
+    instead of rewriting it with the retry's own pass time (r6 used
+    COALESCE(new, merged_at) and patched the payload the same way)."""
+    store = _store()
+    d = _receipted(store)
+    first = datetime(2026, 12, 8, 12, 5, tzinfo=UTC)
+    later = datetime(2026, 12, 8, 13, 5, tzinfo=UTC)
+    assert _transition(store, d, merged_at=first) is True
+    assert _transition(store, d, merged_at=later) is True
+    fetched = store.get(str(d.id))
+    assert fetched is not None
+    assert fetched.status is DossierStatus.MERGED
+    assert fetched.merged_at == first
+
+
+@pytest.mark.usefixtures("pg_schema")
 def test_pg_transition_refuses_wrong_pr_or_url() -> None:
     store = _store()
     d = _receipted(store)

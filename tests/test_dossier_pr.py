@@ -1095,13 +1095,17 @@ class _SettleRefusingStore:
 
 
 def test_a_crew_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
-    """Regression (#534 r6, Dot probe): the crew merge lands, its
-    receipt is refused (so the reconcile marker is written), and then
-    the EXECUTED settle itself is lost — the failure between the two
-    writes. The marker + still-APPROVED ask must route the next pass
-    to the reconciling pass — which finishes the receipt and clears
-    the marker — not back through the hand-merge branch, which in r5
-    settled the ask and left the marker standing."""
+    """Regression (#534 r6, Dot probe; r7, Dot HOLD point 1): the crew
+    merge lands, its receipt is refused (so the reconcile marker is
+    written), and then the EXECUTED settle itself is lost — the failure
+    between the two writes. The marker + still-APPROVED ask must route
+    the next pass to the reconciling pass, which finishes the receipt
+    AND the ask's own settle with the cause recorded on the marker
+    ("merged") before clearing it. In r6 the reconciling pass cleared
+    the marker without settling, and the ask fell back through the
+    hand-merge branch, which settled it EXECUTED with the cause
+    rewritten to "merged by hand" — the crew's merge relabelled as a
+    human's."""
     w = World(tmp_path)
     draft, decision = w.open()
     w.decide(decision, DecisionStatus.APPROVED)
@@ -1115,19 +1119,212 @@ def test_a_crew_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> Non
     assert w.gh.merged and len(w.gh.merged) == 1
     assert w.status(decision) == DecisionStatus.APPROVED
     stored = w.decisions.get(decision.id)
-    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    marker = stored.model_extra.get(RECONCILE_KEY) if stored and stored.model_extra else None
+    assert marker and marker["target_status"] == "executed" and marker["reason"] == "merged"
+    assert marker["origin_status"] == "approved"
+    assert marker["pr_url"] == w.gh.prs[0].html_url
     assert _observed(w, draft).status is DossierStatus.PR_OPEN
-    # The next pass reconciles read-only and clears the marker.
+    # The next pass reconciles read-only, finishes the ask's settle
+    # with the recorded cause, and only then clears the marker.
     (out,) = w.sweep()
     assert out.action == "gone"
     assert len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.EXECUTED
     stored = w.decisions.get(decision.id)
-    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert stored is not None and stored.resolved_reason == "merged"
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
     assert _observed(w, draft).status is DossierStatus.MERGED
-    # And the ask itself settles on the following pass.
+    # Nothing is left to do, and nothing is replayed.
+    assert w.sweep() == []
+    assert len(w.gh.merged) == 1
+
+
+class _TimedOutSettleRefusingStore:
+    """Delegates to the real decision store; the first TIMED_OUT
+    settle raises, as if the process died between the reconcile
+    marker write and the status settle (#534 r7)."""
+
+    def __init__(self, inner: DecisionStore) -> None:
+        self._inner = inner
+        self.refusals = 1
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+        if status is DecisionStatus.TIMED_OUT and self.refusals:
+            self.refusals -= 1
+            raise RuntimeError("the settle write was lost")
+        return self._inner.update_status(decision_id, status, **kw)
+
+
+def test_a_pending_hand_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
+    """Regression (#534 r7, Dot HOLD point 1, the pending case): a
+    pending ask whose PR was merged by hand — the lifecycle transition
+    is refused, so the marker is written, and then the TIMED_OUT
+    settle itself is lost. The marker must carry the settlement it
+    owes (target TIMED_OUT, the hand-merge cause, the verified URL),
+    and the next pass must route the still-PENDING ask to the
+    reconciling pass, which finishes the draft, settles the ask with
+    the recorded cause, and only then clears the marker. In r6 a
+    PENDING ask never routed to reconciliation at all: the marker
+    stood while the pending branch re-derived the settle from a fresh
+    external read, and cleared only on a third pass."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = _sweep_at(
+        w,
+        NOW,
+        decision_store=_TimedOutSettleRefusingStore(w.decisions),
+        dossier_store=_TransitionRefusingStore(w.dossiers),
+    )
+    assert out.action == "blocked"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.PENDING
+    stored = w.decisions.get(decision.id)
+    marker = stored.model_extra.get(RECONCILE_KEY) if stored and stored.model_extra else None
+    assert marker and marker["target_status"] == "timed_out"
+    assert marker["reason"] == "the dossier PR was merged by hand"
+    assert marker["origin_status"] == "pending"
+    assert marker["pr_url"] == w.gh.prs[0].html_url
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state == "merged"
+    # One recovered pass finishes everything the marker records.
     (out,) = w.sweep()
     assert out.action == "gone"
-    assert w.status(decision) == DecisionStatus.EXECUTED
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and stored.resolved_reason == "the dossier PR was merged by hand"
+    assert not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    assert w.sweep() == []
+
+
+class _ReassignToOtherRepoAfterTerminalCAS:
+    """Delegates to the real store; the moment a terminal observation
+    lands for the asked-about PR, the same draft id is reassigned to
+    PR #7 in ANOTHER repo — the same number, its own terminal stamp,
+    a pr_open lifecycle. The interleave Dot's r7 fixture names: the
+    lifecycle write must bind the identity from the verified read,
+    never one re-derived from this mutable record afterwards."""
+
+    def __init__(self, inner: DossierDraftStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def record_terminal_observation(self, draft: DossierDraft) -> bool:
+        landed = self._inner.record_terminal_observation(draft)
+        if landed:
+            current = self._inner.get(str(draft.id))
+            assert current is not None
+            self._inner.save(
+                current.model_copy(
+                    update={
+                        "pr_url": "https://github.test/other-repo/pull/7",
+                        "gh_pr_state": "merged",
+                        "last_synced_at": NOW + timedelta(minutes=1),
+                    }
+                )
+            )
+        return landed
+
+
+def test_a_legacy_ask_identity_switch_after_the_cas_marks_nothing(tmp_path: Path) -> None:
+    """Regression (#534 r7, Dot HOLD point 2): a legacy ask (no URL of
+    its own) on the pending hand-merge path. The exact #7 read matches
+    the original draft and the terminal CAS lands; then the draft id
+    is reassigned to another repo's #7, carrying its own terminal
+    stamp. In r6 the lifecycle write re-read the NEW draft, bound the
+    NEW URL, and marked the other repo's record MERGED. The verified
+    read's URL now travels through the evidence and the lifecycle, so
+    the reassigned record is refused, the marker records the verified
+    URL, and the next pass clears it as superseded — the other repo's
+    draft is never touched."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    legacy = w.decisions.get(decision.id)
+    assert legacy is not None
+    legacy.pr_url = None
+    w.decisions.save(legacy)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    reassigning = _ReassignToOtherRepoAfterTerminalCAS(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=reassigning)
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    got = _observed(w, draft)
+    assert got.pr_url == "https://github.test/other-repo/pull/7"
+    assert got.status is DossierStatus.PR_OPEN
+    stored = w.decisions.get(decision.id)
+    marker = stored.model_extra.get(RECONCILE_KEY) if stored and stored.model_extra else None
+    assert marker and marker["pr_url"] == w.gh.prs[0].html_url
+    # The next pass sees the draft naming a different PR than the
+    # marker recorded: superseded, the marker clears, nothing moves.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN
+    assert got.pr_url == "https://github.test/other-repo/pull/7"
+    assert w.gh.merged == []
+
+
+def test_a_legacy_ask_without_a_url_reconciles_its_own_pr(tmp_path: Path) -> None:
+    """The legacy positive (#534 r7): an ask carrying no URL of its own
+    still settles its own PR — the identity comes from the verified
+    GitHub read and the linked draft, exactly as before."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    legacy = w.decisions.get(decision.id)
+    assert legacy is not None
+    legacy.pr_url = None
+    w.decisions.save(legacy)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED and got.gh_pr_state == "merged"
+
+
+def test_a_reconcile_marker_waits_on_a_linked_draft_with_no_pr_url(tmp_path: Path) -> None:
+    """Regression (#534 r7, Claude point 3): _reconcile_merged_dossier
+    treated a linked draft with no PR URL as if it "now names a
+    different pull request" and cleared the marker as superseded. A
+    draft that never carried a URL is its own case: the pass waits,
+    says why, and leaves the marker — and the ask — exactly as they
+    were."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    stored_draft = w.dossiers.get(str(draft.id))
+    assert stored_draft is not None
+    w.dossiers.save(stored_draft.model_copy(update={"pr_url": None}))
+    stored = w.decisions.get(decision.id)
+    assert stored is not None
+    extra = dict(stored.model_extra or {})
+    extra[RECONCILE_KEY] = {
+        "effect": "merged",
+        "pr_number": w.gh.prs[0].number,
+        "pr_url": w.gh.prs[0].html_url,
+        "head_sha": w.gh.prs[0].head_sha,
+        "merged_at": NOW.isoformat(),
+        "origin_status": "approved",
+        "target_status": "executed",
+        "reason": "merged",
+    }
+    stored.__pydantic_extra__ = extra
+    w.decisions.save(stored)
+    (out,) = w.sweep()
+    assert out.action == "waiting"
+    assert "no PR URL" in (out.reason or "")
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert w.status(decision) == DecisionStatus.APPROVED
 
 
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
