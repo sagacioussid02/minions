@@ -18,9 +18,13 @@ body from that ledger:
 - ts at $7.10 exceeds ts's own group total;
 - no production manifest carries the $100 wording.
 
-Provenance labels come from configuration. They are not proof. HQ needs a
-response that proves its own figures, a serving side that records what it
-actually sent, and a way to tell our body from one assembled elsewhere.
+There are no raw bytes from that capture. So the watch report is an
+unexplained contradiction to investigate, not yet proof of an outside
+assembler. Provenance labels come from configuration, so they aren't proof
+either. HQ needs three things:
+- a response that is checked against the ledger before it is served;
+- a serving side that records what it actually sent;
+- a way to tell our body from one that came from anywhere else.
 
 ## What changes
 
@@ -31,9 +35,10 @@ actually sent, and a way to tell our body from one assembled elsewhere.
   raw bytes, headers and fetch path.
 - **F2. Serve receipt:** `/api/cost` logs what it sent, keyed by the platform
   request id, with no new table.
-- **F3. Ledger-verifiable response:** the per-bucket vector and an aggregate
-  digest come from one snapshot, and an independent read-only verifier
-  recomputes them.
+- **F3. Serve-time fence and ledger-verifiable response:** before serializing
+  positive figures, the route checks them against a separately grouped
+  ledger result from the same snapshot. A read-only verifier recomputes them
+  later where the ledger allows.
 - **F4. Deployment attestation:** a server-only signature over the body, so a
   body that didn't come from our server fails verification.
 - **F5. Closing second surfaces:** recommendations only. Every setting change

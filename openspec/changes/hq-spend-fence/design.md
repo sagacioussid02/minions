@@ -11,10 +11,10 @@ only. The design rests on these points:
   the captured provenance.
 - Older production deployments and per-branch preview deployments stay
   reachable at their own deployment URLs, each running its own commit.
-- No branch on origin renders a "$100.00" budget figure under `web/`. So
-  neither a preview of any branch nor an old production deployment explains
-  the "$100" wording, which supports Muse's finding that the body was
-  assembled outside this codebase.
+- No branch on origin has a literal "$100.00" budget under `web/`. That can't
+  rule out a budget value read dynamically from a manifest. The capture has
+  no raw bytes. So the outside-assembler hypothesis stays a hypothesis until
+  a raw capture can be compared with a comparable snapshot.
 - Runtime logs hold only the function's own console output, so finding no
   runtime log line for the captured request id proves nothing either way.
 - Some questions only the owner's hosting and DNS accounts can settle:
@@ -37,6 +37,10 @@ sent. Every watch capture of a spend surface stores:
 A capture without raw bytes is labelled as a transcription, and it never
 settles a root cause alone.
 
+Raw captures are kept private, with bounded retention. Credentials, cookies
+and URL secrets are redacted, and only allowlisted response headers are
+kept. No captured body or identifier goes into this public repository.
+
 ## F2. Serve receipt (no migration)
 
 `/api/cost` writes one structured log line per response, keyed by the
@@ -50,16 +54,37 @@ platform request id. The line holds:
 It holds no raw ids, tokens or amounts beyond what the body already carries.
 A capture's body digest can then be compared with the serving side's record
 for the same request id:
-- **Our body:** the digests match.
-- **Altered in transit or rendering:** the digests differ.
-- **Not served by us:** there's no record.
+- **match:** the captured bytes equal the bytes a trusted receipt records.
+- **diverged:** the captured bytes differ from the receipt. This is reported
+  only when the exact deployment, request identity and capture boundaries
+  are established. It shows divergence, not necessarily tampering in
+  transit.
+- **unverified:** no receipt was found. Incomplete retention, a failed log
+  write, an old or uninstrumented build, or logs that can't be reached all
+  land here. A missing receipt is never proof that the body wasn't ours.
 
 Durable storage in a table is a later step that needs Sidd's yes on its
 migration number.
 
-## F3. Ledger-verifiable response
+## F3. Serve-time fence and ledger-verifiable response
 
-In the same SQL snapshot that produces the figures, the response adds:
+**The serve-time fence (this is Sidd's invariant).** Before the route
+serializes any positive figure, it checks the outgoing `sandbox_limits` and
+totals against a separately grouped effective-ledger result. Both come from
+the same tenant, the same snapshot and the same as-of. The check:
+- compares each identity's amount, count and cap;
+- covers no-project and other-project buckets, duplicate or shared names,
+  signed corrections and non-sandbox rows;
+- keeps no-run orthogonal.
+
+On a mismatch or a read failure, the affected cost surface shows a truthful
+unavailable state: no fabricated zero and no unverified stale figure.
+Unrelated features keep working. There are no secondary database writes and
+no change to admission. A wrong body can't pass by carrying a correct
+evidence vector.
+
+**The evidence the response carries.** In the same SQL snapshot, the response
+adds:
 - the canonical per-bucket vector, keyed by canonical project identity and
   label, never by array position;
 - explicit no-project and other-project buckets, with no-run kept separate
@@ -69,12 +94,22 @@ In the same SQL snapshot that produces the figures, the response adds:
   identity/value tuples plus the budget manifest identity/value (Dot's Dec 30
   design).
 
+The digest uses canonical numeric encoding, sorted identities, and a tenant
+and period binding. Where available, it also carries an immutable row
+watermark and the manifest revision.
+
 A read-only verifier (`minions cost verify`, dry-run by default) recomputes
-the vector and digest from the ledger as of the response's `source_at` and
-row count, and reports one of:
+the vector and digest and reports one of:
 - `match`;
 - `mismatch`, naming the buckets that differ;
-- `stale`: the ledger moved since, with the rows added after.
+- `stale`: an append since the serve is causally identifiable, and the rows
+  added are named;
+- `unverifiable`: the exact historical set can't be rebuilt. This covers a
+  backdated insert, a changed estimate or correction, an updated row, or an
+  edited budget manifest at an unchanged count.
+
+`source_at` and a row count are not a time machine. A matching count and
+timestamp never yield `match` or `mismatch` alone.
 
 It compares the vector, never totals alone. A totals-only check passes the
 captured swapped split.
@@ -84,13 +119,33 @@ effective, superseded estimates, signed corrections, null or empty labels,
 shared names, non-sandbox projects, one snapshot, identity not position, and
 unavailable on disagreement or read failure with no invented zero.
 
-## F4. Deployment attestation
+## F4. Deployment attestation (detached)
 
-The server signs the body digest, deployment id, commit, request id and
-`source_at` with a server-only key. The verifier checks the signature. A body
-assembled anywhere else fails verification, whatever labels it wears. The
-key is a new secret, so provisioning it needs Sidd's yes. Until then, F2 and
+The signature is detached: in a header or sidecar, over the digest of the
+exact canonical payload, excluding the signature itself. It carries a
+versioned key id and algorithm, and it binds:
+- the canonical tenant scope;
+- the request id;
+- the deployment, commit and source time;
+- the response digest.
+
+The verifier checks it against a trusted verifier-key registry:
+- **valid:** signed by a known active key, and fresh.
+- **integrity failure:** an invalid signature under a known active key, a
+  change after signing, the wrong deployment or tenant, or a replay.
+- **stale:** a replayed old signed body that doesn't match the current
+  request or freshness window.
+- **unverified:** an unknown key, no key available, or a legacy or
+  uninstrumented response. This lasts until cutover, and it is never proof
+  that the body is "not ours".
+
+No private signing key is ever in a browser, a client or a log. The key, its
+rotation and any related settings each need Sidd's yes. Until then, F2 and
 F3 stand alone.
+
+F0's external gaps may stay open while read-only capture and diagnostics go
+ahead. No one claims the domain is closed before the inventory, the
+approvals and an observed verification are all done.
 
 ## F5. Closing second surfaces (recommendations only)
 

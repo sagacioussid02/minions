@@ -3,7 +3,8 @@
 - [x] F0 (Claude, Jan 1 03:02Z, read-only): hosting inventory recorded on the private thread; summary in design.md.
 - [ ] F0 gaps (owner's accounts): see design.md F0.
 - [ ] F1. The watch stores raw bytes, sha256, headers, URL and fetch tool. A capture without raw bytes is a transcription.
-- [ ] F2. Add the structured serve receipt per `/api/cost` response, keyed by request id. No migration.
-- [ ] F3. Add the per-bucket vector and aggregate digest from one snapshot, and `minions cost verify` (read-only, dry-run). Tests: captured swapped split, label permutation with same totals, concurrent append (stale), signed corrections and superseded estimates, null or shared labels, another tenant.
-- [ ] F4. Body signature, after Sidd's yes on the new secret.
+- [ ] F2. Add the structured serve receipt per `/api/cost` response, keyed by request id. No migration. Comparisons report match, diverged or unverified.
+- [ ] F3a. Add the serve-time fence: compare outgoing figures per identity against a same-snapshot grouped ledger result before serializing; unavailable on mismatch. Tests: actual route with a correct vector and permuted figures, positive, cross-tenant.
+- [ ] F3b. Add the per-bucket vector and aggregate digest from one snapshot, and `minions cost verify` (read-only, dry-run). Tests: captured swapped split, label permutation with same totals, concurrent append (stale), backdated append and changed budget at unchanged counts (unverifiable), signed corrections and superseded estimates, null or shared labels, another tenant.
+- [ ] F4. Detached body signature with a versioned key id and verifier registry, after Sidd's yes on the secret. Tests: post-sign mutation, replay (stale), wrong deployment or tenant, unknown key (unverified).
 - [ ] F5. Settings recommendations for Sidd (on the private thread).
