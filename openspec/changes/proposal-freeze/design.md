@@ -114,22 +114,35 @@ what the owner saw. It is never silently rebuilt and executed.
 
 ## R5. Supersession stays legitimate
 
-An explicit replan, including #827 supersession, atomically retires the old
-ask and mints a new decision id or revision, in one operation, preserving
-#827 and its scope. The race between a supersession and an approval has one
-deterministic winner. The old ask stays auditable, and an approval of the old
-revision refuses. Both race directions are defined:
+There are two kinds of supersession, and they stay distinct.
+
+**Withdrawal only.** This covers the #827 pre-knowledge supersession and the
+lifecycle sweep's other withdrawals.
+- It retires a pending ask with a pending-only CAS (`expire_pending`), even
+  when the repo is unreadable.
+- It mints nothing. The next scheduled planning run proposes the replacement,
+  so nothing is planned outside the cadence and an obsolete ask never keeps
+  blocking planning.
+- #827's existing guard stays. If the owner approves or rejects first, the
+  withdrawal refuses and their decision stands.
+- The withdrawn snapshot stays immutable and auditable, and any approval of
+  it refuses.
+
+**Explicit replacement replan.** This is a replan that produces the next
+proposal itself.
+- It retires the old ask and mints the new id or revision atomically, in one
+  operation. On failure, neither happens.
+
+The race with an approval has one deterministic winner in both kinds:
 - **The approval CAS commits first:** the accepted snapshot and its work
-  orders stay valid. An ordinary replan or supersession of that ask refuses,
-  unless a separately authorized cancellation or revision procedure runs.
-- **The supersession commits first:** the old approval CAS, and any enqueue
+  orders stay valid. The withdrawal or replan of that ask refuses, unless a
+  separately authorized cancellation or revision procedure runs.
+- **The retirement commits first:** the old approval CAS, and any enqueue
   from it, refuse.
 
-Retiring the old ask and minting the new one is atomic. On failure, neither
-happens. No new proposal resurrects or silently withdraws approved work.
-
-Nothing here blocks planning on other projects, and cadence, consent
-and authority are unchanged.
+No supersession resurrects or silently withdraws approved work. Nothing here
+blocks planning on other projects, and cadence, consent and authority are
+unchanged.
 
 ## Tests
 

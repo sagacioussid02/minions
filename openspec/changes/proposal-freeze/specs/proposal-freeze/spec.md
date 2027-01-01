@@ -60,12 +60,16 @@ Home, Decisions, Sprint, the executor and the lifecycle sweep SHALL render the p
 - **WHEN** the owner approves a card rendered at revision 1 after revision 2 exists
 - **THEN** the approval refuses with a typed stale-revision reason and nothing executes
 
-### Requirement: Supersession mints a new revision
+### Requirement: Supersession retires safely, in two kinds
 
-An explicit replan, including #827 supersession, SHALL atomically retire the old ask and mint a new decision id or revision, or do neither on failure. If the approval CAS commits first, the accepted snapshot and work orders SHALL stay valid and an ordinary replan of that ask SHALL refuse unless a separately authorized cancellation or revision runs. If the supersession commits first, the old approval and any enqueue from it SHALL refuse. No proposal SHALL resurrect or silently withdraw approved work. The superseded ask SHALL stay auditable, and approvals of it SHALL refuse. Cadence, consent and authority SHALL be unchanged.
+A withdrawal-only supersession, including #827's pre-knowledge supersession, SHALL retire a pending ask with a pending-only compare-and-set even when the repo is unreadable, SHALL mint nothing, and SHALL leave the replacement to the next scheduled planning run. An explicit replacement replan SHALL atomically retire the old ask and mint a new decision id or revision, or do neither on failure. In both, if the approval CAS commits first, the accepted snapshot and work orders SHALL stay valid and the withdrawal or replan of that ask SHALL refuse unless a separately authorized cancellation or revision runs; if the retirement commits first, the old approval and any enqueue from it SHALL refuse. No proposal SHALL resurrect or silently withdraw approved work. The superseded ask SHALL stay auditable, and approvals of it SHALL refuse. Cadence, consent and authority SHALL be unchanged.
+
+#### Scenario: #827 withdrawal on an unreadable repo
+- **WHEN** the lifecycle sweep supersedes a pending pre-knowledge proposal and the repo cannot be read
+- **THEN** the ask is retired pending-only with no new proposal minted, it no longer blocks planning, and the next scheduled planning run proposes the replacement
 
 #### Scenario: Supersession commits first
-- **WHEN** a replan commits while the owner has the old card open
+- **WHEN** a replacement replan commits while the owner has the old card open
 - **THEN** the replan produces a new revision or id, the old card's approval refuses with nothing enqueued, and the old snapshot is unchanged
 
 #### Scenario: Approval commits first
@@ -73,7 +77,7 @@ An explicit replan, including #827 supersession, SHALL atomically retire the old
 - **THEN** the approved snapshot and its work orders stay valid, and the replan of that ask refuses
 
 #### Scenario: Supersession transaction fails
-- **WHEN** the retire-and-mint transaction fails partway
+- **WHEN** an explicit replacement replan's retire-and-mint transaction fails partway
 - **THEN** neither the retirement nor the new revision exists, and the old ask is unchanged
 
 #### Scenario: A stale save after supersession

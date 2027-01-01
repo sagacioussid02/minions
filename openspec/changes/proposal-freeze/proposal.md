@@ -57,8 +57,9 @@ that remain are:
 - **R3.** One reader for Home, Decisions, Sprint, the executor and the
   lifecycle sweep.
 - **R4.** Approval is a CAS bound to revision and digest.
-- **R5.** Explicit supersession mints a new id or revision, and does not block
-  #827.
+- **R5.** #827's withdrawal-only supersession keeps its pending-only retire,
+  with the next scheduled run planning the replacement. An explicit
+  replacement replan retires and mints atomically.
 
 ## Not in scope
 
