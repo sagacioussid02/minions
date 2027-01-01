@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from minions.dossiers import DossierDraftStore
 from minions.models.dossier import DossierDraft, DossierSection, DossierStatus
@@ -172,6 +176,98 @@ def test_transition_lifecycle_refuses_a_reassigned_record(tmp_path: Path) -> Non
     fetched = store.get(str(d.id))
     assert fetched is not None
     assert fetched.pr_number == 8 and fetched.status is DossierStatus.PR_OPEN
+
+
+class _InterleavingStore(DossierDraftStore):
+    """While this store's lifecycle transition is mid-write, a second
+    store instance over the same file reassigns the draft to PR #8 —
+    Dot's deterministic interleave (#534 r6). The hook sits on both
+    write seams (the public save and the locked internal write) so it
+    fires whichever one the transition routes through."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.interleave: dict[str, Any] | None = None
+        self.second_save_finished = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def _interleave_once(self, draft: DossierDraft) -> None:
+        if self.interleave is None:
+            return
+        update, self.interleave = self.interleave, None
+
+        def _second_writer() -> None:
+            other = DossierDraftStore(self.path)
+            current = other.get(str(draft.id))
+            assert current is not None
+            other.save(current.model_copy(update=update))
+            self.second_save_finished.set()
+
+        self.thread = threading.Thread(target=_second_writer, daemon=True)
+        self.thread.start()
+        # Give the second writer its chance to land mid-transition. On
+        # a store whose save ignores the transition's lock it finishes
+        # here and is then overwritten by the transition's stale write;
+        # on the shared lock it is still waiting, and lands afterwards.
+        self.second_save_finished.wait(timeout=0.5)
+
+    def save(self, draft: DossierDraft) -> DossierDraft:
+        self._interleave_once(draft)
+        return super().save(draft)
+
+    def _save_unlocked(self, draft: DossierDraft) -> DossierDraft:
+        self._interleave_once(draft)
+        return super()._save_unlocked(draft)
+
+
+def test_a_second_instances_save_is_never_overwritten_by_a_transition(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r6, Dot probe): transition_lifecycle held the
+    file lock, but save/record_* did not participate, so a second
+    instance's reassignment to PR #8 landed mid-transition and was then
+    overwritten by the transition's stale PR #7 write, which reported
+    success. All read-modify-writes now share the one lock: the second
+    save is serialized after the transition, and its record stands."""
+    store = _InterleavingStore(tmp_path / "dossier_drafts.json")
+    d = _receipted(store)
+    store.interleave = {
+        "pr_number": 8,
+        "pr_url": "https://github.test/pr/8",
+        "gh_pr_state": "open",
+        "last_synced_at": datetime(2026, 12, 8, 12, 1, tzinfo=UTC),
+        "status": DossierStatus.PR_OPEN,
+    }
+    assert _transition(store, d) is True
+    assert store.thread is not None
+    store.thread.join(timeout=15)
+    assert store.second_save_finished.is_set()
+    fetched = store.get(str(d.id))
+    assert fetched is not None
+    assert fetched.pr_number == 8 and fetched.pr_url == "https://github.test/pr/8"
+    assert fetched.status is DossierStatus.PR_OPEN
+    assert fetched.gh_pr_state == "open"
+
+
+def test_the_file_lock_wait_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared lock must never wait indefinitely (#534 r6): with the
+    lock file held by someone else, a write gives up with a TimeoutError
+    once the bound is reached instead of blocking the sweep forever."""
+    import minions.dossiers.store as store_module
+
+    monkeypatch.setattr(store_module, "_LOCK_TIMEOUT_SECONDS", 0.2)
+    path = tmp_path / "dossier_drafts.json"
+    store = DossierDraftStore(path)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError):
+            store.save(_make())
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    # And with the lock free the same write lands.
+    store.save(_make())
+    assert len(store.list_all()) == 1
 
 
 def test_transition_lifecycle_refuses_without_a_stamped_receipt(tmp_path: Path) -> None:

@@ -998,6 +998,138 @@ def test_a_merge_whose_receipt_failed_is_reconciled_by_a_later_sweep(
     assert got.merged_at == NOW
 
 
+class _TransitionRefusingStore:
+    """Delegates everything to the real store except the lifecycle
+    transition, which always refuses — Dot's forced-transient-refusal
+    probe (#534 r6)."""
+
+    def __init__(self, inner: DossierDraftStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def transition_lifecycle(self, *args: Any, **kwargs: Any) -> bool:
+        return False
+
+
+def test_a_hand_merge_whose_transition_fails_is_reconciled_by_a_later_sweep(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r6, Dot probe): a pending ask whose PR was merged
+    by hand — the terminal CAS lands, but the lifecycle transition is
+    refused (forced). The r5 branches ignored that return and settled
+    the ask with no marker, stranding the draft PR_OPEN forever. The
+    refusal now records the same read-only reconciliation the crew-merge
+    path got in r5, written before the settle, and a later sweep
+    finishes the draft's lifecycle without merging or re-asking."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    refusing = _TransitionRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state == "merged"
+    # A later sweep reconciles from the read alone: no merge, no re-ask,
+    # and the owner's settled answer is not reopened.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    assert w.status(decision) == DecisionStatus.TIMED_OUT
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED and got.gh_pr_state == "merged"
+
+
+def test_an_approved_hand_merge_whose_transition_fails_is_reconciled(
+    tmp_path: Path,
+) -> None:
+    """Regression (#534 r6, Dot probe): the same forced transition
+    refusal on the approved path's own hand-merge branch in
+    merge_dossier_pr. The ask settles EXECUTED on the recorded merge,
+    the marker is written before that settle, and a later sweep
+    reconciles the draft read-only — never a crew merge."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    w.gh.prs[0].merged, w.gh.prs[0].state = True, "closed"
+    refusing = _TransitionRefusingStore(w.dossiers)
+    (out,) = _sweep_at(w, NOW, dossier_store=refusing)
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.PR_OPEN and got.gh_pr_state == "merged"
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.gh.merged == []
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    got = _observed(w, draft)
+    assert got.status is DossierStatus.MERGED and got.gh_pr_state == "merged"
+
+
+class _SettleRefusingStore:
+    """Delegates to the real decision store; the first EXECUTED settle
+    raises, as if the process died between the reconcile marker write
+    and the status settle (#534 r6)."""
+
+    def __init__(self, inner: DecisionStore) -> None:
+        self._inner = inner
+        self.refusals = 1
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def update_status(self, decision_id: Any, status: DecisionStatus, **kw: Any) -> Any:
+        if status is DecisionStatus.EXECUTED and self.refusals:
+            self.refusals -= 1
+            raise RuntimeError("the settle write was lost")
+        return self._inner.update_status(decision_id, status, **kw)
+
+
+def test_a_crew_merge_marker_survives_a_lost_settle_write(tmp_path: Path) -> None:
+    """Regression (#534 r6, Dot probe): the crew merge lands, its
+    receipt is refused (so the reconcile marker is written), and then
+    the EXECUTED settle itself is lost — the failure between the two
+    writes. The marker + still-APPROVED ask must route the next pass
+    to the reconciling pass — which finishes the receipt and clears
+    the marker — not back through the hand-merge branch, which in r5
+    settled the ask and left the marker standing."""
+    w = World(tmp_path)
+    draft, decision = w.open()
+    w.decide(decision, DecisionStatus.APPROVED)
+    (out,) = _sweep_at(
+        w,
+        NOW,
+        decision_store=_SettleRefusingStore(w.decisions),
+        dossier_store=_TransitionRefusingStore(w.dossiers),
+    )
+    assert out.action == "blocked"
+    assert w.gh.merged and len(w.gh.merged) == 1
+    assert w.status(decision) == DecisionStatus.APPROVED
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.PR_OPEN
+    # The next pass reconciles read-only and clears the marker.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert len(w.gh.merged) == 1
+    stored = w.decisions.get(decision.id)
+    assert stored is not None and not (stored.model_extra or {}).get(RECONCILE_KEY)
+    assert _observed(w, draft).status is DossierStatus.MERGED
+    # And the ask itself settles on the following pass.
+    (out,) = w.sweep()
+    assert out.action == "gone"
+    assert w.status(decision) == DecisionStatus.EXECUTED
+
+
 def test_owner_declines_and_the_pr_is_closed_and_the_dossier_kept(tmp_path: Path) -> None:
     w = World(tmp_path)
     draft, decision = w.open()

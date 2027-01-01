@@ -148,12 +148,21 @@ class PostgresDossierDraftStore:
         The lifecycle counterpart of ``record_terminal_observation``:
         the status (column and payload) — and ``merged_at`` when given —
         change only when the row still IS the verified record: same
-        project, PR number and (when the ask carries one) PR URL, still
-        holding the durable terminal receipt (``gh_pr_state`` with its
-        observation stamp), and still live (``pr_open``) or already at
-        the target status. A refused transition writes nothing, so a
-        reassignment or a newer receipt landing between the evidence
-        CAS and this write is never overwritten.
+        project, PR number and PR URL, still holding the durable
+        terminal receipt (``gh_pr_state`` with its observation stamp),
+        and still live (``pr_open``) or already at the target status. A
+        refused transition writes nothing, so a reassignment or a newer
+        receipt landing between the evidence CAS and this write is never
+        overwritten.
+
+        The URL binds exactly, NULL matching only a stored NULL: the
+        parameter takes its type from the ``pr_url`` column it is
+        compared against. The r5 shape — ``(%s IS NULL OR pr_url =
+        %s)`` — left the first parameter with no type context at all,
+        and a real database refuses the statement before any write
+        (42P18, #534 r6); the caller is expected to bind the verified
+        draft's own URL, so a legacy ask that carries no URL of its own
+        still binds an exact, nonnull identity.
         """
         if gh_pr_state not in ("merged", "closed"):
             return False
@@ -169,7 +178,7 @@ class PostgresDossierDraftStore:
                     payload = payload || %s
                 WHERE id = %s AND project = %s
                   AND pr_number IS NOT DISTINCT FROM %s
-                  AND (%s IS NULL OR pr_url = %s)
+                  AND pr_url IS NOT DISTINCT FROM %s
                   AND payload->>'gh_pr_state' = %s
                   AND payload->>'last_synced_at' IS NOT NULL
                   AND status IN ('pr_open', %s)
@@ -181,7 +190,6 @@ class PostgresDossierDraftStore:
                     str(draft_id),
                     project,
                     pr_number,
-                    pr_url,
                     pr_url,
                     gh_pr_state,
                     status.value,

@@ -1576,8 +1576,17 @@ def _transition_draft_lifecycle(
     write — it lands only when the stored draft still names this ask's
     project/PR/URL and still holds the terminal receipt (``state``,
     with its observation stamp) the transition is based on. A refused
-    transition writes nothing. Quiet False on any failure, like the
-    evidence helpers: a refused lifecycle never sinks the sweep.
+    transition writes nothing, and a refusal is a quiet False like the
+    evidence helpers — but a store FAILURE is not a refusal: it is
+    logged, never swallowed, after the r5 Postgres transition failed
+    silently on a real database while file-store tests stayed green
+    (#534 r6).
+
+    The URL bound into the store's predicate is the linked draft's
+    own, read back here and checked against the ask exactly as in
+    :func:`_stamp_terminal_observation`: the draft's URL is the
+    verified identity, so a legacy ask that carries no URL of its own
+    still binds an exact nonnull URL — never a wildcard.
     """
     from minions.dossiers.pr import pinned
     from minions.dossiers.refresh import DRAFT_ID_KEY
@@ -1590,19 +1599,81 @@ def _transition_draft_lifecycle(
     number, _, _ = pinned(decision)
     if number is None:
         return False
-    with suppress(Exception):
+    try:
+        draft = dossier_store.get(str(draft_id))
+    except Exception:  # noqa: BLE001 - logged, and a refused transition never sinks the sweep
+        logger.warning(
+            "dossier lifecycle transition for decision %s could not read its draft",
+            decision.id,
+            exc_info=True,
+        )
+        return False
+    ask_url = getattr(decision, "pr_url", None)
+    if (
+        draft is None
+        or draft.project != decision.project
+        or draft.pr_number != number
+        or not draft.pr_url
+        or (ask_url and draft.pr_url != ask_url)
+    ):
+        return False
+    try:
         return bool(
             dossier_store.transition_lifecycle(
                 str(draft_id),
                 project=decision.project,
                 pr_number=number,
-                pr_url=getattr(decision, "pr_url", None),
+                pr_url=draft.pr_url,
                 gh_pr_state=state,
                 status=status,
                 merged_at=merged_at,
             )
         )
-    return False
+    except Exception:  # noqa: BLE001 - surfaced in the log, refused in the return
+        logger.warning(
+            "dossier lifecycle transition failed for decision %s",
+            decision.id,
+            exc_info=True,
+        )
+        return False
+
+
+def _record_merge_reconcile(
+    decision_store: Any,
+    decision: Decision,
+    *,
+    number: int,
+    head_sha: str | None,
+    merged_at: datetime,
+) -> None:
+    """Mark an ask whose merge is a fact but whose draft receipt or
+    lifecycle did not land, for the sweep's read-only reconciling pass
+    (#534 r5/r6).
+
+    Written BEFORE the ask's status settle, so a failure between the
+    two writes leaves the marker standing and the next pass routes the
+    ask — approved, executed, or timed out — to the reconciling pass
+    instead of losing the receipt. Only a linked draft has a receipt or
+    lifecycle to reconcile; an ask without one stands on its recorded
+    outcome alone.
+    """
+    from minions.dossiers.pr import RECONCILE_KEY
+    from minions.dossiers.refresh import DRAFT_ID_KEY
+
+    if not _dossier_extra(decision).get(DRAFT_ID_KEY):
+        return
+    _save_extra(
+        decision_store,
+        decision,
+        **{
+            RECONCILE_KEY: {
+                "effect": "merged",
+                "pr_number": number,
+                "head_sha": head_sha,
+                "merged_at": merged_at.isoformat(),
+            }
+        },
+    )
 
 
 def merge_dossier_pr(
@@ -1619,8 +1690,7 @@ def merge_dossier_pr(
 
     Owner-approved class (task 5 census): the kill switch and the freeze
     gate this merge; crew consent does not."""
-    from minions.dossiers.pr import BLOCKED_KEY, RECONCILE_KEY, pinned
-    from minions.dossiers.refresh import DRAFT_ID_KEY
+    from minions.dossiers.pr import BLOCKED_KEY, pinned
     from minions.models.dossier import DossierStatus
 
     def out(action: DossierAction, reason: str | None = None) -> DossierSweepOutcome:
@@ -1653,9 +1723,22 @@ def merge_dossier_pr(
                 "waiting",
                 "the PR was merged by hand, but that terminal observation is not recorded yet",
             )
-        _transition_draft_lifecycle(
+        if not _transition_draft_lifecycle(
             decision, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
-        )
+        ):
+            # The merge is a fact and its receipt landed, but the
+            # lifecycle write itself was refused — a transient store
+            # failure, or the draft changed under the ask. Record the
+            # read-only reconciliation BEFORE settling, so a later pass
+            # finishes the draft instead of stranding it PR_OPEN under
+            # a settled ask (#534 r6).
+            _record_merge_reconcile(
+                decision_store,
+                decision,
+                number=number,
+                head_sha=head_sha,
+                merged_at=now or datetime.now(tz=UTC),
+            )
         decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged by hand")
         return out("gone", "already merged")
     if pr.state != "open":
@@ -1725,20 +1808,13 @@ def merge_dossier_pr(
         status=DossierStatus.MERGED,
         merged_at=merged_at,
     )
-    if not reconciled and _dossier_extra(decision).get(DRAFT_ID_KEY):
-        # Only a linked draft has a receipt/lifecycle to reconcile; an
-        # ask without one stands on the recorded merge alone, as before.
-        _save_extra(
+    if not reconciled:
+        _record_merge_reconcile(
             decision_store,
             decision,
-            **{
-                RECONCILE_KEY: {
-                    "effect": "merged",
-                    "pr_number": number,
-                    "head_sha": head_sha,
-                    "merged_at": merged_at.isoformat(),
-                }
-            },
+            number=number,
+            head_sha=head_sha,
+            merged_at=merged_at,
         )
     decision_store.update_status(decision.id, DecisionStatus.EXECUTED, reason="merged")
     return out("merged")
@@ -2147,10 +2223,14 @@ def _reconcile_merged_dossier(
     dossier_store: Any,
     now: datetime | None = None,
 ) -> DossierSweepOutcome:
-    """Finish a crew merge whose terminal receipt did not land (#534 r5).
+    """Finish a merge whose terminal receipt did not land (#534 r5).
 
     The merge itself already happened and is recorded on the ask
-    (EXECUTED + RECONCILE_KEY); it is never replayed. This pass only
+    (RECONCILE_KEY); it is never replayed. The ask's own status may be
+    EXECUTED (the crew-merge path), TIMED_OUT (a hand-merge settle), or
+    still APPROVED (the settle write after the marker was lost) — this
+    pass touches only the draft's receipt and lifecycle, never the
+    ask's status, so a settled owner's answer is never reopened. It
     re-reads the PR — read-only — and retries the terminal evidence and
     the conditional lifecycle transition. The key clears only on a
     durable matched receipt + lifecycle, or on permanent supersession
@@ -2246,8 +2326,10 @@ def sweep_dossier_prs(
 ) -> list[DossierSweepOutcome]:
     """Every dossier ask, one pass: merge the approved, close the declined,
     re-ask where the head moved, and reconcile a recorded merge whose
-    terminal receipt did not land (#534 r5). One project's failure never
-    stops another.
+    terminal receipt did not land (#534 r5) — including a hand merge
+    whose lifecycle transition was refused, whose ask settled with the
+    marker standing (#534 r6). One project's failure never stops
+    another.
 
     ``kill_switch_off`` defaults to the fleet switch (``MINIONS_AUTONOMY``);
     when off, approved dossier PRs wait instead of merging (owner-approved
@@ -2262,9 +2344,15 @@ def sweep_dossier_prs(
         if not is_dossier_merge(d):
             continue
         declined = d.status == DecisionStatus.REJECTED and not _dossier_extra(d).get(CLOSED_KEY)
-        reconcile = d.status == DecisionStatus.EXECUTED and bool(
-            _dossier_extra(d).get(RECONCILE_KEY)
-        )
+        # A marked ask routes to the reconciling pass from any settled
+        # or settling status (#534 r6): EXECUTED (the crew-merge path),
+        # APPROVED (the settle write after the marker was lost), or
+        # TIMED_OUT (a hand-merge settle whose lifecycle was refused).
+        reconcile = d.status in (
+            DecisionStatus.APPROVED,
+            DecisionStatus.EXECUTED,
+            DecisionStatus.TIMED_OUT,
+        ) and bool(_dossier_extra(d).get(RECONCILE_KEY))
         if (
             d.status not in (DecisionStatus.PENDING, DecisionStatus.APPROVED)
             and not declined
@@ -2352,9 +2440,22 @@ def sweep_dossier_prs(
                             )
                         )
                         continue
-                    if pr.merged:
-                        _transition_draft_lifecycle(
-                            d, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
+                    if pr.merged and not _transition_draft_lifecycle(
+                        d, "merged", dossier_store=dossier_store, status=DossierStatus.MERGED
+                    ):
+                        # The hand merge is a fact and its receipt
+                        # landed, but the lifecycle write was refused:
+                        # record the read-only reconciliation BEFORE
+                        # the settle, so a later pass finishes the
+                        # draft instead of stranding it PR_OPEN under a
+                        # timed-out ask (#534 r6). The settle itself is
+                        # unchanged — the owner's answer is not reopened.
+                        _record_merge_reconcile(
+                            decision_store,
+                            d,
+                            number=number,
+                            head_sha=head_sha,
+                            merged_at=now or datetime.now(tz=UTC),
                         )
                     decision_store.update_status(
                         d.id,
